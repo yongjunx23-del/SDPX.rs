@@ -10,6 +10,74 @@ use crate::{
 use sdpx_arithmetic::Bits256;
 
 #[test]
+fn repeated_psd_scaling_rechecks_both_inputs() {
+    use crate::algebra::DenseMatrix;
+    use crate::solver::cones::SupportedCone::PSDTriangleCone;
+    use SupportedConeT::{PSDTriangleConeT, ZeroConeT};
+
+    fn check<T: FloatT>(workers: usize) {
+        let kinds = [
+            PSDTriangleConeT(4),
+            ZeroConeT(0),
+            PSDTriangleConeT(4),
+            PSDTriangleConeT(3),
+            PSDTriangleConeT(4),
+        ];
+        let mut actual = CompositeCone::<T>::new_local(&kinds);
+        let mut reference = CompositeCone::<T>::new_local(&kinds);
+        reference.psd_predecessors.clear();
+        for c in [&mut actual, &mut reference] {
+            c.configure_threads(workers).unwrap();
+        }
+        let mut s = vec![T::zero(); actual.numel()];
+        let mut z = s.clone();
+        let middle = actual.rng_cones[2].start;
+        let delta = T::from_usize(32).unwrap() * T::epsilon();
+        for turn in 0..5 {
+            actual.unit_initialization(&mut z, &mut s);
+            for i in [0, 2, 4] {
+                let start = actual.rng_cones[i].start;
+                s[start + 1] = T::one() / T::from_usize(4).unwrap();
+                z[start + 3] = T::one() / T::from_usize(8).unwrap();
+                if turn == 3 {
+                    s[start] = -T::one();
+                }
+            }
+            if turn == 1 {
+                s[middle] += delta;
+            }
+            if turn == 2 {
+                z[middle] += delta;
+            }
+            let expected = reference.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual);
+            let got =
+                actual.update_scaling_with_tail(&s, &z, T::one(), ScalingStrategy::Dual, vec![]);
+            assert_eq!(got, expected);
+            assert_eq!(got, turn != 3);
+            if got {
+                for (a, b) in actual.iter().zip(reference.iter()) {
+                    if let (PSDTriangleCone(a), PSDTriangleCone(b)) = (a, b) {
+                        let (mut x, mut y) = (Vec::new(), Vec::new());
+                        a.pack_scaling_state(&mut x);
+                        b.pack_scaling_state(&mut y);
+                        x.extend_from_slice(a.scaling_gram().data());
+                        y.extend_from_slice(b.scaling_gram().data());
+                        assert!(x
+                            .iter()
+                            .zip(y)
+                            .all(|(&v, w)| crate::algebra::same_scalar(v, w)));
+                    }
+                }
+            }
+        }
+    }
+    for workers in [1, 2] {
+        check::<f64>(workers);
+        check::<Bits256>(workers);
+    }
+}
+
+#[test]
 fn psd_assembly_cost_with_retained_rows() {
     use SupportedConeT::*;
     let cones = CompositeCone::<f64>::new(&[

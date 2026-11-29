@@ -725,9 +725,9 @@ fn congruences<T: FloatT>(n: usize, b: &[T], m: &[T], left_t: bool, tmp: &mut [T
     }
 }
 
-/// `out = X·S` (`right`) or `S·X` for a symmetric S whose nonzeros lie at
-/// (p, q) and (q, p): one product per output entry, the dense product's
-/// value (its other terms are exact zeros).
+/// Entries of X·S (`right`) or S·X on the rows and columns touched by a
+/// symmetric unit S. Every contributing entry takes one product. Scratch
+/// outside this support may still hold values from the previous column.
 fn mul_unit<T: FloatT>(
     n: usize,
     x: &[T],
@@ -735,8 +735,11 @@ fn mul_unit<T: FloatT>(
     (p, q): (usize, usize),
     right: bool,
     out: &mut [T],
+    support: &[(usize, usize)],
 ) {
-    out.fill(T::zero());
+    for &(i, j) in support {
+        out[i + j * n] = T::zero();
+    }
     for (r, c) in [(p, q), (q, p)]
         .into_iter()
         .take(if p == q { 1 } else { 2 })
@@ -853,6 +856,23 @@ fn first_kernels<T: FloatT>(lam: &[T], ln: &[T], g: &[T]) -> (Vec<T>, Vec<T>) {
     (d1, c)
 }
 
+/// Value of the logarithmic barrier from the slack and domain Cholesky
+/// factors and the negative logarithms of the generalized eigenvalues.
+pub(super) fn barrier_value<T: FloatT>(
+    n: usize,
+    slack: &[T],
+    k: usize,
+    domain: &[T],
+    g: &[T],
+) -> T {
+    let two = T::one() + T::one();
+    let logdet = |order: usize, l: &[T]| {
+        (0..order).fold(T::zero(), |v, i| v + two * l[i * (order + 1)].ln())
+    };
+    let three: T = (3.0).as_T();
+    -logdet(n, slack) - three * logdet(k, domain) + g.iter().fold(T::zero(), |v, &x| v + x)
+}
+
 /// Barrier oracle at an interior point, in the generalized eigenbasis.
 #[derive(Clone)]
 pub(crate) struct Oracle<T> {
@@ -874,14 +894,23 @@ pub(crate) struct Oracle<T> {
     w: Vec<T>,
     /// Lower Cholesky factor of S₀ (built on demand; None if S₀ is not ≻ 0).
     s0l: Option<Option<Vec<T>>>,
-    /// f(s) (the tests check the gradient against it)
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub barrier: T,
 }
 
 impl<T: FloatT> Oracle<T> {
     /// None unless s is interior.
     pub(crate) fn new(n: usize, s: &[T]) -> Option<Self> {
+        Self::factor(n, s, None)
+    }
+
+    /// Also evaluate the barrier for feasible-primal line search.
+    #[cfg(any(test, feature = "serde"))]
+    pub(super) fn with_value(n: usize, s: &[T]) -> Option<(Self, T)> {
+        let mut value = T::zero();
+        let oracle = Self::factor(n, s, Some(&mut value))?;
+        Some((oracle, value))
+    }
+
+    fn factor(n: usize, s: &[T], value: Option<&mut T>) -> Option<Self> {
         let m = n * (n + 1) / 2;
         let nn = n * n;
         let (st, rest) = s.split_at(m);
@@ -925,15 +954,9 @@ impl<T: FloatT> Oracle<T> {
         }
         let w = spd_inverse(n, lz.clone())?;
         let (d1, c) = first_kernels(&lam, &ln, &g);
-        let two = T::one() + T::one();
-        let mut logdet_z = T::zero();
-        let mut logdet_x = T::zero();
-        for i in 0..n {
-            logdet_z += two * lz[i + i * n].ln();
-            logdet_x += two * lx[i + i * n].ln();
+        if let Some(value) = value {
+            *value = barrier_value(n, &lz, n, &lx, &g);
         }
-        let three: T = (3.0).as_T();
-        let barrier = -logdet_z - three * logdet_x + g.iter().fold(T::zero(), |a, &v| a + v);
         Some(Self {
             n,
             q,
@@ -948,7 +971,6 @@ impl<T: FloatT> Oracle<T> {
             zh,
             lz,
             w,
-            barrier,
         })
     }
 
@@ -972,7 +994,6 @@ impl<T: FloatT> Oracle<T> {
             zh: Vec::new(),
             lz: Vec::new(),
             w,
-            barrier: T::zero(),
         }
     }
 
@@ -1047,12 +1068,7 @@ impl<T: FloatT> Oracle<T> {
         }
     }
 
-    /// Schur block S₀[H, K] in eigen-coordinates: the (X, Y) Hessian with the
-    /// coupling through T eliminated. Writes (out_h, out_k). `unit` = (p, q)
-    /// when H and K vanish outside (p, q), (q, p) (S₀'s columns): every
-    /// term then vanishes outside rows and columns p, q, so only those
-    /// entries are formed, O(n) instead of O(n³).
-    #[allow(clippy::too_many_arguments)]
+    /// Schur block S₀[H, K] in eigen-coordinates, with the T block eliminated.
     pub(super) fn schur_apply(
         &self,
         h: &[T],
@@ -1060,56 +1076,37 @@ impl<T: FloatT> Oracle<T> {
         out_h: &mut [T],
         out_k: &mut [T],
         ws: &mut Vec<T>,
-        unit: Option<(usize, usize)>,
     ) {
         let n = self.n;
-        // entries (i, j) of a unit's terms that can be nonzero
-        let support: Vec<(usize, usize)> = match unit {
-            Some((p, q)) => (0..n)
-                .flat_map(|j| (0..n).map(move |i| (i, j)))
-                .filter(|&(i, j)| i == p || i == q || j == p || j == q)
-                .collect(),
-            None => Vec::new(),
-        };
-        if unit.is_none() {
-            // E1 and F1 by columns on the pool
-            let (nn, ef) = (n * n, self.ef());
-            ws.resize(8 * nn, T::zero());
-            let (e1, rest) = ws.split_at_mut(nn);
-            let f1p = Out(rest[nn..].as_mut_ptr());
-            pieces::<T>(e1, n, 2 * nn, |j, col| {
-                let f1p = &f1p;
-                for (i, e) in col.iter_mut().enumerate() {
-                    let (ev, fv) = ef(i, j, h[i + j * n], k[i + j * n]);
-                    *e = ev;
-                    // SAFETY: column j of F1 belongs to this item alone.
-                    unsafe { *f1p.0.add(i + j * n) = fv };
-                }
-            });
-        }
-        let entry = self.schur_terms(h, k, ws, unit, &support);
+        // E1 and F1 by columns on the pool
+        let (nn, ef) = (n * n, self.ef());
+        ws.resize(8 * nn, T::zero());
+        let (e1, rest) = ws.split_at_mut(nn);
+        let f1p = Out(rest[nn..].as_mut_ptr());
+        pieces::<T>(e1, n, 2 * nn, |j, col| {
+            let f1p = &f1p;
+            for (i, e) in col.iter_mut().enumerate() {
+                let (ev, fv) = ef(i, j, h[i + j * n], k[i + j * n]);
+                *e = ev;
+                // SAFETY: column j of F1 belongs to this item alone.
+                unsafe { *f1p.0.add(i + j * n) = fv };
+            }
+        });
+        let entry = self.schur_terms(h, k, ws, None, &[]);
         // Each term commutes under i ↔ j (g⁽¹⁾, Γ, H and K are exactly
         // symmetric), so both outputs are: one triangle, mirrored.
-        if unit.is_none() {
-            let (ohp, okp) = (Out(out_h.as_mut_ptr()), Out(out_k.as_mut_ptr()));
-            items::<T>(n, 15 * n * n, |j| {
-                let (ohp, okp) = (&ohp, &okp);
-                for i in j..n {
-                    let (a, b) = entry(i, j);
-                    // SAFETY: (i, j) and (j, i), i ≥ j, belong to item j alone.
-                    unsafe {
-                        (*ohp.0.add(i + j * n), *ohp.0.add(j + i * n)) = (a, a);
-                        (*okp.0.add(i + j * n), *okp.0.add(j + i * n)) = (b, b);
-                    }
+        let (ohp, okp) = (Out(out_h.as_mut_ptr()), Out(out_k.as_mut_ptr()));
+        items::<T>(n, 15 * n * n, |j| {
+            let (ohp, okp) = (&ohp, &okp);
+            for i in j..n {
+                let (a, b) = entry(i, j);
+                // SAFETY: (i, j) and (j, i), i ≥ j, belong to item j alone.
+                unsafe {
+                    (*ohp.0.add(i + j * n), *ohp.0.add(j + i * n)) = (a, a);
+                    (*okp.0.add(i + j * n), *okp.0.add(j + i * n)) = (b, b);
                 }
-            });
-        } else {
-            out_h.fill(T::zero());
-            out_k.fill(T::zero());
-            for &(i, j) in &support {
-                (out_h[i + j * n], out_k[i + j * n]) = entry(i, j);
             }
-        }
+        });
     }
 
     /// S₀p for svec p (both halves) into `sp`, through the n×n scratch `h`,
@@ -1314,11 +1311,11 @@ impl<T: FloatT> Oracle<T> {
                     }
                     gam[a + b * n] = acc;
                 }
-                mul_unit(n, v, h, (p, q), true, m1);
-                mul_unit(n, w, h, (p, q), true, m2);
-                mul_unit(n, v, k, (p, q), false, m3);
-                mul_unit(n, cm, h, (p, q), true, m4);
-                mul_unit(n, w, f1, (p, q), true, m5);
+                mul_unit(n, v, h, (p, q), true, m1, support);
+                mul_unit(n, w, h, (p, q), true, m2, support);
+                mul_unit(n, v, k, (p, q), false, m3, support);
+                mul_unit(n, cm, h, (p, q), true, m4, support);
+                mul_unit(n, w, f1, (p, q), true, m5, support);
             }
         }
         let (gam, m1, m2, m3, m4, m5): (&[T], &[T], &[T], &[T], &[T], &[T]) =
@@ -1360,23 +1357,34 @@ impl<T: FloatT> Oracle<T> {
         let mut mats = vec![T::zero(); 3 * nn];
         let mut tmp = vec![T::zero(); 3 * nn];
         let mut x = vec![T::zero(); 3 * nn];
-        for (part, x) in x.chunks_exact_mut(nn).enumerate() {
-            smat(n, &d[part * m..(part + 1) * m], x);
+        // If only T varies, DD[H,K] and S₀[H,K] vanish exactly. The
+        // pullback through DDᵀ below still contributes to both X and Y.
+        let t_only = d[m..].iter().all(|&v| v == T::zero());
+        let len = if t_only { nn } else { 3 * nn };
+        for (d, x) in d.chunks_exact(m).zip(x[..len].chunks_exact_mut(nn)) {
+            smat(n, d, x);
         }
-        congruences(n, &self.q, &x, true, &mut tmp, &mut mats);
-        let (s, hk) = mats.split_at(nn);
-        let (h, k) = hk.split_at(nn);
+        congruences(
+            n,
+            &self.q,
+            &x[..len],
+            true,
+            &mut tmp[..len],
+            &mut mats[..len],
+        );
+        let (s, hk) = mats.split_at_mut(nn);
         // outputs (R, S₀h − DDᵀR) stacked in x
         let (r, ohk) = x.split_at_mut(nn);
         let (oh, ok) = ohk.split_at_mut(nn);
-        let mut ws = Vec::new();
-        self.schur_apply(h, k, oh, ok, &mut ws, None);
-        // R = W(S − DD[H,K])W
-        let mut dd = vec![T::zero(); nn];
-        for ij in 0..nn {
-            dd[ij] = s[ij] - (self.c[ij] * h[ij] + self.d1[ij] * k[ij]);
+        if !t_only {
+            let (h, k) = hk.split_at(nn);
+            self.schur_apply(h, k, oh, ok, &mut Vec::new());
+            for ij in 0..nn {
+                s[ij] -= self.c[ij] * h[ij] + self.d1[ij] * k[ij];
+            }
         }
-        congruence(n, &self.w, &dd, false, &mut tmp, r);
+        // R = W(S − DD[H,K])W
+        congruence(n, &self.w, s, false, &mut tmp, r);
         for ij in 0..nn {
             oh[ij] -= self.c[ij] * r[ij];
             ok[ij] -= self.d1[ij] * r[ij];
@@ -1414,35 +1422,78 @@ impl<T: FloatT> Oracle<T> {
         let nn = n * n;
         let m2 = 2 * m;
         let mut s0 = zeros::<T>(m2 * m2);
-        let pairs: Vec<(usize, usize)> =
-            (0..n).flat_map(|j| (0..=j).map(move |i| (i, j))).collect();
-        // columns in pieces of n, each piece with its own scratch
+        let pairs: Vec<_> = (0..n).flat_map(|j| (0..=j).map(move |i| (i, j))).collect();
         let this = &*self;
         pieces::<T>(&mut s0, n * m2, 16 * m2 * nn, |piece, cols| {
             let mut h = vec![T::zero(); nn];
             let mut k = vec![T::zero(); nn];
-            let mut oh = vec![T::zero(); nn];
-            let mut ok = vec![T::zero(); nn];
             let mut ws = Vec::new();
-            let mut e = vec![T::zero(); m];
-            for (c, column) in cols.chunks_exact_mut(m2).enumerate() {
-                let col = piece * n + c;
-                e.fill(T::zero());
-                e[col % m] = T::one();
-                if col < m {
-                    smat(n, &e, &mut h);
-                    k.fill(T::zero());
-                } else {
-                    h.fill(T::zero());
-                    smat(n, &e, &mut k);
-                }
-                this.schur_apply(&h, &k, &mut oh, &mut ok, &mut ws, Some(pairs[col % m]));
-                svec(n, &oh, &mut column[..m]);
-                svec(n, &ok, &mut column[m..]);
+            let mut support = Vec::with_capacity(4 * n);
+            for (offset, column) in cols.chunks_exact_mut(m2).enumerate() {
+                let col = piece * n + offset;
+                this.schur_unit_column(
+                    pairs[col % m],
+                    col < m,
+                    &mut h,
+                    &mut k,
+                    &mut ws,
+                    &mut support,
+                    column,
+                );
             }
         });
         symmetrize(m2, &mut s0);
         s0
+    }
+
+    /// Write a symmetric coordinate's image into an initially zero Schur column.
+    /// Only rows and columns p and q can contribute to either symmetric matrix.
+    #[allow(clippy::too_many_arguments)]
+    fn schur_unit_column(
+        &self,
+        (p, q): (usize, usize),
+        first: bool,
+        h: &mut [T],
+        k: &mut [T],
+        ws: &mut Vec<T>,
+        support: &mut Vec<(usize, usize)>,
+        column: &mut [T],
+    ) {
+        let n = self.n;
+        let m = n * (n + 1) / 2;
+        support.clear();
+        for j in 0..n {
+            if j == p || j == q {
+                support.extend((0..n).map(|i| (i, j)));
+            } else {
+                support.push((p, j));
+                if p != q {
+                    support.push((q, j));
+                }
+            }
+        }
+        let inv_root_two = T::FRAC_1_SQRT_2();
+        let unit = if p == q { T::one() } else { inv_root_two };
+        let basis = if first { &mut *h } else { &mut *k };
+        basis[p + q * n] = unit;
+        basis[q + p * n] = unit;
+        {
+            let entry = self.schur_terms(h, k, ws, Some((p, q)), support);
+            for &(i, j) in support.iter().filter(|&&(i, j)| i <= j) {
+                let (mut a, mut b) = entry(i, j);
+                if i != j {
+                    let (at, bt) = entry(j, i);
+                    a = (a + at) * inv_root_two;
+                    b = (b + bt) * inv_root_two;
+                }
+                let pos = tri(i, j);
+                column[pos] = a;
+                column[m + pos] = b;
+            }
+        }
+        let basis = if first { h } else { k };
+        basis[p + q * n] = T::zero();
+        basis[q + p * n] = T::zero();
     }
 
     /// ⟨z, (∇²f)⁻¹z⟩ = t + vᵀS₀⁻¹v with t = tr(ẐR̂ẐR̂) = ‖LzᵀR̂Lz‖²,
@@ -1564,8 +1615,25 @@ impl<T: FloatT> Oracle<T> {
                 .checked_shr(*cg)
                 .unwrap_or(0)
         };
-        // the exact form is t + q with q ≥ 0
         if !ok(t) {
+            return false;
+        }
+        // On diagonal directions H = diag(h), K = Λ diag(k), the scalar
+        // perspective contributes Wᵢᵢ(hᵢ − kᵢ)² to hᵢ² + kᵢ². Inverting
+        // each 2-by-2 restriction in its sum and difference coordinates
+        // gives a lower bound on the full inverse quadratic form.
+        let half: T = (0.5).as_T();
+        let mut lower = t;
+        for (i, &lambda) in self.lam.iter().enumerate() {
+            let j = tri(i, i);
+            let sum = lambda.mul_add(w[m + j], w[j]);
+            let difference = half * (-lambda).mul_add(w[m + j], w[j]);
+            lower += (half * sum) * sum + (difference / (half + self.w[i * (n + 1)])) * difference;
+        }
+        // Leave a rounding margin for both squares per coordinate.
+        let guard: T = (2 * n + 8).as_T();
+        let guarded = lower - lower * (guard * T::epsilon());
+        if guarded < lower && !ok(guarded) {
             return false;
         }
         if s0i.is_empty() {

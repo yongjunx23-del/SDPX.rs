@@ -55,9 +55,9 @@ fn gradient_and_hessian_match_differences() {
         let h = 1e-6;
         let at = |t: f64| {
             let p: Vec<f64> = s.iter().zip(&d).map(|(a, b)| a + t * b).collect();
-            Oracle::new(n, &p).unwrap()
+            Oracle::with_value(n, &p).unwrap()
         };
-        let fd = (at(h).barrier - at(-h).barrier) / (2.0 * h);
+        let fd = (at(h).1 - at(-h).1) / (2.0 * h);
         let an: f64 = g.iter().zip(&d).map(|(a, b)| a * b).sum();
         assert!(
             (fd - an).abs() <= 1e-6 * (1.0 + an.abs()),
@@ -67,8 +67,8 @@ fn gradient_and_hessian_match_differences() {
         let mut hd = vec![0.0; dim];
         o.hess_prod(&d, &mut hd);
         let (mut gp, mut gm) = (vec![0.0; dim], vec![0.0; dim]);
-        at(h).gradient(&mut gp);
-        at(-h).gradient(&mut gm);
+        at(h).0.gradient(&mut gp);
+        at(-h).0.gradient(&mut gm);
         let scale = hd.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         for k in 0..dim {
             let fd = (gp[k] - gm[k]) / (2.0 * h);
@@ -160,6 +160,13 @@ fn dual_bound_is_upper_and_tight_on_central_path() {
             assert!(b >= q * (1.0 - 1e-10), "n={n} bound {b} < {q}");
             let e = o.dual_form(&z, true).unwrap();
             assert!((e - q).abs() < 1e-9 * q, "n={n} exact {e} vs {q}");
+            for limit in [q * (1.0 - 1e-7), q * (1.0 + 1e-7)] {
+                let mut trial = Oracle::new(n, &s).unwrap();
+                assert_eq!(
+                    trial.dual_ok(&z, |v| v < limit, &mut 0, (&[], &[])),
+                    q < limit
+                );
+            }
         }
     }
 }
@@ -181,7 +188,30 @@ fn dual_ok_keeps_cheap_bound_lazy() {
         &mut 0,
         (&cur.p, &s0i)
     ));
+    // At z = −∇f the epigraph contributes n, the diagonal subspace 2n.
+    // A limit between those values and the full 3n needs no factor or CG.
+    assert!(!o.dual_ok(&z, |q| q < (2 * n) as f64, &mut 0, (&cur.p, &s0i)));
     assert!(o.d2.is_empty() && o.vaa.is_empty() && o.s0l.is_none());
+}
+
+#[test]
+fn dual_ok_rejects_opposite_diagonal_directions_before_factorization() {
+    let n = 2;
+    let m = triangular_number(n);
+    let mut s = vec![0.0; 3 * m];
+    let mut z = vec![0.0; 3 * m];
+    for i in 0..n {
+        let j = tri(i, i);
+        s[j] = 1.0;
+        s[m + j] = 1.0;
+        s[2 * m + j] = 1.0;
+        z[m + j] = 1.0;
+        z[2 * m + j] = -1.0;
+    }
+    // X = Y = Z = I. Opposite diagonal components have curvature three.
+    let mut oracle = Oracle::<f64>::new(n, &s).unwrap();
+    assert!(!oracle.dual_ok(&z, |q| q < n as f64 / 2.0, &mut 0, (&[], &[])));
+    assert!(oracle.d2.is_empty() && oracle.s0l.is_none());
 }
 
 #[test]
@@ -337,8 +367,10 @@ fn unit_schur_columns_match_dense() {
         let (nn, m) = (n * n, n * (n + 1) / 2);
         let mut e = vec![0.0; m];
         let (mut h, mut k) = (vec![0.0; nn], vec![0.0; nn]);
-        let (mut a1, mut a2, mut b1, mut b2) =
-            (vec![0.0; nn], vec![0.0; nn], vec![0.0; nn], vec![0.0; nn]);
+        let (mut a1, mut a2) = (vec![0.0; nn], vec![0.0; nn]);
+        let (mut uh, mut uk) = (vec![0.0; nn], vec![0.0; nn]);
+        let (mut dense, mut col) = (vec![0.0; 2 * m], vec![0.0; 2 * m]);
+        let mut support = Vec::new();
         let mut ws = Vec::new();
         for j in 0..n {
             for i in 0..=j {
@@ -352,9 +384,20 @@ fn unit_schur_columns_match_dense() {
                         h.fill(0.0);
                         smat(n, &e, &mut k);
                     }
-                    o.schur_apply(&h, &k, &mut a1, &mut a2, &mut ws, None);
-                    o.schur_apply(&h, &k, &mut b1, &mut b2, &mut ws, Some((i, j)));
-                    assert_eq!((&a1, &a2), (&b1, &b2), "n={n} ({i},{j}) part {part}");
+                    o.schur_apply(&h, &k, &mut a1, &mut a2, &mut ws);
+                    svec(n, &a1, &mut dense[..m]);
+                    svec(n, &a2, &mut dense[m..]);
+                    col.fill(0.0);
+                    o.schur_unit_column(
+                        (i, j),
+                        part == 0,
+                        &mut uh,
+                        &mut uk,
+                        &mut ws,
+                        &mut support,
+                        &mut col,
+                    );
+                    assert_eq!(col, dense, "n={n} ({i},{j}) part {part}");
                 }
             }
         }

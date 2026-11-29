@@ -33,9 +33,9 @@
 //! curvature), so the dual test takes S₀'s factor.
 
 use super::oprelentrcone::{
-    atanh_ratio, central_point, cholesky, congruence, gemm, heavy, join_if, lower_inverse, pieces,
-    product, search, smat, spd_inverse, svec, sym_eig, symmetrize, tri, zeros, OpRelEntropyRows,
-    Oracle as Ore,
+    atanh_ratio, barrier_value, central_point, cholesky, congruence, gemm, heavy, join_if,
+    lower_inverse, pieces, product, search, smat, spd_inverse, svec, sym_eig, symmetrize, tri,
+    zeros, OpRelEntropyRows, Oracle as Ore,
 };
 use super::*;
 use crate::algebra::*;
@@ -563,14 +563,23 @@ pub(crate) struct Oracle<T> {
     border: Border<T>,
     /// Lower Cholesky factor of S₀ (built on demand; None if not ≻ 0).
     s0l: Option<Option<Vec<T>>>,
-    /// F(s) (the tests check the gradient against it)
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub barrier: T,
 }
 
 impl<T: FloatT> Oracle<T> {
     /// None unless s is interior.
     pub(crate) fn new(n: usize, m: usize, s: &[T]) -> Option<Self> {
+        Self::factor(n, m, s, None)
+    }
+
+    /// Also evaluate the barrier for feasible-primal line search.
+    #[cfg(any(test, feature = "serde"))]
+    pub(super) fn with_value(n: usize, m: usize, s: &[T]) -> Option<(Self, T)> {
+        let mut value = T::zero();
+        let oracle = Self::factor(n, m, s, Some(&mut value))?;
+        Some((oracle, value))
+    }
+
+    fn factor(n: usize, m: usize, s: &[T], value: Option<&mut T>) -> Option<Self> {
         let k = n - m;
         let (tn, mk, tk, kk) = (triangular_number(n), m * k, triangular_number(k), k * k);
         let (st, rest) = s.split_at(tn);
@@ -642,17 +651,9 @@ impl<T: FloatT> Oracle<T> {
             return None;
         }
         let w = spd_inverse(n, ls.clone())?;
-        let two = T::one() + T::one();
-        let mut logdet_s = T::zero();
-        let mut logdet_a = T::zero();
-        for i in 0..n {
-            logdet_s += two * ls[i + i * n].ln();
+        if let Some(value) = value {
+            *value = barrier_value(n, &ls, k, &la, &g);
         }
-        for i in 0..k {
-            logdet_a += two * la[i + i * k].ln();
-        }
-        let three: T = (3.0).as_T();
-        let barrier = -logdet_s - three * logdet_a + g.iter().fold(T::zero(), |a, &v| a + v);
         let mut wvv = vec![T::zero(); kk];
         for j in 0..k {
             for i in 0..k {
@@ -692,7 +693,6 @@ impl<T: FloatT> Oracle<T> {
             k3: Vec::new(),
             border: Border::default(),
             s0l: None,
-            barrier,
         })
     }
 
@@ -870,7 +870,7 @@ impl<T: FloatT> Oracle<T> {
         ws: &mut Vec<T>,
     ) {
         let (m, k) = (self.rows.m, self.rows.k());
-        self.vv.schur_apply(y.1, y.2, oa, oc, ws, None);
+        self.vv.schur_apply(y.1, y.2, oa, oc, ws);
         oh.fill(T::zero());
         if m == 0 {
             return;

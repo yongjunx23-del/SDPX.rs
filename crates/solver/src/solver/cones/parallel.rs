@@ -99,6 +99,7 @@ impl ConeThreading {
         mu: T,
         strategy: ScalingStrategy,
         tail: Option<&crate::algebra::TailJobs<'_>>,
+        skip: impl Fn(&Range<usize>) -> bool,
     ) -> Option<bool> {
         let workers = self.pool.current_num_threads();
         if T::precision_bits() <= 64
@@ -113,10 +114,10 @@ impl ConeThreading {
         let mut jobs: Vec<_> = cones
             .iter_mut()
             .zip(&self.cone_ways)
-            .map(|(cone, &ways)| {
+            .filter_map(|(cone, &ways)| {
                 let rows = row..row + cone.numel();
                 row = rows.end;
-                (cone_cost(cone), cone, rows, ways)
+                (!skip(&rows)).then(|| (cone_cost(cone), cone, rows, ways))
             })
             .collect();
         jobs.sort_unstable_by_key(|job| job.0);

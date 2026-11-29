@@ -15,6 +15,7 @@ impl<T: FloatT> HasLinearSolverInfo for CondensedKKTSolver<T> {
 
 impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
     fn set_sampled_operator(&mut self, operator: Arc<SampledOperator<T>>) {
+        self.matching_psd = None;
         debug_assert!(
             !self.local_only || operator.is_local_only(),
             "local KKT requires local sampled policy"
@@ -42,6 +43,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
                     p.dense_representatives = Vec::new();
                     p.dense_column_map = Vec::new();
                     p.dense_row_first = Vec::new();
+                    p.wide_prefix_reads = Vec::new();
                     p.dense_row_offsets = Vec::new();
                     p.dense_vectors = Vec::new();
                     p.dense_acc = Vec::new();
@@ -348,6 +350,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         self.preimage_valid.fill(false);
         // The eliminated-row plan may cache constant A rows.
         self.eliminated = None;
+        self.matching_psd = None;
         self.linear_abs.take();
         debug_assert_eq!(A.size(), self.A.size());
         // An empty copy means only the sampled factors define these rows.

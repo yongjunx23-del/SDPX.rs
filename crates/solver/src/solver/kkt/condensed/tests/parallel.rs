@@ -108,6 +108,67 @@ fn data<T: FloatT>(cones: &CompositeCone<T>) -> (CscMatrix<T>, CscMatrix<T>, Vec
 }
 
 #[test]
+fn repeated_psd_requires_current_coefficients_and_scaling() {
+    use num_traits::ToPrimitive;
+    use sdpx_arithmetic::Scalar;
+    type T = Bits256;
+    let one = num::<T>(1);
+    let zero = num::<T>(0);
+    let tiny = T::epsilon() * num::<T>(32);
+    let kinds = vec![SupportedConeT::PSDTriangleConeT(2); 3];
+    let p = CscMatrix::identity(2);
+    let a = CscMatrix::from(&[[one, zero], [one, one], [zero, one]].repeat(3));
+
+    for threads in [1, 2] {
+        let mut cones = CompositeCone::new(&kinds);
+        cones.configure_threads(threads).unwrap();
+        let settings = CoreSettings {
+            max_threads: threads as u32,
+            ..Default::default()
+        };
+        let new = || CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
+        let (mut actual, mut reference) = (new(), new());
+        for turn in 0..4 {
+            let mut changed = a.clone();
+            if turn == 2 {
+                // In the second block, keep the f64 bucket and change a full-precision coefficient.
+                let pos = changed.rowval.iter().position(|&r| r == 3).unwrap();
+                changed.nzval[pos] += tiny;
+                assert_eq!(changed.nzval[pos].to_f64(), one.to_f64());
+            }
+            for (solver, reuse) in [(&mut actual, true), (&mut reference, false)] {
+                if turn >= 2 {
+                    solver.update_A(&changed);
+                }
+                if !reuse {
+                    solver.matching_psd = Some(Vec::new());
+                }
+                for (i, block) in solver.blocks.iter_mut().enumerate() {
+                    let Scaling::Psd(psd) = &mut block.scaling else {
+                        unreachable!()
+                    };
+                    psd.Ginv[(0, 0)] = if turn == 1 && i == 1 { one + tiny } else { one };
+                    psd.Ginv[(1, 1)] = one;
+                }
+                assert!(solver.assemble());
+            }
+            assert_eq!(
+                actual.matching_psd.as_ref().unwrap().as_slice(),
+                if turn == 2 {
+                    &[(2, 0)][..]
+                } else {
+                    &[(1, 0), (2, 0)][..]
+                }
+            );
+            assert_eq!(
+                actual.reduced.kkt_matrix().nzval,
+                reference.reduced.kkt_matrix().nzval
+            );
+        }
+    }
+}
+
+#[test]
 fn assembly_buffer_budget_bounds_extra_storage() {
     assert!(parallel_assembly_allowed(true, 100, 100));
     assert!(!parallel_assembly_allowed(true, 101, 100));
