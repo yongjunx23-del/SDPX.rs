@@ -6,6 +6,7 @@ use crate::solver::{
         StepDirection,
     },
     kkt::{direct::*, *},
+    SupportedConeT,
 };
 
 use crate::algebra::sparse_parallel::SparseParallel;
@@ -29,6 +30,9 @@ pub struct DefaultKKTSystem<T> {
     // Constant (x2,z2), then affine/corrector (x1,z1), in RHS column order.
     batch_out: Vec<T>,
     affine_ready: Option<bool>,
+    // All retained rows have zero cone Hessian, so the primal equation
+    // supplies every other slack direction in an ordinary binary64 solve.
+    linear_slack: bool,
     hs2: Vec<T>,
     // The constant column's W·z pre-images and the blocks they cover.
     pre2: (Vec<T>, Vec<bool>),
@@ -104,12 +108,25 @@ where
             crate::receipt::memory_mark("kkt sampled installed");
         }
 
+        let linear_slack = T::precision_bits() <= 53
+            && data.sampled.is_none()
+            && kktsolver.retained_rows().is_some_and(|rows| {
+                rows.is_empty()
+                    || rows.iter().copied().eq(data
+                        .cones
+                        .iter()
+                        .zip(&cones.rng_cones)
+                        .filter(|(cone, _)| matches!(cone, SupportedConeT::ZeroConeT(_)))
+                        .flat_map(|(_, range)| range.clone()))
+            });
+
         Self {
             kktsolver,
             workx: vec![T::zero(); n],
             batch_rhs: vec![T::zero(); 2 * (n + m)],
             batch_out: vec![T::zero(); 2 * (n + m)],
             affine_ready: None,
+            linear_slack,
             hs2: Vec::new(),
             pre2: (Vec::new(), Vec::new()),
             fixed_tau: false,
@@ -384,21 +401,27 @@ where
                     )),
                 }),
         );
-        let hs1 = self
-            .kktsolver
-            .scaled_solution(column)
-            .filter(|_| T::precision_bits() > 53)
-            .unwrap_or(&[]);
-        if hs1.len() == data.m && variables.fixed_tau {
-            lhs.s.copy_from(hs1);
-        } else if hs1.len() == data.m && self.hs2.len() == data.m {
-            // Linearity: reuse original-operator products from the two accepted
-            // KKT solutions. No product from a rejected refinement is reused.
-            lhs.s.waxpby(T::one(), hs1, lhs.τ, &self.hs2);
+        let retained = if T::precision_bits() <= 53 && data.sampled.is_none() {
+            self.kktsolver.retained_rows()
         } else {
-            cones.mul_hs_for_direction(&mut lhs.s, &lhs.z, workz);
+            None
+        };
+        let linear_slack = self.linear_slack && retained.is_some();
+        if !linear_slack {
+            let hs1 = self
+                .kktsolver
+                .scaled_solution(column)
+                .filter(|_| T::precision_bits() > 53)
+                .unwrap_or(&[]);
+            if hs1.len() == data.m && variables.fixed_tau {
+                lhs.s.copy_from(hs1);
+            } else if hs1.len() == data.m && self.hs2.len() == data.m {
+                lhs.s.waxpby(T::one(), hs1, lhs.τ, &self.hs2);
+            } else {
+                cones.mul_hs_for_direction(&mut lhs.s, &lhs.z, workz);
+            }
+            lhs.s.axpby(-T::one(), Δs_const_term, -T::one());
         }
-        lhs.s.axpby(-T::one(), Δs_const_term, -T::one()); // lhs.s = -(lhs.s+Δs_const_term);
 
         // Binary64 condensed rows: the solve recovers Δz = H⁻¹(AΔx − bΔτ − r)
         // there, so take Δs from the same linear row, AΔx + Δs − bΔτ = −r_z,
@@ -406,14 +429,18 @@ where
         // rounds H·H⁻¹ at cond(H)·eps, which near convergence put errors of
         // 1e-3 into the primal row (SDP_qap6 and the gpp cases ended
         // AlmostSolved with primal residuals 1e-6 to 1e-5).
-        if T::precision_bits() <= 53 && data.sampled.is_none() {
-            if let Some(retained) = self.kktsolver.retained_rows() {
-                workz.waxpby(-T::one(), &rhs.z, lhs.τ, &data.b);
-                data.A.gemv(workz, &lhs.x, -T::one(), T::one());
-                for &row in retained {
-                    workz[row] = lhs.s[row];
-                }
-                lhs.s.copy_from(workz);
+        if let Some(retained) = retained {
+            for &row in retained {
+                workz[row] = if linear_slack {
+                    -Δs_const_term[row] // Hs is zero for an equality.
+                } else {
+                    lhs.s[row]
+                };
+            }
+            lhs.s.waxpby(-T::one(), &rhs.z, lhs.τ, &data.b);
+            data.A.gemv(&mut lhs.s, &lhs.x, -T::one(), T::one());
+            for &row in retained {
+                lhs.s[row] = workz[row];
             }
         }
 
