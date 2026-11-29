@@ -537,6 +537,8 @@ struct PsdBlock<T> {
     dense_column_map: Vec<usize>,
     dense_vectors: Vec<T>,
     dense_row_first: Vec<usize>,
+    // Distinct packed coordinates needed through each left column, in assembly order.
+    wide_prefix_reads: Vec<usize>,
     dense_row_offsets: Vec<usize>,
     dense_acc: Vec<T>,
     coefficient_support: Vec<Vec<usize>>,
@@ -1227,29 +1229,36 @@ impl<T: FloatT> OreElim<T> {
             }
         }
         let (entries, starts, cone) = (&self.entries, &self.starts, &self.cone);
-        let mut u = vec![T::zero(); dim * c];
         let mut g = vec![T::zero(); c * c];
-        let mut run = || {
-            u.par_chunks_mut(dim).enumerate().for_each(|(k, u)| {
-                let mut v = vec![T::zero(); dim];
-                for &(r, p) in &entries[starts[k]..starts[k + 1]] {
-                    v[r] = nzval[p];
-                }
-                cone.hess_mul(u, &v);
-            });
-            g.par_chunks_mut(c)
-                .zip(u.par_chunks(dim))
-                .for_each(|(g, u)| {
-                    for (i, g) in g.iter_mut().enumerate() {
-                        *g = entries[starts[i]..starts[i + 1]]
-                            .iter()
-                            .fold(T::zero(), |acc, &(r, p)| acc + nzval[p] * u[r]);
-                    }
-                });
+        // Consume each Hessian column while it is local. Only G survives
+        // the column products, including both halves for the rounding below.
+        let scratch = || (vec![T::zero(); dim], vec![T::zero(); dim]);
+        let column = |(v, u): &mut (Vec<T>, Vec<T>), (k, g): (usize, &mut [T])| {
+            let support = &entries[starts[k]..starts[k + 1]];
+            for &(r, p) in support {
+                v[r] = nzval[p];
+            }
+            cone.hess_mul(u, v);
+            for &(r, _) in support {
+                v[r] = T::zero();
+            }
+            for (i, g) in g.iter_mut().enumerate() {
+                *g = entries[starts[i]..starts[i + 1]]
+                    .iter()
+                    .fold(T::zero(), |acc, &(r, p)| acc + nzval[p] * u[r]);
+            }
         };
-        match pool {
-            Some(pool) => pool.install(run),
-            None => run(),
+        if let Some(pool) = pool {
+            pool.install(|| {
+                g.par_chunks_mut(c)
+                    .enumerate()
+                    .for_each_init(scratch, column)
+            });
+        } else {
+            let mut work = scratch();
+            g.chunks_mut(c)
+                .enumerate()
+                .for_each(|item| column(&mut work, item));
         }
         let half: T = (0.5).as_T();
         let mut k = 0;
@@ -1276,7 +1285,59 @@ struct Block<T> {
     sync_cost: f64,
 }
 
+/// Group ordinary PSD blocks whose coefficient matrices occupy the same global
+/// columns. Hashes select candidates; equality uses the full working precision.
+fn matching_psd_blocks<T: FloatT>(blocks: &[Block<T>], values: &[T]) -> Vec<(usize, usize)> {
+    let mut shapes = HashMap::<_, Vec<_>>::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if let Scaling::Psd(p) = &block.scaling {
+            if p.sampled.is_none() && !p.columns.is_empty() {
+                shapes
+                    .entry((p.Ginv.nrows(), p.columns.len()))
+                    .or_default()
+                    .push((i, p));
+            }
+        }
+    }
+    let mut matches = Vec::new();
+    for group in shapes.values().filter(|g| g.len() > 1) {
+        let mut seen = HashMap::<u64, Vec<(usize, &PsdBlock<T>)>>::new();
+        for &(i, p) in group {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            for col in &p.columns {
+                col.index.hash(&mut hash);
+                col.entries.len().hash(&mut hash);
+                for e in &col.entries {
+                    (e.i, e.j).hash(&mut hash);
+                    values[e.position]
+                        .to_f64()
+                        .map(f64::to_bits)
+                        .hash(&mut hash);
+                }
+            }
+            let bucket = seen.entry(hash.finish()).or_default();
+            let same_columns = |q: &PsdBlock<T>| {
+                p.columns.iter().zip(&q.columns).all(|(a, b)| {
+                    a.index == b.index
+                        && a.entries.len() == b.entries.len()
+                        && a.entries.iter().zip(&b.entries).all(|(x, y)| {
+                            (x.i, x.j) == (y.i, y.j)
+                                && same_scalar(values[x.position], values[y.position])
+                        })
+                })
+            };
+            if let Some(&(j, _)) = bucket.iter().find(|(_, q)| same_columns(q)) {
+                matches.push((i, j));
+            } else {
+                bucket.push((i, p));
+            }
+        }
+    }
+    matches
+}
+
 pub(crate) struct CondensedKKTSolver<T: FloatT> {
+    matching_psd: Option<Vec<(usize, usize)>>,
     n: usize,
     P: CscMatrix<T>,
     A: CscMatrix<T>,
@@ -1716,6 +1777,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         debug_assert_eq!(reduced.kkt_matrix_mut().colptr[n], count);
         crate::receipt::memory_mark("kkt reduced solver");
         let mut solver = Self {
+            matching_psd: None,
             local_only,
             n,
             P: P.clone(),
@@ -1960,6 +2022,37 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     }
 
     fn assemble(&mut self) -> bool {
+        // Each original block still contributes in cone order. Its Schur
+        // triangle is reusable only while its current scaling also matches.
+        let mut owner = Vec::new();
+        let serial = self
+            .pool
+            .as_ref()
+            .is_none_or(|p| p.current_num_threads() == 1);
+        if self.parallel_assembly || serial {
+            let same = self
+                .matching_psd
+                .get_or_insert_with(|| matching_psd_blocks(&self.blocks, &self.A.nzval));
+            for &(i, j) in same.iter() {
+                let (Scaling::Psd(a), Scaling::Psd(b)) =
+                    (&self.blocks[i].scaling, &self.blocks[j].scaling)
+                else {
+                    unreachable!()
+                };
+                if a.Ginv
+                    .data()
+                    .iter()
+                    .zip(b.Ginv.data())
+                    .all(|(&x, &y)| same_scalar(x, y))
+                {
+                    if owner.is_empty() {
+                        owner.extend(0..self.blocks.len());
+                    }
+                    owner[i] = j;
+                }
+            }
+        }
+        let source = |i: usize| owner.get(i).copied().unwrap_or(i);
         let parallel_publication = self.scaling_workers > 1 && self.n > 1;
         let timer = crate::receipt::start();
         // Each PSD block owns its contribution buffer. After joining, each
@@ -1973,7 +2066,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             // bitwise identical to the serial assembly.
             let assembly_pool = self.pool.as_deref();
             self.pool.as_ref().unwrap().install(|| {
-                let compute = |block: &mut Block<T>| {
+                let compute = |(i, block): (usize, &mut Block<T>)| {
+                    if source(i) != i {
+                        return;
+                    }
                     if let Scaling::Psd(psd) = &mut block.scaling {
                         if parallel_publication && psd.schur_columns.is_empty() {
                             psd.schur_columns.extend(0..psd.columns.len() as u32);
@@ -2023,9 +2119,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 // Choose one parallel level: spare workers run independent
                 // columns, otherwise each outer task owns a complete block.
                 if inner_schur || inner_sampled.is_some() {
-                    self.blocks.iter_mut().for_each(compute);
+                    self.blocks.iter_mut().enumerate().for_each(compute);
                 } else {
-                    self.blocks.par_iter_mut().for_each(compute);
+                    self.blocks.par_iter_mut().enumerate().for_each(compute);
                 }
             });
         }
@@ -2086,8 +2182,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         chunks
                             .into_par_iter()
                             .for_each(|(columns, offset, values)| {
-                                for block in blocks {
-                                    if let Scaling::Psd(psd) = &block.scaling {
+                                for i in 0..blocks.len() {
+                                    if let Scaling::Psd(psd) = &blocks[source(i)].scaling {
                                         psd.scatter_schur_columns(values, offset, columns.clone());
                                     }
                                 }
@@ -2095,17 +2191,40 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     });
                 }
                 None => {
-                    for block in &self.blocks {
-                        if let Scaling::Psd(psd) = &block.scaling {
+                    for i in 0..self.blocks.len() {
+                        if let Scaling::Psd(psd) = &self.blocks[source(i)].scaling {
                             psd.scatter_schur(schur);
                         }
                     }
                 }
             }
         } else {
-            for block in &mut self.blocks {
+            let count = self.blocks.len();
+            let mut next = 0;
+            for (index, block) in self.blocks.iter_mut().enumerate() {
+                if index < next {
+                    continue;
+                }
                 if let Scaling::Psd(psd) = &mut block.scaling {
-                    psd.add_schur(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                    if !owner.is_empty()
+                        && serial
+                        && index + 1 < count
+                        && source(index + 1) == source(index)
+                    {
+                        // Consecutive identical terms can be replayed directly
+                        // even when the serial assembler has no block buffers.
+                        next = index + 2;
+                        while next < count && source(next) == source(index) {
+                            next += 1;
+                        }
+                        psd.compute_schur(&self.A.nzval, |_, _, k, v| {
+                            for _ in index..next {
+                                schur.nzval[k] += v;
+                            }
+                        });
+                    } else {
+                        psd.add_schur(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                    }
                 }
             }
         }

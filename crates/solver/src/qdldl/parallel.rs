@@ -14,9 +14,8 @@
 //! * Leaf rows only read and write columns of their own group, so running
 //!   groups concurrently performs exactly the serial operations in serial
 //!   order within each group.
-//! * A trunk row's leaf-column work is split by group.  Contributions into
-//!   trunk positions and into `D[k]` are recorded with their path position
-//!   and replayed in the exact serial path order.
+//! * Each group computes its coefficients for all dependent rows together.
+//!   A trunk row replays leaf products and pivot corrections in serial order.
 //! * The triangular solves use the same split; trunk-position contributions
 //!   of the forward solve are replayed in global column order.
 //!
@@ -24,8 +23,8 @@
 //! ordering that interleaves subtrees) the plan is rejected and the serial
 //! kernels run instead.
 
-use super::{QDLDLError, QDLDL_UNKNOWN, QDLDL_UNUSED, QDLDL_USED};
-use crate::algebra::FloatT;
+use super::{recorded_columns, sweep_columns, QDLDLError, QDLDLWorkspace, QDLDL_UNKNOWN};
+use crate::algebra::{CscMatrix, FloatT};
 use rayon::prelude::*;
 use std::iter::zip;
 
@@ -73,69 +72,84 @@ impl<T: FloatT> ColStore<T> {
 #[derive(Debug)]
 struct GroupWs<T> {
     y_vals: Vec<T>,
-    y_markers: Vec<bool>,
-    y_idx: Vec<usize>,
-    elim: Vec<usize>,
     d: Vec<T>,
     dinv: Vec<T>,
     pos_count: usize,
     reg_count: usize,
     err: bool,
-    /// (path sequence, column) pairs for the current trunk row.
-    row_cols: Vec<(u32, usize)>,
-    /// Trunk-position contributions as (path sequence, trunk rank, value),
-    /// in the order the segment consumed its columns.
-    trunk_delta: Vec<(u32, u32, T)>,
-    /// (path sequence, `y_c * Lx_tmp`) contributions to `D[k]`.
-    d_delta: Vec<(u32, T)>,
-    /// Forward-solve scratch and its trunk-position contributions as
-    /// (column, trunk rank, value).
-    xbuf: Vec<T>,
-    solve_delta: Vec<(u32, u32, T)>,
+    /// End offsets of each leaf column in the packed leaf-to-trunk block.
+    border_ptr: Vec<usize>,
+    /// Pre-division coefficients during factorization, products during forward solve.
+    border_values: Vec<T>,
+    /// (Trunk row, end in border_cols), in the factor's row order.
+    border_rows: Vec<(usize, usize)>,
+    /// (Local leaf column, input value offset or usize::MAX for fill).
+    border_cols: Vec<(usize, usize)>,
 }
 
 impl<T: FloatT> GroupWs<T> {
-    fn new(size: usize) -> Self {
+    fn new(cols: &[usize], lp: &[usize], li: &[usize], group_of: &[usize]) -> Self {
+        let size = cols.len();
+        let mut border_ptr = Vec::with_capacity(size + 1);
+        border_ptr.push(0);
+        let mut edges = 0;
+        for &c in cols {
+            let rows = &li[lp[c]..lp[c + 1]];
+            // Nonzeros of L(:,c) follow c's ancestors. Once the trunk is
+            // reached all remaining entries in the column are trunk rows.
+            edges += rows.len() - rows.partition_point(|&k| group_of[k] != NO_GROUP);
+            border_ptr.push(edges);
+        }
         Self {
             y_vals: vec![T::zero(); size],
-            y_markers: vec![false; size],
-            y_idx: vec![0; size],
-            elim: vec![0; size],
             d: vec![T::zero(); size],
             dinv: vec![T::zero(); size],
             pos_count: 0,
             reg_count: 0,
             err: false,
-            row_cols: Vec::new(),
-            trunk_delta: Vec::new(),
-            d_delta: Vec::new(),
-            xbuf: vec![T::zero(); size],
-            solve_delta: Vec::new(),
+            border_ptr,
+            border_values: vec![T::zero(); edges],
+            border_rows: Vec::new(),
+            border_cols: Vec::with_capacity(edges),
         }
     }
-}
 
-/// Mutable references to `v[i]` for the sorted, distinct indices `ids`.
-fn pick_mut<'a, A>(mut v: &'a mut [A], ids: &[usize]) -> Vec<&'a mut A> {
-    let mut out = Vec::with_capacity(ids.len());
-    let mut base = 0;
-    for &i in ids {
-        let (_, tail) = std::mem::take(&mut v).split_at_mut(i - base);
-        let (x, rest) = tail.split_first_mut().unwrap();
-        out.push(x);
-        v = rest;
-        base = i + 1;
+    fn border(&self, r: usize) -> std::ops::Range<usize> {
+        self.border_ptr[r]..self.border_ptr[r + 1]
     }
-    out
-}
 
-/// Trunk-side scratch shared by the serial parts of a parallel factorisation.
-#[derive(Debug)]
-struct TrunkWs<T> {
-    y_vals: Vec<T>,
-    y_markers: Vec<bool>,
-    y_idx: Vec<usize>,
-    elim: Vec<usize>,
+    /// All RHS rows depend only on this group's leaf factor. Preserve each
+    /// row's elimination order and keep y before multiplication by the inverse pivot.
+    fn factor_border(&mut self, ax: &[T], rank_of: &[usize], store: &mut ColStore<T>) {
+        let mut begin = 0;
+        for &(k, end) in &self.border_rows {
+            let cols = &self.border_cols[begin..end];
+            for &(r, source) in cols {
+                if source != usize::MAX {
+                    self.y_vals[r] = ax[source];
+                }
+            }
+            for &(r, _) in cols {
+                let border = self.border(r);
+                let first = store.lp[r + 1] - border.len();
+                let pos = store.next[r];
+                let y = self.y_vals[r];
+                for p in store.lp[r]..first {
+                    self.y_vals[rank_of[store.li[p]]] -= store.lx[p] * y;
+                }
+                self.border_values[border.start + (pos - first)] = y;
+                store.lx[pos] = y * self.dinv[r];
+                store.li[pos] = k;
+                store.next[r] += 1;
+                self.y_vals[r] = T::zero();
+            }
+            begin = end;
+        }
+        // Replay starts at the first trunk coefficient in every leaf column.
+        for (r, next) in store.next.iter_mut().enumerate() {
+            *next = store.lp[r + 1] - self.border(r).len();
+        }
+    }
 }
 
 /// Elimination-tree schedule for a pool-based factorisation/solve.
@@ -149,26 +163,14 @@ pub(super) struct ParallelPlan<T> {
     rank_of: Vec<usize>,
     /// Trunk columns in ascending order.
     trunk: Vec<usize>,
-    /// Position of a trunk column within `trunk`, `usize::MAX` otherwise.
-    trunk_rank: Vec<usize>,
     /// Column storage for each leaf group.
     stores: Vec<ColStore<T>>,
     /// Column storage for the trunk columns.
     trunk_store: ColStore<T>,
     /// Per-group scratch.
     ws: Vec<GroupWs<T>>,
-    /// Trunk scratch.
-    tws: TrunkWs<T>,
-    /// Per-path-position leaf contributions `(trunk row, delta)` used by the
-    /// ordered trunk replay in [`ParallelPlan::trunk_row`].
-    pos_delta: Vec<Vec<(u32, T)>>,
-    /// Per-path-position `D[k]` contributions from leaf columns.
-    pos_d: Vec<T>,
-    /// Per-column forward-solve contributions `(trunk row, delta)` for the
-    /// ordered replay in [`ParallelPlan::solve`].
-    solve_pos: Vec<Vec<(u32, T)>>,
-    /// Groups on the current trunk row's path, ascending.
-    touched: Vec<usize>,
+    /// Values scattered into trunk rows during refactorization.
+    trunk_y: Vec<T>,
 }
 
 const NO_GROUP: usize = usize::MAX;
@@ -179,13 +181,13 @@ impl<T: FloatT> ParallelPlan<T> {
     /// scheme or `threads` would not repay it; the caller then keeps using
     /// the serial kernels.
     pub(super) fn build(
-        n: usize,
-        etree: &[usize],
-        lnz: &[usize],
-        lp: &[usize],
-        li: &[usize],
+        symbolic: &QDLDLWorkspace<T>,
+        factor: &CscMatrix<T>,
         threads: usize,
     ) -> Option<Self> {
+        let n = factor.n;
+        let (etree, lnz) = (&symbolic.etree, &symbolic.Lnz);
+        let (lp, li) = (&factor.colptr, &factor.rowval);
         if n == 0 {
             return None;
         }
@@ -234,25 +236,19 @@ impl<T: FloatT> ParallelPlan<T> {
             }
         }
 
-        // Parallelising a single group buys nothing.  Group scratch is sized
-        // to the group and a trunk row visits only the groups on its path, so
-        // the partition's granularity costs no more than O(n).
+        // Distinct leaf groups can run concurrently.
         if groups.len() < 2 {
             return None;
         }
 
         let trunk: Vec<usize> = (0..n).filter(|&k| is_trunk[k]).collect();
-        let mut trunk_rank = vec![NO_GROUP; n];
-        for (r, &c) in trunk.iter().enumerate() {
-            trunk_rank[c] = r;
-        }
 
         // Validate the disjointness invariant on the symbolic L pattern:
         // leaf columns may only be written by rows of their own group or by
         // trunk rows; trunk columns only by trunk rows. Meanwhile estimate
         // the work: a column with l entries costs ~l² (the j-th row using it
         // updates its j earlier entries). Trunk columns, and a leaf column's
-        // updates of trunk rows (recorded per group, replayed in order), are
+        // updates of trunk rows (replayed in order), are
         // serial; the rest runs per group.
         let mut serial = 0f64;
         let mut work = vec![0f64; groups.len()];
@@ -277,10 +273,7 @@ impl<T: FloatT> ParallelPlan<T> {
                 work[*g] += l * l - b * b;
             }
         }
-        // The plan copies L and pays a pool dispatch per trunk row: keep it
-        // only when the pool can at least halve the factor (a 1880-row trunk
-        // of 1920 ran 7x slower on 4 threads; Hubbard thermal cubic3, whose
-        // 1305-row group dominates, ran 1.17x faster on 16 for 2.6 GB more).
+        // Auto mode weighs the serial trunk replay and the slowest leaf group.
         let (max, sum) = work
             .iter()
             .fold((0f64, 0f64), |(m, s), &w| (m.max(w), s + w));
@@ -311,28 +304,42 @@ impl<T: FloatT> ParallelPlan<T> {
         }
         let trunk_store = ColStore::new(trunk.clone(), lnz);
 
-        let ws = groups.iter().map(|g| GroupWs::new(g.len())).collect();
-        let tws = TrunkWs {
-            y_vals: vec![T::zero(); n],
-            y_markers: vec![false; n],
-            y_idx: vec![0; n],
-            elim: vec![0; n],
-        };
+        let mut ws: Vec<_> = groups
+            .iter()
+            .map(|g| GroupWs::new(g, lp, li, &group_of))
+            .collect();
+        let mut source = vec![usize::MAX; n];
+        let a = &symbolic.triuA;
+        for &k in &trunk {
+            // A junction has children and therefore cannot be column zero.
+            for p in a.colptr[k]..a.colptr[k + 1] {
+                source[a.rowval[p]] = p;
+            }
+            let words = &symbolic.row_cols[symbolic.row_ptr[k - 1]..symbolic.row_ptr[k]];
+            for (c, _) in recorded_columns(words, n) {
+                let g = group_of[c];
+                if g != NO_GROUP {
+                    let w = &mut ws[g];
+                    w.border_cols
+                        .push((rank_of[c], std::mem::replace(&mut source[c], usize::MAX)));
+                    let end = w.border_cols.len();
+                    match w.border_rows.last_mut() {
+                        Some((row, last)) if *row == k => *last = end,
+                        _ => w.border_rows.push((k, end)),
+                    }
+                }
+            }
+        }
 
         Some(Self {
             groups,
             group_of,
             rank_of,
             trunk,
-            trunk_rank,
             stores,
             trunk_store,
             ws,
-            tws,
-            pos_delta: Vec::new(),
-            pos_d: Vec::new(),
-            solve_pos: Vec::new(),
-            touched: Vec::new(),
+            trunk_y: vec![T::zero(); n],
         })
     }
 
@@ -360,7 +367,8 @@ impl<T: FloatT> ParallelPlan<T> {
         d: &mut [T],
         dinv: &mut [T],
         lnz: &[usize],
-        etree: &[usize],
+        row_ptr: &[usize],
+        row_cols: &[u32],
         dsigns: &[i8],
         regularize_enable: bool,
         regularize_eps: T,
@@ -379,19 +387,13 @@ impl<T: FloatT> ParallelPlan<T> {
         }
         self.trunk_store.reset();
         d.fill(T::zero());
-        // Trunk rows clear the buffers of the groups they touch; a failed
-        // factorization may leave some behind.
         for w in &mut self.ws {
-            w.y_vals.fill(T::zero());
-            w.y_markers.fill(QDLDL_UNUSED);
+            w.y_vals[..w.d.len()].fill(T::zero());
             w.d.fill(T::zero());
             w.dinv.fill(T::zero());
             w.pos_count = 0;
             w.reg_count = 0;
             w.err = false;
-            w.row_cols.clear();
-            w.trunk_delta.clear();
-            w.d_delta.clear();
         }
         *regularize_count = 0;
 
@@ -418,6 +420,7 @@ impl<T: FloatT> ParallelPlan<T> {
         }
 
         let params = (dsigns, regularize_enable, regularize_eps, regularize_delta);
+        let path = |k: usize| recorded_columns(&row_cols[row_ptr[k - 1]..row_ptr[k]], lnz.len());
 
         // Phase A: leaf groups are independent; each runs the serial row
         // loop restricted to its own columns on private storage.
@@ -433,11 +436,12 @@ impl<T: FloatT> ParallelPlan<T> {
                         if k == 0 {
                             continue; // handled by the preamble
                         }
-                        leaf_row(k, ap, ai, ax, etree, group_of, w, store, rank_of, params);
+                        leaf_row(k, ap, ai, ax, path(k), group_of, w, store, rank_of, params);
                         if w.err {
-                            break;
+                            return;
                         }
                     }
+                    w.factor_border(ax, rank_of, store);
                 })
         });
         for (cols, w) in self.groups.iter().zip(self.ws.iter()) {
@@ -454,25 +458,11 @@ impl<T: FloatT> ParallelPlan<T> {
             return Err(QDLDLError::ZeroPivot);
         }
 
-        // Phase B: trunk rows.  Leaf-column work is distributed back to the
-        // owning groups; trunk columns are processed serially.
+        // All leaf-to-trunk coefficients are ready. Only the dependent
+        // trunk pivots remain, with leaf updates replayed in original order.
         for t in 0..self.trunk.len() {
             let k = self.trunk[t];
-            if k == 0 {
-                continue; // handled by the preamble
-            }
-            self.trunk_row(
-                k,
-                ap,
-                ai,
-                ax,
-                etree,
-                pool,
-                d,
-                dinv,
-                params,
-                regularize_count,
-            );
+            self.trunk_row(k, ap, ai, ax, path(k), d, dinv, params, regularize_count);
             if d[k].is_zero() {
                 return Err(QDLDLError::ZeroPivot);
             }
@@ -500,10 +490,7 @@ impl<T: FloatT> ParallelPlan<T> {
         Ok(pos_count)
     }
 
-    /// Process one trunk row: build its elimination path serially (matching
-    /// the serial marker order exactly), run the leaf columns per group on
-    /// the pool, replay trunk-position and D contributions in path order,
-    /// then finish the trunk columns serially.
+    /// Replay the leaf and trunk columns in the original row order.
     #[allow(clippy::too_many_arguments)]
     fn trunk_row(
         &mut self,
@@ -511,8 +498,7 @@ impl<T: FloatT> ParallelPlan<T> {
         ap: &[usize],
         ai: &[usize],
         ax: &[T],
-        etree: &[usize],
-        pool: &rayon::ThreadPool,
+        mut path: impl Iterator<Item = (usize, usize)>,
         d: &mut [T],
         dinv: &[T],
         params: (&[i8], bool, T, T),
@@ -520,151 +506,53 @@ impl<T: FloatT> ParallelPlan<T> {
     ) {
         let (dsigns, regularize_enable, regularize_eps, regularize_delta) = params;
 
-        // Seed y values into the owning workspace and build the shared
-        // elimination path; identical order to the serial row loop.
-        let mut nnz_y = 0;
         let mut dk = T::zero();
-        {
-            let tws = &mut self.tws;
-            for i in ap[k]..ap[k + 1] {
-                let bidx = ai[i];
-                if bidx == k {
-                    dk = ax[i];
-                    continue;
-                }
-                if self.group_of[bidx] == NO_GROUP {
-                    tws.y_vals[bidx] = ax[i];
-                } else {
-                    self.ws[self.group_of[bidx]].y_vals[self.rank_of[bidx]] = ax[i];
-                }
-                if tws.y_markers[bidx] == QDLDL_UNUSED {
-                    tws.y_markers[bidx] = QDLDL_USED;
-                    tws.elim[0] = bidx;
-                    let mut nnz_e = 1;
-                    let mut next_idx = etree[bidx];
-                    while next_idx != QDLDL_UNKNOWN && next_idx < k {
-                        if tws.y_markers[next_idx] == QDLDL_USED {
-                            break;
-                        }
-                        tws.y_markers[next_idx] = QDLDL_USED;
-                        tws.elim[nnz_e] = next_idx;
-                        next_idx = etree[next_idx];
-                        nnz_e += 1;
-                    }
-                    while nnz_e != 0 {
-                        nnz_e -= 1;
-                        tws.y_idx[nnz_y] = tws.elim[nnz_e];
-                        nnz_y += 1;
-                    }
-                }
-            }
-            // Markers are only needed for the path build; the serial code
-            // clears them as columns are consumed.
-            for &c in tws.y_idx.iter().take(nnz_y) {
-                tws.y_markers[c] = QDLDL_UNUSED;
+        for i in ap[k]..ap[k + 1] {
+            let col = ai[i];
+            if col == k {
+                dk = ax[i];
+            } else if self.group_of[col] == NO_GROUP {
+                self.trunk_y[col] = ax[i];
             }
         }
 
-        // Partition the path (processing order = reverse y_idx) into
-        // per-group leaf lists, tagging each column with its sequence
-        // position for the ordered replay.  Trunk columns are eliminated
-        // inline during the replay itself.  Only the groups on the path take
-        // part; their buffers are cleared again once the row is replayed, so
-        // no stale sequence tag survives into a later row.
-        let mut seq = 0u32;
-        for &c in self.tws.y_idx[..nnz_y].iter().rev() {
-            let g = self.group_of[c];
-            if g != NO_GROUP {
-                if self.ws[g].row_cols.is_empty() {
-                    self.touched.push(g);
+        while let Some((cidx, run)) = path.next() {
+            let g = self.group_of[cidx];
+            let r = self.rank_of[cidx];
+            if g == NO_GROUP {
+                // Each next column in the run is the previous column's
+                // parent, so a run starting on the trunk stays on the trunk.
+                debug_assert!((cidx..cidx + run).all(|c| self.group_of[c] == NO_GROUP));
+                for _ in 1..run {
+                    path.next();
                 }
-                self.ws[g].row_cols.push((seq, c));
-            }
-            seq += 1;
-        }
-        self.touched.sort_unstable();
-
-        // Parallel leaf segments.  Group workspaces own their leaf columns,
-        // so no writes are shared; trunk-position and D contributions are
-        // recorded with their sequence tags.
-        let trunk_rank = &self.trunk_rank;
-        let rank_of = &self.rank_of;
-        let ws = pick_mut(&mut self.ws, &self.touched);
-        let stores = pick_mut(&mut self.stores, &self.touched);
-        pool.install(|| {
-            ws.into_par_iter()
-                .zip(stores.into_par_iter())
-                .for_each(|(w, store)| {
-                    for &(s, cidx) in &w.row_cols {
-                        let r = rank_of[cidx];
-                        let tmp = store.next[r];
-                        let y_c = w.y_vals[r];
-                        for idx in store.lp[r]..tmp {
-                            let lxj = store.lx[idx];
-                            let lij = store.li[idx];
-                            if trunk_rank[lij] == NO_GROUP {
-                                w.y_vals[rank_of[lij]] -= lxj * y_c;
-                            } else {
-                                w.trunk_delta.push((s, trunk_rank[lij] as u32, lxj * y_c));
-                            }
-                        }
-                        let ltmp = y_c * dinv[cidx];
-                        store.lx[tmp] = ltmp;
-                        store.li[tmp] = k;
-                        store.next[r] += 1;
-                        w.d_delta.push((s, y_c * ltmp));
-                        w.y_vals[r] = T::zero();
-                    }
-                });
-        });
-
-        // Merge leaf contributions into per-position lists, then replay the
-        // path in exact serial order: at each position a leaf column's
-        // recorded trunk-row and D contributions are applied, and a trunk
-        // column is eliminated inline.  This keeps every shared-state update
-        // in the serial sequence even when leaf and trunk columns interleave
-        // inside a row's path.
-        self.pos_delta.clear();
-        self.pos_delta.resize_with(nnz_y, Vec::new);
-        self.pos_d.clear();
-        self.pos_d.resize(nnz_y, T::zero());
-        // A position's contributions come from one column and hit distinct
-        // trunk rows, so their order within the position does not matter.
-        for &g in &self.touched {
-            let w = &mut self.ws[g];
-            for &(s, rank, d) in &w.trunk_delta {
-                self.pos_delta[s as usize].push((self.trunk[rank as usize] as u32, d));
-            }
-            for &(s, d) in &w.d_delta {
-                self.pos_d[s as usize] = d;
-            }
-            w.row_cols.clear();
-            w.trunk_delta.clear();
-            w.d_delta.clear();
-        }
-        self.touched.clear();
-        for e in 0..nnz_y {
-            let cidx = self.tws.y_idx[nnz_y - 1 - e];
-            for &(row, delta) in &self.pos_delta[e] {
-                self.tws.y_vals[row as usize] -= delta;
-            }
-            if self.trunk_rank[cidx] != NO_GROUP {
-                let r = self.rank_of[cidx];
-                let tmp = self.trunk_store.next[r];
-                let y_c = self.tws.y_vals[cidx];
-                for idx in self.trunk_store.lp[r]..tmp {
-                    let lxj = self.trunk_store.lx[idx];
-                    let lij = self.trunk_store.li[idx];
-                    self.tws.y_vals[lij] -= lxj * y_c;
+                let store = &mut self.trunk_store;
+                for &slot in &store.next[r..r + run] {
+                    store.li[slot] = k;
                 }
-                let ltmp = y_c * dinv[cidx];
-                self.trunk_store.lx[tmp] = ltmp;
-                self.trunk_store.li[tmp] = k;
-                self.trunk_store.next[r] += 1;
-                dk -= y_c * ltmp;
-                self.tws.y_vals[cidx] = T::zero();
+                sweep_columns(
+                    run,
+                    cidx,
+                    &mut self.trunk_y,
+                    &store.lp[r..],
+                    &store.li,
+                    &mut store.lx,
+                    &mut store.next[r..],
+                    dinv,
+                    &mut dk,
+                );
             } else {
-                dk -= self.pos_d[e];
+                let w = &self.ws[g];
+                let store = &mut self.stores[g];
+                let border = w.border(r);
+                let first = store.lp[r + 1] - border.len();
+                let pos = store.next[r];
+                let y = w.border_values[border.start + (pos - first)];
+                for p in first..pos {
+                    self.trunk_y[store.li[p]] -= store.lx[p] * y;
+                }
+                dk -= y * store.lx[pos];
+                store.next[r] += 1;
             }
         }
 
@@ -678,8 +566,8 @@ impl<T: FloatT> ParallelPlan<T> {
         }
     }
 
-    /// Parallel `x = L⁻ᵀ D⁻¹ L⁻¹ x` on the assembled global factor.
-    pub(super) fn solve(
+    /// Parallel `x = L⁻ᵀ D⁻¹ L⁻¹ x` for K row-interleaved right-hand sides.
+    pub(super) fn solve<const K: usize>(
         &mut self,
         pool: &rayon::ThreadPool,
         lp: &[usize],
@@ -691,60 +579,65 @@ impl<T: FloatT> ParallelPlan<T> {
         // Forward solve (L+I)x = b.  Leaf columns scatter into their own
         // group and into trunk positions; the latter are replayed in global
         // column order afterwards.
-        let (trunk_rank, rank_of) = (&self.trunk_rank, &self.rank_of);
+        let (group_of, rank_of) = (&self.group_of, &self.rank_of);
         let xr: &[T] = x;
         pool.install(|| {
             self.ws
                 .par_iter_mut()
                 .zip(self.groups.par_iter())
                 .for_each(|(w, cols)| {
-                    w.solve_delta.clear();
-                    for (b, &c) in w.xbuf.iter_mut().zip(cols) {
-                        *b = xr[c];
+                    if K > 1 && w.y_vals.len() < K * cols.len() {
+                        w.y_vals.resize(K * cols.len(), T::zero());
+                        w.border_values
+                            .resize(K * w.border_ptr[cols.len()], T::zero());
+                    }
+                    for (b, &c) in w.y_vals.chunks_exact_mut(K).zip(cols) {
+                        b.copy_from_slice(rhs_row::<T, K>(xr, c));
                     }
                     for (r, &i) in cols.iter().enumerate() {
-                        let xi = w.xbuf[r];
-                        for idx in lp[i]..lp[i + 1] {
-                            let lxj = lx[idx];
-                            let lij = li[idx];
-                            if trunk_rank[lij] == NO_GROUP {
-                                w.xbuf[rank_of[lij]] -= lxj * xi;
-                            } else {
-                                w.solve_delta
-                                    .push((i as u32, trunk_rank[lij] as u32, lxj * xi));
+                        let xi = *rhs_row::<T, K>(&w.y_vals, r);
+                        let border = w.border(r);
+                        let first = lp[i + 1] - border.len();
+                        for p in lp[i]..first {
+                            let y = rhs_row_mut::<T, K>(&mut w.y_vals, rank_of[li[p]]);
+                            for c in 0..K {
+                                y[c] -= lx[p] * xi[c];
+                            }
+                        }
+                        for (delta, &l) in w.border_values[K * border.start..K * border.end]
+                            .chunks_exact_mut(K)
+                            .zip(&lx[first..lp[i + 1]])
+                        {
+                            for c in 0..K {
+                                delta[c] = l * xi[c];
                             }
                         }
                     }
                 });
         });
-        for (w, cols) in self.ws.iter().zip(&self.groups) {
-            for (b, &i) in w.xbuf.iter().zip(cols) {
-                x[i] = *b;
-            }
-        }
-        // Merge leaf contributions into per-column lists, then replay all
-        // columns in exact serial order: at column `i` a leaf column's
-        // recorded trunk-row contributions are applied and a trunk column
-        // scatters inline — the same shared-state order as `_lsolve` even
-        // when leaf and trunk columns interleave.  A column's contributions
-        // hit distinct trunk rows, so their order within it does not matter.
-        let n = self.trunk_rank.len();
-        self.solve_pos.clear();
-        self.solve_pos.resize_with(n, Vec::new);
-        for w in self.ws.iter() {
-            for &(c, rank, d) in &w.solve_delta {
-                self.solve_pos[c as usize].push((self.trunk[rank as usize] as u32, d));
-            }
-        }
-        for i in 0..n {
-            if self.trunk_rank[i] != NO_GROUP {
-                let xi = x[i];
+        // Trunk columns have only trunk rows. Leaf values can stay with their group
+        // until back substitution; replay their updates in global column order.
+        for (i, &g) in self.group_of.iter().enumerate() {
+            if g == NO_GROUP {
+                let xi = *rhs_row::<T, K>(x, i);
                 for idx in lp[i]..lp[i + 1] {
-                    x[li[idx]] -= lx[idx] * xi;
+                    let y = rhs_row_mut::<T, K>(x, li[idx]);
+                    for c in 0..K {
+                        y[c] -= lx[idx] * xi[c];
+                    }
                 }
             } else {
-                for &(row, delta) in &self.solve_pos[i] {
-                    x[row as usize] -= delta;
+                let w = &self.ws[g];
+                let border = w.border(rank_of[i]);
+                let end = lp[i + 1];
+                for (&row, delta) in li[end - border.len()..end]
+                    .iter()
+                    .zip(w.border_values[K * border.start..K * border.end].chunks_exact(K))
+                {
+                    let y = rhs_row_mut::<T, K>(x, row);
+                    for c in 0..K {
+                        y[c] -= delta[c];
+                    }
                 }
             }
         }
@@ -752,13 +645,18 @@ impl<T: FloatT> ParallelPlan<T> {
         // Combined D⁻¹Lᵀ solve: trunk columns first (they only depend on
         // trunk values), then leaf groups in parallel.
         for &i in self.trunk.iter().rev() {
-            let mut s = T::zero();
+            let mut s = [T::zero(); K];
             for idx in lp[i]..lp[i + 1] {
-                s += lx[idx] * x[li[idx]];
+                let xj = rhs_row::<T, K>(x, li[idx]);
+                for c in 0..K {
+                    s[c] += lx[idx] * xj[c];
+                }
             }
-            let xi = &mut x[i];
-            *xi *= dinv[i];
-            *xi -= s;
+            let xi = rhs_row_mut::<T, K>(x, i);
+            for c in 0..K {
+                xi[c] *= dinv[i];
+                xi[c] -= s[c];
+            }
         }
         let xr: &[T] = x;
         pool.install(|| {
@@ -766,32 +664,43 @@ impl<T: FloatT> ParallelPlan<T> {
                 .par_iter_mut()
                 .zip(self.groups.par_iter())
                 .for_each(|(w, cols)| {
-                    for (b, &c) in w.xbuf.iter_mut().zip(cols) {
-                        *b = xr[c];
-                    }
                     for (r, &i) in cols.iter().enumerate().rev() {
-                        let mut s = T::zero();
+                        let mut s = [T::zero(); K];
                         for idx in lp[i]..lp[i + 1] {
                             let lij = li[idx];
-                            let xj = if trunk_rank[lij] == NO_GROUP {
-                                w.xbuf[rank_of[lij]]
+                            let xj = if group_of[lij] != NO_GROUP {
+                                rhs_row::<T, K>(&w.y_vals, rank_of[lij])
                             } else {
-                                xr[lij]
+                                rhs_row::<T, K>(xr, lij)
                             };
-                            s += lx[idx] * xj;
+                            for c in 0..K {
+                                s[c] += lx[idx] * xj[c];
+                            }
                         }
-                        let xi = &mut w.xbuf[r];
-                        *xi *= dinv[i];
-                        *xi -= s;
+                        let xi = rhs_row_mut::<T, K>(&mut w.y_vals, r);
+                        for c in 0..K {
+                            xi[c] *= dinv[i];
+                            xi[c] -= s[c];
+                        }
                     }
                 });
         });
         for (w, cols) in self.ws.iter().zip(&self.groups) {
-            for (b, &i) in w.xbuf.iter().zip(cols) {
-                x[i] = *b;
+            for (b, &i) in w.y_vals.chunks_exact(K).zip(cols) {
+                rhs_row_mut::<T, K>(x, i).copy_from_slice(b);
             }
         }
     }
+}
+
+#[inline]
+fn rhs_row<T, const K: usize>(x: &[T], i: usize) -> &[T; K] {
+    x[K * i..].first_chunk().unwrap()
+}
+
+#[inline]
+fn rhs_row_mut<T, const K: usize>(x: &mut [T], i: usize) -> &mut [T; K] {
+    x[K * i..].first_chunk_mut().unwrap()
 }
 
 /// The leaf-row elimination for one group, identical in order and arithmetic
@@ -802,7 +711,7 @@ fn leaf_row<T: FloatT>(
     ap: &[usize],
     ai: &[usize],
     ax: &[T],
-    etree: &[usize],
+    path: impl Iterator<Item = (usize, usize)>,
     group_of: &[usize],
     ws: &mut GroupWs<T>,
     store: &mut ColStore<T>,
@@ -811,13 +720,9 @@ fn leaf_row<T: FloatT>(
 ) {
     let (dsigns, regularize_enable, regularize_eps, regularize_delta) = params;
     let y_vals = &mut ws.y_vals;
-    let y_markers = &mut ws.y_markers;
-    let y_idx = &mut ws.y_idx;
-    let elim = &mut ws.elim;
 
     // Every column on the path lies below `k` in its leaf subtree.
     let rk = rank_of[k];
-    let mut nnz_y = 0;
     for i in ap[k]..ap[k + 1] {
         let bidx = ai[i];
         if bidx == k {
@@ -826,30 +731,9 @@ fn leaf_row<T: FloatT>(
         }
         debug_assert_eq!(group_of[bidx], group_of[k]);
         y_vals[rank_of[bidx]] = ax[i];
-        if y_markers[rank_of[bidx]] == QDLDL_UNUSED {
-            y_markers[rank_of[bidx]] = QDLDL_USED;
-            elim[0] = bidx;
-            let mut nnz_e = 1;
-            let mut next_idx = etree[bidx];
-            while next_idx != QDLDL_UNKNOWN && next_idx < k {
-                if y_markers[rank_of[next_idx]] == QDLDL_USED {
-                    break;
-                }
-                y_markers[rank_of[next_idx]] = QDLDL_USED;
-                elim[nnz_e] = next_idx;
-                next_idx = etree[next_idx];
-                nnz_e += 1;
-            }
-            while nnz_e != 0 {
-                nnz_e -= 1;
-                y_idx[nnz_y] = elim[nnz_e];
-                nnz_y += 1;
-            }
-        }
     }
 
-    for i in (0..nnz_y).rev() {
-        let cidx = y_idx[i];
+    for (cidx, _) in path {
         debug_assert_eq!(group_of[cidx], group_of[k]);
         let r = rank_of[cidx];
         let tmp = store.next[r];
@@ -866,7 +750,6 @@ fn leaf_row<T: FloatT>(
         store.next[r] += 1;
         ws.d[rk] -= y_c * ltmp;
         y_vals[r] = T::zero();
-        y_markers[r] = QDLDL_UNUSED;
     }
 
     if regularize_enable {
@@ -962,12 +845,28 @@ mod tests {
         // serial factorisation (no pool)
         let mut serial = QDLDLFactorisation::new(&a, Some(opts.clone())).unwrap();
         serial.refactor().unwrap();
-        assert!(serial.plan.is_none() || true); // plan may exist; pool is what gates
+        assert_eq!(serial.threads(), 1);
 
         // parallel factorisation
         let mut par = QDLDLFactorisation::new(&a, Some(opts)).unwrap();
         par.set_pool(Some(pool(4)));
         assert!(par.threads() > 1);
+        // A pool attached to an existing factor may solve before its first
+        // parallel refactor. Both operations reuse the same border storage.
+        let mut x = vec![1.; n];
+        let mut y = x.clone();
+        serial.solve(&mut x);
+        par.solve(&mut y);
+        assert_eq!(x, y);
+        // A pair and an odd tail reuse the scratch before the next refactor.
+        let rhs: Vec<_> = (0..3 * n).map(|i| ((11 * i) % 23) as f64 - 10.).collect();
+        let mut expected = rhs.clone();
+        for column in expected.chunks_exact_mut(n) {
+            serial.solve(column);
+        }
+        let mut actual = vec![0.; rhs.len()];
+        par.solve_many(&mut actual, &rhs, 3);
+        assert_eq!(actual, expected);
         par.refactor().unwrap();
 
         assert_factors_equal(&serial, &par);

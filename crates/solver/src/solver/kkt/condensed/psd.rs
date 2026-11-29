@@ -949,6 +949,7 @@ impl<T: FloatT> PsdBlock<T> {
             }
         ];
         let mut reads = 0u128;
+        let mut wide_prefix_reads = Vec::new();
         for column in columns.iter_mut().filter(|_| generic) {
             prefix_entries += column.entries.len() as u128;
             let rate: u128 = if T::precision_bits() <= 53 { 64 } else { 1 };
@@ -958,6 +959,7 @@ impl<T: FloatT> PsdBlock<T> {
                 4 * (n as u128).pow(3) + prefix_entries
             } else {
                 reads += newly_read(&mut read, column);
+                wide_prefix_reads.push(reads as usize);
                 wide_dense_work(n, column, reads, prefix_entries)
             };
             column.sparse = 8 * column.entries.len() as u128 * prefix_entries * rate <= dense;
@@ -1061,6 +1063,7 @@ impl<T: FloatT> PsdBlock<T> {
             dense_column_map,
             dense_vectors: Vec::new(),
             dense_row_first,
+            wide_prefix_reads,
             dense_row_offsets: Vec::new(),
             dense_acc: Vec::new(),
             coefficient_support,
@@ -1073,23 +1076,12 @@ impl<T: FloatT> PsdBlock<T> {
         let words = T::precision_bits().div_ceil(64) as u128;
         let mut prefix_entries = 0u128;
         let mut dense_work = 0u128;
-        let mut read = vec![
-            false;
-            if T::precision_bits() <= 53 {
-                0
-            } else {
-                self.svec_len()
-            }
-        ];
-        let mut reads = 0u128;
         let costs: Vec<_> = self
             .columns
             .iter()
-            .map(|column| {
+            .enumerate()
+            .map(|(b, column)| {
                 prefix_entries += column.entries.len() as u128;
-                if T::precision_bits() > 53 {
-                    reads += newly_read(&mut read, column);
-                }
                 if column.sparse {
                     8 * prefix_entries * column.entries.len() as u128 * words * words
                 } else {
@@ -1102,7 +1094,9 @@ impl<T: FloatT> PsdBlock<T> {
                     dense_work += if T::precision_bits() <= 53 {
                         2 * (n as u128).pow(3) + 2 * n as u128 * expanded + prefix_entries
                     } else {
-                        wide_dense_work(n, column, reads, prefix_entries)
+                        // A sampled block has no coefficient reads before its operator attaches.
+                        let reads = self.wide_prefix_reads.get(b).copied().unwrap_or(0);
+                        wide_dense_work(n, column, reads as u128, prefix_entries)
                     } * words
                         * words;
                     0
@@ -1514,7 +1508,11 @@ impl<T: FloatT> PsdBlock<T> {
             &self.axpy_plans[b],
             values,
         );
-        if T::residue_product_applies(n, n, r) {
+        // A residue product sets up the whole square. Price the competing
+        // exact dots by the packed outputs actually read by columns 0..=b,
+        // expressed as rows of the same width for the backend crossover.
+        let active_rows = self.wide_prefix_reads[b].div_ceil(n);
+        if T::residue_product_applies(active_rows, n, r) {
             panel.resize((n, r));
             rows.resize((r, n));
             for (t, &q) in c.support.iter().enumerate() {

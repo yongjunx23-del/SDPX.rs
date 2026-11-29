@@ -203,6 +203,17 @@ where
         &self.data.Rinv
     }
 
+    /// Copy the state written by a successful NT update. Step offsets and
+    /// cached search directions belong to the individual cone.
+    pub(super) fn copy_scaling_from(&mut self, other: &Self) {
+        let (dst, src) = (&mut self.data, &other.data);
+        dst.λ.copy_from_slice(&src.λ);
+        dst.Λisqrt.copy_from_slice(&src.Λisqrt);
+        dst.R.data_mut().copy_from_slice(src.R.data());
+        dst.Rinv.data_mut().copy_from_slice(src.Rinv.data());
+        dst.G.data_mut().copy_from_slice(src.G.data());
+    }
+
     /// Number of `T` values the scaling state exchange carries per cone:
     /// R and Rinv in full (n² each) plus λ. Λisqrt and G are derived from
     /// them locally on receipt, bitwise identical to the owner's values.

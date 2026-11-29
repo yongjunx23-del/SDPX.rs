@@ -1,5 +1,10 @@
 use super::{FloatT, ScalarMath};
 
+/// Exact equality for reusing numerical work, including the sign of zero.
+pub(crate) fn same_scalar<T: FloatT>(a: T, b: T) -> bool {
+    a == b && a.is_sign_negative() == b.is_sign_negative()
+}
+
 impl<T: FloatT> ScalarMath for T {
     fn clip(&self, min_thresh: Self, max_thresh: Self) -> Self {
         if *self < min_thresh {

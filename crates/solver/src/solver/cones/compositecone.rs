@@ -35,6 +35,8 @@ pub struct CompositeCone<T: FloatT = f64> {
     _is_symmetric: bool,
     threading: Option<ConeThreading>,
     sym_step_bounds: Vec<(T, T)>,
+    // A single comparison per PSD block with an earlier block of its order.
+    psd_predecessors: Vec<(usize, usize)>,
     // Measured per-cone scaling cost (ns), identical on every MPI rank; the
     // rank partition balances it once available.
     mpi_costs: Option<Vec<u64>>,
@@ -94,6 +96,17 @@ where
 
         let rng_cones = make_rng_cones(&cones);
         let rng_blocks = make_rng_blocks(&cones);
+        let mut previous = HashMap::new();
+        let mut psd_predecessors = Vec::new();
+        for (i, cone) in cones.iter().enumerate() {
+            if let SupportedCone::PSDTriangleCone(c) = cone {
+                if c.n != 0 {
+                    if let Some(j) = previous.insert(c.n, i) {
+                        psd_predecessors.push((i, j));
+                    }
+                }
+            }
+        }
 
         Self {
             local_only: false,
@@ -107,6 +120,7 @@ where
             _is_symmetric,
             threading: None,
             sym_step_bounds: Vec::new(),
+            psd_predecessors,
             mpi_costs: None,
         }
     }
@@ -1008,29 +1022,109 @@ where
         scaling_strategy: ScalingStrategy,
         tail: Vec<crate::algebra::Job<'_>>,
     ) -> bool {
-        let tail = crate::algebra::TailJobs::new(tail);
-        if self.mpi_world().is_none() {
-            if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-                let queued = threading.update_scaling(
-                    &mut self.cones,
-                    s,
-                    z,
-                    μ,
-                    scaling_strategy,
-                    Some(&tail),
-                );
-                if let Some(ok) = queued {
-                    let workers = threading.pool.current_num_threads();
-                    threading.pool.install(|| tail.finish(workers));
-                    return ok;
+        self.scale_with_tail(
+            s,
+            z,
+            μ,
+            scaling_strategy,
+            Some(crate::algebra::TailJobs::new(tail)),
+        )
+    }
+
+    fn scale_with_tail(
+        &mut self,
+        s: &[T],
+        z: &[T],
+        μ: T,
+        strategy: ScalingStrategy,
+        tail: Option<crate::algebra::TailJobs<'_>>,
+    ) -> bool {
+        let world = self.mpi_world();
+        let ranges = &self.rng_cones;
+        let mut copies = Vec::new();
+        if world.is_none() {
+            for &(i, j) in &self.psd_predecessors {
+                let equal = |v: &[T]| {
+                    v[ranges[i].clone()]
+                        .iter()
+                        .zip(&v[ranges[j].clone()])
+                        .all(|(&a, &b)| crate::algebra::same_scalar(a, b))
+                };
+                if equal(s) && equal(z) {
+                    copies.push((i, j));
                 }
             }
         }
-        match self.thread_pool() {
-            Some(pool) => pool.install(|| tail.finish(pool.current_num_threads())),
-            None => tail.finish(1),
+        let skip = |rows: &Range<usize>| {
+            !rows.is_empty()
+                && copies
+                    .binary_search_by_key(&rows.start, |&(i, _)| ranges[i].start)
+                    .is_ok()
+        };
+        let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1);
+        let queued = threading.filter(|_| world.is_none()).and_then(|t| {
+            t.update_scaling(&mut self.cones, s, z, μ, strategy, tail.as_ref(), skip)
+        });
+        if let Some(tail) = tail {
+            match self.thread_pool() {
+                Some(pool) => pool.install(|| tail.finish(pool.current_num_threads())),
+                None => tail.finish(1),
+            }
         }
-        self.update_scaling(s, z, μ, scaling_strategy)
+        if let Some(world) = world {
+            return self.update_scaling_sharded(world, s, z, μ, strategy);
+        }
+
+        let ok = if let Some(ok) = queued {
+            ok
+        } else if let Some(t) = threading {
+            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
+                (t.orthant_chunk, self.cones.as_mut_slice())
+            {
+                t.pool.install(|| cone.update_scaling_parallel(s, z, chunk));
+                true
+            } else {
+                t.pool.install(|| {
+                    cone_parallel::apply(
+                        &mut self.cones,
+                        &t.lanes,
+                        t.inner_parallel,
+                        t.paired,
+                        &t.lane_ways,
+                        (),
+                        &|cone, rows, ()| {
+                            if skip(&rows) {
+                                true
+                            } else if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
+                                (t.orthant_chunk, &mut *cone)
+                            {
+                                c.update_scaling_parallel(&s[rows.clone()], &z[rows], chunk);
+                                true
+                            } else {
+                                cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
+                            }
+                        },
+                    )
+                })
+            }
+        } else {
+            self.cones.iter_mut().zip(ranges).all(|(c, rows)| {
+                skip(rows) || c.update_scaling(&s[rows.clone()], &z[rows.clone()], μ, strategy)
+            })
+        };
+        if ok {
+            // Ascending order also resolves chains of three or more equal cones.
+            for (i, j) in copies {
+                let (before, after) = self.cones.split_at_mut(i);
+                let (SupportedCone::PSDTriangleCone(src), SupportedCone::PSDTriangleCone(dst)) =
+                    (&before[j], &mut after[0])
+                else {
+                    unreachable!()
+                };
+                dst.copy_scaling_from(src);
+            }
+        }
+        ok
     }
 
     fn update_scaling_sharded(
@@ -1607,54 +1701,7 @@ where
         μ: T,
         scaling_strategy: ScalingStrategy,
     ) -> bool {
-        if let Some(world) = self.mpi_world() {
-            return self.update_scaling_sharded(world, s, z, μ, scaling_strategy);
-        }
-        if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-            if let Some(ok) =
-                threading.update_scaling(&mut self.cones, s, z, μ, scaling_strategy, None)
-            {
-                return ok;
-            }
-            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-                (threading.orthant_chunk, self.cones.as_mut_slice())
-            {
-                threading.pool.install(|| {
-                    cone.update_scaling_parallel(s, z, chunk);
-                });
-                return true;
-            }
-            return threading.pool.install(|| {
-                cone_parallel::apply(
-                    &mut self.cones,
-                    &threading.lanes,
-                    threading.inner_parallel,
-                    threading.paired,
-                    &threading.lane_ways,
-                    (),
-                    &|cone, rows, ()| {
-                        if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
-                            (threading.orthant_chunk, &mut *cone)
-                        {
-                            c.update_scaling_parallel(&s[rows.clone()], &z[rows], chunk);
-                            true
-                        } else {
-                            cone.update_scaling(&s[rows.clone()], &z[rows], μ, scaling_strategy)
-                        }
-                    },
-                )
-            });
-        }
-        let mut is_scaling_success;
-        for (cone, rng) in zip(&mut self.cones, &self.rng_cones) {
-            let si = &s[rng.clone()];
-            let zi = &z[rng.clone()];
-            is_scaling_success = cone.update_scaling(si, zi, μ, scaling_strategy);
-            if !is_scaling_success {
-                return false;
-            }
-        }
-        true
+        self.scale_with_tail(s, z, μ, scaling_strategy, None)
     }
 
     fn Hs_is_diagonal(&self) -> bool {

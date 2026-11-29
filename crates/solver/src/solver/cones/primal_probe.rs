@@ -36,14 +36,14 @@ fn barrier<T: FloatT>(cone: &SupportedConeT<T>, s: &[T]) -> Option<(T, Vec<T>)> 
             -s.iter().fold(T::zero(), |v, x| v + x.ln())
         }
         SupportedConeT::OpRelEntropyConeT(n) => {
-            let o = Ore::new(n, s)?;
+            let (o, value) = Ore::with_value(n, s)?;
             o.gradient(&mut g);
-            o.barrier
+            value
         }
         SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
-            let o = Limit::new(n, m, s)?;
+            let (o, value) = Limit::with_value(n, m, s)?;
             o.gradient(&mut g);
-            o.barrier
+            value
         }
         _ => return None,
     };

@@ -125,10 +125,9 @@ where
     /// admits it and the pool repays it; the serial kernels run otherwise.
     pub fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
         if let Some(p) = pool.as_ref().filter(|_| self.plan.is_none()) {
-            let ws = &self.workspace;
             let n = self.D.len();
-            let (lp, li) = (&self.L.colptr, &self.L.rowval);
-            let plan = ParallelPlan::build(n, &ws.etree, &ws.Lnz, lp, li, p.current_num_threads());
+            let ws = &self.workspace;
+            let plan = ParallelPlan::build(ws, &self.L, p.current_num_threads());
             if crate::receipt::profile_requested() {
                 static DUMPED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -169,7 +168,7 @@ where
         //solve in place with tmp as permuted RHS
         match (self.plan.as_mut(), self.pool.as_ref()) {
             (Some(Some(plan)), Some(pool)) if plan.parallelisable() => {
-                plan.solve(
+                plan.solve::<1>(
                     pool.as_ref(),
                     &self.L.colptr,
                     &self.L.rowval,
@@ -194,20 +193,16 @@ where
         ipermute(b, tmp, &self.perm);
     }
 
-    /// Solves AX = B for `ncols` column-major right-hand sides. The serial
-    /// kernels sweep the factor once per pair of row-interleaved columns,
-    /// each column seeing exactly the operations of [`Self::solve`]; the
-    /// elimination-tree plan solves column by column.
+    /// Solves AX = B for column-major right-hand sides. A pair shares the
+    /// factor traversal with the same operation order as [`Self::solve`].
     pub fn solve_many(&mut self, x: &mut [T], b: &[T], ncols: usize) {
         assert!(!self.is_symbolic);
         let n = self.D.len();
         assert_eq!(b.len(), n * ncols);
         assert_eq!(x.len(), b.len());
-        let parallel =
-            matches!((&self.plan, &self.pool), (Some(Some(p)), Some(_)) if p.parallelisable());
         let mut c = 0;
         while c < ncols {
-            let k = if parallel || c + 1 == ncols { 1 } else { 2 };
+            let k = (ncols - c).min(2);
             let (x, b) = (&mut x[c * n..(c + k) * n], &b[c * n..(c + k) * n]);
             if k == 1 {
                 x.copy_from_slice(b);
@@ -229,7 +224,12 @@ where
             }
         }
         let (L, runs) = (&self.L, &self.workspace.runs);
-        _solve_rows::<T, K>(&L.colptr, &L.rowval, &L.nzval, &self.Dinv, runs, w);
+        match (&mut self.plan, &self.pool) {
+            (Some(Some(plan)), Some(pool)) if plan.parallelisable() => {
+                plan.solve::<K>(pool, &L.colptr, &L.rowval, &L.nzval, &self.Dinv, w);
+            }
+            _ => _solve_rows::<T, K>(&L.colptr, &L.rowval, &L.nzval, &self.Dinv, runs, w),
+        }
         for (i, &p) in self.perm.iter().enumerate() {
             for c in 0..K {
                 x[c * n + p] = w[K * i + c];
@@ -288,7 +288,8 @@ where
                     &mut self.D,
                     &mut self.Dinv,
                     &ws.Lnz,
-                    &ws.etree,
+                    &ws.row_ptr,
+                    &ws.row_cols,
                     &ws.Dsigns,
                     ws.regularize_enable,
                     ws.regularize_eps,
@@ -567,6 +568,22 @@ const QDLDL_UNKNOWN: usize = usize::MAX;
 const RUN_SHIFT: u32 = 29;
 const COLUMN: u32 = (1 << RUN_SHIFT) - 1;
 const MAX_RUN: usize = 8;
+const PACKED_COLUMNS: usize = COLUMN as usize + 1;
+
+// Ordinary rows store one word per column, with the supernode length on its
+// first column. Larger dimensions use two words per index and scalar runs.
+fn recorded_columns(words: &[u32], n: usize) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+    let mut words = words.iter().copied();
+    std::iter::from_fn(move || {
+        let low = words.next()?;
+        Some(if n <= PACKED_COLUMNS {
+            ((low & COLUMN) as usize, (low >> RUN_SHIFT) as usize + 1)
+        } else {
+            let high = u64::from(words.next().unwrap());
+            (((high << 32) | u64::from(low)) as usize, 1)
+        })
+    })
+}
 
 // The fundamental supernode runs of L (column c's parent is c + 1 and it has
 // one more entry), split into runs of at most `MAX_RUN` columns and encoded
@@ -575,7 +592,7 @@ fn supernode_runs(etree: &[usize], Lnz: &[usize]) -> Vec<u32> {
     let link = |c: usize| etree[c] == c + 1 && Lnz[c] == Lnz[c + 1] + 1;
     let mut runs = Vec::new();
     let mut i = 0;
-    while i < etree.len() {
+    while i < etree.len().min(PACKED_COLUMNS) {
         let mut r = 1;
         while r < MAX_RUN && i + r < etree.len() && link(i + r - 1) {
             r += 1;
@@ -724,41 +741,22 @@ fn _factor_inner<T: FloatT>(
                     y_vals[bidx] = Ax[i];
                 }
             }
-            let mut cols = row_cols[row_ptr[k - 1]..row_ptr[k]].iter();
-            while let Some(&c) = cols.next() {
-                let cidx = (c & COLUMN) as usize;
-                let run = (c >> RUN_SHIFT) as usize + 1;
-                if run > 1 {
-                    for _ in 1..run {
-                        cols.next();
-                    }
-                    let dk = &mut D[k];
-                    let (y, colspace) = (&mut *y_vals, &mut *next_colspace);
-                    match run {
-                        2 => sweep_run::<T, 2>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                        3 => sweep_run::<T, 3>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                        4 => sweep_run::<T, 4>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                        5 => sweep_run::<T, 5>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                        6 => sweep_run::<T, 6>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                        7 => sweep_run::<T, 7>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                        _ => sweep_run::<T, 8>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
-                    }
-                    continue;
+            let mut cols = recorded_columns(&row_cols[row_ptr[k - 1]..row_ptr[k]], n);
+            while let Some((cidx, run)) = cols.next() {
+                for _ in 1..run {
+                    cols.next();
                 }
-                let tmp_idx = next_colspace[cidx];
-                let y_vals_cidx = y_vals[cidx];
-                let f = Lp[cidx];
-                unsafe {
-                    //Safety : as below, Lij is a row of L.
-                    for (&Lxj, &Lij) in zip(&Lx[f..tmp_idx], &Li[f..tmp_idx]) {
-                        *(y_vals.get_unchecked_mut(Lij)) -= Lxj * y_vals_cidx;
-                    }
-                }
-                let Lx_tmp_idx = y_vals_cidx * Dinv[cidx];
-                Lx[tmp_idx] = Lx_tmp_idx;
-                D[k] -= y_vals_cidx * Lx_tmp_idx;
-                next_colspace[cidx] += 1;
-                y_vals[cidx] = T::zero();
+                sweep_columns(
+                    run,
+                    cidx,
+                    y_vals,
+                    &Lp[cidx..],
+                    Li,
+                    Lx,
+                    &mut next_colspace[cidx..],
+                    Dinv,
+                    &mut D[k],
+                );
             }
         } else {
             // number of nonzeros in this row of L
@@ -859,19 +857,24 @@ fn _factor_inner<T: FloatT>(
                 // row is c - 1, its parent is c and its pattern is
                 // {c} ∪ pattern(c). Replays sweep up to eight such columns
                 // at once (`sweep_run`).
-                let c = cidx.wrapping_sub(1);
-                if (1..MAX_RUN).contains(&run_len)
-                    && row_cols.last().map(|&v| v & COLUMN) == Some(c as u32)
-                    && etree[c] == cidx
-                    && Lnz[c] == Lnz[cidx] + 1
-                {
-                    run_len += 1;
-                    row_cols[run_start] =
-                        (row_cols[run_start] & COLUMN) | ((run_len as u32 - 1) << RUN_SHIFT);
+                if n <= PACKED_COLUMNS {
+                    let c = cidx.wrapping_sub(1);
+                    if (1..MAX_RUN).contains(&run_len)
+                        && row_cols.last().map(|&v| v & COLUMN) == Some(c as u32)
+                        && etree[c] == cidx
+                        && Lnz[c] == Lnz[cidx] + 1
+                    {
+                        run_len += 1;
+                        row_cols[run_start] =
+                            (row_cols[run_start] & COLUMN) | ((run_len as u32 - 1) << RUN_SHIFT);
+                    } else {
+                        (run_start, run_len) = (row_cols.len(), 1);
+                    }
+                    row_cols.push(cidx as u32);
                 } else {
-                    (run_start, run_len) = (row_cols.len(), 1);
+                    row_cols.push(cidx as u32);
+                    row_cols.push(((cidx as u64) >> 32) as u32);
                 }
-                row_cols.push(cidx as u32);
 
                 // reset the y_vals and indices back to zero and QDLDL_UNUSED
                 // once I'm done with them
@@ -909,6 +912,33 @@ fn _factor_inner<T: FloatT>(
     Ok(positiveValuesInD)
 }
 
+// Factor offsets start at the first column's slot in its owner's storage.
+// The right-hand side, row indices and inverse pivots use global coordinates.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sweep_columns<T: FloatT>(
+    run: usize,
+    c0: usize,
+    y: &mut [T],
+    lp: &[usize],
+    li: &[usize],
+    lx: &mut [T],
+    next: &mut [usize],
+    dinv: &[T],
+    dk: &mut T,
+) {
+    match run {
+        1 => sweep_run::<T, 1>(c0, y, lp, li, lx, next, dinv, dk),
+        2 => sweep_run::<T, 2>(c0, y, lp, li, lx, next, dinv, dk),
+        3 => sweep_run::<T, 3>(c0, y, lp, li, lx, next, dinv, dk),
+        4 => sweep_run::<T, 4>(c0, y, lp, li, lx, next, dinv, dk),
+        5 => sweep_run::<T, 5>(c0, y, lp, li, lx, next, dinv, dk),
+        6 => sweep_run::<T, 6>(c0, y, lp, li, lx, next, dinv, dk),
+        7 => sweep_run::<T, 7>(c0, y, lp, li, lx, next, dinv, dk),
+        _ => sweep_run::<T, 8>(c0, y, lp, li, lx, next, dinv, dk),
+    }
+}
+
 /// One replayed sweep of the supernode run `c0..c0 + R` for the current row.
 /// Inside a run, pattern(c) = {c + 1} ∪ pattern(c + 1), so column `c0 + m`
 /// stores the run's later columns first, then the last column's rows. Each
@@ -927,8 +957,8 @@ fn sweep_run<T: FloatT, const R: usize>(
     dk: &mut T,
 ) {
     let last = R - 1;
-    let f: [usize; R] = std::array::from_fn(|m| Lp[c0 + m]);
-    let t: [usize; R] = std::array::from_fn(|m| next_colspace[c0 + m]);
+    let f: [usize; R] = std::array::from_fn(|m| Lp[m]);
+    let t: [usize; R] = std::array::from_fn(|m| next_colspace[m]);
     let len = t[last] - f[last];
     debug_assert!((0..R).all(|m| t[m] - f[m] == len + last - m));
     let mut yc = [T::zero(); R];
@@ -955,7 +985,7 @@ fn sweep_run<T: FloatT, const R: usize>(
         let l = yc[m] * Dinv[c0 + m];
         Lx[t[m]] = l;
         *dk -= yc[m] * l;
-        next_colspace[c0 + m] += 1;
+        next_colspace[m] += 1;
         y[c0 + m] = T::zero();
     }
 }

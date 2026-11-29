@@ -1,6 +1,25 @@
 use super::*;
 extern crate amd;
 
+#[test]
+fn recorded_columns_preserve_indices_and_run_lengths() {
+    let packed = [4 | (2 << RUN_SHIFT), 5, 6, COLUMN];
+    assert_eq!(
+        recorded_columns(&packed, PACKED_COLUMNS).collect::<Vec<_>>(),
+        [(4, 3), (5, 1), (6, 1), (COLUMN as usize, 1)]
+    );
+    let wide = [COLUMN + 1, 0, 5, 0];
+    assert_eq!(
+        recorded_columns(&wide, PACKED_COLUMNS + 1).collect::<Vec<_>>(),
+        [(PACKED_COLUMNS, 1), (5, 1)]
+    );
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        recorded_columns(&[7, 1], (1usize << 32) + 8).next(),
+        Some(((1usize << 32) + 7, 1))
+    );
+}
+
 #[cfg(test)]
 fn test_matrix_4x4() -> CscMatrix<f64> {
     // A =
