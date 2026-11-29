@@ -8,6 +8,42 @@ format: hypothesis → change → E2E result (case, arm, api s, audit) → decis
 Do not rewrite old entries; the plan (`REVIEW_AND_PLAN.md`) holds only current
 status and next actions.
 
+## 2026-11-29 — Thermal operator entropy, repeated PSD blocks and sparse KKT solves
+
+The thermal operator cone streams Hessian products into the Schur matrix,
+uses compact symmetric coordinates and computes barrier values on demand.
+Diagonal bounds can reject trial steps before the full dual test. Ordinary PSD
+blocks with identical coefficients and current scaling can share their Schur
+contributions. Identical current primal and dual inputs can share NT scaling.
+Every block still contributes to the Newton system. For MPFR Schur products,
+the choice between a full product and exact dots uses the number of distinct
+packed entries required by the constraints.
+
+Matched Linux release runs on the two-matrix thermal L6 input measured the
+following incremental effects. Each row compares one change with its own
+baseline on the same physical cores, with MPFR256 and one BLAS thread.
+
+| Change | Workers | Median native solve time, before → after |
+|---|---:|---:|
+| Reuse matching Schur blocks | 2 | 32.856 → 26.559 s |
+| Reuse matching NT scaling | 2 | 26.915 → 23.366 s |
+| Select wide products by entries consumed | 1 | 41.186 → 39.572 s |
+| Select wide products by entries consumed | 8 | 9.674 → 9.458 s |
+
+L6 took 120 iterations and passed the original 21-cone audit at `1e-18`.
+The final product-selection change had less than 1% effect on the independent
+SDPLIB control3 input at 256 and 512 bits.
+
+The augmented QDLDL factor now reuses its symbolic supernode traversal, batches
+leaf-to-trunk coefficients by owner and shares substitutions across paired
+right-hand sides. Seven sparse LP, SOCP and SDP benchmarks compared the last
+of these changes in four interleaved release periods. At four cores every
+input improved, with 6.42% less native time by geometric mean. At eight cores
+native time increased 0.97% on average. A separate condensed Float64 change
+recovers eliminated slacks directly from the primal equations when all retained
+rows are equalities. On gpp250-1, single-core time fell from 3.511 to 3.337 s
+with identical primal and dual vectors.
+
 ## 2026-11-25 — Square lattice memory and Float64 dense KKT kernels (worktree isq-20261124)
 
 Cluster directory `~/projects/isq-lattice-20261124`. Release arms were built from frozen archives (`incoming/MANIFEST.txt`) with dynamic OpenBLAS and `faer-sparse`. Runs used 108 physical cores with pages interleaved across their NUMA domains. Square4 ran A/B/B/A on node92 and was audited by the 237455 original-coordinate scripts. Square5 ran one Newton step per arm on node76, after node40 turned out to host another user's 22 long-running processes.
