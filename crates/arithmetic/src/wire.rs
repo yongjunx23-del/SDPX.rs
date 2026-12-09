@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 
 const MAGIC: u64 = 0x5344_5058; // "SDPX"
 const VERSION: u64 = 1;
-const TYPE_F32: u64 = 1;
 const TYPE_F64: u64 = 2;
 const TYPE_MP: u64 = 3;
 const PRECISION_MASK: usize = (1 << 20) - 1;
@@ -26,7 +25,6 @@ const fn tag(kind: u64, precision: usize) -> u64 {
 
 pub(crate) fn primitive_tag(width: usize) -> u64 {
     match width {
-        4 => tag(TYPE_F32, f32::MANTISSA_DIGITS as usize),
         8 => tag(TYPE_F64, f64::MANTISSA_DIGITS as usize),
         _ => 0,
     }
@@ -190,15 +188,6 @@ mod tests {
 
     #[test]
     fn primitive_payloads_are_explicit_little_endian() {
-        let mut f32_bytes = [0u8; 4];
-        assert!(1.5f32.write_wire(&mut f32_bytes));
-        assert_eq!(f32_bytes, [0, 0, 0xc0, 0x3f]);
-        assert_eq!(f32::read_wire(&f32_bytes), Some(1.5));
-        assert!(f32::from_bits(0x7fc0_1234).write_wire(&mut f32_bytes));
-        assert_eq!(f32::read_wire(&f32_bytes).unwrap().to_bits(), 0x7fc0_1234);
-        assert_eq!(f32::wire_size(), Some(4));
-        assert_eq!(f32::wire_tag(), 0x5344_5058_0110_0018);
-
         let mut f64_bytes = [0u8; 8];
         assert!(f64::from_bits(0x8000_0000_0000_0000).write_wire(&mut f64_bytes));
         assert_eq!(f64_bytes, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]);
@@ -208,8 +197,8 @@ mod tests {
         );
         assert_eq!(f64::wire_size(), Some(8));
         assert_eq!(f64::wire_tag(), 0x5344_5058_0120_0035);
-        assert!(!1.0f32.write_wire(&mut [0u8; 3]));
-        assert!(f32::read_wire(&[0u8; 3]).is_none());
+        assert!(!1.0f64.write_wire(&mut [0u8; 7]));
+        assert!(f64::read_wire(&[0u8; 7]).is_none());
     }
 
     fn regular_roundtrip<const N: usize>() {

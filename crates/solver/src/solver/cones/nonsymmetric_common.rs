@@ -1,4 +1,108 @@
 use crate::{algebra::*, solver::core::ScalingStrategy};
+use std::ops::{Index, IndexMut};
+
+/// Packed upper-triangle symmetric 3×3 matrix for exponential and 3D power cones.
+#[derive(Debug, Clone)]
+pub(crate) struct DenseMatrixSym3<T> {
+    pub data: [T; 6],
+}
+
+impl<T: FloatT> DenseMatrixSym3<T> {
+    #[inline]
+    fn idx(r: usize, c: usize) -> usize {
+        if r < c {
+            r + triangular_number(c)
+        } else {
+            c + triangular_number(r)
+        }
+    }
+
+    pub(crate) fn zeros() -> Self {
+        Self {
+            data: [T::zero(); 6],
+        }
+    }
+
+    pub(crate) fn scaled_from(&mut self, c: T, b: &Self) {
+        for i in 0..6 {
+            self.data[i] = c * b.data[i];
+        }
+    }
+
+    pub(crate) fn copy_from(&mut self, src: &Self) {
+        self.data.copy_from_slice(&src.data);
+    }
+
+    pub(crate) fn mul(&self, y: &mut [T], x: &[T]) {
+        let d = &self.data;
+        y[0] = d[0] * x[0] + d[1] * x[1] + d[3] * x[2];
+        y[1] = d[1] * x[0] + d[2] * x[1] + d[4] * x[2];
+        y[2] = d[3] * x[0] + d[4] * x[1] + d[5] * x[2];
+    }
+
+    pub(crate) fn norm_fro(&self) -> T {
+        let d = &self.data;
+        let diag = d[0] * d[0] + d[2] * d[2] + d[5] * d[5];
+        let off = (d[1] * d[1] + d[3] * d[3] + d[4] * d[4]) * (2.).as_T();
+        (diag + off).sqrt()
+    }
+
+    pub(crate) fn quad_form(&self, y: &[T], x: &[T]) -> T {
+        let d = &self.data;
+        y[0] * (d[0] * x[0] + d[1] * x[1] + d[3] * x[2])
+            + y[1] * (d[1] * x[0] + d[2] * x[1] + d[4] * x[2])
+            + y[2] * (d[3] * x[0] + d[4] * x[1] + d[5] * x[2])
+    }
+
+    pub(crate) fn cholesky_3x3_explicit_factor(
+        &mut self,
+        a: &Self,
+    ) -> Result<(), DenseFactorizationError> {
+        let t = a[(0, 0)];
+        if t <= T::zero() {
+            return Err(DenseFactorizationError::Cholesky(1));
+        }
+        self[(0, 0)] = t.sqrt();
+        self[(1, 0)] = a[(1, 0)] / self[(0, 0)];
+        let t = a[(1, 1)] - self[(1, 0)] * self[(1, 0)];
+        if t <= T::zero() {
+            return Err(DenseFactorizationError::Cholesky(2));
+        }
+        self[(1, 1)] = t.sqrt();
+        self[(2, 0)] = a[(2, 0)] / self[(0, 0)];
+        self[(2, 1)] = (a[(2, 1)] - self[(1, 0)] * self[(2, 0)]) / self[(1, 1)];
+        let t = a[(2, 2)] - self[(2, 0)] * self[(2, 0)] - self[(2, 1)] * self[(2, 1)];
+        if t <= T::zero() {
+            return Err(DenseFactorizationError::Cholesky(3));
+        }
+        self[(2, 2)] = t.sqrt();
+        Ok(())
+    }
+
+    pub(crate) fn cholesky_3x3_explicit_solve(&self, x: &mut [T], b: &[T]) {
+        let c0 = b[0] / self[(0, 0)];
+        let c1 = (b[1] - self[(1, 0)] * c0) / self[(1, 1)];
+        let c2 = (b[2] - self[(2, 0)] * c0 - self[(2, 1)] * c1) / self[(2, 2)];
+        x[2] = c2 / self[(2, 2)];
+        x[1] = (c1 - self[(2, 1)] * x[2]) / self[(1, 1)];
+        x[0] = (c0 - self[(1, 0)] * x[1] - self[(2, 0)] * x[2]) / self[(0, 0)];
+    }
+}
+
+impl<T: FloatT> Index<(usize, usize)> for DenseMatrixSym3<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, (r, c): (usize, usize)) -> &T {
+        &self.data[Self::idx(r, c)]
+    }
+}
+
+impl<T: FloatT> IndexMut<(usize, usize)> for DenseMatrixSym3<T> {
+    #[inline]
+    fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut T {
+        &mut self.data[Self::idx(r, c)]
+    }
+}
 
 // --------------------------------------
 // Traits and blanket implementations for Exponential, 3D Power and ND Power Cones
@@ -216,51 +320,121 @@ pub(crate) fn backtrack_search_screened<T>(
 where
     T: FloatT,
 {
+    if T::precision_bits() <= 64 {
+        return backtrack_search(dq, q, α_init, α_min, step, is_in_cone_fcn, work);
+    }
+    let Some(p64) = param.to_f64().filter(|p| p.is_finite()) else {
+        return backtrack_search(dq, q, α_init, α_min, step, is_in_cone_fcn, work);
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn run_screened<T: FloatT>(
+        dq: &[T],
+        q: &[T],
+        α_init: T,
+        α_min: T,
+        step: T,
+        p64: f64,
+        q64: &[f64],
+        dq64: &[f64],
+        w: &mut [f64],
+        err: &mut [f64],
+        screen: &impl Fn(&[f64], &[f64], f64) -> Option<bool>,
+        is_in_cone_fcn: &impl Fn(&[T]) -> bool,
+        work: &mut [T],
+    ) -> T {
+        let mut α = α_init;
+        loop {
+            let decided = α
+                .to_f64()
+                .filter(|&a| {
+                    a.is_finite()
+                        && a.abs() <= 1e10
+                        && (α.is_zero() || a.abs() >= f64::MIN_POSITIVE)
+                })
+                .and_then(|a| {
+                    for i in 0..q64.len() {
+                        let t = a * dq64[i];
+                        w[i] = q64[i] + t;
+                        err[i] = 8.0 * f64::EPSILON * (q64[i].abs() + t.abs()) + 1e-290;
+                    }
+                    screen(w, err, p64)
+                });
+            let inside = match decided {
+                Some(inside) => inside,
+                None => {
+                    work.waxpby(T::one(), q, α, dq);
+                    is_in_cone_fcn(work)
+                }
+            };
+            if inside {
+                break;
+            }
+            let previous = α;
+            α *= step;
+            if !α.is_finite() || α >= previous || α <= T::zero() || α < α_min {
+                α = T::zero();
+                break;
+            }
+        }
+        α
+    }
+    // Stack fast path for 3D cones (ExponentialCone, PowerCone): zero heap allocs.
+    if q.len() == 3 {
+        let mut q64 = [0.0f64; 3];
+        let mut dq64 = [0.0f64; 3];
+        for i in 0..3 {
+            match (
+                q[i].to_f64().filter(|y| y.is_finite() && y.abs() < 1e150),
+                dq[i].to_f64().filter(|y| y.is_finite() && y.abs() < 1e150),
+            ) {
+                (Some(a), Some(b)) => {
+                    q64[i] = a;
+                    dq64[i] = b;
+                }
+                _ => return backtrack_search(dq, q, α_init, α_min, step, is_in_cone_fcn, work),
+            }
+        }
+        let (mut w, mut err) = ([0.0f64; 3], [0.0f64; 3]);
+        return run_screened(
+            dq,
+            q,
+            α_init,
+            α_min,
+            step,
+            p64,
+            &q64,
+            &dq64,
+            &mut w,
+            &mut err,
+            &screen,
+            &is_in_cone_fcn,
+            work,
+        );
+    }
     let native = |v: &[T]| -> Option<Vec<f64>> {
         v.iter()
             .map(|x| x.to_f64().filter(|y| y.is_finite() && y.abs() < 1e150))
             .collect()
     };
-    let screened = if T::precision_bits() > 64 {
-        match (native(q), native(dq), param.to_f64()) {
-            (Some(q64), Some(dq64), Some(p64)) if p64.is_finite() => Some((q64, dq64, p64)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let Some((q64, dq64, p64)) = screened else {
+    let Some((q64, dq64)) = native(q).zip(native(dq)) else {
         return backtrack_search(dq, q, α_init, α_min, step, is_in_cone_fcn, work);
     };
     let (mut w, mut err) = (vec![0f64; q.len()], vec![0f64; q.len()]);
-    let mut α = α_init;
-    loop {
-        let decided = α.to_f64().filter(|a| a.is_finite()).and_then(|a| {
-            for i in 0..q64.len() {
-                let t = a * dq64[i];
-                w[i] = q64[i] + t;
-                err[i] = 8.0 * f64::EPSILON * (q64[i].abs() + t.abs()) + 1e-290;
-            }
-            screen(&w, &err, p64)
-        });
-        let inside = match decided {
-            Some(inside) => inside,
-            None => {
-                work.waxpby(T::one(), q, α, dq);
-                is_in_cone_fcn(work)
-            }
-        };
-        if inside {
-            break;
-        }
-        let previous = α;
-        α *= step;
-        if !α.is_finite() || α >= previous || α <= T::zero() || α < α_min {
-            α = T::zero();
-            break;
-        }
-    }
-    α
+    run_screened(
+        dq,
+        q,
+        α_init,
+        α_min,
+        step,
+        p64,
+        &q64,
+        &dq64,
+        &mut w,
+        &mut err,
+        &screen,
+        &is_in_cone_fcn,
+        work,
+    )
 }
 
 /// Decide `r > 0` for a residual `r` computed with absolute error at most
@@ -299,19 +473,23 @@ where
 
     let mut x = x0;
     let mut iter = 0;
+    let four: T = (4.0).as_T();
+    let rel_tol = four * T::epsilon();
 
     while iter < 100 {
         iter += 1;
         let dfdx = f1(x);
+        if !dfdx.is_finite() || dfdx == T::zero() {
+            break;
+        }
         let dx = -f0(x) / dfdx;
-
-        if (dx < T::epsilon())
-            || (T::abs(dx / x) < T::sqrt(T::epsilon()))
-            || (T::abs(dfdx) < T::epsilon())
-        {
+        if !dx.is_finite() || dx <= T::zero() {
             break;
         }
         x += dx;
+        if dx <= rel_tol * x.abs() {
+            break;
+        }
     }
 
     x

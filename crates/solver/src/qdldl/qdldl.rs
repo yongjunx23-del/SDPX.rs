@@ -1,14 +1,8 @@
 #![allow(non_snake_case)]
 use crate::algebra::*;
 use core::cmp::{max, min};
-use derive_builder::Builder;
 use std::iter::zip;
-use std::sync::Arc;
 use thiserror::Error;
-
-#[path = "parallel.rs"]
-mod parallel;
-use parallel::ParallelPlan;
 
 /// Error codes returnable from [`QDLDLFactorisation`](QDLDLFactorisation) factor operations
 #[derive(Error, Debug)]
@@ -30,36 +24,29 @@ pub enum QDLDLError {
     InvalidPermutation,
 }
 
-#[derive(Builder, Debug, Clone)]
+#[derive(Debug, Clone)]
 #[allow(missing_docs)]
 /// Required settings for [`QDLDLFactorisation`](QDLDLFactorisation)
 pub struct QDLDLSettings<T: FloatT> {
     /// "dense scale" parameter for AMD ordering
-    #[builder(default = "1.0")]
     pub amd_dense_scale: f64,
 
     /// optional user-supplied custom permutation vector for the matrix
-    #[builder(default = "None", setter(strip_option))]
     pub perm: Option<Vec<usize>>,
 
     /// Logical factorisation only, no numerical factorisation
-    #[builder(default = "false")]
     pub logical: bool,
 
     /// optional user-supplied signs of the diagonal elements of D in LDL^T
-    #[builder(default = "None", setter(strip_option))]
     pub Dsigns: Option<Vec<i8>>,
 
     /// Enable regularization during factorisation
-    #[builder(default = "true")]
     pub regularize_enable: bool,
 
     /// Regularization epsilon parameter
-    #[builder(default = "(1e-12).as_T()")]
     pub regularize_eps: T,
 
     /// Regularization delta parameter
-    #[builder(default = "(1e-7).as_T()")]
     pub regularize_delta: T,
 }
 
@@ -68,7 +55,15 @@ where
     T: FloatT,
 {
     fn default() -> QDLDLSettings<T> {
-        QDLDLSettingsBuilder::<T>::default().build().unwrap()
+        QDLDLSettings {
+            amd_dense_scale: 1.0,
+            perm: None,
+            logical: false,
+            Dsigns: None,
+            regularize_enable: true,
+            regularize_eps: (1e-12).as_T(),
+            regularize_delta: (1e-7).as_T(),
+        }
     }
 }
 
@@ -87,13 +82,6 @@ pub struct QDLDLFactorisation<T = f64> {
     workspace: QDLDLWorkspace<T>,
     /// true if factorisation is symbolic only
     is_symbolic: bool,
-    /// shared solver thread pool for elimination-tree parallelism
-    pool: Option<Arc<rayon::ThreadPool>>,
-    /// elimination-tree schedule for parallel factorisation/solve, built
-    /// when a pool is first attached (its scratch is O(n));
-    /// `Some(None)` when the symbolic pattern does not admit the scheme or
-    /// the pool would not repay it
-    plan: Option<Option<ParallelPlan<T>>>,
 }
 
 impl<T> QDLDLFactorisation<T>
@@ -120,38 +108,6 @@ where
         self.workspace.regularize_count
     }
 
-    /// Share the solver thread pool with the factorisation/solve kernels.
-    /// Elimination-tree parallelism is only used when the symbolic pattern
-    /// admits it and the pool repays it; the serial kernels run otherwise.
-    pub fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
-        if let Some(p) = pool.as_ref().filter(|_| self.plan.is_none()) {
-            let n = self.D.len();
-            let ws = &self.workspace;
-            let plan = ParallelPlan::build(ws, &self.L, p.current_num_threads());
-            if crate::receipt::profile_requested() {
-                static DUMPED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    match &plan {
-                        Some(p) => {
-                            let (g, t) = p.shape();
-                            eprintln!(
-                                "QDLDLSTRUCT n={} nnzA={} groups={} trunk={}",
-                                n,
-                                ws.triuA.nnz(),
-                                g,
-                                t
-                            )
-                        }
-                        None => eprintln!("QDLDLSTRUCT n={} nnzA={} serial", n, ws.triuA.nnz()),
-                    }
-                }
-            }
-            self.plan = Some(plan);
-        }
-        self.pool = pool;
-    }
-
     /// Solves Ax = b using LDL factors for A.
     /// Solves in place (x replaces b)
     pub fn solve(&mut self, b: &mut [T]) {
@@ -166,35 +122,22 @@ where
         permute(tmp, b, &self.perm);
 
         //solve in place with tmp as permuted RHS
-        match (self.plan.as_mut(), self.pool.as_ref()) {
-            (Some(Some(plan)), Some(pool)) if plan.parallelisable() => {
-                plan.solve::<1>(
-                    pool.as_ref(),
-                    &self.L.colptr,
-                    &self.L.rowval,
-                    &self.L.nzval,
-                    &self.Dinv,
-                    tmp,
-                );
-            }
-            _ => {
-                _solve(
-                    &self.L.colptr,
-                    &self.L.rowval,
-                    &self.L.nzval,
-                    &self.Dinv,
-                    &self.workspace.runs,
-                    tmp,
-                );
-            }
-        }
+        _solve(
+            &self.L.colptr,
+            &self.L.rowval,
+            &self.L.nzval,
+            &self.Dinv,
+            &self.workspace.runs,
+            tmp,
+        );
 
         // inverse permutation to put unpermuted soln in b
         ipermute(b, tmp, &self.perm);
     }
 
-    /// Solves AX = B for column-major right-hand sides. A pair shares the
-    /// factor traversal with the same operation order as [`Self::solve`].
+    /// Solves AX = B for `ncols` column-major right-hand sides. Sweeps the
+    /// factor once per pair of row-interleaved columns, each column seeing
+    /// exactly the operations of [`Self::solve`].
     pub fn solve_many(&mut self, x: &mut [T], b: &[T], ncols: usize) {
         assert!(!self.is_symbolic);
         let n = self.D.len();
@@ -202,7 +145,7 @@ where
         assert_eq!(x.len(), b.len());
         let mut c = 0;
         while c < ncols {
-            let k = (ncols - c).min(2);
+            let k = if c + 1 == ncols { 1 } else { 2 };
             let (x, b) = (&mut x[c * n..(c + k) * n], &b[c * n..(c + k) * n]);
             if k == 1 {
                 x.copy_from_slice(b);
@@ -224,12 +167,7 @@ where
             }
         }
         let (L, runs) = (&self.L, &self.workspace.runs);
-        match (&mut self.plan, &self.pool) {
-            (Some(Some(plan)), Some(pool)) if plan.parallelisable() => {
-                plan.solve::<K>(pool, &L.colptr, &L.rowval, &L.nzval, &self.Dinv, w);
-            }
-            _ => _solve_rows::<T, K>(&L.colptr, &L.rowval, &L.nzval, &self.Dinv, runs, w),
-        }
+        _solve_rows::<T, K>(&L.colptr, &L.rowval, &L.nzval, &self.Dinv, runs, w);
         for (i, &p) in self.perm.iter().enumerate() {
             for c in 0..K {
                 x[c * n + p] = w[K * i + c];
@@ -245,6 +183,14 @@ where
 
         for (i, &idx) in indices.iter().enumerate() {
             nzval[AtoPAPt[idx]] = values[i];
+        }
+    }
+
+    pub(crate) fn update_from_kkt(&mut self, kkt_nzval: &[T], indices: &[usize]) {
+        let nzval = &mut self.workspace.triuA.nzval;
+        let AtoPAPt = &self.workspace.AtoPAPt;
+        for &idx in indices {
+            nzval[AtoPAPt[idx]] = kkt_nzval[idx];
         }
     }
 
@@ -273,49 +219,13 @@ where
         // factorization since it will always be the same.  Calling
         // this function implies that we want a numerical factorization
         self.is_symbolic = false;
-        match (self.plan.as_mut(), self.pool.as_ref()) {
-            (Some(Some(plan)), Some(pool)) if plan.parallelisable() => {
-                let ws = &mut self.workspace;
-                let A = &ws.triuA;
-                let pos_d_count = plan.factor(
-                    pool.as_ref(),
-                    &A.colptr,
-                    &A.rowval,
-                    &A.nzval,
-                    &mut self.L.colptr,
-                    &mut self.L.rowval,
-                    &mut self.L.nzval,
-                    &mut self.D,
-                    &mut self.Dinv,
-                    &ws.Lnz,
-                    &ws.row_ptr,
-                    &ws.row_cols,
-                    &ws.Dsigns,
-                    ws.regularize_enable,
-                    ws.regularize_eps,
-                    ws.regularize_delta,
-                    &mut ws.regularize_count,
-                )?;
-                ws.positive_inertia = pos_d_count;
-                Ok(())
-            }
-            _ => _factor(
-                &mut self.L,
-                &mut self.D,
-                &mut self.Dinv,
-                &mut self.workspace,
-                self.is_symbolic,
-            ),
-        }
-    }
-
-    /// Threads the factor and solves run on: the pool's, when the
-    /// elimination tree splits.
-    pub fn threads(&self) -> usize {
-        match (&self.plan, &self.pool) {
-            (Some(Some(plan)), Some(pool)) if plan.parallelisable() => pool.current_num_threads(),
-            _ => 1,
-        }
+        _factor(
+            &mut self.L,
+            &mut self.D,
+            &mut self.Dinv,
+            &mut self.workspace,
+            self.is_symbolic,
+        )
     }
 
     /// Returns the number of nonzeros in A for A = LDL^T
@@ -409,8 +319,6 @@ fn _qdldl_new<T: FloatT>(
         Dinv,
         workspace,
         is_symbolic: opts.logical,
-        pool: None,
-        plan: None,
     })
 }
 
@@ -568,22 +476,6 @@ const QDLDL_UNKNOWN: usize = usize::MAX;
 const RUN_SHIFT: u32 = 29;
 const COLUMN: u32 = (1 << RUN_SHIFT) - 1;
 const MAX_RUN: usize = 8;
-const PACKED_COLUMNS: usize = COLUMN as usize + 1;
-
-// Ordinary rows store one word per column, with the supernode length on its
-// first column. Larger dimensions use two words per index and scalar runs.
-fn recorded_columns(words: &[u32], n: usize) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
-    let mut words = words.iter().copied();
-    std::iter::from_fn(move || {
-        let low = words.next()?;
-        Some(if n <= PACKED_COLUMNS {
-            ((low & COLUMN) as usize, (low >> RUN_SHIFT) as usize + 1)
-        } else {
-            let high = u64::from(words.next().unwrap());
-            (((high << 32) | u64::from(low)) as usize, 1)
-        })
-    })
-}
 
 // The fundamental supernode runs of L (column c's parent is c + 1 and it has
 // one more entry), split into runs of at most `MAX_RUN` columns and encoded
@@ -592,7 +484,7 @@ fn supernode_runs(etree: &[usize], Lnz: &[usize]) -> Vec<u32> {
     let link = |c: usize| etree[c] == c + 1 && Lnz[c] == Lnz[c + 1] + 1;
     let mut runs = Vec::new();
     let mut i = 0;
-    while i < etree.len().min(PACKED_COLUMNS) {
+    while i < etree.len() {
         let mut r = 1;
         while r < MAX_RUN && i + r < etree.len() && link(i + r - 1) {
             r += 1;
@@ -741,22 +633,41 @@ fn _factor_inner<T: FloatT>(
                     y_vals[bidx] = Ax[i];
                 }
             }
-            let mut cols = recorded_columns(&row_cols[row_ptr[k - 1]..row_ptr[k]], n);
-            while let Some((cidx, run)) = cols.next() {
-                for _ in 1..run {
-                    cols.next();
+            let mut cols = row_cols[row_ptr[k - 1]..row_ptr[k]].iter();
+            while let Some(&c) = cols.next() {
+                let cidx = (c & COLUMN) as usize;
+                let run = (c >> RUN_SHIFT) as usize + 1;
+                if run > 1 {
+                    for _ in 1..run {
+                        cols.next();
+                    }
+                    let dk = &mut D[k];
+                    let (y, colspace) = (&mut *y_vals, &mut *next_colspace);
+                    match run {
+                        2 => sweep_run::<T, 2>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                        3 => sweep_run::<T, 3>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                        4 => sweep_run::<T, 4>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                        5 => sweep_run::<T, 5>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                        6 => sweep_run::<T, 6>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                        7 => sweep_run::<T, 7>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                        _ => sweep_run::<T, 8>(cidx, y, Lp, Li, Lx, colspace, Dinv, dk),
+                    }
+                    continue;
                 }
-                sweep_columns(
-                    run,
-                    cidx,
-                    y_vals,
-                    &Lp[cidx..],
-                    Li,
-                    Lx,
-                    &mut next_colspace[cidx..],
-                    Dinv,
-                    &mut D[k],
-                );
+                let tmp_idx = next_colspace[cidx];
+                let y_vals_cidx = y_vals[cidx];
+                let f = Lp[cidx];
+                unsafe {
+                    //Safety : as below, Lij is a row of L.
+                    for (&Lxj, &Lij) in zip(&Lx[f..tmp_idx], &Li[f..tmp_idx]) {
+                        *(y_vals.get_unchecked_mut(Lij)) -= Lxj * y_vals_cidx;
+                    }
+                }
+                let Lx_tmp_idx = y_vals_cidx * Dinv[cidx];
+                Lx[tmp_idx] = Lx_tmp_idx;
+                D[k] -= y_vals_cidx * Lx_tmp_idx;
+                next_colspace[cidx] += 1;
+                y_vals[cidx] = T::zero();
             }
         } else {
             // number of nonzeros in this row of L
@@ -857,24 +768,19 @@ fn _factor_inner<T: FloatT>(
                 // row is c - 1, its parent is c and its pattern is
                 // {c} ∪ pattern(c). Replays sweep up to eight such columns
                 // at once (`sweep_run`).
-                if n <= PACKED_COLUMNS {
-                    let c = cidx.wrapping_sub(1);
-                    if (1..MAX_RUN).contains(&run_len)
-                        && row_cols.last().map(|&v| v & COLUMN) == Some(c as u32)
-                        && etree[c] == cidx
-                        && Lnz[c] == Lnz[cidx] + 1
-                    {
-                        run_len += 1;
-                        row_cols[run_start] =
-                            (row_cols[run_start] & COLUMN) | ((run_len as u32 - 1) << RUN_SHIFT);
-                    } else {
-                        (run_start, run_len) = (row_cols.len(), 1);
-                    }
-                    row_cols.push(cidx as u32);
+                let c = cidx.wrapping_sub(1);
+                if (1..MAX_RUN).contains(&run_len)
+                    && row_cols.last().map(|&v| v & COLUMN) == Some(c as u32)
+                    && etree[c] == cidx
+                    && Lnz[c] == Lnz[cidx] + 1
+                {
+                    run_len += 1;
+                    row_cols[run_start] =
+                        (row_cols[run_start] & COLUMN) | ((run_len as u32 - 1) << RUN_SHIFT);
                 } else {
-                    row_cols.push(cidx as u32);
-                    row_cols.push(((cidx as u64) >> 32) as u32);
+                    (run_start, run_len) = (row_cols.len(), 1);
                 }
+                row_cols.push(cidx as u32);
 
                 // reset the y_vals and indices back to zero and QDLDL_UNUSED
                 // once I'm done with them
@@ -912,33 +818,6 @@ fn _factor_inner<T: FloatT>(
     Ok(positiveValuesInD)
 }
 
-// Factor offsets start at the first column's slot in its owner's storage.
-// The right-hand side, row indices and inverse pivots use global coordinates.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn sweep_columns<T: FloatT>(
-    run: usize,
-    c0: usize,
-    y: &mut [T],
-    lp: &[usize],
-    li: &[usize],
-    lx: &mut [T],
-    next: &mut [usize],
-    dinv: &[T],
-    dk: &mut T,
-) {
-    match run {
-        1 => sweep_run::<T, 1>(c0, y, lp, li, lx, next, dinv, dk),
-        2 => sweep_run::<T, 2>(c0, y, lp, li, lx, next, dinv, dk),
-        3 => sweep_run::<T, 3>(c0, y, lp, li, lx, next, dinv, dk),
-        4 => sweep_run::<T, 4>(c0, y, lp, li, lx, next, dinv, dk),
-        5 => sweep_run::<T, 5>(c0, y, lp, li, lx, next, dinv, dk),
-        6 => sweep_run::<T, 6>(c0, y, lp, li, lx, next, dinv, dk),
-        7 => sweep_run::<T, 7>(c0, y, lp, li, lx, next, dinv, dk),
-        _ => sweep_run::<T, 8>(c0, y, lp, li, lx, next, dinv, dk),
-    }
-}
-
 /// One replayed sweep of the supernode run `c0..c0 + R` for the current row.
 /// Inside a run, pattern(c) = {c + 1} ∪ pattern(c + 1), so column `c0 + m`
 /// stores the run's later columns first, then the last column's rows. Each
@@ -957,8 +836,8 @@ fn sweep_run<T: FloatT, const R: usize>(
     dk: &mut T,
 ) {
     let last = R - 1;
-    let f: [usize; R] = std::array::from_fn(|m| Lp[m]);
-    let t: [usize; R] = std::array::from_fn(|m| next_colspace[m]);
+    let f: [usize; R] = std::array::from_fn(|m| Lp[c0 + m]);
+    let t: [usize; R] = std::array::from_fn(|m| next_colspace[c0 + m]);
     let len = t[last] - f[last];
     debug_assert!((0..R).all(|m| t[m] - f[m] == len + last - m));
     let mut yc = [T::zero(); R];
@@ -985,12 +864,13 @@ fn sweep_run<T: FloatT, const R: usize>(
         let l = yc[m] * Dinv[c0 + m];
         Lx[t[m]] = l;
         *dk -= yc[m] * l;
-        next_colspace[m] += 1;
+        next_colspace[c0 + m] += 1;
         y[c0 + m] = T::zero();
     }
 }
 
 // Solves (L+I)x = b, with x replacing b (with standard bounds checks)
+#[cfg(test)]
 fn _lsolve_safe<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], x: &mut [T]) {
     for i in 0..x.len() {
         let xi = x[i];
@@ -1004,6 +884,7 @@ fn _lsolve_safe<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], x: &mut [T]) {
 }
 
 // Solves (L+I)'x = b, with x replacing b (with standard bounds checks)
+#[cfg(test)]
 fn _ltsolve_safe<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], x: &mut [T]) {
     for i in (0..x.len()).rev() {
         let mut s = T::zero();
@@ -1078,8 +959,10 @@ unsafe fn lsolve_column<T: FloatT, const K: usize>(
     let f = *Lp.get_unchecked(i);
     let l = *Lp.get_unchecked(i + 1);
     for (&Lxj, &Lij) in zip(&Lx[f..l], &Li[f..l]) {
+        let nl = -Lxj;
         for c in 0..K {
-            *w.get_unchecked_mut(K * Lij + c) -= Lxj * xi[c];
+            let slot = w.get_unchecked_mut(K * Lij + c);
+            *slot = crate::algebra::fast_fma(nl, xi[c], *slot);
         }
     }
 }
@@ -1104,10 +987,12 @@ unsafe fn lsolve_run<T: FloatT, const R: usize, const K: usize>(
     for j in 0..R {
         for c in 0..K {
             let x = w.get_unchecked_mut(K * (c0 + j) + c);
+            let mut v = *x;
             for m in 0..j {
-                *x -= *Lx.get_unchecked(f[m] + j - m - 1) * xc[m][c];
+                v = crate::algebra::fast_fma(-*Lx.get_unchecked(f[m] + j - m - 1), xc[m][c], v);
             }
-            xc[j][c] = *x;
+            *x = v;
+            xc[j][c] = v;
         }
     }
     for p in 0..len {
@@ -1116,9 +1001,151 @@ unsafe fn lsolve_run<T: FloatT, const R: usize, const K: usize>(
             let x = w.get_unchecked_mut(K * row + c);
             let mut v = *x;
             for m in 0..R {
-                v -= *Lx.get_unchecked(f[m] + last - m + p) * xc[m][c];
+                v = crate::algebra::fast_fma(-*Lx.get_unchecked(f[m] + last - m + p), xc[m][c], v);
             }
             *x = v;
+        }
+    }
+}
+
+// Backward sweep of the supernode run `c0..c0 + R` for D(L+I)'x = b over K
+// row-interleaved columns: reads each shared tail row of `w` once across all
+// R columns, then resolves the in-supernode upper triangle in reverse order.
+//
+// Safety: `c0..c0 + R` is a fundamental supernode run of L and w holds K
+// row-interleaved columns of L's dimension.
+#[inline(always)]
+unsafe fn dltsolve_run<T: FloatT, const R: usize, const K: usize>(
+    c0: usize,
+    Lp: &[usize],
+    Li: &[usize],
+    Lx: &[T],
+    Dinv: &[T],
+    w: &mut [T],
+) {
+    let last = R - 1;
+    let f: [usize; R] = std::array::from_fn(|m| *Lp.get_unchecked(c0 + m));
+    let len = *Lp.get_unchecked(c0 + R) - f[last];
+    let mut tail = [[T::zero(); K]; R];
+    for p in 0..len {
+        let row = *Li.get_unchecked(f[last] + p);
+        let wr: [T; K] = std::array::from_fn(|c| *w.get_unchecked(K * row + c));
+        for m in 0..R {
+            let l = *Lx.get_unchecked(f[m] + last - m + p);
+            for c in 0..K {
+                tail[m][c] = crate::algebra::fast_fma(l, wr[c], tail[m][c]);
+            }
+        }
+    }
+    for m in (0..R).rev() {
+        let d = *Dinv.get_unchecked(c0 + m);
+        for c in 0..K {
+            let mut s = tail[m][c];
+            for j in m + 1..R {
+                let l = *Lx.get_unchecked(f[m] + j - m - 1);
+                s = crate::algebra::fast_fma(l, *w.get_unchecked(K * (c0 + j) + c), s);
+            }
+            let xi = w.get_unchecked_mut(K * (c0 + m) + c);
+            *xi = (*xi) * d - s;
+        }
+    }
+}
+
+// Backward sweep for a non-supernode range `lo..hi` (exclusive `hi`),
+// interleaving independent adjacent columns as before.
+#[inline(always)]
+unsafe fn dltsolve_range<T: FloatT, const K: usize>(
+    lo: usize,
+    hi: usize,
+    Lp: &[usize],
+    Li: &[usize],
+    Lx: &[T],
+    Dinv: &[T],
+    w: &mut [T],
+) {
+    let mut i = hi;
+    while i > lo {
+        i -= 1;
+        let mut s = [T::zero(); K];
+        let f = *Lp.get_unchecked(i);
+        let l = *Lp.get_unchecked(i + 1);
+        let f0 = if i > lo { *Lp.get_unchecked(i - 1) } else { f };
+        if i > lo && (f0 == f || *Li.get_unchecked(f0) != i) {
+            let mut s0 = [T::zero(); K];
+            let m = (l - f).min(f - f0);
+            for t in 0..m {
+                let (Lxj, Lij) = (*Lx.get_unchecked(f + t), *Li.get_unchecked(f + t));
+                let (Lxk, Lik) = (*Lx.get_unchecked(f0 + t), *Li.get_unchecked(f0 + t));
+                for c in 0..K {
+                    s[c] = crate::algebra::fast_fma(Lxj, *w.get_unchecked(K * Lij + c), s[c]);
+                    s0[c] = crate::algebra::fast_fma(Lxk, *w.get_unchecked(K * Lik + c), s0[c]);
+                }
+            }
+            for j in f + m..l {
+                let (Lxj, Lij) = (*Lx.get_unchecked(j), *Li.get_unchecked(j));
+                for c in 0..K {
+                    s[c] = crate::algebra::fast_fma(Lxj, *w.get_unchecked(K * Lij + c), s[c]);
+                }
+            }
+            for j in f0 + m..f {
+                let (Lxj, Lij) = (*Lx.get_unchecked(j), *Li.get_unchecked(j));
+                for c in 0..K {
+                    s0[c] = crate::algebra::fast_fma(Lxj, *w.get_unchecked(K * Lij + c), s0[c]);
+                }
+            }
+            for (idx, acc) in [(i, s), (i - 1, s0)] {
+                let d = *Dinv.get_unchecked(idx);
+                for c in 0..K {
+                    let xi = w.get_unchecked_mut(K * idx + c);
+                    *xi = (*xi) * d - acc[c];
+                }
+            }
+            i -= 1;
+            continue;
+        }
+        for (&Lxj, &Lij) in zip(&Lx[f..l], &Li[f..l]) {
+            for c in 0..K {
+                s[c] = crate::algebra::fast_fma(Lxj, *w.get_unchecked(K * Lij + c), s[c]);
+            }
+        }
+        let d = *Dinv.get_unchecked(i);
+        for c in 0..K {
+            let xi = w.get_unchecked_mut(K * i + c);
+            *xi = (*xi) * d - s[c];
+        }
+    }
+}
+
+fn _dltsolve_rows<T: FloatT, const K: usize>(
+    Lp: &[usize],
+    Li: &[usize],
+    Lx: &[T],
+    Dinv: &[T],
+    runs: &[u32],
+    w: &mut [T],
+) {
+    let n = Dinv.len();
+    unsafe {
+        let mut hi = n;
+        for &r in runs.iter().rev() {
+            let (c0, len) = ((r & COLUMN) as usize, (r >> RUN_SHIFT) as usize + 1);
+            let run_end = c0 + len;
+            if hi > run_end {
+                dltsolve_range::<T, K>(run_end, hi, Lp, Li, Lx, Dinv, w);
+            }
+            match len {
+                2 => dltsolve_run::<T, 2, K>(c0, Lp, Li, Lx, Dinv, w),
+                3 => dltsolve_run::<T, 3, K>(c0, Lp, Li, Lx, Dinv, w),
+                4 => dltsolve_run::<T, 4, K>(c0, Lp, Li, Lx, Dinv, w),
+                5 => dltsolve_run::<T, 5, K>(c0, Lp, Li, Lx, Dinv, w),
+                6 => dltsolve_run::<T, 6, K>(c0, Lp, Li, Lx, Dinv, w),
+                7 => dltsolve_run::<T, 7, K>(c0, Lp, Li, Lx, Dinv, w),
+                _ => dltsolve_run::<T, 8, K>(c0, Lp, Li, Lx, Dinv, w),
+            }
+            hi = c0;
+        }
+        if hi > 0 {
+            dltsolve_range::<T, K>(0, hi, Lp, Li, Lx, Dinv, w);
         }
     }
 }
@@ -1131,75 +1158,16 @@ fn _ltsolve_unsafe<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], x: &mut [T])
             let f = *Lp.get_unchecked(i);
             let l = *Lp.get_unchecked(i + 1);
             for (&Lxj, &Lij) in zip(&Lx[f..l], &Li[f..l]) {
-                s += Lxj * (*x.get_unchecked(Lij));
+                s = crate::algebra::fast_fma(Lxj, *x.get_unchecked(Lij), s);
             }
             *x.get_unchecked_mut(i) -= s;
         }
     }
 }
 
-// Solves D(L+I)'x = b, with x replacing b.  Unchecked version.
-// Each column's rows ascend (the factor appends them row by row), so column
-// i-1 uses x[i] only if its first row is i. Otherwise the two dot products
-// are independent and run interleaved, each in its own order: two add
-// chains in flight instead of one.
-fn _dltsolve_unsafe<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], Dinv: &[T], x: &mut [T]) {
-    unsafe {
-        let mut i = x.len();
-        while i > 0 {
-            i -= 1;
-            let f = *Lp.get_unchecked(i);
-            let l = *Lp.get_unchecked(i + 1);
-            let f0 = if i > 0 { *Lp.get_unchecked(i - 1) } else { f };
-            if i > 0 && (f0 == f || *Li.get_unchecked(f0) != i) {
-                debug_assert!(Li[f0..f].windows(2).all(|w| w[0] < w[1]));
-                let (mut s, mut s0) = (T::zero(), T::zero());
-                let m = (l - f).min(f - f0);
-                for t in 0..m {
-                    s += *Lx.get_unchecked(f + t) * *x.get_unchecked(*Li.get_unchecked(f + t));
-                    s0 += *Lx.get_unchecked(f0 + t) * *x.get_unchecked(*Li.get_unchecked(f0 + t));
-                }
-                for j in f + m..l {
-                    s += *Lx.get_unchecked(j) * *x.get_unchecked(*Li.get_unchecked(j));
-                }
-                for j in f0 + m..f {
-                    s0 += *Lx.get_unchecked(j) * *x.get_unchecked(*Li.get_unchecked(j));
-                }
-                let xi = x.get_unchecked_mut(i);
-                *xi *= *Dinv.get_unchecked(i);
-                *xi -= s;
-                i -= 1;
-                let xi = x.get_unchecked_mut(i);
-                *xi *= *Dinv.get_unchecked(i);
-                *xi -= s0;
-                continue;
-            }
-            let mut s = T::zero();
-            for (&Lxj, &Lij) in zip(&Lx[f..l], &Li[f..l]) {
-                s += Lxj * (*x.get_unchecked(Lij));
-            }
-
-            let xi = x.get_unchecked_mut(i);
-            *xi *= *Dinv.get_unchecked(i);
-            *xi -= s;
-        }
-    }
-}
-
 // Solves Ax = b where A has given LDL factors, with x replacing b
 fn _solve<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], Dinv: &[T], runs: &[u32], b: &mut [T]) {
-    // We call the `unsafe`d version of the forward and backward substitution
-    // functions here, since the matrix data should be well posed and x of
-    // compatible dimensions.   For super safety or debugging purposes, there
-    // are also `safe` versions implemented above.
-    _lsolve_rows::<T, 1>(Lp, Li, Lx, runs, b);
-
-    // combined D and L^T solve in one pass
-    _dltsolve_unsafe(Lp, Li, Lx, Dinv, b);
-
-    // in separate passes for reference
-    //zip(b.iter_mut(), Dinv).for_each(|(b, d)| *b *= *d);
-    //_ltsolve_unsafe(Lp, Li, Lx, b);
+    _solve_rows::<T, 1>(Lp, Li, Lx, Dinv, runs, b);
 }
 
 // `_solve` for K row-interleaved right-hand sides (w[K * i + c] is row i of
@@ -1213,65 +1181,9 @@ fn _solve_rows<T: FloatT, const K: usize>(
     runs: &[u32],
     w: &mut [T],
 ) {
-    let n = Dinv.len();
-    debug_assert_eq!(w.len(), n * K);
+    debug_assert_eq!(w.len(), Dinv.len() * K);
     _lsolve_rows::<T, K>(Lp, Li, Lx, runs, w);
-    unsafe {
-        // As in `_dltsolve_unsafe`, independent adjacent columns interleave.
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            let mut s = [T::zero(); K];
-            let f = *Lp.get_unchecked(i);
-            let l = *Lp.get_unchecked(i + 1);
-            let f0 = if i > 0 { *Lp.get_unchecked(i - 1) } else { f };
-            if i > 0 && (f0 == f || *Li.get_unchecked(f0) != i) {
-                let mut s0 = [T::zero(); K];
-                let m = (l - f).min(f - f0);
-                for t in 0..m {
-                    let (Lxj, Lij) = (*Lx.get_unchecked(f + t), *Li.get_unchecked(f + t));
-                    let (Lxk, Lik) = (*Lx.get_unchecked(f0 + t), *Li.get_unchecked(f0 + t));
-                    for c in 0..K {
-                        s[c] += Lxj * (*w.get_unchecked(K * Lij + c));
-                        s0[c] += Lxk * (*w.get_unchecked(K * Lik + c));
-                    }
-                }
-                for j in f + m..l {
-                    let (Lxj, Lij) = (*Lx.get_unchecked(j), *Li.get_unchecked(j));
-                    for c in 0..K {
-                        s[c] += Lxj * (*w.get_unchecked(K * Lij + c));
-                    }
-                }
-                for j in f0 + m..f {
-                    let (Lxj, Lij) = (*Lx.get_unchecked(j), *Li.get_unchecked(j));
-                    for c in 0..K {
-                        s0[c] += Lxj * (*w.get_unchecked(K * Lij + c));
-                    }
-                }
-                for (i, s) in [(i, s), (i - 1, s0)] {
-                    let d = *Dinv.get_unchecked(i);
-                    for c in 0..K {
-                        let xi = w.get_unchecked_mut(K * i + c);
-                        *xi *= d;
-                        *xi -= s[c];
-                    }
-                }
-                i -= 1;
-                continue;
-            }
-            for (&Lxj, &Lij) in zip(&Lx[f..l], &Li[f..l]) {
-                for c in 0..K {
-                    s[c] += Lxj * (*w.get_unchecked(K * Lij + c));
-                }
-            }
-            let d = *Dinv.get_unchecked(i);
-            for c in 0..K {
-                let xi = w.get_unchecked_mut(K * i + c);
-                *xi *= d;
-                *xi -= s[c];
-            }
-        }
-    }
+    _dltsolve_rows::<T, K>(Lp, Li, Lx, Dinv, runs, w);
 }
 
 // Construct an inverse permutation from a permutation

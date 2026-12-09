@@ -172,7 +172,8 @@ fn dot_mpfr<'a, const N: usize>(
             unsafe {
                 mpn_mul_n::<N>(limbs.as_mut_ptr(), a.limbs.as_ptr(), b.limbs.as_ptr());
                 if limbs[2 * N - 1] >> 63 == 0 {
-                    gmp::mpn_lshift(limbs.as_mut_ptr(), limbs.as_ptr(), (2 * N) as _, 1);
+                    let ptr = limbs.as_mut_ptr();
+                    gmp::mpn_lshift(ptr, ptr, (2 * N) as _, 1);
                     exponent -= 1;
                 }
                 let mut desc = MaybeUninit::uninit();
@@ -208,6 +209,18 @@ pub(crate) fn dot_slices<'a, const N: usize>(
     chain: impl Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
 ) -> MpFloat<N> {
     assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return MpFloat::<N>::default();
+    }
+    if a.len() == 1
+        && a[0].kind.abs() == mpfr::REGULAR_KIND
+        && b[0].kind.abs() == mpfr::REGULAR_KIND
+    {
+        return a[0] * b[0];
+    }
+    if a.len() == 2 {
+        return MpFloat::<N>::dot_fma2(&a[0], &b[0], &a[1], &b[1]);
+    }
     if N > MAX_N {
         return dot_mpfr(a.iter().zip(b), chain);
     }
@@ -300,7 +313,9 @@ fn window_dot<'a, const N: usize>(
             return None;
         }
     };
-    let base = x.exponent as i64 + y.exponent as i64 - 64 * WINDOW as i64;
+    let base = (x.exponent as i64)
+        .checked_add(y.exponent as i64)?
+        .checked_sub(64 * WINDOW as i64)?;
     // The farthest term ends at limb 2·WINDOW + 2N + 1; one limb more holds
     // the carries of up to 2^64 terms.
     let len = 2 * WINDOW + 2 * N + 3;
@@ -308,28 +323,35 @@ fn window_dot<'a, const N: usize>(
     let fast = x86::fast();
     #[cfg(not(target_arch = "x86_64"))]
     let fast = false;
-    with_window::<N, _>(|acc| {
-        let (pos, neg) = acc.split_at_mut(len);
-        // One product buffer per dot; every term overwrites its 2N limbs.
-        let (neg, prod) = neg.split_at_mut(len);
-        let prod = &mut prod[..2 * N];
+    with_window_dirty::<N, _>(len, |pos, neg| {
         let accs = [pos.as_mut_ptr(), neg.as_mut_ptr()];
         // Offsets of the terms added: rounding reads only their limbs.
         let (mut low, mut high) = (64 * WINDOW as u64, 64 * WINDOW as u64);
+        let mut signs = 0u8;
         let mut term = (x, y);
-        loop {
+        let mut prod = [0u64; 2 * MAX_N];
+        let prod = &mut prod[..2 * N];
+        let result = loop {
             let (x, y) = term;
             let kind = x.kind * y.kind;
             if kind * kind == BOTH {
-                let offset = (x.exponent as i64 + y.exponent as i64 - base) as u64;
-                if offset > 128 * WINDOW as u64 {
-                    return widen(pos, neg, base, term, pairs);
+                let Some(e_sum) = (x.exponent as i64).checked_add(y.exponent as i64) else {
+                    break None;
+                };
+                let Some(diff) = e_sum.checked_sub(base) else {
+                    break widen(pos, neg, base, term, pairs);
+                };
+                if !(0..=128 * WINDOW as i64).contains(&diff) {
+                    break widen(pos, neg, base, term, pairs);
                 }
+                let offset = diff as u64;
                 low = low.min(offset);
                 high = high.max(offset);
+                let neg_sign = (kind < 0) as usize;
+                signs |= 1u8 << neg_sign;
                 // SAFETY: the term ends at limb offset/64 + 2N + 1 < len - 1.
                 unsafe {
-                    let dst = accs[(kind < 0) as usize].add((offset / 64) as usize);
+                    let dst = accs[neg_sign].add((offset / 64) as usize);
                     let shift = (offset % 64) as u32;
                     if fast {
                         #[cfg(target_arch = "x86_64")]
@@ -340,22 +362,34 @@ fn window_dot<'a, const N: usize>(
                     }
                 }
             } else if kind * kind < FINITE {
-                return None;
+                break None;
             }
             match pairs.next() {
                 Some(next) => term = next,
-                None => break,
+                None => {
+                    let (l0, l1) = ((low / 64) as usize, (high / 64) as usize + 2 * N + 3);
+                    let emin = base + 64 * l0 as i64;
+                    if signs == 1 {
+                        let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
+                        break Some(MpFloat::<N>::from_scaled_integer(
+                            false,
+                            &pos[l0..l1],
+                            scale,
+                        ));
+                    }
+                    if signs == 2 {
+                        let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
+                        break Some(MpFloat::<N>::from_scaled_integer(true, &neg[l0..l1], scale));
+                    }
+                    break round_acc(&mut pos[l0..l1], &mut neg[l0..l1], l1 - l0, emin);
+                }
             }
-        }
-        // Limbs below the lowest term are zero; the highest term ends at
-        // limb high/64 + 2N + 1 and one limb more holds the carries.
-        let (l0, l1) = ((low / 64) as usize, (high / 64) as usize + 2 * N + 3);
-        round_acc(
-            &mut pos[l0..l1],
-            &mut neg[l0..l1],
-            l1 - l0,
-            base + 64 * l0 as i64,
-        )
+        };
+        let (l0, l1) = (
+            (low / 64) as usize,
+            ((high / 64) as usize + 2 * N + 3).min(len),
+        );
+        (result, signs, l0, l1)
     })
 }
 
@@ -378,7 +412,7 @@ fn widen<'a, const N: usize>(
     for (x, y) in terms.clone() {
         let k = (x.kind * y.kind).pow(2);
         if k == BOTH {
-            let e = x.exponent as i64 + y.exponent as i64;
+            let e = (x.exponent as i64).checked_add(y.exponent as i64)?;
             emin = emin.min(e);
             emax = emax.max(e);
         } else if k < FINITE {
@@ -387,7 +421,7 @@ fn widen<'a, const N: usize>(
     }
     // The window's sums fill `pos.len()` limbs from bit `base - lo`.
     let lo = emin.min(base);
-    let hi = emax.max(base + 64 * (pos.len() as i64 - 2 * N as i64 - 2));
+    let hi = emax.max(base.checked_add(64 * (pos.len() as i64 - 2 * N as i64 - 2))?);
     let len = acc_len::<N>(lo, hi)?;
     let mut scratch = SCRATCH
         .try_with(|s| s.try_borrow_mut().ok().map(|mut s| std::mem::take(&mut *s)))
@@ -396,7 +430,8 @@ fn widen<'a, const N: usize>(
         acc.clear();
         acc.resize(len, 0);
     }
-    let (limb, shift) = (((base - lo) / 64) as usize, ((base - lo) % 64) as u32);
+    let delta = base.checked_sub(lo)?;
+    let (limb, shift) = ((delta / 64) as usize, (delta % 64) as u32);
     // SAFETY: `len` holds the window's limbs from `limb` and one shift slot.
     unsafe {
         add_shifted(scratch.pos.as_mut_ptr().add(limb), pos, shift);
@@ -420,20 +455,59 @@ fn widen<'a, const N: usize>(
     out
 }
 
-/// Run `f` on a zeroed scratch of two [`window_dot`] accumulators and one
-/// product (`2N` limbs), sized to `N`.
+/// Pre-zeroed thread-local accumulator for [`window_dot`]; each call clears
+/// only the dirty limb slice `[l0..l1]` of the signs it actually touched
+/// (typically 64–96 bytes instead of zeroing 752–1,536 bytes on every dot).
+const MAX_WINDOW_LEN: usize = 2 * WINDOW + 2 * MAX_N + 3;
+
+thread_local! {
+    static WINDOW_ACC: RefCell<([u64; MAX_WINDOW_LEN], [u64; MAX_WINDOW_LEN])> =
+        const { RefCell::new(([0u64; MAX_WINDOW_LEN], [0u64; MAX_WINDOW_LEN])) };
+}
+
 #[inline(always)]
-fn with_window<const N: usize, R>(f: impl FnOnce(&mut [u64]) -> R) -> R {
-    const W: usize = 2 * WINDOW + 3;
-    if N <= 4 {
-        f(&mut [0u64; 2 * (W + 8) + 8])
-    } else if N <= 8 {
-        f(&mut [0u64; 2 * (W + 16) + 16])
-    } else if N <= 16 {
-        f(&mut [0u64; 2 * (W + 32) + 32])
-    } else {
-        f(&mut [0u64; 2 * (W + 2 * MAX_N) + 2 * MAX_N])
+fn with_window_dirty<const N: usize, R>(
+    len: usize,
+    f: impl FnOnce(&mut [u64], &mut [u64]) -> (R, u8, usize, usize),
+) -> R {
+    struct PanicClear<'a> {
+        pos: &'a mut [u64],
+        neg: &'a mut [u64],
+        armed: bool,
     }
+    impl Drop for PanicClear<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.pos.fill(0);
+                self.neg.fill(0);
+            }
+        }
+    }
+    let mut f = Some(f);
+    let tls = WINDOW_ACC.try_with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let (pos, neg) = &mut *guard;
+        let mut clear = PanicClear {
+            pos: &mut pos[..len],
+            neg: &mut neg[..len],
+            armed: true,
+        };
+        let (res, signs, l0, l1) = (f.take().unwrap())(clear.pos, clear.neg);
+        clear.armed = false;
+        if signs & 1 != 0 {
+            clear.pos[l0..l1].fill(0);
+        }
+        if signs & 2 != 0 {
+            clear.neg[l0..l1].fill(0);
+        }
+        Some(res)
+    });
+    if let Ok(Some(res)) = tls {
+        return res;
+    }
+    let mut pos = [0u64; MAX_WINDOW_LEN];
+    let mut neg = [0u64; MAX_WINDOW_LEN];
+    (f.unwrap())(&mut pos[..len], &mut neg[..len]).0
 }
 
 /// `dst[0..] += limbs << shift` for `shift < 64`: one carry chain over
@@ -469,8 +543,20 @@ unsafe fn add_chain(dst: *mut u64, limbs: &[u64], shift: u32) {
 mod x86 {
     use std::arch::asm;
 
+    #[inline(always)]
     pub(super) fn fast() -> bool {
-        std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("adx")
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static FAST: AtomicU8 = AtomicU8::new(0);
+        match FAST.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok =
+                    std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("adx");
+                FAST.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
     }
 
     /// `dst[0..] += (a * b) << shift` for `shift < 64`.
@@ -488,24 +574,26 @@ mod x86 {
         let (a, b) = (a.as_ptr(), b.as_ptr());
         if N == 2 {
             chain(dst, mul2(a, b), shift);
-        } else if N % 4 == 0 {
-            // 4-limb blocks add at their own offsets, so the full product is
-            // never stored.
-            for i in (0..N).step_by(4) {
-                for j in (0..N).step_by(4) {
-                    chain(dst.add(i + j), mul4(a.add(i), b.add(j)), shift);
-                }
-            }
+        } else if N == 4 {
+            chain(dst, mul4(a, b), shift);
+        } else if N == 8 {
+            // Inline 2×2 schoolbook of 4-limb BMI2+ADX `mul4` + register-resident
+            // `chain::<8>`, avoiding C FFI `__gmpn_mul_basecase` + 128B stack spill.
+            chain(dst, mul4(a, b), shift);
+            chain(dst.add(4), mul4(a, b.add(4)), shift);
+            chain(dst.add(4), mul4(a.add(4), b), shift);
+            chain(dst.add(8), mul4(a.add(4), b.add(4)), shift);
         } else {
-            let mut prod = [0u64; 2 * super::MAX_N];
-            super::mpn_mul_n::<N>(prod.as_mut_ptr(), a, b);
-            chain_limbs(dst, &prod[..2 * N], shift);
+            let mut prod = std::mem::MaybeUninit::<[u64; 2 * super::MAX_N]>::uninit();
+            let p = prod.as_mut_ptr().cast::<u64>();
+            super::mpn_mul_n::<N>(p, a, b);
+            chain_limbs(dst, std::slice::from_raw_parts(p, 2 * N), shift);
         }
     }
 
     /// `a * b` for 2-limb `a` and `b`.
     #[inline(always)]
-    unsafe fn mul2(a: *const u64, b: *const u64) -> [u64; 4] {
+    pub(super) unsafe fn mul2(a: *const u64, b: *const u64) -> [u64; 4] {
         let mut p = [0u64; 4];
         asm!(
             "mov rdx, [{a}]",
@@ -535,7 +623,7 @@ mod x86 {
     /// `a * b` for 4-limb `a` and `b`: row 0 by one chain, rows 1-3 adding
     /// low halves by `adcx` and high halves by `adox`.
     #[inline(always)]
-    unsafe fn mul4(a: *const u64, b: *const u64) -> [u64; 8] {
+    pub(super) unsafe fn mul4(a: *const u64, b: *const u64) -> [u64; 8] {
         let mut r = [0u64; 8];
         asm!(
             "mov rdx, [{a}]",
@@ -773,9 +861,13 @@ pub(crate) fn dot_slices_chunked<'a, const N: usize>(
         let r = k * size..((k + 1) * size).min(a.len());
         for (x, y) in a[r.clone()].iter().zip(&b[r]) {
             if regular(x.kind) && regular(y.kind) {
-                let e = x.exponent as i64 + y.exponent as i64;
-                emin = emin.min(e);
-                emax = emax.max(e);
+                match (x.exponent as i64).checked_add(y.exponent as i64) {
+                    Some(e) => {
+                        emin = emin.min(e);
+                        emax = emax.max(e);
+                    }
+                    None => finite = false,
+                }
             } else if !(zero(x.kind) && (zero(y.kind) || regular(y.kind))
                 || zero(y.kind) && regular(x.kind))
             {
@@ -799,22 +891,31 @@ pub(crate) fn dot_slices_chunked<'a, const N: usize>(
     let Some(len) = len else {
         return dot_slices(a, b, chain);
     };
-    let parts = std::sync::Mutex::new(vec![None; chunks]);
+    // Worker accumulator pool: allocate one (pos, neg) per concurrent worker
+    // rather than per chunk.
+    let pool = std::sync::Mutex::new(Vec::<(Vec<u128>, Vec<u128>)>::new());
+    let done = std::sync::atomic::AtomicUsize::new(0);
     par_for(chunks, &|k| {
-        let (mut pos, mut neg) = (vec![0u128; len], vec![0u128; len]);
+        let (mut pos, mut neg) = pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| (vec![0u128; len], vec![0u128; len]));
         let r = k * size..((k + 1) * size).min(a.len());
         let terms = a[r.clone()]
             .iter()
             .zip(&b[r])
             .filter(|(x, y)| regular(x.kind) && regular(y.kind));
         add_terms(&mut pos, &mut neg, emin, len, N <= INLINE_N, terms);
-        parts.lock().unwrap()[k] = Some((pos, neg));
+        pool.lock().unwrap().push((pos, neg));
+        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
-    let mut parts = parts
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|part| part.expect("chunk scheduler skipped accumulation"));
+    assert_eq!(
+        done.into_inner(),
+        chunks,
+        "chunk scheduler skipped accumulation"
+    );
+    let mut parts = pool.into_inner().unwrap().into_iter();
     let (mut pos, mut neg) = parts.next().unwrap();
     for (p, n) in parts {
         add_slots(&mut pos, &p);
@@ -824,7 +925,8 @@ pub(crate) fn dot_slices_chunked<'a, const N: usize>(
 }
 
 fn acc_len<const N: usize>(emin: i64, emax: i64) -> Option<usize> {
-    let len = usize::try_from(emax - emin).ok()? / 64 + 2 * N + 3;
+    let span = emax.checked_sub(emin)?;
+    let len = usize::try_from(span).ok()? / 64 + 2 * N + 3;
     (len <= MAX_ACC_LIMBS).then_some(len)
 }
 
@@ -930,7 +1032,8 @@ fn add_slots(acc: &mut [u128], other: &[u128]) {
 /// written in place over the first `slots.len()` limbs of the same memory.
 fn fold_slots(slots: &mut [u128]) -> &mut [u64] {
     let len = slots.len();
-    let (src, limbs) = (slots.as_mut_ptr(), slots.as_mut_ptr() as *mut u64);
+    let src = slots.as_mut_ptr();
+    let limbs = src.cast::<u64>();
     let mut carry = 0u128;
     for t in 0..len {
         // SAFETY: slot t is read before limb t is written; limb t occupies
@@ -1100,9 +1203,26 @@ where
         return Some(out);
     }
     let missed = std::sync::atomic::AtomicBool::new(false);
-    let parts = std::sync::Mutex::new(vec![None; chunks]);
+    let ran: Vec<std::sync::atomic::AtomicBool> = (0..chunks)
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+    // Reuse one (pos, neg) accumulator per concurrent worker rather than
+    // allocating a fresh pair per chunk (4x less memory and zeroing on 64 cores).
+    let pool: std::sync::Mutex<Vec<(Vec<u128>, Vec<u128>)>> = std::sync::Mutex::new(Vec::new());
     par_for(chunks, &|c| {
-        let (mut pos, mut neg) = (vec![0u128; total], vec![0u128; total]);
+        assert!(
+            c < chunks,
+            "chunk scheduler passed out-of-range chunk index"
+        );
+        assert!(
+            !ran[c].swap(true, std::sync::atomic::Ordering::AcqRel),
+            "chunk scheduler ran duplicate accumulation chunk"
+        );
+        let (mut pos, mut neg) = pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| (vec![0u128; total], vec![0u128; total]));
         let mut scratch = [0u64; 2 * MAX_N];
         let mut miss = false;
         for (k, x, y) in terms(c) {
@@ -1131,24 +1251,77 @@ where
         if miss {
             missed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        parts.lock().unwrap()[c] = Some((pos, neg));
+        pool.lock().unwrap().push((pos, neg));
     });
-    let mut parts = parts
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|part| part.expect("chunk scheduler skipped accumulation"));
+    assert!(
+        ran.into_iter().all(|f| f.into_inner()),
+        "chunk scheduler skipped accumulation"
+    );
     if missed.into_inner() {
         return None;
     }
-    let (mut pos, mut neg) = parts.next().unwrap();
-    for (p, n) in parts {
-        // Slots carry nothing into the next output's slots.
-        add_slots(&mut pos, &p);
-        add_slots(&mut neg, &n);
+    let partials = pool.into_inner().unwrap();
+    if partials.is_empty() {
+        return Some(out);
     }
-    for (k, &(s, len, emin, _)) in slots.iter().enumerate() {
-        if len > 0 {
+    let active_outputs: Vec<usize> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &(_, len, _, _))| (len > 0).then_some(k))
+        .collect();
+    if active_outputs.is_empty() {
+        return Some(out);
+    }
+    let reduce_ways = chunks.min(active_outputs.len()).max(1);
+    if reduce_ways > 1 && total >= 256 {
+        struct OutPtr<T>(*mut T);
+        // SAFETY: each active output index `k` is unique across all tasks.
+        unsafe impl<T: Send> Sync for OutPtr<T> {}
+        let out_ptr = OutPtr(out.as_mut_ptr());
+        let per = active_outputs.len().div_ceil(reduce_ways);
+        let tasks = active_outputs.len().div_ceil(per);
+        let claimed: Vec<std::sync::atomic::AtomicBool> = (0..tasks)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        par_for(tasks, &|t| {
+            assert!(t < tasks, "chunk scheduler passed out-of-range task index");
+            assert!(
+                !claimed[t].swap(true, std::sync::atomic::Ordering::AcqRel),
+                "chunk scheduler ran duplicate reduction task"
+            );
+            let mut pos_buf = Vec::new();
+            let mut neg_buf = Vec::new();
+            let end = ((t + 1) * per).min(active_outputs.len());
+            let base = &out_ptr;
+            for &k in &active_outputs[t * per..end] {
+                let (s, len, emin, _) = slots[k];
+                pos_buf.clear();
+                pos_buf.extend_from_slice(&partials[0].0[s..s + len]);
+                neg_buf.clear();
+                neg_buf.extend_from_slice(&partials[0].1[s..s + len]);
+                for (p, n) in &partials[1..] {
+                    add_slots(&mut pos_buf, &p[s..s + len]);
+                    add_slots(&mut neg_buf, &n[s..s + len]);
+                }
+                let val = round_slots(&mut pos_buf, &mut neg_buf, emin);
+                // SAFETY: each task `t` is claimed at most once (enforced by
+                // `claimed[t]`) and owns disjoint indices `active_outputs[t*per..end]`.
+                unsafe { *base.0.add(k) = val };
+            }
+        });
+        assert!(
+            claimed.into_iter().all(|f| f.into_inner()),
+            "chunk scheduler skipped output reduction"
+        );
+    } else {
+        let mut iter = partials.into_iter();
+        let (mut pos, mut neg) = iter.next().unwrap();
+        for (p, n) in iter {
+            add_slots(&mut pos, &p);
+            add_slots(&mut neg, &n);
+        }
+        for &k in &active_outputs {
+            let (s, len, emin, _) = slots[k];
             out[k] = round_slots(&mut pos[s..s + len], &mut neg[s..s + len], emin);
         }
     }
@@ -1162,32 +1335,64 @@ fn round_acc<const N: usize>(
     len: usize,
     emin: i64,
 ) -> Option<MpFloat<N>> {
-    // SAFETY: both accumulators hold `len` limbs; the difference is written in
-    // place into the larger one.
-    let (sign, mag) = unsafe {
-        match gmp::mpn_cmp(pos.as_ptr(), neg.as_ptr(), len as _) {
-            0 => return Some(MpFloat::<N>::default()),
-            c if c > 0 => {
-                gmp::mpn_sub_n(pos.as_mut_ptr(), pos.as_ptr(), neg.as_ptr(), len as _);
-                (1, &*pos)
+    let (negative, mag): (bool, &[u64]) = if len <= 16 {
+        let mut ord = std::cmp::Ordering::Equal;
+        for i in (0..len).rev() {
+            let c = pos[i].cmp(&neg[i]);
+            if c != std::cmp::Ordering::Equal {
+                ord = c;
+                break;
             }
-            _ => {
-                gmp::mpn_sub_n(neg.as_mut_ptr(), neg.as_ptr(), pos.as_ptr(), len as _);
-                (-1, &*neg)
+        }
+        match ord {
+            std::cmp::Ordering::Equal => return Some(MpFloat::<N>::default()),
+            std::cmp::Ordering::Greater => {
+                let mut borrow = false;
+                for i in 0..len {
+                    let (v, b1) = pos[i].overflowing_sub(neg[i]);
+                    let (v, b2) = v.overflowing_sub(borrow as u64);
+                    pos[i] = v;
+                    borrow = b1 | b2;
+                }
+                (false, &pos[..len])
+            }
+            std::cmp::Ordering::Less => {
+                let mut borrow = false;
+                for i in 0..len {
+                    let (v, b1) = neg[i].overflowing_sub(pos[i]);
+                    let (v, b2) = v.overflowing_sub(borrow as u64);
+                    neg[i] = v;
+                    borrow = b1 | b2;
+                }
+                (true, &neg[..len])
+            }
+        }
+    } else {
+        // SAFETY: both accumulators hold `len` limbs; the difference is written in
+        // place into the larger one.
+        unsafe {
+            match gmp::mpn_cmp(pos.as_ptr(), neg.as_ptr(), len as _) {
+                0 => return Some(MpFloat::<N>::default()),
+                c if c > 0 => {
+                    let p = pos.as_mut_ptr();
+                    gmp::mpn_sub_n(p, p, neg.as_ptr(), len as _);
+                    (false, &pos[..len])
+                }
+                _ => {
+                    let n = neg.as_mut_ptr();
+                    gmp::mpn_sub_n(n, n, pos.as_ptr(), len as _);
+                    (true, &neg[..len])
+                }
             }
         }
     };
     let used = mag.iter().rposition(|&l| l != 0)? + 1;
-    // Read-only integer view of the magnitude; MPFR does not retain it.
-    let z = gmp::mpz_t {
-        alloc: used as _,
-        size: sign * used as i32,
-        d: NonNull::new(mag.as_ptr() as *mut gmp::limb_t)?,
-    };
     let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
-    Some(MpFloat::<N>::output(|r| unsafe {
-        mpfr::set_z_2exp(r, &z, scale as mpfr::exp_t, mpfr::rnd_t::RNDN);
-    }))
+    Some(MpFloat::<N>::from_scaled_integer(
+        negative,
+        &mag[..used],
+        scale,
+    ))
 }
 
 /// `rp[..2N] = up * vp` for `N` limbs. GMP's fat x86_64 build gives every
@@ -1271,6 +1476,20 @@ unsafe fn mul_rows<const N: usize>(rp: *mut u64, up: *const u64, vp: *const u64)
 #[inline(always)]
 pub(crate) fn mul_limbs<const N: usize>(a: &[u64; N], b: &[u64; N], out: &mut [u64]) {
     debug_assert!(out.len() >= 2 * N);
+    #[cfg(target_arch = "x86_64")]
+    if (N == 2 || N == 4) && x86::fast() {
+        // SAFETY: `x86::fast()` verified BMI2+ADX; `out` has at least `2*N` limbs.
+        unsafe {
+            if N == 2 {
+                let p = x86::mul2(a.as_ptr(), b.as_ptr());
+                out[..4].copy_from_slice(&p);
+                return;
+            }
+            let p = x86::mul4(a.as_ptr(), b.as_ptr());
+            out[..8].copy_from_slice(&p);
+            return;
+        }
+    }
     if N > SCHOOLBOOK_N {
         // SAFETY: `out` holds 2N limbs and does not overlap the inputs.
         unsafe { mpn_mul_n::<N>(out.as_mut_ptr(), a.as_ptr(), b.as_ptr()) };
@@ -1327,33 +1546,38 @@ impl<const N: usize> MpFloat<N> {
         // Nearest-even rounding of the top `p` bits, done on the limbs. The
         // mantissa is `M·2^(e-p)` with `2^(p-1) <= M < 2^p` (see `dyadic`).
         let (mut limbs, mut shift) = ([0u64; N], bits as i64 - p as i64);
-        let bit = |i: i64| -> bool { i >= 0 && (mag[(i / 64) as usize] >> (i % 64)) & 1 == 1 };
-        for (l, limb) in limbs.iter_mut().enumerate() {
-            // Limb `l` of M holds bits [shift + 64l, shift + 64l + 64) of mag.
-            let start = shift + 64 * l as i64;
-            let mut v = 0u64;
-            for part in 0..2 {
-                let src = start.div_euclid(64) + part;
-                let off = start.rem_euclid(64);
-                if src < 0 || src as usize >= n {
-                    continue;
+        if shift >= 0 {
+            let s = shift as usize;
+            let (base, off) = (s / 64, (s % 64) as u32);
+            if off == 0 {
+                limbs.copy_from_slice(&mag[base..base + N]);
+            } else {
+                let lshift = 64 - off;
+                for l in 0..N {
+                    limbs[l] = (mag[base + l] >> off) | (mag[base + l + 1] << lshift);
                 }
-                let w = mag[src as usize];
-                v |= if part == 0 {
-                    w >> off
-                } else if off == 0 {
-                    0
-                } else {
-                    w << (64 - off)
-                };
             }
-            *limb = v;
+        } else {
+            let s = (-shift) as usize;
+            let (wshift, bshift) = (s / 64, (s % 64) as u32);
+            if bshift == 0 {
+                limbs[wshift..wshift + n].copy_from_slice(mag);
+            } else {
+                let rshift = 64 - bshift;
+                let mut carry = 0u64;
+                for i in 0..n {
+                    let w = mag[i];
+                    limbs[wshift + i] = (w << bshift) | carry;
+                    carry = w >> rshift;
+                }
+                debug_assert_eq!(carry, 0);
+            }
         }
         if shift > 0 {
-            let round = bit(shift - 1);
+            let rb = (shift - 1) as usize;
+            let round = (mag[rb / 64] >> (rb % 64)) & 1 == 1;
             // Any set bit strictly below the round bit.
-            let below = (shift - 1) as usize;
-            let (full, rem) = (below / 64, below % 64);
+            let (full, rem) = (rb / 64, rb % 64);
             let sticky = mag[..full].iter().any(|&w| w != 0)
                 || (rem > 0 && mag[full] & ((1u64 << rem) - 1) != 0);
             if round && (sticky || limbs[0] & 1 == 1) {
@@ -1372,18 +1596,31 @@ impl<const N: usize> MpFloat<N> {
                 }
             }
         }
-        let exponent = scale + shift + p as i64;
-        if !Self::exponent_in_range(exponent) {
+        let exponent = scale
+            .checked_add(shift)
+            .and_then(|e| e.checked_add(p as i64));
+        let Some(exponent) = exponent.filter(|&e| Self::exponent_in_range(e)) else {
             // Overflow or underflow: MPFR's own rounding and range handling.
-            let z = gmp::mpz_t {
-                alloc: n as _,
-                size: if negative { -(n as i32) } else { n as i32 },
-                d: NonNull::new(mag.as_ptr() as *mut gmp::limb_t).expect("non-empty"),
-            };
+            #[allow(irrefutable_let_patterns)]
+            if let Ok(exp_t) = mpfr::exp_t::try_from(scale) {
+                let z = gmp::mpz_t {
+                    alloc: n as _,
+                    size: if negative { -(n as i32) } else { n as i32 },
+                    d: NonNull::new(mag.as_ptr() as *mut gmp::limb_t).expect("non-empty"),
+                };
+                return MpFloat::<N>::output(|r| unsafe {
+                    mpfr::set_z_2exp(r, &z, exp_t, mpfr::rnd_t::RNDN);
+                });
+            }
+            let sign = if negative { -1 } else { 1 };
             return MpFloat::<N>::output(|r| unsafe {
-                mpfr::set_z_2exp(r, &z, scale as mpfr::exp_t, mpfr::rnd_t::RNDN);
+                if scale > 0 {
+                    mpfr::set_inf(r, sign);
+                } else {
+                    mpfr::set_zero(r, sign);
+                }
             });
-        }
+        };
         let kind = if negative {
             -mpfr::REGULAR_KIND
         } else {

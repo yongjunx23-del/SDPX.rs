@@ -9,27 +9,32 @@ use enum_dispatch::*;
 mod compositecone;
 mod supportedcone;
 // primitive cone types
+#[cfg(feature = "extra-cones")]
 mod expcone;
+#[cfg(feature = "extra-cones")]
 mod genpowcone;
 mod nonnegativecone;
 mod oprelentrcone;
 mod oprelentrlimitcone;
+mod ore_linalg;
+#[cfg(feature = "extra-cones")]
 mod powcone;
-#[cfg(feature = "serde")]
-pub mod primal_probe;
 mod socone;
 mod zerocone;
 // partially specialized traits and blanket implementataions
+#[cfg(feature = "extra-cones")]
 mod nonsymmetric_common;
 mod symmetric_common;
 
 //re-export everything to appear as one module
+#[cfg(feature = "extra-cones")]
 use nonsymmetric_common::*;
 pub use {
-    compositecone::*, expcone::*, genpowcone::*, nonnegativecone::*, oprelentrcone::*,
-    oprelentrlimitcone::*, powcone::*, socone::*, supportedcone::*, symmetric_common::*,
-    zerocone::*,
+    compositecone::*, nonnegativecone::*, oprelentrcone::*, oprelentrlimitcone::*, socone::*,
+    supportedcone::*, symmetric_common::*, zerocone::*,
 };
+#[cfg(feature = "extra-cones")]
+pub use {expcone::*, genpowcone::*, powcone::*};
 
 // only use PSD cones with SDP/Blas enabled
 mod psdtrianglecone;
@@ -47,11 +52,6 @@ pub trait Cone<T>
 where
     T: FloatT,
 {
-    /// Existing worker pool shared with sequential residual/operator phases.
-    fn thread_pool(&self) -> Option<std::sync::Arc<rayon::ThreadPool>> {
-        None
-    }
-
     // functions relating to basic sizing
     fn degree(&self) -> usize;
     fn numel(&self) -> usize;
@@ -168,8 +168,6 @@ fn numel_degree() {
     let zcone = ZeroCone::<f64>::new(5);
     let nncone = NonnegativeCone::<f64>::new(5);
     let scone = SecondOrderCone::<f64>::new(5);
-    let expcone = ExponentialCone::<f64>::new();
-    let powcone = PowerCone::<f64>::new(0.5);
 
     assert_eq!(zcone.numel(), 5);
     assert_eq!(zcone.degree(), 0);
@@ -177,10 +175,15 @@ fn numel_degree() {
     assert_eq!(nncone.degree(), 5);
     assert_eq!(scone.numel(), 5);
     assert_eq!(scone.degree(), 1);
-    assert_eq!(expcone.numel(), 3);
-    assert_eq!(expcone.degree(), 3);
-    assert_eq!(powcone.numel(), 3);
-    assert_eq!(powcone.degree(), 3);
+    #[cfg(feature = "extra-cones")]
+    {
+        let expcone = ExponentialCone::<f64>::new();
+        let powcone = PowerCone::<f64>::new(0.5);
+        assert_eq!(expcone.numel(), 3);
+        assert_eq!(expcone.degree(), 3);
+        assert_eq!(powcone.numel(), 3);
+        assert_eq!(powcone.degree(), 3);
+    }
 
     {
         let sdpcone = PSDTriangleCone::<f64>::new(5);

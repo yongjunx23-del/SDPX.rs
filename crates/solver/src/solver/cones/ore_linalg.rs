@@ -1,0 +1,1242 @@
+//! Shared dense matrix kernels and inner-parallel work helpers for the
+//! operator relative entropy cones (`OpRelEntropyCone` and `OpRelEntropyLimitCone`).
+#![allow(non_snake_case)]
+
+use crate::algebra::*;
+use rayon::prelude::*;
+
+/// Order up to which the recursive wide kernels take exact dots (64 activates
+/// RNS-BLAS Schur updates for `ORE14_128bit`'s `210 × 210` `S₀` as well).
+pub(super) const BASE: usize = 64;
+
+/// Tasks for `mul_adds` exact multiply-adds over `items` independent
+/// pieces: more than one only on a solver-pool lane with spare workers (the
+/// inner-parallel gate) or with ways granted to the calling block
+/// (`with_split_hint` on a pool thread). Entries stay one dot each, so
+/// results do not depend on the split.
+pub(super) fn tasks<T: FloatT>(mul_adds: usize, items: usize) -> usize {
+    use sdpx_arithmetic::inner_parallel as ip;
+    let work = mul_adds as u128 * ip::weight(T::precision_bits() as usize);
+    let hint = rayon::current_thread_index().map_or(1, |_| crate::algebra::split_hint());
+    ip::tasks(work, items).max(ip::tasks_if(hint > 1, work, items).min(hint))
+}
+
+/// `f(k)` for `k < count` when [`tasks`] grants a split of `mul_adds`:
+/// posted on the scaling queue's board, whose idle workers only help posts,
+/// else on the pool. Who runs an item never changes it.
+pub(super) fn items<T: FloatT>(count: usize, mul_adds: usize, f: impl Fn(usize) + Sync) {
+    use sdpx_arithmetic::inner_parallel::board;
+    let t = tasks::<T>(mul_adds, count);
+    if t <= 1 {
+        (0..count).for_each(f);
+    } else if board::offered() {
+        board::run(count, &f);
+    } else {
+        // At most `t` pieces: an n² pass split by items at n = 256 woke
+        // every worker for 50 µs of work (0.6 ms per CG step at 32 threads).
+        (0..count)
+            .into_par_iter()
+            .with_min_len(count.div_ceil(t))
+            .for_each(&f);
+    }
+}
+
+/// A buffer whose parallel items write disjoint entries.
+pub(super) struct Out<T>(pub(super) *mut T);
+// SAFETY: every user writes each entry from one item alone.
+unsafe impl<T> Sync for Out<T> {}
+
+/// `f(k, piece)` over the `len`-element pieces of `out` (the last may be
+/// shorter), split as [`items`].
+pub(super) fn pieces<T: FloatT>(
+    out: &mut [T],
+    len: usize,
+    mul_adds: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let (base, total) = (Out(out.as_mut_ptr()), out.len());
+    items::<T>(total.div_ceil(len), mul_adds, |k| {
+        let (start, base) = (k * len, &base);
+        let end = (start + len).min(total);
+        // SAFETY: piece k is [start, end), owned by item k alone.
+        f(k, unsafe {
+            std::slice::from_raw_parts_mut(base.0.add(start), end - start)
+        });
+    });
+}
+
+/// `vec![T::zero(); len]` written as [`items`]: a large buffer's first
+/// touch is otherwise a serial pass of its owner.
+pub(super) fn zeros<T: FloatT>(len: usize) -> Vec<T> {
+    const PIECE: usize = 1 << 14;
+    let mut v: Vec<T> = Vec::with_capacity(len);
+    let base = Out(v.as_mut_ptr());
+    items::<T>(len.div_ceil(PIECE), len, |k| {
+        let base = &base;
+        for e in k * PIECE..(k * PIECE + PIECE).min(len) {
+            // SAFETY: entry e lies within the capacity and is written once.
+            unsafe { base.0.add(e).write(T::zero()) };
+        }
+    });
+    // SAFETY: every entry was written above.
+    unsafe { v.set_len(len) };
+    v
+}
+
+/// Columns `0..cols` of the `rows`-row block at `a` (leading dimension
+/// `ld`) as [`pieces`] of `ld` entries, the last cut at the block's end.
+fn columns<T: FloatT>(
+    a: &mut [T],
+    (rows, cols, ld): (usize, usize, usize),
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    if cols > 0 {
+        pieces::<T>(&mut a[..(cols - 1) * ld + rows], ld, rows * cols, f);
+    }
+}
+
+/// `rayon::join` when a spare worker can take `b` (the paired gate);
+/// outside a pool rayon would use its global pool.
+pub(super) fn join_if<RA: Send, RB: Send>(
+    paired: bool,
+    a: impl FnOnce() -> RA + Send,
+    b: impl FnOnce() -> RB + Send,
+) -> (RA, RB) {
+    if paired {
+        rayon::join(a, b)
+    } else {
+        (a(), b())
+    }
+}
+
+/// Whether an order-`n` cone's step trials split their kernels: based on the
+/// `(2m)³ / 6` cost of `S₀` (`2m = n(n+1)`), not `n³` alone, so `ORE14` at
+/// 128-bit and `ORE20` at binary64 activate inner splitting while tiny cones
+/// (`n <= 7`) stay serial.
+pub(super) fn heavy<T: FloatT>(n: usize) -> bool {
+    use sdpx_arithmetic::inner_parallel as ip;
+    let m2 = (n * (n + 1)) as u128;
+    (m2.saturating_pow(3) / 6).saturating_mul(ip::weight(T::precision_bits() as usize))
+        >= 4 * ip::grain()
+}
+
+/// `c = op(a)·op(b)` (`m × n`, inner `k`): one exact sum rounded once per
+/// entry, with the spare workers [`tasks`] grants offered to the residue
+/// product.
+pub(super) fn product<T: FloatT>(
+    (ta, tb): (u8, u8),
+    (m, n, k): (usize, usize, usize),
+    (a, lda): (&[T], usize),
+    (b, ldb): (&[T], usize),
+    c: &mut [T],
+) {
+    let ways = tasks::<T>(m * n * k, usize::MAX);
+    crate::algebra::with_split_hint(ways, || {
+        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+        T::xgemm(
+            ta,
+            tb,
+            mi,
+            ni,
+            ki,
+            T::one(),
+            a,
+            lda as i32,
+            b,
+            ldb as i32,
+            T::zero(),
+            c,
+            mi,
+        )
+    });
+}
+
+#[inline]
+pub(super) fn tri(i: usize, j: usize) -> usize {
+    // svec index of (i, j), i ≤ j (upper triangle by column)
+    j * (j + 1) / 2 + i
+}
+
+/// Narrowest column tile of [`gemm_jobs`]: narrower tiles are matrix-vector
+/// products that reread `a`.
+const GEMM_TILE: usize = 32;
+
+/// `c = op(a)·op(b)` (`n × n`) for each job `(ta, tb, a, b, c)`. Binary64 runs
+/// the jobs' column tiles (`>= GEMM_TILE` wide, ~2 per worker) on the pool when
+/// [`tasks`] grants a split; wide precision runs each job through `T::xgemm`.
+pub(super) fn gemm_jobs<T: FloatT>(n: usize, jobs: &mut [(bool, bool, &[T], &[T], &mut [T])]) {
+    if n == 0 || jobs.is_empty() {
+        return;
+    }
+    let work = jobs.len() * n * n * n;
+    let ways = if T::precision_bits() <= 53 && n >= GEMM_TILE {
+        tasks::<T>(work, jobs.len() * n.div_ceil(GEMM_TILE)).min(2 * rayon::current_num_threads())
+    } else {
+        1
+    };
+    let len = if ways <= 1 {
+        n
+    } else {
+        n.div_ceil(ways.div_ceil(jobs.len())).max(GEMM_TILE).min(n)
+    };
+    let tiles = n.div_ceil(len);
+    let outs: Vec<Out<T>> = jobs.iter_mut().map(|j| Out(j.4.as_mut_ptr())).collect();
+    let ins: Vec<(bool, bool, &[T], &[T])> = jobs.iter().map(|j| (j.0, j.1, j.2, j.3)).collect();
+    let run = |item: usize| {
+        let ((ta, tb, a, b), c0) = (ins[item / tiles], item % tiles * len);
+        let cols = len.min(n - c0);
+        let (ni, t) = (n as i32, |x: bool| if x { b'T' } else { b'N' });
+        // SAFETY: this item alone owns columns `[c0, c0 + cols)` of its output.
+        let out =
+            unsafe { std::slice::from_raw_parts_mut(outs[item / tiles].0.add(c0 * n), cols * n) };
+        let b = &b[if tb { c0 } else { c0 * n }..];
+        T::xgemm(
+            t(ta),
+            t(tb),
+            ni,
+            cols as i32,
+            ni,
+            T::one(),
+            a,
+            ni,
+            b,
+            ni,
+            T::zero(),
+            out,
+            ni,
+        );
+    };
+    if tiles == 1 && (ways <= 1 || jobs.len() == 1) {
+        (0..jobs.len()).for_each(run);
+    } else {
+        items::<T>(jobs.len() * tiles, work, run);
+    }
+}
+
+pub(super) fn gemm<T: FloatT>(ta: bool, tb: bool, n: usize, a: &[T], b: &[T], c: &mut [T]) {
+    gemm_jobs(n, &mut [(ta, tb, a, b, c)]);
+}
+
+/// Lower Cholesky factor in place (upper triangle zeroed); false unless ≻ 0.
+/// Wide types go left-looking on rows, each entry one exact dot product
+/// rounded once (3× faster than potrf's FMA chains at order 72); binary64
+/// keeps LAPACK.
+pub(super) fn cholesky<T: FloatT>(n: usize, a: &mut [T]) -> bool {
+    if T::precision_bits() <= 53 {
+        let mut info = 0;
+        T::xpotrf(b'L', n as i32, a, n as i32, &mut info);
+        if info != 0 {
+            return false;
+        }
+        for j in 0..n {
+            for i in 0..j {
+                a[i + j * n] = T::zero();
+            }
+        }
+        return (0..n).all(|i| a[i + i * n].is_finite() && a[i + i * n] > T::zero());
+    }
+    if n > BASE {
+        if !cholesky_rec(n, a, n) {
+            return false;
+        }
+        for j in 1..n {
+            a[j * n..j * n + j].fill(T::zero());
+        }
+        return true;
+    }
+    cholesky_dots(n, a)
+}
+
+/// Wide [`cholesky`] of order `n`, left-looking on rows: each entry one
+/// exact dot product rounded once (3× faster than potrf's FMA chains at
+/// order 72).
+fn cholesky_dots<T: FloatT>(n: usize, a: &mut [T]) -> bool {
+    use sdpx_arithmetic::inner_parallel as ip;
+    crate::algebra::scratch::with_scratch(|(r, col): &mut (Vec<T>, Vec<T>)| {
+        r.resize(n * n, T::zero());
+        // rows per piece: quarter-grain keeps 16 workers busy on n = 64..128
+        let grain = (ip::grain() / 4 / ip::weight(T::precision_bits() as usize)).max(1);
+        for j in 0..n {
+            let rj = j * n;
+            let d = a[j + j * n] - T::dot_slices(&r[rj..rj + j], &r[rj..rj + j]);
+            if !(d.is_finite() && d > T::zero()) {
+                return false;
+            }
+            let d = d.sqrt();
+            r[rj + j] = d;
+            let rr: &[T] = r;
+            let entry = |i: usize| {
+                (a[i + j * n] - T::dot_slices(&rr[i * n..i * n + j], &rr[rj..rj + j])) / d
+            };
+            let rows = n - j - 1;
+            let tile = (grain / j.max(1) as u128).max(1) as usize;
+            col.resize(rows, T::zero());
+            pieces::<T>(col, tile, rows * j, |k, p| {
+                for (q, v) in p.iter_mut().enumerate() {
+                    *v = entry(j + 1 + k * tile + q);
+                }
+            });
+            for (i, &v) in (j + 1..n).zip(col.iter()) {
+                r[i * n + j] = v;
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                a[i + j * n] = if i < j { T::zero() } else { r[j + i * n] };
+            }
+        }
+        true
+    })
+}
+
+/// Lower Cholesky factor of the order-`n` block at `a` (leading dimension
+/// `ld`) in place, upper triangle untouched. Halving recursively makes the
+/// panel solve and the Schur update large exact products (each entry the
+/// exact sum rounded once, then subtracted), so residue operands are encoded
+/// once per large product; blocks up to [`BASE`] take [`cholesky_dots`].
+fn cholesky_rec<T: FloatT>(n: usize, a: &mut [T], ld: usize) -> bool {
+    if n <= BASE {
+        let mut b = vec![T::zero(); n * n];
+        for j in 0..n {
+            b[j + j * n..(j + 1) * n].copy_from_slice(&a[j + j * ld..n + j * ld]);
+        }
+        if !cholesky_dots(n, &mut b) {
+            return false;
+        }
+        for j in 0..n {
+            a[j + j * ld..n + j * ld].copy_from_slice(&b[j + j * n..(j + 1) * n]);
+        }
+        return true;
+    }
+    let (n1, n2) = (n / 2, n - n / 2);
+    if !cholesky_rec(n1, a, ld) {
+        return false;
+    }
+    let l11: Vec<T> = (0..n1 * n1).map(|e| a[e % n1 + e / n1 * ld]).collect();
+    solve_lower_t(n2, n1, &l11, n1, &mut a[n1..], ld);
+    let (left, right) = a.split_at_mut(n1 * ld);
+    let l21 = &left[n1..];
+    // packed (j, i), j ≤ i, is the Schur term (i, j)
+    let mut packed = zeros::<T>(n2 * (n2 + 1) / 2);
+    let ways = tasks::<T>(n2 * n2 * n1 / 2, usize::MAX);
+    let upper = crate::algebra::with_split_hint(ways, || {
+        T::xgemm_upper_exact(
+            b'N',
+            b'T',
+            n2,
+            n2,
+            n1,
+            l21,
+            ld,
+            l21,
+            ld,
+            &mut packed,
+            None,
+            None,
+        )
+    });
+    if upper {
+        columns(right, (n, n2, ld), |j, c| {
+            for i in j..n2 {
+                c[n1 + i] -= packed[i * (i + 1) / 2 + j];
+            }
+        });
+    } else {
+        let mut s = vec![T::zero(); n2 * n2];
+        product((b'N', b'T'), (n2, n2, n1), (l21, ld), (l21, ld), &mut s);
+        for j in 0..n2 {
+            for i in j..n2 {
+                right[n1 + i + j * ld] -= s[i + j * n2];
+            }
+        }
+    }
+    cholesky_rec(n2, &mut right[n1..], ld)
+}
+
+/// X·Lᵀ = B for X (`m × n`, overwriting B with leading dimension `ldb`),
+/// L lower of order `n`: recursive halves of L with one exact product
+/// update between them; up to [`BASE`] columns, rows of B solve
+/// independently by exact dots.
+fn solve_lower_t<T: FloatT>(m: usize, n: usize, l: &[T], ldl: usize, b: &mut [T], ldb: usize) {
+    if n <= BASE {
+        let lr: Vec<T> = (0..n * n).map(|e| l[e / n + e % n * ldl]).collect();
+        let mut rows: Vec<T> = (0..m * n).map(|e| b[e / n + e % n * ldb]).collect();
+        pieces::<T>(&mut rows, n, m * n * n / 2, |_, x| {
+            for j in 0..n {
+                let v = x[j] - T::dot_slices(&x[..j], &lr[j * n..j * n + j]);
+                x[j] = v / lr[j + j * n];
+            }
+        });
+        for (e, v) in rows.into_iter().enumerate() {
+            b[e / n + e % n * ldb] = v;
+        }
+        return;
+    }
+    let (n1, n2) = (n / 2, n - n / 2);
+    solve_lower_t(m, n1, l, ldl, b, ldb);
+    let (b1, b2) = b.split_at_mut(n1 * ldb);
+    let mut p = zeros::<T>(m * n2);
+    product(
+        (b'N', b'T'),
+        (m, n2, n1),
+        (b1, ldb),
+        (&l[n1..], ldl),
+        &mut p,
+    );
+    columns(b2, (m, n2, ldb), |j, c| {
+        for (c, &v) in c.iter_mut().zip(&p[j * m..(j + 1) * m]) {
+            *c -= v;
+        }
+    });
+    solve_lower_t(m, n2, &l[n1 + n1 * ldl..], ldl, b2, ldb);
+}
+
+/// L⁻¹ of a lower triangular L by forward substitution (lower triangle),
+/// each entry one exact dot product; binary64 solves against the identity
+/// with TRSM.
+pub(super) fn lower_inverse<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
+    li.fill(T::zero());
+    if T::precision_bits() <= 53 {
+        (0..n).for_each(|i| li[i + i * n] = T::one());
+        T::xtrsm_lower(n, l, li, false);
+        return;
+    }
+    if n > BASE {
+        return lower_inverse_rec(n, l, n, li, n);
+    }
+    lower_inverse_dots(n, l, li);
+}
+
+fn lower_inverse_dots<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
+    crate::algebra::scratch::with_scratch(|rows: &mut Vec<T>| {
+        rows.resize(n * n, T::zero());
+        for j in 0..n {
+            for i in j..n {
+                rows[j + i * n] = l[i + j * n];
+            }
+        }
+        let rows_ref: &[T] = rows;
+        // columns are independent
+        pieces::<T>(li, n, n * n * n / 6, |col, lc| {
+            lc[col] = T::one() / l[col + col * n];
+            for i in col + 1..n {
+                let v = T::dot_slices(&rows_ref[i * n + col..i * n + i], &lc[col..i]);
+                lc[i] = -v / l[i + i * n];
+            }
+        });
+    });
+}
+
+/// L⁻¹ (`x`, leading dimension `ldx`, strict upper triangle left zero) of
+/// the order-`n` lower L at `l`: X21 = −X22·(L21·X11) from the inverses of
+/// the halves, two exact products per level; up to [`BASE`],
+/// [`lower_inverse_dots`]. The second product is formed transposed,
+/// X21ᵀ = −Tᵀ·X22ᵀ, so both right operands are triangular and the residue
+/// product skips their zero inner terms.
+fn lower_inverse_rec<T: FloatT>(n: usize, l: &[T], ldl: usize, x: &mut [T], ldx: usize) {
+    if n <= BASE {
+        let lb: Vec<T> = (0..n * n).map(|e| l[e % n + e / n * ldl]).collect();
+        let mut xb = vec![T::zero(); n * n];
+        lower_inverse_dots(n, &lb, &mut xb);
+        for j in 0..n {
+            x[j + j * ldx..n + j * ldx].copy_from_slice(&xb[j + j * n..(j + 1) * n]);
+        }
+        return;
+    }
+    let (n1, n2) = (n / 2, n - n / 2);
+    let (x1, x2) = x.split_at_mut(n1 * ldx);
+    let split = rayon::current_thread_index().is_some()
+        && tasks::<T>((n1 * n1 * n1 + n2 * n2 * n2) / 6, 2) > 1;
+    join_if(
+        split,
+        || lower_inverse_rec(n1, l, ldl, x1, ldx),
+        || lower_inverse_rec(n2, &l[n1 + n1 * ldl..], ldl, &mut x2[n1..], ldx),
+    );
+    let mut t = zeros::<T>(n2 * n1);
+    product(
+        (b'N', b'N'),
+        (n2, n1, n1),
+        (&l[n1..], ldl),
+        (x, ldx),
+        &mut t,
+    );
+    let mut p = zeros::<T>(n1 * n2);
+    product(
+        (b'T', b'T'),
+        (n1, n2, n2),
+        (&t, n2),
+        (&x[n1 + n1 * ldx..], ldx),
+        &mut p,
+    );
+    columns(x, (n, n1, ldx), |j, c| {
+        for i in 0..n2 {
+            c[n1 + i] = -p[j + i * n1];
+        }
+    });
+}
+
+/// Inverse of a symmetric positive definite matrix from its lower factor:
+/// L⁻ᵀL⁻¹ (LAPACK's potri: a third of the products of solving against the
+/// identity), each entry one exact dot product of two columns of L⁻¹.
+/// `None` if an entry is not finite. Each buffer is freed after its last
+/// use: the four order-2652 S₀ of Hubbard all3, inverted together, held L,
+/// L⁻¹, the inverse and the product's residues at once (1.67 GB each).
+pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> {
+    if n == 0 {
+        return Some(l);
+    }
+    let finite = |v: &[T]| v.iter().all(|v| v.is_finite());
+    let mirror = |out: &mut [T]| {
+        for j in 0..n {
+            for i in j + 1..n {
+                out[j + i * n] = out[i + j * n];
+            }
+        }
+    };
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`, checked by `TypeId`. `dpotri` computes
+        // (L L^T)^{-1} in place in the lower triangle using half the flops
+        // and zero extra n×n allocations compared to trsm + syrk.
+        let l_f64: &mut [f64] =
+            unsafe { std::slice::from_raw_parts_mut(l.as_mut_ptr() as *mut f64, l.len()) };
+        let ni = n as i32;
+        let mut info = 0i32;
+        unsafe {
+            lapack::dpotri(b'L', ni, l_f64, ni, &mut info);
+        }
+        if info != 0 {
+            return None;
+        }
+        mirror(&mut l);
+        return finite(&l).then_some(l);
+    }
+    let mut li = zeros::<T>(n * n);
+    lower_inverse(n, &l, &mut li);
+    drop(l);
+    if T::precision_bits() <= 53 {
+        let mut out = zeros::<T>(n * n);
+        let ni = n as i32;
+        T::xsyrk(
+            b'L',
+            b'T',
+            ni,
+            ni,
+            T::one(),
+            &li,
+            ni,
+            T::zero(),
+            &mut out,
+            ni,
+        );
+        mirror(&mut out);
+        return finite(&out).then_some(out);
+    }
+    // One exact symmetric product (residue operands encoded once), else
+    // exact dots: either way each entry is one exact sum rounded once.
+    let mut packed = zeros::<T>(n * (n + 1) / 2);
+    let ways = tasks::<T>(n * n * n / 2, usize::MAX);
+    let exact = crate::algebra::with_split_hint(ways, || {
+        T::xgemm_upper_exact(b'T', b'N', n, n, n, &li, n, &li, n, &mut packed, None, None)
+    });
+    if exact {
+        drop(li);
+        let mut out = zeros::<T>(n * n);
+        pieces::<T>(&mut out, n, n * n, |j, oc| {
+            oc[..=j].copy_from_slice(&packed[j * (j + 1) / 2..j * (j + 1) / 2 + j + 1]);
+            for i in j + 1..n {
+                oc[i] = packed[i * (i + 1) / 2 + j];
+            }
+        });
+        return finite(&packed).then_some(out);
+    }
+    drop(packed);
+    let mut out = zeros::<T>(n * n);
+    pieces::<T>(&mut out, n, n * n * n / 6, |j, oc| {
+        for i in j..n {
+            oc[i] = T::dot_slices(&li[i + i * n..(i + 1) * n], &li[i + j * n..(j + 1) * n]);
+        }
+    });
+    mirror(&mut out);
+    finite(&out).then_some(out)
+}
+
+pub(super) fn symmetrize<T: FloatT>(n: usize, a: &mut [T]) {
+    // Item k owns the pairs whose larger index lies in its block of W.
+    const W: usize = 16;
+    let half: T = (0.5).as_T();
+    let base = Out(a.as_mut_ptr());
+    items::<T>(n.div_ceil(W), n * n / 2, |k| {
+        let (a, j0, j1) = (&base, k * W, (k * W + W).min(n));
+        for i in 0..j1 {
+            for j in j0.max(i + 1)..j1 {
+                // SAFETY: (i, j) and (j, i) belong to item k alone.
+                unsafe {
+                    let (u, l) = (a.0.add(i + j * n), a.0.add(j + i * n));
+                    let v = (*u + *l) * half;
+                    *u = v;
+                    *l = v;
+                }
+            }
+        }
+    });
+}
+
+/// Symmetric eigendecomposition (ascending), vectors in `u`.
+pub(super) fn sym_eig<T: FloatT>(n: usize, a: &mut [T], w: &mut [T], u: &mut [T]) -> bool {
+    crate::algebra::scratch::with_scratch(
+        |(isuppz, work, iwork): &mut (Vec<i32>, Vec<T>, Vec<i32>)| {
+            let ni = n as i32;
+            let (mut m, mut info) = (0, 0);
+            isuppz.resize(2 * n.max(1), 0);
+            if work.is_empty() {
+                work.push(T::zero());
+            }
+            if iwork.is_empty() {
+                iwork.push(0);
+            }
+            let (zero, tol) = (T::zero(), -T::one());
+            T::xsyevr(
+                b'V', b'A', b'U', ni, a, ni, zero, zero, 0, 0, tol, &mut m, w, u, ni, isuppz, work,
+                -1, iwork, -1, &mut info,
+            );
+            if info != 0 {
+                return false;
+            }
+            let lwork = work[0].to_usize().unwrap_or(1).max(1);
+            let liwork = iwork[0].max(1) as usize;
+            work.resize(lwork, T::zero());
+            iwork.resize(liwork, 0);
+            T::xsyevr(
+                b'V',
+                b'A',
+                b'U',
+                ni,
+                a,
+                ni,
+                zero,
+                zero,
+                0,
+                0,
+                tol,
+                &mut m,
+                w,
+                u,
+                ni,
+                isuppz,
+                work,
+                lwork as i32,
+                iwork,
+                liwork as i32,
+                &mut info,
+            );
+            info == 0 && m == ni
+        },
+    )
+}
+
+pub(super) fn smat<T: FloatT>(n: usize, x: &[T], out: &mut [T]) {
+    let r = T::FRAC_1_SQRT_2();
+    if n < 64 {
+        for j in 0..n {
+            for i in 0..j {
+                let v = x[tri(i, j)] * r;
+                out[i + j * n] = v;
+                out[j + i * n] = v;
+            }
+            out[j + j * n] = x[tri(j, j)];
+        }
+        return;
+    }
+    pieces::<T>(&mut out[..n * n], n, n * n, |j, col| {
+        for (i, o) in col.iter_mut().enumerate() {
+            *o = match i.cmp(&j) {
+                std::cmp::Ordering::Less => x[tri(i, j)] * r,
+                std::cmp::Ordering::Equal => x[tri(j, j)],
+                std::cmp::Ordering::Greater => x[tri(j, i)] * r,
+            };
+        }
+    });
+}
+
+pub(super) fn svec<T: FloatT>(n: usize, a: &[T], out: &mut [T]) {
+    let r = T::FRAC_1_SQRT_2();
+    if n < 64 {
+        for j in 0..n {
+            for i in 0..j {
+                out[tri(i, j)] = (a[i + j * n] + a[j + i * n]) * r;
+            }
+            out[tri(j, j)] = a[j + j * n];
+        }
+        return;
+    }
+    let base = Out(out[..n * (n + 1) / 2].as_mut_ptr());
+    items::<T>(n, n * n, |j| {
+        let base = &base;
+        for i in 0..j {
+            // SAFETY: entries `tri(·, j)` of column `j` belong to item `j` alone.
+            unsafe { *base.0.add(tri(i, j)) = (a[i + j * n] + a[j + i * n]) * r };
+        }
+        // SAFETY: as above.
+        unsafe { *base.0.add(tri(j, j)) = a[j + j * n] };
+    });
+}
+
+/// [`congruence`] of each `n × n` matrix stacked in `m`, batching binary64
+/// products across all stacked matrices as one [`gemm_jobs`] call per side.
+pub(super) fn congruences<T: FloatT>(
+    n: usize,
+    b: &[T],
+    m: &[T],
+    left_t: bool,
+    tmp: &mut [T],
+    out: &mut [T],
+) {
+    let nn = n * n;
+    if T::precision_bits() > 53 {
+        for ((mi, ti), oi) in m
+            .chunks_exact(nn)
+            .zip(tmp.chunks_exact_mut(nn))
+            .zip(out.chunks_exact_mut(nn))
+        {
+            congruence(n, b, mi, left_t, ti, oi);
+        }
+        return;
+    }
+    let mut jobs: Vec<_> = m
+        .chunks_exact(nn)
+        .zip(tmp.chunks_exact_mut(nn))
+        .map(|(m, t)| (false, !left_t, m, b, t))
+        .collect();
+    gemm_jobs(n, &mut jobs);
+    let mut jobs: Vec<_> = tmp
+        .chunks_exact(nn)
+        .zip(out.chunks_exact_mut(nn))
+        .map(|(t, o)| (left_t, false, b, t, o))
+        .collect();
+    gemm_jobs(n, &mut jobs);
+    for o in out.chunks_exact_mut(nn) {
+        symmetrize(n, o);
+    }
+}
+
+/// `out = Bᵀ·M·B` (`left_t`) or `B·M·Bᵀ` for symmetric `M`, through `tmp`.
+/// At wide precision, routes through one exact upper-triangle RNS congruence
+/// (rounded once, sharing `B`'s residues and inner-parallel split hint) when
+/// profitable, falling back to `product` + `symmetrize`.
+pub(super) fn congruence<T: FloatT>(
+    n: usize,
+    b: &[T],
+    m: &[T],
+    left_t: bool,
+    tmp: &mut [T],
+    out: &mut [T],
+) {
+    if T::precision_bits() > 53 && n > 0 {
+        let ta = if left_t { b'T' } else { b'N' };
+        let ways = tasks::<T>(2 * n * n * n, usize::MAX);
+        let exact = crate::algebra::with_split_hint(ways, || {
+            T::xcongruence_exact(ta, n, n, b, n, m, n, out, true, None, None)
+        });
+        if exact {
+            for j in 0..n {
+                for i in 0..j {
+                    out[j + i * n] = out[i + j * n];
+                }
+            }
+            return;
+        }
+    }
+    if left_t {
+        product((b'N', b'N'), (n, n, n), (m, n), (b, n), tmp); // M B
+        product((b'T', b'N'), (n, n, n), (b, n), (tmp, n), out); // Bᵀ M B
+    } else {
+        product((b'N', b'T'), (n, n, n), (m, n), (b, n), tmp); // M Bᵀ
+        product((b'N', b'N'), (n, n, n), (b, n), (tmp, n), out); // B M Bᵀ
+    }
+    symmetrize(n, out);
+}
+
+/// Solve `L Lᵀ out = v` given lower Cholesky factor `l` (`dim × dim`,
+/// column-major), without forming `(L Lᵀ)⁻¹`. Uses `blas::dtrsv` for binary64
+/// and exact dots for wide precision.
+pub(super) fn cholesky_solve<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut [T]) {
+    if dim == 0 {
+        return;
+    }
+    out[..dim].copy_from_slice(&v[..dim]);
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`, checked by `TypeId`.
+        unsafe {
+            let lf = std::slice::from_raw_parts(l.as_ptr() as *const f64, dim * dim);
+            let of = std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut f64, dim);
+            let d = dim as i32;
+            blas::dtrsv(b'L', b'N', b'N', d, lf, d, of, 1);
+            blas::dtrsv(b'L', b'T', b'N', d, lf, d, of, 1);
+        }
+        return;
+    }
+    // Forward solve: L y = v (row-wise exact dot when dim >= 16, else column AXPY).
+    for j in 0..dim {
+        let lj = &l[j * dim..];
+        let yj = out[j] / lj[j];
+        out[j] = yj;
+        for i in j + 1..dim {
+            out[i] -= lj[i] * yj;
+        }
+    }
+    // Backward solve: Lᵀ x = y (contiguous column `j` of L read by `dot_slices`).
+    for j in (0..dim).rev() {
+        let lj = &l[j * dim..];
+        let mut s = out[j];
+        if j + 1 < dim {
+            s -= T::dot_slices(&lj[j + 1..dim], &out[j + 1..dim]);
+        }
+        out[j] = s / lj[j];
+    }
+}
+
+/// Compute `wᵀ (L Lᵀ)⁻¹ w = ‖L⁻¹ w‖²` given lower Cholesky factor `l`
+/// (`dim × dim`, column-major). Uses `blas::dtrsv` + `ddot` for binary64.
+pub(super) fn cholesky_norm<T: FloatT>(dim: usize, l: &[T], mut w: Vec<T>) -> T {
+    if dim == 0 {
+        return T::zero();
+    }
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`, checked by `TypeId`.
+        let q = unsafe {
+            let lf = std::slice::from_raw_parts(l.as_ptr() as *const f64, dim * dim);
+            let wf = std::slice::from_raw_parts_mut(w.as_mut_ptr() as *mut f64, dim);
+            let d = dim as i32;
+            blas::dtrsv(b'L', b'N', b'N', d, lf, d, wf, 1);
+            blas::ddot(d, wf, 1, wf, 1)
+        };
+        return T::from_f64(q).unwrap();
+    }
+    let mut q = T::zero();
+    for j in 0..dim {
+        let lj = &l[j * dim..];
+        let wj = w[j] / lj[j];
+        q += wj * wj;
+        for i in j + 1..dim {
+            w[i] -= lj[i] * wj;
+        }
+    }
+    q
+}
+
+/// Apply `out = L Lᵀ v` given lower Cholesky factor `l` (`dim × dim`,
+/// column-major): `u = Lᵀ v`, `out = L u`. Uses `blas::dtrmv` for binary64
+/// and contiguous `dot_slices` for wide precision.
+pub(super) fn cholesky_apply<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut [T]) {
+    if dim == 0 {
+        return;
+    }
+    out[..dim].copy_from_slice(&v[..dim]);
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`, checked by `TypeId`.
+        unsafe {
+            let lf = std::slice::from_raw_parts(l.as_ptr() as *const f64, dim * dim);
+            let of = std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut f64, dim);
+            let d = dim as i32;
+            blas::dtrmv(b'L', b'T', b'N', d, lf, d, of, 1);
+            blas::dtrmv(b'L', b'N', b'N', d, lf, d, of, 1);
+        }
+        return;
+    }
+    crate::algebra::scratch::with_scratch(|u: &mut Vec<T>| {
+        u.resize(dim, T::zero());
+        // u[j] = (Lᵀ v)[j] = dot(L[j..dim, j], v[j..dim]) (contiguous!)
+        for j in 0..dim {
+            let lj = &l[j * dim..];
+            u[j] = T::dot_slices(&lj[j..dim], &v[j..dim]);
+        }
+        // out = L u = Σ_j u[j] * L[j..dim, j]
+        out[..dim].fill(T::zero());
+        for j in 0..dim {
+            let uj = u[j];
+            let lj = &l[j * dim..];
+            for i in j..dim {
+                out[i] += lj[i] * uj;
+            }
+        }
+    });
+}
+
+/// Symmetric matrix-vector product `out = s * v` for a symmetric column-major
+/// `dim × dim` matrix `s` (`chunk` rows per parallel piece). Uses `blas::dsymv`
+/// on single-threaded `f64` and contiguous row-wise `T::dot_slices` otherwise
+/// (since `s` is symmetric, row `i` equals column `i`).
+pub(super) fn sym_matvec<T: FloatT>(dim: usize, chunk: usize, s: &[T], v: &[T], out: &mut [T]) {
+    if dim == 0 {
+        return;
+    }
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
+        && tasks::<T>(dim * dim, dim.div_ceil(chunk.max(1))) <= 1
+    {
+        // SAFETY: `T` is `f64`, checked by `TypeId`.
+        unsafe {
+            let sf = std::slice::from_raw_parts(s.as_ptr() as *const f64, s.len());
+            let vf = std::slice::from_raw_parts(v.as_ptr() as *const f64, v.len());
+            let of = std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut f64, out.len());
+            let d = dim as i32;
+            blas::dsymv(b'L', d, 1.0, sf, d, vf, 1, 0.0, of, 1);
+        }
+        return;
+    }
+    let piece_len = chunk.max(1);
+    pieces::<T>(out, piece_len, dim * dim, |piece, rows| {
+        let i0 = piece * piece_len;
+        for (k, y) in rows.iter_mut().enumerate() {
+            let i = i0 + k;
+            *y = T::dot_slices(&s[i * dim..(i + 1) * dim], v);
+        }
+    });
+}
+
+/// Common barrier-oracle interface shared by `OpRelEntropyCone` and
+/// `OpRelEntropyLimitCone` for third-order correctors, line search, and
+/// barrier evaluation.
+pub(super) trait OreOracle<T: FloatT>: Sized + Send {
+    fn ensure_second_order(&mut self);
+    fn hess_prod(&mut self, d: &[T], out: &mut [T]);
+    #[cfg(test)]
+    fn gradient(&self, out: &mut [T]);
+    fn barrier_dual_form(&mut self, z: &[T]) -> Option<T>;
+}
+
+/// Packs the block-diagonal eigen-coordinate scaling `D = diag(Z ⊗_s Z, S₀⁻¹) / μ`
+/// into `hs_block`, supporting both compact `[tri(tn), tri(ny)]` and full
+/// `tri(tn + ny)` layouts.
+pub(super) fn pack_ore_hs<T: FloatT>(
+    n: usize,
+    ny: usize,
+    inv_mu: T,
+    zh: &[T],
+    s0i: &[T],
+    hs_block: &mut [T],
+) {
+    let tn = triangular_number(n);
+    let compact = hs_block.len() == triangular_number(tn) + triangular_number(ny);
+    let sqrt2 = T::SQRT_2();
+    let z = |i: usize, j: usize| zh[i + j * n];
+    let mut idx = 0;
+    for l in 0..n {
+        for k in 0..=l {
+            for j in 0..=l {
+                for i in 0..=j {
+                    if tri(i, j) > tri(k, l) {
+                        break;
+                    }
+                    hs_block[idx] = inv_mu
+                        * match (i == j, k == l) {
+                            (false, false) => z(i, k) * z(j, l) + z(i, l) * z(j, k),
+                            (true, false) => sqrt2 * z(j, l) * z(j, k),
+                            (false, true) => sqrt2 * z(i, l) * z(j, k),
+                            (true, true) => z(j, l) * z(j, l),
+                        };
+                    idx += 1;
+                }
+            }
+        }
+    }
+    for j in 0..ny {
+        if !compact {
+            hs_block[idx..idx + tn].fill(T::zero());
+            idx += tn;
+        }
+        for i in 0..=j {
+            hs_block[idx] = if s0i.is_empty() {
+                T::nan()
+            } else {
+                inv_mu * s0i[i + j * ny]
+            };
+            idx += 1;
+        }
+    }
+}
+
+/// ∇³f(s)[h, h] by central differences of the gradient along h/‖h‖ₛ with step ε_mach^¼.
+#[cfg(test)]
+pub(super) fn ore_third_order<T: FloatT, O: OreOracle<T>>(
+    s: &[T],
+    h: &[T],
+    make: impl Fn(&[T]) -> Option<O>,
+) -> Option<Vec<T>> {
+    let mut o = make(s)?;
+    let mut hh = vec![T::zero(); h.len()];
+    o.hess_prod(h, &mut hh);
+    let norm2 = hh.dot(h);
+    if !(norm2 > T::zero()) || !norm2.is_finite() {
+        return None;
+    }
+    let eps = T::epsilon().sqrt().sqrt().min((0.25).as_T());
+    let step = eps / norm2.sqrt();
+    let mut g0 = vec![T::zero(); h.len()];
+    o.gradient(&mut g0);
+    let mut out = vec![T::zero(); h.len()];
+    let mut w = vec![T::zero(); h.len()];
+    for sign in [T::one(), -T::one()] {
+        w.waxpby(T::one(), s, sign * step, h);
+        let p = make(&w)?;
+        p.gradient(&mut hh);
+        out.iter_mut().zip(&hh).for_each(|(o, &g)| *o += g);
+    }
+    let scale = norm2 / (eps * eps);
+    out.iter_mut()
+        .zip(&g0)
+        .for_each(|(o, &g)| *o = (*o - g - g) * scale);
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Points `s ± t a` with `‖t a‖ₛ = ε_mach^¼` (inside the Dikin ellipsoid),
+/// returning `(t, oracle(s + ta), oracle(s - ta))`.
+#[allow(clippy::type_complexity)]
+pub(super) fn ore_mixed_points<T: FloatT, O: OreOracle<T>>(
+    s: &[T],
+    at_s: Option<&mut O>,
+    a: &[T],
+    paired: bool,
+    make: &(impl Fn(&[T]) -> Option<O> + Sync),
+) -> Option<(T, O, O)> {
+    let mut fresh = None;
+    let o = match at_s {
+        Some(o) => o,
+        None => fresh.insert(make(s)?),
+    };
+    let mut ha = vec![T::zero(); a.len()];
+    o.hess_prod(a, &mut ha);
+    let norm2 = ha.dot(a);
+    if !(norm2 > T::zero()) || !norm2.is_finite() {
+        return None;
+    }
+    let eps = T::epsilon().sqrt().sqrt().min((0.1).as_T());
+    let t = eps / norm2.sqrt();
+    let point = |sign: T| {
+        let mut w = vec![T::zero(); a.len()];
+        w.waxpby(T::one(), s, sign * t, a);
+        let mut p = make(&w)?;
+        p.ensure_second_order();
+        Some(p)
+    };
+    let (plus, minus) = join_if(paired, || point(T::one()), || point(-T::one()));
+    Some((t, plus?, minus?))
+}
+
+/// `∇³f(s)[a, b] = d/dt ∇²f(s + ta)b` by central differences at the points of
+/// [`ore_mixed_points`].
+pub(super) fn ore_third_mixed_at<T: FloatT, O: OreOracle<T>>(
+    (t, mut plus, mut minus): (T, O, O),
+    b: &[T],
+    paired: bool,
+) -> Option<Vec<T>> {
+    let prod = |o: &mut O| {
+        let mut h = vec![T::zero(); b.len()];
+        o.hess_prod(b, &mut h);
+        h
+    };
+    let (hp, hm) = join_if(paired, || prod(&mut plus), || prod(&mut minus));
+    let mut out = vec![T::zero(); b.len()];
+    for (sign, h) in [(T::one(), &hp), (-T::one(), &hm)] {
+        out.iter_mut().zip(h).for_each(|(o, &h)| *o += sign * h);
+    }
+    let scale = (t + t).recip();
+    out.iter_mut().for_each(|o| *o *= scale);
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Shared `combined_ds_shift` for ORE and ORE-limit cones:
+/// `ds = Hs z − (1 + σμ/μ)s − ½(1 − σ^{1/3}) Hs ∇³f(s)[Δs, H⁻¹Δz]`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_combined_ds_shift<T: FloatT, O: OreOracle<T>>(
+    shift: &mut [T],
+    step_z: &[T],
+    step_s: &[T],
+    σμ: T,
+    mu: T,
+    s: &[T],
+    z: &[T],
+    hz: &mut [T],
+    at_s: Option<&mut O>,
+    hs_prod: &(impl Fn(&mut [T], &[T]) + Sync),
+    make_oracle: &(impl Fn(&[T]) -> Option<O> + Sync),
+) {
+    let paired = sdpx_arithmetic::inner_parallel::paired();
+    let len = shift.len();
+    let ((_, w), points) = join_if(
+        paired,
+        || {
+            join_if(
+                paired,
+                || hs_prod(hz, z),
+                || {
+                    let mut w = vec![T::zero(); len];
+                    hs_prod(&mut w, step_z);
+                    w.iter_mut().for_each(|v| *v *= mu);
+                    w
+                },
+            )
+        },
+        || ore_mixed_points(s, at_s, step_s, paired, make_oracle),
+    );
+    let c = T::one() + σμ / mu;
+    for ((o, &h), &si) in shift.iter_mut().zip(hz.iter()).zip(s) {
+        *o = h - c * si;
+    }
+    if let Some(v) = points.and_then(|p| ore_third_mixed_at(p, &w, paired)) {
+        let mut u = vec![T::zero(); v.len()];
+        hs_prod(&mut u, &v);
+        let σ = (σμ / mu).max(T::zero()).min(T::one());
+        let half: T = (0.5).as_T();
+        let weight = half * (T::one() - σ.cbrt());
+        shift
+            .iter_mut()
+            .zip(&u)
+            .for_each(|(o, &ui)| *o -= weight * ui);
+    }
+}
+
+/// Shared primal+dual speculative backtracking line search for ORE and ORE-limit cones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
+    n: usize,
+    trial_bytes: usize,
+    exact_pairs: bool,
+    dz: &[T],
+    ds: &[T],
+    z: &[T],
+    s: &[T],
+    step: T,
+    αmin: T,
+    αmax: T,
+    work: &mut [T],
+    cg: &mut u32,
+    make_oracle: &(impl Fn(&[T]) -> Option<O> + Sync),
+    dual_ok: &(impl Fn(&mut O, &[T], &[T], &mut u32) -> bool + Sync),
+) -> (T, T) {
+    let mut wz = vec![T::zero(); work.len()];
+    let pool_ways = rayon::current_thread_index().map_or(1, |_| rayon::current_num_threads());
+    let mut at = None;
+    let αs = if αmax <= αmin {
+        T::zero()
+    } else {
+        work.waxpby(T::one(), s, αmax, ds);
+        if let Some(o) = make_oracle(work) {
+            at = Some((αmax, o));
+            αmax
+        } else if pool_ways > 1 {
+            let mut α = αmax * step;
+            let mut found = T::zero();
+            while α > αmin {
+                let mut batch = Vec::with_capacity(pool_ways);
+                while batch.len() < pool_ways && α > αmin {
+                    batch.push(α);
+                    α *= step;
+                }
+                let mut trials: Vec<Option<O>> = batch
+                    .par_iter()
+                    .map(|&a| {
+                        let mut p = vec![T::zero(); s.len()];
+                        p.waxpby(T::one(), s, a, ds);
+                        make_oracle(&p)
+                    })
+                    .collect();
+                if let Some(i) = trials.iter().position(Option::is_some) {
+                    found = batch[i];
+                    work.waxpby(T::one(), s, found, ds);
+                    at = Some((found, trials[i].take().unwrap()));
+                    break;
+                }
+            }
+            found
+        } else {
+            let mut α = αmax * step;
+            let mut found = T::zero();
+            while α > αmin {
+                work.waxpby(T::one(), s, α, ds);
+                at = make_oracle(work).map(|o| (α, o));
+                if at.is_some() {
+                    found = α;
+                    break;
+                }
+                α *= step;
+            }
+            found
+        }
+    };
+    let trial_bytes = trial_bytes.max(1);
+    let ways = pool_ways.min(((512 << 20) / trial_bytes).max(1));
+    let split = heavy::<T>(n);
+    // Exact pairs (`set_kkt`) start at αs so the certified pair can be taken as is.
+    let mut α = if exact_pairs { αs } else { αmax };
+    let mut αz = T::zero();
+    while α > αmin {
+        if α >= αs || ways == 1 {
+            let _inner = (split && rayon::current_thread_index().is_some())
+                .then(sdpx_arithmetic::inner_parallel::Guard::enter);
+            wz.waxpby(T::one(), z, α, dz);
+            let a = α.min(αs);
+            if at.as_ref().is_none_or(|(b, _)| *b != a) {
+                work.waxpby(T::one(), s, a, ds);
+                at = make_oracle(work).map(|o| (a, o));
+            }
+            if at.as_mut().is_some_and(|(_, o)| dual_ok(o, work, &wz, cg)) {
+                αz = α;
+                break;
+            }
+            α *= step;
+            continue;
+        }
+        let mut batch = Vec::with_capacity(ways);
+        while batch.len() < ways && α > αmin {
+            batch.push(α);
+            α *= step;
+        }
+        let start = *cg;
+        let inner_trials = split && batch.len() < pool_ways;
+        let trials: Vec<(bool, u32)> = batch
+            .par_iter()
+            .map(|&a| {
+                let _inner = inner_trials.then(sdpx_arithmetic::inner_parallel::Guard::enter);
+                let mut p = vec![T::zero(); s.len()];
+                p.waxpby(T::one(), s, a, ds);
+                let mut q = vec![T::zero(); z.len()];
+                q.waxpby(T::one(), z, a, dz);
+                let mut local_cg = start;
+                let ok =
+                    make_oracle(&p).is_some_and(|mut o| dual_ok(&mut o, &p, &q, &mut local_cg));
+                (ok, local_cg)
+            })
+            .collect();
+        if let Some(i) = trials.iter().position(|t| t.0) {
+            (αz, *cg) = (batch[i], trials[i].1);
+            break;
+        }
+        *cg = trials.iter().map(|t| t.1).max().unwrap_or(*cg);
+    }
+    (αz, αs)
+}
+
+/// Shared `compute_barrier` for ORE and ORE-limit cones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_compute_barrier<T: FloatT, O: OreOracle<T>>(
+    nu: T,
+    z: &[T],
+    s: &[T],
+    dz: &[T],
+    ds: &[T],
+    α: T,
+    work: &mut [T],
+    make: impl Fn(&[T]) -> Option<O>,
+) -> T {
+    work.waxpby(T::one(), s, α, ds);
+    let mut wz = vec![T::zero(); work.len()];
+    wz.waxpby(T::one(), z, α, dz);
+    make(work)
+        .and_then(|mut o| {
+            let mu = work.dot(&wz) / nu;
+            let q = o.barrier_dual_form(&wz)?;
+            let half: T = (0.5).as_T();
+            (mu > T::zero()).then(|| -nu * (T::one() + mu.ln()) + half * (q / (mu * mu) - nu))
+        })
+        .unwrap_or(T::infinity())
+}

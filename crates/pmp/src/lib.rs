@@ -29,26 +29,7 @@ fn require(ok: bool, message: &str) -> Result<()> {
     }
 }
 fn decimal<T: Scalar + FromStr>(s: &str) -> Result<T> {
-    // Check decimal syntax without any floating-point intermediary.
-    let text = s.trim();
-    let mantissa = text.split(['e', 'E']).next().unwrap_or("");
-    require(
-        !text.is_empty()
-            && mantissa.chars().any(|c| c.is_ascii_digit())
-            && text
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')),
-        "expected a decimal string",
-    )?;
-    let v: T = text
-        .parse()
-        .map_err(|_| format!("invalid decimal: {text}"))?;
-    require(v.is_finite(), "decimal overflows working precision")?;
-    require(
-        v != T::zero() || !mantissa.chars().any(|c| matches!(c, '1'..='9')),
-        "nonzero decimal underflows working precision",
-    )?;
-    Ok(v)
+    sdpx_arithmetic::sys::parse_finite_decimal(s, true).map_err(|e| format!("{e}: {s}").into())
 }
 fn numbers<T: Scalar + FromStr>(values: &[String]) -> Result<Vec<T>> {
     values.iter().map(|s| decimal(s)).collect()
@@ -94,10 +75,14 @@ impl PolynomialMatrixProgram {
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         match path.extension().and_then(|v| v.to_str()) {
-            Some("json") => Ok(serde_json::from_reader(std::io::BufReader::new(
+            Some("json") => Ok(serde_json::from_reader(std::io::BufReader::with_capacity(
+                4 << 20,
                 fs::File::open(path)?,
             ))?),
-            Some("xml") => xml::read(std::io::BufReader::new(fs::File::open(path)?)),
+            Some("xml") => xml::read(std::io::BufReader::with_capacity(
+                4 << 20,
+                fs::File::open(path)?,
+            )),
             _ => Err("PMP input must have a .json or .xml extension".into()),
         }
     }
@@ -205,7 +190,7 @@ fn write_block<T: Scalar + FromStr>(
         .write(true)
         .create_new(true)
         .open(destination.join(format!("block_data_{index}.json")))?;
-    let mut output = BufWriter::new(file);
+    let mut output = BufWriter::with_capacity(1 << 20, file);
     let polynomials = &matrix.polynomials;
     let resampled;
     let matrix = if prepared.resample
@@ -356,19 +341,10 @@ fn write_json(path: &Path, name: &str, value: &impl Serialize) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(path.join(name))?;
-    let mut output = BufWriter::new(file);
+    let mut output = BufWriter::with_capacity(1 << 20, file);
     serde_json::to_writer(&mut output, value)?;
     output.write_all(b"\n")?;
     output.flush()?;
-    Ok(())
-}
-/// Append one JSON array element without retaining earlier rows.
-fn write_element(output: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<()> {
-    if !*first {
-        output.write_all(b",")?;
-    }
-    *first = false;
-    serde_json::to_writer(output, value)?;
     Ok(())
 }
 fn convert<T: Scalar + FromStr>(
@@ -512,19 +488,29 @@ fn convert<T: Scalar + FromStr>(
             })
             .collect();
         for poly in &basis[parity] {
-            let mut row = Vec::with_capacity(count);
+            if !first {
+                output.write_all(b",")?;
+            }
+            first = false;
+            output.write_all(b"[")?;
             for (k, &x) in points.iter().enumerate() {
+                if k > 0 {
+                    output.write_all(b",")?;
+                }
                 let value = roots[k] * evaluate(poly, x);
                 require(value.is_finite(), "sampled basis overflow")?;
-                row.push(value.decimal_string());
+                output.write_all(b"\"")?;
+                output.write_all(value.decimal_string().as_bytes())?;
+                output.write_all(b"\"")?;
             }
-            write_element(output, &mut first, &row)?;
+            output.write_all(b"]")?;
         }
     }
     drop(basis);
     output.write_all(b"],\"c\":[")?;
     let inverse = T::one() / norm[pivot];
     let mut first = true;
+    let mut cps = Vec::with_capacity(dim * (dim + 1) / 2);
     for c in 0..dim {
         for row in polynomials.iter().take(c + 1) {
             let cp: Vec<_> = numbers::<T>(&row[c][pivot])?
@@ -534,39 +520,63 @@ fn convert<T: Scalar + FromStr>(
             for (k, &x) in points.iter().enumerate() {
                 let value = scales[k] * evaluate(&cp, x);
                 require(value.is_finite(), "constraint constant overflow")?;
-                write_element(output, &mut first, &value.decimal_string())?;
+                if !first {
+                    output.write_all(b",")?;
+                }
+                first = false;
+                output.write_all(b"\"")?;
+                output.write_all(value.decimal_string().as_bytes())?;
+                output.write_all(b"\"")?;
             }
+            cps.push(cp);
         }
     }
     output.write_all(b"],\"B\":[")?;
     let mut first = true;
-    let mut values = Vec::with_capacity(norm.len() - 1);
+    let mut cp_idx = 0usize;
     for c in 0..dim {
         for row in polynomials.iter().take(c + 1) {
             let v = &row[c];
-            let cp: Vec<_> = numbers::<T>(&v[pivot])?
-                .into_iter()
-                .map(|a| a * inverse)
-                .collect();
+            let cp = &cps[cp_idx];
+            cp_idx += 1;
             let mut adjusted = Vec::with_capacity(norm.len() - 1);
             for i in 0..norm.len() {
                 if i != pivot {
                     let mut p = numbers::<T>(&v[i])?;
-                    p.resize(p.len().max(cp.len()), T::zero());
-                    for (a, &b) in p.iter_mut().zip(&cp) {
-                        *a -= norm[i] * b;
+                    if !norm[i].is_zero() {
+                        p.resize(p.len().max(cp.len()), T::zero());
+                        for (a, &b) in p.iter_mut().zip(cp) {
+                            *a -= norm[i] * b;
+                        }
                     }
                     adjusted.push(p);
                 }
             }
+            let is_zero: Vec<bool> = adjusted
+                .iter()
+                .map(|p| p.iter().all(|c| c.is_zero()))
+                .collect();
             for (k, &x) in points.iter().enumerate() {
-                values.clear();
-                for p in &adjusted {
-                    let value = -scales[k] * evaluate(p, x);
-                    require(value.is_finite(), "constraint coefficient overflow")?;
-                    values.push(value.decimal_string());
+                if !first {
+                    output.write_all(b",")?;
                 }
-                write_element(output, &mut first, &values)?;
+                first = false;
+                output.write_all(b"[")?;
+                for (ai, p) in adjusted.iter().enumerate() {
+                    if ai > 0 {
+                        output.write_all(b",")?;
+                    }
+                    if is_zero[ai] {
+                        output.write_all(b"\"0\"")?;
+                    } else {
+                        let value = -scales[k] * evaluate(p, x);
+                        require(value.is_finite(), "constraint coefficient overflow")?;
+                        output.write_all(b"\"")?;
+                        output.write_all(value.decimal_string().as_bytes())?;
+                        output.write_all(b"\"")?;
+                    }
+                }
+                output.write_all(b"]")?;
             }
         }
     }

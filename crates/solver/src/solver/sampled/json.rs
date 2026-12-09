@@ -118,9 +118,10 @@ impl<'de, T: FloatT + FromStr> Deserialize<'de> for SparseRow<T> {
 }
 
 fn read<D: DeserializeOwned>(directory: &Path, name: &str) -> Result<D, SolverError> {
-    Ok(serde_json::from_reader(BufReader::new(File::open(
-        directory.join(name),
-    )?))?)
+    Ok(serde_json::from_reader(BufReader::with_capacity(
+        4 << 20,
+        File::open(directory.join(name))?,
+    ))?)
 }
 
 fn bad(message: &str) -> SolverError {
@@ -128,24 +129,7 @@ fn bad(message: &str) -> SolverError {
 }
 
 fn decimal<T: FloatT + FromStr>(s: &str) -> Result<T, SolverError> {
-    // Restrict the wire format to decimal, excluding MPFR's special values and
-    // alternative exponent syntax. Parsing at T's precision never uses f64.
-    let value = s
-        .parse::<T>()
-        .map_err(|_| bad("invalid decimal coefficient"))?;
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E'))
-        || !value.is_finite()
-    {
-        return Err(bad("sampled coefficients must be finite decimal strings"));
-    }
-    let mantissa = s.split(['e', 'E']).next().unwrap_or("");
-    if value.is_zero() && mantissa.bytes().any(|c| matches!(c, b'1'..=b'9')) {
-        return Err(bad("sampled coefficient underflow"));
-    }
-    Ok(value)
+    sdpx_arithmetic::sys::parse_finite_decimal(s, false).map_err(bad)
 }
 
 fn triangle(n: usize) -> Result<usize, SolverError> {

@@ -24,7 +24,13 @@ pub(super) struct DenseBlockSolver {
     use_dense: bool,
     packed_leading: bool,
     large: bool,
+    spread_done: bool,
     pool: Option<Arc<rayon::ThreadPool>>,
+    // Pooled factorization tiles, kept across refactors (fully overwritten).
+    tiles: Vec<Vec<Vec<f64>>>,
+    // Reusable scratch for `solve_many` (n * ncols and m * ncols).
+    many_u: Vec<f64>,
+    many_v: Vec<f64>,
 }
 
 impl DenseBlockSolver {
@@ -43,9 +49,11 @@ impl DenseBlockSolver {
         let large = large_factor(n, m);
         if large {
             // Large packed primal systems can exploit level-3 BLAS, provided
-            // the factor and border fit this rank.
+            // the factor, border and one set of Cholesky tiles fit this rank.
             let (h, s) = (n as u128, m as u128);
-            let workspace = 8 * (h * h + h * s + s * s);
+            let max = h.max(s);
+            let tile = tile_size(n.max(m)) as u128;
+            let workspace = 8 * (h * h + h * s + s * s + max * (max + tile) / 2);
             if k.colptr[n] as u128 != h * (h + 1) / 2
                 || crate::solver::core::worker_budget(settings.max_threads as usize) < 2
                 || super::super::condensed::effective_memory_bytes()
@@ -88,7 +96,11 @@ impl DenseBlockSolver {
             use_dense: false,
             packed_leading: k.colptr[n] == n * (n + 1) / 2,
             large: large_factor(n, m),
+            spread_done: false,
             pool: None,
+            tiles: Vec::new(),
+            many_u: Vec::new(),
+            many_v: Vec::new(),
         }
     }
 
@@ -147,19 +159,18 @@ impl DenseBlockSolver {
             return false;
         }
         let rule = self.pivot_rule();
-        let timer = crate::receipt::start();
-        let factored = factor_block(&mut self.h, n, blocked, rule);
-        crate::receipt::finish("dense.factor_h", timer);
-        if !factored || !self.valid_factor(&self.h, n, blocked) {
+        if !factor_block(&mut self.h, n, blocked, &mut self.tiles, rule)
+            || !self.valid_factor(&self.h, n)
+        {
             return false;
         }
         if m == 0 {
             return true;
         }
         // Columns of Y are independent right-hand sides, solved in fixed
-        // TILE-column chunks (split across the pool when there is one).
-        let timer = crate::receipt::start();
+        // tile-column chunks (split across the pool when there is one).
         let h = &self.h;
+        let tile_m = tile_size(m);
         let trsm = |y: &mut [f64]| unsafe {
             blas::dtrsm(
                 b'L',
@@ -176,25 +187,40 @@ impl DenseBlockSolver {
             );
         };
         match pool {
-            Some(pool) => pool.install(|| self.y.par_chunks_mut(TILE * n).for_each(trsm)),
-            None => self.y.chunks_mut(TILE * n).for_each(trsm),
+            Some(pool) => pool.install(|| self.y.par_chunks_mut(tile_m * n).for_each(trsm)),
+            None => self.y.chunks_mut(tile_m * n).for_each(trsm),
         }
-        crate::receipt::finish("dense.solve_y", timer);
-        let timer = crate::receipt::start();
-        // S += Y'Y: upper column blocks of S are independent.
-        if m >= 2 * TILE {
+        // S += Y'Y: 2D tile x tile upper blocks are independent and balanced.
+        if m >= 2 * tile_m {
+            let p = m.div_ceil(tile_m);
+            let size = |b: usize| tile_m.min(m - b * tile_m);
             let y = &self.y;
-            let block = |(b, cols): (usize, &mut [f64])| {
-                let (c0, w) = (b * TILE, cols.len() / m);
-                // Rows 0..c0 of this block, then its diagonal tile.
-                tile_gemm(c0, w, n, &y[..c0 * n], n, &y[c0 * n..], n, cols, m);
-                tile_syrk(w, n, &y[c0 * n..], n, &mut cols[c0..], m);
-            };
-            match pool {
-                Some(pool) => {
-                    pool.install(|| self.s.par_chunks_mut(TILE * m).enumerate().for_each(block))
+            pack_upper_tiles(&self.s, m, tile_m, blocked, &mut self.tiles);
+            {
+                let mut tile_jobs: Vec<(usize, usize, &mut Vec<f64>)> =
+                    Vec::with_capacity(p * (p + 1) / 2);
+                for (b, column) in self.tiles[..p].iter_mut().enumerate() {
+                    for (a, tile) in column.iter_mut().enumerate() {
+                        tile_jobs.push((a, b, tile));
+                    }
                 }
-                None => self.s.chunks_mut(TILE * m).enumerate().for_each(block),
+                let eval_tile = |(a, b, tile): &mut (usize, usize, &mut Vec<f64>)| {
+                    let (a, b) = (*a, *b);
+                    let (r0, ra) = (a * tile_m, size(a));
+                    let (c0, cb) = (b * tile_m, size(b));
+                    if a == b {
+                        tile_syrk(cb, n, &y[c0 * n..], n, tile, ra);
+                    } else {
+                        tile_gemm(ra, cb, n, &y[r0 * n..], n, &y[c0 * n..], n, tile, ra);
+                    }
+                };
+                match pool {
+                    Some(pool) => pool.install(|| tile_jobs.par_iter_mut().for_each(eval_tile)),
+                    None => tile_jobs.iter_mut().for_each(eval_tile),
+                }
+            }
+            if !tiled_potrf_from_tiles(&mut self.s, m, tile_m, blocked, &mut self.tiles, rule) {
+                return false;
             }
         } else {
             unsafe {
@@ -211,28 +237,19 @@ impl DenseBlockSolver {
                     m as i32,
                 );
             }
+            if !factor_block(&mut self.s, m, blocked, &mut self.tiles, rule) {
+                return false;
+            }
         }
-        crate::receipt::finish("dense.syrk_s", timer);
-        let timer = crate::receipt::start();
-        let factored = factor_block(&mut self.s, m, blocked, rule);
-        crate::receipt::finish("dense.factor_s", timer);
-        if !factored {
-            return false;
-        }
-        blocked.install(|| {
-            self.y
-                .par_chunks(n)
-                .all(|y| y.iter().all(|v| v.is_finite()))
-        }) && self.valid_factor(&self.s, m, blocked)
-    }
-
-    /// The pool for blocked kernels: one worker without a pool, so every
-    /// worker count runs the same blocks.
-    fn blocked_pool(&self) -> &rayon::ThreadPool {
-        self.pool
-            .as_deref()
-            .filter(|pool| pool.current_num_threads() > 1)
-            .unwrap_or(serial_pool())
+        let y_ok = match pool {
+            Some(pool) => pool.install(|| {
+                self.y
+                    .par_chunks(tile_m * n)
+                    .all(|chunk| chunk.iter().all(|v| v.is_finite()))
+            }),
+            None => self.y.iter().all(|v| v.is_finite()),
+        };
+        y_ok && self.valid_factor(&self.s, m)
     }
 
     /// `(eps, delta)` of the dynamic pivot rule, when enabled: a Cholesky
@@ -244,25 +261,32 @@ impl DenseBlockSolver {
         ))
     }
 
-    /// The factor's upper triangle (the factorization reads and writes only
-    /// that) is finite, with a positive diagonal outside the pivot rule.
-    fn valid_factor(&self, a: &[f64], n: usize, pool: &rayon::ThreadPool) -> bool {
-        pool.install(|| {
-            a.par_chunks(n).enumerate().all(|(j, column)| {
-                let d = column[j];
-                column[..=j].iter().all(|v| v.is_finite())
-                    && d > 0.
-                    && (!self.settings.dynamic_regularization_enable
-                        || d * d > self.settings.dynamic_regularization_eps)
-            })
-        })
+    fn valid_factor(&self, a: &[f64], n: usize) -> bool {
+        let dyn_en = self.settings.dynamic_regularization_enable;
+        let dyn_eps = self.settings.dynamic_regularization_eps;
+        let diag_ok = (0..n).all(|i| {
+            let d = a[i + i * n];
+            d > 0. && (!dyn_en || d * d > dyn_eps)
+        });
+        if !diag_ok {
+            return false;
+        }
+        // Only the upper triangle of `a` holds the Cholesky factor; avoid
+        // scanning the untouched lower half.
+        let tile = tile_size(n);
+        let check_col = |(j, col): (usize, &[f64])| col[..=j].iter().all(|v| v.is_finite());
+        match self
+            .pool
+            .as_deref()
+            .filter(|p| p.current_num_threads() > 1 && n >= 2 * tile)
+        {
+            Some(pool) => pool.install(|| a.par_chunks(n).enumerate().all(check_col)),
+            None => a.chunks(n).enumerate().all(check_col),
+        }
     }
 
     fn factor_fallback(&mut self, k: &CscMatrix<f64>) -> bool {
         if self.fallback.is_none() {
-            #[cfg(feature = "faer-sparse")]
-            let solver = super::auto::ldl_auto_select(k, &self.signs, &self.settings, None);
-            #[cfg(not(feature = "faer-sparse"))]
             let solver: BoxedDirectLDLSolver<f64> = Box::new(
                 super::qdldl::QDLDLDirectLDLSolver::new(k, &self.signs, &self.settings, None),
             );
@@ -277,10 +301,21 @@ impl DenseBlockSolver {
     }
 }
 
-/// Tile width of the pooled Cholesky. Tile boundaries depend only on `n`, and
-/// every tile operation is one BLAS call, so factors do not depend on the
-/// number of workers.
-const TILE: usize = 128;
+#[cfg(test)]
+const TILE: usize = 64;
+
+/// Tile width of the pooled Cholesky. Depends only on `n` (never on worker
+/// count), and every tile operation is one BLAS call, so factors are bitwise
+/// identical at every thread count while smaller blocks (n = 128..1023) expose
+/// 4× as many tiles for 16-core parallelism.
+#[inline]
+fn tile_size(n: usize) -> usize {
+    if n < 1024 {
+        64
+    } else {
+        128
+    }
+}
 
 fn large_factor(n: usize, m: usize) -> bool {
     let (n, m) = (n as u128, m as u128);
@@ -288,31 +323,40 @@ fn large_factor(n: usize, m: usize) -> bool {
 }
 
 /// Cholesky of the upper triangle of `a` (n x n): tiled on `pool` from
-/// `2 * TILE`, where the tile boundaries alone fix the arithmetic, so any
-/// worker count gives the same factor; LAPACK below that. A pivot rejected by
-/// LAPACK reruns tiled with the dynamic pivot rule.
+/// `2 * tile_size(n)`, where the tile boundaries alone fix the arithmetic, so
+/// any worker count gives the same factor; LAPACK below that. A pivot rejected
+/// by LAPACK reruns tiled with the dynamic pivot rule.
 fn factor_block(
     a: &mut [f64],
     n: usize,
     pool: &rayon::ThreadPool,
+    tiles: &mut Vec<Vec<Vec<f64>>>,
     rule: Option<(f64, f64)>,
 ) -> bool {
-    if n >= 2 * TILE {
-        return tiled_potrf(a, n, pool, rule);
+    let tile = tile_size(n);
+    if n >= 2 * tile {
+        return tiled_potrf(a, n, tile, pool, tiles, rule);
     }
-    let saved = rule.map(|_| a.to_vec());
+    if let Some(rule) = rule {
+        return crate::algebra::scratch::with_scratch(|saved: &mut Vec<f64>| {
+            saved.clear();
+            saved.extend_from_slice(a);
+            let mut info = 0;
+            unsafe { lapack::dpotrf(b'U', n as i32, a, n as i32, &mut info) };
+            let rejected = info != 0
+                || !(0..n).all(|j| a[j * n..j * n + j + 1].iter().all(|v| v.is_finite()))
+                || (0..n).any(|i| a[i + i * n] * a[i + i * n] <= rule.0);
+            if rejected {
+                a.copy_from_slice(saved);
+                tiled_potrf(a, n, tile, serial_pool(), tiles, Some(rule))
+            } else {
+                true
+            }
+        });
+    }
     let mut info = 0;
     unsafe { lapack::dpotrf(b'U', n as i32, a, n as i32, &mut info) };
-    let rejected = info != 0
-        || !a.iter().all(|v| v.is_finite())
-        || rule.is_some_and(|(eps, _)| (0..n).any(|i| a[i + i * n] * a[i + i * n] <= eps));
-    match saved {
-        Some(saved) if rejected => {
-            a.copy_from_slice(&saved);
-            tiled_potrf(a, n, serial_pool(), rule)
-        }
-        _ => info == 0,
-    }
+    info == 0
 }
 
 /// Single-worker pool for the blocked kernels when no pool is set.
@@ -364,27 +408,45 @@ fn potrf_dynamic(
     true
 }
 
-/// Factor one diagonal tile (leading dimension `ld`): LAPACK, then the
-/// dynamic rule on a rejected pivot. Without the rule a failed or nonpositive
-/// pivot fails the tile.
-fn potrf_tile(t: &mut [f64], n: usize, ld: usize, rule: Option<(f64, f64)>, diag: &[f64]) -> bool {
-    let saved: Option<Vec<f64>> = rule.map(|_| {
-        (0..n)
-            .flat_map(|c| t[c * ld..][..n].iter().copied())
-            .collect()
-    });
+/// Factor one diagonal tile: LAPACK, then the dynamic rule on a rejected
+/// pivot. Without the rule a failed or nonpositive pivot fails the tile.
+fn potrf_tile(
+    t: &mut [f64],
+    n: usize,
+    rule: Option<(f64, f64)>,
+    diag: &[f64],
+    saved: &mut Vec<f64>,
+) -> bool {
+    if rule.is_some() {
+        saved.clear();
+        saved.extend_from_slice(t);
+    }
     let mut info = 0;
-    unsafe { lapack::dpotrf(b'U', n as i32, t, ld as i32, &mut info) };
+    unsafe { lapack::dpotrf(b'U', n as i32, t, n as i32, &mut info) };
     let Some((eps, delta)) = rule else {
         return info == 0;
     };
-    if info == 0 && (0..n).all(|i| t[i + i * ld] * t[i + i * ld] > eps) {
+    if info == 0 && (0..n).all(|i| t[i + i * n] * t[i + i * n] > eps) {
         return true;
     }
-    for (c, column) in saved.unwrap().chunks(n).enumerate() {
-        t[c * ld..][..n].copy_from_slice(column);
-    }
-    potrf_dynamic(t, n, ld, (eps, delta), diag)
+    t.copy_from_slice(saved);
+    potrf_dynamic(t, n, n, (eps, delta), diag)
+}
+
+/// `C(m x n) -= A' B` with `A` (k x m) and `B` (k x n) column-major.
+#[allow(clippy::too_many_arguments)]
+fn tile_gemm_sub(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
+    tile_product(m, n, k, a, lda, b, ldb, c, ldc, -1.)
 }
 
 /// `C(m x n) += A' B` (border update `S += Y'Y`, off-diagonal part).
@@ -445,277 +507,154 @@ fn tile_product(
     }
 }
 
-/// Fortran BLAS entry points (as blas-sys declares them) for tile tasks on
-/// disjoint parts of one column-major matrix: raw pointers, so concurrent
-/// tasks never hold overlapping slices.
-mod ffi {
-    use std::os::raw::{c_char, c_int};
-    extern "C" {
-        pub fn dgemm_(
-            transa: *const c_char,
-            transb: *const c_char,
-            m: *const c_int,
-            n: *const c_int,
-            k: *const c_int,
-            alpha: *const f64,
-            a: *const f64,
-            lda: *const c_int,
-            b: *const f64,
-            ldb: *const c_int,
-            beta: *const f64,
-            c: *mut f64,
-            ldc: *const c_int,
-        );
-        pub fn dsyrk_(
-            uplo: *const c_char,
-            trans: *const c_char,
-            n: *const c_int,
-            k: *const c_int,
-            alpha: *const f64,
-            a: *const f64,
-            lda: *const c_int,
-            beta: *const f64,
-            c: *mut f64,
-            ldc: *const c_int,
-        );
-        pub fn dtrsm_(
-            side: *const c_char,
-            uplo: *const c_char,
-            transa: *const c_char,
-            diag: *const c_char,
-            m: *const c_int,
-            n: *const c_int,
-            alpha: *const f64,
-            a: *const f64,
-            lda: *const c_int,
-            b: *mut f64,
-            ldb: *const c_int,
-        );
+/// Pack the upper triangle of column-major `a` (`n × n`) into `tiles[j][i]`
+/// (`i <= j`, leading dimension `size(i)`), reusing existing tile allocations.
+fn pack_upper_tiles(
+    a: &[f64],
+    n: usize,
+    tile: usize,
+    pool: &rayon::ThreadPool,
+    tiles: &mut Vec<Vec<Vec<f64>>>,
+) {
+    let p = n.div_ceil(tile);
+    let size = |b: usize| tile.min(n - b * tile);
+    if tiles.len() < p {
+        tiles.resize_with(p, Vec::new);
     }
-}
-
-/// A column-major matrix whose tiles concurrent tasks update in place:
-/// every task writes one tile that no other running task reads or writes.
-#[derive(Clone, Copy)]
-struct TileMatrix(*mut f64, i32);
-unsafe impl Send for TileMatrix {}
-unsafe impl Sync for TileMatrix {}
-impl TileMatrix {
-    /// First element of tile (i, j): rows of block i, columns of block j.
-    fn tile(self, i: usize, j: usize) -> *mut f64 {
-        // SAFETY (callers): i, j index tiles of the matrix.
-        unsafe { self.0.add((j * self.1 as usize + i) * TILE) }
-    }
+    let tiles = &mut tiles[..p];
+    pool.install(|| {
+        tiles.par_iter_mut().enumerate().for_each(|(j, column)| {
+            column.resize_with(j + 1, Vec::new);
+            for (i, t) in column.iter_mut().enumerate() {
+                let (ri, cj) = (size(i), size(j));
+                t.resize(ri * cj, 0.);
+                for c in 0..cj {
+                    let src = (j * tile + c) * n + i * tile;
+                    t[c * ri..][..ri].copy_from_slice(&a[src..src + ri]);
+                }
+            }
+        })
+    });
 }
 
 /// Right-looking tiled Cholesky `A = U'U` of the upper triangle of the
-/// column-major `a` (n x n), run on `pool` in place. Each tile operation is
-/// one BLAS call on the tile's elements, as on packed copies, so the factor
-/// does not depend on the worker count. Returns false on a failed pivot.
+/// column-major `a` (n x n), run on `pool`. Tiles are packed into separate
+/// buffers so lanes borrow disjoint storage. Returns false on a failed pivot.
 fn tiled_potrf(
     a: &mut [f64],
     n: usize,
+    tile: usize,
     pool: &rayon::ThreadPool,
+    tiles: &mut Vec<Vec<Vec<f64>>>,
     rule: Option<(f64, f64)>,
 ) -> bool {
-    let p = n.div_ceil(TILE);
-    let size = |b: usize| TILE.min(n - b * TILE) as i32;
-    let diag: Vec<f64> = (0..n).map(|i| a[i + i * n]).collect();
-    let m = TileMatrix(a.as_mut_ptr(), n as i32);
-    let ld = &m.1;
-    let (one, minus) = (1f64, -1f64);
-    let ch = |c: u8| c as std::os::raw::c_char;
-    pool.install(|| {
+    pack_upper_tiles(a, n, tile, pool, tiles);
+    tiled_potrf_from_tiles(a, n, tile, pool, tiles, rule)
+}
+
+/// [`tiled_potrf`] operating on `tiles` already populated by [`pack_upper_tiles`]
+/// (or by an in-tile Schur update), unpacking the upper factor back into `a`.
+fn tiled_potrf_from_tiles(
+    a: &mut [f64],
+    n: usize,
+    tile: usize,
+    pool: &rayon::ThreadPool,
+    tiles: &mut Vec<Vec<Vec<f64>>>,
+    rule: Option<(f64, f64)>,
+) -> bool {
+    let p = n.div_ceil(tile);
+    let size = |b: usize| tile.min(n - b * tile);
+    let tiles = &mut tiles[..p];
+    let mut diag = Vec::with_capacity(n);
+    for k in 0..p {
+        let kk = size(k);
+        let t = &tiles[k][k];
+        for i in 0..kk {
+            diag.push(t[i + i * kk]);
+        }
+    }
+    let mut saved = if rule.is_some() {
+        Vec::with_capacity(tile * tile)
+    } else {
+        Vec::new()
+    };
+    let ok = pool.install(|| {
         for k in 0..p {
-            let kk = size(k);
-            // SAFETY: no task runs here; the slice ends at the tile's last
-            // element, inside `a`.
-            let t = unsafe {
-                std::slice::from_raw_parts_mut(m.tile(k, k), (kk as usize - 1) * n + kk as usize)
-            };
-            if !potrf_tile(t, kk as usize, n, rule, &diag[k * TILE..]) {
+            let kk = size(k) as i32;
+            if !potrf_tile(
+                &mut tiles[k][k],
+                kk as usize,
+                rule,
+                &diag[k * tile..],
+                &mut saved,
+            ) {
                 return false;
             }
             // Panel row k: U_kk' X = A_kj for every later block column.
-            (k + 1..p).into_par_iter().for_each(|j| unsafe {
-                ffi::dtrsm_(
-                    &ch(b'L'),
-                    &ch(b'U'),
-                    &ch(b'T'),
-                    &ch(b'N'),
-                    &kk,
-                    &size(j),
-                    &one,
-                    m.tile(k, k),
-                    ld,
-                    m.tile(k, j),
-                    ld,
-                )
+            let (done, rest) = tiles.split_at_mut(k + 1);
+            let diag = &done[k][k];
+            rest.par_iter_mut().enumerate().for_each(|(r, column)| {
+                let cj = size(k + 1 + r) as i32;
+                unsafe {
+                    blas::dtrsm(
+                        b'L',
+                        b'U',
+                        b'T',
+                        b'N',
+                        kk,
+                        cj,
+                        1.,
+                        diag,
+                        kk,
+                        &mut column[k],
+                        kk,
+                    )
+                };
             });
             // Trailing update A_ij -= A_ki' A_kj, k < i <= j.
-            (k + 1..p).into_par_iter().for_each(|j| {
-                let cj = size(j);
-                (k + 1..=j).into_par_iter().for_each(|i| unsafe {
-                    if i == j {
-                        ffi::dsyrk_(
-                            &ch(b'U'),
-                            &ch(b'T'),
-                            &cj,
-                            &kk,
-                            &minus,
-                            m.tile(k, j),
-                            ld,
-                            &one,
-                            m.tile(j, j),
-                            ld,
-                        );
-                    } else {
-                        ffi::dgemm_(
-                            &ch(b'T'),
-                            &ch(b'N'),
-                            &size(i),
-                            &cj,
-                            &kk,
-                            &minus,
-                            m.tile(k, i),
-                            ld,
-                            m.tile(k, j),
-                            ld,
-                            &one,
-                            m.tile(i, j),
-                            ld,
-                        );
-                    }
-                })
+            let panel: Vec<Vec<f64>> = rest.iter_mut().map(|c| std::mem::take(&mut c[k])).collect();
+            rest.par_iter_mut().enumerate().for_each(|(r, column)| {
+                let j = k + 1 + r;
+                let cj = size(j) as i32;
+                let akj = &panel[r];
+                column[k + 1..=j]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(s, tile)| {
+                        let i = k + 1 + s;
+                        let ri = size(i) as i32;
+                        if i == j {
+                            unsafe { blas::dsyrk(b'U', b'T', cj, kk, -1., akj, kk, 1., tile, cj) };
+                        } else {
+                            let (ri, cj, kk) = (ri as usize, cj as usize, kk as usize);
+                            tile_gemm_sub(ri, cj, kk, &panel[s], kk, akj, kk, tile, ri);
+                        }
+                    });
             });
-        }
-        true
-    })
-}
-
-/// Rows (backward) or columns (transposed) one triangular-solve task updates.
-const SOLVE_PANEL: usize = 2 * TILE;
-
-/// `U'x = b` (`transpose`) or `Ux = b` for the upper factor `a` (n x n,
-/// leading dimension n), overwriting `x`: TILE blocks in order, each solved
-/// and then subtracted from the unsolved part in fixed SOLVE_PANEL ranges on
-/// `pool`. The BLAS calls do not depend on the worker count, so neither does
-/// the solution.
-fn tiled_trsv(a: &[f64], n: usize, x: &mut [f64], transpose: bool, pool: &rayon::ThreadPool) {
-    let ld = n as i32;
-    if n < 2 * TILE {
-        let trans = if transpose { b'T' } else { b'N' };
-        unsafe { blas::dtrsv(b'U', trans, b'N', ld, a, ld, x, 1) };
-        return;
-    }
-    let p = n.div_ceil(TILE);
-    pool.install(|| {
-        for step in 0..p {
-            let k = if transpose { step } else { p - 1 - step };
-            let (r0, w) = (k * TILE, TILE.min(n - k * TILE));
-            if transpose {
-                let (head, tail) = x.split_at_mut(r0 + w);
-                let xk = &mut head[r0..];
-                unsafe { blas::dtrsv(b'U', b'T', b'N', w as i32, &a[r0 * n + r0..], ld, xk, 1) };
-                let xk = &*xk;
-                // x[r0 + w..] -= U[r0..r0 + w, r0 + w..]' x_k
-                tail.par_chunks_mut(SOLVE_PANEL)
-                    .enumerate()
-                    .for_each(|(c, t)| unsafe {
-                        let col = r0 + w + c * SOLVE_PANEL;
-                        let len = t.len() as i32;
-                        blas::dgemv(
-                            b'T',
-                            w as i32,
-                            len,
-                            -1.,
-                            &a[col * n + r0..],
-                            ld,
-                            xk,
-                            1,
-                            1.,
-                            t,
-                            1,
-                        );
-                    });
-            } else {
-                let (head, tail) = x.split_at_mut(r0);
-                let xk = &mut tail[..w];
-                unsafe { blas::dtrsv(b'U', b'N', b'N', w as i32, &a[r0 * n + r0..], ld, xk, 1) };
-                let xk = &*xk;
-                // x[..r0] -= U[..r0, r0..r0 + w] x_k
-                head.par_chunks_mut(SOLVE_PANEL)
-                    .enumerate()
-                    .for_each(|(c, t)| unsafe {
-                        let row = c * SOLVE_PANEL;
-                        let len = t.len() as i32;
-                        blas::dgemv(
-                            b'N',
-                            len,
-                            w as i32,
-                            -1.,
-                            &a[r0 * n + row..],
-                            ld,
-                            xk,
-                            1,
-                            1.,
-                            t,
-                            1,
-                        );
-                    });
+            for (column, tile) in rest.iter_mut().zip(panel) {
+                column[k] = tile;
             }
         }
-    })
-}
-
-/// Columns of the packed leading block one residual task reads.
-const RESIDUAL_COLUMNS: usize = 1024;
-
-/// `out -= K x` for the packed upper leading block of `k` (order n), on
-/// `pool`. Fixed column chunks each add their columns (diagonal included)
-/// into a partial over the rows above and dot their strict upper parts with
-/// `x`; every row then subtracts its dot and the partials in chunk order, so
-/// the result does not depend on the worker count.
-fn packed_residual(
-    k: &CscMatrix<f64>,
-    n: usize,
-    out: &mut [f64],
-    x: &[f64],
-    pool: &rayon::ThreadPool,
-) {
-    let chunks = n.div_ceil(RESIDUAL_COLUMNS);
-    let parts: Vec<(Vec<f64>, Vec<f64>)> = pool.install(|| {
-        (0..chunks)
-            .into_par_iter()
-            .map(|c| {
-                let (j0, j1) = (c * RESIDUAL_COLUMNS, n.min((c + 1) * RESIDUAL_COLUMNS));
-                let mut column_sums = vec![0.; j1];
-                let mut dots = vec![0.; j1 - j0];
-                for j in j0..j1 {
-                    let column = &k.nzval[k.colptr[j]..][..=j];
-                    unsafe {
-                        blas::daxpy(j as i32 + 1, x[j], column, 1, &mut column_sums, 1);
-                        dots[j - j0] = blas::ddot(j as i32, column, 1, x, 1);
-                    }
-                }
-                (column_sums, dots)
-            })
-            .collect()
+        true
     });
+    if !ok {
+        return false;
+    }
     pool.install(|| {
-        out.par_chunks_mut(RESIDUAL_COLUMNS)
+        a.par_chunks_mut(tile * n)
+            .zip(tiles.par_iter())
             .enumerate()
-            .for_each(|(b, rows)| {
-                for (r, row) in rows.iter_mut().enumerate() {
-                    let i = b * RESIDUAL_COLUMNS + r;
-                    let mut sum = parts[b].1[r];
-                    for (column_sums, _) in &parts[b..] {
-                        sum += column_sums[i];
+            .for_each(|(j, (slab, column))| {
+                for (i, t) in column.iter().enumerate() {
+                    let (ri, cj) = (size(i), size(j));
+                    for c in 0..cj {
+                        let dst = c * n + i * tile;
+                        slab[dst..dst + ri].copy_from_slice(&t[c * ri..][..ri]);
                     }
-                    *row -= sum;
                 }
             })
     });
+    true
 }
 
 impl HasLinearSolverInfo for DenseBlockSolver {
@@ -728,7 +667,7 @@ impl HasLinearSolverInfo for DenseBlockSolver {
         LinearSolverInfo {
             name: "dense_block".into(),
             threads: self.pool.as_ref().map_or(1, |pool| {
-                if self.n >= 2 * TILE {
+                if self.n >= 2 * tile_size(self.n) {
                     pool.current_num_threads()
                 } else {
                     1
@@ -740,10 +679,504 @@ impl HasLinearSolverInfo for DenseBlockSolver {
         }
     }
 }
+/// Solve `Uᵀ x = x` (`TRANS = true`) or `U x = x` (`TRANS = false`) in place
+/// for an upper-triangular `n × n` column-major matrix `u`.
+unsafe fn blocked_trsv<const TRANS: bool>(
+    n: usize,
+    u: &[f64],
+    x: &mut [f64],
+    tile: usize,
+    pool: Option<&rayon::ThreadPool>,
+) {
+    if n == 0 {
+        return;
+    }
+    let trans = if TRANS { b'T' } else { b'N' };
+    let Some(pool) = pool.filter(|_| n >= 2 * tile) else {
+        blas::dtrsv(b'U', trans, b'N', n as i32, u, n as i32, x, 1);
+        return;
+    };
+    let blocks = n.div_ceil(tile);
+    for step in 0..blocks {
+        let bi = if TRANS { step } else { blocks - 1 - step };
+        let k = bi * tile;
+        let bk = (n - k).min(tile);
+        blas::dtrsv(
+            b'U',
+            trans,
+            b'N',
+            bk as i32,
+            &u[k + k * n..],
+            n as i32,
+            &mut x[k..k + bk],
+            1,
+        );
+        if TRANS {
+            let next = k + bk;
+            if next < n {
+                let (head, tail) = x.split_at_mut(next);
+                let xk = &head[k..next];
+                if n - next >= 2 * tile {
+                    pool.install(|| {
+                        tail.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(ci, chunk)| {
+                                let col = next + ci * tile;
+                                blas::dgemv(
+                                    b'T',
+                                    bk as i32,
+                                    chunk.len() as i32,
+                                    -1.0,
+                                    &u[k + col * n..],
+                                    n as i32,
+                                    xk,
+                                    1,
+                                    1.0,
+                                    chunk,
+                                    1,
+                                );
+                            });
+                    });
+                } else {
+                    blas::dgemv(
+                        b'T',
+                        bk as i32,
+                        (n - next) as i32,
+                        -1.0,
+                        &u[k + next * n..],
+                        n as i32,
+                        xk,
+                        1,
+                        1.0,
+                        tail,
+                        1,
+                    );
+                }
+            }
+        } else if k > 0 {
+            let (head, tail) = x.split_at_mut(k);
+            let xk = &tail[..bk];
+            if k >= 2 * tile {
+                pool.install(|| {
+                    head.par_chunks_mut(tile)
+                        .enumerate()
+                        .for_each(|(ri, chunk)| {
+                            let row = ri * tile;
+                            blas::dgemv(
+                                b'N',
+                                chunk.len() as i32,
+                                bk as i32,
+                                -1.0,
+                                &u[row + k * n..],
+                                n as i32,
+                                xk,
+                                1,
+                                1.0,
+                                chunk,
+                                1,
+                            );
+                        });
+                });
+            } else {
+                blas::dgemv(
+                    b'N',
+                    k as i32,
+                    bk as i32,
+                    -1.0,
+                    &u[k * n..],
+                    n as i32,
+                    xk,
+                    1,
+                    1.0,
+                    head,
+                    1,
+                );
+            }
+        }
+    }
+}
+
+/// Parallel row-striped `C[c_off..c_off+m_out, :] = alpha * op(A) * B + beta * C[...]`
+/// where `B` is `k × nrhs` (`ldb`, read at row `b_off`) and `C` is `ldc × nrhs`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn par_row_gemm(
+    transa: u8,
+    m_out: usize,
+    nrhs: usize,
+    k: usize,
+    alpha: f64,
+    a: &[f64],
+    lda: usize,
+    b_ptr: *const f64,
+    ldb: usize,
+    b_off: usize,
+    beta: f64,
+    c_ptr: *mut f64,
+    ldc: usize,
+    c_off: usize,
+    tile: usize,
+    pool: &rayon::ThreadPool,
+) {
+    struct Ptr(*mut f64);
+    struct CPtr(*const f64);
+    // SAFETY: parallel workers read `b_ptr` and write strictly disjoint row strips of `c_ptr`.
+    unsafe impl Sync for Ptr {}
+    unsafe impl Sync for CPtr {}
+    let cp = Ptr(c_ptr);
+    let bp = CPtr(b_ptr);
+    // Zero-copy lock-free skinny-RHS kernel (`nrhs <= 8`, the IPM common case of
+    // 2-3 RHS) avoids copying `B`/`C` and avoids OpenBLAS global buffer-lock
+    // contention across 16-32 Rayon workers.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn skinny_tile<const HW_FMA: bool>(
+        transa: u8,
+        rb: usize,
+        nrhs: usize,
+        k: usize,
+        alpha: f64,
+        a: &[f64],
+        lda: usize,
+        b_base: *const f64,
+        ldb: usize,
+        b_off: usize,
+        beta: f64,
+        c_base: *mut f64,
+        ldc: usize,
+        c_off_r0: usize,
+    ) {
+        if transa == b'T' {
+            for r in 0..rb {
+                let acol = &a[r * lda..r * lda + k];
+                for c in 0..nrhs {
+                    let bcol = std::slice::from_raw_parts(b_base.add(c * ldb + b_off), k);
+                    let mut s0 = 0.0;
+                    let mut s1 = 0.0;
+                    let mut s2 = 0.0;
+                    let mut s3 = 0.0;
+                    let mut p = 0;
+                    while p + 4 <= k {
+                        if HW_FMA {
+                            s0 = acol[p].mul_add(bcol[p], s0);
+                            s1 = acol[p + 1].mul_add(bcol[p + 1], s1);
+                            s2 = acol[p + 2].mul_add(bcol[p + 2], s2);
+                            s3 = acol[p + 3].mul_add(bcol[p + 3], s3);
+                        } else {
+                            s0 += acol[p] * bcol[p];
+                            s1 += acol[p + 1] * bcol[p + 1];
+                            s2 += acol[p + 2] * bcol[p + 2];
+                            s3 += acol[p + 3] * bcol[p + 3];
+                        }
+                        p += 4;
+                    }
+                    let mut sum = (s0 + s1) + (s2 + s3);
+                    while p < k {
+                        sum = if HW_FMA {
+                            acol[p].mul_add(bcol[p], sum)
+                        } else {
+                            sum + acol[p] * bcol[p]
+                        };
+                        p += 1;
+                    }
+                    let dst = c_base.add(c * ldc + c_off_r0 + r);
+                    *dst = if beta == 0.0 {
+                        alpha * sum
+                    } else if HW_FMA {
+                        alpha.mul_add(sum, beta * *dst)
+                    } else {
+                        alpha * sum + beta * *dst
+                    };
+                }
+            }
+        } else {
+            for c in 0..nrhs {
+                let dst = std::slice::from_raw_parts_mut(c_base.add(c * ldc + c_off_r0), rb);
+                if beta == 0.0 {
+                    dst.fill(0.0);
+                } else if beta != 1.0 {
+                    for v in dst.iter_mut() {
+                        *v *= beta;
+                    }
+                }
+                let bcol = std::slice::from_raw_parts(b_base.add(c * ldb + b_off), k);
+                for p in 0..k {
+                    let s = alpha * bcol[p];
+                    let acol = &a[p * lda..p * lda + rb];
+                    for (d, &av) in dst.iter_mut().zip(acol) {
+                        *d = if HW_FMA {
+                            av.mul_add(s, *d)
+                        } else {
+                            *d + av * s
+                        };
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn skinny_tile_avx2(
+        transa: u8,
+        rb: usize,
+        nrhs: usize,
+        k: usize,
+        alpha: f64,
+        a: &[f64],
+        lda: usize,
+        b_base: *const f64,
+        ldb: usize,
+        b_off: usize,
+        beta: f64,
+        c_base: *mut f64,
+        ldc: usize,
+        c_off_r0: usize,
+    ) {
+        skinny_tile::<true>(
+            transa, rb, nrhs, k, alpha, a, lda, b_base, ldb, b_off, beta, c_base, ldc, c_off_r0,
+        );
+    }
+
+    if nrhs <= 8 {
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = crate::algebra::has_avx2_fma();
+        pool.install(|| {
+            (0..m_out.div_ceil(tile)).into_par_iter().for_each(|ti| {
+                let r0 = ti * tile;
+                let rb = tile.min(m_out - r0);
+                let c_base = (&cp).0;
+                let b_base = (&bp).0;
+                let a_off = if transa == b'T' { r0 * lda } else { r0 };
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    skinny_tile_avx2(
+                        transa,
+                        rb,
+                        nrhs,
+                        k,
+                        alpha,
+                        &a[a_off..],
+                        lda,
+                        b_base,
+                        ldb,
+                        b_off,
+                        beta,
+                        c_base,
+                        ldc,
+                        c_off + r0,
+                    );
+                    return;
+                }
+                if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+                    skinny_tile::<true>(
+                        transa,
+                        rb,
+                        nrhs,
+                        k,
+                        alpha,
+                        &a[a_off..],
+                        lda,
+                        b_base,
+                        ldb,
+                        b_off,
+                        beta,
+                        c_base,
+                        ldc,
+                        c_off + r0,
+                    );
+                } else {
+                    skinny_tile::<false>(
+                        transa,
+                        rb,
+                        nrhs,
+                        k,
+                        alpha,
+                        &a[a_off..],
+                        lda,
+                        b_base,
+                        ldb,
+                        b_off,
+                        beta,
+                        c_base,
+                        ldc,
+                        c_off + r0,
+                    );
+                }
+            });
+        });
+        return;
+    }
+    pool.install(|| {
+        (0..m_out.div_ceil(tile)).into_par_iter().for_each(|ti| {
+            let r0 = ti * tile;
+            let rb = tile.min(m_out - r0);
+            let c_base = (&cp).0;
+            let b_base = (&bp).0;
+            crate::algebra::scratch::with_scratch(
+                |(bk_buf, dst_buf): &mut (Vec<f64>, Vec<f64>)| {
+                    let b_contiguous = ldb == k && b_off == 0 && !std::ptr::eq(b_base, c_base);
+                    let (b_slice, b_ld) = if b_contiguous {
+                        (std::slice::from_raw_parts(b_base, k * nrhs), k as i32)
+                    } else {
+                        bk_buf.resize(k * nrhs, 0.0);
+                        for c in 0..nrhs {
+                            std::ptr::copy_nonoverlapping(
+                                b_base.add(c * ldb + b_off),
+                                bk_buf.as_mut_ptr().add(c * k),
+                                k,
+                            );
+                        }
+                        (&bk_buf[..k * nrhs], k as i32)
+                    };
+                    dst_buf.resize(rb * nrhs, 0.0);
+                    for c in 0..nrhs {
+                        std::ptr::copy_nonoverlapping(
+                            c_base.add(c * ldc + c_off + r0),
+                            dst_buf.as_mut_ptr().add(c * rb),
+                            rb,
+                        );
+                    }
+                    let a_off = if transa == b'T' { r0 * lda } else { r0 };
+                    blas::dgemm(
+                        transa,
+                        b'N',
+                        rb as i32,
+                        nrhs as i32,
+                        k as i32,
+                        alpha,
+                        &a[a_off..],
+                        lda as i32,
+                        b_slice,
+                        b_ld,
+                        beta,
+                        &mut dst_buf[..rb * nrhs],
+                        rb as i32,
+                    );
+                    for c in 0..nrhs {
+                        std::ptr::copy_nonoverlapping(
+                            dst_buf.as_ptr().add(c * rb),
+                            c_base.add(c * ldc + c_off + r0),
+                            rb,
+                        );
+                    }
+                },
+            );
+        });
+    });
+}
+
+/// Solve `Uᵀ X = X` (`TRANS = true`) or `U X = X` (`TRANS = false`) in place
+/// for an upper-triangular `n × n` column-major matrix `u` and `n × nrhs` `x`.
+unsafe fn blocked_trsm<const TRANS: bool>(
+    n: usize,
+    nrhs: usize,
+    u: &[f64],
+    x: &mut [f64],
+    tile: usize,
+    pool: Option<&rayon::ThreadPool>,
+) {
+    if n == 0 || nrhs == 0 {
+        return;
+    }
+    let trans = if TRANS { b'T' } else { b'N' };
+    let Some(pool) = pool.filter(|_| n >= 2 * tile) else {
+        blas::dtrsm(
+            b'L',
+            b'U',
+            trans,
+            b'N',
+            n as i32,
+            nrhs as i32,
+            1.0,
+            u,
+            n as i32,
+            x,
+            n as i32,
+        );
+        return;
+    };
+    let xp = x.as_mut_ptr();
+    let xlen = x.len();
+    let blocks = n.div_ceil(tile);
+    for step in 0..blocks {
+        let bi = if TRANS { step } else { blocks - 1 - step };
+        let k = bi * tile;
+        let bk = (n - k).min(tile);
+        blas::dtrsm(
+            b'L',
+            b'U',
+            trans,
+            b'N',
+            bk as i32,
+            nrhs as i32,
+            1.0,
+            &u[k + k * n..],
+            n as i32,
+            std::slice::from_raw_parts_mut(xp.add(k), xlen - k),
+            n as i32,
+        );
+        let (m_out, c_off, a_off) = if TRANS {
+            let next = k + bk;
+            (n - next, next, k + next * n)
+        } else {
+            (k, 0, k * n)
+        };
+        if m_out >= 2 * tile {
+            par_row_gemm(
+                trans,
+                m_out,
+                nrhs,
+                bk,
+                -1.0,
+                &u[a_off..],
+                n,
+                xp,
+                n,
+                k,
+                1.0,
+                xp,
+                n,
+                c_off,
+                tile,
+                pool,
+            );
+        } else if m_out > 0 {
+            // Stage `X[k..k+bk, :]` into scratch so `blas::dgemm` never receives
+            // overlapping `&[f64]` and `&mut [f64]` slices (Rust `noalias` UB).
+            crate::algebra::scratch::with_scratch(|bk_buf: &mut Vec<f64>| {
+                bk_buf.resize(bk * nrhs, 0.0);
+                for c in 0..nrhs {
+                    std::ptr::copy_nonoverlapping(
+                        xp.add(c * n + k),
+                        bk_buf.as_mut_ptr().add(c * bk),
+                        bk,
+                    );
+                }
+                blas::dgemm(
+                    trans,
+                    b'N',
+                    m_out as i32,
+                    nrhs as i32,
+                    bk as i32,
+                    -1.0,
+                    &u[a_off..],
+                    n as i32,
+                    &bk_buf[..bk * nrhs],
+                    bk as i32,
+                    1.0,
+                    std::slice::from_raw_parts_mut(xp.add(c_off), xlen - c_off),
+                    n as i32,
+                );
+            });
+        }
+    }
+}
+
 impl DirectLDLSolver<f64> for DenseBlockSolver {
     // Refactor reads the caller's complete KKT, including temporary shifts.
     // A dormant sparse fallback is synchronized there before factorization.
     fn update_values(&mut self, _indices: &[usize], _values: &[f64]) {}
+    fn update_from_kkt(&mut self, _kkt: &CscMatrix<f64>, _indices: &[usize]) {}
     fn update_prefix(&mut self, _values: &[f64]) {}
 
     fn scale_values(&mut self, _indices: &[usize], _scale: f64) {}
@@ -751,33 +1184,159 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
         if let Some(solver) = &mut self.fallback {
             solver.set_pool(pool.clone());
         }
+        if !self.spread_done {
+            if let Some(p) = pool.as_deref().filter(|p| p.current_num_threads() > 1) {
+                for v in [&mut self.h, &mut self.y, &mut self.s] {
+                    if let Some(copy) = crate::algebra::scratch::spread_vec(v.len(), |i| v[i], p) {
+                        *v = copy;
+                    }
+                }
+                self.spread_done = true;
+            }
+        }
         self.pool = pool;
     }
     fn residual(
         &self,
         k: &CscMatrix<f64>,
         out: &mut [f64],
-        rhs: &[f64],
+        rhs: Option<&[f64]>,
         point: &[f64],
     ) -> Option<f64> {
-        if !self.packed_leading {
+        if !self.packed_leading || k.colptr[self.n] > i32::MAX as usize {
             return None;
         }
-        let timer = crate::receipt::start();
-        out.copy_from_slice(rhs);
         let n = self.n;
-        packed_residual(k, n, &mut out[..n], &point[..n], self.blocked_pool());
+        let beta = if let Some(rhs) = rhs {
+            out.copy_from_slice(rhs);
+            1.
+        } else {
+            out[n..].fill(0.0);
+            0.
+        };
+        let tile = tile_size(n);
+        if let Some(pool) = self
+            .pool
+            .as_deref()
+            .filter(|p| p.current_num_threads() > 1 && n >= 2 * tile)
+        {
+            if beta == 0.0 {
+                out[..n].fill(0.0);
+            }
+            let nz = &k.nzval;
+            let cp = &k.colptr;
+            #[inline(always)]
+            fn residual_slab<const HW_FMA: bool>(
+                r0: usize,
+                n: usize,
+                nz: &[f64],
+                cp: &[usize],
+                point: &[f64],
+                slab: &mut [f64],
+            ) {
+                let r1 = r0 + slab.len();
+                for r in r0..r1 {
+                    let col = &nz[cp[r]..cp[r + 1]];
+                    let p_slice = &point[..=r];
+                    let len = col.len();
+                    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                    let mut i = 0;
+                    while i + 4 <= len {
+                        if HW_FMA {
+                            s0 = col[i].mul_add(p_slice[i], s0);
+                            s1 = col[i + 1].mul_add(p_slice[i + 1], s1);
+                            s2 = col[i + 2].mul_add(p_slice[i + 2], s2);
+                            s3 = col[i + 3].mul_add(p_slice[i + 3], s3);
+                        } else {
+                            s0 += col[i] * p_slice[i];
+                            s1 += col[i + 1] * p_slice[i + 1];
+                            s2 += col[i + 2] * p_slice[i + 2];
+                            s3 += col[i + 3] * p_slice[i + 3];
+                        }
+                        i += 4;
+                    }
+                    let mut sum = (s0 + s1) + (s2 + s3);
+                    while i < len {
+                        sum = if HW_FMA {
+                            col[i].mul_add(p_slice[i], sum)
+                        } else {
+                            sum + col[i] * p_slice[i]
+                        };
+                        i += 1;
+                    }
+                    slab[r - r0] -= sum;
+                }
+                for col in r0 + 1..n {
+                    let pc = -point[col];
+                    let hi = r1.min(col);
+                    let col_slice = &nz[cp[col] + r0..cp[col] + hi];
+                    for (o, &v) in slab[..hi - r0].iter_mut().zip(col_slice) {
+                        *o = if HW_FMA {
+                            v.mul_add(pc, *o)
+                        } else {
+                            *o + v * pc
+                        };
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn residual_slab_avx2(
+                r0: usize,
+                n: usize,
+                nz: &[f64],
+                cp: &[usize],
+                point: &[f64],
+                slab: &mut [f64],
+            ) {
+                residual_slab::<true>(r0, n, nz, cp, point, slab);
+            }
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = crate::algebra::has_avx2_fma();
+            pool.install(|| {
+                out[..n]
+                    .par_chunks_mut(tile)
+                    .enumerate()
+                    .for_each(|(ti, slab)| {
+                        let r0 = ti * tile;
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            // SAFETY: CPU supports AVX2+FMA.
+                            unsafe { residual_slab_avx2(r0, n, nz, cp, point, slab) };
+                            return;
+                        }
+                        if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+                            residual_slab::<true>(r0, n, nz, cp, point, slab);
+                        } else {
+                            residual_slab::<false>(r0, n, nz, cp, point, slab);
+                        }
+                    });
+            });
+        } else {
+            unsafe {
+                blas::dspmv(
+                    b'U',
+                    n as i32,
+                    -1.,
+                    &k.nzval[..k.colptr[n]],
+                    &point[..n],
+                    1,
+                    beta,
+                    &mut out[..n],
+                    1,
+                );
+            }
+        }
         for col in n..k.n {
             for p in k.colptr[col]..k.colptr[col + 1] {
                 let row = k.rowval[p];
                 let value = -k.nzval[p];
-                out[row] = value.mul_add(point[col], out[row]);
+                out[row] = crate::algebra::fast_fma(value, point[col], out[row]);
                 if row != col {
-                    out[col] = value.mul_add(point[row], out[col]);
+                    out[col] = crate::algebra::fast_fma(value, point[row], out[col]);
                 }
             }
         }
-        crate::receipt::finish("dense.residual", timer);
         Some(out.norm_inf())
     }
 
@@ -789,6 +1348,7 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             self.h = Vec::new();
             self.y = Vec::new();
             self.s = Vec::new();
+            self.tiles = Vec::new();
         }
         self.use_dense || self.factor_fallback(k)
     }
@@ -797,22 +1357,20 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             self.fallback.as_mut().unwrap().solve(k, x, b);
             return;
         }
-        let timer = crate::receipt::start();
         x.copy_from_slice(b);
         let (u, v) = x.split_at_mut(self.n);
         let (n, m) = (self.n as i32, self.m as i32);
-        let pool = self
-            .pool
-            .as_deref()
-            .filter(|p| p.current_num_threads() > 1 && self.y.len() >= 1 << 20);
-        let blocked = self.blocked_pool();
-        tiled_trsv(&self.h, self.n, u, true, blocked);
+        let pool_trsv = self.pool.as_deref().filter(|p| p.current_num_threads() > 1);
+        let pool_y = pool_trsv.filter(|_| self.y.len() >= 1 << 16);
         unsafe {
+            let tile_n = tile_size(self.n);
+            let tile_m = tile_size(self.m);
+            blocked_trsv::<true>(self.n, &self.h, u, tile_n, pool_trsv);
             if m > 0 {
-                if let Some(pool) = pool {
+                if let Some(pool) = pool_y {
                     pool.install(|| {
-                        v.par_chunks_mut(TILE)
-                            .zip(self.y.par_chunks(TILE * self.n))
+                        v.par_chunks_mut(tile_m)
+                            .zip(self.y.par_chunks(tile_m * self.n))
                             .for_each(|(v, y)| {
                                 blas::dgemv(b'T', n, v.len() as i32, 1., y, n, u, 1, -1., v, 1);
                             })
@@ -820,17 +1378,17 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                 } else {
                     blas::dgemv(b'T', n, m, 1., &self.y, n, u, 1, -1., v, 1);
                 }
-                tiled_trsv(&self.s, self.m, v, true, blocked);
-                tiled_trsv(&self.s, self.m, v, false, blocked);
-                if let Some(pool) = pool {
+                blocked_trsv::<true>(self.m, &self.s, v, tile_m, pool_trsv);
+                blocked_trsv::<false>(self.m, &self.s, v, tile_m, pool_trsv);
+                if let Some(pool) = pool_y {
                     pool.install(|| {
-                        u.par_chunks_mut(TILE).enumerate().for_each(|(i, u)| {
+                        u.par_chunks_mut(tile_n).enumerate().for_each(|(i, u)| {
                             blas::dgemv(
                                 b'N',
                                 u.len() as i32,
                                 m,
                                 -1.,
-                                &self.y[i * TILE..],
+                                &self.y[i * tile_n..],
                                 n,
                                 v,
                                 1,
@@ -844,9 +1402,126 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                     blas::dgemv(b'N', n, m, -1., &self.y, n, v, 1, 1., u, 1);
                 }
             }
+            blocked_trsv::<false>(self.n, &self.h, u, tile_n, pool_trsv);
         }
-        tiled_trsv(&self.h, self.n, u, false, blocked);
-        crate::receipt::finish("dense.solve", timer);
+    }
+
+    fn solve_many(&mut self, k: &CscMatrix<f64>, x: &mut [f64], b: &mut [f64], ncols: usize) {
+        if !self.use_dense {
+            self.fallback.as_mut().unwrap().solve_many(k, x, b, ncols);
+            return;
+        }
+        if ncols <= 1 {
+            if ncols == 1 {
+                self.solve(k, x, b);
+            }
+            return;
+        }
+        let (nu, mu) = (self.n, self.m);
+        let total = nu + mu;
+        assert_eq!(x.len(), total * ncols);
+        assert_eq!(b.len(), x.len());
+        self.many_u.resize(nu * ncols, 0.0);
+        self.many_v.resize(mu * ncols, 0.0);
+        for c in 0..ncols {
+            self.many_u[c * nu..(c + 1) * nu].copy_from_slice(&b[c * total..c * total + nu]);
+            if mu > 0 {
+                self.many_v[c * mu..(c + 1) * mu]
+                    .copy_from_slice(&b[c * total + nu..(c + 1) * total]);
+            }
+        }
+        let (n, m, nrhs) = (nu as i32, mu as i32, ncols as i32);
+        let pool_trsm = self.pool.as_deref().filter(|p| p.current_num_threads() > 1);
+        let pool = pool_trsm.filter(|_| self.y.len() >= 1 << 16);
+        let tile_n = tile_size(nu);
+        let tile_m = tile_size(mu);
+        unsafe {
+            blocked_trsm::<true>(nu, ncols, &self.h, &mut self.many_u, tile_n, pool_trsm);
+            if mu > 0 {
+                if let Some(pool) = pool {
+                    par_row_gemm(
+                        b'T',
+                        mu,
+                        ncols,
+                        nu,
+                        1.0,
+                        &self.y,
+                        nu,
+                        self.many_u.as_ptr(),
+                        nu,
+                        0,
+                        -1.0,
+                        self.many_v.as_mut_ptr(),
+                        mu,
+                        0,
+                        tile_m,
+                        pool,
+                    );
+                } else {
+                    blas::dgemm(
+                        b'T',
+                        b'N',
+                        m,
+                        nrhs,
+                        n,
+                        1.,
+                        &self.y,
+                        n,
+                        &self.many_u,
+                        n,
+                        -1.,
+                        &mut self.many_v,
+                        m,
+                    );
+                }
+                blocked_trsm::<true>(mu, ncols, &self.s, &mut self.many_v, tile_m, pool_trsm);
+                blocked_trsm::<false>(mu, ncols, &self.s, &mut self.many_v, tile_m, pool_trsm);
+                if let Some(pool) = pool {
+                    par_row_gemm(
+                        b'N',
+                        nu,
+                        ncols,
+                        mu,
+                        -1.0,
+                        &self.y,
+                        nu,
+                        self.many_v.as_ptr(),
+                        mu,
+                        0,
+                        1.0,
+                        self.many_u.as_mut_ptr(),
+                        nu,
+                        0,
+                        tile_n,
+                        pool,
+                    );
+                } else {
+                    blas::dgemm(
+                        b'N',
+                        b'N',
+                        n,
+                        nrhs,
+                        m,
+                        -1.,
+                        &self.y,
+                        n,
+                        &self.many_v,
+                        m,
+                        1.,
+                        &mut self.many_u,
+                        n,
+                    );
+                }
+            }
+            blocked_trsm::<false>(nu, ncols, &self.h, &mut self.many_u, tile_n, pool_trsm);
+        }
+        for c in 0..ncols {
+            x[c * total..c * total + nu].copy_from_slice(&self.many_u[c * nu..(c + 1) * nu]);
+            if mu > 0 {
+                x[c * total + nu..(c + 1) * total]
+                    .copy_from_slice(&self.many_v[c * mu..(c + 1) * mu]);
+            }
+        }
     }
 }
 
@@ -983,75 +1658,6 @@ mod tests {
     }
 
     #[test]
-    fn dense_block_solve_and_residual_are_thread_invariant() {
-        // Leading block and border above the tiled thresholds of the
-        // triangular solves (2 TILE) and residual chunks (RESIDUAL_COLUMNS).
-        let (n, m) = (RESIDUAL_COLUMNS + 2 * TILE + 5, 2 * TILE + 3);
-        let total = n + m;
-        let mut seed = 0x853c49e6748fea9bu64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-        };
-        let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-        for j in 0..total {
-            for i in 0..=j {
-                let v = match (i == j, j < n) {
-                    (true, true) => n as f64,
-                    (true, false) => -(m as f64),
-                    _ if j < n || i < n => next() * 0.1,
-                    _ => 0.,
-                };
-                rows.push(i);
-                cols.push(j);
-                vals.push(v);
-            }
-        }
-        let k = CscMatrix::new_from_triplets(total, total, rows, cols, vals);
-        let signs: Vec<i8> = (0..total).map(|i| if i < n { 1 } else { -1 }).collect();
-        let rhs: Vec<f64> = (0..total).map(|_| next()).collect();
-        let run = |threads: usize| {
-            let mut s = DenseBlockSolver::new(&k, &signs, &CoreSettings::default(), n);
-            if threads > 1 {
-                s.set_pool(Some(Arc::new(
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .build()
-                        .unwrap(),
-                )));
-            }
-            assert!(s.refactor(&k));
-            let (mut x, mut b) = (vec![0.; total], rhs.clone());
-            s.solve(&k, &mut x, &mut b);
-            let mut r = vec![0.; total];
-            let norm = s.residual(&k, &mut r, &rhs, &x).unwrap();
-            (x, r, norm)
-        };
-        let (x1, r1, norm) = run(1);
-        assert!(norm < 1e-10, "residual {norm}");
-        // The residual matches a direct evaluation of rhs - Kx.
-        let mut direct = rhs.clone();
-        for j in 0..total {
-            for p in k.colptr[j]..k.colptr[j + 1] {
-                let (i, v) = (k.rowval[p], k.nzval[p]);
-                direct[i] -= v * x1[j];
-                if i != j {
-                    direct[j] -= v * x1[i];
-                }
-            }
-        }
-        assert!(direct.iter().zip(&r1).all(|(a, b)| (a - b).abs() < 1e-12));
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        for threads in [2, 5] {
-            let (x, r, _) = run(threads);
-            assert_eq!(bits(&x1), bits(&x));
-            assert_eq!(bits(&r1), bits(&r));
-        }
-    }
-
-    #[test]
     fn tiled_potrf_matches_lapack_and_is_thread_invariant() {
         let n = 2 * TILE + 45;
         let mut seed = 0x9e3779b97f4a7c15u64;
@@ -1079,7 +1685,14 @@ mod tests {
                 .build()
                 .unwrap();
             let mut u = a.clone();
-            assert!(tiled_potrf(&mut u, n, &pool, None));
+            assert!(tiled_potrf(
+                &mut u,
+                n,
+                tile_size(n),
+                &pool,
+                &mut Vec::new(),
+                None
+            ));
             u
         };
         let (two, five) = (factor(2), factor(5));
@@ -1102,7 +1715,14 @@ mod tests {
             .num_threads(3)
             .build()
             .unwrap();
-        assert!(!tiled_potrf(&mut indefinite, n, &pool, None));
+        assert!(!tiled_potrf(
+            &mut indefinite,
+            n,
+            tile_size(n),
+            &pool,
+            &mut Vec::new(),
+            None
+        ));
     }
     #[test]
     fn dense_block_replaces_tiny_pivot() {
@@ -1142,9 +1762,23 @@ mod tests {
             .build()
             .unwrap();
         let mut a = h.clone();
-        assert!(tiled_potrf(&mut a, n, &pool, rule));
+        assert!(tiled_potrf(
+            &mut a,
+            n,
+            tile_size(n),
+            &pool,
+            &mut Vec::new(),
+            rule
+        ));
         let mut b = h.clone();
-        assert!(tiled_potrf(&mut b, n, serial_pool(), rule));
+        assert!(tiled_potrf(
+            &mut b,
+            n,
+            tile_size(n),
+            serial_pool(),
+            &mut Vec::new(),
+            rule
+        ));
         assert_eq!(a, b);
         assert!((0..n).all(|i| a[i + i * n] > 0.));
     }

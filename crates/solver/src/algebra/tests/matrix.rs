@@ -357,3 +357,11 @@ fn test_matrix_select_rows() {
     assert_eq!(Ared.rowval, Vec::<usize>::new());
     assert_eq!(Ared.nzval, Vec::<f64>::new());
 }
+
+#[test]
+fn test_dense_col_norms_sym_negative() {
+    let m = Matrix::from(&[[-2.0, -5.0], [-5.0, -3.0]]);
+    let mut norms = [0.0; 2];
+    m.col_norms_sym(&mut norms);
+    assert_eq!(norms, [5.0, 5.0]);
+}

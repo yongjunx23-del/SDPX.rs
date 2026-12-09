@@ -1,5 +1,5 @@
 use super::*;
-use crate::solver::{cones::CompositeCone, core::traits::Residuals, *};
+use crate::solver::{cones::CompositeCone, *};
 
 fn num<T: FloatT>(n: usize) -> T {
     T::from_usize(n).unwrap()
@@ -287,7 +287,7 @@ fn live_residual_updates<T: FloatT>(soc: bool) {
         rows.extend((col..m).step_by(n));
         ptr.push(rows.len());
     }
-    let mut a = CscMatrix::new(m, n, ptr, rows, vec![T::one(); m]);
+    let a = CscMatrix::new(m, n, ptr, rows, vec![T::one(); m]);
     assert!(worthwhile(&a));
     let kinds = if soc {
         vec![SecondOrderConeT(4096); 8]
@@ -327,10 +327,10 @@ fn live_residual_updates<T: FloatT>(soc: bool) {
     let mut serial = DefaultResiduals::new(n, m);
     for threads in [1, 2, 4, 8, 1, 4] {
         solver.cones.configure_threads(threads).unwrap();
-        for (i, value) in a.nzval.iter_mut().enumerate() {
+        for (i, value) in solver.data.A.nzval.iter_mut().enumerate() {
             *value += num::<T>(i % 3 + 1) / num::<T>(128);
         }
-        solver.update_A(&a).unwrap();
+        solver.residuals.a_panel = None;
         serial.a_panel = None;
         serial.update(&solver.variables, &solver.data);
         solver.residuals.update_with_pool(
@@ -409,7 +409,6 @@ fn sampled_factor_residuals_do_not_build_sparse_row_plan() {
     settings.verbose = false;
     settings.max_threads = 8;
     settings.presolve_enable = false;
-    settings.chordal_decomposition_enable = false;
     settings.kkt_form = "condensed".into();
     settings.direct_solve_method = "qdldl".into();
     let solver = DefaultSolver::new_sampled(
@@ -661,4 +660,97 @@ fn adjoint_of_zero_mpfr256() {
 #[test]
 fn adjoint_of_zero_f64() {
     adjoint_of_zero_parity::<f64>();
+}
+
+fn symv_beta_zero_overwrites_nonfinite<T: FloatT>() {
+    // Upper-triangular symmetric matrix sized above 2 * inner_parallel::grain()
+    // so `row_lanes.len() > 1` exercises both serial and pooled paths.
+    // Small integer entries keep column-major and row-major sums bitwise identical.
+    let n = if T::precision_bits() <= 64 { 260 } else { 64 };
+    let (mut colptr, mut rowval, mut nzval) = (vec![0usize], Vec::new(), Vec::new());
+    for col in 0..n {
+        for row in 0..=col {
+            rowval.push(row);
+            let v = match (row + col) % 4 {
+                0 => T::one(),
+                1 => -T::one(),
+                2 => num::<T>(2),
+                _ => -num::<T>(2),
+            };
+            nzval.push(v);
+        }
+        colptr.push(rowval.len());
+    }
+    let p = CscMatrix::new(n, n, colptr, rowval, nzval);
+    let x1: Vec<T> = (0..n)
+        .map(|i| match i % 5 {
+            0 => T::one(),
+            1 => -T::one(),
+            2 => num::<T>(2),
+            3 => -num::<T>(2),
+            _ => num::<T>(3),
+        })
+        .collect();
+    let x2: Vec<T> = (0..n)
+        .map(|i| match i % 4 {
+            0 => -num::<T>(2),
+            1 => T::one(),
+            2 => num::<T>(3),
+            _ => -T::one(),
+        })
+        .collect();
+    let mut ref1 = vec![T::zero(); n];
+    let mut ref1_scaled = vec![T::zero(); n];
+    let mut ref2 = vec![T::zero(); n];
+    p.sym(MatrixTriangle::Triu)
+        .symv(&mut ref1, &x1, T::one(), T::zero());
+    p.sym(MatrixTriangle::Triu)
+        .symv(&mut ref1_scaled, &x1, -num::<T>(2), T::zero());
+    p.sym(MatrixTriangle::Triu)
+        .symv(&mut ref2, &x2, -num::<T>(2), T::zero());
+
+    let mut plan = SparseParallel::new_symmetric(&p, 0);
+    let mut cones = CompositeCone::<T>::new(&[NonnegativeConeT(32768)]);
+    for threads in [1, 2, 4] {
+        cones.configure_threads(threads).unwrap();
+        plan.configure(&p, cones.thread_pool());
+        if threads > 1 {
+            assert!(plan.row_lanes.len() > 1);
+        }
+
+        let dirty: Vec<T> = (0..n)
+            .map(|i| match i % 4 {
+                0 => T::nan(),
+                1 => T::infinity(),
+                2 => -T::infinity(),
+                _ => num::<T>(999),
+            })
+            .collect();
+        let mut y = dirty.clone();
+        plan.symv(&p, MatrixTriangle::Triu, &mut y, &x1, T::one(), T::zero());
+        same(&ref1, &y);
+
+        let mut y1 = dirty.clone();
+        let mut y2 = dirty;
+        plan.symv_pair(
+            &p,
+            MatrixTriangle::Triu,
+            [&mut y1, &mut y2],
+            [&x1, &x2],
+            -num::<T>(2),
+            T::zero(),
+        );
+        same(&ref1_scaled, &y1);
+        same(&ref2, &y2);
+    }
+}
+
+#[test]
+fn symv_beta_zero_overwrites_nonfinite_f64() {
+    symv_beta_zero_overwrites_nonfinite::<f64>();
+}
+
+#[test]
+fn symv_beta_zero_overwrites_nonfinite_mpfr256() {
+    symv_beta_zero_overwrites_nonfinite::<sdpx_arithmetic::Bits256>();
 }

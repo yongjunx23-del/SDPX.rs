@@ -27,6 +27,7 @@ fn ffi_preserves_core_ktratio_defaults() {
     check::<MpFloat<2>>(128);
     check::<MpFloat<4>>(256);
     check::<MpFloat<8>>(512);
+    #[cfg(feature = "all-precisions")]
     check::<MpFloat<12>>(768);
     check::<MpFloat<16>>(1024);
     #[cfg(feature = "all-precisions")]
@@ -249,7 +250,6 @@ fn preprocessing_mapping<T: Scalar>(bits: u32) {
     let core = DefaultSettings::<T>::default();
     assert!(core.equilibrate_enable);
     assert!(core.presolve_enable);
-    assert!(core.chordal_decomposition_enable);
     unsafe {
         for flags in 0..=PREPROCESS_ALL {
             let mut s = defaults();
@@ -258,10 +258,6 @@ fn preprocessing_mapping<T: Scalar>(bits: u32) {
             let mapped = settings::<T>(&s).unwrap();
             assert_eq!(mapped.equilibrate_enable, flags & PREPROCESS_RUIZ != 0);
             assert_eq!(mapped.presolve_enable, flags & PREPROCESS_PRESOLVE != 0);
-            assert_eq!(
-                mapped.chordal_decomposition_enable,
-                flags & PREPROCESS_CHORDAL != 0
-            );
             assert!(!mapped.input_sparse_dropzeros);
             assert_eq!(mapped.tol_feas, core.tol_feas);
             assert_eq!(
@@ -279,6 +275,7 @@ fn preprocessing_flags_map_all_modes() {
     preprocessing_mapping::<MpFloat<2>>(128);
     preprocessing_mapping::<MpFloat<4>>(256);
     preprocessing_mapping::<MpFloat<8>>(512);
+    #[cfg(feature = "all-precisions")]
     preprocessing_mapping::<MpFloat<12>>(768);
     preprocessing_mapping::<MpFloat<16>>(1024);
     #[cfg(feature = "all-precisions")]
@@ -314,10 +311,6 @@ fn prepared_solver_receives_preprocessing_flags() {
                         let actual = typed.solver.settings();
                         assert_eq!(actual.equilibrate_enable, flags & PREPROCESS_RUIZ != 0);
                         assert_eq!(actual.presolve_enable, flags & PREPROCESS_PRESOLVE != 0);
-                        assert_eq!(
-                            actual.chordal_decomposition_enable,
-                            flags & PREPROCESS_CHORDAL != 0
-                        );
                         assert!(!actual.input_sparse_dropzeros);
                         Ok(())
                     })
@@ -423,6 +416,7 @@ fn lifecycle_and_update() {
     }
 }
 
+#[cfg(feature = "extra-cones")]
 #[test]
 fn generalized_power_preparation_uses_constructor_conditions() {
     unsafe {
@@ -583,5 +577,7 @@ fn limit_cone_kind_carries_rank_in_reserved() {
             assert!((info.objective - (1.0 + n - 0.25 / n)).abs() <= 1e-8);
             assert_eq!(sdpx_destroy(h), 0);
         }
+        assert_eq!(sdpx_mpi_world_size(), 1);
+        assert_eq!(sdpx_mpi_finalize(), 0);
     }
 }

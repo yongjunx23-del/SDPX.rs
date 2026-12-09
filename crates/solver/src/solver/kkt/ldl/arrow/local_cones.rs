@@ -9,15 +9,39 @@
 //! form the border, as do cones too large for a leaf. Leaves couple to the border through
 //! their variables; a leaf whose cone rows also touch a border variable
 //! couples through all of its rows. This covers standard-form problems
-//! (`Ax = b`, `x ∈ K` with identity cone rows) as well as the specialized
-//! SOC and bound layouts, which are tried first. MPFR forms the border Schur
-//! complement exactly (residue products, rounded once). Binary64 admits the
-//! layout only when its dense work beats the sparse LDL ([`CONE_FLOP_RATIO`])
-//! and runs each coupling class as stacked BLAS panels ([`ConePanels`]). The
-//! caller still owns static shifts, their escalation, and refinement against
-//! the original augmented operator. No equality is dropped.
+//! (`Ax = b`, `x ∈ K` with identity cone rows) as well as small mixed
+//! orthant/SOC layouts. MPFR forms the border Schur complement exactly
+//! (residue products, rounded once). Binary64 admits the layout only when its
+//! dense work beats the sparse LDL ([`CONE_FLOP_RATIO`]) and runs each
+//! coupling class as stacked BLAS panels ([`ConePanels`]). The caller still
+//! owns static shifts, their escalation, and refinement against the original
+//! augmented operator. No equality is dropped.
 use super::*;
 use crate::solver::cones::{CompositeCone, Cone, SupportedCone};
+
+/// A local elimination leaves a dense `t x t` border: forming it costs
+/// `dense` flops with its factor per refactor, against the sparse LDL flops of
+/// the whole KKT under AMD. Keep the dense border only when it is cheaper
+/// after crediting dense kernels with `ratio`.
+/// The AMD ordering is kept in `amd` for the sparse factor that follows.
+fn dense_border_pays<T: FloatT>(
+    k: &CscMatrix<T>,
+    label: &str,
+    dense: f64,
+    ratio: f64,
+    amd: &std::cell::OnceCell<crate::solver::kkt::ldl::AmdOrdering>,
+) -> bool {
+    let info = &amd.get_or_init(|| crate::solver::kkt::ldl::amd_order(k)).2;
+    let sparse = (info.n_div + info.n_mult_subs_ldl) as f64;
+    let pays = dense <= ratio * sparse;
+    if crate::receipt::profile_requested() {
+        eprintln!(
+            "{label} dense_flops={dense:.3e} sparse_flops={sparse:.3e} choice={}",
+            if pays { "dense" } else { "sparse" }
+        );
+    }
+    pays
+}
 
 /// Largest leaf (cone rows, expansion coordinates and variables) factored
 /// densely.
@@ -200,7 +224,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             return None;
         }
         if T::precision_bits() <= 64
-            && !super::local_bounds::dense_border_pays(
+            && !dense_border_pays(
                 k,
                 "LOCAL_CONES",
                 schur as f64 + (t as f64).powi(3) / 3.0,
@@ -245,14 +269,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let mut order: Vec<usize> = (0..t).collect();
         order.sort_by_key(|&p| (signs[trunk[p]] > 0, degree[p], p));
         let trunk = order.into_iter().map(|p| trunk[p]).collect();
-        Some(Self::from_groups(
-            k,
-            signs,
-            settings,
-            groups,
-            trunk,
-            Some(LocalStructure::Cones),
-        ))
+        Some(Self::from_groups(k, signs, settings, groups, trunk, true))
     }
 }
 
@@ -276,6 +293,12 @@ struct ConePanel<T> {
 
 impl<T: FloatT> ConePanels<T> {
     pub(super) fn new(classes: &[CouplingClass], leaves: &[Leaf<T>]) -> Self {
+        if T::PRECISION_BITS > 53 {
+            return Self {
+                panels: Vec::new(),
+                slot: Vec::new(),
+            };
+        }
         let mut slot = vec![(usize::MAX, 0); leaves.len()];
         let panels = classes
             .iter()
@@ -304,17 +327,25 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     /// `S -= Σ YᵀZ` per class panel, Z = D⁻¹Y rounded entrywise as the leaf
     /// path forms it; only the lower triangle is read, then mirrored.
     pub(super) fn assemble_cone_schur(&mut self) -> bool {
+        if T::PRECISION_BITS > 53 {
+            return false;
+        }
         let Some(cp) = self.cone_panels.as_mut() else {
             return false;
         };
         let t = self.trunk.len();
-        let mut g = Vec::new();
-        for (panel, class) in cp.panels.iter_mut().zip(&self.classes) {
-            let columns = &self.leaves[class.leaves[0]].coupled;
+        let leaves = &self.leaves;
+        let single_class_pool = if cp.panels.len() == 1 {
+            self.pool.as_deref().filter(|p| p.current_num_threads() > 1)
+        } else {
+            None
+        };
+        let compute_class = |(panel, class): (&mut ConePanel<T>, &CouplingClass)| {
+            let columns = &leaves[class.leaves[0]].coupled;
             let (rows, q) = (panel.rows, columns.len());
             let mut at = 0;
             for &l in &class.leaves {
-                let leaf = &self.leaves[l];
+                let leaf = &leaves[l];
                 let width = leaf.ids.len() - leaf.coupling_start;
                 let dinv = &leaf.factor.dinv[leaf.coupling_start..];
                 for c in 0..q {
@@ -326,32 +357,95 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 }
                 at += width;
             }
-            g.resize(q * q, T::zero());
+            let mut g = vec![T::zero(); q * q];
             let (q32, rows32) = (q as i32, rows as i32);
-            T::xgemm(
-                b'T',
-                b'N',
-                q32,
-                q32,
-                rows32,
-                T::one(),
-                &panel.y,
-                rows32,
-                &panel.z,
-                rows32,
-                T::zero(),
-                &mut g,
-                q32,
-            );
+            // Only the lower triangle of symmetric `g = Yᵀ Z` is read below:
+            // compute lower-triangle panels (`PANEL = 32`) to halve the flops.
+            const PANEL: usize = 32;
+            let py = &panel.y;
+            let pz = &panel.z;
+            let run_panel = |(p, slab): (usize, &mut [T])| {
+                let j0 = p * PANEL;
+                let jb = slab.len() / q;
+                let m = q - j0;
+                T::xgemm(
+                    b'T',
+                    b'N',
+                    m as i32,
+                    jb as i32,
+                    rows32,
+                    T::one(),
+                    &py[j0 * rows..],
+                    rows32,
+                    &pz[j0 * rows..],
+                    rows32,
+                    T::zero(),
+                    &mut slab[j0..],
+                    q32,
+                );
+            };
+            if let Some(pool) = single_class_pool.filter(|_| q >= 2 * PANEL) {
+                pool.install(|| {
+                    g.par_chunks_mut(PANEL * q)
+                        .enumerate()
+                        .with_max_len(1)
+                        .for_each(run_panel);
+                });
+            } else {
+                g.chunks_mut(PANEL * q).enumerate().for_each(run_panel);
+            }
+            g
+        };
+        let gs: Vec<Vec<T>> = match self.pool.as_deref().filter(|_| cp.panels.len() > 1) {
+            Some(pool) => pool.install(|| {
+                cp.panels
+                    .par_iter_mut()
+                    .zip(self.classes.par_iter())
+                    .map(compute_class)
+                    .collect()
+            }),
+            None => cp
+                .panels
+                .iter_mut()
+                .zip(&self.classes)
+                .map(compute_class)
+                .collect(),
+        };
+        for (class, g) in self.classes.iter().zip(&gs) {
+            let columns = &self.leaves[class.leaves[0]].coupled;
+            let q = columns.len();
             for (cj, &j) in columns.iter().enumerate() {
                 for (ci, &i) in columns.iter().enumerate().skip(cj) {
                     self.tf.l[i + j * t] -= g[ci + cj * q];
                 }
             }
         }
-        for j in 0..t {
-            for i in j + 1..t {
-                self.tf.l[j + i * t] = self.tf.l[i + j * t];
+        match &self.pool {
+            Some(pool) if t >= 128 => {
+                // Mirror lower triangle into upper triangle in parallel.
+                const B: usize = 64;
+                let base = Base(self.tf.l.as_mut_ptr());
+                pool.install(|| {
+                    (0..t.div_ceil(B)).into_par_iter().for_each(|b| {
+                        let base = &base;
+                        let cols = b * B..((b + 1) * B).min(t);
+                        for i0 in (cols.start..t).step_by(B) {
+                            for j in cols.clone() {
+                                for i in i0.max(j + 1)..(i0 + B).min(t) {
+                                    // SAFETY: block `cols` writes upper `(j, i)` for `j < i`.
+                                    unsafe { *base.0.add(j + i * t) = *base.0.add(i + j * t) };
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            _ => {
+                for j in 0..t {
+                    for i in j + 1..t {
+                        self.tf.l[j + i * t] = self.tf.l[i + j * t];
+                    }
+                }
             }
         }
         true
@@ -360,6 +454,9 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     /// `cols` right-hand sides (column c of `b` and `x` at `c * n`) through
     /// the leaf sweeps, the class panels and the dense border.
     pub(super) fn solve_cones(&mut self, x: &mut [T], b: &[T], cols: usize) -> bool {
+        if T::PRECISION_BITS > 53 {
+            return false;
+        }
         let Some(cp) = self.cone_panels.as_mut() else {
             return false;
         };
@@ -420,11 +517,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         }
         crate::receipt::finish("cones.couple", timer);
         let timer = crate::receipt::start();
-        if cols == 1 {
-            self.tf.solve_pooled(tx, self.pool.as_deref());
-        } else {
-            self.tf.solve_many(tx, cols);
-        }
+        self.tf.solve_many_pooled(tx, cols, self.pool.as_deref());
         crate::receipt::finish("cones.trunk", timer);
         let timer = crate::receipt::start();
         for (panel, class) in cp.panels.iter_mut().zip(&self.classes) {
@@ -486,5 +579,86 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         }
         crate::receipt::finish("cones.backward", timer);
         true
+    }
+
+    pub(super) fn assemble_local_schur(&mut self) {
+        let timer = crate::receipt::start();
+        if self.assemble_cone_schur() {
+            crate::receipt::finish("arrow.local_schur", timer);
+            return;
+        }
+        let t = self.trunk.len();
+        let leaves = &self.leaves;
+        debug_assert!(T::precision_bits() > 64 && self.ranks.is_none());
+        let blocks: Vec<_> = leaves
+            .iter()
+            .filter(|leaf| !leaf.y.is_empty())
+            .map(|leaf| {
+                (
+                    &leaf.y[..],
+                    &leaf.factor.dinv[leaf.coupling_start..],
+                    &leaf.coupled[..],
+                )
+            })
+            .collect();
+        // Upper ZᵀY selects the same products as lower YᵀZ below.
+        if T::xgemm_blocks_upper_exact(t, &blocks, &mut self.tf.l, self.pool.as_deref()) {
+            for j in 0..t {
+                for i in 0..=j {
+                    let value = self.c[i + j * t] - self.tf.l[i + j * t];
+                    self.tf.l[i + j * t] = value;
+                    self.tf.l[j + i * t] = value;
+                }
+            }
+            crate::receipt::finish("arrow.local_schur", timer);
+            return;
+        }
+        self.tf.l.copy_from_slice(&self.c);
+        // Use the leaf's structurally nonzero coupling suffix.
+        // MPFR's dot uses exact accumulation rounded once; each entry has the
+        // same leaf/coordinate order at every thread count. No parallel sum.
+        // Z = D⁻¹Y is not stored at MPFR; form it for this fallback only.
+        let z: Vec<Vec<T>> = leaves
+            .iter()
+            .map(|leaf| {
+                let (start, width) = (leaf.coupling_start, leaf.ids.len() - leaf.coupling_start);
+                leaf.y
+                    .iter()
+                    .enumerate()
+                    .map(|(e, &y)| y * leaf.factor.dinv[start + e % width])
+                    .collect()
+            })
+            .collect();
+        let classes = &self.classes;
+        let column = |(j, values): (usize, &mut [T])| {
+            for (i, value) in values.iter_mut().enumerate().skip(j) {
+                *value -= T::dot_fma(
+                    classes
+                        .iter()
+                        .filter(|c| c.position[i] != usize::MAX && c.position[j] != usize::MAX)
+                        .flat_map(|class| {
+                            let (pi, pj) = (class.position[i], class.position[j]);
+                            let z = &z;
+                            class.leaves.iter().flat_map(move |&l| {
+                                let leaf = &leaves[l];
+                                let width = leaf.ids.len() - leaf.coupling_start;
+                                (0..width)
+                                    .map(move |r| (&leaf.y[r + pi * width], &z[l][r + pj * width]))
+                            })
+                        }),
+                );
+            }
+        };
+        if let Some(pool) = &self.pool {
+            pool.install(|| self.tf.l.par_chunks_mut(t).enumerate().for_each(column));
+        } else {
+            self.tf.l.chunks_mut(t).enumerate().for_each(column);
+        }
+        for j in 0..t {
+            for i in j + 1..t {
+                self.tf.l[j + i * t] = self.tf.l[i + j * t];
+            }
+        }
+        crate::receipt::finish("arrow.local_schur", timer);
     }
 }

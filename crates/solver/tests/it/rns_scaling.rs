@@ -1,12 +1,9 @@
 //! Thread scaling of one exact residue-kernel product (benchmark, ignored by
 //! default): `cargo test --release --features sdp,... --test rns_scaling --
 //! --ignored --nocapture`.
-#[allow(dead_code)]
-#[path = "../../src/algebra/dense/blas/traits.rs"]
-mod provider;
 use num_traits::{FromPrimitive, One};
-use provider::*;
 use sdpx_arithmetic::MpFloat;
+use sdpx_solver::algebra::__provider::*;
 use std::time::Instant;
 
 type F = MpFloat<12>;

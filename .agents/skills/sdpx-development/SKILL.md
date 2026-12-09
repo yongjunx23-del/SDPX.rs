@@ -5,8 +5,7 @@ description: Build and verify the SDPX Rust solver, CLI and C ABI with pinned Fl
 
 # SDPX development
 
-Follow [AGENTS.md](../../../AGENTS.md) for rules and checks, and
-[REVIEW_AND_PLAN.md](../../../REVIEW_AND_PLAN.md) for current priorities.
+Follow [AGENTS.md](../../../AGENTS.md) for rules and checks.
 
 ## Build
 

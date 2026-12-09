@@ -1,25 +1,6 @@
 use super::*;
 extern crate amd;
 
-#[test]
-fn recorded_columns_preserve_indices_and_run_lengths() {
-    let packed = [4 | (2 << RUN_SHIFT), 5, 6, COLUMN];
-    assert_eq!(
-        recorded_columns(&packed, PACKED_COLUMNS).collect::<Vec<_>>(),
-        [(4, 3), (5, 1), (6, 1), (COLUMN as usize, 1)]
-    );
-    let wide = [COLUMN + 1, 0, 5, 0];
-    assert_eq!(
-        recorded_columns(&wide, PACKED_COLUMNS + 1).collect::<Vec<_>>(),
-        [(PACKED_COLUMNS, 1), (5, 1)]
-    );
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(
-        recorded_columns(&[7, 1], (1usize << 32) + 8).next(),
-        Some(((1usize << 32) + 7, 1))
-    );
-}
-
 #[cfg(test)]
 fn test_matrix_4x4() -> CscMatrix<f64> {
     // A =
@@ -183,29 +164,19 @@ fn test_permute_symmetric() {
 }
 
 #[test]
-fn test_settings_builder() {
-    //NB: the default regularize_eps is 1e-12.  Use this
-    //as a reference point throughout
+fn test_settings_defaults() {
     let expected_regularize_eps = 1e-12;
-
-    //check that defaults appear when not using builder
     let opts = QDLDLSettings::<f64>::default();
     assert_eq!(opts.regularize_eps, expected_regularize_eps);
 
-    //same thing through the builder
-    let opts = QDLDLSettingsBuilder::<f64>::default().build().unwrap();
-    assert_eq!(opts.regularize_eps, expected_regularize_eps);
-
-    //and now a custom builder
-    let opts = QDLDLSettingsBuilder::default()
-        .perm(vec![0, 1, 2, 3])
-        .logical(false)
-        .regularize_enable(true)
-        .regularize_eps(1e-3)
-        .regularize_delta(1e-3)
-        .build()
-        .unwrap();
-
+    let opts = QDLDLSettings {
+        perm: Some(vec![0, 1, 2, 3]),
+        logical: false,
+        regularize_enable: true,
+        regularize_eps: 1e-3,
+        regularize_delta: 1e-3,
+        ..QDLDLSettings::default()
+    };
     assert_eq!(opts.regularize_eps, 1e-3);
     assert_eq!(opts.regularize_delta, 1e-3);
 }
@@ -215,10 +186,10 @@ fn test_solve_basic() {
     let A = test_matrix_4x4();
 
     //default settings but no permutation
-    let opts = QDLDLSettingsBuilder::default()
-        .perm(vec![0, 1, 2, 3])
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings {
+        perm: Some(vec![0, 1, 2, 3]),
+        ..QDLDLSettings::default()
+    };
 
     let mut factors = QDLDLFactorisation::new(&A, Some(opts)).unwrap();
     let x = [1., -2., 3., -4.];
@@ -236,10 +207,10 @@ fn test_solve_basic() {
     assert!(inf_norm_diff(&x, &b) <= 1e-8);
 
     //user specified permutation
-    let opts = QDLDLSettingsBuilder::<f64>::default()
-        .perm(vec![3, 0, 2, 1])
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings::<f64> {
+        perm: Some(vec![3, 0, 2, 1]),
+        ..QDLDLSettings::default()
+    };
     let mut factors = QDLDLFactorisation::new(&A, Some(opts)).unwrap();
     let x = [1., -2., 3., -4.];
     let mut b = [20.0, -22.0, 32.0, -7.0];
@@ -253,10 +224,10 @@ fn test_solve_basic() {
 fn test_solve_logical() {
     let A = test_matrix_4x4();
     //logical first, then refactor and solve
-    let opts = QDLDLSettingsBuilder::default()
-        .logical(true)
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings {
+        logical: true,
+        ..QDLDLSettings::default()
+    };
 
     let mut factors = QDLDLFactorisation::new(&A, Some(opts)).unwrap();
     let mut b = [20.0, -22.0, 32.0, -7.0];
@@ -268,10 +239,10 @@ fn test_solve_logical() {
 fn test_solve_logical_refactor() {
     let A = test_matrix_4x4();
     //logical first, then refactor and solve
-    let opts = QDLDLSettingsBuilder::default()
-        .logical(true)
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings {
+        logical: true,
+        ..QDLDLSettings::default()
+    };
 
     let mut factors = QDLDLFactorisation::new(&A, Some(opts)).unwrap();
     let x = [1., -2., 3., -4.];
@@ -285,10 +256,10 @@ fn test_solve_logical_refactor() {
 #[test]
 fn test_bad_numeric_pivot() {
     //Disable regularization to force an exact zero pivot
-    let opts = QDLDLSettingsBuilder::default()
-        .regularize_enable(false)
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings {
+        regularize_enable: false,
+        ..QDLDLSettings::default()
+    };
 
     //set the first element of A to zero (top left)
     let mut A = test_matrix_4x4();
@@ -304,10 +275,10 @@ fn test_bad_numeric_pivot() {
 #[test]
 fn test_lower_triangular() {
     //create a matrix with a logical zero on the diagonal
-    let opts = QDLDLSettingsBuilder::default()
-        .logical(true)
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings {
+        logical: true,
+        ..QDLDLSettings::default()
+    };
 
     let A = CscMatrix::from(&[
         //
@@ -321,10 +292,10 @@ fn test_lower_triangular() {
 #[test]
 fn test_zero_column_error() {
     //create a matrix with a logical zero on the diagonal
-    let opts = QDLDLSettingsBuilder::default()
-        .logical(true)
-        .build()
-        .unwrap();
+    let opts = QDLDLSettings {
+        logical: true,
+        ..QDLDLSettings::default()
+    };
 
     let A = CscMatrix::from(&[
         //

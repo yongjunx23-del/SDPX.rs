@@ -135,6 +135,9 @@ fn _kkt_assemble_colcounts<T: FloatT>(
         let blockdim = cone.numel();
         if cone.Hs_is_diagonal() {
             K.colcount_diag(row, blockdim);
+        } else if let Some([b0, b1]) = cone.hs_subblocks() {
+            K.colcount_dense_triangle(row, b0, shape);
+            K.colcount_dense_triangle(row + b0, b1, shape);
         } else {
             K.colcount_dense_triangle(row, blockdim, shape);
         }
@@ -205,6 +208,10 @@ fn _kkt_assemble_fill<T: FloatT>(
 
         if cone.Hs_is_diagonal() {
             K.fill_diag(block, row, blockdim);
+        } else if let Some([b0, b1]) = cone.hs_subblocks() {
+            let t0 = triangular_number(b0);
+            K.fill_dense_triangle(&mut block[..t0], row, b0, shape);
+            K.fill_dense_triangle(&mut block[t0..], row + b0, b1, shape);
         } else {
             K.fill_dense_triangle(block, row, blockdim, shape);
         }
@@ -399,32 +406,37 @@ fn test_kkt_assembly_upper_lower() {
 
     // dense blocks lower right block tests
     // --------------------------------
-    let K = SupportedConeT::ExponentialConeT();
-    let cones = CompositeCone::new(&[K.clone(), K.clone()]);
+    #[cfg(feature = "extra-cones")]
+    {
+        let K = SupportedConeT::ExponentialConeT();
+        let cones = CompositeCone::new(&[K.clone(), K.clone()]);
 
-    let (mut Ku, mapu) = assemble_kkt_matrix(
-        KktPrimal::Matrix(&P),
-        &A,
-        &cones,
-        MatrixTriangle::Triu,
-        None,
-    );
-    for i in mapu.Hsblocks {
-        Ku.nzval[i] = -1.;
-    }
-    assert_eq!(Ku, Ku_true_expcones);
+        let (mut Ku, mapu) = assemble_kkt_matrix(
+            KktPrimal::Matrix(&P),
+            &A,
+            &cones,
+            MatrixTriangle::Triu,
+            None,
+        );
+        for i in mapu.Hsblocks {
+            Ku.nzval[i] = -1.;
+        }
+        assert_eq!(Ku, Ku_true_expcones);
 
-    let (mut Kl, mapl) = assemble_kkt_matrix(
-        KktPrimal::Matrix(&P),
-        &A,
-        &cones,
-        MatrixTriangle::Tril,
-        None,
-    );
-    for i in mapl.Hsblocks {
-        Kl.nzval[i] = -1.;
+        let (mut Kl, mapl) = assemble_kkt_matrix(
+            KktPrimal::Matrix(&P),
+            &A,
+            &cones,
+            MatrixTriangle::Tril,
+            None,
+        );
+        for i in mapl.Hsblocks {
+            Kl.nzval[i] = -1.;
+        }
+        assert_eq!(Kl, Kl_true_expcones);
     }
-    assert_eq!(Kl, Kl_true_expcones);
+    #[cfg(not(feature = "extra-cones"))]
+    let _ = (&Ku_true_expcones, &Kl_true_expcones);
 
     // sparsified-SOC lower right block tests
     // --------------------------------
@@ -446,6 +458,7 @@ fn test_kkt_assembly_upper_lower() {
                         K.nzval[i] = 4.;
                     }
                 }
+                #[cfg(feature = "extra-cones")]
                 _ => {
                     panic!("unexpected sparse map");
                 }

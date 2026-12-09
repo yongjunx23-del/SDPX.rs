@@ -6,66 +6,46 @@
 // which serves as a vectorized version of the std::iter::position
 // returning indices of *all* elements satisfying a predicate
 
-use num_traits::Num;
 use std::cmp::Ordering;
 use std::iter::zip;
-
-pub(crate) trait PositionAll<T>: Iterator<Item = T> {
-    fn position_all<F>(&mut self, predicate: F) -> Vec<usize>
-    where
-        F: FnMut(&T) -> bool;
-}
-
-impl<T, I> PositionAll<T> for I
-where
-    I: Iterator<Item = T>,
-{
-    fn position_all<F>(&mut self, mut f: F) -> Vec<usize>
-    where
-        F: FnMut(&T) -> bool,
-    {
-        self.enumerate()
-            .filter(|(_, item)| f(item))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>()
-    }
-}
 
 // permutation and inverse permutation
 // functions that require no allocation
 // p must be a valid permutation vector
 // in both cases for safety
 
+/// Cached runtime check for AVX2 + FMA on x86_64 (always `false` on other targets).
+#[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn permute<T: Copy>(x: &mut [T], b: &[T], p: &[usize]) {
-    debug_assert!(p.is_empty() || *p.iter().max().unwrap() < x.len());
+    debug_assert_eq!(x.len(), p.len());
+    debug_assert!(p.is_empty() || *p.iter().max().unwrap() < b.len());
     unsafe {
         zip(p, x).for_each(|(p, x)| *x = *b.get_unchecked(*p));
     }
 }
 
 pub(crate) fn ipermute<T: Copy>(x: &mut [T], b: &[T], p: &[usize]) {
+    debug_assert_eq!(b.len(), p.len());
     debug_assert!(p.is_empty() || *p.iter().max().unwrap() < x.len());
     unsafe {
         zip(p, b).for_each(|(p, b)| *x.get_unchecked_mut(*p) = *b);
     }
-}
-
-// Construct an inverse permutation from a permutation
-pub(crate) fn invperm(p: &[usize]) -> Vec<usize> {
-    let mut b = vec![0; p.len()];
-    for (i, j) in p.iter().enumerate() {
-        assert!(*j < p.len() && b[*j] == 0);
-        b[*j] = i;
-    }
-    b
-}
-
-pub(crate) fn sortperm_rev<T>(p: &mut [usize], v: &[T])
-where
-    T: Sized + Ord + Copy,
-{
-    assert_eq!(p.len(), v.len());
-    sortperm_by(p, v, |&a, &b| b.cmp(&a));
 }
 
 pub(crate) fn sortperm_by<T, F>(p: &mut [usize], v: &[T], compare: F)
@@ -78,32 +58,8 @@ where
     p.sort_by(|&i, &j| f(&v[i], &v[j]));
 }
 
-// maybe should be a vector trait, but T needs to admit
-// non-float types (e.g. usize).  Would require partition of the
-// vector math traits into those that require FloatT and those
-// that only require Num + Ord.
-pub(crate) fn findmax<T>(v: &[T]) -> Option<usize>
-where
-    T: Num + Copy + Ord,
-{
-    v.iter()
-        .enumerate()
-        .max_by_key(|(_, &value)| value)
-        .map(|(idx, _)| idx)
-}
-
 // -------------
 // testing
-
-#[test]
-fn test_position_all() {
-    let test = [3, 1, 0, 5, 9];
-    let idx = test.iter().position_all(|&v| *v > 2);
-    assert_eq!(idx, vec![0, 3, 4]);
-
-    let idx: Vec<usize> = test.iter().position_all(|&v| *v == 2);
-    assert_eq!(idx, Vec::<usize>::new());
-}
 
 #[test]
 fn test_permute() {

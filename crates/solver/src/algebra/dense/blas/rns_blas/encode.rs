@@ -1,0 +1,1128 @@
+//! Exponent scanning, chunk encoding, and cached residue tables.
+
+use super::*;
+
+/// Dense operand view: `rows × cols` stored column-major with leading dimension `ld`.
+#[derive(Clone, Copy)]
+pub(super) struct View<'a, const N: usize> {
+    pub(super) data: &'a [F<N>],
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) ld: usize,
+}
+
+#[inline]
+pub(super) fn scan_exponent<const N: usize>(value: &F<N>, lo: &mut i64, hi: &mut i64) -> Option<bool> {
+    let view = value.dyadic_view();
+    match view.kind {
+        DyadicKind::Zero => Some(false),
+        DyadicKind::Finite { .. } => {
+            let x = view.exponent as i64 - F::<N>::PRECISION_BITS as i64;
+            *lo = (*lo).min(x);
+            *hi = (*hi).max(x);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+impl<const N: usize> View<'_, N> {
+    pub(super) fn len(&self) -> usize {
+        if self.rows == 0 || self.cols == 0 {
+            0
+        } else {
+            (self.cols - 1) * self.ld + self.rows
+        }
+    }
+    #[inline(always)]
+    pub(super) fn stored(&self, e: usize) -> bool {
+        self.ld == self.rows || e % self.ld < self.rows
+    }
+    /// `(min, max)` of `exponent - PRECISION_BITS` over non-zero entries;
+    /// `None` for a non-finite entry. An all-zero operand gives `(MAX, MIN)`.
+    pub(super) fn exponent_range(&self) -> Option<(i64, i64)> {
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        if self.ld == self.rows {
+            for v in &self.data[..self.len()] {
+                scan_exponent(v, &mut lo, &mut hi)?;
+            }
+        } else {
+            for c in 0..self.cols {
+                let col = &self.data[c * self.ld..c * self.ld + self.rows];
+                for v in col {
+                    scan_exponent(v, &mut lo, &mut hi)?;
+                }
+            }
+        }
+        Some((lo, hi))
+    }
+
+    /// [`Self::exponent_range`] over `split`'s ways (a minimum and a
+    /// maximum do not depend on the order).
+    pub(super) fn exponent_range_split(&self, split: &Split<'_>) -> Option<(i64, i64)> {
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+        let len = self.len();
+        let ways = split_ways(split).min(len / SCAN_PER_WAY).max(1);
+        if ways <= 1 {
+            return self.exponent_range();
+        }
+        let (lo, hi, finite) = (
+            AtomicI64::new(i64::MAX),
+            AtomicI64::new(i64::MIN),
+            AtomicBool::new(true),
+        );
+        let dense = self.ld == self.rows;
+        run_ways(split, ways, |w| {
+            let (mut l, mut h) = (i64::MAX, i64::MIN);
+            let (e0, e1) = (w * len / ways, (w + 1) * len / ways);
+            if dense {
+                for v in &self.data[e0..e1] {
+                    if scan_exponent(v, &mut l, &mut h).is_none() {
+                        finite.store(false, Relaxed);
+                        return;
+                    }
+                }
+            } else {
+                for e in e0..e1 {
+                    if self.stored(e) && scan_exponent(&self.data[e], &mut l, &mut h).is_none() {
+                        finite.store(false, Relaxed);
+                        return;
+                    }
+                }
+            }
+            lo.fetch_min(l, Relaxed);
+            hi.fetch_max(h, Relaxed);
+        });
+        finite
+            .into_inner()
+            .then(|| (lo.into_inner(), hi.into_inner()))
+    }
+}
+
+/// Entries one way scans for exponents, at least.
+pub(super) const SCAN_PER_WAY: usize = 1 << 16;
+
+impl<'a, const N: usize> View<'a, N> {
+    /// A dense copy (`ld = rows`) in `store` of a view whose strided span
+    /// holds over a quarter more entries than it stores (a block of a larger
+    /// matrix): residues are then encoded, kept and decoded for stored
+    /// entries only. The values are the same, so the product is too.
+    pub(super) fn compact<'b>(self, store: &'b mut Vec<F<N>>, split: &Split<'_>) -> View<'b, N>
+    where
+        'a: 'b,
+    {
+        let stored = self.rows * self.cols;
+        if 4 * self.len() <= 5 * stored {
+            return self;
+        }
+        store.clear();
+        store.reserve(stored);
+        let base = SendValues(store.spare_capacity_mut().as_mut_ptr().cast::<F<N>>());
+        let ways = split_ways(split).min(stored / COPY_PER_WAY).max(1);
+        run_ways(split, ways, |w| {
+            for c in w * self.cols / ways..(w + 1) * self.cols / ways {
+                for r in 0..self.rows {
+                    // SAFETY: column c of the copy is written by way w alone.
+                    unsafe { base.get().add(c * self.rows + r).write(self.data[c * self.ld + r]) };
+                }
+            }
+        });
+        // SAFETY: the ways wrote every entry 0..stored.
+        unsafe { store.set_len(stored) };
+        View {
+            data: store,
+            rows: self.rows,
+            cols: self.cols,
+            ld: self.rows,
+        }
+    }
+}
+
+/// Entries one way copies when compacting a view, at least.
+pub(super) const COPY_PER_WAY: usize = 1 << 14;
+
+/// Primes and derived constants for one product.
+pub(super) struct Plan {
+    pub(super) bits: u32,
+    pub(super) p: Vec<f64>,
+    pub(super) pinv: Vec<f64>,
+    pub(super) primes: Vec<u64>,
+    /// Inner-dimension chunk that keeps one per-prime `dgemm` exact.
+    pub(super) k_chunk: usize,
+}
+
+impl Plan {
+    pub(super) fn new(k: usize, needed_bits: f64) -> Option<Self> {
+        let bits = prime_bits(k);
+        let k_chunk = 1usize << (53 + 2 - 2 * bits).min(40);
+        let table = primes(bits);
+        let (mut have, mut count) = (0.0f64, 0usize);
+        while have < needed_bits {
+            if count == table.len() {
+                return None;
+            }
+            have += (table[count] as f64).log2();
+            count += 1;
+        }
+        let primes = table[..count].to_vec();
+        let p: Vec<f64> = primes.iter().map(|&q| q as f64).collect();
+        let pinv = p.iter().map(|q| 1.0 / q).collect();
+        Some(Self {
+            bits,
+            p,
+            pinv,
+            primes,
+            k_chunk,
+        })
+    }
+    pub(super) fn count(&self) -> usize {
+        self.primes.len()
+    }
+
+    /// The first `count` primes of width `bits` (a prefix of the same table
+    /// every plan of this width draws from).
+    pub(super) fn with_count(bits: u32, count: usize) -> Self {
+        let primes = primes(bits)[..count].to_vec();
+        let p: Vec<f64> = primes.iter().map(|&q| q as f64).collect();
+        let pinv = p.iter().map(|q| 1.0 / q).collect();
+        Self {
+            bits,
+            p,
+            pinv,
+            primes,
+            k_chunk: 1usize << (53 + 2 - 2 * bits).min(40),
+        }
+    }
+}
+
+/// Primes per streamed group: small enough that one group's residues,
+/// products and CRT update stay in a core's share of a 16 MB CCX L3.
+pub(super) const STREAM_GROUP: usize = 16;
+
+/// Total streamed operand bytes allowed per way per group. Caps the group
+/// width so that very tall operands keep peak RSS near the streamed size
+/// instead of multiplying it by `STREAM_GROUP` and the way count.
+pub(super) const GROUP_SCRATCH_BYTES: usize = 8 << 20;
+
+pub(super) fn stream_group_cap(entries: usize) -> usize {
+    (GROUP_SCRATCH_BYTES / (entries.max(1) * 8)).clamp(1, STREAM_GROUP)
+}
+
+/// Entries per chunk panel.
+pub(super) const PANEL: usize = 32;
+
+/// An operand's exact integer image split into `width`-bit chunks, in panels
+/// of [`PANEL`] entries stored chunk-major: chunk `j` of entry `r` is
+/// `e[(r / PANEL)·PANEL·chunks + j·PANEL + r % PANEL]`. Residues of any prime
+/// group follow from the panels and the weights `2^(width·j) mod p`
+/// ([`panel_residues`]), so the chunk matrix is built once and reused by
+/// every group.
+pub(super) struct ChunkMatrix {
+    pub(super) e: Vec<f64>,
+    pub(super) chunks: usize,
+    pub(super) width: u32,
+    pub(super) len: usize,
+}
+
+/// Rows `r0..r1` of way `w` of `ways` over `len` rows, cut at whole panels.
+pub(super) fn panel_rows(len: usize, ways: usize, w: usize) -> (usize, usize) {
+    let panels = len.div_ceil(PANEL);
+    let cut = |w: usize| (w * panels / ways * PANEL).min(len);
+    (cut(w), cut(w + 1))
+}
+
+impl ChunkMatrix {
+    pub(super) fn new<const N: usize>(len: usize, spread: i64, plan: &Plan, split: &Split<'_>) -> Self {
+        let int_bits = F::<N>::PRECISION_BITS as i64 + spread;
+        let mut width = 30u32;
+        let chunks = loop {
+            let j = (int_bits as usize).div_ceil(width as usize);
+            if (j as f64).log2() + width as f64 + (plan.bits - 1) as f64 <= EXACT_BITS - 0.5
+                || width == 8
+            {
+                break j;
+            }
+            width -= 1;
+        };
+        Self {
+            e: take_zeroed(len.div_ceil(PANEL) * PANEL * chunks, split, false),
+            chunks,
+            width,
+            len,
+        }
+    }
+
+    pub(super) fn view(&self) -> ChunkView<'_> {
+        self.rows(0, self.len)
+    }
+    /// Entries `r0..r1`, `r0` at a panel start: whole panels are contiguous.
+    pub(super) fn rows(&self, r0: usize, r1: usize) -> ChunkView<'_> {
+        debug_assert!(r0 % PANEL == 0 && r1 <= self.len);
+        ChunkView {
+            e: &self.e[r0 * self.chunks..r1.div_ceil(PANEL) * PANEL * self.chunks],
+            len: r1 - r0,
+            chunks: self.chunks,
+            width: self.width,
+        }
+    }
+}
+
+/// Borrowed panel chunk view, optionally covering a row range.
+#[derive(Clone, Copy)]
+pub(super) struct ChunkView<'a> {
+    pub(super) e: &'a [f64],
+    pub(super) len: usize,
+    pub(super) chunks: usize,
+    pub(super) width: u32,
+}
+
+impl Drop for ChunkMatrix {
+    fn drop(&mut self) {
+        release_buffer(std::mem::take(&mut self.e));
+    }
+}
+
+/// Rows encoded per way, at least; below this a split costs more than it saves.
+pub(super) const MIN_ROWS_PER_WAY: usize = 256;
+
+/// Precomputed `ceil(2^32 / w)` for `w in 1..=32`: exact division `(x * INV_WIDTH[w]) >> 32`
+/// for all `0 <= x < 2^26`, avoiding two hardware `idiv` instructions per nonzero in `fill_chunk`.
+const INV_WIDTH: [u64; 33] = {
+    let mut t = [0u64; 33];
+    let mut w = 1usize;
+    while w <= 32 {
+        t[w] = ((1u64 << 32) + (w as u64) - 1) / (w as u64);
+        w += 1;
+    }
+    t
+};
+
+/// Chunks `0..chunks` of `value` into `row[j·PANEL]` (its panel column slot).
+#[inline]
+pub(super) fn fill_chunk<const N: usize>(value: &F<N>, row: &mut [f64], chunks: usize, lo: i64, width: u32) {
+    let view = value.dyadic_view();
+    let negative = match view.kind {
+        DyadicKind::Finite { negative } => negative,
+        _ => return,
+    };
+    let delta = view.exponent as i64 - F::<N>::PRECISION_BITS as i64 - lo;
+    let limbs = value.exact_encode().2;
+    let hi = delta + F::<N>::PRECISION_BITS as i64;
+    let (j0, j1) = if delta >= 0 && hi < (1i64 << 26) && (width as usize) <= 32 {
+        let inv = INV_WIDTH[width as usize];
+        let j0 = ((delta as u64 * inv) >> 32) as usize;
+        let j1 = (((hi as u64 + width as u64 - 1) * inv) >> 32) as usize;
+        (j0, j1.min(chunks))
+    } else {
+        (
+            (delta / width as i64) as usize,
+            (hi as usize).div_ceil(width as usize).min(chunks),
+        )
+    };
+    if j0 >= j1 {
+        return;
+    }
+    let sign = if negative { -1.0 } else { 1.0 };
+    let mut j = j0;
+    // Only the first chunk can start below bit 0.
+    if width as i64 * (j as i64) < delta {
+        row[j * PANEL] = sign * bits_at(limbs, width as i64 * j as i64 - delta, width) as f64;
+        j += 1;
+    }
+    // Later chunks start at bit s < P, so limb s/64 exists.
+    let mask = (1u64 << width) - 1;
+    let mut s = width as usize * j - delta as usize;
+    for j in j..j1 {
+        let (li, off) = (s / 64, s % 64);
+        let mut x = limbs[li] >> off;
+        if off != 0 && li + 1 < N {
+            x |= limbs[li + 1] << (64 - off);
+        }
+        row[j * PANEL] = sign * (x & mask) as f64;
+        s += width as usize;
+    }
+}
+
+/// Chunk slot of entry `r` (its chunk `j` is `j·PANEL` further).
+#[inline]
+pub(super) fn chunk_slot(r: usize, chunks: usize) -> usize {
+    (r / PANEL) * PANEL * chunks + r % PANEL
+}
+
+/// Encoding origins of an operand: entry `r` of its view (stored row
+/// `r % ld`, column `r / ld`) is encoded from bit `lo + row[r % ld] +
+/// col[r / ld]`; an empty list adds nothing. A plain operand has one origin.
+pub(super) struct Windows {
+    pub(super) lo: i64,
+    pub(super) row: Vec<i64>,
+    pub(super) col: Vec<i64>,
+    pub(super) ld: usize,
+}
+
+impl From<i64> for Windows {
+    fn from(lo: i64) -> Self {
+        Self {
+            lo,
+            row: Vec::new(),
+            col: Vec::new(),
+            ld: usize::MAX,
+        }
+    }
+}
+
+impl Windows {
+    /// Origins of entries `r0, r0 + 1, …`.
+    pub(super) fn from_entry(&self, r0: usize) -> impl Iterator<Item = i64> + '_ {
+        let (mut r, mut c) = (r0 % self.ld, r0 / self.ld);
+        std::iter::repeat_with(move || {
+            let at = |v: &[i64], i: usize| v.get(i).copied().unwrap_or(0);
+            let lo = self.lo + at(&self.row, r) + at(&self.col, c);
+            r += 1;
+            if r == self.ld {
+                (r, c) = (0, c + 1);
+            }
+            lo
+        })
+    }
+}
+
+pub(super) fn chunk_matrix<const N: usize>(
+    x: View<'_, N>,
+    lo: impl Into<Windows>,
+    spread: i64,
+    plan: &Plan,
+    split: &Split<'_>,
+) -> ChunkMatrix {
+    let (len, lo) = (x.len(), lo.into());
+    let mut matrix = ChunkMatrix::new::<N>(len, spread, plan, split);
+    let (chunks, width) = (matrix.chunks, matrix.width);
+    // Rows are independent; a split call encodes whole panels over its ways.
+    let fill = |r0: usize, panels: &mut [f64]| {
+        let entries = r0..(r0 + panels.len() / chunks).min(len);
+        for (r, lo) in entries.zip(lo.from_entry(r0)) {
+            if x.stored(r) {
+                fill_chunk(&x.data[r], &mut panels[chunk_slot(r - r0, chunks)..], chunks, lo, width);
+            }
+        }
+    };
+    let ways = split_ways(split).min(len / MIN_ROWS_PER_WAY).max(1);
+    if ways <= 1 || chunks == 0 {
+        fill(0, &mut matrix.e);
+    } else {
+        let per = len.div_ceil(PANEL).div_ceil(ways) * PANEL;
+        ways_chunks(split, &mut matrix.e, per * chunks, |w, panels| {
+            fill(w * per, panels)
+        });
+    }
+    matrix
+}
+
+pub(super) fn weights(plan: &Plan, width: u32, chunks: usize) -> Arc<Vec<f64>> {
+    static WEIGHTS: OnceLock<RwLock<HashMap<(u32, usize, u32, usize), Arc<Vec<f64>>>>> =
+        OnceLock::new();
+    let kp = plan.count();
+    cached(&WEIGHTS, (plan.bits, kp, width, chunks), || {
+        let mut w = vec![0.0f64; chunks * kp];
+        for (q, &p) in plan.primes.iter().enumerate() {
+            let step = (1u64 << width) % p;
+            let mut v = 1 % p;
+            for j in 0..chunks {
+                w[j + q * chunks] = symmetric(v, p);
+                v = mulmod(v, step, p);
+            }
+        }
+        w
+    })
+}
+
+/// Symmetric residues of primes `q0..q1`, prime-major: `out[(q-q0)·len + e]`.
+pub(super) fn group_residues(m: ChunkView<'_>, plan: &Plan, q0: usize, q1: usize, out: &mut Vec<f64>) {
+    let w = weights(plan, m.width, m.chunks);
+    group_residues_with_weights(m, plan, &w, q0, q1, out);
+}
+
+/// [`group_residues`] reusing a pre-fetched weight table across streamed groups.
+pub(super) fn group_residues_with_weights(
+    m: ChunkView<'_>,
+    plan: &Plan,
+    w: &[f64],
+    q0: usize,
+    q1: usize,
+    out: &mut Vec<f64>,
+) {
+    // No clearing: the kernel writes every entry.
+    ensure_scratch(out, m.len * (q1 - q0));
+    let len = m.len;
+    panel_residues_with_weights(m, plan, w, q0, q1, |qi, r0, res| {
+        out[qi * len + r0..][..res.len()].copy_from_slice(res)
+    });
+}
+
+/// A bounded per-call palette avoids encoding repeated congruence coefficients.
+/// The generic constructor retains the original exponent window and physical X span.
+pub(super) enum CongruenceX {
+    Dense(ChunkMatrix),
+    Palette { chunks: ChunkMatrix, map: Vec<u8> },
+}
+
+impl CongruenceX {
+    pub(super) fn new<const N: usize>(
+        x: View<'_, N>,
+        lo: i64,
+        spread: i64,
+        plan: &Plan,
+        split: &Split<'_>,
+    ) -> Self {
+        let palette = || {
+            // At most two panels, with at least fourfold value compression.
+            let cap = 64.min(x.len() / 4);
+            if cap == 0 {
+                return None;
+            }
+            let mut ids = HashMap::with_capacity(cap);
+            let mut values = Vec::with_capacity(cap);
+            let mut map = Vec::with_capacity(x.len());
+            for e in 0..x.len() {
+                // Padding is zero even when its unused storage is non-finite.
+                // Zero signs may also carry stale exponents and limbs.
+                let key = if x.stored(e) && !x.data[e].is_zero() {
+                    Some(x.data[e].exact_encode())
+                } else {
+                    None
+                };
+                let id = match ids.get(&key) {
+                    Some(&id) => id,
+                    None => {
+                        if values.len() == cap {
+                            return None;
+                        }
+                        let id = values.len() as u8;
+                        values.push(if key.is_some() { x.data[e] } else { F::zero() });
+                        ids.insert(key, id);
+                        id
+                    }
+                };
+                map.push(id);
+            }
+            let len = values.len();
+            let view = View {
+                data: &values,
+                rows: len,
+                cols: 1,
+                ld: len,
+            };
+            Some(Self::Palette {
+                chunks: chunk_matrix(view, lo, spread, plan, split),
+                map,
+            })
+        };
+        palette().unwrap_or_else(|| Self::Dense(chunk_matrix(x, lo, spread, plan, split)))
+    }
+
+    pub(super) fn residues(&self, plan: &Plan, q0: usize, q1: usize, out: &mut Vec<f64>) {
+        match self {
+            Self::Dense(chunks) => group_residues(chunks.view(), plan, q0, q1, out),
+            Self::Palette { chunks, map } => {
+                let mut compact = take_scratch(chunks.len * (q1 - q0));
+                group_residues(chunks.view(), plan, q0, q1, &mut compact);
+                ensure_scratch(out, map.len() * (q1 - q0));
+                for (dest, source) in out
+                    .chunks_exact_mut(map.len())
+                    .zip(compact.chunks_exact(chunks.len))
+                {
+                    for (dest, &id) in dest.iter_mut().zip(map) {
+                        *dest = source[id as usize];
+                    }
+                }
+                release_buffer(compact);
+            }
+        }
+    }
+}
+
+/// Whether the CPU runs AVX2. x86-64 builds target baseline SSE2; the hot
+/// residue loops are exact integer arithmetic in binary64, so their AVX2
+/// instances return the same bits.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn avx2() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
+/// Reduced residues of `m`'s entries for primes `q0..q1`: `sink(q - q0, r0,
+/// residues)` once per prime and panel, for the panel's entries `r0..` (the
+/// last panel may be short). Each residue is the exact integer dot of an
+/// entry's chunks with the weights `2^(width·j) mod p` (every partial sum is
+/// below 2^53, see [`ChunkMatrix::new`]), reduced once, so it does not depend
+/// on the evaluation order. Panel columns stay in L1 across the primes, and
+/// results come out entry-contiguous, with no packed copy or extra pass.
+pub(super) fn panel_residues(
+    m: ChunkView<'_>,
+    plan: &Plan,
+    q0: usize,
+    q1: usize,
+    sink: impl FnMut(usize, usize, &[f64]),
+) {
+    let w = weights(plan, m.width, m.chunks);
+    panel_residues_with_weights(m, plan, &w, q0, q1, sink);
+}
+
+pub(super) fn panel_residues_with_weights(
+    m: ChunkView<'_>,
+    plan: &Plan,
+    w: &[f64],
+    q0: usize,
+    q1: usize,
+    sink: impl FnMut(usize, usize, &[f64]),
+) {
+    #[inline(always)]
+    fn body<const FMA: bool>(
+        m: ChunkView<'_>,
+        plan: &Plan,
+        w: &[f64],
+        q0: usize,
+        q1: usize,
+        mut sink: impl FnMut(usize, usize, &[f64]),
+    ) {
+        let chunks = m.chunks;
+        for (i, panel) in m.e.chunks_exact(PANEL * chunks).enumerate() {
+            let r0 = i * PANEL;
+            if r0 >= m.len {
+                break;
+            }
+            let take = PANEL.min(m.len - r0);
+            let (columns, _) = panel.as_chunks::<PANEL>();
+            for q in q0..q1 {
+                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                let mut acc = [0.0f64; PANEL];
+                for (column, &wj) in columns.iter().zip(&w[q * chunks..(q + 1) * chunks]) {
+                    for (a, &c) in acc.iter_mut().zip(column) {
+                        if FMA {
+                            *a = c.mul_add(wj, *a);
+                        } else {
+                            *a += c * wj;
+                        }
+                    }
+                }
+                // A separate result keeps `acc` out of memory on every target.
+                let mut res = [0.0f64; PANEL];
+                for (r, &a) in res.iter_mut().zip(&acc) {
+                    *r = reduce_with_fma::<FMA>(a, p, pinv);
+                }
+                sink(q - q0, r0, &res[..take]);
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide(
+            m: ChunkView<'_>,
+            plan: &Plan,
+            w: &[f64],
+            q0: usize,
+            q1: usize,
+            sink: impl FnMut(usize, usize, &[f64]),
+        ) {
+            body::<true>(m, plan, w, q0, q1, sink)
+        }
+        // SAFETY: the CPU supports AVX2 and FMA.
+        return unsafe { wide(m, plan, w, q0, q1, sink) };
+    }
+    body::<NATIVE_FMA>(m, plan, w, q0, q1, sink)
+}
+
+/// Residues of an operand that stays constant across many products (the
+/// sampled basis for a whole solve, a scaling factor for an iteration),
+/// stored as signed 24-bit integers or f32, both exact at their prime width.
+/// General products match the exact-bit fingerprint, alignment and prime
+/// width, re-encoding changed operands. Constant-A diagonal congruences skip
+/// the operand scan; their owner must reset the cache when A changes.
+#[derive(Clone, Debug, Default)]
+pub struct ResidueCache {
+    pub(super) entry: Arc<Mutex<Option<Arc<CacheEntry>>>>,
+    /// Serializes concurrent cache-miss rebuilds so worker threads sharing a
+    /// cloned cache (`ginv_cache`) do not all re-encode the same matrix at once.
+    pub(super) build_gate: Arc<Mutex<()>>,
+}
+
+#[derive(Debug)]
+pub(super) struct CacheEntry {
+    pub(super) fingerprint: u64,
+    pub(super) bits: u32,
+    pub(super) lo: i64,
+    pub(super) spread: i64,
+    pub(super) len: usize,
+    pub(super) count: usize,
+    pub(super) res: CachedResidues,
+}
+
+#[derive(Debug)]
+pub(super) enum CachedResidues {
+    /// Balanced residues for primes below 2^24 lie strictly inside ±2^23:
+    /// their low 16 bits and signed high byte, kept apart so that storing
+    /// and loading them vectorize.
+    Narrow(Vec<u16>, Vec<i8>),
+    Wide(Vec<f32>),
+}
+
+/// Raw destination of [`CachedResidues`] writers on disjoint entries.
+#[derive(Clone, Copy)]
+pub(super) enum Store {
+    Narrow(*mut u16, *mut i8),
+    Wide(*mut f32),
+}
+unsafe impl Send for Store {}
+unsafe impl Sync for Store {}
+
+impl Store {
+    /// Residues `values` to entries `at..`.
+    ///
+    /// SAFETY: the entries are allocated and written by this caller alone.
+    #[inline(always)]
+    unsafe fn put(self, at: usize, values: &[f64]) {
+        let n = values.len();
+        match self {
+            Store::Narrow(lo, hi) => {
+                let (lo, hi) = unsafe {
+                    (
+                        std::slice::from_raw_parts_mut(lo.add(at).cast::<MaybeUninit<u16>>(), n),
+                        std::slice::from_raw_parts_mut(hi.add(at).cast::<MaybeUninit<i8>>(), n),
+                    )
+                };
+                for ((lo, hi), &v) in lo.iter_mut().zip(hi).zip(values) {
+                    let v = v as i32;
+                    lo.write(v as u16);
+                    hi.write((v >> 16) as i8);
+                }
+            }
+            Store::Wide(w) => {
+                let w = unsafe {
+                    std::slice::from_raw_parts_mut(w.add(at).cast::<MaybeUninit<f32>>(), n)
+                };
+                for (w, &v) in w.iter_mut().zip(values) {
+                    w.write(v as f32);
+                }
+            }
+        }
+    }
+}
+
+impl CachedResidues {
+    /// `len` residues of `bits`-bit primes (in `reusable` when given),
+    /// written by `fill` through the raw store; `fill` writes every entry,
+    /// so nothing is cleared first.
+    pub(super) fn filled(bits: u32, len: usize, reusable: Option<Self>, fill: impl FnOnce(Store)) -> Self {
+        let mut stored = reusable.unwrap_or_else(|| {
+            if bits <= 24 {
+                Self::Narrow(Vec::with_capacity(len), Vec::with_capacity(len))
+            } else {
+                Self::Wide(Vec::with_capacity(len))
+            }
+        });
+        fill(match &mut stored {
+            Self::Narrow(lo, hi) => Store::Narrow(lo.as_mut_ptr(), hi.as_mut_ptr()),
+            Self::Wide(w) => Store::Wide(w.as_mut_ptr()),
+        });
+        // SAFETY: `fill` wrote entries 0..len of the capacity.
+        unsafe {
+            match &mut stored {
+                Self::Narrow(lo, hi) => (lo.set_len(len), hi.set_len(len)),
+                Self::Wide(w) => (w.set_len(len), ()),
+            };
+        }
+        stored
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Narrow(lo, _) => lo.len(),
+            Self::Wide(w) => w.len(),
+        }
+    }
+
+    /// Every prime's residues of `x` (prime-major, each prime's entries in
+    /// the view's layout; in `reusable` when given) over `split`'s ways by
+    /// whole panels, a block of each way's entries at a time: the block's
+    /// chunks stay in the core's cache, and no chunk matrix of the whole
+    /// operand is written, read back and unmapped (BFSS L13 t5: 4 GB per
+    /// leaf Y). Each residue is its entry's exact chunk sum reduced once,
+    /// so blocks and ways do not change the store.
+    pub(super) fn from_view<const N: usize>(
+        x: View<'_, N>,
+        lo: &Windows,
+        spread: i64,
+        plan: &Plan,
+        primes: std::ops::Range<usize>,
+        split: &Split<'_>,
+        reusable: Option<Self>,
+    ) -> Self {
+        let len = x.len();
+        let probe = ChunkMatrix::new::<N>(0, spread, plan, &Split::Serial);
+        let (chunks, width) = (probe.chunks, probe.width);
+        let w_table = weights(plan, width, chunks);
+        // Keep each worker's chunk matrix within ~256 KiB (L2-resident) and
+        // tile primes in groups of 16 to avoid dTLB/write-stream thrashing.
+        let block = ((32768 / chunks.max(1)).clamp(PANEL, 64 * PANEL) / PANEL) * PANEL;
+        let dense = x.ld == x.rows;
+        Self::filled(plan.bits, len * primes.len(), reusable, |store| {
+            let ways = split_ways(split).min(len / MIN_ROWS_PER_WAY).max(1);
+            run_ways(split, ways, |w| {
+                let (r0, r1) = panel_rows(len, ways, w);
+                let mut m = ChunkMatrix::new::<N>(block.min(r1 - r0), spread, plan, &Split::Serial);
+                for b0 in (r0..r1).step_by(block) {
+                    let rows = block.min(r1 - b0);
+                    if b0 > r0 {
+                        m.e.fill(0.0);
+                    }
+                    if dense {
+                        for (r, lo) in (b0..b0 + rows).zip(lo.from_entry(b0)) {
+                            let slot = chunk_slot(r - b0, chunks);
+                            fill_chunk(&x.data[r], &mut m.e[slot..], chunks, lo, width);
+                        }
+                    } else {
+                        for (r, lo) in (b0..b0 + rows).zip(lo.from_entry(b0)) {
+                            if x.stored(r) {
+                                let slot = chunk_slot(r - b0, chunks);
+                                fill_chunk(&x.data[r], &mut m.e[slot..], chunks, lo, width);
+                            }
+                        }
+                    }
+                    for q0 in (primes.start..primes.end).step_by(16) {
+                        let q1 = (q0 + 16).min(primes.end);
+                        let q_base = q0 - primes.start;
+                        panel_residues_with_weights(
+                            m.rows(0, rows),
+                            plan,
+                            &w_table,
+                            q0,
+                            q1,
+                            |qi, r, res| {
+                                // SAFETY: way w alone writes entries r0..r1 of every prime.
+                                unsafe { store.put((q_base + qi) * len + b0 + r, res) }
+                            },
+                        );
+                    }
+                }
+            });
+        })
+    }
+
+    fn append(base: &Self, extra: Self) -> Self {
+        match (base, extra) {
+            (Self::Narrow(lo0, hi0), Self::Narrow(lo1, hi1)) => {
+                let mut lo = Vec::with_capacity(lo0.len() + lo1.len());
+                lo.extend_from_slice(lo0);
+                lo.extend_from_slice(&lo1);
+                let mut hi = Vec::with_capacity(hi0.len() + hi1.len());
+                hi.extend_from_slice(hi0);
+                hi.extend_from_slice(&hi1);
+                Self::Narrow(lo, hi)
+            }
+            (Self::Wide(w0), Self::Wide(w1)) => {
+                let mut w = Vec::with_capacity(w0.len() + w1.len());
+                w.extend_from_slice(w0);
+                w.extend_from_slice(&w1);
+                Self::Wide(w)
+            }
+            _ => unreachable!("matching prime width uses identical CachedResidues variant"),
+        }
+    }
+
+    pub(super) fn extend(&self, range: std::ops::Range<usize>, out: &mut Vec<f64>) {
+        let (at, n) = (out.len(), range.len());
+        out.reserve(n);
+        self.decode(range.start, &mut out.spare_capacity_mut()[..n]);
+        // SAFETY: `decode` writes all n reserved entries before they are exposed.
+        unsafe {
+            out.set_len(at + n);
+        }
+    }
+
+    /// [`Self::decode`] into initialized storage.
+    pub(super) fn decode_to(&self, start: usize, out: &mut [f64]) {
+        // SAFETY: `decode` overwrites every entry with an initialized value.
+        self.decode(start, unsafe { &mut *(out as *mut [f64] as *mut [MaybeUninit<f64>]) });
+    }
+
+    /// Stored residues `start..start + out.len()` into `out`.
+    pub(super) fn decode(&self, start: usize, out: &mut [MaybeUninit<f64>]) {
+        #[inline(always)]
+        fn body(res: &CachedResidues, start: usize, out: &mut [MaybeUninit<f64>]) {
+            let range = start..start + out.len();
+            match res {
+                CachedResidues::Narrow(lo, hi) => {
+                    for ((o, &l), &h) in out.iter_mut().zip(&lo[range.clone()]).zip(&hi[range]) {
+                        o.write(((h as i32) << 16 | l as i32) as f64);
+                    }
+                }
+                CachedResidues::Wide(w) => {
+                    for (o, &v) in out.iter_mut().zip(&w[range]) {
+                        o.write(v as f64);
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if avx2() {
+            #[target_feature(enable = "avx2")]
+            unsafe fn wide(res: &CachedResidues, start: usize, out: &mut [MaybeUninit<f64>]) {
+                body(res, start, out)
+            }
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { wide(self, start, out) };
+        }
+        body(self, start, out)
+    }
+}
+
+/// Spare primes encoded beyond the current plan, so later calls whose other
+/// operand has a slightly wider exponent spread still hit the cache.
+pub(super) const CACHE_SPARE_PRIMES: usize = 8;
+pub(super) const CACHE_MAX_BITS: u32 = 25;
+
+/// 64-bit mix of every stored entry's exact representation.
+pub(super) fn fingerprint<const N: usize>(x: View<'_, N>) -> u64 {
+    let mut h0 = 0x9e37_79b9_7f4a_7c15u64 ^ (x.rows as u64) ^ ((x.cols as u64) << 32);
+    let mut h1 = 0x517c_c1b7_2722_0a95u64 ^ (x.len() as u64);
+    let mut mix_val = |v: &F<N>, lane: bool| {
+        let (kind, exponent, limbs) = v.exact_encode();
+        let h = if lane { &mut h1 } else { &mut h0 };
+        *h = (*h ^ (kind as u64)).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        *h = (*h ^ (exponent as u64)).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        for &l in limbs.iter() {
+            *h = (*h ^ l).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        }
+    };
+    if x.ld == x.rows {
+        for (idx, v) in x.data[..x.len()].iter().enumerate() {
+            mix_val(v, (idx & 1) != 0);
+        }
+    } else {
+        let mut idx = 0usize;
+        for c in 0..x.cols {
+            for v in &x.data[c * x.ld..c * x.ld + x.rows] {
+                mix_val(v, (idx & 1) != 0);
+                idx += 1;
+            }
+        }
+    }
+    (h0 ^ h1.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Where one operand's per-group residues come from.
+pub(super) enum Operand {
+    Chunks(ChunkMatrix),
+    /// Transient compressed residues (this call only): the per-way group
+    /// refill copies scalars instead of re-running the chunk kernel, which
+    /// keeps tall skinny operands cheap at small `stream_group_cap` widths.
+    Packed(CachedResidues, usize),
+    Cached(Arc<CacheEntry>),
+}
+
+/// Operands streaming at least this many residues go through the packed
+/// store; below it the per-group chunk kernel is already cheap.
+pub(super) const PACK_OPERAND_MIN: usize = 1 << 20;
+
+/// Stored residues one product holds at once (dE3's 966-column root-front
+/// products take 96 primes: 537 MB for both operands in one piece).
+pub(super) const PACK_GROUP_BYTES: usize = 256 << 20;
+
+/// Residues one way decodes, at least.
+pub(super) const DECODE_PER_WAY: usize = 1 << 16;
+
+pub(super) fn packed_operand<const N: usize>(
+    x: View<'_, N>,
+    lo: Windows,
+    spread: i64,
+    plan: &Plan,
+    split: &Split<'_>,
+) -> Operand {
+    if plan.bits > CACHE_MAX_BITS || x.len().saturating_mul(plan.count()) < PACK_OPERAND_MIN {
+        return Operand::Chunks(chunk_matrix(x, lo, spread, plan, split));
+    }
+    Operand::Packed(CachedResidues::from_view(x, &lo, spread, plan, 0..plan.count(), split, None), x.len())
+}
+
+impl Operand {
+    /// The compact residue store (prime-major, each prime's entries in the
+    /// operand view's layout) and its entries per prime; `None` for a chunk
+    /// matrix, whose residues are computed per prime group.
+    pub(super) fn stored(&self) -> Option<(&CachedResidues, usize)> {
+        match self {
+            Operand::Packed(res, len) => Some((res, *len)),
+            Operand::Cached(c) => Some((&c.res, c.len)),
+            Operand::Chunks(_) => None,
+        }
+    }
+
+    /// [`Self::residues`] for a caller whose split ways are otherwise idle:
+    /// stored residues decode over the ways, a chunk matrix's kernel runs by
+    /// panel ranges (each residue is copied or computed alone, so the split
+    /// never changes it).
+    pub(super) fn residues_split(&self, plan: &Plan, q0: usize, q1: usize, out: &mut Vec<f64>, split: &Split<'_>) {
+        let (res, len) = match self {
+            Operand::Packed(res, len) => (Some(res), *len),
+            Operand::Cached(c) => (Some(&c.res), c.len),
+            Operand::Chunks(m) => (None, m.len),
+        };
+        let total = (q1 - q0) * len;
+        let ways = split_ways(split).min(total / DECODE_PER_WAY).max(1);
+        if ways <= 1 {
+            return self.residues(plan, q0, q1, out);
+        }
+        ensure_scratch(out, total);
+        out.clear();
+        let base = SendValues(out.spare_capacity_mut().as_mut_ptr().cast::<f64>());
+        run_ways(split, ways, |w| {
+            if let Some(res) = res {
+                let (a, b) = (w * total / ways, (w + 1) * total / ways);
+                // SAFETY: way w alone writes entries a..b of the reserved capacity.
+                res.decode(q0 * len + a, unsafe {
+                    std::slice::from_raw_parts_mut(base.get().add(a).cast(), b - a)
+                });
+            } else if let Operand::Chunks(m) = self {
+                let (r0, r1) = panel_rows(len, ways, w);
+                panel_residues(m.rows(r0, r1), plan, q0, q1, |qi, r, res| {
+                    // SAFETY: way w alone writes rows r0..r1 of every prime.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            res.as_ptr(),
+                            base.get().add(qi * len + r0 + r),
+                            res.len(),
+                        )
+                    };
+                });
+            }
+        });
+        // SAFETY: the ways wrote every entry 0..total.
+        unsafe { out.set_len(total) };
+    }
+
+    pub(super) fn residues(&self, plan: &Plan, q0: usize, q1: usize, out: &mut Vec<f64>) {
+        match self {
+            Operand::Chunks(m) => group_residues(m.view(), plan, q0, q1, out),
+            Operand::Packed(res, len) => {
+                ensure_scratch(out, (q1 - q0) * len);
+                out.clear();
+                res.extend(q0 * len..q1 * len, out);
+            }
+            Operand::Cached(c) => {
+                ensure_scratch(out, (q1 - q0) * c.len);
+                out.clear();
+                c.res.extend(q0 * c.len..q1 * c.len, out);
+            }
+        }
+    }
+}
+
+impl ResidueCache {
+    /// Products with these inner dimensions use the same prime sequence, so
+    /// one operand cache can serve both without alternating prime widths.
+    pub(crate) fn same_prime_width(first: usize, second: usize) -> bool {
+        prime_bits(first) == prime_bits(second)
+    }
+
+    /// The operand's residues for `plan` (`lo`/`spread` are its alignment),
+    /// from the cache when it matches, otherwise freshly encoded and stored.
+    pub(super) fn operand<const N: usize>(
+        &mut self,
+        x: View<'_, N>,
+        lo: i64,
+        spread: i64,
+        plan: &Plan,
+        split: &Split<'_>,
+    ) -> Operand {
+        if plan.bits > CACHE_MAX_BITS {
+            return Operand::Chunks(chunk_matrix(x, lo, spread, plan, split));
+        }
+        let timer = crate::receipt::profile_requested()
+            .then(crate::receipt::start)
+            .flatten();
+        let fp = fingerprint(x);
+        let lookup = |entry: &Option<Arc<CacheEntry>>| -> Option<Arc<CacheEntry>> {
+            let c = entry.as_ref()?;
+            (c.fingerprint == fp
+                && c.bits == plan.bits
+                && c.lo == lo
+                && c.spread == spread
+                && c.len == x.len()
+                && c.count >= plan.count())
+            .then(|| c.clone())
+        };
+        if let Some(cached) = lookup(&self.entry.lock().unwrap()) {
+            crate::receipt::finish("rns.cache.hit", timer);
+            return Operand::Cached(cached);
+        }
+        // Single-flight rebuild: if another worker is encoding this same cache,
+        // wait on `build_gate` and re-check `entry` before doing any work.
+        let _gate = self.build_gate.lock().unwrap();
+        let stale = {
+            let mut entry = self.entry.lock().unwrap();
+            if let Some(cached) = lookup(&entry) {
+                drop(entry);
+                crate::receipt::finish("rns.cache.hit", timer);
+                return Operand::Cached(cached);
+            }
+            entry.take()
+        };
+        let count = (plan.count() + CACHE_SPARE_PRIMES).min(primes(plan.bits).len());
+        let wide = Plan::with_count(plan.bits, count);
+        // Incremental prime extension: when only the prime count grew, preserve
+        // already-encoded primes `0..c.count` and encode only `c.count..count`.
+        let extendable = stale.as_ref().filter(|c| {
+            c.fingerprint == fp
+                && c.bits == plan.bits
+                && c.lo == lo
+                && c.spread == spread
+                && c.len == x.len()
+                && c.count < count
+                && c.count > 0
+        });
+        let res = if let Some(prev) = extendable {
+            let extra = CachedResidues::from_view(
+                x,
+                &lo.into(),
+                spread,
+                &wide,
+                prev.count..count,
+                split,
+                None,
+            );
+            CachedResidues::append(&prev.res, extra)
+        } else {
+            // Reuse only a sole-owned, equal-sized payload: the encoder overwrites
+            // every residue. Release other invalid storage before encoding,
+            // outside the lock; active products retain their own Arc.
+            let reusable = stale
+                .and_then(|entry| Arc::try_unwrap(entry).ok())
+                .map(|entry| entry.res)
+                .filter(|res| {
+                    matches!(res, CachedResidues::Narrow(..)) == (plan.bits <= 24)
+                        && res.len() == x.len() * count
+                });
+            CachedResidues::from_view(x, &lo.into(), spread, &wide, 0..count, split, reusable)
+        };
+        {
+            let entry = Arc::new(CacheEntry {
+                fingerprint: fp,
+                bits: plan.bits,
+                lo,
+                spread,
+                len: x.len(),
+                count,
+                res,
+            });
+            *self.entry.lock().unwrap() = Some(entry.clone());
+            crate::receipt::finish("rns.cache.rebuild", timer);
+            if crate::receipt::profile_requested() {
+                eprintln!(
+                    "RNS_CACHE_REBUILD rows={} cols={} primes={count} ways={}",
+                    x.rows,
+                    x.cols,
+                    split_ways(split),
+                );
+            }
+            Operand::Cached(entry)
+        }
+    }
+}

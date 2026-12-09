@@ -1,6 +1,5 @@
 use super::*;
 use crate::algebra::*;
-use itertools::izip;
 
 // -------------------------------------
 // Second order Cone
@@ -153,12 +152,14 @@ where
         //the leading scalar term for W^TW
         self.η = T::sqrt(sscale / zscale);
 
-        // construct w and normalize
+        // construct w and normalize in one fused pass
+        let sinv = sscale.recip();
+        let zinv = zscale.recip();
         let w = &mut self.w;
-        w.copy_from(s);
-        w.scale(sscale.recip());
-        w[0] += z[0] / zscale;
-        w[1..].axpby(-zscale.recip(), &z[1..], T::one());
+        w[0] = s[0] * sinv + z[0] * zinv;
+        for ((wi, &si), &zi) in w[1..].iter_mut().zip(&s[1..]).zip(&z[1..]) {
+            *wi = si * sinv - zi * zinv;
+        }
 
         let wscale = _sqrt_soc_residual(w);
         // Fail if w is not an interior point
@@ -171,17 +172,16 @@ where
         let w1sq = w[1..].sumsq();
         w[0] = T::sqrt(T::one() + w1sq);
 
-        //Compute the scaling point λ.   Should satisfy λ = Wz = W^{-T}s
+        // Compute the scaling point λ = Wz = W^{-T}s in one fused pass
         let γ = half * wscale;
-        self.λ[0] = γ;
-        self.λ[1..].waxpby(
-            (γ + z[0] / zscale) / sscale,
-            &s[1..],
-            (γ + s[0] / sscale) / zscale,
-            &z[1..],
-        );
-        self.λ[1..].scale(T::recip(s[0] / sscale + z[0] / zscale + two * γ));
-        self.λ.scale(T::sqrt(sscale * zscale));
+        let sz_root = T::sqrt(sscale * zscale);
+        self.λ[0] = γ * sz_root;
+        let denom_inv = T::recip(s[0] * sinv + z[0] * zinv + two * γ) * sz_root;
+        let cs = (γ + z[0] * zinv) * sinv * denom_inv;
+        let cz = (γ + s[0] * sinv) * zinv * denom_inv;
+        for ((li, &si), &zi) in self.λ[1..].iter_mut().zip(&s[1..]).zip(&z[1..]) {
+            *li = cs * si + cz * zi;
+        }
 
         // Populate sparse expansion terms if allocated
         if let Some(sparse_data) = &mut self.sparse_data {
@@ -246,13 +246,12 @@ where
     }
 
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], _work: &mut [T]) {
-        //self.mul_W(MatrixShape::N, work, x, T::one(), T::zero()); // work = Wx
-        //self.mul_W(MatrixShape::T, y, work, T::one(), T::zero()); // y = c Wᵀwork = W^TWx
-        let c = self.w.dot(x) * (2.).as_T();
-        y.copy_from(x);
-        y[0] = -x[0];
-        y.axpby(c, &self.w, T::one());
-        y.scale(self.η * self.η);
+        let eta2 = self.η * self.η;
+        let c = self.w.dot(x) * (2.).as_T() * eta2;
+        y[0] = c * self.w[0] - eta2 * x[0];
+        for ((yi, &xi), &wi) in y[1..].iter_mut().zip(&x[1..]).zip(&self.w[1..]) {
+            *yi = eta2 * xi + c * wi;
+        }
     }
 
     fn affine_ds(&self, ds: &mut [T], _s: &[T]) {
@@ -272,18 +271,15 @@ where
         let λ1ds1 = self.λ[1..].dot(&ds[1..]);
         let w1ds1 = self.w[1..].dot(&ds[1..]);
 
-        out.scalarop_from(|zi| -zi, z);
-        out[0] = z[0];
+        let linv = self.λ[0].recip();
+        let cz = (self.λ[0] * ds[0] - λ1ds1) / resz * linv;
+        let ceta = self.η * linv;
+        let cw = ceta * (w1ds1 / (T::one() + self.w[0]));
 
-        let c = self.λ[0] * ds[0] - λ1ds1;
-        out.scale(c / resz);
-
-        out[0] += self.η * w1ds1;
-        for (outi, &dsi, &wi) in izip!(out[1..].iter_mut(), &ds[1..], &self.w[1..]) {
-            *outi += self.η * (dsi + w1ds1 / (T::one() + self.w[0]) * wi);
+        out[0] = cz * z[0] + ceta * w1ds1;
+        for (outi, &zi, &dsi, &wi) in izip!(out[1..].iter_mut(), &z[1..], &ds[1..], &self.w[1..]) {
+            *outi = -cz * zi + ceta * dsi + cw * wi;
         }
-
-        out.scale(self.λ[0].recip());
     }
 
     fn step_length(
@@ -448,22 +444,24 @@ where
         //-> infinite step length
         return αmax;
     } else if a.is_zero() {
-        // edge case with only one root.  This corresponds to
-        // the case where the search direction is exactly on the
-        // cone boundary.   The root should be -c/b, but b can't
-        // be negative since both (x,y) are in the cone and it is
-        // self dual, so <x,y> \ge 0 necessarily.
-        return αmax;
+        // Linear case q(α) = b·α + c = 0 (y on the boundary of K or −K).
+        // When y ∈ ∂(−K), b < 0 and the boundary is reached at α = -c / b.
+        return if b < T::zero() {
+            T::min(αmax, -c / b)
+        } else {
+            αmax
+        };
     } else if c.is_zero() {
-        // Edge case with one of the roots at 0.   This corresponds
-        // to the case where the initial point is exactly on the
-        // cone boundary.  The other root is -b/a.   If the search
-        // direction is in the cone, then a >= 0 and b can't be
-        // negative due to self-duality.  If a < 0, then the
-        // direction is outside the cone and b can't be positive.
-        // Either way, step length is determined by whether or not
-        // the search direction is in the cone.
-        return if a >= T::zero() { αmax } else { T::zero() };
+        // Initial point on the cone boundary: q(α) = α·(a·α + b) ≥ 0.
+        // If b < 0 the ray leaves K immediately (even when y ∈ −int K has a > 0);
+        // if b ≥ 0 and a < 0 the ray re-exits at α = -b / a.
+        return if b < T::zero() {
+            T::zero()
+        } else if a >= T::zero() {
+            αmax
+        } else {
+            T::min(αmax, -b / a)
+        };
     }
 
     // if we got this far then we need to calculate a pair
@@ -504,11 +502,25 @@ where
     // use the fast product method from ECOS ECC paper
     let ζ = w[1..].dot(&x[1..]);
     let c = x[0] + ζ / (T::one() + w[0]);
+    let aη = α * η;
+    let aηc = aη * c;
 
-    y[0] = (α * η) * (w[0] * x[0] + ζ) + β * y[0];
-
-    y[1..].axpby(α * η * c, &w[1..], β);
-    y[1..].axpby(α * η, &x[1..], T::one());
+    if β == T::zero() {
+        y[0] = aη * (w[0] * x[0] + ζ);
+        for ((yi, &wi), &xi) in y[1..].iter_mut().zip(&w[1..]).zip(&x[1..]) {
+            *yi = aηc * wi + aη * xi;
+        }
+    } else if β == T::one() {
+        y[0] += aη * (w[0] * x[0] + ζ);
+        for ((yi, &wi), &xi) in y[1..].iter_mut().zip(&w[1..]).zip(&x[1..]) {
+            *yi += aηc * wi + aη * xi;
+        }
+    } else {
+        y[0] = aη * (w[0] * x[0] + ζ) + β * y[0];
+        for ((yi, &wi), &xi) in y[1..].iter_mut().zip(&w[1..]).zip(&x[1..]) {
+            *yi = aηc * wi + aη * xi + β * *yi;
+        }
+    }
 }
 
 fn _soc_mul_Winv_inner<T>(y: &mut [T], x: &[T], α: T, β: T, w: &[T], η: T)
@@ -518,9 +530,47 @@ where
     // use the fast inverse product method from ECOS ECC paper
     let ζ = w[1..].dot(&x[1..]);
     let c = -x[0] + ζ / (T::one() + w[0]);
+    let a_η = α / η;
+    let a_ηc = a_η * c;
 
-    y[0] = (α / η) * (w[0] * x[0] - ζ) + β * y[0];
+    if β == T::zero() {
+        y[0] = a_η * (w[0] * x[0] - ζ);
+        for ((yi, &wi), &xi) in y[1..].iter_mut().zip(&w[1..]).zip(&x[1..]) {
+            *yi = a_ηc * wi + a_η * xi;
+        }
+    } else if β == T::one() {
+        y[0] += a_η * (w[0] * x[0] - ζ);
+        for ((yi, &wi), &xi) in y[1..].iter_mut().zip(&w[1..]).zip(&x[1..]) {
+            *yi += a_ηc * wi + a_η * xi;
+        }
+    } else {
+        y[0] = a_η * (w[0] * x[0] - ζ) + β * y[0];
+        for ((yi, &wi), &xi) in y[1..].iter_mut().zip(&w[1..]).zip(&x[1..]) {
+            *yi = a_ηc * wi + a_η * xi + β * *yi;
+        }
+    }
+}
 
-    y[1..].axpby(α / η * c, &w[1..], β);
-    y[1..].axpby(α / η, &x[1..], T::one());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_length_soc_edge_cases_negative_cone_direction() {
+        // Case 1: a == 0 (y on boundary of -K), b < 0 -> exact hit at α = -c / b = 1.
+        let a1 = _step_length_soc_component(&[2.0_f64, 0.0], &[-1.0, 1.0], 10.0);
+        assert!((a1 - 1.0).abs() < 1e-14, "expected 1.0, got {a1}");
+
+        // Case 2: c == 0 (x on ∂K), y in -int(K) (a > 0, b < 0) -> must exit immediately (α = 0).
+        let a2 = _step_length_soc_component(&[1.0_f64, 1.0], &[-2.0, 1.0], 10.0);
+        assert_eq!(a2, 0.0);
+
+        // Case 3: c == 0 (x on ∂K), a < 0, b > 0 -> ray crosses interior and exits at -b / a = 2.
+        let a3 = _step_length_soc_component(&[1.0_f64, 1.0], &[0.0, -1.0], 10.0);
+        assert!((a3 - 2.0).abs() < 1e-14, "expected 2.0, got {a3}");
+
+        // Case 4: c == 0, a == 0, b < 0 -> α = 0.
+        let a4 = _step_length_soc_component(&[1.0_f64, 1.0], &[-1.0, 1.0], 10.0);
+        assert_eq!(a4, 0.0);
+    }
 }

@@ -1,0 +1,1457 @@
+//! Exact RNS GEMM, block-sparse symmetric products, and row-major SYRK.
+
+use super::*;
+
+/// Correctly rounded `op(A)·op(B)` (`m × n`, inner `k`), written as
+/// `out[i + j·m]`. With `upper_only`, only `i <= j` is produced (the rest is
+/// left untouched); a square output of length n*(n+1)/2 is packed by column.
+/// Returns `false` when the product does not admit an exact
+/// plan (non-finite entry, extreme spread, too many primes); `out` is then
+/// unwritten, except for a reconstruction-range failure the plan excludes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm<const N: usize>(
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[F<N>],
+    lda: usize,
+    b: &[F<N>],
+    ldb: usize,
+    upper_only: bool,
+    pool: Option<&rayon::ThreadPool>,
+    out: &mut [F<N>],
+    cache_b: Option<&mut ResidueCache>,
+) -> bool {
+    let packed_output = upper_only && m == n && out.len() == n * (n + 1) / 2;
+    let ta_n = ta.to_ascii_uppercase() == b'N';
+    let tb_n = tb.to_ascii_uppercase() == b'N';
+    let av = View {
+        data: a,
+        rows: if ta_n { m } else { k },
+        cols: if ta_n { k } else { m },
+        ld: lda,
+    };
+    let bv = View {
+        data: b,
+        rows: if tb_n { k } else { n },
+        cols: if tb_n { n } else { k },
+        ld: ldb,
+    };
+    let same_operand =
+        a.as_ptr() == b.as_ptr() && av.rows == bv.rows && av.cols == bv.cols && av.ld == bv.ld;
+    // Ways for the copies and scans before the plan fixes the prime count.
+    let scan = split_plan(pool, (m * n * k) as u128 * STREAM_GROUP as u128);
+    let (mut store_a, mut store_b) = (Vec::new(), Vec::new());
+    let av = av.compact(&mut store_a, &scan);
+    let bv = if same_operand {
+        av
+    } else {
+        bv.compact(&mut store_b, &scan)
+    };
+    let range_a = av.exponent_range_split(&scan);
+    let range_b = if same_operand {
+        range_a
+    } else {
+        bv.exponent_range_split(&scan)
+    };
+    let (Some((lo_a, hi_a)), Some((lo_b, hi_b))) = (range_a, range_b) else {
+        return false;
+    };
+    if lo_a == i64::MAX || lo_b == i64::MAX {
+        // One operand is zero: the exact product is zero.
+        for j in 0..n {
+            let start = if packed_output {
+                j * (j + 1) / 2
+            } else {
+                j * m
+            };
+            for i in 0..if upper_only { (j + 1).min(m) } else { m } {
+                out[start + i] = F::zero();
+            }
+        }
+        return true;
+    }
+    let (da, db) = (hi_a - lo_a, hi_b - lo_b);
+    if da > MAX_SPREAD || db > MAX_SPREAD {
+        return false;
+    }
+    // |S| <= k·2^(P+da)·2^(P+db); a CRT modulus above 4|S| keeps the signed
+    // lift's fractional estimate inside (-1/4, 1/4).
+    let p_bits = F::<N>::PRECISION_BITS as f64;
+    let needed = |da: i64, db: i64| 2.0 * p_bits + (da + db) as f64 + (k.max(1) as f64).log2() + 3.0;
+    let Some(mut plan) = Plan::new(k, needed(da, db)) else {
+        return false;
+    };
+    // Widely spread large operands: per-output windows may take fewer primes
+    // (BFSS L13 t5 trunk products: 25 instead of 28).
+    let mut balanced = None;
+    let fewest = Plan::new(k, needed(0, 0)).map_or(0, |p| p.count());
+    // The same operand must take equal windows: only AᵀA or AAᵀ.
+    let gram = !same_operand || ta_n != tb_n;
+    if cache_b.is_none() && gram && m.min(n).min(k) >= BALANCE_MIN && plan.count() >= fewest + 2 {
+        let b = balance(&av, ta_n, &bv, tb_n, &scan);
+        if let Some(p) = Plan::new(k, needed(b.spread.0, b.spread.1)).filter(|p| p.count() < plan.count()) {
+            (plan, balanced) = (p, Some(b));
+        }
+    }
+    let (len_a, len_b) = (av.len(), bv.len());
+    let selected = if upper_only && !packed_output {
+        selection(m, n, upper_only)
+    } else {
+        Vec::new()
+    };
+    let outputs = if packed_output {
+        out.len()
+    } else if upper_only {
+        selected.len()
+    } else {
+        m * n
+    };
+    let shape = GemmShape {
+        ta,
+        tb,
+        m,
+        n,
+        k,
+        lda: av.ld,
+        ldb: bv.ld,
+    };
+    let split = split_plan(pool, (m * n * k) as u128 * plan.count() as u128);
+    let reach = inner_reach(&bv, tb_n, k, n);
+    let (wa, wb, spread, scales) = match balanced {
+        Some(b) => (b.a, b.b, b.spread, Some((b.rows, b.cols))),
+        None => (lo_a.into(), lo_b.into(), (da, db), None),
+    };
+    let timer = (split_ways(&split) > 1)
+        .then(crate::receipt::start)
+        .flatten();
+    let count = plan.count();
+    let optr = SendValues(out.as_mut_ptr());
+    let write = |i: usize, v: F<N>| {
+        let o = if selected.is_empty() { i } else { selected[i] };
+        let v = match &scales {
+            Some((rows, cols)) => {
+                let (r, c) = if packed_output { packed_entry(o) } else { (o % m, o / m) };
+                v.scale_pow2(rows[r] + cols[c])
+            }
+            None => v,
+        };
+        // SAFETY: every output index is written by exactly one tile.
+        unsafe { *optr.get().add(o) = v };
+    };
+    let scale = if scales.is_some() { 0 } else { lo_a + lo_b };
+    let offset = |j: usize| shape.column_offset(j, upper_only);
+    // One column block whose stored residues would exceed PACK_GROUP_BYTES
+    // encodes them a prime group at a time into the same storage; each
+    // residue is its own prime's, so the products and their CRT are
+    // unchanged. Only the chunk fill repeats per group.
+    let packs = |len: usize| plan.bits <= CACHE_MAX_BITS && len.saturating_mul(count) >= PACK_OPERAND_MIN;
+    let residue_bytes = (len_a + if same_operand { 0 } else { len_b }) as u128
+        * count as u128
+        * if plan.bits <= 24 { 3 } else { 4 };
+    if cache_b.is_none()
+        && packs(len_a)
+        && (same_operand || packs(len_b))
+        && residue_bytes > PACK_GROUP_BYTES as u128
+        && shape.column_blocks(count, upper_only).len() == 2
+    {
+        let group = count.div_ceil(residue_bytes.div_ceil(PACK_GROUP_BYTES as u128) as usize);
+        let outputs = offset(n);
+        let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(count * outputs);
+        // SAFETY: uninitialized entries are valid `MaybeUninit`s; exact length matches
+        // the `count * outputs` entries written by `stored_products`.
+        unsafe { prod.set_len(count * outputs) };
+        let (mut ra, mut rb) = (None, None);
+        for q0 in (0..count).step_by(group) {
+            let primes = q0..(q0 + group).min(count);
+            let a = CachedResidues::from_view(av, &wa, spread.0, &plan, primes.clone(), &split, ra.take());
+            let b = (!same_operand)
+                .then(|| CachedResidues::from_view(bv, &wb, spread.1, &plan, primes.clone(), &split, rb.take()));
+            let sb = (b.as_ref().unwrap_or(&a), len_b);
+            let reach = reach.as_deref();
+            shape.stored_products(&plan, (&a, len_a), sb, &mut prod, outputs, 0..n, primes, upper_only, reach, &split);
+            (ra, rb) = (Some(a), b);
+        }
+        drop((ra, rb));
+        // SAFETY: every group's tasks wrote every entry of its primes.
+        let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
+        let ok = crt_tiled_split(&plan, prod, outputs, &[], outputs, scale, &split, &write);
+        crate::receipt::finish("rns.gemm.shared_crt", timer);
+        return ok;
+    }
+    let ca = packed_operand(av, wa, spread.0, &plan, &split);
+    let cb = (!same_operand).then(|| match cache_b {
+        Some(cache) => cache.operand(bv, lo_b, db, &plan, &split),
+        None => packed_operand(bv, wb, spread.1, &plan, &split),
+    });
+    let stored_b = cb.as_ref().map_or_else(|| ca.stored(), Operand::stored);
+    if let (Some(sa), Some(sb)) = (ca.stored(), stored_b) {
+        // Column blocks of every prime's products, each reconstructed before
+        // the next reuses the storage. Every task overwrites its outputs, so
+        // nothing is cleared.
+        let blocks = shape.column_blocks(count, upper_only);
+        let largest = blocks.windows(2).map(|b| offset(b[1]) - offset(b[0])).max();
+        // Reduced residues lie inside ±2^25 (primes below 2^26): i32 holds
+        // them exactly at half the bytes of f64.
+        let prod_len = count * largest.unwrap_or(0);
+        let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(prod_len);
+        // SAFETY: uninitialized entries are valid `MaybeUninit`s; `stored_products`
+        // writes the active prefix `..count * outputs <= prod_len`.
+        unsafe { prod.set_len(prod_len) };
+        let ok = blocks.windows(2).all(|b| {
+            let (first, outputs) = (offset(b[0]), offset(b[1]) - offset(b[0]));
+            let prod = &mut prod[..count * outputs];
+            let reach = reach.as_deref();
+            shape.stored_products(&plan, sa, sb, prod, outputs, b[0]..b[1], 0..count, upper_only, reach, &split);
+            // SAFETY: the block's tasks wrote every entry.
+            let prod = unsafe { &*(prod as *const [MaybeUninit<i32>] as *const [i32]) };
+            let write = |i: usize, v: F<N>| write(first + i, v);
+            crt_tiled_split(&plan, prod, outputs, &[], outputs, scale, &split, &write)
+        });
+        crate::receipt::finish("rns.gemm.shared_crt", timer);
+        return ok;
+    }
+    // Every prime's products, then one output-tiled reconstruction.
+    // `prime_columns` writes every output of every prime.
+    let mut prod = take_zeroed(count * outputs, &split, true);
+    {
+        // A chunk-matrix operand computes each group's residues once for all
+        // its column panels.
+        let mut s = Scratch::default();
+        for q0 in (0..count).step_by(STREAM_GROUP) {
+            let q1 = (q0 + STREAM_GROUP).min(count);
+            ca.residues_split(&plan, q0, q1, &mut s.a, &split);
+            if let Some(cb) = &cb {
+                cb.residues_split(&plan, q0, q1, &mut s.b, &split);
+            }
+            let (sa, sb) = (&s.a, &s.b);
+            let product = |qi, prod: &mut [f64], t: &mut Vec<f64>| {
+                shape.prime_columns(
+                    &plan,
+                    q0 + qi,
+                    &sa[qi * len_a..(qi + 1) * len_a],
+                    if same_operand {
+                        &sa[qi * len_a..(qi + 1) * len_a]
+                    } else {
+                        &sb[qi * len_b..(qi + 1) * len_b]
+                    },
+                    prod,
+                    t,
+                    upper_only,
+                    0..n,
+                    reach.as_deref(),
+                );
+            };
+            let group = &mut prod[q0 * outputs..q1 * outputs];
+            let panels = column_panels(&shape, upper_only, q1 - q0, &split, reach.as_deref());
+            if panels.len() > 2 {
+                // Fewer primes than ways: each prime's columns are shared too.
+                let parts = panels.len() - 1;
+                let base = SendValues(group.as_mut_ptr());
+                run_ways(&split, (q1 - q0) * parts, |item| {
+                    let (qi, columns) = (item / parts, panels[item % parts]..panels[item % parts + 1]);
+                    let (start, end) = (
+                        shape.column_offset(columns.start, upper_only),
+                        shape.column_offset(columns.end, upper_only),
+                    );
+                    // SAFETY: item (qi, panel) alone owns these outputs of prime qi.
+                    let cq = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            base.get().add(qi * outputs + start),
+                            end - start,
+                        )
+                    };
+                    let (aq, bq) = (
+                        &sa[qi * len_a..(qi + 1) * len_a],
+                        if same_operand {
+                            &sa[qi * len_a..(qi + 1) * len_a]
+                        } else {
+                            &sb[qi * len_b..(qi + 1) * len_b]
+                        },
+                    );
+                    let mut t = take_buffer(0);
+                    let reach = reach.as_deref();
+                    shape.prime_columns(
+                        &plan,
+                        q0 + qi,
+                        aq,
+                        bq,
+                        cq,
+                        &mut t,
+                        upper_only,
+                        columns,
+                        reach,
+                    );
+                    release_buffer(t);
+                });
+                continue;
+            }
+            prime_products(&split, outputs, group, &mut s.t, product);
+        }
+    }
+    let ok = crt_tiled_split(&plan, &prod, outputs, &[], outputs, scale, &split, &write);
+    release_buffer(prod);
+    crate::receipt::finish("rns.gemm.shared_crt", timer);
+    ok
+}
+
+/// Smallest product dimension whose operands [`balance`] scans.
+pub(super) const BALANCE_MIN: usize = 256;
+
+/// Per-output windows of op(A)·op(B) (`m × k` times `k × n`): row i of
+/// op(A) and column j of op(B) are encoded from their own least bits, after
+/// inner index l moves 2^s_l from A to B (s_l halves the gap between the
+/// row-normalized inner maxima of A and B). Every product term is kept, so
+/// output (i, j) is the same exact sum times 2^(rows[i] + cols[j]), rounded
+/// once: bitwise equal to one global window. Unlike the reverted global
+/// rescaling (`18241a5`), the scans run over the split and each row keeps
+/// its own least bit.
+pub(super) struct Balanced {
+    pub(super) a: Windows,
+    pub(super) b: Windows,
+    pub(super) spread: (i64, i64),
+    pub(super) rows: Vec<i64>,
+    pub(super) cols: Vec<i64>,
+}
+
+pub(super) fn balance<const N: usize>(
+    a: &View<'_, N>,
+    ta_n: bool,
+    b: &View<'_, N>,
+    tb_n: bool,
+    split: &Split<'_>,
+) -> Balanced {
+    // An operand's outer index (rows of op(A), columns of op(B)) is its
+    // stored row when `outer_rows`, else its stored column. Bounds come back
+    // as (outer, inner).
+    let bounds = |x: &View<'_, N>, outer_rows: bool, outer: &[i64], inner: &[i64]| {
+        if outer_rows {
+            let [rows, cols] = exponent_bounds(x, outer, inner, split);
+            (rows, cols)
+        } else {
+            let [rows, cols] = exponent_bounds(x, inner, outer, split);
+            (cols, rows)
+        }
+    };
+    let (ra, rb) = (ta_n, !tb_n);
+    let top = |v: &[(i64, i64)]| -> Vec<i64> {
+        v.iter().map(|b| if b.1 == i64::MIN { 0 } else { b.1 }).collect()
+    };
+    let (outer_a, _) = bounds(a, ra, &[], &[]);
+    let (outer_b, _) = bounds(b, rb, &[], &[]);
+    let (_, inner_a) = bounds(a, ra, &top(&outer_a), &[]);
+    let (_, inner_b) = bounds(b, rb, &top(&outer_b), &[]);
+    let shift: Vec<i64> = std::iter::zip(&inner_a, &inner_b)
+        .map(|(x, y)| {
+            if x.1 == i64::MIN || y.1 == i64::MIN {
+                0
+            } else {
+                (x.1 - y.1).div_euclid(2)
+            }
+        })
+        .collect();
+    let negated: Vec<i64> = shift.iter().map(|s| -s).collect();
+    let (window_a, _) = bounds(a, ra, &[], &shift);
+    let (window_b, _) = bounds(b, rb, &[], &negated);
+    let least = |v: &[(i64, i64)]| -> Vec<i64> {
+        v.iter().map(|b| if b.0 == i64::MAX { 0 } else { b.0 }).collect()
+    };
+    let widest = |v: &[(i64, i64)]| {
+        let spreads = v.iter().filter(|b| b.0 != i64::MAX).map(|b| b.1 - b.0);
+        spreads.max().unwrap_or(0)
+    };
+    let (rows, cols) = (least(&window_a), least(&window_b));
+    // A's entry (i, l) starts at rows[i] + s_l, B's (l, j) at cols[j] − s_l.
+    let windows = |x: &View<'_, N>, outer_rows: bool, outer: &[i64], inner: Vec<i64>| {
+        let (row, col) = if outer_rows {
+            (outer.to_vec(), inner)
+        } else {
+            (inner, outer.to_vec())
+        };
+        Windows {
+            lo: 0,
+            row,
+            col,
+            ld: x.ld,
+        }
+    };
+    Balanced {
+        a: windows(a, ra, &rows, shift),
+        b: windows(b, rb, &cols, negated),
+        spread: (widest(&window_a), widest(&window_b)),
+        rows,
+        cols,
+    }
+}
+
+/// Least and greatest `exponent − P − row_off[r] − col_off[c]` over the
+/// non-zero entries of each stored row `r` and column `c` of `x` (an empty
+/// offset list adds nothing; `(MAX, MIN)` where there are none), by column
+/// ranges over `split`'s ways.
+pub(super) fn exponent_bounds<const N: usize>(
+    x: &View<'_, N>,
+    row_off: &[i64],
+    col_off: &[i64],
+    split: &Split<'_>,
+) -> [Vec<(i64, i64)>; 2] {
+    const NONE: (i64, i64) = (i64::MAX, i64::MIN);
+    let rows = Mutex::new(vec![NONE; x.rows]);
+    let mut cols = vec![NONE; x.cols];
+    let ways = split_ways(split).min(x.rows * x.cols / SCAN_PER_WAY).max(1);
+    let per = x.cols.div_ceil(ways).max(1);
+    let scan = |w: usize, cols: &mut [(i64, i64)]| {
+        let mut local = vec![NONE; x.rows];
+        for (c, bound) in (w * per..).zip(cols.iter_mut()) {
+            let shift = col_off.get(c).copied().unwrap_or(0);
+            let column = &x.data[c * x.ld..c * x.ld + x.rows];
+            for (r, (row, value)) in local.iter_mut().zip(column).enumerate() {
+                let (mut lo, mut hi) = NONE;
+                if scan_exponent(value, &mut lo, &mut hi) == Some(true) {
+                    let e = hi - shift - row_off.get(r).copied().unwrap_or(0);
+                    *row = (row.0.min(e), row.1.max(e));
+                    *bound = (bound.0.min(e), bound.1.max(e));
+                }
+            }
+        }
+        let mut rows = rows.lock().unwrap();
+        for (a, b) in rows.iter_mut().zip(&local) {
+            *a = (a.0.min(b.0), a.1.max(b.1));
+        }
+    };
+    if ways <= 1 {
+        scan(0, &mut cols);
+    } else {
+        ways_chunks(split, &mut cols, per, scan);
+    }
+    [rows.into_inner().unwrap(), cols]
+}
+
+/// Inner range `[lo, hi)` of `op(B)` (`k × n`) outside which column `j` is
+/// zero, as a triangular factor's columns are: residue terms there are exact
+/// zeros. `None` when every column spans the whole inner dimension.
+pub(super) fn inner_reach<const N: usize>(
+    b: &View<'_, N>,
+    tb_n: bool,
+    k: usize,
+    n: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let zero = |i: usize, j: usize| {
+        let e = if tb_n { i + j * b.ld } else { j + i * b.ld };
+        matches!(b.data[e].dyadic_view().kind, DyadicKind::Zero)
+    };
+    let reach: Vec<(usize, usize)> = (0..n)
+        .map(|j| {
+            let lo = (0..k).find(|&i| !zero(i, j)).unwrap_or(k);
+            let hi = (lo..k).rev().find(|&i| !zero(i, j)).map_or(lo, |i| i + 1);
+            (lo, hi)
+        })
+        .collect();
+    reach.iter().any(|&(lo, hi)| hi - lo < k).then_some(reach)
+}
+
+/// Union of the non-empty inner ranges of a tile's columns; `(0, 0)` when
+/// every column is zero.
+pub(super) fn tile_reach(columns: &[(usize, usize)]) -> (usize, usize) {
+    columns
+        .iter()
+        .filter(|&&(lo, hi)| lo < hi)
+        .fold(None, |r: Option<(usize, usize)>, &(lo, hi)| {
+            Some(r.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Column bounds sharing each prime of a `primes`-prime group over the
+/// split's ways when the primes alone leave ways idle: as many panels per
+/// prime as idle ways need, at least [`PANEL_COLS`] wide and carrying
+/// [`WAY_WORK`] each, balanced by the triangle's column heights. `[0, n]`
+/// keeps whole primes.
+pub(super) fn column_panels(
+    shape: &GemmShape,
+    upper_only: bool,
+    primes: usize,
+    split: &Split<'_>,
+    reach: Option<&[(usize, usize)]>,
+) -> Vec<usize> {
+    let (m, n, k) = (shape.m, shape.n, shape.k);
+    let ways = split_threads(split);
+    let inner = |j: usize| reach.map_or(k, |r| r[j].1 - r[j].0);
+    let weight = |j: usize| (if upper_only { (j + 1).min(m) } else { m } * inner(j)) as u128;
+    let total: u128 = (0..n).map(weight).sum();
+    let parts = ways
+        .div_ceil(primes.max(1))
+        .min(n / PANEL_COLS)
+        .min((total / WAY_WORK).min(usize::MAX as u128) as usize);
+    if parts <= 1 {
+        return vec![0, n];
+    }
+    let mut bounds = vec![0];
+    let mut acc = 0u128;
+    for j in 0..n {
+        acc += weight(j);
+        if acc * parts as u128 >= total * bounds.len() as u128 && bounds.len() < parts && j + 1 < n
+        {
+            bounds.push(j + 1);
+        }
+    }
+    bounds.push(n);
+    bounds
+}
+
+/// Narrowest column panel of a shared prime product.
+pub(super) const PANEL_COLS: usize = 32;
+
+/// Residue products (one per prime and output) of one column block of a
+/// stored-operand product (512 MiB of i32): a block still holds about a thousand
+/// tile tasks (BFSS L13 t5: a 13155² contribution held 13 GB, zeroed and
+/// unmapped on the caller's thread).
+pub(super) const STORED_BLOCK: usize = 1 << 27;
+
+/// Residue sums per row block of a product tile (1 MiB).
+pub(super) const TILE_BLOCK: usize = 1 << 17;
+
+/// Output tile and inner slice of a stored-operand product task. Each task
+/// decodes its own rows of A and columns of B, so no prime group waits for
+/// its slowest column panel and no way repacks whole operand panels from
+/// memory for a narrow column range (BFSS L13 t5 on 64 threads: one prime's
+/// column panels at a time ran the kernel at 25% of its one-thread rate). A
+/// task's decoded slices, the kernel's packing and its sums fit in a core's
+/// share of L3.
+pub(super) const TILE_ROWS: usize = 512;
+pub(super) const TILE_COLS: usize = 256;
+pub(super) const TILE_DEPTH: usize = 256;
+
+/// Upper triangle of `Σ_b Z_bᵀ·Y_b` with `Z_b = diag(d_b)·Y_b` rounded
+/// entrywise, summed exactly across every block and rounded once into
+/// `out[i + j*m]`. Block `b` is `(y, d, columns)`: `y` is column-major `w × q`
+/// over its sorted global columns (`q = columns.len()`, any width `w`) and
+/// `d` holds the `w` row scales; `Z` is formed while encoding, never stored.
+///
+/// Blocks sharing a column list form a class; within a class, local rows
+/// with equal supports share one product. Rows of one support may be summed
+/// in any order, so they are sorted by exponent window and cut into groups
+/// of at most 256 rows. Each group encodes against its own window and
+/// reconstructs its exact integer with its own primes: a few rows carrying
+/// cancellation residues no longer widen every group's encoding and prime
+/// count. Group integers are added exactly at their offsets from the lowest
+/// group base, then rounded once.
+pub(crate) fn gemm_blocks_upper<const N: usize>(
+    m: usize,
+    blocks: &[(&[F<N>], &[F<N>], &[usize])],
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+) -> bool {
+    let width = |block: &(&[F<N>], &[F<N>], &[usize])| block.1.len();
+    let mut first_row = Vec::with_capacity(blocks.len() + 1);
+    first_row.push(0);
+    for block in blocks {
+        debug_assert_eq!(block.0.len(), width(block) * block.2.len());
+        first_row.push(first_row.last().unwrap() + width(block));
+    }
+    // Blocks sharing a column list form one class.
+    let mut classes: Vec<(&[usize], Vec<usize>)> = Vec::new();
+    let mut block_class = vec![0usize; blocks.len()];
+    {
+        let mut index: HashMap<&[usize], usize> = HashMap::new();
+        for (b, block) in blocks.iter().enumerate() {
+            let class = *index.entry(block.2).or_insert_with(|| {
+                classes.push((block.2, Vec::new()));
+                classes.len() - 1
+            });
+            classes[class].1.push(b);
+            block_class[b] = class;
+        }
+    }
+    let split = split_plan(pool, u128::MAX);
+    // Per-row windows `[lo_a, hi_a, lo_b, hi_b]` and per-class supports of
+    // each local row (positions within the class columns), scanned across the pool.
+    let total_rows = *first_row.last().unwrap();
+    let mut windows = vec![[0i64; 4]; total_rows];
+    let nclasses = classes.len();
+    let scan_chunk = |range: std::ops::Range<usize>, win_slice: &mut [[i64; 4]]| -> Option<(i64, i64, Vec<Vec<Vec<bool>>>)> {
+        let (mut lo_a, mut lo_b) = (i64::MAX, i64::MAX);
+        let mut local_supports: Vec<Vec<Vec<bool>>> = vec![Vec::new(); nclasses];
+        let base_row = first_row[range.start];
+        for bi in range {
+            let (y, d, columns) = blocks[bi];
+            let q = columns.len();
+            let w = d.len();
+            let cs = &mut local_supports[block_class[bi]];
+            if cs.len() < w {
+                cs.resize(w, vec![false; q]);
+            }
+            let row_off = first_row[bi] - base_row;
+            for local in 0..w {
+                let (mut lb, mut hb) = (i64::MAX, i64::MIN);
+                for c in 0..q {
+                    let active = scan_exponent(&y[local + c * w], &mut lb, &mut hb)?;
+                    cs[local][c] |= active;
+                }
+                // A rounded product's exponent is e_y + e_d or e_y + e_d - 1.
+                let view = d[local].dyadic_view();
+                let (la, ha) = match view.kind {
+                    DyadicKind::Finite { .. } if lb <= hb => {
+                        let e = view.exponent as i64;
+                        (lb + e - 1, hb + e)
+                    }
+                    DyadicKind::Finite { .. } | DyadicKind::Zero => (i64::MAX, i64::MIN),
+                    _ => return None,
+                };
+                (lo_a, lo_b) = (lo_a.min(la), lo_b.min(lb));
+                win_slice[row_off + local] = [la, ha, lb, hb];
+            }
+        }
+        Some((lo_a, lo_b, local_supports))
+    };
+    let scan_ways = split_ways(&split).min(blocks.len().div_ceil(64)).max(1);
+    let (lo_a, lo_b, supports) = if scan_ways <= 1 || blocks.is_empty() {
+        let Some(res) = scan_chunk(0..blocks.len(), &mut windows) else {
+            return false;
+        };
+        res
+    } else {
+        let per = blocks.len().div_ceil(scan_ways);
+        let mut parts: Vec<(std::ops::Range<usize>, &mut [[i64; 4]])> = Vec::with_capacity(scan_ways);
+        let mut rest = windows.as_mut_slice();
+        let mut b0 = 0;
+        while b0 < blocks.len() {
+            let b1 = (b0 + per).min(blocks.len());
+            let rlen = first_row[b1] - first_row[b0];
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(rlen);
+            rest = tail;
+            parts.push((b0..b1, head));
+            b0 = b1;
+        }
+        let scanned: Option<Vec<_>> = match &split {
+            Split::Pool(p) => p.install(|| {
+                parts
+                    .into_par_iter()
+                    .map(|(r, w)| scan_chunk(r, w))
+                    .collect()
+            }),
+            _ => parts
+                .into_par_iter()
+                .map(|(r, w)| scan_chunk(r, w))
+                .collect(),
+        };
+        let Some(scanned) = scanned else {
+            return false;
+        };
+        let (mut lo_a, mut lo_b) = (i64::MAX, i64::MAX);
+        let mut merged: Vec<Vec<Vec<bool>>> = vec![Vec::new(); nclasses];
+        for (la, lb, part_sup) in scanned {
+            lo_a = lo_a.min(la);
+            lo_b = lo_b.min(lb);
+            for (dst, src) in merged.iter_mut().zip(part_sup) {
+                if dst.len() < src.len() {
+                    dst.resize(src.len(), Vec::new());
+                }
+                for (dr, sr) in dst.iter_mut().zip(src) {
+                    if dr.is_empty() {
+                        *dr = sr;
+                    } else {
+                        for (d, s) in dr.iter_mut().zip(sr) {
+                            *d |= s;
+                        }
+                    }
+                }
+            }
+        }
+        (lo_a, lo_b, merged)
+    };
+    if lo_a == i64::MAX || lo_b == i64::MAX {
+        for j in 0..m {
+            out[j * m..j * m + j + 1].fill(F::zero());
+        }
+        return true;
+    }
+    let timer = crate::receipt::start();
+    struct Group {
+        /// Global output columns and their positions in the blocks' columns.
+        columns: Vec<usize>,
+        positions: Vec<usize>,
+        /// `(block, local row)` pairs.
+        rows: Vec<(usize, usize)>,
+        lo: (i64, i64),
+        spread: (i64, i64),
+        plan: Plan,
+        cost: f64,
+    }
+    let precision = F::<N>::PRECISION_BITS as f64;
+    let mut groups = Vec::new();
+    for ((columns, members), class_supports) in classes.iter().zip(supports) {
+        // A row's common support includes both operands across the class.
+        // Equal supports share one product.
+        let mut supports: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+        for (local, support) in class_supports.into_iter().enumerate() {
+            let positions: Vec<_> = support.into_iter().enumerate()
+                .filter_map(|(c, active)| active.then_some(c)).collect();
+            if positions.is_empty() {
+                continue;
+            }
+            if let Some(at) = supports.iter().position(|(p, _)| p == &positions) {
+                supports[at].1.push(local);
+            } else {
+                supports.push((positions, vec![local]));
+            }
+        }
+        for (positions, locals) in supports {
+            let global: Vec<usize> = positions.iter().map(|&c| columns[c]).collect();
+            // Rows with a zero side contribute nothing.
+            let mut ids: Vec<(usize, usize)> = members
+                .iter()
+                .flat_map(|&b| {
+                    let w = width(&blocks[b]);
+                    locals.iter().filter(move |&&local| local < w).map(move |&local| (b, local))
+                })
+                .filter(|&(b, local)| {
+                    let w = windows[first_row[b] + local];
+                    w[0] <= w[1] && w[2] <= w[3]
+                })
+                .collect();
+            ids.sort_unstable_by_key(|&(b, local)| {
+                let w = windows[first_row[b] + local];
+                (w[0] + w[2], b, local)
+            });
+            for chunk in ids.chunks(256) {
+                let (mut la, mut ha, mut lb, mut hb, mut top) =
+                    (i64::MAX, i64::MIN, i64::MAX, i64::MIN, i64::MIN);
+                for &(b, local) in chunk {
+                    let w = windows[first_row[b] + local];
+                    (la, ha, lb, hb) = (la.min(w[0]), ha.max(w[1]), lb.min(w[2]), hb.max(w[3]));
+                    top = top.max(w[1] + w[3]);
+                }
+                // |Σ a·b| < k·2^(2p + top - la - lb) over the group's rows.
+                let k = chunk.len();
+                let needed = 2.0 * precision + (top - la - lb) as f64 + (k as f64).log2() + 3.0;
+                let Some(plan) = Plan::new(k, needed) else {
+                    crate::receipt::finish("rns.block_gemm", timer);
+                    return false;
+                };
+                let cols = global.len() as f64;
+                let cost = plan.count() as f64
+                    * k as f64
+                    * cols
+                    * ((2.0 * precision + (ha - la + hb - lb) as f64) / 28.0 + cols / 2.0);
+                groups.push(Group {
+                    columns: global.clone(),
+                    positions: positions.clone(),
+                    rows: chunk.to_vec(),
+                    lo: (la, lb),
+                    spread: (ha - la, hb - lb),
+                    plan,
+                    cost,
+                });
+            }
+        }
+    }
+    // Heaviest groups first; ways pull the next group, and the exact sums
+    // do not depend on which way adds which group.
+    groups.sort_by(|x, y| y.cost.total_cmp(&x.cost));
+    // Group windows make any exponent spread encodable; only the shared exact
+    // accumulator grows with it. Past SLOT_BUDGET, exact dots are cheaper.
+    let Some(slots) = ChunkedSlots::new(
+        m,
+        groups.iter().map(|g| {
+            (
+                g.lo.0 as i128 + g.lo.1 as i128,
+                g.plan.count().saturating_mul(g.plan.bits as usize),
+            )
+        }),
+    ) else {
+        crate::receipt::finish("rns.block_gemm", timer);
+        return false;
+    };
+    let ways = split_ways(&split).min(groups.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let build = |worker_id: usize| {
+        crate::algebra::scratch::with_scratch(|sc: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)| {
+            let (ar, br, product, temp) = sc;
+            loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(group) = groups.get(index) else {
+                    break;
+                };
+                let (cols, kr, plan) = (group.columns.len(), group.rows.len(), &group.plan);
+                let len = kr * cols;
+                let mut ca = ChunkMatrix::new::<N>(len, group.spread.0, plan, &Split::Serial);
+                let mut cb = ChunkMatrix::new::<N>(len, group.spread.1, plan, &Split::Serial);
+                for (j, &position) in group.positions.iter().enumerate() {
+                    for (i, &(b, local)) in group.rows.iter().enumerate() {
+                        let (y, d, _) = blocks[b];
+                        let at = local + position * width(&blocks[b]);
+                        let (a0, b0) = (chunk_slot(j * kr + i, ca.chunks), chunk_slot(j * kr + i, cb.chunks));
+                        let z = y[at] * d[local];
+                        if !z.is_finite() {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        fill_chunk(&z, &mut ca.e[a0..], ca.chunks, group.lo.0, ca.width);
+                        fill_chunk(&y[at], &mut cb.e[b0..], cb.chunks, group.lo.1, cb.width);
+                    }
+                }
+                let shape = GemmShape {
+                    ta: b'T', tb: b'N', m: cols, n: cols, k: kr, lda: kr, ldb: kr,
+                };
+                let n = cols * (cols + 1) / 2;
+                let mut acc = CrtAccumulator::new(plan, n, &[]);
+                let wa = weights(plan, ca.width, ca.chunks);
+                let wb = weights(plan, cb.width, cb.chunks);
+                for q0 in (0..plan.count()).step_by(STREAM_GROUP) {
+                    let q1 = (q0 + STREAM_GROUP).min(plan.count());
+                    group_residues_with_weights(ca.view(), plan, &wa, q0, q1, ar);
+                    group_residues_with_weights(cb.view(), plan, &wb, q0, q1, br);
+                    product.resize((q1 - q0) * n, 0.0);
+                    for (qi, q) in (q0..q1).enumerate() {
+                        shape.prime_product(
+                            plan, q,
+                            &ar[qi * len..(qi + 1) * len],
+                            &br[qi * len..(qi + 1) * len],
+                            &mut product[qi * n..(qi + 1) * n], temp, true,
+                        );
+                    }
+                    acc.add(plan, q0, q1, product, n, &Split::Serial);
+                }
+                let exp128 = group.lo.0 as i128 + group.lo.1 as i128;
+                if group.columns.len() == m {
+                    slots.add_full(acc, plan, exp128, worker_id);
+                } else {
+                    slots.add_columns(acc, plan, exp128, &group.columns);
+                }
+            }
+        });
+    };
+    run_ways(&split, ways, build);
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::receipt::finish("rns.block_gemm", timer);
+        return false;
+    }
+    slots.finish(out, &split);
+    crate::receipt::finish("rns.block_gemm", timer);
+    true
+}
+
+/// Upper triangle of `Bᵀ·B` (`m × m`) for a row-major `k × m` operand `B`,
+/// summed exactly across every row and rounded once into `out[i + j*m]`.
+///
+/// Active rows are sorted by exponent window and cut into 256-row groups so
+/// wide scale disparities across rows (e.g., active vs inactive cones) keep
+/// tight per-group encodings and minimal prime counts. Unlike
+/// [`gemm_blocks_upper`], only one operand is encoded per group and rectangular
+/// [`upper_blocks`] cover the upper triangle directly via lock-free `int_gemm`.
+pub(crate) fn syrk_rows_upper<const N: usize>(
+    m: usize,
+    k: usize,
+    b: &[F<N>],
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+) -> bool {
+    debug_assert_eq!(b.len(), k * m);
+    if m == 0 {
+        return true;
+    }
+    if k == 0 {
+        for j in 0..m {
+            out[j * m..j * m + j + 1].fill(F::zero());
+        }
+        return true;
+    }
+    let timer = crate::receipt::start();
+    let split = split_plan(pool, u128::MAX);
+    let scan_row = |row: &[F<N>]| -> Option<[i64; 2]> {
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for v in row {
+            scan_exponent(v, &mut lo, &mut hi)?;
+        }
+        Some([lo, hi])
+    };
+    let windows: Option<Vec<[i64; 2]>> = match &split {
+        Split::Serial => b.chunks_exact(m).map(scan_row).collect(),
+        Split::Pool(p) => p.install(|| b.par_chunks_exact(m).map(scan_row).collect()),
+        Split::Ways(_) => b.par_chunks_exact(m).map(scan_row).collect(),
+    };
+    let Some(windows) = windows else {
+        crate::receipt::finish("rns.syrk_rows", timer);
+        return false;
+    };
+    let mut ids: Vec<usize> = (0..k).filter(|&r| windows[r][0] <= windows[r][1]).collect();
+    if ids.is_empty() {
+        for j in 0..m {
+            out[j * m..j * m + j + 1].fill(F::zero());
+        }
+        crate::receipt::finish("rns.syrk_rows", timer);
+        return true;
+    }
+    ids.sort_unstable_by_key(|&r| (windows[r][0], r));
+    struct Group {
+        rows: Vec<usize>,
+        lo: i64,
+        spread: i64,
+        plan: Plan,
+        cost: f64,
+    }
+    let precision = F::<N>::PRECISION_BITS as f64;
+    let cols_f = m as f64;
+    let outputs = m * (m + 1) / 2;
+    let total_ways = split_ways(&split).max(1);
+    const TILED_PROD_LIMIT: usize = 8 << 20;
+    // Keep groups L2-cache-resident (<= 256 rows) and numerous enough to feed
+    // all workers completely barrier-free without cross-thread scratch copies.
+    let max_group_rows = ids
+        .len()
+        .div_ceil(total_ways.saturating_mul(2))
+        .clamp(64, 256);
+    let mut groups = Vec::with_capacity(ids.len().div_ceil(max_group_rows));
+    let mut pos = 0;
+    while pos < ids.len() {
+        let r0 = ids[pos];
+        let (mut lo, mut hi) = (windows[r0][0], windows[r0][1]);
+        let mut end = pos + 1;
+        let limit = (pos + max_group_rows).min(ids.len());
+        while end < limit {
+            let w = windows[ids[end]];
+            let nlo = lo.min(w[0]);
+            let nhi = hi.max(w[1]);
+            let cur_spread = hi.saturating_sub(lo);
+            let new_spread = nhi.saturating_sub(nlo);
+            if new_spread > 192 && new_spread > cur_spread.saturating_add(64) {
+                break;
+            }
+            (lo, hi) = (nlo, nhi);
+            end += 1;
+        }
+        let kr = end - pos;
+        let spread = hi - lo;
+        if spread > MAX_SPREAD {
+            crate::receipt::finish("rns.syrk_rows", timer);
+            return false;
+        }
+        let needed = 2.0 * (precision + spread as f64) + (kr as f64).log2() + 3.0;
+        let Some(plan) = Plan::new(kr, needed) else {
+            crate::receipt::finish("rns.syrk_rows", timer);
+            return false;
+        };
+        let chunk = &ids[pos..end];
+        pos = end;
+        let cost = plan.count() as f64
+            * kr as f64
+            * cols_f
+            * ((precision + spread as f64) / 28.0 + cols_f / 2.0);
+        groups.push(Group {
+            rows: chunk.to_vec(),
+            lo,
+            spread,
+            plan,
+            cost,
+        });
+    }
+    groups.sort_by(|x, y| y.cost.total_cmp(&x.cost));
+    let Some(slots) = ChunkedSlots::new(
+        m,
+        groups.iter().map(|g| {
+            (
+                2i128 * g.lo as i128,
+                g.plan.count().saturating_mul(g.plan.bits as usize),
+            )
+        }),
+    ) else {
+        crate::receipt::finish("rns.syrk_rows", timer);
+        return false;
+    };
+    let mut tiles = Vec::new();
+    upper_blocks(0..m, &mut tiles);
+    let largest_tile = tiles
+        .iter()
+        .map(|(rr, cc)| rr.len() * cc.len())
+        .max()
+        .unwrap_or(0);
+    // Reduce one upper-triangle tile `tile_buf` into packed `cq` (overwriting
+    // Run upper-triangle SYRK tiles for prime `q` and pass each tile's `(rr, cc, tile_buf)`
+    // to `store`. Shared between the tiled-`i32` and streamed-`f64` paths.
+    fn run_upper_tiles(
+        tiles: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
+        bq: &[f64],
+        kr: usize,
+        tile_buf: &mut [f64],
+        mut store: impl FnMut(&std::ops::Range<usize>, &std::ops::Range<usize>, &mut [f64]),
+    ) {
+        for (rr, cc) in tiles {
+            let (height, cols) = (rr.len(), cc.len());
+            let buf = &mut tile_buf[..height * cols];
+            int_gemm(
+                b'T',
+                b'N',
+                height,
+                cols,
+                kr,
+                &bq[rr.start * kr..],
+                kr,
+                &bq[cc.start * kr..],
+                kr,
+                buf,
+                height,
+            );
+            store(rr, cc, buf);
+        }
+    }
+    let ways = total_ways.min(groups.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let build = |worker_id: usize| {
+        crate::algebra::scratch::with_scratch(
+            |sc: &mut (Vec<f64>, Vec<f64>, Vec<i32>, Vec<i128>, Vec<f64>)| {
+                let (br, product, prod_i32, delta, tile_buf) = sc;
+                if tile_buf.len() < largest_tile {
+                    tile_buf.resize(largest_tile, 0.0);
+                }
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(group) = groups.get(index) else {
+                        break;
+                    };
+                    let (kr, plan) = (group.rows.len(), &group.plan);
+                    let len = kr * m;
+                    let mut cb = ChunkMatrix::new::<N>(len, group.spread, plan, &Split::Serial);
+                    // Tile `j0..j1` outer (64 columns) and `r in group.rows` middle
+                    // with `j` inner so `b[r * m + j0..j1]` streams sequentially at
+                    // unit stride (1 TLB entry per scattered row instead of 256+).
+                    for j0 in (0..m).step_by(64) {
+                        let j1 = (j0 + 64).min(m);
+                        for (i, &r) in group.rows.iter().enumerate() {
+                            let row = &b[r * m..r * m + j1];
+                            for j in j0..j1 {
+                                let b0 = chunk_slot(j * kr + i, cb.chunks);
+                                fill_chunk(&row[j], &mut cb.e[b0..], cb.chunks, group.lo, cb.width);
+                            }
+                        }
+                    }
+                    debug_assert!(kr <= plan.k_chunk);
+                    let wb = weights(plan, cb.width, cb.chunks);
+                    let count = plan.count();
+                    if count.saturating_mul(outputs) <= TILED_PROD_LIMIT {
+                        if prod_i32.len() < count * outputs {
+                            prod_i32.resize(count * outputs, 0);
+                        }
+                        for q0 in (0..count).step_by(STREAM_GROUP) {
+                            let q1 = (q0 + STREAM_GROUP).min(count);
+                            group_residues_with_weights(cb.view(), plan, &wb, q0, q1, br);
+                            for (qi, q) in (q0..q1).enumerate() {
+                                let bq = &br[qi * len..(qi + 1) * len];
+                                let cq = &mut prod_i32[q * outputs..(q + 1) * outputs];
+                                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                                run_upper_tiles(&tiles, bq, kr, tile_buf, |rr, cc, buf| {
+                                    let height = rr.len();
+                                    for (jc, col) in cc.clone().enumerate() {
+                                        let end = rr.end.min(col + 1);
+                                        let offset = col * (col + 1) / 2;
+                                        reduce_to_i32(
+                                            &mut cq[offset + rr.start..offset + end],
+                                            &buf[jc * height..jc * height + (end - rr.start)],
+                                            p,
+                                            pinv,
+                                            true,
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                        slots.add_full_tiled(
+                            plan,
+                            &prod_i32[..count * outputs],
+                            2i128 * group.lo as i128,
+                            worker_id,
+                            delta,
+                        );
+                    } else {
+                        let mut acc = CrtAccumulator::new(plan, outputs, &[]);
+                        for q0 in (0..count).step_by(STREAM_GROUP) {
+                            let q1 = (q0 + STREAM_GROUP).min(count);
+                            group_residues_with_weights(cb.view(), plan, &wb, q0, q1, br);
+                            product.resize((q1 - q0) * outputs, 0.0);
+                            for (qi, q) in (q0..q1).enumerate() {
+                                let bq = &br[qi * len..(qi + 1) * len];
+                                let cq = &mut product[qi * outputs..(qi + 1) * outputs];
+                                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                                run_upper_tiles(&tiles, bq, kr, tile_buf, |rr, cc, buf| {
+                                    let height = rr.len();
+                                    if rr.end <= cc.start + 1 {
+                                        reduce_slice(buf, p, pinv);
+                                        for (jc, col) in cc.clone().enumerate() {
+                                            let offset = col * (col + 1) / 2;
+                                            cq[offset + rr.start..offset + rr.end].copy_from_slice(
+                                                &buf[jc * height..jc * height + height],
+                                            );
+                                        }
+                                    } else {
+                                        for (jc, col) in cc.clone().enumerate() {
+                                            let end = rr.end.min(col + 1);
+                                            let offset = col * (col + 1) / 2;
+                                            let src =
+                                                &mut buf[jc * height..jc * height + (end - rr.start)];
+                                            reduce_slice(src, p, pinv);
+                                            cq[offset + rr.start..offset + end].copy_from_slice(src);
+                                        }
+                                    }
+                                });
+                            }
+                            acc.add(plan, q0, q1, product, outputs, &Split::Serial);
+                        }
+                        slots.add_full(acc, plan, 2i128 * group.lo as i128, worker_id);
+                    }
+                }
+            },
+        );
+    };
+    run_ways(&split, ways, build);
+    slots.finish(out, &split);
+    crate::receipt::finish("rns.syrk_rows", timer);
+    true
+}
+
+
+/// Widest diagonal leaf of [`upper_blocks`].
+pub(super) const TRIANGLE_LEAF: usize = 64;
+
+/// `(rows, columns)` rectangles covering the upper triangle of an `n × n`
+/// product over `range`: each halving, cut at a multiple of 32 columns,
+/// takes the off-diagonal rectangle whole, so most products are large, and
+/// the diagonal leaves (at most [`TRIANGLE_LEAF`] wide) go in 32-column
+/// tiles of the rows above them, with the multiplies of plain 32-column
+/// tiles. Against those tiles at full height, four concurrent Accelerate
+/// ways ran a 512-row block 1–7% faster for m = 101…320 and 8–13% for
+/// m = 640…1024; square leaves and unaligned halves were 15% slower at
+/// m ≤ 200.
+pub(super) fn upper_blocks(
+    range: std::ops::Range<usize>,
+    out: &mut Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+) {
+    const TILE: usize = 32;
+    if range.len() <= TRIANGLE_LEAF {
+        for j0 in range.clone().step_by(TILE) {
+            let j1 = (j0 + TILE).min(range.end);
+            out.push((range.start..j1, j0..j1));
+        }
+        return;
+    }
+    let half = range.start + (range.len() / 2).next_multiple_of(TILE);
+    upper_blocks(range.start..half, out);
+    out.push((range.start..half, half..range.end));
+    upper_blocks(half..range.end, out);
+}
+
+/// Shape of one per-prime product `op(A)·op(B)`.
+#[derive(Clone, Copy)]
+pub(super) struct GemmShape {
+    pub(super) ta: u8,
+    pub(super) tb: u8,
+    pub(super) m: usize,
+    pub(super) n: usize,
+    pub(super) k: usize,
+    pub(super) lda: usize,
+    pub(super) ldb: usize,
+}
+
+impl GemmShape {
+    /// Exact residue product for prime `q` into `cq` (`m × n`), reduced; the
+    /// inner dimension is chunked so every binary64 sum stays below 2^53.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prime_product(
+        &self,
+        plan: &Plan,
+        q: usize,
+        aq: &[f64],
+        bq: &[f64],
+        cq: &mut [f64],
+        part: &mut Vec<f64>,
+        upper_only: bool,
+    ) {
+        self.prime_columns(plan, q, aq, bq, cq, part, upper_only, 0..self.n, None);
+    }
+
+    /// Output offset of column `j` in the requested layout: column-major
+    /// `m × n`, or the packed upper triangle.
+    pub(super) fn column_offset(&self, j: usize, upper_only: bool) -> usize {
+        let m = self.m;
+        match upper_only {
+            false => j * m,
+            true if j < m => j * (j + 1) / 2,
+            true => m * (m + 1) / 2 + (j - m) * m,
+        }
+    }
+
+    /// [`Self::prime_product`] restricted to output `columns`, written to
+    /// `cq` from the first column's offset. Residue entries are exact
+    /// integers, so any column range gives the whole product's values.
+    /// With `reach` ([`inner_reach`]), each tile of columns sums only the
+    /// inner range where they can be non-zero: the skipped terms are exact
+    /// zeros, and the residues are canonical whatever the chunking.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prime_columns(
+        &self,
+        plan: &Plan,
+        q: usize,
+        aq: &[f64],
+        bq: &[f64],
+        cq: &mut [f64],
+        part: &mut Vec<f64>,
+        upper_only: bool,
+        columns: std::ops::Range<usize>,
+        reach: Option<&[(usize, usize)]>,
+    ) {
+        // Columns per tile of the triangle or of a reach-limited product.
+        const TILE: usize = 32;
+        let (ta_n, tb_n) = (
+            self.ta.to_ascii_uppercase() == b'N',
+            self.tb.to_ascii_uppercase() == b'N',
+        );
+        let (m, k) = (self.m, self.k);
+        let (first, n) = (columns.start, columns.len());
+        let tile_reach = |j0: usize, cols: usize| match reach {
+            None => (0, k),
+            Some(r) => tile_reach(&r[j0..j0 + cols]),
+        };
+        // Rectangle tiles cover the requested columns (with `upper_only`,
+        // only residues on or above the diagonal survive into CRT, in
+        // column-major packed order). Every tile streams its rows of A once,
+        // so a tall product without a reach takes wider tiles (up to 256
+        // columns; a triangle computes at most about 1/32 of itself again
+        // above the diagonal), in row blocks whose partial sums stay in cache
+        // across the kernel's depth passes and the k chunks (BFSS L13 t5:
+        // whole 13155-row tiles of 256 columns ran from memory, 50% slower
+        // than 32-column tiles).
+        let tile = match reach {
+            None => (m / (TILE * TILE)).clamp(1, 8) * TILE,
+            Some(_) => TILE,
+        };
+        let block = TILE_BLOCK / tile;
+        let base = self.column_offset(first, upper_only);
+        ensure_scratch(part, block.min(m) * tile.min(n));
+        for j0 in (first..columns.end).step_by(tile) {
+            let cols = tile.min(columns.end - j0);
+            let height = if upper_only { m.min(j0 + cols) } else { m };
+            let (k_lo, k_hi) = tile_reach(j0, cols);
+            if k_lo == k_hi {
+                let (start, end) = (
+                    self.column_offset(j0, upper_only) - base,
+                    self.column_offset(j0 + cols, upper_only) - base,
+                );
+                cq[start..end].fill(0.0);
+                continue;
+            }
+            for i0 in (0..height).step_by(block) {
+                let rows = block.min(height - i0);
+                for k0 in (k_lo..k_hi).step_by(plan.k_chunk) {
+                    let kc = plan.k_chunk.min(k_hi - k0);
+                    let a_off = if ta_n {
+                        i0 + k0 * self.lda
+                    } else {
+                        k0 + i0 * self.lda
+                    };
+                    let b_off = if tb_n {
+                        k0 + j0 * self.ldb
+                    } else {
+                        j0 + k0 * self.ldb
+                    };
+                    int_gemm(
+                        self.ta,
+                        self.tb,
+                        rows,
+                        cols,
+                        kc,
+                        &aq[a_off..],
+                        self.lda,
+                        &bq[b_off..],
+                        self.ldb,
+                        &mut part[..rows * cols],
+                        rows,
+                    );
+                    if !upper_only || i0 + rows <= j0 + 1 {
+                        reduce_slice(&mut part[..rows * cols], plan.p[q], plan.pinv[q]);
+                        for j in 0..cols {
+                            let column = j0 + j;
+                            let offset = self.column_offset(column, upper_only) - base;
+                            let src = &part[j * rows..(j + 1) * rows];
+                            let dst = &mut cq[offset + i0..offset + i0 + rows];
+                            if k0 == k_lo {
+                                dst.copy_from_slice(src);
+                            } else {
+                                for (d, &s) in dst.iter_mut().zip(src) {
+                                    *d += s;
+                                }
+                            }
+                        }
+                    } else {
+                        for j in 0..cols {
+                            let column = j0 + j;
+                            let offset = self.column_offset(column, upper_only) - base;
+                            let end = (i0 + rows).min(column + 1);
+                            if end <= i0 {
+                                continue;
+                            }
+                            let len = end - i0;
+                            let src = &mut part[j * rows..j * rows + len];
+                            reduce_slice(src, plan.p[q], plan.pinv[q]);
+                            let dst = &mut cq[offset + i0..offset + end];
+                            if k0 == k_lo {
+                                dst.copy_from_slice(src);
+                            } else {
+                                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                    *d += s;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if k_hi - k_lo > plan.k_chunk {
+                let c0 = self.column_offset(j0, upper_only) - base;
+                let c1 = self.column_offset(j0 + cols, upper_only) - base;
+                reduce_slice(&mut cq[c0..c1], plan.p[q], plan.pinv[q]);
+            }
+        }
+    }
+
+    /// Column bounds of blocks of whole tile columns holding at most
+    /// [`STORED_BLOCK`] residue products of `primes` primes (one tile column
+    /// at least).
+    pub(super) fn column_blocks(&self, primes: usize, upper_only: bool) -> Vec<usize> {
+        let mut bounds = vec![0];
+        while let Some(&j0) = bounds.last().filter(|&&j| j < self.n) {
+            let first = self.column_offset(j0, upper_only);
+            let mut j1 = (j0 + TILE_COLS).min(self.n);
+            while j1 < self.n {
+                let next = (j1 + TILE_COLS).min(self.n);
+                if primes * (self.column_offset(next, upper_only) - first) > STORED_BLOCK {
+                    break;
+                }
+                j1 = next;
+            }
+            bounds.push(j1);
+        }
+        bounds
+    }
+
+    /// [`Self::prime_columns`] for every prime and the outputs of `columns`
+    /// from the operands' compact residue stores (prime-major, each prime's
+    /// entries in the views' layouts) into `prod` (`outputs` per prime, from
+    /// the first column's offset). Every (output tile, prime) is one task
+    /// taken in turn by the split's ways, largest tiles first, which decodes
+    /// only its rows of A and columns of B, a depth slice at a time, and
+    /// writes every output of its tile.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stored_products(
+        &self,
+        plan: &Plan,
+        (ra, len_a): (&CachedResidues, usize),
+        (rb, len_b): (&CachedResidues, usize),
+        prod: &mut [MaybeUninit<i32>],
+        outputs: usize,
+        columns: std::ops::Range<usize>,
+        primes: std::ops::Range<usize>,
+        upper_only: bool,
+        reach: Option<&[(usize, usize)]>,
+        split: &Split<'_>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (ta_n, tb_n) = (
+            self.ta.to_ascii_uppercase() == b'N',
+            self.tb.to_ascii_uppercase() == b'N',
+        );
+        let (m, n, k) = (self.m, self.n, self.k);
+        // (first column, columns, first row, rows, inner range)
+        let mut tiles = Vec::new();
+        for j0 in columns.clone().step_by(TILE_COLS) {
+            let cols = TILE_COLS.min(columns.end - j0);
+            let height = if upper_only { m.min(j0 + cols) } else { m };
+            let inner = reach.map_or((0, k), |r| tile_reach(&r[j0..j0 + cols]));
+            for i0 in (0..height).step_by(TILE_ROWS) {
+                tiles.push((j0, cols, i0, TILE_ROWS.min(height - i0), inner));
+            }
+        }
+        tiles.sort_by_key(|&(_, cols, _, rows, (lo, hi))| std::cmp::Reverse(rows * cols * (hi - lo)));
+        let (count, first) = (primes.len(), self.column_offset(columns.start, upper_only));
+        let tasks = count * tiles.len();
+        let (next, base) = (AtomicUsize::new(0), SendValues(prod.as_mut_ptr().cast::<i32>()));
+        let (rows_max, cols_max, depth_max) = (TILE_ROWS.min(m), TILE_COLS.min(n), TILE_DEPTH.min(k));
+        run_ways(split, split_threads(split).min(tasks), |_| {
+            let mut part = take_scratch(rows_max * cols_max);
+            let mut a = take_scratch(rows_max * depth_max);
+            let mut b = take_scratch(cols_max * depth_max);
+            loop {
+                let task = next.fetch_add(1, Relaxed);
+                if task >= tasks {
+                    break;
+                }
+                // The stores hold primes `primes` from their start.
+                let qi = task % count;
+                let q = primes.start + qi;
+                let (j0, cols, i0, rows, (k_lo, k_hi)) = tiles[task / count];
+                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                let out = |j: usize| q * outputs + self.column_offset(j0 + j, upper_only) - first;
+                let end = |j: usize| {
+                    if upper_only {
+                        (i0 + rows).min(j0 + j + 1)
+                    } else {
+                        i0 + rows
+                    }
+                };
+                if k_lo == k_hi {
+                    for j in 0..cols {
+                        for i in i0..end(j) {
+                            // SAFETY: task (q, tile) alone writes these outputs of prime q.
+                            unsafe { *base.get().add(out(j) + i) = 0 };
+                        }
+                    }
+                    continue;
+                }
+                let part = &mut part[..rows * cols];
+                for k0 in (k_lo..k_hi).step_by(plan.k_chunk) {
+                    let kc = plan.k_chunk.min(k_hi - k0);
+                    for d0 in (k0..k0 + kc).step_by(TILE_DEPTH) {
+                        let d = TILE_DEPTH.min(k0 + kc - d0);
+                        let (a, b) = (&mut a[..rows * d], &mut b[..cols * d]);
+                        if ta_n {
+                            for (t, a) in a.chunks_mut(rows).enumerate() {
+                                ra.decode_to(qi * len_a + i0 + (d0 + t) * self.lda, a);
+                            }
+                        } else {
+                            for (i, a) in a.chunks_mut(d).enumerate() {
+                                ra.decode_to(qi * len_a + d0 + (i0 + i) * self.lda, a);
+                            }
+                        }
+                        if tb_n {
+                            for (j, b) in b.chunks_mut(d).enumerate() {
+                                rb.decode_to(qi * len_b + d0 + (j0 + j) * self.ldb, b);
+                            }
+                        } else {
+                            for (t, b) in b.chunks_mut(cols).enumerate() {
+                                rb.decode_to(qi * len_b + j0 + (d0 + t) * self.ldb, b);
+                            }
+                        }
+                        let (lda, ldb) = (if ta_n { rows } else { d }, if tb_n { d } else { cols });
+                        let kernel = if d0 == k0 { int_gemm } else { int_gemm_acc };
+                        kernel(self.ta, self.tb, rows, cols, d, a, lda, b, ldb, part, rows);
+                    }
+                    let overwrite = k0 == k_lo;
+                    for j in 0..cols {
+                        let o = out(j);
+                        let len = end(j) - i0;
+                        // SAFETY: task (q, tile) alone writes these outputs of prime
+                        // q, and reads only what its earlier inner chunks wrote.
+                        let dest =
+                            unsafe { std::slice::from_raw_parts_mut(base.get().add(o + i0), len) };
+                        reduce_to_i32(dest, &part[j * rows..j * rows + len], p, pinv, overwrite);
+                    }
+                }
+            }
+            release_buffer(part);
+            release_buffer(a);
+            release_buffer(b);
+        });
+    }
+}

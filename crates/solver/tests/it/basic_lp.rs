@@ -139,9 +139,5 @@ fn bounded_lp_with_wide_equality_border_uses_sparse_ldl() {
     let mut solver = DefaultSolver::new(&P, &q, &A, &b, &cones, settings).unwrap();
     solver.solve();
     assert_eq!(solver.solution.status, SolverStatus::Solved);
-    assert!(
-        !solver.info.linsolver.name.starts_with("local_bounds"),
-        "{}",
-        solver.info.linsolver.name
-    );
+    assert_eq!(solver.info.linsolver.name.as_str(), "qdldl");
 }

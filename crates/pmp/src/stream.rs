@@ -117,7 +117,7 @@ impl<'de> Visitor<'de> for Program<'_> {
     }
 }
 fn scan(path: &Path, emit: Emit<'_>) -> Result<Header> {
-    let input = BufReader::new(File::open(path)?);
+    let input = BufReader::with_capacity(4 << 20, File::open(path)?);
     match path.extension().and_then(|v| v.to_str()) {
         Some("xml") => crate::xml::scan(input, emit),
         Some("json") => {
@@ -163,11 +163,19 @@ pub fn convert_file<T: Scalar + FromStr>(
         threads
     } else {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        cores.min(
-            (effective_memory() / 2 / largest)
-                .max(1)
-                .min(usize::MAX as u64) as usize,
-        )
+        // Account for up to workers.min(4) matrices queued in the bounded channel
+        // alongside the in-flight worker workspaces.
+        let slots = (effective_memory() / 2 / largest)
+            .max(1)
+            .min(usize::MAX as u64) as usize;
+        let max_workers = if slots <= 2 {
+            1
+        } else if slots <= 8 {
+            slots / 2
+        } else {
+            slots - 4
+        };
+        cores.min(max_workers)
     }
     .min(header.count.max(1));
     write_output::<T>(
@@ -190,9 +198,10 @@ pub fn convert_file<T: Scalar + FromStr>(
             }
             let failed = AtomicBool::new(false);
             std::thread::scope(|scope| -> Result<_> {
-                // A rendezvous channel has no queued matrices: parsing overlaps
-                // conversion, but slow workers apply backpressure to the reader.
-                let (sender, receiver) = sync_channel::<(usize, PolynomialMatrix)>(0);
+                // Small bounded buffer overlaps parsing of the next matrix with
+                // conversion workers while keeping peak memory strictly bounded.
+                let (sender, receiver) =
+                    sync_channel::<(usize, PolynomialMatrix)>(workers.min(4).max(1));
                 let receiver = Arc::new(Mutex::new(receiver));
                 let mut handles = Vec::with_capacity(workers);
                 let mut spawn_error = None;
@@ -349,11 +358,7 @@ fn memory_size(text: &str) -> Option<u64> {
 }
 
 fn effective_memory() -> u64 {
-    let mut memory = physical_memory();
-    #[cfg(target_os = "linux")]
-    if let Some(limit) = cgroup_memory_limit() {
-        memory = memory.min(limit);
-    }
+    let mut memory = sdpx_arithmetic::sys::node_memory_bytes().unwrap_or(0);
     let pbs = ["PBS_RESC_MEM", "PBS_MEM"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok().and_then(|s| memory_size(&s)))
@@ -411,78 +416,6 @@ fn effective_memory() -> u64 {
         memory = 0;
     }
     memory
-}
-
-#[cfg(target_os = "linux")]
-fn cgroup_memory_limit() -> Option<u64> {
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let decode = |s: &str| {
-        s.replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\")
-    };
-    let mut limit: Option<u64> = None;
-    for group in groups.lines() {
-        let mut fields = group.splitn(3, ':');
-        fields.next();
-        let (controllers, group) = (fields.next()?, fields.next()?);
-        let (kind, file) = if controllers.is_empty() {
-            ("cgroup2", "memory.max")
-        } else if controllers.split(',').any(|c| c == "memory") {
-            ("cgroup", "memory.limit_in_bytes")
-        } else {
-            continue;
-        };
-        for mount in mounts.lines() {
-            let Some((fields, options)) = mount.split_once(" - ") else {
-                continue;
-            };
-            let mut options = options.split_whitespace();
-            if options.next() != Some(kind) {
-                continue;
-            }
-            options.next();
-            if kind == "cgroup" && !options.next()?.split(',').any(|c| c == "memory") {
-                continue;
-            }
-            let mut fields = fields.split_whitespace();
-            let root = decode(fields.nth(3)?);
-            let mount = decode(fields.next()?);
-            let mount = Path::new(&mount);
-            let Ok(relative) = Path::new(group).strip_prefix(&root) else {
-                continue;
-            };
-            let mut path = mount.join(relative);
-            loop {
-                if let Some(bytes) = std::fs::read_to_string(path.join(file))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                {
-                    limit = Some(limit.map_or(bytes, |old| old.min(bytes)));
-                }
-                if path == mount || !path.pop() {
-                    break;
-                }
-            }
-        }
-    }
-    limit
-}
-
-/// Physical RAM in bytes.
-fn physical_memory() -> u64 {
-    extern "C" {
-        fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
-    }
-    #[cfg(target_os = "macos")]
-    const NAMES: [std::ffi::c_int; 2] = [200, 29]; // _SC_PHYS_PAGES, _SC_PAGESIZE
-    #[cfg(not(target_os = "macos"))]
-    const NAMES: [std::ffi::c_int; 2] = [85, 30];
-    // SAFETY: sysconf reads a system constant.
-    let [pages, size] = NAMES.map(|name| unsafe { sysconf(name) }.max(0) as u64);
-    pages * size
 }
 
 #[cfg(test)]

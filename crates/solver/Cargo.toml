@@ -14,8 +14,6 @@ categories = ["mathematics"]
 [dependencies]
 rayon          = "=1.12.0"
 amd            = "0.2.2"
-itertools      = "0.11"
-derive_builder = "0.11"
 enum_dispatch  = "0.3.8"
 num-traits     = "0.2"
 sdpx-arithmetic = { path = "../arithmetic" }
@@ -27,15 +25,19 @@ thiserror      = "1.0"
 # -------------------------------
 
 [features]
-# faer is the default supernodal backend; BLAS defaults come from build.rs.
-default = ["serde", "faer-sparse"]
+# BLAS defaults come from build.rs.
+default = ["serde"]
 
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
 # Native Rust `MpFloat<N>` types are unaffected.
 all-precisions = ["sdpx-arithmetic/all-precisions"]
+dev-precisions = ["sdpx-arithmetic/dev-precisions"]
 
 # Link a system GMP/MPFR (see sdpx-arithmetic's `system-gmp`).
 system-gmp = ["sdpx-arithmetic/system-gmp"]
+
+# Opt in to exponential, 3D power, and generalized power cones.
+extra-cones = []
 
 # enable reading / writing of problems from json files 
 serde = ["dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
@@ -44,12 +46,7 @@ serde = ["dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
 # build.rs links Accelerate on macOS and the system dynamic OpenBLAS on other
 # Unix targets (SDPX_BLAS_LINK=none leaves linkage to RUSTFLAGS).
 sdp-accelerate = ["blas-src/accelerate", "lapack-src/accelerate"]
-sdp-netlib     = ["blas-src/netlib", "lapack-src/netlib", "netlib-src"]
 sdp-openblas   = ["blas-src/openblas", "lapack-src/openblas", "openblas-src"]
-sdp-mkl        = ["blas-src/intel-mkl", "lapack-src/intel-mkl","intel-mkl-src"]
-
-# compile with faer supernodal solver option
-faer-sparse = ["dep:faer", "dep:faer-traits"]
 
 # -------------------------------
 # BLAS / LAPACK
@@ -80,37 +77,9 @@ version = "0.10.11"
 features = ["system"]
 optional = true
 
-[dependencies.intel-mkl-src]
-version = "0.8.1"
-features = ["mkl-static-lp64-iomp"]
-optional = true
-
-[dependencies.netlib-src]
-version = "0.8.0"
-features = ["static"]
-optional = true
-
-[dependencies.indexmap]
-version = "2.2"
-
-# -------------------------------
-# 3rd party sparse LDL solvers
-# -------------------------------
-
-# Exact per-prime f64 products of the residue kernel: thread-local packing
-# (OpenBLAS packs into a shared global buffer pool, which stops scaling
-# with many concurrent small calls).
-# Worker pinning (Linux sched_setaffinity); already in the lockfile.
+# Worker pinning (Linux sched_setaffinity).
 [target.'cfg(target_os = "linux")'.dependencies.libc]
 version = "0.2.189"
-
-[dependencies.faer]
-version = "0.21.9"
-optional = true 
-
-[dependencies.faer-traits]
-version = "0.21.5"
-optional = true 
 
 
 # -------------------------------
@@ -132,10 +101,12 @@ path = "examples/rust/example_socp.rs"
 [[example]]
 name = "powcone"
 path = "examples/rust/example_powcone.rs"
+required-features = ["extra-cones"]
 
 [[example]]
 name = "expcone"
 path = "examples/rust/example_expcone.rs"
+required-features = ["extra-cones"]
 
 [[example]]
 name = "box"
@@ -152,11 +123,6 @@ path = "examples/rust/example_sdp.rs"
 [[example]]
 name = "bootstrap"
 path = "examples/rust/example_bootstrap.rs"
-
-[[example]]
-name = "box_faer"
-path = "examples/rust/example_box_faer.rs"
-required-features = ["faer-sparse"]
 
 [[example]]
 name = "json"
@@ -189,12 +155,6 @@ version = "=0.10.9"
 optional = true
 
 
-# derive_more is used to implement the Debug trait
-# used for display python objects.  Increases MSRV
-# to 1.75, so not used by default.
-
-
-
 [lib]
 name = "sdpx_solver"
 # A single static library target: the Rust API, examples, and the
@@ -205,17 +165,6 @@ crate-type = ["lib"]
 name = "sdpx"
 path = "src/bin/sdpx.rs"
 required-features = ["serde"]
-
-[[bin]]
-name = "sdpx-primal-probe"
-path = "src/bin/sdpx-primal-probe.rs"
-required-features = ["serde"]
-
-
-# ------------------------------
-# enable latex in docs 
-# credit: https://github.com/victe/rust-latex-doc-minimal-example
-# ------------------------------
 
 
 # ------------------------------

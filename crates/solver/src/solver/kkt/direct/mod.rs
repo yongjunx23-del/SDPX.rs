@@ -2,6 +2,7 @@ use crate::{algebra::*, solver::kkt::HasLinearSolverInfo};
 
 mod datamaps;
 mod kkt_assembly;
+mod refinement;
 mod solver;
 use datamaps::*;
 pub(super) use kkt_assembly::KktPrimal;
@@ -10,6 +11,18 @@ pub use solver::*;
 
 pub trait DirectLDLSolver<T: FloatT>: HasLinearSolverInfo {
     fn update_values(&mut self, index: &[usize], values: &[T]);
+    /// Synchronize entries at `index` directly from `kkt.nzval` without a
+    /// caller-side staging buffer. Backends that read `kkt` at `refactor`
+    /// override this as a no-op.
+    fn update_from_kkt(&mut self, kkt: &CscMatrix<T>, index: &[usize]) {
+        let mut buf = [T::zero(); 256];
+        for chunk in index.chunks(buf.len()) {
+            for (dst, &pos) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                *dst = kkt.nzval[pos];
+            }
+            self.update_values(chunk, &buf[..chunk.len()]);
+        }
+    }
     /// Publish a contiguous primal block. Backends that reorder the matrix
     /// can consume the corresponding prefix of their permutation directly.
     fn update_prefix(&mut self, values: &[T]) {
@@ -36,24 +49,18 @@ pub trait DirectLDLSolver<T: FloatT>: HasLinearSolverInfo {
             self.solve(kkt, x, b);
         }
     }
-    /// [`Self::solve_many`] for a coupling panel solved once per
-    /// factorization. Backends may use a different, never less accurate
-    /// accumulation order for it; the default is `solve_many`.
-    fn solve_coupling_panel(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T], ncols: usize) {
-        self.solve_many(kkt, x, b, ncols);
-    }
-    /// Optional structure-aware residual against the complete unshifted KKT.
-    fn residual(&self, _kkt: &CscMatrix<T>, _out: &mut [T], _rhs: &[T], _point: &[T]) -> Option<T> {
+    /// Optional structure-aware residual `rhs - K*point` against the complete
+    /// unshifted KKT (`rhs = None` means zero RHS).
+    fn residual(
+        &self,
+        _kkt: &CscMatrix<T>,
+        _out: &mut [T],
+        _rhs: Option<&[T]>,
+        _point: &[T],
+    ) -> Option<T> {
         None
     }
     fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool;
-    /// KKT columns whose static diagonal shift this factorization does not
-    /// need: its fixed elimination order gives them a positive pivot.
-    fn unshifted_columns(&self) -> &[usize] {
-        &[]
-    }
-    /// Whether the next refactor sees `unshifted_columns` without the shift.
-    fn set_shift_exemption(&mut self, _active: bool) {}
     /// Share the solver thread pool with factorisation/solve kernels that
     /// support it.  Solvers without a parallel path ignore the pool.
     fn set_pool(&mut self, _pool: Option<std::sync::Arc<rayon::ThreadPool>>) {}

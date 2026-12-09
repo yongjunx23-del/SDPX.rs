@@ -16,10 +16,6 @@ where
         Self { L }
     }
 
-    pub fn resize(&mut self, n: usize) {
-        self.L.resize((n, n));
-    }
-
     pub fn n(&self) -> usize {
         self.L.nrows()
     }
@@ -37,27 +33,16 @@ where
             Ok(())
         }
     }
-
-    fn checkdim_solve<S>(
-        &mut self,
-        B: &mut DenseStorageMatrix<S, T>,
-    ) -> Result<(), DenseFactorizationError>
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        if B.nrows() != self.n() {
-            Err(DenseFactorizationError::IncompatibleDimension)
-        } else {
-            Ok(())
-        }
-    }
 }
 
-impl<T> FactorCholesky<T> for CholeskyEngine<T>
+impl<T> CholeskyEngine<T>
 where
     T: FloatT,
 {
-    fn factor<S>(&mut self, A: &mut DenseStorageMatrix<S, T>) -> Result<(), DenseFactorizationError>
+    pub(crate) fn factor<S>(
+        &mut self,
+        A: &mut DenseStorageMatrix<S, T>,
+    ) -> Result<(), DenseFactorizationError>
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
@@ -65,25 +50,11 @@ where
         match self.n() {
             1 => self.factor1(A),
             2 => self.factor2(A),
-            3 => self.factor3(A),
             _ => self.factorblas(A),
         }
     }
 
-    fn solve<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        self.checkdim_solve(B).unwrap();
-        match self.n() {
-            1 => self.solve1(B),
-            2 => self.solve2(B),
-            3 => self.solve3(B),
-            _ => self.solveblas(B),
-        }
-    }
-
-    fn logdet(&self) -> T {
+    pub(crate) fn logdet(&self) -> T {
         let mut ld = T::zero();
         let n = self.L.nrows();
         for i in 0..n {
@@ -107,7 +78,7 @@ where
         S: AsMut<[T]> + AsRef<[T]>,
     {
         let A = A.data()[0];
-        if A <= T::zero() {
+        if !A.is_finite() || A <= T::zero() {
             // check for positive definite
             Err(DenseFactorizationError::Cholesky(1))
         } else {
@@ -116,26 +87,6 @@ where
         }
     }
 
-    fn solve1<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        let L = self.L.data()[0];
-        let A = L * L;
-
-        for col in 0..B.ncols() {
-            let b = B.col_slice_mut(col);
-            b[0] /= A;
-        }
-    }
-}
-
-// implementation for 2x2 matrices
-
-impl<T> CholeskyEngine<T>
-where
-    T: FloatT,
-{
     fn factor2<S>(
         &mut self,
         A: &mut DenseStorageMatrix<S, T>,
@@ -143,87 +94,26 @@ where
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
-        // symmetric 3x3, stack allocated
-        let As = DenseMatrixSym2::<T>::from(A.sym_up());
-        let mut L = DenseMatrixSym2::<T>::zeros();
-
-        L.cholesky_2x2_explicit_factor(&As)?;
-
-        // push the result into our internal factor matrix
-        // internal representation is lower triangular
-        self.L[(0, 0)] = L.data[0];
-        self.L[(1, 0)] = L.data[1];
-        self.L[(1, 1)] = L.data[2];
-
-        // check for positive definite
-        Ok(())
-    }
-
-    fn solve2<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        let L = DenseMatrixSym2::<T>::from(self.L.sym_lo());
-        let mut x = [T::zero(); 2];
-
-        for col in 0..B.ncols() {
-            let b = B.col_slice_mut(col);
-
-            // solve for x
-            L.cholesky_2x2_explicit_solve(&mut x, b);
-            // expected behaviour is to solve in place
-            b.copy_from_slice(&x);
+        let a00 = A[(0, 0)];
+        if !a00.is_finite() || a00 <= T::zero() {
+            return Err(DenseFactorizationError::Cholesky(1));
         }
-    }
-}
-
-// implementation for 3x3 matrices
-
-impl<T> CholeskyEngine<T>
-where
-    T: FloatT,
-{
-    fn factor3<S>(
-        &mut self,
-        A: &mut DenseStorageMatrix<S, T>,
-    ) -> Result<(), DenseFactorizationError>
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        // symmetric 3x3, stack allocated
-        let As = DenseMatrixSym3::<T>::from(A.sym_up());
-        let mut L = DenseMatrixSym3::<T>::zeros();
-
-        L.cholesky_3x3_explicit_factor(&As)?;
-
-        // push the result into our internal factor matrix
-        // internal representation is lower triangular
-        self.L[(0, 0)] = L.data[0];
-        self.L[(1, 0)] = L.data[1];
-        self.L[(2, 0)] = L.data[3];
-        self.L[(1, 1)] = L.data[2];
-        self.L[(2, 1)] = L.data[4];
-        self.L[(2, 2)] = L.data[5];
-
-        // check for positive definite
-        Ok(())
-    }
-
-    fn solve3<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        let L = DenseMatrixSym3::<T>::from(self.L.sym_lo());
-        let mut x = [T::zero(); 3];
-
-        for col in 0..B.ncols() {
-            let b = B.col_slice_mut(col);
-
-            // solve for x
-            L.cholesky_3x3_explicit_solve(&mut x, b);
-            // expected behaviour is to solve in place
-            b.copy_from_slice(&x);
+        let l00 = a00.sqrt();
+        let a01 = A[(0, 1)];
+        if !a01.is_finite() {
+            return Err(DenseFactorizationError::Cholesky(2));
         }
+        let l10 = a01 / l00;
+        let a11 = A[(1, 1)];
+        let schur = (-l10).mul_add(l10, a11);
+        if !schur.is_finite() || schur <= T::zero() {
+            return Err(DenseFactorizationError::Cholesky(2));
+        }
+        self.L[(0, 0)] = l00;
+        self.L[(1, 0)] = l10;
+        self.L[(0, 1)] = T::zero();
+        self.L[(1, 1)] = schur.sqrt();
+        Ok(())
     }
 }
 
@@ -269,31 +159,6 @@ where
         }
 
         Ok(())
-    }
-
-    fn solveblas<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        // standard BLAS ?potrs arguments for computing
-        // post factorization triangular solve
-
-        // Tril here since we transposed A into L before
-        // factoring it
-        let uplo = MatrixTriangle::Tril.as_blas_char();
-
-        let nrhs = B.ncols().try_into().unwrap();
-        let An = self.L.nrows().try_into().unwrap();
-        let a = &self.L.data;
-        let lda = An;
-        let Bn = B.nrows().try_into().unwrap();
-        let b = B.data_mut();
-        let ldb = Bn;
-        let info = &mut 0_i32; // output info
-
-        T::xpotrs(uplo, An, nrhs, a, lda, b, ldb, info);
-
-        assert_eq!(*info, 0);
     }
 }
 
@@ -369,11 +234,11 @@ mod test {
         (S, X, B)
     }
 
-    fn run_test<T>(S: &mut Matrix<T>, X: &Matrix<T>, B: &mut Matrix<T>, tolfn: fn(T) -> T)
+    fn run_test<T>(S: &mut Matrix<T>, tolfn: fn(T) -> T)
     where
         T: FloatT,
     {
-        use crate::algebra::{DenseMatrix, MultiplyGEMM, VectorMath};
+        use crate::algebra::{DenseMatrix, VectorMath};
 
         let n = S.nrows();
         let Scopy = S.clone(); //S is corrupted after factorization
@@ -384,29 +249,48 @@ mod test {
         let mut M = Matrix::<T>::zeros((n, n));
         M.mul(&eng.L, &eng.L.t(), T::one(), T::zero());
         assert!(M.data().norm_inf_diff(Scopy.data()) < tolfn((1e-8).as_T()));
-        eng.solve(B);
-
-        assert!(B.data.norm_inf_diff(X.data()) <= tolfn((1e-12).as_T()));
     }
 
     macro_rules! generate_test_cholesky {
         ($fxx:ty, $test_name:ident, $tolfn:ident) => {
             #[test]
             fn $test_name() {
-                let (mut S, X, mut B) = test_data_2x2::<$fxx>();
-                run_test(&mut S, &X, &mut B, |x| x.$tolfn());
+                let (mut S, _, _) = test_data_2x2::<$fxx>();
+                run_test(&mut S, |x| x.$tolfn());
 
-                let (mut S, X, mut B) = test_data_3x3::<$fxx>();
-                run_test(&mut S, &X, &mut B, |x| x.$tolfn());
+                let (mut S, _, _) = test_data_3x3::<$fxx>();
+                run_test(&mut S, |x| x.$tolfn());
 
-                let (mut S, X, mut B) = test_data_4x4::<$fxx>();
-                run_test(&mut S, &X, &mut B, |x| x.$tolfn());
+                let (mut S, _, _) = test_data_4x4::<$fxx>();
+                run_test(&mut S, |x| x.$tolfn());
             }
         };
     }
 
-    generate_test_cholesky!(f32, test_cholesky_f32, sqrt);
     generate_test_cholesky!(f64, test_cholesky_f64, abs);
+
+    #[test]
+    fn test_cholesky_2x2_mpfr256() {
+        use num_traits::{FromPrimitive, One, Zero};
+        use sdpx_arithmetic::Scalar;
+        type F = sdpx_arithmetic::Bits256;
+        let (mut S, _, _) = test_data_2x2::<F>();
+        run_test(&mut S, |x| x.abs());
+        // Near-singular 2x2 SPD matrix exercises cancellation-free FMA Schur complement.
+        let eps = F::from_f64(1e-30).unwrap();
+        let one = F::one();
+        let mut ill = Matrix::<F>::from(&[[one, one], [one, one + eps]]);
+        let copy = ill.clone();
+        let mut eng = CholeskyEngine::<F>::new(2);
+        assert!(eng.factor(&mut ill).is_ok());
+        let mut prod = Matrix::<F>::zeros((2, 2));
+        prod.mul(&eng.L, &eng.L.t(), F::one(), F::zero());
+        let diff = prod.data().norm_inf_diff(copy.data());
+        assert!(
+            diff < F::epsilon() * F::from_f64(16.0).unwrap(),
+            "diff={diff}"
+        );
+    }
 
     macro_rules! generate_test_cholesky_logdet {
         ($fxx:ty, $test_name:ident, $tolfn:ident) => {
@@ -426,6 +310,5 @@ mod test {
         };
     }
 
-    generate_test_cholesky_logdet!(f32, test_cholesky_logdet_f32, sqrt);
     generate_test_cholesky_logdet!(f64, test_cholesky_logdet_f64, abs);
 }

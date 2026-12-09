@@ -1,11 +1,10 @@
 use super::*;
 use crate::solver::core::callbacks::SolverCallbacks;
-use crate::solver::traits::Settings;
 use crate::{
     io::ConfigurablePrintTarget,
     solver::{
         cones::{CompositeCone, SupportedConeT},
-        core::{traits::ProblemData, SettingsError, Solver},
+        core::{SettingsError, Solver},
         kkt::HasLinearSolverInfo,
     },
 };
@@ -14,18 +13,8 @@ use thiserror::Error;
 use crate::algebra::*;
 use crate::timers::*;
 
-/// Solver for problems in standard conic program form
-pub type DefaultSolver<T = f64> = Solver<
-    T,
-    DefaultProblemData<T>,
-    DefaultVariables<T>,
-    DefaultResiduals<T>,
-    DefaultKKTSystem<T>,
-    CompositeCone<T>,
-    DefaultInfo<T>,
-    DefaultSolution<T>,
-    DefaultSettings<T>,
->;
+/// Solver for problems in standard conic program form.
+pub type DefaultSolver<T = f64> = Solver<T>;
 
 /// Error types returned by the DefaultSolver
 
@@ -63,8 +52,6 @@ pub(crate) struct PreparedProblem<T: FloatT> {
     pub settings: DefaultSettings<T>,
     pub solution: DefaultSolution<T>,
     pub timers: Timers,
-    /// Exact raw-input identity for optional owner-cost histories.
-    pub cost_input_fingerprint: Option<[u8; 32]>,
 }
 
 impl<T: FloatT> PreparedProblem<T> {
@@ -83,7 +70,6 @@ impl<T: FloatT> PreparedProblem<T> {
             std::borrow::Cow::Borrowed(b),
             cones,
             settings,
-            None,
         )
     }
 
@@ -94,7 +80,6 @@ impl<T: FloatT> PreparedProblem<T> {
         b: std::borrow::Cow<'_, [T]>,
         cones: &[SupportedConeT<T>],
         settings: DefaultSettings<T>,
-        input_fingerprint: Option<[u8; 32]>,
     ) -> Result<Self, SolverError> {
         check_dimensions(&P, &q, &A, &b, cones)?;
         P.check_format().map_err(|_| {
@@ -104,7 +89,7 @@ impl<T: FloatT> PreparedProblem<T> {
             SolverError::BadInputData("A must be canonical CSC (sorted, unique, in-range rows)")
         })?;
         settings.validate()?;
-        Self::new_with_setup(P, q, A, b, cones, settings, input_fingerprint, None)
+        Self::new_with_setup(P, q, A, b, cones, settings, None)
     }
 
     pub(crate) fn new_sampled(
@@ -124,7 +109,6 @@ impl<T: FloatT> PreparedProblem<T> {
             cones,
             blocks,
             settings,
-            None,
         )
     }
 
@@ -136,9 +120,7 @@ impl<T: FloatT> PreparedProblem<T> {
         cones: &[SupportedConeT<T>],
         blocks: Vec<SampledBlock<T>>,
         settings: DefaultSettings<T>,
-        input_fingerprint: Option<[u8; 32]>,
     ) -> Result<Self, SolverError> {
-        let _receipt_scope = crate::receipt::Scope::setup();
         let mut sampled_timers = Timers::default();
         sampled_timers.start_setup();
         check_dimensions(&P, &q, &A_linear, &b, cones)?;
@@ -191,7 +173,6 @@ impl<T: FloatT> PreparedProblem<T> {
             b,
             cones,
             settings,
-            input_fingerprint,
             Some(operator),
         )?;
         // Include factor-input assembly in native setup time as well as the
@@ -208,10 +189,8 @@ impl<T: FloatT> PreparedProblem<T> {
         b: std::borrow::Cow<'_, [T]>,
         cones: &[SupportedConeT<T>],
         settings: DefaultSettings<T>,
-        input_fingerprint: Option<[u8; 32]>,
         sampled: Option<SampledOperator<T>>,
     ) -> Result<Self, SolverError> {
-        let _receipt_scope = crate::receipt::Scope::setup();
         let mut timers = Timers::default();
         timers.start_setup();
         let solution = DefaultSolution::<T>::new(A.n, A.m);
@@ -240,7 +219,9 @@ impl<T: FloatT> PreparedProblem<T> {
         timeit! {"equilibration"; {
             data.equilibrate(&cones,&settings);
             if let Some(operator) = sampled {
-                data.install_sampled(operator, cones.thread_pool().as_deref());
+                let skip_remat = DefaultKKTSystem::uses_condensed(&data, &cones, &settings)
+                    && operator.covers_all_psd(&data.cones);
+                data.install_sampled(operator, cones.thread_pool().as_deref(), skip_remat);
             }
         }}
         crate::receipt::memory_mark("equilibrated");
@@ -251,7 +232,6 @@ impl<T: FloatT> PreparedProblem<T> {
             settings,
             solution,
             timers,
-            cost_input_fingerprint: input_fingerprint,
         })
     }
 }
@@ -285,14 +265,12 @@ impl<T: FloatT> DefaultSolver<T> {
     }
 
     pub(crate) fn from_prepared(prepared: PreparedProblem<T>) -> Result<Self, SolverError> {
-        let _receipt_scope = crate::receipt::Scope::setup();
         let PreparedProblem {
             data,
             mut cones,
             settings,
             solution,
             mut timers,
-            cost_input_fingerprint: _,
         } = prepared;
         let mut data = data;
         timers.start_setup();
@@ -332,10 +310,7 @@ impl<T: FloatT> DefaultSolver<T> {
             callbacks: SolverCallbacks::default(),
             start_tau: None,
             chase_sides: None,
-            original_progress: (None, 0),
             prescaled: None,
-            best: None,
-            phantom: std::marker::PhantomData,
         };
         timers.stop_setup();
         output.timers.replace(timers);
@@ -359,13 +334,16 @@ fn check_dimensions<T: FloatT>(
             SupportedConeT::ZeroConeT(n)
             | SupportedConeT::NonnegativeConeT(n)
             | SupportedConeT::SecondOrderConeT(n) => *n,
+            #[cfg(feature = "extra-cones")]
             SupportedConeT::ExponentialConeT() => 3,
+            #[cfg(feature = "extra-cones")]
             SupportedConeT::PowerConeT(alpha) => {
                 if !(*alpha > T::zero() && *alpha < T::one()) {
                     return Err(invalid());
                 }
                 3
             }
+            #[cfg(feature = "extra-cones")]
             SupportedConeT::GenPowerConeT(alpha, dim2) => {
                 // Match the constructor's strict sum tolerance before setup.
                 if !alpha.iter().all(|a| *a > T::zero())
@@ -375,6 +353,14 @@ fn check_dimensions<T: FloatT>(
                     return Err(invalid());
                 }
                 alpha.len().checked_add(*dim2).ok_or_else(invalid)?
+            }
+            #[cfg(not(feature = "extra-cones"))]
+            SupportedConeT::ExponentialConeT()
+            | SupportedConeT::PowerConeT(_)
+            | SupportedConeT::GenPowerConeT(_, _) => {
+                return Err(SolverError::BadInputData(
+                    "exponential/power cones require the extra-cones feature",
+                ));
             }
             SupportedConeT::PSDTriangleConeT(n) => n
                 .checked_add(1)

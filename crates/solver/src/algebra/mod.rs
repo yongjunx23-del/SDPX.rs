@@ -27,7 +27,7 @@ pub(crate) use matrix_types::*;
 pub(crate) use scalarmath::*;
 pub(crate) use utils::*;
 pub(crate) use vecmath::add_assign;
-pub(crate) use vecmath::{ScaledNorm, VectorPoolGuard};
+pub(crate) use vecmath::{fast_fma, ScaledNorm, VectorPoolGuard};
 
 // matrix implementations
 mod csc;
@@ -35,15 +35,20 @@ pub use csc::*;
 
 mod dense;
 pub(crate) use dense::*;
-// sparse vectors implementations (for chordal decomp only)
-mod sparsevector;
-pub(crate) use sparsevector::*;
 
 //configure tests of internals
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod scratch;
 pub(crate) mod sparse_parallel;
-// Public only so path-included provider tests can resolve it.
+
+/// Internal dense BLAS/LAPACK provider traits re-exported solely for
+/// integration tests (avoids duplicating `mpfr/` + `rns_blas/` via `#[path]`).
 #[doc(hidden)]
-pub mod scratch;
+pub mod __provider {
+    pub use super::dense::{
+        XgemmScalar, XgesvdScalar, XpotrfScalar, XsyevrScalar, XsymvScalar, Xsyr2kScalar,
+        XsyrkScalar,
+    };
+}

@@ -173,36 +173,9 @@ where
         self.sym(MatrixTriangle::Triu)
     }
     /// symmetric view (assume lower triangle source)
+    #[cfg(test)]
     pub fn sym_lo(&self) -> Symmetric<'_, Self> {
         self.sym(MatrixTriangle::Tril)
-    }
-
-    /// self.subsagn(rows,cols,B) sets self[rows,cols] = B
-    pub(crate) fn subsasgn<'a, RI, CI, MAT>(&mut self, rows: RI, cols: CI, source: &MAT)
-    where
-        RI: IntoIterator<Item = &'a usize> + Copy,
-        CI: IntoIterator<Item = &'a usize>,
-        MAT: DenseMatrix<T, Output = T>,
-    {
-        for (j, &col) in cols.into_iter().enumerate() {
-            for (i, &row) in rows.into_iter().enumerate() {
-                self[(row, col)] = source[(i, j)];
-            }
-        }
-    }
-
-    /// self.subsref(B,rows,cols) sets self = B[rows,cols]
-    pub(crate) fn subsref<'a, RI, CI, MAT>(&mut self, source: &MAT, rows: RI, cols: CI)
-    where
-        RI: IntoIterator<Item = &'a usize> + Copy,
-        CI: IntoIterator<Item = &'a usize>,
-        MAT: DenseMatrix<T, Output = T>,
-    {
-        for (j, &col) in cols.into_iter().enumerate() {
-            for (i, &row) in rows.into_iter().enumerate() {
-                self[(i, j)] = source[(row, col)];
-            }
-        }
     }
 }
 
@@ -278,53 +251,4 @@ fn test_matrix_from_slice_of_arrays() {
 
     assert_eq!(A, B);
     assert_eq!(A, C);
-}
-
-#[test]
-fn test_matrix_subsref() {
-    let A = Matrix::from(&[
-        [1., 4., 7.], //
-        [2., 5., 8.], //
-        [3., 6., 9.],
-    ]);
-
-    let Aperm = Matrix::from(&[
-        [8., 5., 2.], //
-        [7., 4., 1.],
-        [9., 6., 3.],
-    ]);
-
-    let Ared = Matrix::from(&[
-        [8., 2.], //
-        [9., 3.],
-    ]);
-
-    let Ared2 = Matrix::from(&[
-        [6., 4.], //
-        [9., 7.],
-    ]);
-
-    let Aexpanded = Matrix::from(&[
-        [8., 0., 2.], //
-        [0., 0., 0.], //
-        [9., 0., 3.],
-    ]);
-
-    let mut B = Matrix::zeros((3, 3));
-    let rows: Vec<usize> = vec![1, 0, 2];
-    let cols: Vec<usize> = vec![2, 1, 0];
-    B.subsref(&A, &rows, &cols);
-
-    assert_eq!(B, Aperm);
-
-    let mut C = Matrix::zeros((2, 2));
-    let rows: Vec<usize> = vec![1, 2];
-    let cols: Vec<usize> = vec![2, 0];
-    C.subsref(&A.t(), &rows, &cols);
-
-    assert_eq!(C, Ared2);
-
-    let mut D = Matrix::zeros((3, 3));
-    D.subsasgn(&[0, 2], &[0, 2], &Ared);
-    assert_eq!(D, Aexpanded);
 }

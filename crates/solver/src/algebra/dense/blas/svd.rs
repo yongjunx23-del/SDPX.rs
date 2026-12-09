@@ -2,11 +2,9 @@
 
 use crate::algebra::*;
 use core::cmp::min;
-use std::iter::zip;
 
 pub(crate) struct SVDBlasWorkVectors<T> {
     pub work: Vec<T>,
-    pub iwork: Vec<i32>,
 }
 
 impl<T: FloatT> Default for SVDBlasWorkVectors<T> {
@@ -15,8 +13,7 @@ impl<T: FloatT> Default for SVDBlasWorkVectors<T> {
         // requiring work size is written into the
         // first element
         let work = vec![T::one()];
-        let iwork = vec![1];
-        Self { work, iwork }
+        Self { work }
     }
 }
 
@@ -38,30 +35,15 @@ impl<T> SVDEngine<T>
 where
     T: FloatT,
 {
-    pub fn new(size: (usize, usize)) -> Self {
-        Self::with_left_vectors(size, true)
-    }
-
     /// Reserve only the requested right vectors. A later full factorization
     /// allocates its left vectors on demand.
     pub(crate) fn new_right(size: (usize, usize)) -> Self {
-        Self::with_left_vectors(size, false)
-    }
-
-    fn with_left_vectors(size: (usize, usize), left: bool) -> Self {
         let (m, n) = size;
         let s = vec![T::zero(); min(m, n)];
-        let U = Matrix::<T>::zeros((m, if left { min(m, n) } else { 0 }));
+        let U = Matrix::<T>::zeros((m, 0));
         let Vt = Matrix::<T>::zeros((min(m, n), n));
         let blas = None;
         Self { s, U, Vt, blas }
-    }
-
-    pub fn resize(&mut self, size: (usize, usize)) {
-        let (m, n) = size;
-        self.s.resize(min(m, n), T::zero());
-        self.U.resize((m, min(m, n)));
-        self.Vt.resize((min(m, n), n));
     }
 
     fn checkdim_factor<S>(
@@ -79,41 +61,16 @@ where
             Ok(())
         }
     }
-
-    fn checkdim_solve<S>(
-        &mut self,
-        B: &mut DenseStorageMatrix<S, T>,
-    ) -> Result<(), DenseFactorizationError>
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        // get the dimensions for the SVD factors
-        let m = self.U.nrows();
-        let n = self.Vt.ncols();
-
-        // this function only implemented for square matrices
-        // because otherwise writing the solution in place
-        // does not make sense.   This is not a good general
-        // implementation, but is only needed at present for a
-        // rank-deficient, symmetric square solves in PSD
-        // completion
-        if m != n {
-            return Err(DenseFactorizationError::IncompatibleDimension);
-        }
-
-        // the number of columns in B
-        if B.nrows() != m {
-            return Err(DenseFactorizationError::IncompatibleDimension);
-        }
-        Ok(())
-    }
 }
 
-impl<T> FactorSVD<T> for SVDEngine<T>
+impl<T> SVDEngine<T>
 where
     T: FloatT,
 {
-    fn factor<S>(&mut self, A: &mut DenseStorageMatrix<S, T>) -> Result<(), DenseFactorizationError>
+    pub(crate) fn factor<S>(
+        &mut self,
+        A: &mut DenseStorageMatrix<S, T>,
+    ) -> Result<(), DenseFactorizationError>
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
@@ -121,38 +78,13 @@ where
         self.U.resize((A.nrows(), min(A.nrows(), A.ncols())));
 
         // all special cases are square
-        if A.is_square() {
-            match A.nrows() {
-                1 => self.factor1(A),
-                2 => self.factor2(A),
-                3 => self.factor3(A),
-                _ => self.factorblas(A),
-            }
+        if A.is_square() && A.nrows() == 1 {
+            self.factor1(A)
+        } else if A.is_square() && A.nrows() == 2 {
+            self.factor2(A, true)
         } else {
-            // non-square matrices
             self.factorblas(A)
         }
-    }
-
-    fn solve<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        // just unwrap here.   The only way
-        // to fail is to have a non-square matrix,
-        // which is not of interest in the crate
-        // and should panic if encountered.
-        self.checkdim_solve(B).unwrap();
-
-        // always use blas to solve, regardless of
-        // dimension.  SVD solve does not happen over cones,
-        // and is only I used (I think) during chordal
-        // decomposition.   Could come back to this for
-        // custom implementation if there is a bottleneck.
-        // NB: note this means we always carry the blas
-        // workspace, even at low dimensions.
-
-        self.solveblas(B);
     }
 }
 
@@ -178,62 +110,213 @@ where
         };
         Ok(())
     }
-}
 
-// implementation for 2x2 matrices
-
-impl<T> SVDEngine<T>
-where
-    T: FloatT,
-{
+    /// Exact closed-form 2×2 SVD (left Givens QR to upper-triangular `B`
+    /// followed by Demmel–Kahan `DLASV2`-style sign-separated orthogonal SVD).
+    /// Preserves full working precision for both `f64` and `MpFloat<N>`
+    /// without forming `AᵀA`.
     fn factor2<S>(
         &mut self,
         A: &mut DenseStorageMatrix<S, T>,
+        compute_u: bool,
     ) -> Result<(), DenseFactorizationError>
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
-        let mut As = DenseMatrix2::<T>::from(A);
-        let mut Vs = DenseMatrix2::<T>::zeros();
-        let mut Us = DenseMatrix2::<T>::zeros();
-
-        let s = As.svd(&mut Us, &mut Vs);
-        self.s.copy_from_slice(&s);
-        self.U.data.copy_from(&Us.data);
-
-        // Vt is stored in transposed form
-        Vs.transpose_in_place();
-        self.Vt.copy_from_slice(&Vs.data);
+        let Some((sigma0, sigma1, [vb00, vb10, vb01, vb11], [u00, u10, u01, u11])) =
+            svd_2x2(A[(0, 0)], A[(1, 0)], A[(0, 1)], A[(1, 1)], compute_u)
+        else {
+            return Err(DenseFactorizationError::SVD(1));
+        };
+        self.s[0] = sigma0;
+        self.s[1] = sigma1;
+        // Vt = V_B^T
+        self.Vt[(0, 0)] = vb00;
+        self.Vt[(0, 1)] = vb10;
+        self.Vt[(1, 0)] = vb01;
+        self.Vt[(1, 1)] = vb11;
+        if compute_u {
+            self.U[(0, 0)] = u00;
+            self.U[(1, 0)] = u10;
+            self.U[(0, 1)] = u01;
+            self.U[(1, 1)] = u11;
+        }
         Ok(())
     }
 }
 
-// implementation for 3x3 matrices
-
-impl<T> SVDEngine<T>
-where
-    T: FloatT,
-{
-    fn factor3<S>(
-        &mut self,
-        A: &mut DenseStorageMatrix<S, T>,
-    ) -> Result<(), DenseFactorizationError>
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        let mut As = DenseMatrix3::<T>::from(A);
-        let mut Vs = DenseMatrix3::<T>::zeros();
-        let mut Us = DenseMatrix3::<T>::zeros();
-
-        let s = As.svd(&mut Us, &mut Vs);
-        self.s.copy_from_slice(&s);
-        self.U.data.copy_from(&Us.data);
-
-        // Vt is stored in transposed form
-        Vs.transpose_in_place();
-        self.Vt.copy_from_slice(&Vs.data);
-        Ok(())
+/// Exact closed-form 2×2 SVD of `A = [[a00, a01], [a10, a11]]` (left Givens QR
+/// followed by Demmel–Kahan `DLASV2`-style sign-separated orthogonal SVD).
+/// Returns `(sigma0, sigma1, [v00, v10, v01, v11], [u00, u10, u01, u11])`
+/// where `sigma0 >= sigma1 >= 0` and `V = [[v00, v01], [v10, v11]]`.
+/// When `compute_u` is false, the `U` entries are zeros.
+pub(crate) fn svd_2x2<T: FloatT>(
+    a00: T,
+    a10: T,
+    a01: T,
+    a11: T,
+    compute_u: bool,
+) -> Option<(T, T, [T; 4], [T; 4])> {
+    if !a00.is_finite() || !a10.is_finite() || !a01.is_finite() || !a11.is_finite() {
+        return None;
     }
+
+    let hypot2 = |x: T, y: T| -> T {
+        let ax = x.abs();
+        let ay = y.abs();
+        let (hi, lo) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+        if hi == T::zero() {
+            T::zero()
+        } else if !hi.is_finite() {
+            hi
+        } else {
+            let r = lo / hi;
+            hi * r.mul_add(r, T::one()).sqrt()
+        }
+    };
+
+    // Step 1: Left Givens rotation Q1^T * A = [[f, g], [0, h]],
+    // where Q1 = [[c1, -s1], [s1, c1]].
+    let (c1, s1, mut f, g, mut h) = if a10 == T::zero() {
+        (T::one(), T::zero(), a00, a01, a11)
+    } else {
+        let r = hypot2(a00, a10);
+        let c1 = a00 / r;
+        let s1 = a10 / r;
+        let (g, h) = if T::precision_bits() > 64 {
+            (
+                T::dot_slices(&[c1, s1], &[a01, a11]),
+                T::dot_slices(&[-s1, c1], &[a01, a11]),
+            )
+        } else {
+            let g = c1.mul_add(a01, s1 * a11);
+            let h = (-s1).mul_add(a01, c1 * a11);
+            (g, h)
+        };
+        (c1, s1, r, g, h)
+    };
+
+    // Step 2: Ensure |f| >= |h| by transposing + row/col swap (B' = P B^T P).
+    let swapped = h.abs() > f.abs();
+    if swapped {
+        std::mem::swap(&mut f, &mut h);
+    }
+
+    let fa = f.abs();
+    let ga = g.abs();
+    let ha = h.abs();
+    let scale_max = fa.max(ga);
+
+    let (sigma0, sigma1, cl, sl, cr, sr) = if scale_max == T::zero() {
+        (
+            T::zero(),
+            T::zero(),
+            T::one(),
+            T::zero(),
+            T::one(),
+            T::zero(),
+        )
+    } else if ga == T::zero() {
+        (fa, ha, T::one(), T::zero(), T::one(), T::zero())
+    } else {
+        // Normalize into [0, 1] so squares and products never overflow.
+        let fn_ = fa / scale_max;
+        let gn_ = ga / scale_max;
+        let hn_ = ha / scale_max;
+        let half: T = (0.5).as_T();
+        let s_sum = hypot2(fn_ + hn_, gn_);
+        let s_diff = hypot2(fn_ - hn_, gn_);
+        let s0_n = (s_sum + s_diff) * half;
+        let sigma0 = s0_n * scale_max;
+        let sigma1 = if ha == T::zero() {
+            T::zero()
+        } else {
+            (fa / sigma0) * ha
+        };
+
+        // Right singular angle phi in [0, pi/2] from
+        // cot(2*phi) = ((fn - hn)*(fn + hn) - gn^2) / (2 * fn * gn).
+        let dm = fn_ - hn_;
+        let sm = fn_ + hn_;
+        let a_tau = if T::precision_bits() > 64 {
+            T::dot_slices(&[dm, -gn_], &[sm, gn_])
+        } else {
+            let w = gn_ * gn_;
+            let e = gn_.mul_add(gn_, -w);
+            dm.mul_add(sm, -w) - e
+        };
+        let b_tau = (fn_ + fn_) * gn_;
+        let h_tau = hypot2(a_tau, b_tau);
+        let (cr, sr) = if h_tau == T::zero() {
+            (T::one(), T::zero())
+        } else if a_tau >= T::zero() {
+            let t = b_tau / (a_tau + h_tau);
+            let cr = T::one() / hypot2(T::one(), t);
+            (cr, t * cr)
+        } else {
+            let u = b_tau / (h_tau - a_tau);
+            let sr = T::one() / hypot2(T::one(), u);
+            (u * sr, sr)
+        };
+
+        // Left singular vector u0 = B_+ * v0 / ||B_+ * v0|| (all terms >= 0).
+        let u00 = fn_.mul_add(cr, gn_ * sr);
+        let u10 = hn_ * sr;
+        let ru = hypot2(u00, u10);
+        let (cl, sl) = if ru == T::zero() {
+            (T::one(), T::zero())
+        } else {
+            (u00 / ru, u10 / ru)
+        };
+        (sigma0, sigma1, cl, sl, cr, sr)
+    };
+
+    // Re-apply sign factors: B' = diag(sf, sh) * B_+ * diag(1, sg).
+    let sf = if f < T::zero() { -T::one() } else { T::one() };
+    let sgn_g = if g < T::zero() { -T::one() } else { T::one() };
+    let sgn_h = if h < T::zero() { -T::one() } else { T::one() };
+    let sg = sf * sgn_g;
+    let sh = sgn_h * sg;
+
+    // U' = diag(sf, sh) * [[cl, -sl], [sl, cl]]
+    let u00 = sf * cl;
+    let u01 = -sf * sl;
+    let u10 = sh * sl;
+    let u11 = sh * cl;
+    // V' = diag(1, sg) * [[cr, -sr], [sr, cr]]
+    let v00 = cr;
+    let v01 = -sr;
+    let v10 = sg * sr;
+    let v11 = sg * cr;
+
+    // Undo swap: if swapped, U_B = P V' and V_B = P U'.
+    let (ub00, ub01, ub10, ub11, vb00, vb01, vb10, vb11) = if swapped {
+        (v10, v11, v00, v01, u10, u11, u00, u01)
+    } else {
+        (u00, u01, u10, u11, v00, v01, v10, v11)
+    };
+
+    let u_out = if compute_u {
+        // U = Q1 * U_B where Q1 = [[c1, -s1], [s1, c1]].
+        if T::precision_bits() > 64 {
+            [
+                T::dot_slices(&[c1, -s1], &[ub00, ub10]),
+                T::dot_slices(&[s1, c1], &[ub00, ub10]),
+                T::dot_slices(&[c1, -s1], &[ub01, ub11]),
+                T::dot_slices(&[s1, c1], &[ub01, ub11]),
+            ]
+        } else {
+            [
+                c1.mul_add(ub00, -s1 * ub10),
+                s1.mul_add(ub00, c1 * ub10),
+                c1.mul_add(ub01, -s1 * ub11),
+                s1.mul_add(ub01, c1 * ub11),
+            ]
+        }
+    } else {
+        [T::zero(); 4]
+    };
+    Some((sigma0, sigma1, [vb00, vb10, vb01, vb11], u_out))
 }
 
 // implementation for arbitrary size (square) matrices
@@ -255,12 +338,114 @@ where
         S: AsMut<[T]> + AsRef<[T]>,
     {
         self.checkdim_factor(A)?;
-        if A.is_square() && A.nrows() <= 3 {
-            return self.factor(A);
+        if A.is_square() {
+            match A.nrows() {
+                1 => return self.factor(A),
+                2 => return self.factor2(A, false),
+                3 => return self.factor(A),
+                _ => {}
+            }
         }
         let m: i32 = self.U.nrows().try_into().unwrap();
         let n: i32 = self.Vt.ncols().try_into().unwrap();
         let ldvt = min(m, n);
+        // Binary64 divide-and-conquer SVD (`dgesdd` with JOBZ='O', overwriting
+        // `A` with U and writing `Vt` in place) is 3-8x faster than `dgesvd`
+        // for order >= 48; falls back to `dgesvd` if `dgesdd` fails to converge.
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() && m == n && m >= 48 {
+            let ok = crate::algebra::scratch::with_scratch(
+                |(a_bak, iwork): &mut (Vec<f64>, Vec<i32>)| {
+                    let a_slice = A.data_mut();
+                    let a_f64 = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            a_slice.as_mut_ptr().cast::<f64>(),
+                            a_slice.len(),
+                        )
+                    };
+                    let s_f64 = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.s.as_mut_ptr().cast::<f64>(),
+                            self.s.len(),
+                        )
+                    };
+                    let vt_slice = self.Vt.data_mut();
+                    let vt_f64 = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            vt_slice.as_mut_ptr().cast::<f64>(),
+                            vt_slice.len(),
+                        )
+                    };
+                    a_bak.clear();
+                    a_bak.extend_from_slice(a_f64);
+                    iwork.resize(8 * (n as usize), 0);
+                    let mut dummy_u = [0.0f64; 1];
+                    let mut qwork = [0.0f64; 1];
+                    let mut info = 0i32;
+                    unsafe {
+                        lapack::dgesdd(
+                            b'O',
+                            m,
+                            n,
+                            a_f64,
+                            m,
+                            s_f64,
+                            &mut dummy_u,
+                            1,
+                            vt_f64,
+                            ldvt,
+                            &mut qwork,
+                            -1,
+                            iwork,
+                            &mut info,
+                        );
+                    }
+                    if info == 0 {
+                        let lwork = (qwork[0] as usize).max(1);
+                        if let Ok(lwork_i32) = i32::try_from(lwork) {
+                            if lwork > work.len() {
+                                work.reserve_exact(lwork - work.len());
+                            }
+                            work.resize(lwork, T::zero());
+                            let work_f64 = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    work.as_mut_ptr().cast::<f64>(),
+                                    lwork,
+                                )
+                            };
+                            unsafe {
+                                lapack::dgesdd(
+                                    b'O',
+                                    m,
+                                    n,
+                                    a_f64,
+                                    m,
+                                    s_f64,
+                                    &mut dummy_u,
+                                    1,
+                                    vt_f64,
+                                    ldvt,
+                                    work_f64,
+                                    lwork_i32,
+                                    iwork,
+                                    &mut info,
+                                );
+                            }
+                        } else {
+                            info = -1;
+                        }
+                    }
+                    if info == 0 {
+                        true
+                    } else {
+                        a_f64.copy_from_slice(a_bak);
+                        false
+                    }
+                },
+            );
+            if ok {
+                return Ok(());
+            }
+        }
         let (a, s, u, vt) = (
             A.data_mut(),
             &mut self.s,
@@ -294,7 +479,7 @@ where
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
-        // standard BLAS ?gesdd and/or ?gesvd arguments for economy size SVD.
+        // standard BLAS ?gesvd arguments for economy size SVD.
 
         let m = self.U.nrows();
         let n = self.Vt.ncols();
@@ -314,14 +499,11 @@ where
         let ldvt = min(m, n); // leading dim of Vt
         let work = &mut blaswork.work;
         let mut lwork = -1_i32; // -1 => config to request required work size
-        let iwork = &mut blaswork.iwork;
         let info = &mut 0_i32; // output info
 
         for i in 0..2 {
-            // iwork must hold 8*min(m,n) elements for the gesdd call.
-            iwork.resize(8 * min(m, n) as usize, 0);
-            T::xgesdd(
-                job, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork, info,
+            T::xgesvd(
+                job, job, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, info,
             );
             if *info != 0 {
                 return Err(DenseFactorizationError::SVD(*info));
@@ -334,54 +516,6 @@ where
             }
         }
         Ok(())
-    }
-
-    fn solveblas<S>(&mut self, B: &mut DenseStorageMatrix<S, T>)
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        // get the dimensions for the SVD factors
-        let m = self.U.nrows();
-        let n = self.Vt.ncols();
-        let k = min(m, n); //number of singular values
-
-        // the number of columns in B
-        let nrhs = B.ncols();
-
-        // compute a tolerance for the singular values
-        // to be considered invertible
-        let tol = T::epsilon() * self.s[0].abs() * T::from_usize(k).unwrap();
-
-        // unwrap or populate on the first call
-        let blaswork = self.blas.get_or_insert_with(SVDBlasWorkVectors::default);
-
-        // will compute B <- Vt * (Σ^-1 * (U^T * B))
-        // we need a workspace that is at least nrhs * k
-        // to hold the product C = U^T * B.  Will also
-        // allocate additional space to hold the inverted
-        // singular values
-        blaswork.work.resize(k + k * nrhs, T::zero());
-        let (sinv, workC) = blaswork.work.split_at_mut(k);
-
-        // C <- U^T * B
-        let mut C = BorrowedMatrixMut::from_slice_mut(workC, k, nrhs);
-        C.mul(&self.U.t(), B, T::one(), T::zero());
-
-        // C <- Σ^-1 * C
-        zip(sinv.iter_mut(), self.s.iter()).for_each(|(sinv, s)| {
-            if s.abs() > tol {
-                *sinv = T::recip(s.abs());
-            } else {
-                *sinv = T::zero();
-            }
-        });
-
-        for col in 0..nrhs {
-            C.col_slice_mut(col).hadamard(sinv);
-        }
-
-        // B <- V * C
-        B.mul(&self.Vt.t(), &C, T::one(), T::zero());
     }
 }
 
@@ -456,43 +590,6 @@ mod test {
         (A, X, B)
     }
 
-    fn run_svd_solve_test<T>(A: &Matrix<T>, X: &Matrix<T>, B: &Matrix<T>, tolfn: fn(T) -> T)
-    where
-        T: FloatT,
-    {
-        use crate::algebra::VectorMath;
-
-        // A and B are modified inplace during factor/solve
-        let mut thisA = A.clone();
-        let mut thisB = B.clone();
-
-        let mut eng = SVDEngine::<T>::new(thisA.size());
-
-        assert!(eng.factor(&mut thisA).is_ok());
-        eng.solve(&mut thisB);
-
-        assert!(thisB.data().norm_inf_diff(X.data()) < tolfn(1e-10.as_T()));
-    }
-
-    macro_rules! generate_test_svd_solve {
-        ($fxx:ty, $test_name:ident, $tolfn:ident) => {
-            #[test]
-            fn $test_name() {
-                let (mut A, mut X, mut B) = test_solve_data_2x2::<$fxx>();
-                run_svd_solve_test(&mut A, &mut X, &mut B, |x| x.$tolfn());
-
-                let (mut A, mut X, mut B) = test_solve_data_3x3::<$fxx>();
-                run_svd_solve_test(&mut A, &mut X, &mut B, |x| x.$tolfn());
-
-                let (mut A, mut X, mut B) = test_solve_data_4x4::<$fxx>();
-                run_svd_solve_test(&mut A, &mut X, &mut B, |x| x.$tolfn());
-            }
-        };
-    }
-
-    generate_test_svd_solve!(f32, test_svd_solve_f32, sqrt);
-    generate_test_svd_solve!(f64, test_svd_solve_f64, abs);
-
     fn test_factor_data_2x2<T: FloatT>() -> Matrix<T> {
         let (A, _, _) = test_solve_data_2x2::<T>();
         A
@@ -533,11 +630,11 @@ mod test {
     where
         T: FloatT,
     {
-        use crate::algebra::{DenseMatrix, MultiplyGEMM, VectorMath};
+        use crate::algebra::{DenseMatrix, VectorMath};
 
         let Acopy = A.clone(); //A is corrupted after factorization
 
-        let mut eng = SVDEngine::<T>::new(A.size());
+        let mut eng = SVDEngine::<T>::new_right(A.size());
 
         assert!(eng.factor(A).is_ok());
 
@@ -583,6 +680,90 @@ mod test {
         };
     }
 
-    generate_test_svd_factor!(f32, test_svd_factor_f32, sqrt);
     generate_test_svd_factor!(f64, test_svd_factor_f64, abs);
+
+    fn check_svd2_precision<T: FloatT>() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f64) * (1.0 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let one = T::one();
+        let tiny = T::from_f64(1e-28)
+            .unwrap()
+            .max(T::epsilon() * T::from_f64(16.0).unwrap());
+        let mut cases = vec![
+            [[one, one], [T::zero(), tiny]],
+            [[one, tiny], [T::zero(), one]],
+            [[tiny, one], [T::zero(), one]],
+            [[one, one], [one, one + tiny]],
+            [[one, -one], [-one, one - tiny]],
+            [[T::zero(), one], [-one, T::zero()]],
+            [[T::zero(), T::zero()], [T::zero(), T::zero()]],
+            [[one, T::zero()], [T::zero(), -tiny]],
+            [[-tiny, one], [one, one]],
+            [
+                [T::from_f64(1e150).unwrap(), T::from_f64(1e150).unwrap()],
+                [T::zero(), T::from_f64(1e-150).unwrap()],
+            ],
+        ];
+        for _ in 0..64 {
+            cases.push([
+                [T::from_f64(next()).unwrap(), T::from_f64(next()).unwrap()],
+                [T::from_f64(next()).unwrap(), T::from_f64(next()).unwrap()],
+            ]);
+        }
+        let tol = T::epsilon() * T::from_f64(64.0).unwrap();
+        for mat in cases {
+            let orig = Matrix::<T>::from(&mat);
+            let mut a = orig.clone();
+            let mut eng = SVDEngine::<T>::new_right((2, 2));
+            eng.factor(&mut a).unwrap();
+            assert!(eng.s[0] >= eng.s[1] && eng.s[1] >= T::zero());
+            // Orthogonality of U and Vt.
+            let mut utu = Matrix::<T>::zeros((2, 2));
+            utu.mul(&eng.U.t(), &eng.U, T::one(), T::zero());
+            let mut vtv = Matrix::<T>::zeros((2, 2));
+            vtv.mul(&eng.Vt, &eng.Vt.t(), T::one(), T::zero());
+            let eye = Matrix::<T>::identity(2);
+            assert!(
+                utu.data().norm_inf_diff(eye.data()) <= tol,
+                "U not orthogonal"
+            );
+            assert!(
+                vtv.data().norm_inf_diff(eye.data()) <= tol,
+                "Vt not orthogonal"
+            );
+            // Reconstruction U * diag(s) * Vt == orig.
+            let mut us = eng.U.clone();
+            for c in 0..2 {
+                for r in 0..2 {
+                    us[(r, c)] *= eng.s[c];
+                }
+            }
+            let mut rec = Matrix::<T>::zeros((2, 2));
+            rec.mul(&us, &eng.Vt, T::one(), T::zero());
+            let scale = orig.data().norm_inf().max(T::one());
+            assert!(
+                rec.data().norm_inf_diff(orig.data()) <= tol * scale,
+                "SVD2 reconstruction err={}, scale={scale}",
+                rec.data().norm_inf_diff(orig.data())
+            );
+            // factor_right agrees with factor on s and Vt.
+            let mut a2 = orig.clone();
+            let mut eng2 = SVDEngine::<T>::new_right((2, 2));
+            eng2.factor_right(&mut a2, &mut Vec::new()).unwrap();
+            assert_eq!(eng2.s, eng.s);
+            assert_eq!(eng2.Vt.data(), eng.Vt.data());
+        }
+    }
+
+    #[test]
+    fn test_svd2_precision_all_types() {
+        check_svd2_precision::<f64>();
+        check_svd2_precision::<sdpx_arithmetic::Bits128>();
+        check_svd2_precision::<sdpx_arithmetic::Bits256>();
+    }
 }

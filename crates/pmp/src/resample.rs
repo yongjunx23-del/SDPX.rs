@@ -67,6 +67,9 @@ fn fit<W: Scalar + FromStr>(points: &[String], scalings: &[String]) -> Result<Op
     // A pole within rounding of 0 is the unitarity-bound pole at 0; the
     // poles must reproduce every given scaling.
     let constant = dd[m].recip();
+    if !(constant > W::zero()) || !constant.is_finite() {
+        return Ok(None);
+    }
     let zero = decimal::<W>("1e-30")?;
     let tolerance = decimal::<W>("1e-60")?;
     let reproduces = |poles: &[W]| {

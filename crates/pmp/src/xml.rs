@@ -42,7 +42,12 @@ impl<R: BufRead> Xml<R> {
                     ));
                 }
                 Event::End(_) => return Ok(Token::Close),
-                Event::Text(text) => return Ok(Token::Text(text.unescape()?.into_owned())),
+                Event::Text(text) => {
+                    if text.as_ref().iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    return Ok(Token::Text(text.unescape()?.into_owned()));
+                }
                 Event::CData(text) => return Ok(Token::Text(text.decode()?.into_owned())),
                 Event::Decl(_) => {
                     require(!self.started && !self.declared, "misplaced XML declaration")?;

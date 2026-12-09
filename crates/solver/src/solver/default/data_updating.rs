@@ -5,7 +5,7 @@ use core::iter::{zip, Zip};
 use core::slice::Iter;
 use thiserror::Error;
 
-/// Error type returned by user data update utilities, e.g. [`check_format`](crate::algebra::CscMatrix::check_format) utility.
+/// Error type returned by user data update utilities.
 #[derive(Error, Debug)]
 pub enum DataUpdateError {
     #[error("Data updates are not allowed when presolver is active")]
@@ -14,36 +14,14 @@ pub enum DataUpdateError {
     #[error("Data updates are not allowed if structural zeros have been dropped")]
     /// Data updates are not allowed if structural zeros have been dropped
     DroppedStructuralZeros,
-    #[error("Data updates are not allowed when chordal decomposition is active")]
-    /// Data updates are not allowed when chordal decomposition is active
-    ChordalDecompositionIsActive,
     #[error("Data formatting error")]
-    /// Data formatting error.   See [`SparseFormatError`]
+    /// Data formatting error. See [`SparseFormatError`]
     BadFormat(#[from] SparseFormatError),
-    #[error("Update sampled factors by preparing a new sampled problem")]
-    /// A factor-defined constraint matrix requires preparing new sampled input.
-    SampledMatrixUpdate,
 }
 
-/// Trait for updating problem data matrices (`P` and `A`) from various data types
-pub trait MatrixProblemDataUpdate<T: FloatT> {
-    /// Whether this value is the documented empty update operation.
-    fn is_empty_update(&self) -> bool {
-        false
-    }
-    /// Update matrix entries using associated left/right conditioners and scaling terms
-    fn update_matrix(
-        &self,
-        M: &mut CscMatrix<T>,
-        lscale: &[T],
-        rscale: &[T],
-        cscale: Option<T>,
-    ) -> Result<(), SparseFormatError>;
-}
-
-/// Trait for updating problem data vectors (`q`` and `b`) from various data types
+/// Trait for updating problem data vectors (`q` and `b`) from various data types.
 pub trait VectorProblemDataUpdate<T: FloatT> {
-    /// Update vector entries using associated elementwise and overall scaling terms
+    /// Update vector entries using associated elementwise and overall scaling terms.
     fn update_vector(
         &self,
         v: &mut [T],
@@ -56,109 +34,8 @@ impl<T> DefaultSolver<T>
 where
     T: FloatT,
 {
-    // rustdoc fails to resolve links to `update_P`, `update_q`, `update_A`, `update_b` below
-
-    /// Overwrites internal problem data structures in a solver object with new data, avoiding new memory allocations.
-    /// See `update_P`, `update_q`, `update_A`, `update_b` for allowable inputs.
-    ///
-    /// <div class="warning">
-    ///
-    /// data updating functions will return an error when either presolving or chordal
-    /// decomposition have modfied the original problem structure.  In order to guarantee
-    /// that data updates will be accepted regardless of the original problem data, set
-    /// `presolve_enable = false`, `chordal_decomposition_enable = false` and
-    /// `input_sparse_dropzeros = false` in the solver settings.
-    /// See also `is_data_update_allowed()`.
-    ///
-    /// </div>
-    pub fn update_data<
-        DataP: MatrixProblemDataUpdate<T>,
-        Dataq: VectorProblemDataUpdate<T>,
-        DataA: MatrixProblemDataUpdate<T>,
-        Datab: VectorProblemDataUpdate<T>,
-    >(
-        &mut self,
-        P: &DataP,
-        q: &Dataq,
-        A: &DataA,
-        b: &Datab,
-    ) -> Result<(), DataUpdateError> {
-        if self.data.sampled_input && !A.is_empty_update() {
-            return Err(DataUpdateError::SampledMatrixUpdate);
-        }
-        self.update_P(P)?;
-        self.update_q(q)?;
-        self.update_A(A)?;
-        self.update_b(b)?;
-
-        Ok(())
-    }
-
-    /// Overwrites the `P` matrix data in an existing solver object.   The input `P` can be
-    ///
-    /// - a nonempty `Vec`, in which case the nonzero values of the original `P` are overwritten, preserving the sparsity pattern, or
-    ///
-    /// - a `CscMatrix`, in which case the input must match the sparsity pattern of the upper triangular part of the original `P`.
-    ///
-    /// - an iterator `zip(&index,&values)`, specifying a selective update of values.
-    ///
-    /// - an empty vector, in which case no action is taken.
-    ///
-    pub fn update_P<Data: MatrixProblemDataUpdate<T>>(
-        &mut self,
-        data: &Data,
-    ) -> Result<(), DataUpdateError> {
-        self.check_data_update_allowed()?;
-        let d = &self.data.equilibration.d;
-        let c = self.data.equilibration.c;
-        data.update_matrix(&mut self.data.P, d, d, Some(c))?;
-        // the stored original-coordinate copy takes the unscaled values
-        if let Some(o) = &mut self.data.original {
-            let one = vec![T::one(); o.P.n];
-            data.update_matrix(&mut o.P, &one, &one, None)?;
-        }
-        // overwrite KKT data
-        self.kktsystem.update_P(&self.data.P);
-        Ok(())
-    }
-
-    /// Overwrites the `A` matrix data in an existing solver object.   The input `A` can be
-    ///
-    /// - a nonempty `Vec`, in which case the nonzero values of the original `A` are overwritten, preserving the sparsity pattern, or
-    ///
-    /// - a `CscMatrix`, in which case the input must match the sparsity pattern of the original `A`.
-    ///
-    /// - an iterator `zip(&index,&values)`, specifying a selective update of values.
-    ///
-    /// - an empty vector, in which case no action is taken.
-    ///
-    pub fn update_A<Data: MatrixProblemDataUpdate<T>>(
-        &mut self,
-        data: &Data,
-    ) -> Result<(), DataUpdateError> {
-        if self.data.sampled_input {
-            return if data.is_empty_update() {
-                Ok(())
-            } else {
-                Err(DataUpdateError::SampledMatrixUpdate)
-            };
-        }
-        self.check_data_update_allowed()?;
-        let d = &self.data.equilibration.d;
-        let e = &self.data.equilibration.e;
-        data.update_matrix(&mut self.data.A, e, d, None)?;
-        if let Some(o) = &mut self.data.original {
-            let (rows, cols) = (vec![T::one(); o.A.m], vec![T::one(); o.A.n]);
-            data.update_matrix(&mut o.A, &rows, &cols, None)?;
-        }
-        self.residuals.a_panel = None;
-        // overwrite KKT data
-        self.kktsystem.update_A(&self.data.A);
-        Ok(())
-    }
-
-    /// Overwrites the `q` vector data in an existing solver object.  No action is taken if the input is empty.
-    pub fn update_q<Data: VectorProblemDataUpdate<T>>(
+    /// Overwrites the `q` vector data in an existing solver object. No action is taken if the input is empty.
+    pub fn update_q<Data: VectorProblemDataUpdate<T> + ?Sized>(
         &mut self,
         data: &Data,
     ) -> Result<(), DataUpdateError> {
@@ -166,33 +43,25 @@ where
         let d = &self.data.equilibration.d;
         let c = self.data.equilibration.c;
         data.update_vector(&mut self.data.q, d, Some(c))?;
-        if let Some(o) = &mut self.data.original {
-            let one = vec![T::one(); o.q.len()];
-            data.update_vector(&mut o.q, &one, None)?;
+        if let Some((jump_q, _)) = &mut self.data.jump {
+            let ones = vec![T::one(); jump_q.len()];
+            data.update_vector(jump_q, &ones, None)?;
         }
 
-        if let Some((q, _)) = &mut self.data.jump {
-            let one = vec![T::one(); q.len()];
-            data.update_vector(q, &one, None)?;
-        }
         // flush unscaled norm. Will be recalculated during solve
         self.data.clear_normq();
 
         Ok(())
     }
 
-    /// Overwrites the `b` vector data in an existing solver object.  No action is taken if the input is empty.
-    pub fn update_b<Data: VectorProblemDataUpdate<T>>(
+    /// Overwrites the `b` vector data in an existing solver object. No action is taken if the input is empty.
+    pub fn update_b<Data: VectorProblemDataUpdate<T> + ?Sized>(
         &mut self,
         data: &Data,
     ) -> Result<(), DataUpdateError> {
         self.check_data_update_allowed()?;
         let e = &self.data.equilibration.e;
         data.update_vector(&mut self.data.b, e, None)?;
-        if let Some(o) = &mut self.data.original {
-            let one = vec![T::one(); o.b.len()];
-            data.update_vector(&mut o.b, &one, None)?;
-        }
 
         // flush unscaled norm. Will be recalculated during solve
         self.data.clear_normb();
@@ -207,153 +76,13 @@ where
         if self.data.is_dropped_zeros() {
             return Err(DataUpdateError::DroppedStructuralZeros);
         }
-        if self.data.is_chordal_decomposed() {
-            return Err(DataUpdateError::ChordalDecompositionIsActive);
-        }
         Ok(())
     }
 
-    /// Returns `true` if problem structure has been modified by
-    /// presolving, zero dropping or chordal decomposition
+    /// Returns `true` if problem structure has not been modified by
+    /// presolving or zero dropping.
     pub fn is_data_update_allowed(&self) -> bool {
         self.check_data_update_allowed().is_ok()
-    }
-}
-
-impl<T> MatrixProblemDataUpdate<T> for CscMatrix<T>
-where
-    T: FloatT,
-{
-    fn update_matrix(
-        &self,
-        M: &mut CscMatrix<T>,
-        lscale: &[T],
-        rscale: &[T],
-        cscale: Option<T>,
-    ) -> Result<(), SparseFormatError> {
-        self.check_equal_sparsity(M)?;
-        let v = &self.nzval;
-        v.update_matrix(M, lscale, rscale, cscale)
-    }
-}
-
-impl<T> MatrixProblemDataUpdate<T> for [T]
-where
-    T: FloatT,
-{
-    fn is_empty_update(&self) -> bool {
-        self.is_empty()
-    }
-    fn update_matrix(
-        &self,
-        M: &mut CscMatrix<T>,
-        lscale: &[T],
-        rscale: &[T],
-        cscale: Option<T>,
-    ) -> Result<(), SparseFormatError> {
-        let data = self;
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        if data.len() != M.nzval.len() {
-            return Err(SparseFormatError::IncompatibleDimension);
-        }
-
-        M.nzval.copy_from_slice(data);
-
-        // reapply original equilibration
-        M.lrscale(lscale, rscale);
-        if let Some(c) = cscale {
-            M.scale(c);
-        }
-
-        Ok(())
-    }
-}
-
-impl<T: FloatT> MatrixProblemDataUpdate<T> for Vec<T> {
-    fn is_empty_update(&self) -> bool {
-        self.is_empty()
-    }
-    fn update_matrix(
-        &self,
-        M: &mut CscMatrix<T>,
-        lscale: &[T],
-        rscale: &[T],
-        cscale: Option<T>,
-    ) -> Result<(), SparseFormatError> {
-        self.as_slice().update_matrix(M, lscale, rscale, cscale)
-    }
-}
-
-impl<T: FloatT> MatrixProblemDataUpdate<T> for [T; 0] {
-    fn is_empty_update(&self) -> bool {
-        true
-    }
-    fn update_matrix(
-        &self,
-        _M: &mut CscMatrix<T>,
-        _lscale: &[T],
-        _rscale: &[T],
-        _cscale: Option<T>,
-    ) -> Result<(), SparseFormatError> {
-        Ok(())
-    }
-}
-
-// Can't write a single impl for [T], Vec<T> and [T;0] above because
-// bounding by AsRef<[T]> is not specific enough to distinguish it from
-// the zip iterator for partial updates implemented next.
-
-impl<'a, T> MatrixProblemDataUpdate<T> for Zip<Iter<'a, usize>, Iter<'a, T>>
-where
-    T: FloatT,
-{
-    fn is_empty_update(&self) -> bool {
-        self.len() == 0
-    }
-    fn update_matrix(
-        &self,
-        M: &mut CscMatrix<T>,
-        lscale: &[T],
-        rscale: &[T],
-        cscale: Option<T>,
-    ) -> Result<(), SparseFormatError> {
-        if self.clone().any(|(&idx, _)| idx >= M.nzval.len()) {
-            return Err(SparseFormatError::IncompatibleDimension);
-        }
-        for (&idx, &value) in self.clone() {
-            let (row, col) = M.index_to_coord(idx);
-            if let Some(c) = cscale {
-                M.nzval[idx] = lscale[row] * rscale[col] * c * value;
-            } else {
-                M.nzval[idx] = lscale[row] * rscale[col] * value;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<T> MatrixProblemDataUpdate<T> for (Vec<usize>, Vec<T>)
-where
-    T: FloatT,
-{
-    fn is_empty_update(&self) -> bool {
-        self.0.is_empty() && self.1.is_empty()
-    }
-    fn update_matrix(
-        &self,
-        M: &mut CscMatrix<T>,
-        lscale: &[T],
-        rscale: &[T],
-        cscale: Option<T>,
-    ) -> Result<(), SparseFormatError> {
-        if self.0.len() != self.1.len() {
-            return Err(SparseFormatError::IncompatibleDimension);
-        }
-        let z = zip(self.0.iter(), self.1.iter());
-        z.update_matrix(M, lscale, rscale, cscale)
     }
 }
 
@@ -378,7 +107,7 @@ where
 
         v.copy_from_slice(data);
 
-        //reapply original equilibration
+        // reapply original equilibration
         v.hadamard(vscale);
 
         if let Some(c) = cscale {

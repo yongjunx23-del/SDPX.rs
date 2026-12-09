@@ -9,8 +9,9 @@ $$
 \quad\text{subject to}\quad Ax+s=b,\;s\in\mathcal K.
 $$
 
-Supported cones are zero, nonnegative, second-order, exponential, power,
-generalized power, PSD triangle, operator relative entropy and its limit cone.
+Supported cones are zero, nonnegative, second-order, PSD triangle, operator
+relative entropy and its limit cone (plus exponential, power and generalized
+power cones via the opt-in `extra-cones` feature).
 Sampled bootstrap SDPs retain their PSD coefficients as bases and sample
 weights through presolve; these factors remain the operator used by the solver.
 
@@ -27,7 +28,7 @@ build. After dependencies are cached, build the required crate:
 
 ```sh
 # macOS: Accelerate; use sdp-openblas instead on Linux.
-F=sdp-accelerate,faer-sparse
+F=sdp-accelerate
 cargo build --locked --offline --profile fast -p sdpx-solver --bin sdpx --features "$F"
 cargo build --locked --offline --profile fast -p sdpx-pmp
 
@@ -41,9 +42,9 @@ The BLAS provider must support concurrent calls from solver workers;
 [Architecture](docs/ARCHITECTURE.md#build-features) describes provider features
 and direct linking.
 
-The solver CLI and C ABI support 53-bit Float64 and MPFR at 128, 256, 512,
-768 and 1024 bits. The converter supports those MPFR widths and defaults to
-768 bits. Add `all-precisions` to the relevant crate's feature list to expose
+The solver CLI and C ABI support 53-bit Float64 and MPFR at 128, 256, 512
+and 1024 bits by default. The converter supports those MPFR widths and defaults
+to 512 bits. Add `all-precisions` to the relevant crate's feature list to expose
 every MPFR width from 128 through 2048 in steps of 64. Native Rust
 `MpFloat<N>` types do not depend on that dispatch feature. A solve keeps its
 requested precision throughout factorization and refinement.
@@ -56,8 +57,8 @@ target/fast/sdpx problem.json --output solution.json
 target/fast/sdpx problem.json --precision 256 --threads 8 --output solution.json
 
 # Convert SDPB JSON/XML PMP input, then solve the sampled SDP directory.
-target/fast/sdpx-pmp2sdp --input problem.xml --output problem-sdp --precision 768 --threads 8
-target/fast/sdpx problem-sdp --precision 768 --threads 8 --output solution.json
+target/fast/sdpx-pmp2sdp --input problem.xml --output problem-sdp --precision 512 --threads 8
+target/fast/sdpx problem-sdp --precision 512 --threads 8 --output solution.json
 ```
 
 `sdpx INPUT` accepts conic JSON, a sampled SDP directory, or `-` for JSON
@@ -69,40 +70,14 @@ valid supplied samples; `--keep-samples` preserves them explicitly. Automatic
 converter workers respect the effective memory allocation. See the
 [converter guide](crates/pmp/README.md).
 
-`tol_original` requests an original-coordinate acceptance check for ordinary,
-sampled and partitioned solves. Sampled checks apply their factor-defined
-operator. The default is `1e-6` for Float64 and off for MPFR.
-
 `--checkpoint FILE [--checkpoint-every N]` saves the accepted iterate
 (default interval: 10 iterations). `--restart FILE` continues the same input
-or starts a nearby input with matching structure and precision. Checkpoints
-require the ordinary solver, without `--partitions`; loading rejects
+or starts a nearby input with matching structure and precision; loading rejects
 nonfinite values and nonpositive homogenization or scaling factors.
-`SDPX_RECEIPT=FILE` records phase timings and peak RSS. Run each executable
-with `--help` for its full argument list, including MPI partitioning.
-
-On Linux, multi-rank MPI runs can start idle-priority keeper threads when the
-frequency governor follows load (`conservative`, `ondemand`, `schedutil`).
-Automatic startup requires disjoint rank CPU masks matching each rank's worker
-budget. Keepers fill idle time between parallel regions and yield to solver
-threads. `SDPX_KEEP_CORES=0` disables them; any other value forces startup,
-capped by the worker budget. While keepers run, receipts record wall times only.
-
-The experimental `sdpx-primal-probe` executable follows a feasible-primal
-barrier path for explicit linear programs with PSD, nonnegative, ORE and ORE
-limit cones. Build it with `-p sdpx-solver --bin sdpx-primal-probe` and the
-platform's usual features. Its arguments are
-`CASE START OUTPUT BITS MAX_ITER MU THREADS`; `START` contains original-coordinate
-`x` and the same `precision_bits` as `BITS`. The starting point must be strictly
-feasible. Near a center, QICS-inspired projected local-norm contraction avoids
-cancellation in the Armijo objective comparison.
-
-The probe disables presolve and chordal decomposition and writes a candidate
-point, not a certificate. `CandidateConverged` requires the input's gap and
-feasibility tolerances plus weighted stationarity; verify the point against
-the original program before using it as a bound. Temporary initialization
-constraints must be removed and the resulting program audited separately.
-See the QICS entry in [the journal](docs/JOURNAL.md) for the BFSS validation.
+`SDPX_PROFILE=1` prints per-phase wall timings and peak RSS to stderr. Under MPI
+(`mpirun -np R sdpx INPUT --threads T`), all ranks execute the unified hybrid
+MPI+Rayon solver path. Run each executable with `--help` for its full argument
+list.
 
 ## Bootstrap workflow
 
@@ -179,8 +154,6 @@ SOC, updates and callbacks.
 ## Documentation and development
 
 - [Architecture](docs/ARCHITECTURE.md): modules, arithmetic, KKT selection and build features.
-- [Development plan](REVIEW_AND_PLAN.md): priorities, measured results and known failures.
-- [Journal](docs/JOURNAL.md): experiment history and evidence.
 - [Working rules](AGENTS.md): numerical contracts and verification workflow.
 - [Changelog](CHANGELOG.md): release notes.
 

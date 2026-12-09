@@ -1,38 +1,114 @@
-use crate::solver::core::traits::Settings;
 use crate::{algebra::*, solver::core::SettingsError};
-use derive_builder::Builder;
 
 #[cfg(feature = "serde")]
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-/// Standard-form solver type implementing the [`Settings`](crate::solver::core::traits::Settings) trait
+/// Error returned when [`DefaultSettingsBuilder::build`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DefaultSettingsBuilderError {
+    /// A required field was not initialized.
+    #[error("Field not initialized: {0}")]
+    UninitializedField(&'static str),
+    /// A configured field failed settings validation.
+    #[error("{0}")]
+    ValidationError(String),
+}
 
-#[derive(Builder, Debug, Clone)]
-#[builder(build_fn(validate = "Self::validate"))]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(bound = "T: Serialize + DeserializeOwned"))]
-#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
-pub struct DefaultSettings<T: FloatT> {
+macro_rules! define_default_settings {
+    (
+        $(
+            $(#[$meta:meta])*
+            pub $field:ident : $ty:ty = $default:expr
+        ),* $(,)?
+    ) => {
+        /// Settings for the SDPX interior-point solver.
+        #[derive(Debug, Clone)]
+        #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+        #[cfg_attr(feature = "serde", serde(bound = "T: Serialize + DeserializeOwned"))]
+        #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+        pub struct DefaultSettings<T: FloatT> {
+            $(
+                $(#[$meta])*
+                pub $field: $ty,
+            )*
+        }
+
+        /// Builder for [`DefaultSettings`].
+        #[derive(Debug, Clone)]
+        pub struct DefaultSettingsBuilder<T: FloatT> {
+            $(
+                $(#[$meta])*
+                pub $field: Option<$ty>,
+            )*
+        }
+
+        impl<T: FloatT> Default for DefaultSettingsBuilder<T> {
+            fn default() -> Self {
+                Self {
+                    $(
+                        $field: None,
+                    )*
+                }
+            }
+        }
+
+        impl<T: FloatT> DefaultSettingsBuilder<T> {
+            /// Create an empty builder with all fields unset.
+            pub fn create_empty() -> Self {
+                Self::default()
+            }
+
+            $(
+                $(#[$meta])*
+                pub fn $field(&mut self, value: $ty) -> &mut Self {
+                    self.$field = Some(value);
+                    self
+                }
+            )*
+
+            /// Validate configured fields and build [`DefaultSettings`], filling
+            /// any unset fields with their precision-appropriate defaults.
+            pub fn build(&self) -> Result<DefaultSettings<T>, DefaultSettingsBuilderError> {
+                self.validate()?;
+                Ok(DefaultSettings {
+                    $(
+                        $field: match &self.$field {
+                            Some(value) => value.clone(),
+                            None => $default,
+                        },
+                    )*
+                })
+            }
+        }
+
+        impl<T: FloatT> Default for DefaultSettings<T> {
+            fn default() -> Self {
+                Self {
+                    $(
+                        $field: $default,
+                    )*
+                }
+            }
+        }
+    };
+}
+
+define_default_settings! {
     ///maximum number of iterations
-    #[builder(default = "200")]
-    pub max_iter: u32,
+    pub max_iter: u32 = 200,
 
     ///maximum run time (seconds)
-    #[builder(default = "f64::INFINITY")]
-    pub time_limit: f64,
+    pub time_limit: f64 = f64::INFINITY,
 
     ///verbose printing
-    #[builder(default = "true")]
-    pub verbose: bool,
+    pub verbose: bool = true,
 
     ///maximum interior point step length
-    #[builder(default = "(0.99).as_T()")]
-    pub max_step_fraction: T,
+    pub max_step_fraction: T = (0.99).as_T(),
 
     ///lower bound on the centering parameter σ = (1-α_aff)³; 0 keeps the
     ///pure Mehrotra rule (SDPA/SDPB use a fixed 0.1 once feasible)
-    #[builder(default = "T::zero()")]
-    pub centering_floor: T,
+    pub centering_floor: T = T::zero(),
 
     ///starting τ of the homogeneous embedding, with κ = 1/τ so that τκ = 1.
     ///τ₀ plays the role of SDPA's/SDPB's initial matrix scale 1/τ₀ (SDPB's
@@ -42,8 +118,7 @@ pub struct DefaultSettings<T: FloatT> {
     ///pays for a large start (ising11: 52 at 1, 77 at 1e-20). A solve from
     ///τ₀ < 1 that stops on insufficient progress or a numerical error
     ///restarts with τ₀ 1e10 times larger, up to the unit start.
-    #[builder(default = "T::one()")]
-    pub initial_tau: T,
+    pub initial_tau: T = T::one(),
 
     ///restart once when a first attempt from τ₀ ≥ 1e-10 chases τ: τ fell
     ///below 1e-2·τ₀ and, since the relative gap last improved tenfold, μ
@@ -58,8 +133,7 @@ pub struct DefaultSettings<T: FloatT> {
     ///1e10 trigger; ising11, Λ19-rs and gravity256 unchanged). Binary64
     ///keeps it off. Before the data-scaled τ₀ rule, Λ19 showed the signature
     ///at iteration 71 and lost 45 iterations to the restart (2026-10-08).
-    #[builder(default = "!is_primitive::<T>()")]
-    pub auto_start_scale: bool,
+    pub auto_start_scale: bool = !is_primitive::<T>(),
 
     ///enter a fixed-τ end phase once the embedding has settled on τ > 0
     ///(τ within 10% over 10 iterates, gap ≤ 1e-8, steps ≥ 0.8): later
@@ -69,63 +143,22 @@ pub struct DefaultSettings<T: FloatT> {
     ///−14%/−10%/−4%/−6% time, same points (2026-10-09 journal). Off by
     ///default in binary64: the Float64 scoreboard gains nothing (43/44 cases
     ///identical) and SDP_arch0 drops from Solved/22 to AlmostSolved/23.
-    #[builder(default = "!is_primitive::<T>()")]
-    pub fixed_tau_phase: bool,
+    pub fixed_tau_phase: bool = !is_primitive::<T>(),
+
     ///when the KKT initial point is rejected and the unit start is used, and
     ///`initial_tau` is left at 1, start from τ₀ = min(1, 1/max d) with d
     ///the column equilibration scales. The unit start carries no scale of
     ///its own; the accepted KKT start (ising11, binary64 SDPs) is unchanged.
-    #[builder(default = "true")]
-    pub auto_initial_tau: bool,
-
-    ///neighborhood bound on the homogeneous pair: a step is shortened until
-    ///τκ ≥ β·μ at the new point (MOSEK's homogeneous model and Hypatia keep
-    ///every complementarity pair, τκ included, above a fraction of μ).
-    ///Off by default: alone it stalls infeasibility detection, where τκ
-    ///must leave the band, and on Λ27 the pair stayed near 0.2–0.3·μ
-    #[builder(default = "T::zero()")]
-    pub taukappa_proximity: T,
+    pub auto_initial_tau: bool = true,
 
     ///absolute duality gap tolerance
-    #[builder(default = "accuracy_default::<T>(1e-8)")]
-    pub tol_gap_abs: T,
+    pub tol_gap_abs: T = accuracy_default::<T>(1e-8),
 
     ///relative duality gap tolerance
-    #[builder(default = "accuracy_default::<T>(1e-8)")]
-    pub tol_gap_rel: T,
+    pub tol_gap_rel: T = accuracy_default::<T>(1e-8),
 
     ///feasibility check tolerance (primal and dual)
-    #[builder(default = "accuracy_default::<T>(1e-8)")]
-    pub tol_feas: T,
-
-    /// Optional componentwise dual feasibility tolerance. When set, a full
-    /// `Solved` status also requires the operator-aware maximum of
-    /// `|r_dual[i]| / (|tau*q[i]| + sum_j |A[j,i]*z[j]| + sum_j |P[i,j]*x[j]|)`
-    /// to be below this value. `None` preserves the standard global test.
-    #[builder(default = "None")]
-    pub tol_feas_componentwise: Option<T>,
-
-    /// Optional dual tolerance normalized by the objective alone. A full
-    /// `Solved` status also requires `‖r_dual‖₂ / (τ (1 + ‖q‖∞)) < tol` in original
-    /// coordinates, without the `‖x‖`, `‖z‖` terms of the standard
-    /// normalization. `None` (default) keeps the standard test.
-    #[builder(default = "None")]
-    pub tol_dual_qnorm: Option<T>,
-
-    /// Original-coordinate acceptance tolerance. When set, `Solved` also
-    /// requires the point returned in original coordinates to pass the audit
-    /// at this tolerance: `‖b-Ax-s‖∞`, `dist_K(s)`, `dist_K(b-Ax)` at most
-    /// `tol·(1+‖b‖∞)`; `‖Px+A'z+q‖∞`, `dist_K*(z)` at most `tol·(1+‖q‖∞)`;
-    /// the duality gap at most `tol` or `tol·(1+|primal objective|)`.
-    /// `AlmostSolved` uses the larger of this and the reduced tolerances.
-    /// Otherwise the solver keeps iterating while these residuals improve.
-    /// The internal test divides by `‖x‖+‖s‖` (`‖x‖+‖z‖`) of the transformed
-    /// problem, which presolve, chordal overlap variables and large solutions
-    /// inflate (SDP_control1: decomposed `‖x‖` 1.2e5 against 18 and
-    /// `‖A'z+q‖∞ = 0.036` at `Solved`). Default `1e-6` (the Float64 audit
-    /// tolerance) in binary64; `None` (internal test only) in MPFR.
-    #[builder(default = "is_primitive::<T>().then(|| (1e-6).as_T())")]
-    pub tol_original: Option<T>,
+    pub tol_feas: T = accuracy_default::<T>(1e-8),
 
     /// Sampled (SDPB) problems only: stop with `DualFeasible` once the dual
     /// iterate passes an SDPB-style jump test. The functional y is kept, each
@@ -134,193 +167,138 @@ pub struct DefaultSettings<T: FloatT> {
     /// definite (Cholesky at working precision). This certifies c - B y as a
     /// sum of squares, i.e. an excluded point in a feasibility scan. The test
     /// runs once both residuals are below sqrt(tol_feas).
-    #[builder(default = "false")]
-    pub find_dual_feasible: bool,
+    pub find_dual_feasible: bool = false,
 
     ///absolute infeasibility tolerance (primal and dual)
-    #[builder(default = "accuracy_default::<T>(1e-8)")]
-    pub tol_infeas_abs: T,
+    pub tol_infeas_abs: T = accuracy_default::<T>(1e-8),
 
     ///relative infeasibility tolerance (primal and dual)
-    #[builder(default = "accuracy_default::<T>(1e-8)")]
-    pub tol_infeas_rel: T,
+    pub tol_infeas_rel: T = accuracy_default::<T>(1e-8),
 
     ///κ/τ tolerance
-    #[builder(default = "accuracy_default::<T>(1e-6)")]
-    pub tol_ktratio: T,
+    pub tol_ktratio: T = accuracy_default::<T>(1e-6),
 
     ///reduced absolute duality gap tolerance
     // NB: reduced_tol_infeas_abs is *smaller* when relaxed, since
     // we are checking that we are this far into the interior of
     // an inequality when checking.   Smaller for this value means
     // "less margin required"
-    #[builder(default = "reduced_accuracy_default::<T>(5e-5)")]
-    pub reduced_tol_gap_abs: T,
+    pub reduced_tol_gap_abs: T = reduced_accuracy_default::<T>(5e-5),
 
     ///reduced relative duality gap tolerance
-    #[builder(default = "reduced_accuracy_default::<T>(5e-5)")]
-    pub reduced_tol_gap_rel: T,
+    pub reduced_tol_gap_rel: T = reduced_accuracy_default::<T>(5e-5),
 
     ///reduced feasibility check tolerance (primal and dual)
-    #[builder(default = "reduced_accuracy_default::<T>(1e-4)")]
-    pub reduced_tol_feas: T,
+    pub reduced_tol_feas: T = reduced_accuracy_default::<T>(1e-4),
 
     ///reduced absolute infeasibility tolerance (primal and dual)
-    #[builder(default = "reduced_margin_default::<T>(5e-12)")]
-    pub reduced_tol_infeas_abs: T,
+    pub reduced_tol_infeas_abs: T = reduced_margin_default::<T>(5e-12),
 
     ///reduced relative infeasibility tolerance (primal and dual)
-    #[builder(default = "reduced_accuracy_default::<T>(5e-5)")]
-    pub reduced_tol_infeas_rel: T,
+    pub reduced_tol_infeas_rel: T = reduced_accuracy_default::<T>(5e-5),
 
     ///reduced κ/τ tolerance
-    #[builder(default = "reduced_accuracy_default::<T>(1e-4)")]
-    pub reduced_tol_ktratio: T,
+    pub reduced_tol_ktratio: T = reduced_accuracy_default::<T>(1e-4),
 
     ///enable data equilibration pre-scaling
-    #[builder(default = "true")]
-    pub equilibrate_enable: bool,
+    pub equilibrate_enable: bool = true,
 
     /// maximum equilibration scaling iterations
-    #[builder(default = "10")]
-    pub equilibrate_max_iter: u32,
+    pub equilibrate_max_iter: u32 = 10,
 
     ///minimum equilibration scaling allowed
-    #[builder(default = "equilibrate_bound_default::<T>(1e-4, false)")]
-    pub equilibrate_min_scaling: T,
+    pub equilibrate_min_scaling: T = equilibrate_bound_default::<T>(1e-4, false),
 
     ///maximum equilibration scaling allowed
-    #[builder(default = "equilibrate_bound_default::<T>(1e+4, true)")]
-    pub equilibrate_max_scaling: T,
+    pub equilibrate_max_scaling: T = equilibrate_bound_default::<T>(1e+4, true),
 
     ///line search backtracking
-    #[builder(default = "(0.8).as_T()")]
-    pub linesearch_backtrack_step: T,
+    pub linesearch_backtrack_step: T = (0.8).as_T(),
 
     ///minimum step size allowed for asymmetric cones with PrimalDual scaling
-    #[builder(default = "(1e-1).as_T()")]
-    pub min_switch_step_length: T,
+    pub min_switch_step_length: T = (1e-1).as_T(),
 
     ///backtracking floor of the exponential and power cone step searches;
     ///only a zero step ends the solve
-    #[builder(default = "step_floor_default(1e-4)")]
-    pub min_terminate_step_length: T,
+    pub min_terminate_step_length: T = step_floor_default(1e-4),
 
     ///maximum worker budget for cone phases and multithreaded KKT solvers
     ///0 uses available CPUs, capped by a positive RAYON_NUM_THREADS limit
-    #[builder(default = "0")]
-    pub max_threads: u32,
+    pub max_threads: u32 = 0,
 
     ///use a direct linear solver method (required true)
-    #[builder(default = "true")]
-    pub direct_kkt_solver: bool,
+    pub direct_kkt_solver: bool = true,
 
-    ///direct linear solver method(e.g. "faer", "qdldl", "auto")
-    #[builder(default = r#""auto".to_string()"#)]
-    pub direct_solve_method: String,
+    ///direct linear solver method(e.g. "qdldl", "auto")
+    pub direct_solve_method: String = "auto".to_string(),
 
     ///KKT formulation: structural automatic selection, augmented, or condensed
-    #[builder(default = r#""auto".to_string()"#)]
-    pub kkt_form: String,
+    pub kkt_form: String = "auto".to_string(),
 
     ///enable KKT static regularization
-    #[builder(default = "true")]
-    pub static_regularization_enable: bool,
+    pub static_regularization_enable: bool = true,
 
     ///KKT static regularization parameter (MPFR: none; see `static_shift_default`)
-    #[builder(default = "static_shift_default::<T>(1e-8)")]
-    pub static_regularization_constant: T,
+    pub static_regularization_constant: T = static_shift_default::<T>(1e-8),
 
     ///additional regularization parameter w.r.t. the maximum abs diagonal term
-    #[builder(
-        default = "if is_primitive::<T>() { T::epsilon() * T::epsilon() } else { T::zero() }"
-    )]
-    pub static_regularization_proportional: T,
+    pub static_regularization_proportional: T = if is_primitive::<T>() { T::epsilon() * T::epsilon() } else { T::zero() },
 
     ///enable KKT dynamic regularization (immutable after setup; MPFR: off)
-    #[builder(default = "is_primitive::<T>()")]
-    pub dynamic_regularization_enable: bool,
+    pub dynamic_regularization_enable: bool = is_primitive::<T>(),
 
     ///KKT dynamic regularization threshold (immutable after setup)
-    #[builder(default = "regularization_default::<T>(1e-13)")]
-    pub dynamic_regularization_eps: T,
+    pub dynamic_regularization_eps: T = regularization_default::<T>(1e-13),
 
     ///KKT dynamic regularization shift (immutable after setup)
-    #[builder(default = "linear_default::<T>(2e-7)")]
-    pub dynamic_regularization_delta: T,
+    pub dynamic_regularization_delta: T = linear_default::<T>(2e-7),
 
     ///KKT direct solve with iterative refinement
-    #[builder(default = "true")]
-    pub iterative_refinement_enable: bool,
+    pub iterative_refinement_enable: bool = true,
 
     ///iterative refinement relative tolerance
-    #[builder(default = "linear_default::<T>(1e-13)")]
-    pub iterative_refinement_reltol: T,
+    pub iterative_refinement_reltol: T = linear_default::<T>(1e-13),
 
     ///iterative refinement absolute tolerance
-    #[builder(default = "linear_default::<T>(1e-12)")]
-    pub iterative_refinement_abstol: T,
+    pub iterative_refinement_abstol: T = linear_default::<T>(1e-12),
 
     ///iterative refinement maximum iterations
-    #[builder(default = "10")]
-    pub iterative_refinement_max_iter: u32,
+    pub iterative_refinement_max_iter: u32 = 10,
 
     ///iterative refinement stalling tolerance
-    #[builder(default = "(5.0).as_T()")]
-    pub iterative_refinement_stop_ratio: T,
+    pub iterative_refinement_stop_ratio: T = (5.0).as_T(),
 
     ///refine with restarted GMRES preconditioned by the factorization
     ///(GMRES-IR) instead of stationary refinement. Each inner step costs one
     ///factor solve and one exact product, like a stationary step, but removes
     ///the few slowly contracting error directions of a nearly singular KKT
     ///in a few steps. Steps count against `iterative_refinement_max_iter`.
-    #[builder(default = "false")]
-    pub iterative_refinement_gmres: bool,
+    pub iterative_refinement_gmres: bool = false,
 
     ///binary64: a right-hand side whose stationary refinement stalls above
     ///its tolerance continues with GMRES-IR from the refined point
     ///(converged right-hand sides are untouched). Off by default: on the
     ///58-case Float64 scoreboard it gained hinf3, sched_100_50 and medium
     ///but lost sched_100_100, gpp100 and gpp124 and doubled csdr3's time.
-    #[builder(default = "false")]
-    pub iterative_refinement_gmres_fallback: bool,
+    pub iterative_refinement_gmres_fallback: bool = false,
 
     ///enable presolve constraint reduction
-    #[builder(default = "true")]
-    pub presolve_enable: bool,
+    pub presolve_enable: bool = true,
 
     ///explicitly drop structural zeros from sparse data inputs
     ///Caution: this will disable parametric updating functionality
     ///See also ['dropzeros'][crate::algebra::CscMatrix::dropzeros]
     ///for dropping structural zeros before passing to the solver
-    ///
-    #[builder(default = "false")]
-    pub input_sparse_dropzeros: bool,
-
-    /// enable chordal decomposition.
-    #[builder(default = "true")]
-    pub chordal_decomposition_enable: bool,
-
-    ///chordal decomposition merge method ("none", "parent_child" or "clique_graph").
-    #[builder(default = r#""clique_graph".to_string()"#)]
-    pub chordal_decomposition_merge_method: String,
-
-    ///assemble decomposed system in "compact" form
-    #[builder(default = "true")]
-    pub chordal_decomposition_compact: bool,
-
-    ///complete PSD dual variables after decomposition
-    #[builder(default = "true")]
-    pub chordal_decomposition_complete_dual: bool,
+    pub input_sparse_dropzeros: bool = false,
 }
 
 // Same precision policy as SDPX.jl/src/settings.jl. Primitive defaults retain
 // the upstream values; MPFR defaults use the scalar's own epsilon, with the
 // reduced family kept strictly looser than the strict one (see
 // `reduced_accuracy_default` and `reduced_margin_default`).
+#[inline(always)]
 fn is_primitive<T: FloatT>() -> bool {
-    use std::any::TypeId;
-    TypeId::of::<T>() == TypeId::of::<f64>() || TypeId::of::<T>() == TypeId::of::<f32>()
+    T::PRECISION_BITS <= 53
 }
 fn accuracy_default<T: FloatT>(primitive: f64) -> T {
     if is_primitive::<T>() {
@@ -422,15 +400,6 @@ pub(crate) fn regularization_default<T: FloatT>(primitive: f64) -> T {
     }
 }
 
-impl<T> Default for DefaultSettings<T>
-where
-    T: FloatT,
-{
-    fn default() -> DefaultSettings<T> {
-        DefaultSettingsBuilder::<T>::default().build().unwrap()
-    }
-}
-
 macro_rules! check_immutable_setting {
     ($self:expr, $prev:expr, $field:ident) => {
         if $self.$field != $prev.$field {
@@ -439,17 +408,12 @@ macro_rules! check_immutable_setting {
     };
 }
 
-impl<T> Settings<T> for DefaultSettings<T>
+impl<T> DefaultSettings<T>
 where
     T: FloatT,
 {
-    //NB: CoreSettings is typedef'd to DefaultSettings
-    fn core(&self) -> &DefaultSettings<T> {
-        self
-    }
-
     /// Check option names and numerical values required for safe control flow.
-    fn validate(&self) -> Result<(), SettingsError> {
+    pub fn validate(&self) -> Result<(), SettingsError> {
         // this direct check avoids an internal panic since indirect
         // solvers are not yet available at all
         if !self.direct_kkt_solver {
@@ -469,23 +433,6 @@ where
         {
             return Err(SettingsError::BadFieldValue("initial_tau"));
         }
-        if !(self.taukappa_proximity >= T::zero() && self.taukappa_proximity < T::one()) {
-            return Err(SettingsError::BadFieldValue("taukappa_proximity"));
-        }
-
-        if let Some(tol) = self.tol_feas_componentwise {
-            if !tol.is_finite() || tol <= T::zero() {
-                return Err(SettingsError::BadFieldValue("tol_feas_componentwise"));
-            }
-        }
-        if let Some(tol) = self.tol_dual_qnorm {
-            if !tol.is_finite() || tol <= T::zero() {
-                return Err(SettingsError::BadFieldValue("tol_dual_qnorm"));
-            }
-        }
-
-        // check that the chordal decomposition merge method (string) is valid
-        validate_chordal_decomposition_merge_method(&self.chordal_decomposition_merge_method)?;
 
         Ok(())
     }
@@ -495,7 +442,7 @@ where
     /// should reject changed to parameters that are only applicable during
     /// solver initialization.  Calls `validate()` internally to check
     /// that values are also legal.
-    fn validate_as_update(&self, prev: &Self) -> Result<(), SettingsError> {
+    pub fn validate_as_update(&self, prev: &Self) -> Result<(), SettingsError> {
         self.validate()?;
 
         check_immutable_setting!(self, prev, equilibrate_enable);
@@ -511,18 +458,6 @@ where
         check_immutable_setting!(self, prev, dynamic_regularization_delta);
         check_immutable_setting!(self, prev, presolve_enable);
         check_immutable_setting!(self, prev, input_sparse_dropzeros);
-        // Enabling the metric changes the residual update work allocated at
-        // setup; changing its numeric tolerance while enabled is safe.
-        if self.tol_feas_componentwise.is_some() != prev.tol_feas_componentwise.is_some() {
-            return Err(SettingsError::ImmutableSetting("tol_feas_componentwise"));
-        }
-
-        {
-            check_immutable_setting!(self, prev, chordal_decomposition_enable);
-            check_immutable_setting!(self, prev, chordal_decomposition_merge_method);
-            check_immutable_setting!(self, prev, chordal_decomposition_compact);
-            check_immutable_setting!(self, prev, chordal_decomposition_complete_dual);
-        }
 
         Ok(())
     }
@@ -541,8 +476,11 @@ impl<T> DefaultSettingsBuilder<T>
 where
     T: FloatT,
 {
-    /// check that the specified direct_solve_method is valid
+    /// check that all specified builder fields are valid
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.direct_kkt_solver == Some(false) {
+            return Err(SettingsError::BadFieldValue("direct_kkt_solver"));
+        }
         if let Some(ref direct_solve_method) = self.direct_solve_method {
             validate_direct_solve_method(direct_solve_method)?;
         }
@@ -552,23 +490,15 @@ where
         if let Some(step) = self.linesearch_backtrack_step {
             validate_linesearch_backtrack_step(step)?;
         }
-
-        if let Some(Some(tol)) = self.tol_feas_componentwise.as_ref() {
-            if !tol.is_finite() || *tol <= T::zero() {
-                return Err(SettingsError::BadFieldValue("tol_feas_componentwise"));
+        if let Some(floor) = self.centering_floor {
+            if !(floor >= T::zero() && floor < T::one()) {
+                return Err(SettingsError::BadFieldValue("centering_floor"));
             }
         }
-        if let Some(Some(tol)) = self.tol_dual_qnorm.as_ref() {
-            if !tol.is_finite() || *tol <= T::zero() {
-                return Err(SettingsError::BadFieldValue("tol_dual_qnorm"));
+        if let Some(tau) = self.initial_tau {
+            if !(tau.is_finite() && tau > T::zero() && tau <= T::one()) {
+                return Err(SettingsError::BadFieldValue("initial_tau"));
             }
-        }
-
-        // check that the chordal decomposition merge method is valid
-        if let Some(ref chordal_decomposition_merge_method) =
-            self.chordal_decomposition_merge_method
-        {
-            validate_chordal_decomposition_merge_method(chordal_decomposition_merge_method)?;
         }
 
         Ok(())
@@ -588,8 +518,7 @@ fn validate_linesearch_backtrack_step<T: FloatT>(step: T) -> Result<(), Settings
 
 fn validate_kkt_form(form: &str) -> Result<(), SettingsError> {
     match form {
-        "auto" | "augmented" => Ok(()),
-        "condensed" if true => Ok(()),
+        "auto" | "augmented" | "condensed" => Ok(()),
         _ => Err(SettingsError::BadFieldValue("kkt_form")),
     }
 }
@@ -598,22 +527,7 @@ fn validate_direct_solve_method(direct_solve_method: &str) -> Result<(), Setting
     match direct_solve_method {
         "auto" => Ok(()),
         "qdldl" => Ok(()),
-        #[cfg(feature = "faer-sparse")]
-        "faer" => Ok(()),
         _ => Err(SettingsError::BadFieldValue("direct_solve_method")),
-    }
-}
-
-fn validate_chordal_decomposition_merge_method(
-    chordal_decomposition_merge_method: &str,
-) -> Result<(), SettingsError> {
-    match chordal_decomposition_merge_method {
-        "none" => Ok(()),
-        "parent_child" => Ok(()),
-        "clique_graph" => Ok(()),
-        _ => Err(SettingsError::BadFieldValue(
-            "chordal_decomposition_merge_method",
-        )),
     }
 }
 
@@ -628,27 +542,23 @@ fn test_settings_validate() {
         .build()
         .is_err());
 
-    // componentwise accuracy is opt-in but must be finite and positive
+    // fail on invalid direct_kkt_solver, centering_floor, and initial_tau
     assert!(DefaultSettingsBuilder::<f64>::default()
-        .tol_feas_componentwise(Some(0.0))
+        .direct_kkt_solver(false)
         .build()
         .is_err());
     assert!(DefaultSettingsBuilder::<f64>::default()
-        .tol_feas_componentwise(Some(f64::INFINITY))
+        .centering_floor(1.0)
+        .build()
+        .is_err());
+    assert!(DefaultSettingsBuilder::<f64>::default()
+        .initial_tau(0.0)
         .build()
         .is_err());
 
-    // fail on solve options in disabled feature
-    let builder = DefaultSettingsBuilder::<f64>::default()
-        .direct_solve_method("faer".to_string())
-        .build();
-    #[cfg(feature = "faer-sparse")]
-    assert!(builder.is_ok());
-    #[cfg(not(feature = "faer-sparse"))]
-    assert!(builder.is_err());
-    // fail on unknown chordal decomposition merge method
+    // fail on removed/unsupported direct solve method
     assert!(DefaultSettingsBuilder::<f64>::default()
-        .chordal_decomposition_merge_method("foo".to_string())
+        .direct_solve_method("faer".to_string())
         .build()
         .is_err());
 

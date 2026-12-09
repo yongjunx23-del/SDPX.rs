@@ -18,7 +18,11 @@ macro_rules! dispatch {
         fn run_at(bits: usize, command: &str, a: &Args) -> Result<serde_json::Value> {
             match bits {
                 $($bits => run::<$ty>(command, a),)*
-                _ => Err(format!("unsupported precision {bits}; build with all-precisions").into()),
+                _ => Err(format!(
+                    "unsupported precision {bits}; {}",
+                    sdpx_arithmetic::FRONTEND_PRECISION_HELP
+                )
+                .into()),
             }
         }
     };
@@ -68,6 +72,10 @@ fn main_inner() -> Result<()> {
     }
     let mut a = Args::default();
     while let Some(flag) = args.next() {
+        if matches!(flag.as_str(), "--help" | "-h") {
+            println!("{USAGE}");
+            return Ok(());
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -89,12 +97,17 @@ fn main_inner() -> Result<()> {
 }
 
 fn precision(path: &Path) -> Result<usize> {
-    // The result header precedes the point; read only that field.
-    let v: serde_json::Value =
-        serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
-    Ok(v["precision_bits"]
-        .as_u64()
-        .ok_or("solution has no precision_bits")? as usize)
+    // Stream-parse only `precision_bits` without building a full JSON DOM.
+    #[derive(serde::Deserialize)]
+    struct Header {
+        precision_bits: Option<usize>,
+    }
+    let h: Header = serde_json::from_reader(std::io::BufReader::with_capacity(
+        4 << 20,
+        std::fs::File::open(path)?,
+    ))?;
+    h.precision_bits
+        .ok_or_else(|| "solution has no precision_bits".into())
 }
 
 fn main() -> std::process::ExitCode {

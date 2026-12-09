@@ -2,13 +2,13 @@
 
 use crate::algebra::*;
 
-impl<S, T> MultiplyGEMM<T> for DenseStorageMatrix<S, T>
+impl<S, T> DenseStorageMatrix<S, T>
 where
     T: FloatT,
     S: AsRef<[T]> + AsMut<[T]>,
 {
     // implements self = C = αA*B + βC
-    fn mul<MATA, MATB>(&mut self, A: &MATA, B: &MATB, α: T, β: T) -> &Self
+    pub(crate) fn mul<MATA, MATB>(&mut self, A: &MATA, B: &MATB, α: T, β: T) -> &Self
     where
         MATA: DenseMatrix<T>,
         MATB: DenseMatrix<T>,
@@ -69,5 +69,4 @@ macro_rules! generate_test_gemm {
     };
 }
 
-generate_test_gemm!(f32, test_gemm_f32);
 generate_test_gemm!(f64, test_gemm_f64);

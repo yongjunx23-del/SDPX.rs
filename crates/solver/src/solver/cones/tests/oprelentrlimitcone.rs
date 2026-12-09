@@ -103,9 +103,9 @@ fn gradient_and_hessian_match_differences() {
         let h = 1e-6;
         let at = |t: f64| {
             let p: Vec<f64> = s.iter().zip(&d).map(|(a, b)| a + t * b).collect();
-            Oracle::with_value(n, m, &p).unwrap()
+            Oracle::new(n, m, &p).unwrap()
         };
-        let fd = (at(h).1 - at(-h).1) / (2.0 * h);
+        let fd = (at(h).barrier - at(-h).barrier) / (2.0 * h);
         let an: f64 = g.iter().zip(&d).map(|(a, b)| a * b).sum();
         assert!(
             (fd - an).abs() <= 1e-6 * (1.0 + an.abs()),
@@ -114,8 +114,8 @@ fn gradient_and_hessian_match_differences() {
         let mut hd = vec![0.0; dim];
         o.hess_prod(&d, &mut hd);
         let (mut gp, mut gm) = (vec![0.0; dim], vec![0.0; dim]);
-        at(h).0.gradient(&mut gp);
-        at(-h).0.gradient(&mut gm);
+        at(h).gradient(&mut gp);
+        at(-h).gradient(&mut gm);
         let scale = max_abs(&hd);
         for k in 0..dim {
             let fd = (gp[k] - gm[k]) / (2.0 * h);
@@ -207,7 +207,7 @@ fn unit_schur_columns_match_dense() {
     for (n, m) in SHAPES {
         let s = point(n, m, 71 + n as u64 + 10 * m as u64);
         let mut o = Oracle::new(n, m, &s).unwrap();
-        let s0 = o.schur_matrix();
+        let s0 = o.schur_matrix_lower();
         let k = n - m;
         let (mk, tk, kk) = (m * k, triangular_number(k), k * k);
         let ny = mk + 2 * tk;
@@ -224,7 +224,7 @@ fn unit_schur_columns_match_dense() {
             col[..mk].copy_from_slice(&oh);
             svec(k, &oa, &mut col[mk..mk + tk]);
             svec(k, &oc, &mut col[mk + tk..]);
-            for i in 0..ny {
+            for i in j..ny {
                 assert!(
                     (col[i] - s0[i + j * ny]).abs() <= 1e-13 * scale,
                     "({n},{m}) S0({i},{j}) {} vs {}",
@@ -369,10 +369,10 @@ fn rank_zero_is_ore() {
             let s: Vec<T> = cast(&point(n, 0, 81 + n as u64));
             let dim = s.len();
             let d: Vec<T> = cast(&direction(dim, 83 + n as u64));
-            let (mut lim, limit_value) = Oracle::with_value(n, 0, &s).unwrap();
-            let (mut ore, ore_value) = OreOracle::with_value(n, &s).unwrap();
-            let f = ore_value.abs().max(T::one());
-            assert!((limit_value - ore_value).abs() <= tol * f, "n={n} F");
+            let mut lim = Oracle::new(n, 0, &s).unwrap();
+            let mut ore = OreOracle::new(n, &s).unwrap();
+            let f = ore.barrier.abs().max(T::one());
+            assert!((lim.barrier - ore.barrier).abs() <= tol * f, "n={n} F");
             let (mut a, mut b) = (vec![T::zero(); dim], vec![T::zero(); dim]);
             lim.gradient(&mut a);
             ore.gradient(&mut b);
@@ -624,9 +624,9 @@ fn matches_prototype_fixtures() {
             let (n, m) = (fx.n, fx.m);
             let x: Vec<T> = cast(&fx.x);
             assert_eq!(x.len(), OpRelEntropyLimitCone::<T>::size(n, m));
-            let (mut o, value) = Oracle::with_value(n, m, &x).expect("fixture point interior");
+            let mut o = Oracle::new(n, m, &x).expect("fixture point interior");
             let f = parse(&[fx.f.clone()])[0];
-            let ef = (value - f).abs() / f.abs().max(T::one()) / T::epsilon();
+            let ef = (o.barrier - f).abs() / f.abs().max(T::one()) / T::epsilon();
             let mut g = vec![T::zero(); x.len()];
             o.gradient(&mut g);
             let eg = rel(&g, &parse(&fx.g)) / T::epsilon();

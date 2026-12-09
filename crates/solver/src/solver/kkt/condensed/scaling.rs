@@ -4,16 +4,16 @@ use super::*;
 // The cached plan retains the last occurrence of each coordinate, matching
 // dense coefficient materialization even when the input contains duplicates.
 #[inline(always)]
-pub(super) fn coefficient_product<T: FloatT>(
+fn coefficient_product_inner<T: FloatT, const HW_FMA: bool>(
     output: &mut [T],
     ld: usize,
     offset: usize,
-    g: &Matrix<T>,
+    g_data: &[T],
+    n: usize,
     column: &Column,
     plan: &[(u32, u32, u32)],
     values: &[T],
 ) {
-    let n = g.nrows();
     let inv_sqrt2 = if T::precision_bits() <= 53
         || plan.iter().any(|&(_, _, eidx)| {
             let e = &column.entries[eidx as usize];
@@ -30,13 +30,8 @@ pub(super) fn coefficient_product<T: FloatT>(
         } else {
             values[e.position] * inv_sqrt2
         };
-        (v, &g.data()[p as usize * n..(p as usize + 1) * n])
+        (v, &g_data[p as usize * n..(p as usize + 1) * n])
     };
-    // The plan is sorted by output column. Each output element folds its
-    // column's terms in plan order from zero, as AXPYs into a zeroed column
-    // do, but in registers: one store per element instead of one per term.
-    // A block shorter than R folds into its zeroed column; otherwise the last
-    // register block overlaps the previous one and rewrites equal values.
     const R: usize = 16;
     let mut next = 0;
     for terms in plan.chunk_by(|a, b| a.0 == b.0) {
@@ -49,7 +44,7 @@ pub(super) fn coefficient_product<T: FloatT>(
             for t in terms {
                 let (v, src) = coefficient(t);
                 for (a, &y) in acc.iter_mut().zip(&src[r0..]) {
-                    *a = v.mul_add(y, *a);
+                    *a = if HW_FMA { v.mul_add(y, *a) } else { v * y + *a };
                 }
             }
         };
@@ -69,6 +64,59 @@ pub(super) fn coefficient_product<T: FloatT>(
     for z in next..n {
         output[z * ld + offset..z * ld + offset + n].fill(T::zero());
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn coefficient_product_f64_avx2(
+    output: &mut [f64],
+    ld: usize,
+    offset: usize,
+    g_data: &[f64],
+    n: usize,
+    column: &Column,
+    plan: &[(u32, u32, u32)],
+    values: &[f64],
+) {
+    coefficient_product_inner::<f64, true>(output, ld, offset, g_data, n, column, plan, values);
+}
+
+pub(super) fn coefficient_product<T: FloatT>(
+    output: &mut [T],
+    ld: usize,
+    offset: usize,
+    g: &Matrix<T>,
+    column: &Column,
+    plan: &[(u32, u32, u32)],
+    values: &[T],
+) {
+    let n = g.nrows();
+    let g_data = g.data();
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`.
+        let (out_f, g_f, val_f) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<f64>(), output.len()),
+                std::slice::from_raw_parts(g_data.as_ptr().cast::<f64>(), g_data.len()),
+                std::slice::from_raw_parts(values.as_ptr().cast::<f64>(), values.len()),
+            )
+        };
+        #[cfg(target_arch = "x86_64")]
+        if crate::algebra::has_avx2_fma() {
+            // SAFETY: CPU supports AVX2 and FMA.
+            return unsafe {
+                coefficient_product_f64_avx2(out_f, ld, offset, g_f, n, column, plan, val_f)
+            };
+        }
+        if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+            coefficient_product_inner::<f64, true>(out_f, ld, offset, g_f, n, column, plan, val_f);
+        } else {
+            coefficient_product_inner::<f64, false>(out_f, ld, offset, g_f, n, column, plan, val_f);
+        }
+        return;
+    }
+    coefficient_product_inner::<T, false>(output, ld, offset, g_data, n, column, plan, values);
 }
 
 pub(super) fn psd_entry<T: FloatT>(G: &Matrix<T>, a: Entry, b: Entry, sqrt2: T) -> T {
@@ -133,54 +181,36 @@ pub(super) fn apply_block<T: FloatT>(
                 }
             }
             Scaling::Zero => {}
-            Scaling::SocElim { w, eta, .. } => {
-                // H = η²(2wwᵀ - J) and H⁻¹ = η⁻²(2(Jw)(Jw)ᵀ - J), wᵀJw = 1.
-                let two: T = (2.).as_T();
-                let c = if inverse {
-                    two * (w[0] * x[0] - w[1..].dot(&x[1..]))
-                } else {
-                    two * w.dot(x)
-                };
-                y.copy_from_slice(x);
-                y[0] = -x[0];
-                if inverse {
-                    y[0] += c * w[0];
-                    for (y, &w) in y[1..].iter_mut().zip(&w[1..]) {
-                        *y -= c * w;
-                    }
-                    y.scale((*eta * *eta).recip());
-                } else {
-                    y.axpby(c, w, T::one());
-                    y.scale(*eta * *eta);
-                }
-            }
-            // Hs⁻¹ = μ∇²f by a Hessian product; Hs (an S₀ solve) is never
-            // formed: the residual measures these rows scaled (`OreElim`).
-            Scaling::OreElim(o) => {
-                if inverse {
-                    // its kernels split on the pool, as in the cone's own phases
-                    match gemm {
-                        Some((pool, _)) => pool.install(|| {
-                            let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                            o.cone.hess_mul(y, x)
-                        }),
-                        None => o.cone.hess_mul(y, x),
+            Scaling::SocElim { w, eta, .. } => apply_soc(w, *eta, y, x, inverse),
+            Scaling::Psd2Elim { r, rinv, .. } => apply_psd2(r, rinv, y, x, inverse),
+            Scaling::OreElim(b) => {
+                if b.cone.matrix_free() {
+                    if inverse {
+                        match gemm {
+                            Some((pool, _)) => pool.install(|| {
+                                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                                b.cone.hess_mul(y, x)
+                            }),
+                            None => b.cone.hess_mul(y, x),
+                        }
+                    } else {
+                        y.fill(T::zero());
                     }
                 } else {
-                    y.fill(T::zero());
+                    let a = action_index(&action);
+                    let start = std::time::Instant::now();
+                    with_split_hint(block.ways[a], || {
+                        if inverse {
+                            b.cone.hs_inv_prod(y, x);
+                        } else {
+                            b.cone.mul_Hs(y, x, &mut []);
+                        }
+                    });
+                    block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;
                 }
             }
             _ if inverse => {} // Retained rows are never inverted.
-            Scaling::Soc { w, eta } => {
-                let two: T = (2.).as_T();
-                let c = two * w.dot(x);
-                y.copy_from_slice(x);
-                if !y.is_empty() {
-                    y[0] = -x[0];
-                }
-                y.axpby(c, w, T::one());
-                y.scale(*eta * *eta);
-            }
+            Scaling::Soc { w, eta } => apply_soc(w, *eta, y, x, false),
             Scaling::Ore(c) => {
                 // As a PSD block: measured work sets the next call's ways,
                 // which split S₀⁻¹'s rows without changing any entry.
@@ -195,18 +225,20 @@ pub(super) fn apply_block<T: FloatT>(
                 with_split_hint(block.ways[a], || c.mul_Hs(y, x, &mut []));
                 block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;
             }
+            #[cfg(feature = "extra-cones")]
             Scaling::Dense3(h) => {
                 let mut p = 0;
                 for j in 0..3 {
                     for i in 0..=j {
-                        y[i] = h[p].mul_add(x[j], y[i]);
+                        y[i] = crate::algebra::fast_fma(h[p], x[j], y[i]);
                         if i != j {
-                            y[j] = h[p].mul_add(x[i], y[j]);
+                            y[j] = crate::algebra::fast_fma(h[p], x[i], y[j]);
                         }
                         p += 1;
                     }
                 }
             }
+            #[cfg(feature = "extra-cones")]
             Scaling::GenPower {
                 p,
                 q,
@@ -229,6 +261,29 @@ pub(super) fn apply_block<T: FloatT>(
                 y.scale(*mu);
             }
         }
+    }
+}
+
+/// Apply `H = η²(2wwᵀ - J)` (`inverse = false`) or `H⁻¹ = η⁻²(2(Jw)(Jw)ᵀ - J)`
+/// (`inverse = true`) for a second-order cone with `wᵀJw = 1`.
+fn apply_soc<T: FloatT>(w: &[T], eta: T, y: &mut [T], x: &[T], inverse: bool) {
+    let two: T = (2.).as_T();
+    y.copy_from_slice(x);
+    if y.is_empty() {
+        return;
+    }
+    y[0] = -x[0];
+    if inverse {
+        let c = two * (w[0] * x[0] - w[1..].dot(&x[1..]));
+        y[0] += c * w[0];
+        for (yi, &wi) in y[1..].iter_mut().zip(&w[1..]) {
+            *yi -= c * wi;
+        }
+        y.scale((eta * eta).recip());
+    } else {
+        let c = two * w.dot(x);
+        y.axpby(c, w, T::one());
+        y.scale(eta * eta);
     }
 }
 
@@ -410,12 +465,19 @@ pub(super) fn apply_block_pool_with_world<T: FloatT>(
     let gemm = pool.as_ref().map(|pool| (pool.as_ref(), tiles.max(1)));
     if let Some(world) = world {
         // Rank-sharded scaling products. Block row ranges are disjoint, so
-        // each rank fills its own y segment; gathered segments reproduce the
-        // serial result bitwise.
+        // each rank fills its own y segment directly and exchanges in place
+        // via `gather_subslice` (no full `y.fill(0)` or `local` allocation).
         let ((y0, y1), gather_ranges) = rank_rows(blocks, world);
-        let local = scale_owned(world, pool, tiles, blocks, &x[y0..y1], action);
-        y.fill(T::zero());
-        world.gather_slice(crate::mpi::SITE_SCALING, &local, &gather_ranges, &mut y[..]);
+        scale_owned_into(
+            world,
+            pool,
+            tiles,
+            blocks,
+            &mut y[y0..y1],
+            &x[y0..y1],
+            action,
+        );
+        world.gather_subslice(y, y0..y1, &gather_ranges);
         return;
     }
     if let Some(pool) = pool {
@@ -447,7 +509,9 @@ pub(super) fn scaling_parts<T>(blocks: &[Block<T>], ranks: usize) -> Vec<(usize,
         .map(|b| {
             let n = (b.rows.end - b.rows.start) as f64;
             match &b.scaling {
-                Scaling::Psd(_) => n.powf(1.5).max(1.0) as u64,
+                Scaling::Psd(_) | Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
+                    n.powf(1.5).max(1.0) as u64
+                }
                 _ => n.max(1.0) as u64,
             }
         })
@@ -490,6 +554,32 @@ pub(super) fn rank_rows<T>(
     (span(&blocks[b0..b0 + len]), ranges)
 }
 
+/// Scale this rank's blocks of `x` directly into `out` (its row span).
+pub(super) fn scale_owned_into<T: FloatT>(
+    world: crate::mpi::World,
+    pool: &Option<Arc<rayon::ThreadPool>>,
+    tiles: usize,
+    blocks: &mut [Block<T>],
+    out: &mut [T],
+    x: &[T],
+    action: ScalingAction<'_, T>,
+) {
+    let gemm = pool.as_ref().map(|pool| (pool.as_ref(), tiles.max(1)));
+    let (b0, len) = scaling_parts(blocks, world.size())[world.rank()];
+    let owned = &mut blocks[b0..b0 + len];
+    // One lane per owned block keeps block-level parallelism inside the
+    // rank; a serial block walk would leave the pool idle between the
+    // per-block GEMM tiles.
+    let timer = crate::receipt::start();
+    if let Some(pool) = pool.as_ref().filter(|_| owned.len() > 1) {
+        let lanes: Vec<usize> = (0..owned.len()).collect();
+        pool.install(|| split_scaling(owned, out, x, action, &lanes, gemm));
+    } else {
+        apply_blocks(owned, out, x, action, gemm);
+    }
+    crate::receipt::finish("scale.local", timer);
+}
+
 /// Scale this rank's blocks of `x` (its row span) without exchanging:
 /// returns the rank's output segment.
 pub(super) fn scale_owned<T: FloatT>(
@@ -500,21 +590,8 @@ pub(super) fn scale_owned<T: FloatT>(
     x: &[T],
     action: ScalingAction<'_, T>,
 ) -> Vec<T> {
-    let gemm = pool.as_ref().map(|pool| (pool.as_ref(), tiles.max(1)));
-    let (b0, len) = scaling_parts(blocks, world.size())[world.rank()];
-    let owned = &mut blocks[b0..b0 + len];
     let mut local = vec![T::zero(); x.len()];
-    // One lane per owned block keeps block-level parallelism inside the
-    // rank; a serial block walk would leave the pool idle between the
-    // per-block GEMM tiles.
-    let timer = crate::receipt::start();
-    if let Some(pool) = pool.as_ref().filter(|_| owned.len() > 1) {
-        let lanes: Vec<usize> = (0..owned.len()).collect();
-        pool.install(|| split_scaling(owned, &mut local, x, action, &lanes, gemm));
-    } else {
-        apply_blocks(owned, &mut local, x, action, gemm);
-    }
-    crate::receipt::finish("scale.local", timer);
+    scale_owned_into(world, pool, tiles, blocks, &mut local, x, action);
     local
 }
 

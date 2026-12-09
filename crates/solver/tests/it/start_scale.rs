@@ -86,13 +86,6 @@ fn start_scale_settings_are_validated() {
         };
         assert!(rejected(settings), "initial_tau {tau}");
     }
-    for beta in [-0.1, 1.0] {
-        let settings = DefaultSettings::<f64> {
-            taukappa_proximity: beta,
-            ..DefaultSettings::default()
-        };
-        assert!(rejected(settings), "taukappa_proximity {beta}");
-    }
     for floor in [-0.1, 1.0] {
         let settings = DefaultSettings::<f64> {
             centering_floor: floor,
@@ -100,15 +93,4 @@ fn start_scale_settings_are_validated() {
         };
         assert!(rejected(settings), "centering_floor {floor}");
     }
-}
-
-#[test]
-fn taukappa_proximity_keeps_solving() {
-    let settings = DefaultSettings::<f64> {
-        taukappa_proximity: 0.01,
-        ..DefaultSettings::default()
-    };
-    let (status, obj, _) = solve::<f64>(settings);
-    assert_eq!(status, SolverStatus::Solved);
-    assert!((obj - 6.0).abs() < 1e-6);
 }

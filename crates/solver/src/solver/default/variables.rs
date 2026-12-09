@@ -2,41 +2,15 @@ use super::*;
 use crate::algebra::*;
 use crate::solver::{
     cones::{CompositeCone, Cone, PrimalOrDualCone},
-    core::{
-        traits::{Settings, Variables},
-        ScalingStrategy, StepDirection,
-    },
+    core::{ScalingStrategy, StepDirection},
 };
 use rayon::prelude::*;
-
-/// Shorten `α` by `shrink` (at most 50 times) until the homogeneous pair
-/// stays in the neighborhood `τκ ≥ β·μ` at the new point, where
-/// `sᵀz(α) = c₀ + α·c₁ + α²·c₂` and `tk = [τ, κ, Δτ, Δκ]`.
-pub(crate) fn taukappa_backtrack<T: FloatT>(
-    c: [T; 3],
-    tk: [T; 4],
-    degree: usize,
-    mut α: T,
-    beta: T,
-    shrink: T,
-) -> T {
-    let central = T::from_usize(degree + 1).unwrap();
-    for _ in 0..50 {
-        let pair = (tk[0] + α * tk[2]) * (tk[1] + α * tk[3]);
-        let mu = (c[0] + α * (c[1] + α * c[2]) + pair) / central;
-        if !(pair < beta * mu) {
-            break;
-        }
-        α *= shrink;
-    }
-    α
-}
 
 // ---------------
 // Variables type for default problem format
 // ---------------
 
-/// Standard-form solver type implementing the [`Variables`](crate::solver::core::traits::Variables) trait
+/// Primal, slack, dual, and homogenization variables for a standard-form conic program.
 pub struct DefaultVariables<T> {
     /// scaled primal variables
     pub x: Vec<T>,
@@ -87,11 +61,12 @@ where
     }
 }
 
-impl<T> Variables<T> for DefaultVariables<T>
+impl<T> DefaultVariables<T>
 where
     T: FloatT,
 {
-    fn write_checkpoint(
+    /// Write the iterate to a checkpoint file.
+    pub fn write_checkpoint(
         &self,
         data: &DefaultProblemData<T>,
         path: &std::path::Path,
@@ -107,7 +82,10 @@ where
         )
     }
 
-    fn read_checkpoint(
+    /// Replace the iterate from a checkpoint file of a problem with the same
+    /// structure; returns whether the problem data was identical (exact
+    /// continuation) rather than nearby (hot start).
+    pub fn read_checkpoint(
         &mut self,
         data: &DefaultProblemData<T>,
         path: &std::path::Path,
@@ -140,12 +118,11 @@ where
         Ok(exact)
     }
 
-    type D = DefaultProblemData<T>;
-    type R = DefaultResiduals<T>;
-    type C = CompositeCone<T>;
-    type SE = DefaultSettings<T>;
-
-    fn calc_mu(&mut self, residuals: &DefaultResiduals<T>, cones: &CompositeCone<T>) -> T {
+    pub(crate) fn calc_mu(
+        &mut self,
+        residuals: &DefaultResiduals<T>,
+        cones: &CompositeCone<T>,
+    ) -> T {
         if self.fixed_tau {
             return residuals.products.sz / T::from_usize(cones.degree().max(1)).unwrap();
         }
@@ -153,7 +130,7 @@ where
         (residuals.products.sz + self.τ * self.κ) / denom
     }
 
-    fn affine_step_rhs(
+    pub(crate) fn affine_step_rhs(
         &mut self,
         residuals: &DefaultResiduals<T>,
         variables: &Self,
@@ -166,7 +143,8 @@ where
         self.κ = variables.τ * variables.κ;
     }
 
-    fn combined_step_rhs(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn combined_step_rhs(
         &mut self,
         residuals: &DefaultResiduals<T>,
         variables: &Self,
@@ -179,7 +157,7 @@ where
         self.combined_rhs_impl(residuals, variables, cones, step, σ, μ, m, false);
     }
 
-    fn combined_step_rhs_prepared(
+    pub(crate) fn combined_step_rhs_prepared(
         &mut self,
         residuals: &DefaultResiduals<T>,
         variables: &Self,
@@ -191,7 +169,7 @@ where
         self.combined_rhs_impl(residuals, variables, cones, step, σ, μ, T::one(), true);
     }
 
-    fn centrality_correction(
+    pub(crate) fn centrality_correction(
         &mut self,
         step: &Self,
         variables: &Self,
@@ -220,7 +198,7 @@ where
         changed
     }
 
-    fn prepare_affine_step_length(
+    pub(crate) fn prepare_affine_step_length(
         &self,
         step: &mut Self,
         cones: &mut CompositeCone<T>,
@@ -237,18 +215,12 @@ where
             T::max_value()
         };
         let α = [ατ, ακ, T::one()].minimum();
-        let (αz, αs) = cones.prepare_affine_bounds(
-            &mut step.z,
-            &mut step.s,
-            &self.z,
-            &self.s,
-            settings.core(),
-            α,
-        );
+        let (αz, αs) =
+            cones.prepare_affine_bounds(&mut step.z, &mut step.s, &self.z, &self.s, settings, α);
         T::min(αz, αs)
     }
 
-    fn calc_step_length(
+    pub(crate) fn calc_step_length(
         &self,
         step: &Self,
         cones: &mut CompositeCone<T>,
@@ -258,7 +230,7 @@ where
         self.step_length_in(step, cones, settings, step_direction, false)
     }
 
-    fn step_admits(
+    pub(crate) fn step_admits(
         &self,
         step: &Self,
         cones: &mut CompositeCone<T>,
@@ -279,16 +251,16 @@ where
             return None;
         }
         // calc_step_length's bound is f·min(ατ, ακ, 1, cone bounds).
-        let a = α / settings.core().max_step_fraction;
+        let a = α / settings.max_step_fraction;
         Some(
             a <= T::one()
                 && self.τ + a * step.τ >= T::zero()
                 && self.κ + a * step.κ >= T::zero()
-                && cones.step_admits(&step.z, &step.s, &self.z, &self.s, settings.core(), a),
+                && cones.step_admits(&step.z, &step.s, &self.z, &self.s, settings, a),
         )
     }
 
-    fn calc_kkt_step_length(
+    pub(crate) fn calc_kkt_step_length(
         &self,
         step: &Self,
         cones: &mut CompositeCone<T>,
@@ -297,7 +269,7 @@ where
         self.step_length_in(step, cones, settings, StepDirection::Combined, true)
     }
 
-    fn add_step(&mut self, step: &Self, α: T) {
+    pub(crate) fn add_step(&mut self, step: &Self, α: T) {
         self.x.axpby(α, &step.x, T::one());
         self.s.axpby(α, &step.s, T::one());
         self.z.axpby(α, &step.z, T::one());
@@ -305,7 +277,7 @@ where
         self.κ += α * step.κ;
     }
 
-    fn add_step_with_pool(
+    pub(crate) fn add_step_with_pool(
         &mut self,
         step: &Self,
         α: T,
@@ -344,7 +316,7 @@ where
         self.κ += α * step.κ;
     }
 
-    fn advance_from(
+    pub(crate) fn advance_from(
         &mut self,
         prev: &mut Self,
         step: &Self,
@@ -353,46 +325,52 @@ where
     ) {
         let same = |a: &[T], b: &[T]| a.len() == b.len();
         let shaped = same(&self.x, &prev.x) && same(&self.s, &prev.s) && same(&self.z, &prev.z);
-        let Some(pool) = pool.as_ref().filter(|_| shaped) else {
+        if !shaped {
             prev.copy_from(self);
             self.add_step_with_pool(step, α, pool);
             return;
-        };
+        }
         // The current buffers become the previous iterate, and the step is
-        // written into the other ones with `add_step`'s expression.
+        // written into the other ones with `add_step`'s expression (avoids
+        // copying `self` into `prev` on both serial and pooled paths).
         std::mem::swap(&mut self.x, &mut prev.x);
         std::mem::swap(&mut self.s, &mut prev.s);
         std::mem::swap(&mut self.z, &mut prev.z);
         (prev.τ, prev.κ) = (self.τ, self.κ);
-        const CHUNK: usize = 2048;
-        fn par_step<T: FloatT>(w: &mut [T], a: T, x: &[T], y: &[T]) {
-            let b = T::one();
-            w.par_chunks_mut(CHUNK)
-                .zip(x.par_chunks(CHUNK))
-                .zip(y.par_chunks(CHUNK))
-                .for_each(|((w, x), y)| {
-                    for ((w, x), y) in w.iter_mut().zip(x).zip(y) {
-                        *w = a * (*x) + b * (*y);
-                    }
-                });
+        if let Some(pool) = pool.as_ref() {
+            const CHUNK: usize = 2048;
+            fn par_step<T: FloatT>(w: &mut [T], a: T, x: &[T], y: &[T]) {
+                w.par_chunks_mut(CHUNK)
+                    .zip(x.par_chunks(CHUNK))
+                    .zip(y.par_chunks(CHUNK))
+                    .for_each(|((w, x), y)| {
+                        for ((w, &x), &y) in w.iter_mut().zip(x).zip(y) {
+                            *w = crate::algebra::fast_fma(a, x, y);
+                        }
+                    });
+            }
+            let (x, s, z) = (&mut self.x, &mut self.s, &mut self.z);
+            pool.install(|| {
+                rayon::join(
+                    || par_step(x, α, &step.x, &prev.x),
+                    || {
+                        rayon::join(
+                            || par_step(s, α, &step.s, &prev.s),
+                            || par_step(z, α, &step.z, &prev.z),
+                        )
+                    },
+                );
+            });
+        } else {
+            self.x.waxpby(α, &step.x, T::one(), &prev.x);
+            self.s.waxpby(α, &step.s, T::one(), &prev.s);
+            self.z.waxpby(α, &step.z, T::one(), &prev.z);
         }
-        let (x, s, z) = (&mut self.x, &mut self.s, &mut self.z);
-        pool.install(|| {
-            rayon::join(
-                || par_step(x, α, &step.x, &prev.x),
-                || {
-                    rayon::join(
-                        || par_step(s, α, &step.s, &prev.s),
-                        || par_step(z, α, &step.z, &prev.z),
-                    )
-                },
-            );
-        });
         self.τ += α * step.τ;
         self.κ += α * step.κ;
     }
 
-    fn symmetric_initialization(&mut self, cones: &mut CompositeCone<T>) {
+    pub(crate) fn symmetric_initialization(&mut self, cones: &mut CompositeCone<T>) {
         _shift_to_cone_interior(&mut self.s, cones, PrimalOrDualCone::PrimalCone);
         _shift_to_cone_interior(&mut self.z, cones, PrimalOrDualCone::DualCone);
 
@@ -401,7 +379,7 @@ where
         self.fixed_tau = false;
     }
 
-    fn unit_initialization(&mut self, cones: &CompositeCone<T>) {
+    pub(crate) fn unit_initialization(&mut self, cones: &CompositeCone<T>) {
         cones.unit_initialization(&mut self.z, &mut self.s);
 
         self.x.set(T::zero());
@@ -410,33 +388,7 @@ where
         self.fixed_tau = false;
     }
 
-    fn taukappa_backtrack(
-        &self,
-        step: &Self,
-        α: T,
-        beta: T,
-        shrink: T,
-        cones: &CompositeCone<T>,
-    ) -> T {
-        if self.fixed_tau {
-            return α;
-        }
-        let c = [
-            self.s.dot(&self.z),
-            self.s.dot(&step.z) + self.z.dot(&step.s),
-            step.s.dot(&step.z),
-        ];
-        taukappa_backtrack(
-            c,
-            [self.τ, self.κ, step.τ, step.κ],
-            cones.degree(),
-            α,
-            beta,
-            shrink,
-        )
-    }
-
-    fn unit_primal_initialization(&mut self, cones: &CompositeCone<T>) -> bool {
+    pub(crate) fn unit_primal_initialization(&mut self, cones: &CompositeCone<T>) -> bool {
         if !self.z.is_finite() {
             return false;
         }
@@ -450,12 +402,12 @@ where
         true
     }
 
-    fn set_initial_tau(&mut self, tau: T) {
+    pub(crate) fn set_initial_tau(&mut self, tau: T) {
         self.τ = tau;
         self.κ = T::recip(tau);
     }
 
-    fn keep_start_side(&mut self, dual: bool) {
+    pub(crate) fn keep_start_side(&mut self, dual: bool) {
         let tau = self.τ;
         if dual {
             self.z.scale(tau);
@@ -466,93 +418,20 @@ where
         self.κ = T::one();
     }
 
-    fn tau(&self) -> Option<T> {
-        Some(self.τ)
-    }
-
-    fn freeze_tau(&mut self) -> bool {
-        self.fixed_tau = true;
-        true
-    }
-
-    fn tau_frozen(&self) -> bool {
-        self.fixed_tau
-    }
-
-    /// Only with τ fixed and P = 0: r_z then depends on (x, s) alone and r_x
-    /// on z alone, so each residual falls by its own step (SDPB's α_P, α_D).
-    fn split_step(
-        &self,
-        step: &mut Self,
-        α: T,
-        data: &DefaultProblemData<T>,
-        cones: &mut CompositeCone<T>,
-        settings: &DefaultSettings<T>,
-    ) -> T {
-        if !self.fixed_tau || data.P.nnz() != 0 || !crate::solver::core::test_split_step() {
-            return α;
-        }
-        // The composite step length returns one common bound: get each part
-        // with the other part's direction zeroed (test switch only).
-        let zero = vec![T::zero(); step.s.len()];
-        let αz = T::min(
-            cones
-                .step_length(&step.z, &zero, &self.z, &self.s, settings.core(), T::one())
-                .0,
-            T::one(),
-        );
-        let αs = T::min(
-            cones
-                .step_length(&zero, &step.s, &self.z, &self.s, settings.core(), T::one())
-                .1,
-            T::one(),
-        );
-        let f = settings.core().max_step_fraction;
-        let (αp, αd) = (αs * f, αz * f);
-        let a = T::min(αp, αd);
-        if !(a > T::zero()) {
-            return α;
-        }
-        step.x.scale(αp / a);
-        step.s.scale(αp / a);
-        step.z.scale(αd / a);
-        a
-    }
-
-    fn slack_dual_norms(&self) -> (T, T) {
+    pub(crate) fn slack_dual_norms(&self) -> (T, T) {
         (self.s.norm_inf(), self.z.norm_inf())
     }
 
-    fn scale_stats(&self) -> String {
-        let f = |v: T| v.to_f64().unwrap_or(f64::NAN);
-        format!(
-            "x_inf={:.3e} x_2={:.3e} s_inf={:.3e} s_2={:.3e} z_inf={:.3e} z_2={:.3e} sz={:.3e} tau={:.3e} kappa={:.3e}",
-            f(self.x.norm_inf()),
-            f(self.x.norm()),
-            f(self.s.norm_inf()),
-            f(self.s.norm()),
-            f(self.z.norm_inf()),
-            f(self.z.norm()),
-            f(self.s.dot(&self.z)),
-            f(self.τ),
-            f(self.κ)
-        )
+    pub(crate) fn slack_dual_scale(&self) -> T {
+        let (s, z) = self.slack_dual_norms();
+        s * z
     }
 
-    fn new_like(&self) -> Self {
+    pub(crate) fn new_like(&self) -> Self {
         Self::new(self.x.len(), self.s.len())
     }
-    fn interpolate(&mut self, left: &Self, right: &Self, weight: T) {
-        self.copy_from(left);
-        let a = T::one() - weight;
-        self.x.axpby(weight, &right.x, a);
-        self.s.axpby(weight, &right.s, a);
-        self.z.axpby(weight, &right.z, a);
-        self.τ = a * left.τ + weight * right.τ;
-        self.κ = a * left.κ + weight * right.κ;
-    }
 
-    fn copy_from(&mut self, src: &Self) {
+    pub(crate) fn copy_from(&mut self, src: &Self) {
         self.x.copy_from(&src.x);
         self.s.copy_from(&src.s);
         self.z.copy_from(&src.z);
@@ -560,7 +439,7 @@ where
         self.κ = src.κ;
     }
 
-    fn scale_cones(
+    pub(crate) fn scale_cones(
         &self,
         cones: &mut CompositeCone<T>,
         μ: T,
@@ -569,7 +448,7 @@ where
         cones.update_scaling(&self.s, &self.z, μ, scaling_strategy)
     }
 
-    fn scale_cones_with_tail(
+    pub(crate) fn scale_cones_with_tail(
         &self,
         cones: &mut CompositeCone<T>,
         μ: T,
@@ -579,7 +458,7 @@ where
         cones.update_scaling_with_tail(&self.s, &self.z, μ, scaling_strategy, tail)
     }
 
-    fn barrier(&self, step: &Self, α: T, cones: &mut CompositeCone<T>) -> T {
+    pub(crate) fn barrier(&self, step: &Self, α: T, cones: &mut CompositeCone<T>) -> T {
         let central_coef = (cones.degree() + 1).as_T();
 
         let cur_τ = self.τ + α * step.τ;
@@ -608,21 +487,6 @@ where
 {
     let (min_margin, pos_margin) = cones.margins(z, pd);
     let (first, second) = interior_shifts(min_margin, pos_margin, cones.degree());
-    if std::env::var_os("SDPX_START_STATS").is_some() {
-        let side = match pd {
-            PrimalOrDualCone::PrimalCone => "primal",
-            PrimalOrDualCone::DualCone => "dual",
-        };
-        let f = |v: T| v.to_f64().unwrap_or(f64::NAN);
-        eprintln!(
-            "start-stats interior side={side} degree={} min_margin={:.3e} pos_margin={:.3e} first_shift={:.3e} second_shift={:.3e}",
-            cones.degree(),
-            f(min_margin),
-            f(pos_margin),
-            f(first),
-            f(second.unwrap_or(T::zero()))
-        );
-    }
     cones.scaled_unit_shift(z, first, pd);
     if let Some(second) = second {
         cones.scaled_unit_shift(z, second, pd);
@@ -675,10 +539,6 @@ where
         self.κ *= scaleinv;
     }
 
-    pub(crate) fn dims(&self) -> (usize, usize) {
-        (self.x.len(), self.s.len())
-    }
-
     /// An independent copy of the iterate.
     pub(crate) fn copy_of(&self) -> Self {
         Self {
@@ -720,9 +580,9 @@ impl<T: FloatT> DefaultVariables<T> {
 
         let α = [ατ, ακ, T::one()].minimum();
         let (αz, αs) = if kkt {
-            cones.kkt_step_length(&step.z, &step.s, &self.z, &self.s, settings.core(), α)
+            cones.kkt_step_length(&step.z, &step.s, &self.z, &self.s, settings, α)
         } else {
-            cones.step_length(&step.z, &step.s, &self.z, &self.s, settings.core(), α)
+            cones.step_length(&step.z, &step.s, &self.z, &self.s, settings, α)
         };
 
         // itself only allows for a single maximum value.
@@ -732,17 +592,17 @@ impl<T: FloatT> DefaultVariables<T> {
         let mut α = T::min(αz, αs);
 
         if step_direction == StepDirection::Combined {
-            if crate::solver::core::traits::ConeCollection::has_free_ore(cones) {
+            if cones.has_free_ore() {
                 let pool = cones.thread_pool();
                 α = CompositeCone::certify_ore_step(
                     [(cones, [&step.z[..], &step.s, &self.z, &self.s])],
-                    settings.core(),
+                    settings,
                     α,
                     kkt,
                     pool.as_deref(),
                 );
             } else {
-                α *= settings.core().max_step_fraction;
+                α *= settings.max_step_fraction;
             }
         }
 

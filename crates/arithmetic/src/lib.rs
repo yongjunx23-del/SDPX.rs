@@ -30,6 +30,7 @@ mod exactdot;
 #[cfg(test)]
 mod integer;
 pub use exact::Exact;
+pub mod sys;
 mod wire;
 
 /// Operations required by the solver, without Float's 64-bit integer_decode.
@@ -62,8 +63,13 @@ pub trait Scalar:
     fn decimal_string(&self) -> String {
         self.to_string()
     }
+    /// Compile-time precision in significant binary digits.
+    const PRECISION_BITS: usize;
     /// Number of significant binary digits in arithmetic.
-    fn precision_bits() -> usize;
+    #[inline(always)]
+    fn precision_bits() -> usize {
+        Self::PRECISION_BITS
+    }
     fn epsilon() -> Self;
     fn max_value() -> Self;
     fn min_value() -> Self;
@@ -211,10 +217,7 @@ macro_rules! primitive_scalar {
                 word[..bytes.len()].copy_from_slice(&bytes);
                 Some(Self::from_bits(u64::from_le_bytes(word) as _))
             }
-            #[inline]
-            fn precision_bits() -> usize {
-                Self::MANTISSA_DIGITS as usize
-            }
+            const PRECISION_BITS: usize = Self::MANTISSA_DIGITS as usize;
             #[inline]
             fn epsilon() -> Self {
                 Self::EPSILON
@@ -319,10 +322,78 @@ macro_rules! primitive_scalar {
             fn max(self, b: Self) -> Self {
                 self.max(b)
             }
+            #[inline]
+            fn dot_slices(a: &[Self], b: &[Self]) -> Self {
+                debug_assert_eq!(a.len(), b.len());
+                #[cfg(target_arch = "x86_64")]
+                if f64_has_fma() {
+                    // SAFETY: `f64_has_fma()` checked CPU FMA support.
+                    return unsafe { f64_dot_slices_fma(0.0, a, b) };
+                }
+                let mut acc = 0.0;
+                for (&x, &y) in a.iter().zip(b) {
+                    acc = x.mul_add(y, acc);
+                }
+                acc
+            }
+            #[inline]
+            fn dot_fma<'a, I>(pairs: I) -> Self
+            where
+                I: IntoIterator<Item = (&'a Self, &'a Self)>,
+                I::IntoIter: Clone,
+            {
+                #[cfg(target_arch = "x86_64")]
+                if f64_has_fma() {
+                    let mut acc = 0.0;
+                    let mut xs = [0.0f64; 32];
+                    let mut ys = [0.0f64; 32];
+                    let mut n = 0usize;
+                    for (&x, &y) in pairs {
+                        xs[n] = x;
+                        ys[n] = y;
+                        n += 1;
+                        if n == 32 {
+                            // SAFETY: `f64_has_fma()` checked CPU FMA support.
+                            acc = unsafe { f64_dot_slices_fma(acc, &xs, &ys) };
+                            n = 0;
+                        }
+                    }
+                    if n > 0 {
+                        // SAFETY: `f64_has_fma()` checked CPU FMA support.
+                        acc = unsafe { f64_dot_slices_fma(acc, &xs[..n], &ys[..n]) };
+                    }
+                    return acc;
+                }
+                pairs
+                    .into_iter()
+                    .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+            }
         }
     };
 }
-primitive_scalar!(f32);
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn f64_has_fma() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static FMA: AtomicU8 = AtomicU8::new(0);
+    match FMA.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let has = std::is_x86_feature_detected!("fma");
+            FMA.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+            has
+        }
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn f64_dot_slices_fma(mut acc: f64, a: &[f64], b: &[f64]) -> f64 {
+    for (&x, &y) in a.iter().zip(b) {
+        acc = x.mul_add(y, acc);
+    }
+    acc
+}
 primitive_scalar!(f64);
 
 const ROUND: mpfr::rnd_t = mpfr::rnd_t::RNDN;
@@ -550,6 +621,14 @@ impl<const N: usize> MpFloat<N> {
         {
             return Self::dot_fma_chain([(a, b), (c, d)]);
         }
+        let ab_reg = a.kind.abs() == mpfr::REGULAR_KIND && b.kind.abs() == mpfr::REGULAR_KIND;
+        let cd_reg = c.kind.abs() == mpfr::REGULAR_KIND && d.kind.abs() == mpfr::REGULAR_KIND;
+        if !ab_reg && cd_reg {
+            return *c * *d;
+        }
+        if ab_reg && !cd_reg {
+            return *a * *b;
+        }
         let fmma = || {
             let (a, b, c, d) = (
                 a.descriptor(),
@@ -558,16 +637,14 @@ impl<const N: usize> MpFloat<N> {
                 d.descriptor(),
             );
             Self::output(|r| unsafe {
-                mpfr::fmma(r, &a, &b, &c, &d, ROUND);
+                let inex = mpfr::fmma(r, &a, &b, &c, &d, ROUND);
+                // Guard against MPFR returning an unclamped exponent on underflow.
+                mpfr::check_range(r, inex, ROUND);
             })
         };
         // The narrow exact kernel declines to fmma, preserving one rounding.
         // Zero operands use MPFR so the sign of an all-zero sum is retained.
-        if N <= exactdot::INLINE_N
-            && [a, b, c, d]
-                .iter()
-                .all(|v| v.kind.abs() == mpfr::REGULAR_KIND)
-        {
+        if N <= exactdot::INLINE_N && ab_reg && cd_reg {
             Self::fmma_regular(a, b, c, d)
                 .unwrap_or_else(|| exactdot::dot([(a, b), (c, d)], |_| fmma()))
         } else {
@@ -639,9 +716,18 @@ impl<const N: usize> MpFloat<N> {
     /// in force; out-of-range results round once to infinity or zero. Where
     /// `c_long` is narrower than `i64`, two exact half-steps cover the full
     /// `shift` range with the same semantics.
+    #[inline]
     pub fn scale_pow2(self, shift: i64) -> Self {
-        if shift == 0 {
+        if shift == 0 || self.kind.abs() != mpfr::REGULAR_KIND {
             return self;
+        }
+        if let Some(e) = (self.exponent as i64).checked_add(shift) {
+            if Self::exponent_in_range(e) {
+                return Self {
+                    exponent: e as i32,
+                    ..self
+                };
+            }
         }
         match std::os::raw::c_long::try_from(shift) {
             Ok(n) => {
@@ -720,29 +806,34 @@ impl<const N: usize> MpFloat<N> {
             };
             return self.round_product(b, prod, e);
         }
-        exactdot::with_limbs::<N, _>(|prod| {
-            let prod = &mut prod[..2 * N];
-            exactdot::mul_limbs::<N>(&self.limbs, &b.limbs, prod);
-            self.round_product(b, prod, e)
-        })
+        // `mul_limbs` writes all `2 * N` limbs without reading prior values.
+        let mut prod = [0u64; 2 * exactdot::SCHOOLBOOK_N];
+        let prod = &mut prod[..2 * N];
+        exactdot::mul_limbs::<N>(&self.limbs, &b.limbs, prod);
+        self.round_product(b, prod, e)
     }
     /// Whether `e` lies in MPFR's exponent range. Nothing in this workspace
     /// narrows the default range ±(2^30 - 1), which holds every result of
-    /// the inline kernels; that is checked once per process, sparing two
-    /// thread-local reads per operation.
+    /// the inline kernels; checked once per thread to stay faithful to MPFR's
+    /// thread-local emin/emax.
     #[inline]
     fn exponent_in_range(e: i64) -> bool {
-        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
         const DEFAULT: i64 = (1 << 30) - 1;
-        static RANGE: AtomicU8 = AtomicU8::new(0);
+        std::thread_local! {
+            static RANGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
         if (-DEFAULT..=DEFAULT).contains(&e) {
-            match RANGE.load(Relaxed) {
+            let cached = RANGE.with(|c| c.get());
+            match cached {
                 1 => return true,
                 0 => {
                     let default = unsafe {
                         mpfr::get_emin() as i64 <= -DEFAULT && mpfr::get_emax() as i64 >= DEFAULT
                     };
-                    RANGE.store(if default { 1 } else { 2 }, Relaxed);
+                    RANGE.with(|c| c.set(if default { 1 } else { 2 }));
+                    if default {
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -820,6 +911,11 @@ impl<const N: usize> MpFloat<N> {
         let p = Self::PRECISION_BITS as i64;
         let ep = self.exponent as i64 + a.exponent as i64;
         let d = ep - b.exponent as i64;
+        // When |self * a| < 2^ep <= 2^(b.exp - p - 2), the product is strictly
+        // below half of the smaller ULP around `b`, so nearest-even is `*b`.
+        if d <= -(p + 2) {
+            return Some(*b);
+        }
         // 2N+2 limbs hold the full product, shifted addend, and one carry bit.
         if !(-127..=p + 127).contains(&d) {
             return None;
@@ -861,7 +957,7 @@ impl<const N: usize> MpFloat<N> {
     /// shifted addend touches are added, so the product is never shifted.
     /// One nearest-even rounding reads the top limbs and a sticky scan;
     /// results outside MPFR's exponent range return `None` for MPFR.
-    #[inline(always)]
+    #[inline]
     fn fma_low(
         x: &[u64; N],
         y: &[u64; N],
@@ -875,24 +971,40 @@ impl<const N: usize> MpFloat<N> {
             let w = 2 * N + 2;
             let buf = &mut buf[..w];
             exactdot::mul_limbs::<N>(x, y, &mut buf[..2 * N]);
-            // The addend is z·2^s with s = p - d in [0, p+127]: limbs q..=q+N,
-            // added by GMP's assembly over the N limbs it overlaps.
+            // The addend is z·2^s with s = p - d in [0, p+127]: limbs q..=q+N.
             let s = (64 * N as i64 - d) as usize;
             let (q, r) = (s / 64, (s % 64) as u32);
             // The sum is below 2^(128N+128), so carries and borrows stay
             // inside the 2N+2 limbs.
             let mut lane = *z;
-            // SAFETY: `lane` and `z` are distinct N-limb arrays and 0 < r < 64.
             let top = if r == 0 {
                 0
+            } else if N <= 4 {
+                let top = z[N - 1] >> (64 - r);
+                for i in (1..N).rev() {
+                    lane[i] = (z[i] << r) | (z[i - 1] >> (64 - r));
+                }
+                lane[0] = z[0] << r;
+                top
             } else {
+                // SAFETY: `lane` and `z` are distinct N-limb arrays and 0 < r < 64.
                 unsafe { gmp::mpn_lshift(lane.as_mut_ptr(), z.as_ptr(), N as _, r) }
             };
-            // SAFETY: q <= N + 1, so limbs q..q+N lie inside the 2N+2-limb buffer;
-            // GMP allows the destination to equal the first source.
-            let at = unsafe { buf.as_mut_ptr().add(q) };
             let negative = if sx == sy {
-                let c = unsafe { gmp::mpn_add_n(at, at, lane.as_ptr(), N as _) };
+                let c = if N <= 4 {
+                    let mut carry = false;
+                    for i in 0..N {
+                        let (v, c1) = buf[q + i].overflowing_add(lane[i]);
+                        let (v, c2) = v.overflowing_add(carry as u64);
+                        buf[q + i] = v;
+                        carry = c1 | c2;
+                    }
+                    carry as u64
+                } else {
+                    // SAFETY: q <= N + 1, so limbs q..q+N lie inside `buf`.
+                    let at = unsafe { buf.as_mut_ptr().add(q) };
+                    unsafe { gmp::mpn_add_n(at, at, lane.as_ptr(), N as _) }
+                };
                 let (mut i, mut carry) = (q + N, top + c);
                 while carry != 0 {
                     let (v, o) = buf[i].overflowing_add(carry);
@@ -902,7 +1014,20 @@ impl<const N: usize> MpFloat<N> {
                 }
                 sx
             } else {
-                let b = unsafe { gmp::mpn_sub_n(at, at, lane.as_ptr(), N as _) };
+                let b = if N <= 4 {
+                    let mut borrow = false;
+                    for i in 0..N {
+                        let (v, b1) = buf[q + i].overflowing_sub(lane[i]);
+                        let (v, b2) = v.overflowing_sub(borrow as u64);
+                        buf[q + i] = v;
+                        borrow = b1 | b2;
+                    }
+                    borrow as u64
+                } else {
+                    // SAFETY: q <= N + 1, so limbs q..q+N lie inside `buf`.
+                    let at = unsafe { buf.as_mut_ptr().add(q) };
+                    unsafe { gmp::mpn_sub_n(at, at, lane.as_ptr(), N as _) }
+                };
                 let (mut i, mut borrow) = (q + N, top + b);
                 while borrow != 0 && i < w {
                     let (v, o) = buf[i].overflowing_sub(borrow);
@@ -912,7 +1037,17 @@ impl<const N: usize> MpFloat<N> {
                 }
                 if borrow != 0 {
                     // The addend dominates: two's-complement negation.
-                    unsafe { gmp::mpn_neg(buf.as_mut_ptr(), buf.as_ptr(), w as _) };
+                    if N <= 4 {
+                        let mut carry = 1u64;
+                        for limb in buf.iter_mut() {
+                            let (v, o) = (!*limb).overflowing_add(carry);
+                            *limb = v;
+                            carry = o as u64;
+                        }
+                    } else {
+                        let ptr = buf.as_mut_ptr();
+                        unsafe { gmp::mpn_neg(ptr, ptr, w as _) };
+                    }
                     sy
                 } else {
                     sx
@@ -985,13 +1120,15 @@ impl<const N: usize> MpFloat<N> {
     /// an N-limb schoolbook quotient of Ma·2^P by Mb on GMP's `submul_1`,
     /// with the round and sticky bits from the remainder. Equal to
     /// `mpfr_div` bit for bit; `None` defers to MPFR.
-    #[inline]
     fn div_regular(&self, b: &Self) -> Option<Self> {
         // Measured through 16 limbs (1024 bits −9% per division).
+        const SAFE: i64 = 1 << 29;
         if N < DIV_MIN_N
             || N > 16
             || self.kind.abs() != mpfr::REGULAR_KIND
             || b.kind.abs() != mpfr::REGULAR_KIND
+            || !(-SAFE..=SAFE).contains(&(self.exponent as i64))
+            || !(-SAFE..=SAFE).contains(&(b.exponent as i64))
         {
             return None;
         }
@@ -1030,27 +1167,71 @@ impl<const N: usize> MpFloat<N> {
                     let j = 2 * N - 3 - k;
                     let lo = j + 2 - N;
                     let qq = if n1 == d1 && np[j + 1] == d0 {
-                        // SAFETY: np[lo..lo+N] and d are disjoint N-limb ranges.
-                        unsafe {
-                            gmp::mpn_submul_1(np[lo..].as_mut_ptr(), d.as_ptr(), N as _, u64::MAX)
-                        };
+                        if N <= 4 {
+                            let mut borrow = 0u64;
+                            for i in 0..N {
+                                let p = d[i] as u128 * u64::MAX as u128 + borrow as u128;
+                                let (pl, ph) = (p as u64, (p >> 64) as u64);
+                                let (v, o) = np[lo + i].overflowing_sub(pl);
+                                np[lo + i] = v;
+                                borrow = ph + o as u64;
+                            }
+                        } else {
+                            // SAFETY: np[lo..lo+N] and d are disjoint N-limb ranges.
+                            unsafe {
+                                gmp::mpn_submul_1(
+                                    np[lo..].as_mut_ptr(),
+                                    d.as_ptr(),
+                                    N as _,
+                                    u64::MAX,
+                                )
+                            };
+                        }
                         n1 = np[j + 1];
                         u64::MAX
                     } else {
                         let (mut qq, r1, r0) = div_3by2(n1, np[j + 1], np[j], d1, d0, dinv);
-                        // SAFETY: np[lo..j] and d[..N-2] are disjoint.
-                        let cy = unsafe {
-                            gmp::mpn_submul_1(np[lo..].as_mut_ptr(), d.as_ptr(), (N - 2) as _, qq)
+                        let cy = if N <= 4 {
+                            let mut borrow = 0u64;
+                            for i in 0..N - 2 {
+                                let p = d[i] as u128 * qq as u128 + borrow as u128;
+                                let (pl, ph) = (p as u64, (p >> 64) as u64);
+                                let (v, o) = np[lo + i].overflowing_sub(pl);
+                                np[lo + i] = v;
+                                borrow = ph + o as u64;
+                            }
+                            borrow
+                        } else {
+                            // SAFETY: np[lo..j] and d[..N-2] are disjoint.
+                            unsafe {
+                                gmp::mpn_submul_1(
+                                    np[lo..].as_mut_ptr(),
+                                    d.as_ptr(),
+                                    (N - 2) as _,
+                                    qq,
+                                )
+                            }
                         };
                         let cy1 = (r0 < cy) as u64;
                         np[j] = r0.wrapping_sub(cy);
                         let borrow = r1 < cy1;
                         n1 = r1.wrapping_sub(cy1);
                         if borrow {
-                            // SAFETY: np[lo..=j] and d[..N-1] are disjoint.
-                            let c = unsafe {
-                                let at = np[lo..].as_mut_ptr();
-                                gmp::mpn_add_n(at, at, d.as_ptr(), (N - 1) as _)
+                            let c = if N <= 4 {
+                                let mut carry = false;
+                                for i in 0..N - 1 {
+                                    let (v, c1) = np[lo + i].overflowing_add(d[i]);
+                                    let (v, c2) = v.overflowing_add(carry as u64);
+                                    np[lo + i] = v;
+                                    carry = c1 | c2;
+                                }
+                                carry as u64
+                            } else {
+                                // SAFETY: np[lo..=j] and d[..N-1] are disjoint.
+                                unsafe {
+                                    let at = np[lo..].as_mut_ptr();
+                                    gmp::mpn_add_n(at, at, d.as_ptr(), (N - 1) as _)
+                                }
                             };
                             n1 = n1.wrapping_add(d1).wrapping_add(c);
                             qq = qq.wrapping_sub(1);
@@ -1242,13 +1423,109 @@ impl<const N: usize> MpFloat<N> {
                 ..*x
             });
         }
+        if N == 2 {
+            // Pure-register 128-bit add/sub: avoids stack buffers and loops.
+            let xv = ((x.limbs[1] as u128) << 64) | (x.limbs[0] as u128);
+            let yv = ((y.limbs[1] as u128) << 64) | (y.limbs[0] as u128);
+            let (y_hi, y_lo, y_below) = if d == 0 {
+                (yv, 0u128, false)
+            } else if d < 128 {
+                (yv >> d, yv << (128 - d), false)
+            } else if d == 128 {
+                (0u128, yv, false)
+            } else {
+                // d == 129
+                (0u128, yv >> 1, (yv & 1) != 0)
+            };
+            let (mut mant, mut e, round, sticky, negative);
+            if sx == sy {
+                let (hi, carry) = xv.overflowing_add(y_hi);
+                negative = sx;
+                if carry {
+                    mant = (1u128 << 127) | (hi >> 1);
+                    round = (hi & 1) != 0;
+                    sticky = y_lo != 0 || y_below;
+                    e = ex + 1;
+                } else {
+                    mant = hi;
+                    round = (y_lo >> 127) != 0;
+                    sticky = (y_lo << 1) != 0 || y_below;
+                    e = ex;
+                }
+            } else if d == 0 {
+                let (diff, neg) = if xv >= y_hi {
+                    (xv - y_hi, sx)
+                } else {
+                    (y_hi - xv, sy)
+                };
+                if diff == 0 {
+                    return Some(Self::default());
+                }
+                let lz = diff.leading_zeros();
+                mant = diff << lz;
+                e = ex - lz as i64;
+                round = false;
+                sticky = false;
+                negative = neg;
+            } else {
+                // d >= 1 implies |X| > |Y| strictly.
+                let (lo, borrow_hi, res_below) = if y_below {
+                    (!y_lo, 1u128, true)
+                } else {
+                    let (lo, b) = 0u128.overflowing_sub(y_lo);
+                    (lo, b as u128, false)
+                };
+                let hi = xv - y_hi - borrow_hi;
+                negative = sx;
+                if hi != 0 {
+                    let lz = hi.leading_zeros();
+                    if lz == 0 {
+                        mant = hi;
+                        round = (lo >> 127) != 0;
+                        sticky = (lo << 1) != 0 || res_below;
+                        e = ex;
+                    } else {
+                        mant = (hi << lz) | (lo >> (128 - lz));
+                        let rem = lo << lz;
+                        round = (rem >> 127) != 0;
+                        sticky = (rem << 1) != 0 || res_below;
+                        e = ex - lz as i64;
+                    }
+                } else {
+                    let lz = lo.leading_zeros();
+                    mant = lo << lz;
+                    round = false;
+                    sticky = false;
+                    e = ex - 128 - lz as i64;
+                }
+            }
+            if round && (sticky || (mant & 1) != 0) {
+                let (v, ov) = mant.overflowing_add(1);
+                if ov {
+                    mant = 1u128 << 127;
+                    e += 1;
+                } else {
+                    mant = v;
+                }
+            }
+            if !Self::exponent_in_range(e) {
+                return None;
+            }
+            let mut limbs = [0u64; N];
+            limbs[0] = mant as u64;
+            limbs[1] = (mant >> 64) as u64;
+            return Some(Self {
+                limbs,
+                kind: regular(negative),
+                exponent: e as i32,
+            });
+        }
         // X = Mx * 2^(64(N+1)), Y = My * 2^(64(N+1) - d), both exact in W limbs
         // (top limb spare for the carry); value = (X +- Y) * 2^(ex - P - 64(N+1)).
         exactdot::with_limbs::<N, _>(|xb| {
             exactdot::with_limbs::<N, _>(|yb| Self::add_aligned(x, sx, ex, y, sy, d, xb, yb))
         })
     }
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn add_aligned(
         x: &Self,
@@ -1636,12 +1913,49 @@ impl<const N: usize> Num for MpFloat<N> {
     }
 }
 impl<const N: usize> FromPrimitive for MpFloat<N> {
+    #[inline]
     fn from_i64(n: i64) -> Option<Self> {
+        Self::check_precision();
+        if n == 0 {
+            return Some(Self::default());
+        }
+        let mag = n.unsigned_abs();
+        let lz = mag.leading_zeros();
+        let exp = 64 - lz as i64;
+        if Self::exponent_in_range(exp) {
+            let mut limbs = [0u64; N];
+            limbs[N - 1] = mag << lz;
+            return Some(Self {
+                limbs,
+                kind: if n < 0 {
+                    -mpfr::REGULAR_KIND
+                } else {
+                    mpfr::REGULAR_KIND
+                },
+                exponent: exp as i32,
+            });
+        }
         Some(Self::output(|r| unsafe {
             mpfr::set_sj(r, n, ROUND);
         }))
     }
+    #[inline]
     fn from_u64(n: u64) -> Option<Self> {
+        Self::check_precision();
+        if n == 0 {
+            return Some(Self::default());
+        }
+        let lz = n.leading_zeros();
+        let exp = 64 - lz as i64;
+        if Self::exponent_in_range(exp) {
+            let mut limbs = [0u64; N];
+            limbs[N - 1] = n << lz;
+            return Some(Self {
+                limbs,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp as i32,
+            });
+        }
         Some(Self::output(|r| unsafe {
             mpfr::set_uj(r, n, ROUND);
         }))
@@ -1652,7 +1966,55 @@ impl<const N: usize> FromPrimitive for MpFloat<N> {
     fn from_u128(n: u128) -> Option<Self> {
         n.to_string().parse().ok()
     }
+    #[inline]
     fn from_f64(n: f64) -> Option<Self> {
+        Self::check_precision();
+        let bits = n.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp_bits = ((bits >> 52) & 0x7ff) as i64;
+        let frac = bits & ((1u64 << 52) - 1);
+        if exp_bits == 0x7ff {
+            let kind = if frac != 0 {
+                mpfr::NAN_KIND
+            } else if neg {
+                -mpfr::INF_KIND
+            } else {
+                mpfr::INF_KIND
+            };
+            return Some(Self {
+                kind,
+                ..Self::default()
+            });
+        }
+        if exp_bits == 0 && frac == 0 {
+            return Some(Self {
+                kind: if neg {
+                    -mpfr::ZERO_KIND
+                } else {
+                    mpfr::ZERO_KIND
+                },
+                ..Self::default()
+            });
+        }
+        let (mant, exp) = if exp_bits != 0 {
+            (((1u64 << 52) | frac) << 11, exp_bits - 1022)
+        } else {
+            let lz = frac.leading_zeros();
+            (frac << lz, -1010 - lz as i64)
+        };
+        if Self::exponent_in_range(exp) {
+            let mut limbs = [0u64; N];
+            limbs[N - 1] = mant;
+            return Some(Self {
+                limbs,
+                kind: if neg {
+                    -mpfr::REGULAR_KIND
+                } else {
+                    mpfr::REGULAR_KIND
+                },
+                exponent: exp as i32,
+            });
+        }
         Some(Self::output(|r| unsafe {
             mpfr::set_d(r, n, ROUND);
         }))
@@ -1679,11 +2041,54 @@ impl<const N: usize> ToPrimitive for MpFloat<N> {
             }
         }
     }
+    #[inline]
     fn to_f64(&self) -> Option<f64> {
+        let neg = (self.kind < 0) as u64;
+        match self.kind.abs() {
+            mpfr::ZERO_KIND => return Some(f64::from_bits(neg << 63)),
+            mpfr::INF_KIND => {
+                return Some(if neg != 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                })
+            }
+            mpfr::NAN_KIND => return Some(f64::NAN),
+            mpfr::REGULAR_KIND => {
+                let mut exp = self.exponent as i64;
+                if (-1021..=1024).contains(&exp) {
+                    let top = self.limbs[N - 1];
+                    let mut sig = top >> 11;
+                    let round = (top >> 10) & 1 != 0;
+                    let sticky = (top & ((1u64 << 10) - 1)) != 0
+                        || self.limbs[..N - 1].iter().any(|&w| w != 0);
+                    if round && (sticky || (sig & 1) != 0) {
+                        sig += 1;
+                        if sig == (1u64 << 53) {
+                            sig >>= 1;
+                            exp += 1;
+                        }
+                    }
+                    if exp > 1024 {
+                        return Some(if neg != 0 {
+                            f64::NEG_INFINITY
+                        } else {
+                            f64::INFINITY
+                        });
+                    }
+                    let bits =
+                        (neg << 63) | (((exp + 1022) as u64) << 52) | (sig & ((1u64 << 52) - 1));
+                    return Some(f64::from_bits(bits));
+                }
+            }
+            _ => {}
+        }
         Some(unsafe { mpfr::get_d(&self.descriptor(), ROUND) })
     }
 }
 impl<const N: usize> Scalar for MpFloat<N> {
+    const PRECISION_BITS: usize = 64 * N;
+
     fn decimal_string(&self) -> String {
         self.to_decimal(None)
     }
@@ -1727,10 +2132,19 @@ impl<const N: usize> Scalar for MpFloat<N> {
         let (kind, exponent, limbs) = crate::wire::read_mp::<N>(bytes)?;
         Some(Self::exact_decode(kind, exponent, limbs))
     }
-    fn precision_bits() -> usize {
-        Self::PRECISION_BITS
-    }
+    #[inline]
     fn epsilon() -> Self {
+        Self::check_precision();
+        let exp = 2 - Self::PRECISION_BITS as i64;
+        if Self::exponent_in_range(exp) {
+            let mut limbs = [0u64; N];
+            limbs[N - 1] = 1u64 << 63;
+            return Self {
+                limbs,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp as i32,
+            };
+        }
         Self::output(|r| unsafe {
             mpfr::set_ui_2exp(r, 1, 1 - Self::PRECISION_BITS as mpfr::exp_t, ROUND);
         })
@@ -1921,32 +2335,29 @@ enum Constant {
     FracPi6,
     FracPi8,
 }
-// Precision is part of the key. Cached values contain owned limbs, never MPFR
-// pointers; copying a result cannot mutate the cache. Thread-local storage
-// avoids a lock in the cone/operator pools and does not change MPFR precision.
-thread_local! {
-    static CONSTANTS: std::cell::RefCell<std::collections::HashMap<(usize, Constant), (i32, i64, Vec<u64>)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
+// Lock-free static cache for supported precisions (N <= 32, 16 constants):
+// one relaxed atomic read and an inline copy of N limbs, avoiding RefCell,
+// HashMap hashing, and heap allocation on every constant access.
+static CONSTANT_CACHE: [[std::sync::OnceLock<(i32, i64, [u64; 32])>; 16]; 33] = {
+    const EMPTY: std::sync::OnceLock<(i32, i64, [u64; 32])> = std::sync::OnceLock::new();
+    const ROW: [std::sync::OnceLock<(i32, i64, [u64; 32])>; 16] = [EMPTY; 16];
+    [ROW; 33]
+};
 impl<const N: usize> MpFloat<N> {
+    #[inline]
     fn constant(c: Constant) -> Self {
-        if let Some(value) = CONSTANTS.with(|cache| {
-            cache.borrow().get(&(N, c)).map(|(kind, exponent, data)| {
-                let mut limbs = [0; N];
-                limbs.copy_from_slice(data);
-                Self::exact_decode(*kind, *exponent, limbs)
-            })
-        }) {
-            return value;
+        if N <= 32 {
+            let &(kind, exponent, ref data) = CONSTANT_CACHE[N][c as usize].get_or_init(|| {
+                let value = Self::constant_uncached(c);
+                let mut padded = [0u64; 32];
+                padded[..N].copy_from_slice(&value.limbs);
+                (value.kind, value.exponent as i64, padded)
+            });
+            let mut limbs = [0u64; N];
+            limbs.copy_from_slice(&data[..N]);
+            return Self::exact_decode(kind, exponent, limbs);
         }
-        let value = Self::constant_uncached(c);
-        CONSTANTS.with(|cache| {
-            cache.borrow_mut().insert(
-                (N, c),
-                (value.kind, value.exponent as i64, value.limbs.to_vec()),
-            );
-        });
-        value
+        Self::constant_uncached(c)
     }
 
     fn constant_uncached(c: Constant) -> Self {
@@ -2180,12 +2591,16 @@ pub mod inner_parallel {
     /// kernel is helped first. Items must be independent; who runs an item
     /// never changes its result.
     pub mod board {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, RwLock};
+
+        #[repr(align(64))]
+        struct CachePadded(AtomicUsize);
 
         struct Post {
-            next: AtomicUsize,
-            active: AtomicUsize,
+            next: CachePadded,
+            active: CachePadded,
+            panicked: AtomicBool,
             items: usize,
             // Valid while the post is listed or `active > 0` (see `run`).
             job: *const (dyn Fn(usize) + Sync),
@@ -2194,25 +2609,35 @@ pub mod inner_parallel {
         unsafe impl Send for Post {}
         unsafe impl Sync for Post {}
 
-        static BOARD: Mutex<Vec<Arc<Post>>> = Mutex::new(Vec::new());
-        // Listed posts, read without the lock by idle helpers.
-        static POSTS: AtomicUsize = AtomicUsize::new(0);
+        static BOARD: RwLock<Vec<Arc<Post>>> = RwLock::new(Vec::new());
+        // Remaining unclaimed items across listed posts, read lock-free by helpers.
+        static UNCLAIMED: CachePadded = CachePadded(AtomicUsize::new(0));
 
         struct PostGuard(Arc<Post>);
         impl Drop for PostGuard {
             fn drop(&mut self) {
-                BOARD.lock().unwrap().retain(|p| !Arc::ptr_eq(p, &self.0));
-                POSTS.fetch_sub(1, Ordering::Release);
-                while self.0.active.load(Ordering::Acquire) != 0 {
+                BOARD.write().unwrap().retain(|p| !Arc::ptr_eq(p, &self.0));
+                while self.0.active.0.load(Ordering::Acquire) != 0 {
                     std::hint::spin_loop();
+                }
+                let claimed = self.0.next.0.load(Ordering::Acquire).min(self.0.items);
+                let remaining = self.0.items - claimed;
+                if remaining > 0 {
+                    UNCLAIMED.0.fetch_sub(remaining, Ordering::Release);
                 }
             }
         }
 
-        struct Active<'a>(&'a Post);
+        struct Active<'a> {
+            post: &'a Post,
+            finished: bool,
+        }
         impl Drop for Active<'_> {
             fn drop(&mut self) {
-                self.0.active.fetch_sub(1, Ordering::Release);
+                if !self.finished {
+                    self.post.panicked.store(true, Ordering::Release);
+                }
+                self.post.active.0.fetch_sub(1, Ordering::Release);
             }
         }
 
@@ -2231,20 +2656,29 @@ pub mod inner_parallel {
             // on unwind, so the erased lifetime is never exceeded.
             let job: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(job) };
             let post = Arc::new(Post {
-                next: AtomicUsize::new(0),
-                active: AtomicUsize::new(0),
+                next: CachePadded(AtomicUsize::new(0)),
+                active: CachePadded(AtomicUsize::new(0)),
+                panicked: AtomicBool::new(false),
                 items,
                 job,
             });
-            BOARD.lock().unwrap().push(post.clone());
-            POSTS.fetch_add(1, Ordering::Release);
-            let _posted = PostGuard(post.clone());
+            {
+                let mut board = BOARD.write().unwrap();
+                UNCLAIMED.0.fetch_add(items, Ordering::Release);
+                board.push(post.clone());
+            }
+            let posted = PostGuard(post.clone());
             loop {
-                let i = post.next.fetch_add(1, Ordering::Relaxed);
+                let i = post.next.0.fetch_add(1, Ordering::Relaxed);
                 if i >= items {
                     break;
                 }
+                UNCLAIMED.0.fetch_sub(1, Ordering::Release);
                 job(i);
+            }
+            drop(posted);
+            if post.panicked.load(Ordering::Acquire) {
+                panic!("board helper panicked while running posted job");
             }
         }
 
@@ -2256,32 +2690,37 @@ pub mod inner_parallel {
         /// Run one batch of items from the post with the most unclaimed
         /// items; `false` when nothing is posted.
         pub fn help() -> bool {
-            if POSTS.load(Ordering::Acquire) == 0 {
+            if UNCLAIMED.0.load(Ordering::Acquire) == 0 {
                 return false;
             }
             let post = {
-                let board = BOARD.lock().unwrap();
+                let board = BOARD.read().unwrap();
                 let Some(post) = board
                     .iter()
-                    .max_by_key(|p| p.items.saturating_sub(p.next.load(Ordering::Relaxed)))
-                    .filter(|p| p.next.load(Ordering::Relaxed) < p.items)
+                    .max_by_key(|p| p.items.saturating_sub(p.next.0.load(Ordering::Relaxed)))
+                    .filter(|p| p.next.0.load(Ordering::Relaxed) < p.items)
                     .cloned()
                 else {
                     return false;
                 };
-                post.active.fetch_add(1, Ordering::Acquire);
+                post.active.0.fetch_add(1, Ordering::Acquire);
                 post
             };
-            let _active = Active(&post);
+            let mut active = Active {
+                post: &post,
+                finished: false,
+            };
             // SAFETY: counted in `active` while listed; the poster waits.
             let job = unsafe { &*post.job };
             loop {
-                let i = post.next.fetch_add(1, Ordering::Relaxed);
+                let i = post.next.0.fetch_add(1, Ordering::Relaxed);
                 if i >= post.items {
                     break;
                 }
+                UNCLAIMED.0.fetch_sub(1, Ordering::Release);
                 job(i);
             }
+            active.finished = true;
             true
         }
 
@@ -2306,18 +2745,21 @@ pub mod inner_parallel {
             fn panicking_jobs_release_posts_and_helpers() {
                 let _offer = Offer::enter();
                 assert!(std::panic::catch_unwind(|| run(2, &|_| panic!("poster"))).is_err());
-                assert!(BOARD.lock().unwrap().is_empty());
-                assert_eq!(POSTS.load(Ordering::Acquire), 0);
+                assert!(BOARD.read().unwrap().is_empty());
+                assert_eq!(UNCLAIMED.0.load(Ordering::Acquire), 0);
 
-                run(2, &|i| {
-                    if i == 0 {
-                        assert!(std::panic::catch_unwind(help).is_err());
-                    } else {
-                        panic!("helper");
-                    }
-                });
-                assert!(BOARD.lock().unwrap().is_empty());
-                assert_eq!(POSTS.load(Ordering::Acquire), 0);
+                assert!(std::panic::catch_unwind(|| {
+                    run(2, &|i| {
+                        if i == 0 {
+                            assert!(std::panic::catch_unwind(help).is_err());
+                        } else {
+                            panic!("helper");
+                        }
+                    });
+                })
+                .is_err());
+                assert!(BOARD.read().unwrap().is_empty());
+                assert_eq!(UNCLAIMED.0.load(Ordering::Acquire), 0);
                 assert!(!help());
             }
         }

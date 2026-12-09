@@ -52,67 +52,109 @@ fn limit_cone_solves_in_both_kkt_forms() {
     }
 }
 
-#[cfg(feature = "serde")]
-#[test]
-fn matrix_free_ore_constant_and_partitioned() {
-    // Diagonal T, X = 2I, Y = I decouple into scalar entropy inequalities
-    // Tⱼⱼ >= 2 ln 2. The orthant x >= 1 is independent of the ORE block.
-    let order = 64;
-    let triangle = order * (order + 1) / 2;
-    let m = 3 * triangle + 1;
-    let diagonal = (0..order).map(|j| (j + 1) * (j + 2) / 2 - 1);
-    let problem = |coupled: bool, presolve_enable: bool, t: f64| {
-        let n = if coupled { 2 } else { 1 };
-        let mut b = vec![0.0; m];
-        for i in diagonal.clone() {
-            b[i] = t;
-            b[triangle + i] = 2.0;
-            b[2 * triangle + i] = 1.0;
-        }
-        b[m - 1] = -1.0;
-        let mut rows: Vec<_> = if coupled {
-            diagonal.clone().collect()
-        } else {
-            Vec::new()
-        };
-        rows.push(m - 1);
-        let column_starts = if coupled {
-            vec![0, order, order + 1]
-        } else {
-            vec![0, 1]
-        };
-        let values = vec![-1.0; rows.len()];
-        JsonProblem {
-            P: CscMatrix::zeros((n, n)),
-            q: vec![1.0; n],
-            A: CscMatrix::new(m, n, column_starts, rows, values),
-            b,
-            cones: vec![OpRelEntropyConeT(order), NonnegativeConeT(1)],
-            settings: DefaultSettings {
-                verbose: false,
-                presolve_enable,
-                chordal_decomposition_enable: false,
-                tol_original: Some(1e-6),
-                ..DefaultSettings::default()
-            },
-            sampled: Vec::new(),
-        }
-    };
-    for presolve in [false, true] {
-        let mut solver = problem(false, presolve, 4.0).into_solver().unwrap();
-        solver.solve();
-        assert_eq!(solver.solution.status, SolverStatus::Solved);
-        assert!((solver.solution.x[0] - 1.0).abs() < 1e-6);
-    }
-    let mut infeasible = problem(false, true, -1.0).into_solver().unwrap();
-    infeasible.solve();
-    assert_eq!(infeasible.solution.status, SolverStatus::PrimalInfeasible);
+fn solve_ore_n4<T: FloatT>(tol: T, agree: T) {
+    let n_mat = 4usize;
+    let m = n_mat * (n_mat + 1) / 2; // 10
+    let dim = 3 * m; // 30
+    let n_vars = m + 2; // svec(T), alpha, beta
+    let tri = |i: usize, j: usize| j * (j + 1) / 2 + i;
+    let f = |v: f64| T::from_f64(v).unwrap();
+    let s2 = T::SQRT_2();
 
-    let mut solver = problem(true, false, 0.0)
-        .into_partitioned_solver(2)
-        .unwrap();
-    solver.solve();
-    assert_eq!(solver.solution().status, SolverStatus::Solved);
-    assert!((solver.solution().x[0] - 2.0 * f64::ln(2.0)).abs() < 1e-6);
-    assert!((solver.solution().x[1] - 1.0).abs() < 1e-6);
+    // Minimize tr(T) - 0.3*alpha + 0.2*beta
+    let mut q = vec![T::zero(); n_vars];
+    for i in 0..n_mat {
+        q[tri(i, i)] = T::one();
+    }
+    q[m] = f(-0.3);
+    q[m + 1] = f(0.2);
+    let P = CscMatrix::<T>::zeros((n_vars, n_vars));
+
+    // Constraints: A x + s = b, s in K_ore(4) x R_+^4
+    // T = x[0..m] -> -x[k] + s[k] = 0
+    // X = 2I + alpha * E_X -> -alpha * svec(E_X) + s[m..2m] = svec(2I)
+    // Y = 3I + beta * E_Y -> -beta * svec(E_Y) + s[2m..3m] = svec(3I)
+    // -0.5 <= alpha, beta <= 0.5
+    let mut rows = vec![vec![T::zero(); n_vars]; dim + 4];
+    let mut b = vec![T::zero(); dim + 4];
+    for k in 0..m {
+        rows[k][k] = -T::one();
+    }
+    for i in 0..n_mat {
+        b[m + tri(i, i)] = f(2.0);
+        b[2 * m + tri(i, i)] = f(3.0);
+    }
+    // Non-commuting E_X and E_Y
+    rows[m + tri(0, 0)][m] = f(-0.2);
+    rows[m + tri(3, 3)][m] = f(0.2);
+    rows[m + tri(0, 1)][m] = f(-0.4) * s2;
+    rows[m + tri(2, 3)][m] = f(0.3) * s2;
+    rows[2 * m + tri(1, 1)][m + 1] = f(0.2);
+    rows[2 * m + tri(2, 2)][m + 1] = f(-0.2);
+    rows[2 * m + tri(1, 2)][m + 1] = f(-0.4) * s2;
+    rows[2 * m + tri(0, 3)][m + 1] = f(-0.3) * s2;
+    // Box bounds: alpha <= 0.5, -alpha <= 0.5, beta <= 0.5, -beta <= 0.5
+    rows[dim][m] = T::one();
+    b[dim] = f(0.5);
+    rows[dim + 1][m] = -T::one();
+    b[dim + 1] = f(0.5);
+    rows[dim + 2][m + 1] = T::one();
+    b[dim + 2] = f(0.5);
+    rows[dim + 3][m + 1] = -T::one();
+    b[dim + 3] = f(0.5);
+
+    let A = CscMatrix::from(&rows);
+    let cones = [OpRelEntropyConeT(n_mat), NonnegativeConeT(4)];
+    let mut costs = Vec::new();
+    for form in ["augmented", "condensed", "auto"] {
+        let settings = DefaultSettings::<T> {
+            kkt_form: form.into(),
+            verbose: false,
+            tol_gap_abs: tol,
+            tol_gap_rel: tol,
+            tol_feas: tol,
+            ..DefaultSettings::default()
+        };
+        let mut solver = DefaultSolver::new(&P, &q, &A, &b, &cones, settings).unwrap();
+        solver.solve();
+        assert_eq!(solver.solution.status, SolverStatus::Solved, "{form}");
+        if form == "auto" {
+            if T::PRECISION_BITS <= 53 {
+                assert!(
+                    solver.info.linsolver.name.starts_with("condensed_"),
+                    "auto should select condensed ORE for binary64, got {}",
+                    solver.info.linsolver.name
+                );
+            } else {
+                assert!(
+                    !solver.info.linsolver.name.starts_with("condensed_"),
+                    "auto should select augmented block-diagonal ORE for wide precision, got {}",
+                    solver.info.linsolver.name
+                );
+            }
+        }
+        costs.push(solver.info.cost_primal);
+    }
+    assert!(
+        (costs[0] - costs[1]).abs() < agree,
+        "augmented {} vs condensed {}",
+        costs[0],
+        costs[1]
+    );
+    assert!(
+        (costs[1] - costs[2]).abs() < agree,
+        "condensed {} vs auto {}",
+        costs[1],
+        costs[2]
+    );
+}
+
+#[test]
+fn ore_n4_solves_identically_in_condensed_and_augmented_f64() {
+    solve_ore_n4::<f64>(1e-9, 1e-8);
+}
+
+#[test]
+fn ore_n4_solves_identically_in_condensed_and_augmented_mpfr128() {
+    solve_ore_n4::<Bits128>("1e-22".parse().unwrap(), "1e-20".parse().unwrap());
 }

@@ -13,7 +13,10 @@ use std::{fs, io::Write, path::Path, str::FromStr};
 
 fn read_json(path: &Path) -> Result<Value> {
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+    Ok(serde_json::from_reader(std::io::BufReader::with_capacity(
+        4 << 20,
+        file,
+    ))?)
 }
 fn number<T: Scalar + FromStr>(v: &Value) -> Result<T> {
     match v {
@@ -47,6 +50,7 @@ struct Block<T> {
     scalings: Option<Vec<T>>,
     c: Vec<T>,
     b: Vec<Vec<T>>,
+    bases: Option<[Vec<Vec<T>>; 2]>,
     num_points: usize,
 }
 /// The sampled SDP: objective constant, b, and blocks.
@@ -55,7 +59,7 @@ struct Sdp<T> {
     b: Vec<T>,
     blocks: Vec<Block<T>>,
 }
-fn read_sdp<T: Scalar + FromStr>(dir: &Path) -> Result<Sdp<T>> {
+fn read_sdp<T: Scalar + FromStr>(dir: &Path, with_bases: bool) -> Result<Sdp<T>> {
     let control = read_json(&dir.join("control.json"))?;
     let count = control["num_blocks"]
         .as_u64()
@@ -72,6 +76,7 @@ fn read_sdp<T: Scalar + FromStr>(dir: &Path) -> Result<Sdp<T>> {
         let bi = read_json(&dir.join(format!("block_info_{j}.json")))?;
         let data = read_json(&dir.join(format!("block_data_{j}.json")))?;
         let dim = bi["dim"].as_u64().ok_or("block_info: dim")? as usize;
+        require(dim > 0, "block_info: dim must be positive")?;
         let num_points = bi["num_points"].as_u64().ok_or("block_info: num_points")? as usize;
         let c = vector::<T>(&data["c"], "c")?;
         let rows = data["B"].as_array().ok_or("block_data: B")?;
@@ -85,6 +90,27 @@ fn read_sdp<T: Scalar + FromStr>(dir: &Path) -> Result<Sdp<T>> {
                 && b_rows.iter().all(|r| r.len() == b.len()),
             "inconsistent block dimensions (B must be dense rows)",
         )?;
+        let bases = if with_bases {
+            let mut parities = [Vec::new(), Vec::new()];
+            for (parity, name) in ["bilinear_bases_even", "bilinear_bases_odd"]
+                .iter()
+                .enumerate()
+            {
+                let rows = data[*name].as_array().ok_or("missing bilinear basis")?;
+                let q: Vec<Vec<T>> = rows
+                    .iter()
+                    .map(|r| vector(r, name))
+                    .collect::<Result<_>>()?;
+                require(
+                    q.iter().all(|r| r.len() == num_points),
+                    "bilinear basis row length differs from num_points",
+                )?;
+                parities[parity] = q;
+            }
+            Some(parities)
+        } else {
+            None
+        };
         let meta = info.as_ref().and_then(|i| i.get(j));
         let field = |name: &str| -> Result<Option<Vec<T>>> {
             meta.and_then(|m| m.get(name))
@@ -103,6 +129,7 @@ fn read_sdp<T: Scalar + FromStr>(dir: &Path) -> Result<Sdp<T>> {
             scalings,
             c,
             b: b_rows,
+            bases,
             num_points,
         });
     }
@@ -140,6 +167,7 @@ fn read_solution<T: Scalar + FromStr>(path: &Path) -> Result<Solution<T>> {
 /// Lagrangian c.x + b.y - y'Bx + constant at (x, y). At an optimum it is the
 /// objective; for a nearby SDP it is the first-order objective estimate.
 fn lagrangian<T: Scalar>(sdp: &Sdp<T>, x: &[T], y: &[T]) -> Result<T> {
+    require(y.len() == sdp.b.len(), "solution y does not match the SDP")?;
     let mut value = sdp.constant + dot(&sdp.b, y);
     let mut k = 0;
     for block in &sdp.blocks {
@@ -162,7 +190,7 @@ pub fn approx_objective<T: Scalar + FromStr>(
     solution: &Path,
 ) -> Result<Value> {
     let sol = read_solution::<T>(solution)?;
-    let (old, new_sdp) = (read_sdp::<T>(base)?, read_sdp::<T>(new)?);
+    let (old, new_sdp) = (read_sdp::<T>(base, false)?, read_sdp::<T>(new, false)?);
     require(
         old.b.len() == new_sdp.b.len()
             && old.blocks.len() == new_sdp.blocks.len()
@@ -185,18 +213,23 @@ pub fn approx_objective<T: Scalar + FromStr>(
 fn terminate_reason(status: &str) -> &str {
     match status {
         "Solved" => "found primal-dual optimal solution",
+        "AlmostSolved" => "found primal-dual optimal solution (reduced accuracy)",
         "DualFeasible" => "found dual feasible solution",
-        "PrimalFeasible" => "found primal feasible solution",
         "DualInfeasible" => "dual infeasible (primal ray found)",
+        "AlmostDualInfeasible" => "dual infeasible (primal ray found, reduced accuracy)",
         "PrimalInfeasible" => "primal infeasible (dual ray found)",
+        "AlmostPrimalInfeasible" => "primal infeasible (dual ray found, reduced accuracy)",
         "MaxIterations" => "maxIterations exceeded",
         "MaxTime" => "maxRuntime exceeded",
+        "NumericalError" => "numerical error",
+        "InsufficientProgress" => "insufficient progress",
+        "CallbackTerminated" => "terminated by callback",
         other => other,
     }
 }
 
 fn write_vector<T: Scalar>(path: &Path, rows: usize, cols: usize, values: &[T]) -> Result<()> {
-    let mut out = std::io::BufWriter::new(fs::File::create(path)?);
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(path)?);
     writeln!(out, "{rows} {cols}")?;
     for v in values {
         writeln!(out, "{}", s(*v))?;
@@ -227,76 +260,103 @@ fn unpack<T: Scalar>(svec: &[T], side: usize) -> Vec<T> {
 /// files start with a "rows cols" line followed by one value per line.
 pub fn sdpb_out<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path, out: &Path) -> Result<Value> {
     let sol = read_solution::<T>(solution)?;
-    let sdp = read_sdp::<T>(sdp_dir)?;
+    // Only control.json + tiny block_info_{j}.json are needed for block sizes;
+    // avoid parsing multi-GB block_data_{j}.json B matrices.
+    let control = read_json(&sdp_dir.join("control.json"))?;
+    let num_blocks = control["num_blocks"]
+        .as_u64()
+        .ok_or("control.json has no num_blocks")? as usize;
+    let mut block_lens = Vec::with_capacity(num_blocks);
+    for j in 0..num_blocks {
+        let info = read_json(&sdp_dir.join(format!("block_info_{j}.json")))?;
+        let dim = info["dim"].as_u64().ok_or("block_info has no dim")? as usize;
+        require(dim > 0, "block_info: dim must be positive")?;
+        let np = info["num_points"]
+            .as_u64()
+            .ok_or("block_info has no num_points")? as usize;
+        block_lens.push(dim * (dim + 1) / 2 * np);
+    }
     require(!out.exists(), "output path already exists")?;
     fs::create_dir(out)?;
-    let raw = &sol.raw;
-    let field = |name: &str| {
-        raw[name]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| raw[name].as_f64().map(|v| format!("{v:e}")))
-    };
-    let primal = field("original_objective").unwrap_or_else(|| "nan".into());
-    let dual = field("original_dual_objective").unwrap_or_else(|| "nan".into());
-    let gap = match (decimal::<T>(&primal), decimal::<T>(&dual)) {
-        (Ok(p), Ok(d)) => {
-            let scale = T::one().max((p.abs() + d.abs()) / T::from_usize(2).unwrap());
-            s((p - d).abs() / scale)
-        }
-        _ => "nan".into(),
-    };
-    let status = raw["status"].as_str().unwrap_or("Unknown");
-    let mut text = format!(
-        "terminateReason = \"{}\";\nprimalObjective = {primal};\ndualObjective   = {dual};\ndualityGap      = {gap};\nprimalError     = {};\ndualError       = {};\nSolver runtime  = {};\n",
-        terminate_reason(status),
-        field("primal_residual").unwrap_or_else(|| "nan".into()),
-        field("dual_residual").unwrap_or_else(|| "nan".into()),
-        raw["native_seconds"].as_f64().unwrap_or(f64::NAN),
-    );
-    text.push_str(&format!(
-        "iterations      = {};\nsdpxStatus      = \"{status}\";\n",
-        raw["iterations"]
-    ));
-    fs::write(out.join("out.txt"), text)?;
-    write_vector(&out.join("y.txt"), sol.y.len(), 1, &sol.y)?;
-    let mut k = 0;
-    for (j, block) in sdp.blocks.iter().enumerate() {
-        let n = block.c.len();
-        require(k + n <= sol.x.len(), "solution x does not match the SDP")?;
-        write_vector(&out.join(format!("x_{j}.txt")), n, 1, &sol.x[k..k + n])?;
-        k += n;
-    }
-    require(k == sol.x.len(), "solution x does not match the SDP")?;
-    for gram in raw["sampled"]["grams"]
-        .as_array()
-        .ok_or("missing gram layout")?
-    {
-        let get = |name: &str| {
-            gram[name]
-                .as_u64()
-                .map(|v| v as usize)
-                .ok_or("bad gram layout")
+    let result = (|| -> Result<Value> {
+        let raw = &sol.raw;
+        let field = |name: &str| {
+            raw[name]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| raw[name].as_f64().map(|v| format!("{v:e}")))
         };
-        let (j, parity, start, side) = (
-            get("block_index")?,
-            get("parity")?,
-            get("row_start")?,
-            get("side")?,
+        let primal = field("original_objective").unwrap_or_else(|| "nan".into());
+        let dual = field("original_dual_objective").unwrap_or_else(|| "nan".into());
+        let gap = match (decimal::<T>(&primal), decimal::<T>(&dual)) {
+            (Ok(p), Ok(d)) => {
+                let scale = T::one().max((p.abs() + d.abs()) / T::from_usize(2).unwrap());
+                s((p - d).abs() / scale)
+            }
+            _ => "nan".into(),
+        };
+        let status = raw["status"].as_str().unwrap_or("Unknown");
+        let mut text = format!(
+            "terminateReason = \"{}\";\nprimalObjective = {primal};\ndualObjective   = {dual};\ndualityGap      = {gap};\nprimalError     = {};\ndualError       = {};\nSolver runtime  = {};\n",
+            terminate_reason(status),
+            field("primal_residual").unwrap_or_else(|| "nan".into()),
+            field("dual_residual").unwrap_or_else(|| "nan".into()),
+            raw["native_seconds"].as_f64().unwrap_or(f64::NAN),
         );
-        let len = side * (side + 1) / 2;
-        require(start + len <= sol.s.len(), "gram layout outside s/z")?;
-        for (name, v) in [("X", &sol.s), ("Y", &sol.z)] {
-            let m = unpack(&v[start..start + len], side);
-            write_vector(
-                &out.join(format!("{name}_matrix_{j}_{parity}.txt")),
-                side,
-                side,
-                &m,
-            )?;
+        text.push_str(&format!(
+            "iterations      = {};\nsdpxStatus      = \"{status}\";\n",
+            raw["iterations"]
+        ));
+        fs::write(out.join("out.txt"), text)?;
+        write_vector(&out.join("y.txt"), sol.y.len(), 1, &sol.y)?;
+        let mut k = 0;
+        for (j, n) in block_lens.into_iter().enumerate() {
+            require(k + n <= sol.x.len(), "solution x does not match the SDP")?;
+            write_vector(&out.join(format!("x_{j}.txt")), n, 1, &sol.x[k..k + n])?;
+            k += n;
         }
+        require(k == sol.x.len(), "solution x does not match the SDP")?;
+        for gram in raw["sampled"]["grams"]
+            .as_array()
+            .ok_or("missing gram layout")?
+        {
+            let get = |name: &str| {
+                gram[name]
+                    .as_u64()
+                    .map(|v| v as usize)
+                    .ok_or("bad gram layout")
+            };
+            let (j, parity, start, side) = (
+                get("block_index")?,
+                get("parity")?,
+                get("row_start")?,
+                get("side")?,
+            );
+            let len = side
+                .checked_mul(side + 1)
+                .map(|v| v / 2)
+                .ok_or("gram size overflow")?;
+            let end = start.checked_add(len).ok_or("gram layout outside s/z")?;
+            require(
+                end <= sol.s.len() && end <= sol.z.len(),
+                "gram layout outside s/z",
+            )?;
+            for (name, v) in [("X", &sol.s), ("Y", &sol.z)] {
+                let m = unpack(&v[start..end], side);
+                write_vector(
+                    &out.join(format!("{name}_matrix_{j}_{parity}.txt")),
+                    side,
+                    side,
+                    &m,
+                )?;
+            }
+        }
+        Ok(json!({"directory": out.display().to_string(), "blocks": num_blocks}))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(out);
     }
-    Ok(json!({"directory": out.display().to_string(), "blocks": sdp.blocks.len()}))
+    result
 }
 
 /// Cholesky of a symmetric positive definite matrix (row-major, in place);
@@ -326,22 +386,6 @@ fn cholesky<T: Scalar>(a: &mut [T], n: usize) -> Option<T> {
     }
     Some(smallest)
 }
-fn solve_spd<T: Scalar>(mut g: Vec<T>, n: usize, mut r: Vec<T>) -> Option<Vec<T>> {
-    cholesky(&mut g, n)?;
-    for i in 0..n {
-        for k in 0..i {
-            r[i] = r[i] - g[i * n + k] * r[k];
-        }
-        r[i] /= g[i * n + i];
-    }
-    for i in (0..n).rev() {
-        for k in i + 1..n {
-            r[i] = r[i] - g[k * n + i] * r[k];
-        }
-        r[i] /= g[i * n + i];
-    }
-    Some(r)
-}
 
 /// `sdpx-bootstrap certify`: SDPB-style dual "jump". Keep the functional y,
 /// add to each Gram matrix Y the smallest (Frobenius) correction that makes
@@ -352,7 +396,11 @@ fn solve_spd<T: Scalar>(mut g: Vec<T>, n: usize, mut r: Vec<T>) -> Option<Vec<T>
 /// basis (the solver's sampled operator, `sym` averaging off-diagonals).
 pub fn certify<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path) -> Result<Value> {
     let sol = read_solution::<T>(solution)?;
-    let sdp = read_sdp::<T>(sdp_dir)?;
+    let sdp = read_sdp::<T>(sdp_dir, true)?;
+    require(
+        sol.y.len() == sdp.b.len(),
+        "solution y does not match the SDP",
+    )?;
     let half = T::one() / T::from_usize(2).unwrap();
     // Gram layout per (block, parity).
     let mut grams = std::collections::BTreeMap::new();
@@ -375,81 +423,103 @@ pub fn certify<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path) -> Result<V
         (true, T::infinity(), T::zero(), T::zero());
     let mut report = Vec::new();
     for (j, block) in sdp.blocks.iter().enumerate() {
-        let data = read_json(&sdp_dir.join(format!("block_data_{j}.json")))?;
         let (dim, np) = (block.dim, block.num_points);
+        let block_bases = block.bases.as_ref().ok_or("missing bilinear basis")?;
         // Per parity: basis q (h x np) and the Gram matrix Y (side x side).
         let mut parts = Vec::new();
-        for (parity, name) in ["bilinear_bases_even", "bilinear_bases_odd"]
-            .iter()
-            .enumerate()
-        {
-            let rows = data[*name].as_array().ok_or("missing bilinear basis")?;
-            if rows.is_empty() {
+        for (parity, q) in block_bases.iter().enumerate() {
+            if q.is_empty() {
                 continue;
             }
-            let q: Vec<Vec<T>> = rows
-                .iter()
-                .map(|r| vector(r, name))
-                .collect::<Result<_>>()?;
             let &(start, side) = grams
                 .get(&(j, parity))
                 .ok_or("gram layout missing a block")?;
             require(side == dim * q.len(), "gram side does not match the basis")?;
-            parts.push((
-                q,
-                unpack(&sol.z[start..start + side * (side + 1) / 2], side),
-                side,
-            ));
+            let len = side
+                .checked_mul(side + 1)
+                .map(|v| v / 2)
+                .ok_or("gram size overflow")?;
+            let end = start.checked_add(len).ok_or("gram layout outside z")?;
+            require(end <= sol.z.len(), "gram layout outside z")?;
+            parts.push((q, unpack(&sol.z[start..end], side), side));
         }
-        let qkq =
-            |q: &Vec<Vec<T>>, y: &[T], side: usize, r: usize, s: usize, k: usize, l: usize| {
-                // q_k' Y[r, s] q_l with Y's (r, s) block of size h.
-                let h = q.len();
-                let mut total = T::zero();
-                for a in 0..h {
-                    for b in 0..h {
-                        total += q[a][k] * y[(r * h + a) * side + s * h + b] * q[b][l];
-                    }
+        let qkq = |q: &[Vec<T>], y: &[T], side: usize, r: usize, s: usize, k: usize| {
+            // q_k' Y[r, s] q_k with Y's (r, s) block of size h.
+            let h = q.len();
+            let mut total = T::zero();
+            for a in 0..h {
+                for b in 0..h {
+                    total += q[a][k] * y[(r * h + a) * side + s * h + b] * q[b][k];
                 }
-                total
-            };
+            }
+            total
+        };
         let (mut before, mut after) = (T::zero(), T::zero());
+        // Build and factor the constant unscaled Gram G[k, l] = Σ_parity (q_k · q_l)²
+        // once per block (reused across all dim*(dim+1)/2 pairs).
+        let mut g_factor = vec![T::zero(); np * np];
+        for (q, _, _) in &parts {
+            for k in 0..np {
+                for l in 0..=k {
+                    let d = q.iter().fold(T::zero(), |acc, row| acc + row[k] * row[l]);
+                    g_factor[k * np + l] += d * d;
+                }
+            }
+        }
+        cholesky(&mut g_factor, np).ok_or("sample Gram system is singular")?;
+        let two = T::one() + T::one();
         let mut e = 0;
         for s in 0..dim {
             for r in 0..=s {
                 let factor = if r == s { T::one() } else { half };
+                let inv_factor = if r == s { T::one() } else { two };
                 let target: Vec<T> = (0..np)
                     .map(|k| block.c[e * np + k] - dot(&block.b[e * np + k], &sol.y))
                     .collect();
-                let value = |parts: &Vec<(Vec<Vec<T>>, Vec<T>, usize)>, k: usize| {
+                let value = |parts: &Vec<(&Vec<Vec<T>>, Vec<T>, usize)>, k: usize| {
                     parts.iter().fold(T::zero(), |acc, (q, y, side)| {
-                        acc + (qkq(q, y, *side, r, s, k, k) + qkq(q, y, *side, s, r, k, k)) * half
+                        acc + qkq(q, y, *side, r, s, k)
                     })
                 };
                 let residual: Vec<T> = (0..np).map(|k| target[k] - value(&parts, k)).collect();
                 let scale = norm(&target).max(T::min_positive_value());
                 before = before.max(norm(&residual) / scale);
-                // G[k, l] = sum over parities of factor (q_k . q_l)^2.
-                let mut g = vec![T::zero(); np * np];
-                for (q, _, _) in &parts {
-                    for k in 0..np {
-                        for l in 0..np {
-                            let d = q.iter().fold(T::zero(), |acc, row| acc + row[k] * row[l]);
-                            g[k * np + l] += factor * d * d;
-                        }
+                let mut w: Vec<T> = residual.iter().map(|&v| v * inv_factor).collect();
+                for i in 0..np {
+                    for k in 0..i {
+                        let v = g_factor[i * np + k] * w[k];
+                        w[i] -= v;
                     }
+                    w[i] /= g_factor[i * np + i];
                 }
-                let w = solve_spd(g, np, residual).ok_or("sample Gram system is singular")?;
+                for i in (0..np).rev() {
+                    for k in i + 1..np {
+                        let v = g_factor[k * np + i] * w[k];
+                        w[i] -= v;
+                    }
+                    w[i] /= g_factor[i * np + i];
+                }
                 for (q, y, side) in parts.iter_mut() {
                     let h = q.len();
-                    for a in 0..h {
-                        for b in 0..h {
-                            let d = (0..np)
-                                .fold(T::zero(), |acc, k| acc + w[k] * q[a][k] * q[b][k])
-                                * factor;
-                            y[(r * h + a) * *side + s * h + b] += d;
-                            if r != s {
-                                y[(s * h + a) * *side + r * h + b] += d;
+                    if r == s {
+                        for a in 0..h {
+                            for b in a..h {
+                                let d = (0..np)
+                                    .fold(T::zero(), |acc, k| acc + w[k] * q[a][k] * q[b][k]);
+                                y[(r * h + a) * *side + r * h + b] += d;
+                                if a != b {
+                                    y[(r * h + b) * *side + r * h + a] += d;
+                                }
+                            }
+                        }
+                    } else {
+                        for a in 0..h {
+                            for b in 0..h {
+                                let d = (0..np)
+                                    .fold(T::zero(), |acc, k| acc + w[k] * q[a][k] * q[b][k])
+                                    * factor;
+                                y[(r * h + a) * *side + s * h + b] += d;
+                                y[(s * h + b) * *side + r * h + a] += d;
                             }
                         }
                     }
@@ -519,9 +589,42 @@ fn lagrange<T: Scalar>(x: &[T], w: &[T], t: T) -> Vec<T> {
 /// Eigen-decomposition of a small symmetric matrix (row-major) by cyclic
 /// Jacobi at working precision: smallest eigenvalue and its unit vector.
 fn min_eigen<T: Scalar>(mut a: Vec<T>, n: usize) -> (T, Vec<T>) {
+    if n == 1 {
+        return (a[0], vec![T::one()]);
+    }
+    let two = T::from_usize(2).unwrap();
+    if n == 2 {
+        let (a00, a01, a11) = (a[0], a[1], a[3]);
+        if a01 == T::zero() {
+            return if a00 <= a11 {
+                (a00, vec![T::one(), T::zero()])
+            } else {
+                (a11, vec![T::zero(), T::one()])
+            };
+        }
+        // Scale to unit magnitude to eliminate overflow/underflow and form
+        // both eigenvalue and eigenvector without catastrophic cancellation.
+        let scale = a00.abs().max(a11.abs()).max(a01.abs());
+        let (s00, s01, s11) = (a00 / scale, a01 / scale, a11 / scale);
+        let half = T::one() / two;
+        let tr = (s00 + s11) * half;
+        let diff = (s00 - s11) * half;
+        let rad = (diff * diff + s01 * s01).sqrt();
+        let lam = if tr > T::zero() {
+            (s00 * s11 - s01 * s01) / (tr + rad)
+        } else {
+            tr - rad
+        };
+        let (v0, v1) = if diff >= T::zero() {
+            (-s01, rad + diff)
+        } else {
+            (rad - diff, -s01)
+        };
+        let nrm = (v0 * v0 + v1 * v1).sqrt();
+        return (lam * scale, vec![v0 / nrm, v1 / nrm]);
+    }
     let mut v = vec![T::zero(); n * n];
     (0..n).for_each(|i| v[i * n + i] = T::one());
-    let two = T::from_usize(2).unwrap();
     for _sweep in 0..100 {
         let off: T = (0..n)
             .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
@@ -537,8 +640,15 @@ fn min_eigen<T: Scalar>(mut a: Vec<T>, n: usize) -> (T, Vec<T>) {
                     continue;
                 }
                 let theta = (a[q * n + q] - a[p * n + p]) / (two * apq);
-                let t = theta.signum() / (theta.abs() + (theta * theta + T::one()).sqrt());
-                let t = if theta == T::zero() { T::one() } else { t };
+                let abs_theta = theta.abs();
+                let t = if theta == T::zero() {
+                    T::one()
+                } else if abs_theta > T::one() {
+                    let inv = T::one() / abs_theta;
+                    theta.signum() / (abs_theta * (T::one() + (T::one() + inv * inv).sqrt()))
+                } else {
+                    theta.signum() / (abs_theta + (abs_theta * abs_theta + T::one()).sqrt())
+                };
                 let c = T::one() / (t * t + T::one()).sqrt();
                 let sn = t * c;
                 for k in 0..n {
@@ -560,7 +670,11 @@ fn min_eigen<T: Scalar>(mut a: Vec<T>, n: usize) -> (T, Vec<T>) {
         }
     }
     let i = (0..n)
-        .min_by(|&i, &j| a[i * n + i].partial_cmp(&a[j * n + j]).unwrap())
+        .min_by(|&i, &j| {
+            a[i * n + i]
+                .partial_cmp(&a[j * n + j])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .unwrap();
     (a[i * n + i], (0..n).map(|k| v[k * n + i]).collect())
 }
@@ -637,41 +751,112 @@ fn least_squares<T: Scalar>(mut g: Vec<Vec<T>>, mut b: Vec<T>) -> Vec<T> {
     c
 }
 
-/// Golden-section minimization of f on [lo, hi] to working precision.
-fn golden<T: Scalar>(mut lo: T, mut hi: T, f: impl Fn(T) -> T) -> T {
-    let r = (T::from_usize(5).unwrap().sqrt() - T::one()) / T::from_usize(2).unwrap();
-    let (mut a, mut b) = (hi - r * (hi - lo), lo + r * (hi - lo));
-    let (mut fa, mut fb) = (f(a), f(b));
-    let tol = T::epsilon().sqrt() * (lo.abs() + hi.abs()).max(T::one());
-    let mut steps = 0;
-    while (hi - lo).abs() > tol && steps < 2000 {
-        if fa < fb {
-            hi = b;
-            b = a;
-            fb = fa;
-            a = hi - r * (hi - lo);
-            fa = f(a);
-        } else {
-            lo = a;
-            a = b;
-            fa = fb;
-            b = lo + r * (hi - lo);
-            fb = f(b);
+/// Allocation-free Frobenius norm of `matrix_at(values, dim, np, l)`.
+fn frob_norm_at<T: Scalar>(values: &[T], dim: usize, np: usize, l: &[T]) -> T {
+    let two = T::one() + T::one();
+    let mut sum = T::zero();
+    let mut e = 0;
+    for c in 0..dim {
+        for r in 0..=c {
+            let v = (0..np).fold(T::zero(), |acc, k| acc + l[k] * values[e * np + k]);
+            let v2 = v * v;
+            sum += if r == c { v2 } else { two * v2 };
+            e += 1;
         }
-        steps += 1;
     }
-    if fa < fb {
-        a
-    } else {
-        b
+    sum.sqrt()
+}
+
+/// Brent's method (safeguarded parabolic interpolation with golden-section
+/// fallback) on [lo, hi] to working precision sqrt(epsilon).
+fn golden<T: Scalar>(lo: T, hi: T, f: impl Fn(T) -> T) -> T {
+    let two = T::from_usize(2).unwrap();
+    let half = T::one() / two;
+    let cgold = (T::from_usize(3).unwrap() - T::from_usize(5).unwrap().sqrt()) * half;
+    let sqrt_eps = T::epsilon().sqrt();
+    let (mut a, mut b) = (lo, hi);
+    let mut x = a + cgold * (b - a);
+    let (mut w, mut v) = (x, x);
+    let mut fx = f(x);
+    let (mut fw, mut fv) = (fx, fx);
+    let (mut d, mut e) = (T::zero(), T::zero());
+    for _ in 0..2000 {
+        let xm = (a + b) * half;
+        let tol1 = sqrt_eps * x.abs().max(T::one());
+        let tol2 = two * tol1;
+        if (x - xm).abs() <= tol2 - (b - a) * half {
+            break;
+        }
+        let mut use_golden = true;
+        if e.abs() > tol1 {
+            let r = (x - w) * (fx - fv);
+            let mut q = (x - v) * (fx - fw);
+            let mut p = (x - v) * q - (x - w) * r;
+            q = two * (q - r);
+            if q > T::zero() {
+                p = -p;
+            }
+            q = q.abs();
+            let etemp = e;
+            e = d;
+            if p.abs() < (half * q * etemp).abs() && p > q * (a - x) && p < q * (b - x) {
+                d = p / q;
+                let u = x + d;
+                if u - a < tol2 || b - u < tol2 {
+                    d = if xm >= x { tol1 } else { -tol1 };
+                }
+                use_golden = false;
+            }
+        }
+        if use_golden {
+            e = if x >= xm { a - x } else { b - x };
+            d = cgold * e;
+        }
+        let u = if d.abs() >= tol1 {
+            x + d
+        } else if d > T::zero() {
+            x + tol1
+        } else {
+            x - tol1
+        };
+        let fu = f(u);
+        if fu <= fx {
+            if u >= x {
+                a = x;
+            } else {
+                b = x;
+            }
+            v = w;
+            fv = fw;
+            w = x;
+            fw = fx;
+            x = u;
+            fx = fu;
+        } else {
+            if u < x {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || w == x {
+                v = w;
+                fv = fw;
+                w = u;
+                fw = fu;
+            } else if fu <= fv || v == x || v == w {
+                v = u;
+                fv = fu;
+            }
+        }
     }
+    x
 }
 
 /// `sdpx-bootstrap spectrum`: zeros of the extremal functional and their
 /// weights. For each block with sample metadata, the functional matrix
 /// F(x) = (c - B y)/scaling is interpolated through the samples; local
 /// minima of lambda_min(F)/(|c| + sum_i |y_i B_i|) on a refined grid over [0, last sample] are
-/// refined by golden section; those below `threshold` are zeros. Weights
+/// refined by Brent's method; those below `threshold` are zeros. Weights
 /// solve the primal equations sum_z w_z v_z' B(x_z) v_z = b in least squares.
 pub fn spectrum<T: Scalar + FromStr>(
     sdp_dir: &Path,
@@ -679,8 +864,13 @@ pub fn spectrum<T: Scalar + FromStr>(
     threshold: &str,
     subdivisions: usize,
 ) -> Result<Value> {
+    require(subdivisions > 0, "subdivisions must be positive")?;
     let sol = read_solution::<T>(solution)?;
-    let sdp = read_sdp::<T>(sdp_dir)?;
+    let sdp = read_sdp::<T>(sdp_dir, false)?;
+    require(
+        sol.y.len() == sdp.b.len(),
+        "solution y does not match the SDP",
+    )?;
     let threshold: T = decimal(threshold)?;
     let mut columns = Vec::new();
     let mut zeros = Vec::new();
@@ -697,6 +887,10 @@ pub fn spectrum<T: Scalar + FromStr>(
             blocks.push(json!({"block": j, "skipped": "single sample"}));
             continue;
         }
+        require(
+            scalings.iter().all(|&v| v > T::zero()) && points.windows(2).all(|w| w[0] < w[1]),
+            "samplePoints must be strictly increasing and sampleScalings positive",
+        )?;
         // Functional values and B rows divided by the scalings, entry-major.
         let mut f = Vec::with_capacity(block.c.len());
         let mut cs = Vec::with_capacity(block.c.len());
@@ -718,8 +912,8 @@ pub fn spectrum<T: Scalar + FromStr>(
             let m = matrix_at(&f, dim, np, &l);
             let scale = terms
                 .iter()
-                .fold(norm(&matrix_at(&cs, dim, np, &l)), |acc, v| {
-                    acc + norm(&matrix_at(v, dim, np, &l))
+                .fold(frob_norm_at(&cs, dim, np, &l), |acc, v| {
+                    acc + frob_norm_at(v, dim, np, &l)
                 })
                 .max(T::min_positive_value());
             let (lam, v) = min_eigen(m, dim);
@@ -739,7 +933,10 @@ pub fn spectrum<T: Scalar + FromStr>(
             prev = p;
         }
         let values: Vec<T> = grid.iter().map(|&t| measure(t).0).collect();
-        let mut found = Vec::new();
+        let dedup_tol = (points[np - 1] - lo).abs().max(T::one())
+            * T::epsilon().sqrt()
+            * T::from_usize(16).unwrap();
+        let mut refined: Vec<(T, T, Vec<T>)> = Vec::new();
         for i in 0..grid.len() {
             let left = i == 0 || values[i] <= values[i - 1];
             let right = i + 1 == grid.len() || values[i] <= values[i + 1];
@@ -749,12 +946,32 @@ pub fn spectrum<T: Scalar + FromStr>(
                 continue;
             }
             let (a, b) = (grid[i.saturating_sub(1)], grid[(i + 1).min(grid.len() - 1)]);
-            let t = if a < b {
+            let mut t = if a < b {
                 golden(a, b, |t| measure(t).0)
             } else {
                 grid[i]
             };
-            let (value, v) = measure(t);
+            let (mut value, mut v) = measure(t);
+            // Brent's method stays strictly inside (a, b); preserve exact endpoint
+            // (e.g. x = 0) or grid-point minima when they beat the interior point.
+            if values[i] < value {
+                t = grid[i];
+                let exact = measure(t);
+                value = exact.0;
+                v = exact.1;
+            }
+            if let Some(last) = refined.last_mut() {
+                if (t - last.0).abs() <= dedup_tol {
+                    if value < last.1 {
+                        *last = (t, value, v);
+                    }
+                    continue;
+                }
+            }
+            refined.push((t, value, v));
+        }
+        let mut found = Vec::with_capacity(refined.len());
+        for (t, value, v) in refined {
             let zero = value <= threshold;
             if zero {
                 let l = lagrange(points, &w, t);
@@ -799,4 +1016,44 @@ pub fn spectrum<T: Scalar + FromStr>(
         })
     };
     Ok(json!({"threshold": s(threshold), "blocks": blocks, "spectrum": weights_out}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_eigen_2x2_and_3x3_extreme_scaling_no_cancellation_or_overflow() {
+        // 2x2 ill-conditioned SPD matrix: exact λ_min = 1 - 1e-20 + O(1e-40).
+        // Naive `tr - rad` cancels completely in f64; scaled `det / (tr + rad)` preserves accuracy.
+        let (lam, v) = min_eigen(vec![1e20_f64, 1.0, 1.0, 1.0], 2);
+        assert!(
+            lam.is_finite() && (lam - 1.0).abs() < 1e-12,
+            "got lam={lam}"
+        );
+        let nrm = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        assert!((nrm - 1.0).abs() < 1e-14);
+        assert!(v[0].abs() < 1e-15 && (v[1].abs() - 1.0).abs() < 1e-14);
+
+        // 3x3 matrix with tiny off-diagonal causing huge |theta| ~ 5e199 (overflows theta*theta).
+        let m = vec![1.0_f64, 1e-200, 0.0, 1e-200, 2.0, 0.0, 0.0, 0.0, 3.0];
+        let (lam3, v3) = min_eigen(m, 3);
+        assert!(
+            lam3.is_finite() && (lam3 - 1.0).abs() < 1e-14,
+            "got lam3={lam3}"
+        );
+        assert!(v3.iter().all(|x| x.is_finite()));
+        assert!((v3[0].abs() - 1.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn lagrangian_rejects_mismatched_y_length() {
+        let sdp = Sdp::<f64> {
+            constant: 0.0,
+            b: vec![1.0, 2.0],
+            blocks: Vec::new(),
+        };
+        assert!(lagrangian(&sdp, &[], &[1.0]).is_err());
+        assert!(lagrangian(&sdp, &[], &[1.0, 2.0]).is_ok());
+    }
 }

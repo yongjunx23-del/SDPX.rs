@@ -1,12 +1,11 @@
 use super::*;
 use crate::algebra::*;
 use crate::io::PrintTarget;
-use crate::solver::core::{traits::Info, SolverStatus};
+use crate::solver::core::SolverStatus;
 use crate::solver::kkt::LinearSolverInfo;
-use crate::solver::traits::Variables;
 use crate::timers::*;
 
-/// Standard-form solver type implementing the [`Info`](crate::solver::core::traits::Info) and [`InfoPrint`](crate::solver::core::traits::InfoPrint) traits
+/// Solver progress metrics, residuals, and termination tracking.
 #[repr(C)]
 #[derive(Default, Debug, Clone)]
 pub struct DefaultInfo<T> {
@@ -26,12 +25,6 @@ pub struct DefaultInfo<T> {
     pub res_primal: T,
     /// dual residual
     pub res_dual: T,
-    /// Optional operator-aware componentwise dual residual. It is `None`
-    /// unless `tol_feas_componentwise` is enabled.
-    pub res_dual_componentwise: Option<T>,
-    /// Original-coordinate dual Euclidean norm divided by `1 + ‖q‖∞`;
-    /// gated by `tol_dual_qnorm`.
-    pub res_dual_qnorm: T,
     /// primal infeasibility residual
     pub res_primal_inf: T,
     /// dual infeasibility residual
@@ -54,10 +47,6 @@ pub struct DefaultInfo<T> {
     pub(crate) prev_res_primal: T,
     /// dual residual from previous iteration
     pub(crate) prev_res_dual: T,
-    /// componentwise dual residual from previous iteration
-    pub(crate) prev_res_dual_componentwise: Option<T>,
-    /// audit-normalized dual residual from previous iteration
-    pub(crate) prev_res_dual_qnorm: T,
     /// absolute duality gap from previous iteration
     pub(crate) prev_gap_abs: T,
     /// relative duality gap from previous iteration
@@ -104,18 +93,17 @@ where
                 NormView::dense(&variables.z, &eq.e),
                 NormView::dense(&variables.s, &eq.einv),
                 NormView::dense(&residuals.rx_inf, &eq.dinv),
-                NormView::dense(&residuals.Px, &eq.dinv),
+                if data.P.nnz() == 0 {
+                    NormView::dense(&[], &[])
+                } else {
+                    NormView::dense(&residuals.Px, &eq.dinv)
+                },
                 NormView::dense(&residuals.rz_inf, &eq.einv),
                 NormView::dense(&residuals.rz, &eq.einv),
                 NormView::dense(&residuals.rx, &eq.dinv),
             ],
-            dual_componentwise: residuals.dual_componentwise,
         };
-        // Current local/replicated solves have exactly one counted owner.
-        // A sharded caller must first sum coupled operator contributions and
-        // supply each residual coordinate once, then use the same summary API.
-        let summary = ResidualSummary::from_owners(std::iter::once(owner), pool.as_deref())
-            .expect("one residual owner has consistent settings");
+        let summary = ResidualSummary::compute(owner, pool.as_deref());
         self.update_from_summary(
             &summary,
             variables.τ,
@@ -180,8 +168,6 @@ where
         // primal and dual relative residuals.
         self.res_primal = rz_ns * τinv / T::max(T::one(), normb + normx + norms);
         self.res_dual = rx_ns * τinv * cinv / T::max(T::one(), normq + normx + normz);
-        self.res_dual_componentwise = summary.dual_componentwise;
-        self.res_dual_qnorm = rx_ns * τinv * cinv / (T::one() + normq);
 
         // absolute and relative gaps
         self.gap_abs = T::abs(self.cost_primal - self.cost_dual);
@@ -196,30 +182,27 @@ where
     }
 }
 
-impl<T> Info<T> for DefaultInfo<T>
+impl<T> DefaultInfo<T>
 where
     T: FloatT,
 {
-    type V = DefaultVariables<T>;
-    type R = DefaultResiduals<T>;
-
-    fn set_linear_solver_info(&mut self, info: LinearSolverInfo) {
+    pub(crate) fn set_linear_solver_info(&mut self, info: LinearSolverInfo) {
         self.linsolver = info;
     }
 
-    fn reset(&mut self, timers: &mut Timers) {
+    pub(crate) fn reset(&mut self, timers: &mut Timers) {
         self.status = SolverStatus::Unsolved;
         self.iterations = 0;
         self.solve_time = 0f64;
-        self.res_dual_componentwise = None;
-        self.prev_res_dual_componentwise = None;
-        self.res_dual_qnorm = T::zero();
-        self.prev_res_dual_qnorm = T::zero();
 
         timers.start_solve();
     }
 
-    fn post_process(&mut self, residuals: &DefaultResiduals<T>, settings: &DefaultSettings<T>) {
+    pub(crate) fn post_process(
+        &mut self,
+        residuals: &DefaultResiduals<T>,
+        settings: &DefaultSettings<T>,
+    ) {
         // if there was an error or we ran out of time
         // or iterations, check for partial convergence
 
@@ -231,7 +214,7 @@ where
         }
     }
 
-    fn finalize(&mut self, timers: &mut Timers) {
+    pub(crate) fn finalize(&mut self, timers: &mut Timers) {
         //final check of timers
         self.solve_time = timers.total_time().as_secs_f64();
         if let Some(world) = crate::mpi::World::get() {
@@ -239,7 +222,8 @@ where
         }
     }
 
-    fn update(
+    #[cfg(test)]
+    pub(crate) fn update(
         &mut self,
         data: &mut DefaultProblemData<T>,
         variables: &DefaultVariables<T>,
@@ -249,7 +233,7 @@ where
         self.update_impl(data, variables, residuals, timers, None);
     }
 
-    fn update_with_pool(
+    pub(crate) fn update_with_pool(
         &mut self,
         data: &mut DefaultProblemData<T>,
         variables: &DefaultVariables<T>,
@@ -260,7 +244,7 @@ where
         self.update_impl(data, variables, residuals, timers, pool);
     }
 
-    fn check_termination(
+    pub(crate) fn check_termination(
         &mut self,
         residuals: &DefaultResiduals<T>,
         settings: &DefaultSettings<T>,
@@ -274,7 +258,6 @@ where
         // ----------------------
         if self.status == SolverStatus::Unsolved
             && iter > 1u32
-            && !crate::solver::core::test_no_progress_stop()
             && (self.res_dual > self.prev_res_dual || self.res_primal > self.prev_res_primal)
         {
             // Poor progress at high tolerance.
@@ -312,40 +295,43 @@ where
         self.status != SolverStatus::Unsolved
     }
 
-    fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.status = SolverStatus::Unsolved;
         // A restarted iterate is compared with its own history only.
         self.prev_res_primal = T::infinity();
         self.prev_res_dual = T::infinity();
         self.prev_gap_abs = T::infinity();
         self.prev_gap_rel = T::infinity();
-        self.prev_res_dual_componentwise = None;
-        self.prev_res_dual_qnorm = T::infinity();
     }
 
-    fn save_prev_iterate(&mut self, variables: &Self::V, prev_variables: &mut Self::V) {
+    #[cfg(test)]
+    pub(crate) fn save_prev_iterate(
+        &mut self,
+        variables: &DefaultVariables<T>,
+        prev_variables: &mut DefaultVariables<T>,
+    ) {
         self.save_prev_scalars();
         prev_variables.copy_from(variables);
     }
 
-    fn save_prev_scalars(&mut self) {
+    pub(crate) fn save_prev_scalars(&mut self) {
         self.prev_cost_primal = self.cost_primal;
         self.prev_cost_dual = self.cost_dual;
         self.prev_res_primal = self.res_primal;
         self.prev_res_dual = self.res_dual;
-        self.prev_res_dual_componentwise = self.res_dual_componentwise;
-        self.prev_res_dual_qnorm = self.res_dual_qnorm;
         self.prev_gap_abs = self.gap_abs;
         self.prev_gap_rel = self.gap_rel;
     }
 
-    fn reset_to_prev_iterate(&mut self, variables: &mut Self::V, prev_variables: &Self::V) {
+    pub(crate) fn reset_to_prev_iterate(
+        &mut self,
+        variables: &mut DefaultVariables<T>,
+        prev_variables: &DefaultVariables<T>,
+    ) {
         self.cost_primal = self.prev_cost_primal;
         self.cost_dual = self.prev_cost_dual;
         self.res_primal = self.prev_res_primal;
         self.res_dual = self.prev_res_dual;
-        self.res_dual_componentwise = self.prev_res_dual_componentwise;
-        self.res_dual_qnorm = self.prev_res_dual_qnorm;
         self.gap_abs = self.prev_gap_abs;
         self.gap_rel = self.prev_gap_rel;
 
@@ -353,35 +339,11 @@ where
         self.ktratio = variables.κ * T::recip(variables.τ);
     }
 
-    fn save_scalars(&mut self, μ: T, α: T, σ: T, iter: u32) {
+    pub(crate) fn save_scalars(&mut self, μ: T, α: T, σ: T, iter: u32) {
         self.mu = μ;
         self.step_length = α;
         self.sigma = σ;
         self.iterations = iter;
-    }
-
-    fn get_status(&self) -> SolverStatus {
-        self.status
-    }
-
-    fn gap_rel(&self) -> Option<T> {
-        Some(self.gap_rel)
-    }
-
-    fn gap_abs(&self) -> Option<T> {
-        Some(self.gap_abs)
-    }
-
-    fn residual_max(&self) -> Option<T> {
-        Some(T::max(self.res_primal, self.res_dual))
-    }
-
-    fn residual_norms(&self) -> Option<(T, T)> {
-        Some(self.residual_norms)
-    }
-
-    fn set_status(&mut self, status: SolverStatus) {
-        self.status = status;
     }
 }
 
@@ -416,8 +378,6 @@ where
             tol_infeas_abs,
             tol_infeas_rel,
             tol_ktratio,
-            settings.tol_feas_componentwise,
-            settings.tol_dual_qnorm,
             solved_status,
             pinf_status,
             dinf_status,
@@ -449,8 +409,6 @@ where
             tol_infeas_abs,
             tol_infeas_rel,
             tol_ktratio,
-            None,
-            None,
             solved_status,
             pinf_status,
             dinf_status,
@@ -467,21 +425,11 @@ where
         tol_infeas_abs: T,
         tol_infeas_rel: T,
         tol_ktratio: T,
-        tol_componentwise: Option<T>,
-        tol_qnorm: Option<T>,
         solved_status: SolverStatus,
         pinf_status: SolverStatus,
         dinf_status: SolverStatus,
     ) {
-        if self.ktratio <= T::one()
-            && self.is_solved(
-                tol_gap_abs,
-                tol_gap_rel,
-                tol_feas,
-                tol_componentwise,
-                tol_qnorm,
-            )
-        {
+        if self.ktratio <= T::one() && self.is_solved(tol_gap_abs, tol_gap_rel, tol_feas) {
             self.status = solved_status;
         // hardcoded factor 1000 here should be fixed
         } else if self.ktratio > tol_ktratio.recip() * (1000.0).as_T() {
@@ -493,22 +441,10 @@ where
         }
     }
 
-    fn is_solved(
-        &self,
-        tol_gap_abs: T,
-        tol_gap_rel: T,
-        tol_feas: T,
-        tol_componentwise: Option<T>,
-        tol_qnorm: Option<T>,
-    ) -> bool {
+    fn is_solved(&self, tol_gap_abs: T, tol_gap_rel: T, tol_feas: T) -> bool {
         ((self.gap_abs < tol_gap_abs) || (self.gap_rel < tol_gap_rel))
             && (self.res_primal < tol_feas)
             && (self.res_dual < tol_feas)
-            && tol_qnorm.map_or(true, |tol| self.res_dual_qnorm < tol)
-            && tol_componentwise.map_or(true, |tol| {
-                self.res_dual_componentwise
-                    .is_some_and(|residual| residual < tol)
-            })
     }
 
     fn is_primal_infeasible(

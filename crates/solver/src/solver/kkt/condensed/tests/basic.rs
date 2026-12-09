@@ -257,7 +257,7 @@ fn reordered_original_coordinates<T: FloatT>() {
         if update == 1 {
             a.nzval[0] = T::zero();
             data[0][0] = T::zero();
-            solver.update_A(&a);
+            solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
         }
         assert!(cones.update_scaling(&slack, &z, T::one(), ScalingStrategy::PrimalDual));
         assert!(solver.update(&cones, &settings));
@@ -645,8 +645,7 @@ fn mixed_operator<T: FloatT>() {
             P.nzval[0] += T::from_f64(0.125).unwrap();
             A.nzval[0] *= T::from_f64(1.25).unwrap();
             s[0] += T::from_f64(0.25).unwrap();
-            solver.update_P(&P);
-            solver.update_A(&A);
+            solver = CondensedKKTSolver::new(&P, &A, &kinds, &cones, &settings);
         }
         assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
         assert!(solver.update(&cones, &settings));
@@ -773,6 +772,7 @@ fn condensed_panel_only_soc_rows() {
     }
 }
 
+#[cfg(feature = "extra-cones")]
 fn nonsymmetric_operator<T: FloatT>() {
     let kinds = [
         SupportedConeT::PSDTriangleConeT(2),
@@ -832,10 +832,12 @@ fn nonsymmetric_operator<T: FloatT>() {
     assert!(ex.norm_inf().max(ez.norm_inf()) <= tolerance);
 }
 
+#[cfg(feature = "extra-cones")]
 #[test]
 fn condensed_retained_nonsymmetric_original_operator_f64() {
     nonsymmetric_operator::<f64>();
 }
+#[cfg(feature = "extra-cones")]
 #[test]
 fn condensed_retained_nonsymmetric_original_operator_mpfr128() {
     nonsymmetric_operator::<Bits128>();
@@ -856,37 +858,18 @@ fn ore_phase_coordinates<T: FloatT>() {
     assert!(kkt.update(&cones, &settings));
     let known: Vec<T> = [0.125, 0.25, -0.125, 0.375].map(|v| v.as_T()).to_vec();
     let mut rhs = vec![T::zero(); known.len()];
-    kkt.original_residual(&mut rhs, &vec![T::zero(); known.len()], &known);
+    kkt.residual(&mut rhs, &vec![T::zero(); known.len()], &known, false);
     rhs.negate();
-    let dim = kkt.interior_dimension();
-    let mut prepared = vec![T::zero(); dim];
-    kkt.prepare_interior_rhs(&rhs, &mut prepared);
-    let mut panel = vec![T::zero(); 2 * dim];
-    assert!(kkt.solve_interior_panel(
-        &[prepared.clone(), prepared.clone()].concat(),
-        &mut panel,
-        2,
-    ));
-    let tolerance = T::epsilon() * (4096.).as_T();
-    let mut error = vec![T::zero(); dim];
+    kkt.setrhs(&rhs[..1], &rhs[1..]);
     let mut recovered = vec![T::zero(); known.len()];
-    for point in panel.chunks(dim) {
-        assert!(kkt.interior_residual(&mut error, &prepared, point) <= tolerance);
-        assert!(kkt.recover_interior_rhs(&mut recovered, &rhs, point));
-        for (&got, &want) in recovered.iter().zip(&known) {
-            assert!((got - want).abs() <= tolerance);
-        }
+    let (x, z) = recovered.split_at_mut(1);
+    assert!(kkt.solve(Some(x), Some(z), &settings));
+    let tolerance = T::epsilon() * (4096.).as_T();
+    for (&got, &want) in recovered.iter().zip(&known) {
+        assert!((got - want).abs() <= tolerance);
     }
-    // Owner border couplings touch x only; their response stays in factor
-    // coordinates until the same final recovery.
-    let mut coupling = vec![T::zero(); dim];
-    coupling[0] = T::one();
-    assert!(kkt.solve_interior_coupling(&coupling, &mut panel[..dim], 1));
-    assert!(kkt.interior_residual(&mut error, &coupling, &panel[..dim]) <= tolerance);
-    let mut rhs = vec![T::zero(); known.len()];
-    rhs[0] = T::one();
-    assert!(kkt.recover_interior_rhs(&mut recovered, &rhs, &panel[..dim]));
-    assert!(kkt.original_residual(&mut error, &rhs, &recovered) <= tolerance);
+    let mut error = vec![T::zero(); known.len()];
+    assert!(kkt.residual(&mut error, &rhs, &recovered, false) <= tolerance);
 }
 
 #[test]
@@ -899,11 +882,120 @@ fn condensed_ore_phase_coordinates_mpfr128() {
     ore_phase_coordinates::<Bits128>();
 }
 
+fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
+    let m = triangular_number(n_mat);
+    let dim = 3 * m;
+    let kinds = [
+        SupportedConeT::OpRelEntropyConeT(n_mat),
+        SupportedConeT::NonnegativeConeT(2),
+    ];
+    let mut cones = CompositeCone::<T>::new(&kinds);
+    let (mut s, mut z) = (vec![T::zero(); dim + 2], vec![T::zero(); dim + 2]);
+    cones.unit_initialization(&mut z, &mut s);
+    // Perturb off-diagonal entries of X, Y, T while keeping s strictly interior.
+    for j in 0..n_mat {
+        for i in 0..j {
+            let k = j * (j + 1) / 2 + i;
+            let eps = (0.03 * ((i + 2 * j + 1) as f64) / (n_mat as f64)).as_T();
+            s[k] += eps;
+            s[m + k] += eps * (0.5).as_T();
+            s[2 * m + k] -= eps * (0.4).as_T();
+        }
+    }
+    let mu = (0.37).as_T();
+    assert!(cones.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+    // Verify Hs * Hs⁻¹ = I on the ORE cone directly.
+    if let Some(SupportedCone::OpRelEntropyCone(c)) = cones.iter_mut().next() {
+        let probe: Vec<T> = (0..dim)
+            .map(|i| ((((i * 17 + 3) % 13) as f64 - 6.0) * 0.1).as_T())
+            .collect();
+        let mut inv = vec![T::zero(); dim];
+        let mut back = vec![T::zero(); dim];
+        c.hs_inv_prod(&mut inv, &probe);
+        c.mul_Hs(&mut back, &inv, &mut []);
+        let tol = T::epsilon() * (4096.).as_T();
+        for (&got, &want) in back.iter().zip(&probe) {
+            assert!((got - want).abs() <= tol * (T::one() + want.abs()));
+        }
+    }
+    let n_vars = if sparse_schur { 8 } else { 6 };
+    let ore_cols = if sparse_schur { 5 } else { n_vars };
+    let mut colptr = vec![0usize];
+    let mut rowval = Vec::new();
+    let mut nzval = Vec::new();
+    for col in 0..n_vars {
+        if col < ore_cols {
+            for r in (col..dim).step_by(3) {
+                rowval.push(r);
+                let val = (((col * 7 + r * 5 + 1) % 11) as f64 - 5.0) * 0.25;
+                nzval.push(val.as_T());
+            }
+        }
+        if col >= ore_cols.saturating_sub(1) {
+            rowval.push(dim + (col % 2));
+            nzval.push((1.0 + 0.1 * col as f64).as_T());
+        }
+        colptr.push(rowval.len());
+    }
+    let a = CscMatrix::new(dim + 2, n_vars, colptr, rowval, nzval);
+    let p = CscMatrix::identity(n_vars);
+    let settings = CoreSettings {
+        static_regularization_enable: false,
+        ..CoreSettings::<T>::default()
+    };
+    let mut kkt = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
+    if T::PRECISION_BITS <= 53 {
+        assert!(
+            matches!(kkt.blocks[0].scaling, Scaling::OreElim(_)),
+            "expected Scaling::OreElim for binary64 n={n_mat}"
+        );
+        assert!(kkt.retained_rows.is_empty());
+    } else {
+        assert!(
+            matches!(kkt.blocks[0].scaling, Scaling::Ore(_)),
+            "expected retained Scaling::Ore for wide-precision n={n_mat}"
+        );
+        assert_eq!(kkt.retained_rows.len(), dim);
+    }
+    assert!(kkt.update(&cones, &settings));
+    let known: Vec<T> = (0..n_vars + dim + 2)
+        .map(|i| ((((i * 13 + 5) % 17) as f64 - 8.0) * 0.125).as_T())
+        .collect();
+    let mut rhs = vec![T::zero(); known.len()];
+    kkt.residual(&mut rhs, &vec![T::zero(); known.len()], &known, false);
+    rhs.negate();
+    kkt.setrhs(&rhs[..n_vars], &rhs[n_vars..]);
+    let mut recovered = vec![T::zero(); known.len()];
+    let (x, z) = recovered.split_at_mut(n_vars);
+    assert!(kkt.solve(Some(x), Some(z), &settings));
+    let tolerance = T::epsilon() * (16384.).as_T();
+    for (&got, &want) in recovered.iter().zip(&known) {
+        assert!(
+            (got - want).abs() <= tolerance * (T::one() + want.abs()),
+            "n={n_mat} sparse={sparse_schur} got={got:?} want={want:?}"
+        );
+    }
+    let mut error = vec![T::zero(); known.len()];
+    assert!(kkt.residual(&mut error, &rhs, &recovered, false) <= tolerance);
+}
+
+#[test]
+fn condensed_ore_elim_matches_exact_kkt_f64() {
+    ore_elim_matches_exact_kkt::<f64>(4, false);
+    ore_elim_matches_exact_kkt::<f64>(6, true);
+}
+
+#[test]
+fn condensed_ore_elim_matches_exact_kkt_mpfr128() {
+    ore_elim_matches_exact_kkt::<Bits128>(4, false);
+    ore_elim_matches_exact_kkt::<Bits128>(6, true);
+}
+
 #[test]
 fn structural_psd_blocks_remain_sparse_with_global_equalities() {
     let types = [
-        SupportedConeT::PSDTriangleConeT(2),
-        SupportedConeT::PSDTriangleConeT(2),
+        SupportedConeT::PSDTriangleConeT(3),
+        SupportedConeT::PSDTriangleConeT(3),
         SupportedConeT::ZeroConeT(1),
     ];
     let cones = CompositeCone::new(&types);
@@ -918,16 +1010,21 @@ fn structural_psd_blocks_remain_sparse_with_global_equalities() {
         [1., 0., 0., 0.],
         [1., 1., 0., 0.],
         [0., 1., 0., 0.],
+        [0., 0., 0., 0.],
+        [0., 0., 0., 0.],
+        [0., 0., 0., 0.],
         [0., 0., 1., 0.],
         [0., 0., 1., 1.],
         [0., 0., 0., 1.],
+        [0., 0., 0., 0.],
+        [0., 0., 0., 0.],
+        [0., 0., 0., 0.],
         [1., 1., 1., 1.],
     ]);
     let solver = CondensedKKTSolver::new(&P, &A, &types, &cones, &CoreSettings::default());
     // Two 2x2 primal cliques plus one explicitly stored P edge, even zero.
     assert_eq!(solver.schur_nnz, 7);
-    assert_eq!(solver.retained_rows, vec![6]);
-    assert_eq!(solver.retained_A.nnz(), 4);
+    assert_eq!(solver.retained_rows, vec![12]);
     let kkt = solver.reduced.kkt_matrix();
     assert_eq!(kkt.rowval[kkt.colptr[3]..kkt.colptr[4]], [2, 3]);
     let Scaling::Psd(block) = &solver.blocks[1].scaling else {
@@ -1002,4 +1099,197 @@ fn forced_condensed_constant_program_keeps_public_contract() {
     solver.solve();
     assert_eq!(solver.solution.status, SolverStatus::Solved);
     assert!(solver.solution.x.is_empty());
+}
+
+#[test]
+fn condensed_panel_only_psd2_rows_and_forward_gemv() {
+    use crate::solver::core::ScalingStrategy;
+    fn run<T: FloatT>() {
+        let n_cones = 16usize;
+        let n = 6usize;
+        let m = 2 + n_cones * 3;
+        let mut kinds = vec![SupportedConeT::NonnegativeConeT(2)];
+        kinds.extend(std::iter::repeat_n(
+            SupportedConeT::PSDTriangleConeT(2),
+            n_cones,
+        ));
+        let mut cones = CompositeCone::<T>::new(&kinds);
+        cones.configure_threads(2).unwrap();
+        let (mut s, mut z) = (vec![T::zero(); m], vec![T::zero(); m]);
+        cones.unit_initialization(&mut z, &mut s);
+        for (i, v) in s.iter_mut().enumerate() {
+            *v += T::from_f64(0.1 + 0.03 * ((i * 5) % 7) as f64).unwrap();
+        }
+        for (i, v) in z.iter_mut().enumerate() {
+            *v += T::from_f64(0.2 + 0.02 * ((i * 3) % 5) as f64).unwrap();
+        }
+        assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+        let p = CscMatrix::<T>::identity(n);
+        let mut rows = vec![vec![T::zero(); n]; m];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (c, v) in row.iter_mut().enumerate() {
+                *v = T::from_f64((((r * 7 + c * 13) % 19) as f64 - 9.0) * 0.125).unwrap();
+            }
+        }
+        let a = CscMatrix::from(&rows);
+        let settings = CoreSettings::<T>::default();
+        let mut kkt = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
+        assert!(kkt.update(&cones, &settings));
+        // Every PSD(2) block was routed into the batched elimination panel.
+        let elim = kkt.eliminated.as_ref().expect("eliminated panel built");
+        let soc = elim.soc_panel.as_ref().expect("PSD2 panel active");
+        assert_eq!(soc.blocks.len(), n_cones);
+        assert_eq!(soc.k, n_cones * 3);
+        let exact_x: Vec<T> = (0..n)
+            .map(|i| T::from_f64(0.25 * (i as f64 + 1.0)).unwrap())
+            .collect();
+        let probe_z: Vec<T> = (0..m)
+            .map(|i| T::from_f64((((i * 11) % 17) as f64 - 8.0) * 0.0625).unwrap())
+            .collect();
+        let mut bx = vec![T::zero(); n];
+        let mut bz = vec![T::zero(); m];
+        let mut hs = vec![T::zero(); m];
+        let mut scratch = vec![T::zero(); m];
+        p.sym_up().symv(&mut bx, &exact_x, T::one(), T::zero());
+        a.t().gemv(&mut bx, &probe_z, T::one(), T::one());
+        a.gemv(&mut bz, &exact_x, T::one(), T::zero());
+        cones.mul_Hs(&mut hs, &probe_z, &mut scratch);
+        for (b, h) in bz.iter_mut().zip(&hs) {
+            *b -= *h;
+        }
+        let (mut got_x, mut got_z) = (vec![T::zero(); n], vec![T::zero(); m]);
+        kkt.setrhs(&bx, &bz);
+        assert!(kkt.solve(Some(&mut got_x), Some(&mut got_z), &settings));
+        let tol = T::epsilon() * T::from_f64(4096.0).unwrap();
+        assert!(
+            got_x.norm_inf_diff(&exact_x) <= tol,
+            "x diff = {}",
+            got_x.norm_inf_diff(&exact_x)
+        );
+        assert!(
+            got_z.norm_inf_diff(&probe_z) <= tol,
+            "z diff = {}",
+            got_z.norm_inf_diff(&probe_z)
+        );
+    }
+    run::<f64>();
+    run::<sdpx_arithmetic::Bits128>();
+}
+
+#[test]
+fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
+    use crate::solver::core::ScalingStrategy;
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::Scalar;
+    type T = sdpx_arithmetic::Bits256;
+    // Order 16 (svec=136 >= 64) with 28 dense columns (>= 24) exercises
+    // `use_batched_mpfr` + cached constant `A_blk` + `xgemm_upper_exact`.
+    let p_dim = 16usize;
+    let svec_n = triangular_number(p_dim);
+    let n = 28usize;
+    let kinds = [SupportedConeT::PSDTriangleConeT(p_dim)];
+    let mut cones_s = CompositeCone::<T>::new(&kinds);
+    let mut cones_p = CompositeCone::<T>::new(&kinds);
+    cones_p.configure_threads(2).unwrap();
+    let (mut s, mut z) = (vec![T::zero(); svec_n], vec![T::zero(); svec_n]);
+    cones_s.unit_initialization(&mut z, &mut s);
+    for i in 0..svec_n {
+        let delta = T::from_f64(0.01 * ((i * 7) % 11) as f64).unwrap();
+        s[i] += delta;
+        z[i] += delta * T::from_f64(1.5).unwrap();
+    }
+    assert!(cones_s.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(cones_p.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    let p = CscMatrix::<T>::identity(n);
+    let mut rows = vec![vec![T::zero(); n]; svec_n];
+    for (r, row) in rows.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            if (r + c) % 3 != 0 {
+                *v = T::from_f64((((r * 5 + c * 11) % 23) as f64 - 11.0) * 0.125).unwrap();
+            }
+        }
+    }
+    let a = CscMatrix::from(&rows);
+    let settings = CoreSettings::<T>::default();
+    let mut kkt_s = CondensedKKTSolver::new(&p, &a, &kinds, &cones_s, &settings);
+    let mut kkt_p = CondensedKKTSolver::new(&p, &a, &kinds, &cones_p, &settings);
+    assert!(kkt_s.update(&cones_s, &settings));
+    assert!(kkt_p.update(&cones_p, &settings));
+    assert_eq!(
+        kkt_s.reduced.kkt_matrix().nzval[..kkt_s.schur_nnz],
+        kkt_p.reduced.kkt_matrix().nzval[..kkt_p.schur_nnz]
+    );
+    // Small/medium MPFR blocks stay on `parallel_schur_tiles`; verify direct
+    // `compute_schur_dense_mpfr` (serial + pooled) matches bitwise-identically.
+    let mut ref_schur = vec![T::zero(); kkt_s.schur_nnz];
+    for i in 0..kkt_s.schur_nnz {
+        ref_schur[i] = kkt_s.reduced.kkt_matrix().nzval[i];
+    }
+    // Subtract P = I on diagonal so `ref_schur` holds pure PSD Schur `Aᵀ Hs⁻¹ A`.
+    for col in 0..n {
+        let diag_pos = kkt_s.reduced.kkt_matrix().colptr[col + 1] - 1;
+        ref_schur[diag_pos] -= T::one();
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let Scaling::Psd(blk) = &mut kkt_p.blocks[0].scaling else {
+        unreachable!()
+    };
+    assert!(
+        !blk.mpfr_a_ready,
+        "small MPFR block should stay on tile path"
+    );
+    let mut serial_batched = vec![T::zero(); kkt_s.schur_nnz];
+    blk.compute_schur_dense_mpfr(
+        &a.nzval,
+        false,
+        |_b, _a, pos, v| serial_batched[pos] = v,
+        None,
+    );
+    assert!(
+        blk.mpfr_a_ready,
+        "expected cached MPFR A_blk after direct call"
+    );
+    let mut pooled_batched = vec![T::zero(); kkt_s.schur_nnz];
+    blk.compute_schur_dense_mpfr(
+        &a.nzval,
+        false,
+        |_b, _a, pos, v| pooled_batched[pos] = v,
+        Some(&pool),
+    );
+    assert_eq!(serial_batched, pooled_batched);
+    let schur_tol = T::epsilon() * T::from_f64(256.0).unwrap() * (T::one() + ref_schur.norm_inf());
+    assert!(
+        serial_batched.norm_inf_diff(&ref_schur) <= schur_tol,
+        "batched MPFR Schur diff = {} > {}",
+        serial_batched.norm_inf_diff(&ref_schur),
+        schur_tol
+    );
+    let exact_x: Vec<T> = (0..n)
+        .map(|i| T::from_f64(0.1 * (i as f64 + 1.0)).unwrap())
+        .collect();
+    let probe_z: Vec<T> = (0..svec_n)
+        .map(|i| T::from_f64((((i * 3) % 13) as f64 - 6.0) * 0.0625).unwrap())
+        .collect();
+    let (mut bx, mut bz, mut hs, mut scratch) = (
+        vec![T::zero(); n],
+        vec![T::zero(); svec_n],
+        vec![T::zero(); svec_n],
+        vec![T::zero(); svec_n],
+    );
+    p.sym_up().symv(&mut bx, &exact_x, T::one(), T::zero());
+    a.t().gemv(&mut bx, &probe_z, T::one(), T::one());
+    a.gemv(&mut bz, &exact_x, T::one(), T::zero());
+    cones_p.mul_Hs(&mut hs, &probe_z, &mut scratch);
+    for (b, h) in bz.iter_mut().zip(&hs) {
+        *b -= *h;
+    }
+    let (mut got_x, mut got_z) = (vec![T::zero(); n], vec![T::zero(); svec_n]);
+    kkt_p.setrhs(&bx, &bz);
+    assert!(kkt_p.solve(Some(&mut got_x), Some(&mut got_z), &settings));
+    let tol = T::epsilon() * T::from_f64(65536.0).unwrap();
+    assert!(got_x.norm_inf_diff(&exact_x) <= tol);
+    assert!(got_z.norm_inf_diff(&probe_z) <= tol);
 }

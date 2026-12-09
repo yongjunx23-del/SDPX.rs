@@ -131,6 +131,19 @@ impl<T: FloatT> MatrixMathMut<T> for CscMatrix<T> {
     }
 }
 
+#[inline]
+fn scale_output<T: FloatT>(y: &mut [T], beta: T) {
+    if beta.is_zero() {
+        y.fill(T::zero());
+    } else if beta == T::one() {
+    } else if beta == -T::one() {
+        y.negate();
+    } else {
+        y.scale(beta);
+    }
+}
+
+#[cfg(test)]
 #[allow(non_snake_case)]
 fn _csc_symv_safe<T: FloatT>(
     A: &CscMatrix<T>,
@@ -143,7 +156,7 @@ fn _csc_symv_safe<T: FloatT>(
     // NB: this function works identically regardless of uplo.  Implemented
     // this for for consistency with _csc_quad_form interface
 
-    y.scale(b);
+    scale_output(y, b);
 
     assert!(x.len() == A.n);
     assert!(y.len() == A.n);
@@ -186,7 +199,7 @@ fn _csc_symv_unsafe<T: FloatT>(
     // NB: this function works identically regardless of uplo.  Implemented
     // this for for consistency with _csc_quad_form interface
 
-    y.scale(b);
+    scale_output(y, b);
 
     assert!(x.len() == A.n);
     assert!(y.len() == A.n);
@@ -206,13 +219,36 @@ unsafe fn symv_column<T: FloatT>(A: &CscMatrix<T>, col: usize, y: &mut [T], x: &
     // y[col] is held in a register: within this column it is written
     // only here, so the operation sequence on it is unchanged.
     let mut ycol = *y.get_unchecked(col);
-    for (&row, &Aij) in zip(&A.rowval[first..last], &A.nzval[first..last]) {
-        if row == col {
-            ycol += a * Aij * xcol;
-        } else {
-            *y.get_unchecked_mut(row) += a * Aij * xcol;
-            //don't double up on the diagonal
-            ycol += a * Aij * (*x.get_unchecked(row));
+    let rows = &A.rowval[first..last];
+    let vals = &A.nzval[first..last];
+    if a == T::one() {
+        for (&row, &Aij) in zip(rows, vals) {
+            if row == col {
+                ycol += Aij * xcol;
+            } else {
+                *y.get_unchecked_mut(row) += Aij * xcol;
+                ycol += Aij * (*x.get_unchecked(row));
+            }
+        }
+    } else if a == -T::one() {
+        for (&row, &Aij) in zip(rows, vals) {
+            let v = -Aij;
+            if row == col {
+                ycol += v * xcol;
+            } else {
+                *y.get_unchecked_mut(row) += v * xcol;
+                ycol += v * (*x.get_unchecked(row));
+            }
+        }
+    } else {
+        for (&row, &Aij) in zip(rows, vals) {
+            let v = a * Aij;
+            if row == col {
+                ycol += v * xcol;
+            } else {
+                *y.get_unchecked_mut(row) += v * xcol;
+                ycol += v * (*x.get_unchecked(row));
+            }
         }
     }
     *y.get_unchecked_mut(col) = ycol;
@@ -309,7 +345,7 @@ pub(crate) fn csc_symv_runs<T: FloatT>(
     a: T,
     b: T,
 ) {
-    y.scale(b);
+    scale_output(y, b);
     assert!(x.len() == A.n && y.len() == A.n && A.n == A.m);
     let mut col = 0;
     // SAFETY: as `_csc_symv_unsafe`; the runs come from A's pattern.
@@ -342,39 +378,57 @@ unsafe fn symv_run<T: FloatT, const R: usize>(
     x: &[T],
     a: T,
 ) {
-    let mut pos: [usize; R] = std::array::from_fn(|k| *A.colptr.get_unchecked(c0 + k));
-    let xc: [T; R] = std::array::from_fn(|k| *x.get_unchecked(c0 + k));
-    // No merged row lies in the run, so these sums start from y as each
-    // column would see it.
-    let mut yc: [T; R] = std::array::from_fn(|k| *y.get_unchecked(c0 + k));
-    for (&row, &mask) in rows.iter().zip(masks) {
-        let xr = *x.get_unchecked(row);
-        let mut yr = *y.get_unchecked(row);
-        let mut term = |k: usize| {
-            let Aij = *A.nzval.get_unchecked(pos[k]);
-            pos[k] += 1;
-            yr += a * Aij * xc[k];
-            yc[k] += a * Aij * xr;
-        };
-        if u32::from(mask) == (1 << R) - 1 {
-            for k in 0..R {
-                term(k);
-            }
-        } else {
-            for k in 0..R {
-                if mask >> k & 1 != 0 {
+    #[inline(always)]
+    unsafe fn sweep<T: FloatT, const R: usize>(
+        A: &CscMatrix<T>,
+        c0: usize,
+        rows: &[usize],
+        masks: &[u8],
+        y: &mut [T],
+        x: &[T],
+        scale: impl Fn(T) -> T,
+    ) {
+        let mut pos: [usize; R] = std::array::from_fn(|k| *A.colptr.get_unchecked(c0 + k));
+        let xc: [T; R] = std::array::from_fn(|k| *x.get_unchecked(c0 + k));
+        // No merged row lies in the run, so these sums start from y as each
+        // column would see it.
+        let mut yc: [T; R] = std::array::from_fn(|k| *y.get_unchecked(c0 + k));
+        for (&row, &mask) in rows.iter().zip(masks) {
+            let xr = *x.get_unchecked(row);
+            let mut yr = *y.get_unchecked(row);
+            let mut term = |k: usize| {
+                let v = scale(*A.nzval.get_unchecked(pos[k]));
+                pos[k] += 1;
+                yr += v * xc[k];
+                yc[k] += v * xr;
+            };
+            if u32::from(mask) == (1 << R) - 1 {
+                for k in 0..R {
                     term(k);
                 }
+            } else {
+                for k in 0..R {
+                    if mask >> k & 1 != 0 {
+                        term(k);
+                    }
+                }
             }
+            *y.get_unchecked_mut(row) = yr;
         }
-        *y.get_unchecked_mut(row) = yr;
+        for k in 0..R {
+            // A remaining entry is the column's diagonal.
+            if pos[k] < *A.colptr.get_unchecked(c0 + k + 1) {
+                yc[k] += scale(*A.nzval.get_unchecked(pos[k])) * xc[k];
+            }
+            *y.get_unchecked_mut(c0 + k) = yc[k];
+        }
     }
-    for k in 0..R {
-        // A remaining entry is the column's diagonal.
-        if pos[k] < *A.colptr.get_unchecked(c0 + k + 1) {
-            yc[k] += a * *A.nzval.get_unchecked(pos[k]) * xc[k];
-        }
-        *y.get_unchecked_mut(c0 + k) = yc[k];
+    if a == T::one() {
+        sweep::<T, R>(A, c0, rows, masks, y, x, |v| v);
+    } else if a == -T::one() {
+        sweep::<T, R>(A, c0, rows, masks, y, x, |v| -v);
+    } else {
+        sweep::<T, R>(A, c0, rows, masks, y, x, |v| a * v);
     }
 }
 
@@ -652,4 +706,18 @@ fn test_symv_safe_and_unsafe() {
     let mut y = vec![0., 1., -1., 2.];
     _csc_symv_safe(&Alo, MatrixTriangle::Tril, &mut y, &x, a, b);
     assert_eq!(y, vec![46.0, -29.0, -25.0, -4.0]);
+
+    // beta = 0 must overwrite stale NaN/Inf entries rather than computing 0 * NaN.
+    let expected_zero_beta = vec![46.0, -32.0, -22.0, -10.0];
+    let dirty = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 123.0];
+    let runs = SymvRuns::new(&Aup);
+    let mut y = dirty.clone();
+    _csc_symv_safe(&Aup, MatrixTriangle::Triu, &mut y, &x, a, 0.0);
+    assert_eq!(y, expected_zero_beta);
+    let mut y = dirty.clone();
+    _csc_symv_unsafe(&Aup, MatrixTriangle::Triu, &mut y, &x, a, 0.0);
+    assert_eq!(y, expected_zero_beta);
+    let mut y = dirty;
+    csc_symv_runs(&Aup, &runs, &mut y, &x, a, 0.0);
+    assert_eq!(y, expected_zero_beta);
 }

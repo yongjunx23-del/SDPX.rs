@@ -1,13 +1,7 @@
 //! Provider contract tests, separate from end-to-end solver qualification.
-// The dense provider is crate-private. Compile the same trait/provider source
-// here to exercise its LAPACK boundary without expanding the public API.
-// This test imports the whole provider but exercises only selected operations.
-#[allow(dead_code)]
-#[path = "../../src/algebra/dense/blas/traits.rs"]
-mod provider;
 use num_traits::{FromPrimitive, One, ToPrimitive, Zero};
-use provider::*;
 use sdpx_arithmetic::{MpFloat, Scalar};
+use sdpx_solver::algebra::__provider::*;
 type F<const N: usize> = MpFloat<N>;
 fn f<const N: usize>(x: i64) -> F<N> {
     F::from_i64(x).unwrap()
@@ -26,25 +20,31 @@ fn run<const N: usize>() {
     let mut c = vec![zero; 4];
     F::xgemm(b'T', b'N', 2, 2, 3, one, &a, 3, &a, 3, zero, &mut c, 2);
     assert_eq!(c, vec![f(14), f(32), f(32), f(77)]);
-    let mut ch = vec![f(4), f(2), f(987), f(3)];
+    let mut ch = vec![f::<N>(4), f(2), f(987), f(3)];
     let mut info = 0;
     F::xpotrf(b'L', 2, &mut ch, 2, &mut info);
     assert_eq!(info, 0);
     assert_eq!(ch[2], f(987));
-    let mut rhs = vec![f(6), f(5)];
-    F::xpotrs(b'L', 2, 1, &ch, 2, &mut rhs, 2, &mut info);
-    assert_eq!(info, 0);
-    for x in rhs {
-        close(x, one, one);
+    // Upper Cholesky with ld > n and tight buffer length `(n - 1) * ld + n`:
+    // last column j = n - 1 must not split past the buffer end.
+    let (n, ld) = (4usize, 7usize);
+    let mut up = vec![zero; (n - 1) * ld + n];
+    for j in 0..n {
+        for i in 0..=j {
+            up[i + j * ld] = if i == j { f::<N>(10 + j as i64) } else { one };
+        }
     }
-    let mut lu = vec![zero, f(2), one, f(3)];
-    let mut piv = vec![0; 2];
-    let mut rhs = vec![one, f(5)];
-    F::xgesv(2, 1, &mut lu, 2, &mut piv, &mut rhs, 2, &mut info);
+    F::xpotrf(b'U', n as i32, &mut up, ld as i32, &mut info);
     assert_eq!(info, 0);
-    assert_eq!(piv[0], 2);
-    for x in rhs {
-        close(x, one, one);
+    for j in 0..n {
+        for i in 0..=j {
+            let mut dot = zero;
+            for k in 0..=i {
+                dot += up[k + i * ld] * up[k + j * ld];
+            }
+            let target = if i == j { f::<N>(10 + j as i64) } else { one };
+            close(dot, target, f(10));
+        }
     }
     for (m, n, input) in [
         (3, 2, a.clone()),
@@ -103,14 +103,14 @@ fn run<const N: usize>() {
     let mut vt = vec![zero; 4];
     let mut work = vec![zero];
     let mut iw = vec![0; 16];
-    F::xgesdd(
-        b'S', 2, 2, &mut aa, 2, &mut s, &mut u, 2, &mut vt, 2, &mut work, -1, &mut iw, &mut info,
+    F::xgesvd(
+        b'S', b'S', 2, 2, &mut aa, 2, &mut s, &mut u, 2, &mut vt, 2, &mut work, -1, &mut info,
     );
     assert_eq!(info, 0);
     let lwork = work[0].to_i32().unwrap();
     work.resize(lwork as usize, zero);
-    F::xgesdd(
-        b'S', 2, 2, &mut aa, 2, &mut s, &mut u, 2, &mut vt, 2, &mut work, lwork, &mut iw, &mut info,
+    F::xgesvd(
+        b'S', b'S', 2, 2, &mut aa, 2, &mut s, &mut u, 2, &mut vt, 2, &mut work, lwork, &mut info,
     );
     assert_eq!(info, 0);
     close(s[1], tiny, tiny);

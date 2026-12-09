@@ -23,8 +23,8 @@ fn repeated_psd_scaling_rechecks_both_inputs() {
             PSDTriangleConeT(3),
             PSDTriangleConeT(4),
         ];
-        let mut actual = CompositeCone::<T>::new_local(&kinds);
-        let mut reference = CompositeCone::<T>::new_local(&kinds);
+        let mut actual = CompositeCone::<T>::new(&kinds);
+        let mut reference = CompositeCone::<T>::new(&kinds);
         reference.psd_predecessors.clear();
         for c in [&mut actual, &mut reference] {
             c.configure_threads(workers).unwrap();
@@ -228,14 +228,19 @@ fn check_kernels_threads<T: FloatT>(kinds: &[SupportedConeT<T>], threads: usize)
 
 fn mixed<T: FloatT>() -> Vec<SupportedConeT<T>> {
     let mut kinds = vec![SupportedConeT::SecondOrderConeT(2048); 8];
-    let half = T::one() / T::from_usize(2).unwrap();
     kinds.extend([
         SupportedConeT::NonnegativeConeT(64),
         SupportedConeT::ZeroConeT(3),
-        SupportedConeT::ExponentialConeT(),
-        SupportedConeT::PowerConeT(half),
-        SupportedConeT::GenPowerConeT(vec![half, half], 2),
     ]);
+    #[cfg(feature = "extra-cones")]
+    {
+        let half = T::one() / T::from_usize(2).unwrap();
+        kinds.extend([
+            SupportedConeT::ExponentialConeT(),
+            SupportedConeT::PowerConeT(half),
+            SupportedConeT::GenPowerConeT(vec![half, half], 2),
+        ]);
+    }
     kinds
 }
 
@@ -438,6 +443,7 @@ fn psd_steps<T: FloatT>() {
     };
     // Nonsymmetric descriptors occur before, between and after symmetric
     // cones; their original second-pass order must remain authoritative.
+    #[cfg(feature = "extra-cones")]
     let kinds = vec![
         SupportedConeT::ExponentialConeT(),
         SupportedConeT::PSDTriangleConeT(n1),
@@ -449,6 +455,19 @@ fn psd_steps<T: FloatT>() {
         SupportedConeT::PSDTriangleConeT(0),
         SupportedConeT::ZeroConeT(1),
         SupportedConeT::ExponentialConeT(),
+    ];
+    #[cfg(not(feature = "extra-cones"))]
+    let kinds = vec![
+        SupportedConeT::OpRelEntropyConeT(1),
+        SupportedConeT::PSDTriangleConeT(n1),
+        SupportedConeT::NonnegativeConeT(2),
+        SupportedConeT::ZeroConeT(0),
+        SupportedConeT::OpRelEntropyConeT(1),
+        SupportedConeT::PSDTriangleConeT(n2),
+        SupportedConeT::SecondOrderConeT(3),
+        SupportedConeT::PSDTriangleConeT(0),
+        SupportedConeT::ZeroConeT(1),
+        SupportedConeT::OpRelEntropyConeT(1),
     ];
     let mut serial = CompositeCone::new(&kinds);
     let mut pooled = CompositeCone::new(&kinds);
@@ -489,7 +508,9 @@ fn psd_steps<T: FloatT>() {
                             -num(2)
                         }
                     }
-                    SupportedConeT::ExponentialConeT() | SupportedConeT::PowerConeT(_) => {
+                    SupportedConeT::ExponentialConeT()
+                    | SupportedConeT::PowerConeT(_)
+                    | SupportedConeT::OpRelEntropyConeT(_) => {
                         if case == 2 {
                             -num(3)
                         } else {

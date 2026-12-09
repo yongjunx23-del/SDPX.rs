@@ -179,12 +179,6 @@ fn test_triplets() {
     let rows = vec![0, 2, 1, 2, 0];
     let vals = vec![1., 2., 3., 4., 5.];
 
-    // extract triplet format data and compare
-    let (I, J, V) = A.findnz();
-    assert_eq!(I, rows);
-    assert_eq!(J, cols);
-    assert_eq!(V, vals);
-
     // construct from triplets and compare
     let B: CscMatrix = CscMatrix::new_from_triplets(3, 4, rows, cols, vals);
     assert_eq!(A, B);

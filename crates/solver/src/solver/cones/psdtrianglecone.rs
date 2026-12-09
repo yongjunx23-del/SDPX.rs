@@ -100,7 +100,7 @@ impl<T: FloatT> PsdWork<T> {
 /// only its own order, so the Cholesky factors' upper triangles start at zero
 /// exactly as in a newly constructed cone. Binary64 threads keep recently
 /// used sets of other orders within [`F64_WORK_BYTES`] (alternating orders,
-/// e.g. chordal cliques, otherwise rebuilt every set on every call: SDP_hinf1
+/// e.g. varying PSD blocks, otherwise rebuilt every set on every call: SDP_hinf1
 /// rebuilt ~400 sets per solve); MPFR threads keep one set.
 fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R {
     crate::algebra::scratch::with_scratch(|sets: &mut Vec<PsdWork<T>>| {
@@ -185,33 +185,8 @@ where
         self.data.has_scaled_dz.then_some(&self.data.scaled_dz[..])
     }
 
-    /// `SDPX_DBG_STEPCONE`: (min λᵢ², max λᵢ², Σ λᵢ²) of the NT-scaled point.
-    pub(crate) fn diag_lambda_sq(&self) -> (T, T, T) {
-        let mut lo = T::max_value();
-        let mut hi = T::zero();
-        let mut sum = T::zero();
-        for &l in &self.data.λ {
-            let q = l * l;
-            lo = T::min(lo, q);
-            hi = T::max(hi, q);
-            sum += q;
-        }
-        (lo, hi, sum)
-    }
-
     pub(crate) fn scaling_Rinv(&self) -> &Matrix<T> {
         &self.data.Rinv
-    }
-
-    /// Copy the state written by a successful NT update. Step offsets and
-    /// cached search directions belong to the individual cone.
-    pub(super) fn copy_scaling_from(&mut self, other: &Self) {
-        let (dst, src) = (&mut self.data, &other.data);
-        dst.λ.copy_from_slice(&src.λ);
-        dst.Λisqrt.copy_from_slice(&src.Λisqrt);
-        dst.R.data_mut().copy_from_slice(src.R.data());
-        dst.Rinv.data_mut().copy_from_slice(src.Rinv.data());
-        dst.G.data_mut().copy_from_slice(src.G.data());
     }
 
     /// Number of `T` values the scaling state exchange carries per cone:
@@ -226,6 +201,17 @@ where
     /// Cached R·Rᵀ; only the upper triangle is authoritative.
     pub(crate) fn scaling_gram(&self) -> &Matrix<T> {
         &self.data.G
+    }
+
+    /// Copy the state written by a successful NT update. Step offsets and
+    /// cached search directions belong to the individual cone.
+    pub(super) fn copy_scaling_from(&mut self, other: &Self) {
+        let (dst, src) = (&mut self.data, &other.data);
+        dst.λ.copy_from_slice(&src.λ);
+        dst.Λisqrt.copy_from_slice(&src.Λisqrt);
+        dst.R.data_mut().copy_from_slice(src.R.data());
+        dst.Rinv.data_mut().copy_from_slice(src.Rinv.data());
+        dst.G.data_mut().copy_from_slice(src.G.data());
     }
 
     pub(crate) fn pack_scaling_state(&self, out: &mut Vec<T>) {
@@ -333,6 +319,120 @@ where
 
         let n = self.n;
         let f = &mut *self.data;
+        if n == 2 {
+            // Fast closed-form 2×2 NT scaling: avoids generic BLAS dispatch and
+            // scratch lookup overhead when thousands of PSD(2) cones exist.
+            let inv_sqrt2 = T::FRAC_1_SQRT_2();
+            let s00 = s[0];
+            let s01 = s[1] * inv_sqrt2;
+            let s11 = s[2];
+            if !s00.is_finite() || s00 <= T::zero() || !s01.is_finite() {
+                return false;
+            }
+            let l1_00 = s00.sqrt();
+            let l1_10 = s01 / l1_00;
+            let schur_s = (-l1_10).mul_add(l1_10, s11);
+            if !schur_s.is_finite() || schur_s <= T::zero() {
+                return false;
+            }
+            let l1_11 = schur_s.sqrt();
+
+            let z00 = z[0];
+            let z01 = z[1] * inv_sqrt2;
+            let z11 = z[2];
+            if !z00.is_finite() || z00 <= T::zero() || !z01.is_finite() {
+                return false;
+            }
+            let l2_00 = z00.sqrt();
+            let l2_10 = z01 / l2_00;
+            let schur_z = (-l2_10).mul_add(l2_10, z11);
+            if !schur_z.is_finite() || schur_z <= T::zero() {
+                return false;
+            }
+            let l2_11 = schur_z.sqrt();
+
+            // M = L2^T * L1, where L1, L2 are lower triangular.
+            // M = [[l2_00*l1_00 + l2_10*l1_10, l2_10*l1_11],
+            //      [l2_11*l1_10,               l2_11*l1_11]]
+            let m00 = if T::precision_bits() > 64 {
+                T::dot_slices(&[l2_00, l2_10], &[l1_00, l1_10])
+            } else {
+                l2_00.mul_add(l1_00, l2_10 * l1_10)
+            };
+            let m10 = l2_11 * l1_10;
+            let m01 = l2_10 * l1_11;
+            let m11 = l2_11 * l1_11;
+
+            // Exact closed-form 2×2 SVD of M = [[m00, m01], [m10, m11]] in full
+            // working precision T: left Givens QR -> upper triangular [[f, g], [0, h]],
+            // then cancellation-free right singular rotation V and s0, s1 = |f*h| / s0.
+            let Some((s0, s1, [v00, v10, v01, v11], _)) =
+                crate::algebra::svd_2x2(m00, m10, m01, m11, false).filter(|(s0, s1, _, _)| {
+                    *s0 > T::zero() && *s1 > T::zero() && s0.is_finite() && s1.is_finite()
+                })
+            else {
+                return false;
+            };
+            let rt0 = s0.sqrt();
+            let rt1 = s1.sqrt();
+            let irt0 = rt0.recip();
+            let irt1 = rt1.recip();
+            f.λ[0] = s0;
+            f.λ[1] = s1;
+            f.Λisqrt[0] = irt0;
+            f.Λisqrt[1] = irt1;
+
+            // R = L1 * V * diag(irt0, irt1)
+            let r00 = (l1_00 * v00) * irt0;
+            let r10 = (if T::precision_bits() > 64 {
+                T::dot_slices(&[l1_10, l1_11], &[v00, v10])
+            } else {
+                l1_10.mul_add(v00, l1_11 * v10)
+            }) * irt0;
+            let r01 = (l1_00 * v01) * irt1;
+            let r11 = (if T::precision_bits() > 64 {
+                T::dot_slices(&[l1_10, l1_11], &[v01, v11])
+            } else {
+                l1_10.mul_add(v01, l1_11 * v11)
+            }) * irt1;
+            f.R[(0, 0)] = r00;
+            f.R[(1, 0)] = r10;
+            f.R[(0, 1)] = r01;
+            f.R[(1, 1)] = r11;
+
+            // X = L1^{-T} * V => solve L1^T * X = V:
+            // row 1: x1j = v1j / l1_11
+            // row 0: x0j = (v0j - l1_10 * x1j) / l1_00
+            // Rinv = diag(rt0, rt1) * X^T => Rinv[(i, j)] = X[(j, i)] * rt_i
+            let x10 = v10 / l1_11;
+            let x00 = (-l1_10).mul_add(x10, v00) / l1_00;
+            let x11 = v11 / l1_11;
+            let x01 = (-l1_10).mul_add(x11, v01) / l1_00;
+            f.Rinv[(0, 0)] = x00 * rt0;
+            f.Rinv[(0, 1)] = x10 * rt0;
+            f.Rinv[(1, 0)] = x01 * rt1;
+            f.Rinv[(1, 1)] = x11 * rt1;
+
+            // G = R * R^T (upper triangle authoritative).
+            let (g00, g01, g11) = if T::precision_bits() > 64 {
+                (
+                    T::dot_slices(&[r00, r01], &[r00, r01]),
+                    T::dot_slices(&[r00, r01], &[r10, r11]),
+                    T::dot_slices(&[r10, r11], &[r10, r11]),
+                )
+            } else {
+                (
+                    r00.mul_add(r00, r01 * r01),
+                    r00.mul_add(r10, r01 * r11),
+                    r10.mul_add(r10, r11 * r11),
+                )
+            };
+            f.G[(0, 0)] = g00;
+            f.G[(1, 0)] = T::zero();
+            f.G[(0, 1)] = g01;
+            f.G[(1, 1)] = g11;
+            return true;
+        }
         with_work(n, |w: &mut PsdWork<T>| {
             let (S, Z) = (&mut w.mat1, &mut w.mat2);
             svec_to_mat(S, s);
@@ -380,10 +480,45 @@ where
 
             let L1 = &w.chol1.L;
             let L2 = if n <= 3 { &w.chol2.L } else { &w.mat2 };
+            let is_f64 = std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
 
-            // SVD of L2'*L1,
+            // SVD of L2'*L1: for binary64 use `dtrmm` (half the flops of `dgemm`
+            // because L2 is lower triangular). For small/medium MPFR blocks
+            // below the RNS-BLAS crossover, both L2 and L1 are lower triangular
+            // with contiguous column tails, so exact triangular `dot_slices`
+            // cuts work to n^3/3 (1/3 of full GEMM) with identical rounding.
             let tmp = &mut w.mat1;
-            tmp.mul(&L2.t(), L1, T::one(), T::zero());
+            if is_f64 && n > 3 {
+                tmp.data_mut().copy_from_slice(L1.data());
+                let ni = n as i32;
+                // SAFETY: checked `T == f64`.
+                let (l2_f64, tmp_f64) = unsafe {
+                    (
+                        std::slice::from_raw_parts(L2.data().as_ptr().cast::<f64>(), n * n),
+                        std::slice::from_raw_parts_mut(
+                            tmp.data_mut().as_mut_ptr().cast::<f64>(),
+                            n * n,
+                        ),
+                    )
+                };
+                unsafe {
+                    blas::dtrmm(b'L', b'L', b'T', b'N', ni, ni, 1.0, l2_f64, ni, tmp_f64, ni);
+                }
+            } else if !is_f64
+                && n < 48
+                && (!T::residue_product_applies(n, n, n) || T::precision_bits() <= 256)
+            {
+                for j in 0..n {
+                    let l1j = L1.col_slice(j);
+                    let dst = tmp.col_slice_mut(j);
+                    for i in 0..n {
+                        let k0 = i.max(j);
+                        dst[i] = T::dot_slices(&L2.col_slice(i)[k0..n], &l1j[k0..n]);
+                    }
+                }
+            } else {
+                tmp.mul(&L2.t(), L1, T::one(), T::zero());
+            }
 
             // Direct SVD avoids squaring the condition number of L2' * L1.
             // Only V is needed: with L2'L1 = UΛV', R = L1 V Λ^{-1/2} and its
@@ -414,20 +549,101 @@ where
                 let X = &mut w.mat2;
                 let n = λ.len();
                 let mut build_r = || {
-                    R.mul(L1, &svd.Vt.t(), T::one(), T::zero());
+                    if is_f64 && n > 3 {
+                        for j in 0..n {
+                            for i in 0..n {
+                                R[(i, j)] = svd.Vt[(j, i)];
+                            }
+                        }
+                        let ni = n as i32;
+                        // SAFETY: checked `T == f64`.
+                        let (l1_f64, r_f64) = unsafe {
+                            (
+                                std::slice::from_raw_parts(L1.data().as_ptr().cast::<f64>(), n * n),
+                                std::slice::from_raw_parts_mut(
+                                    R.data_mut().as_mut_ptr().cast::<f64>(),
+                                    n * n,
+                                ),
+                            )
+                        };
+                        unsafe {
+                            blas::dtrmm(b'L', b'L', b'N', b'N', ni, ni, 1.0, l1_f64, ni, r_f64, ni);
+                        }
+                    } else if !is_f64
+                        && n < 48
+                        && (!T::residue_product_applies(n, n, n) || T::precision_bits() <= 256)
+                    {
+                        // L1 is lower triangular: pack its lower rows contiguously and
+                        // multiply column-by-column against V = Vt^T (half the flops).
+                        crate::algebra::scratch::with_scratch(
+                            |(l1_rows, v_col): &mut (Vec<T>, Vec<T>)| {
+                                l1_rows.resize(n * (n + 1) / 2, T::zero());
+                                v_col.resize(n, T::zero());
+                                for i in 0..n {
+                                    let base = i * (i + 1) / 2;
+                                    for k in 0..=i {
+                                        l1_rows[base + k] = L1[(i, k)];
+                                    }
+                                }
+                                for j in 0..n {
+                                    for k in 0..n {
+                                        v_col[k] = svd.Vt[(j, k)];
+                                    }
+                                    let dst = R.col_slice_mut(j);
+                                    for i in 0..n {
+                                        let base = i * (i + 1) / 2;
+                                        dst[i] = T::dot_slices(
+                                            &l1_rows[base..base + i + 1],
+                                            &v_col[..i + 1],
+                                        );
+                                    }
+                                }
+                            },
+                        );
+                    } else {
+                        R.mul(L1, &svd.Vt.t(), T::one(), T::zero());
+                    }
                     R.rscale(Λi);
                 };
                 let mut build_rinv = || {
-                    for j in 0..n {
-                        for i in 0..n {
-                            X[(i, j)] = svd.Vt[(j, i)];
-                        }
-                    }
-                    T::xtrsm_lower(n, L1.data(), X.data_mut(), true);
-                    for i in 0..n {
-                        let root = svd.s[i];
+                    if is_f64 && n > 3 {
+                        // Rinv = diag(sqrt(λ)) * Vt * L1^{-1} in one right-side dtrsm,
+                        // reading Vt and writing Rinv at unit stride with zero transposes.
                         for j in 0..n {
-                            Rinv[(i, j)] = X[(j, i)] * root;
+                            let src = svd.Vt.col_slice(j);
+                            let dst = Rinv.col_slice_mut(j);
+                            for i in 0..n {
+                                dst[i] = src[i] * svd.s[i];
+                            }
+                        }
+                        let ni = n as i32;
+                        // SAFETY: checked `T == f64`.
+                        let (l1_f64, rinv_f64) = unsafe {
+                            (
+                                std::slice::from_raw_parts(L1.data().as_ptr().cast::<f64>(), n * n),
+                                std::slice::from_raw_parts_mut(
+                                    Rinv.data_mut().as_mut_ptr().cast::<f64>(),
+                                    n * n,
+                                ),
+                            )
+                        };
+                        unsafe {
+                            blas::dtrsm(
+                                b'R', b'L', b'N', b'N', ni, ni, 1.0, l1_f64, ni, rinv_f64, ni,
+                            );
+                        }
+                    } else {
+                        for j in 0..n {
+                            for i in 0..n {
+                                X[(i, j)] = svd.Vt[(j, i)];
+                            }
+                        }
+                        T::xtrsm_lower(n, L1.data(), X.data_mut(), true);
+                        for i in 0..n {
+                            let root = svd.s[i];
+                            for j in 0..n {
+                                Rinv[(i, j)] = X[(j, i)] * root;
+                            }
                         }
                     }
                 };
@@ -519,7 +735,6 @@ where
                         &f.Λisqrt,
                         primal,
                         αmax,
-                        &mut w.vector,
                         &mut w.mat1,
                         &mut w.mat2,
                         &mut w.svd.Vt,
@@ -533,7 +748,6 @@ where
             let (n, f) = (self.n, &*self.data);
             with_work(n, |w: &mut PsdWork<T>| {
                 let PsdWork {
-                    vector,
                     mat1,
                     mat2,
                     svd,
@@ -546,7 +760,7 @@ where
                     mat1: mat4,
                     mat2: mat5,
                     mat3: mat6,
-                    vector: vector2,
+                    ..
                 } = second
                     .get_or_insert_with(|| Box::new(StepWorkspace::new(n)))
                     .as_mut();
@@ -558,7 +772,7 @@ where
                             &f.Λisqrt,
                             false,
                             αmax,
-                            vector,
+                            None,
                             mat1,
                             mat2,
                             &mut svd.Vt,
@@ -567,7 +781,7 @@ where
                     },
                     || {
                         step_component_inner(
-                            ds, &f.Rinv, &f.Λisqrt, true, αmax, vector2, mat4, mat5, mat6, eig2,
+                            ds, &f.Rinv, &f.Λisqrt, true, αmax, None, mat4, mat5, mat6, eig2,
                         )
                     },
                 )
@@ -607,7 +821,7 @@ where
                 &f.Λisqrt,
                 primal,
                 αmax,
-                &mut w.vector,
+                None,
                 &mut w.mat1,
                 &mut w.mat2,
                 &mut w.svd.Vt,
@@ -659,7 +873,7 @@ where
                             &f.Λisqrt,
                             false,
                             αmax,
-                            vector,
+                            Some(vector),
                             mat1,
                             mat2,
                             &mut svd.Vt,
@@ -670,7 +884,16 @@ where
                     },
                     || {
                         let α = step_component_inner(
-                            ds, &f.Rinv, &f.Λisqrt, true, αmax, vector2, mat4, mat5, mat6, eig2,
+                            ds,
+                            &f.Rinv,
+                            &f.Λisqrt,
+                            true,
+                            αmax,
+                            Some(vector2),
+                            mat4,
+                            mat5,
+                            mat6,
+                            eig2,
                         );
                         ds.copy_from_slice(vector2);
                         α
@@ -686,7 +909,7 @@ where
                     &f.Λisqrt,
                     false,
                     αmax,
-                    &mut w.vector,
+                    Some(&mut w.vector),
                     &mut w.mat1,
                     &mut w.mat2,
                     &mut w.svd.Vt,
@@ -699,7 +922,7 @@ where
                     &f.Λisqrt,
                     true,
                     αz,
-                    &mut w.vector,
+                    Some(&mut w.vector),
                     &mut w.mat1,
                     &mut w.mat2,
                     &mut w.svd.Vt,
@@ -764,30 +987,18 @@ impl<T> SymmetricCone<T> for PSDTriangleCone<T>
 where
     T: FloatT,
 {
-    // implements x = λ \ z for the SDP cone
+    // implements x = λ \ z directly on svec (no svec_to_mat / mat_to_svec round-trip)
     fn λ_inv_circ_op(&mut self, x: &mut [T], z: &[T]) {
         let (n, λ) = (self.n, &self.data.λ);
-        with_work(n, |w: &mut PsdWork<T>| {
-            let X = &mut w.mat1;
-            let Z = &mut w.mat2;
-
-            svec_to_mat(Z, z);
-
-            let two: T = (2.).as_T();
-            // Z is symmetric and the Jordan inverse uses the same denominator
-            // for (i,j) and (j,i). Evaluate each pair once, then mirror it before
-            // mat_to_svec performs its usual symmetric packing.
-            for j in 0..n {
-                for i in 0..=j {
-                    let value = (two * Z[(i, j)]) / (λ[i] + λ[j]);
-                    X[(i, j)] = value;
-                    if i != j {
-                        X[(j, i)] = value;
-                    }
-                }
+        let two: T = (2.).as_T();
+        let mut idx = 0;
+        for j in 0..n {
+            let lj = λ[j];
+            for i in 0..=j {
+                x[idx] = (two * z[idx]) / (λ[i] + lj);
+                idx += 1;
             }
-            mat_to_svec(x, X);
-        })
+        }
     }
 
     fn mul_W(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
@@ -822,29 +1033,50 @@ impl<T: FloatT> PSDTriangleCone<T> {
             return false;
         }
         let (n, len) = (self.n, ds.len());
-        let trial_s: Vec<T> = (0..len).map(|i| s[i] + α * step_s[i]).collect();
-        let trial_z: Vec<T> = (0..len).map(|i| z[i] + α * step_z[i]).collect();
-        let (mut ss, mut zz) = (vec![T::zero(); len], vec![T::zero(); len]);
-        self.mul_Winv(MatrixShape::T, &mut ss, &trial_s, T::one(), T::zero());
-        self.mul_W(MatrixShape::N, &mut zz, &trial_z, T::one(), T::zero());
-        let mut v = vec![T::zero(); len];
-        self.circ_op(&mut v, &ss, &zz);
-        let Some((a, w)) = svec_eigen_f64(&v, n) else {
-            return false;
-        };
-        let (lo, hi) = (lo.to_f64().unwrap_or(0.), hi.to_f64().unwrap_or(0.));
-        let t: Vec<f64> = w
-            .iter()
-            .map(|&l| band_correction(l, lo, hi).unwrap_or(0.))
-            .collect();
-        if t.iter().all(|&x| x == 0.) {
-            return false;
-        }
-        // ds -= svec(Q diag(t) Q').
-        for (d, v) in ds.iter_mut().zip(svec_spectral_f64(&a, n, &t)) {
-            *d -= T::from_f64(v).unwrap();
-        }
-        true
+        crate::algebra::scratch::with_scratch(
+            |(trial_s, trial_z, ss, zz, v): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
+                trial_s.resize(len, T::zero());
+                trial_z.resize(len, T::zero());
+                ss.resize(len, T::zero());
+                zz.resize(len, T::zero());
+                v.resize(len, T::zero());
+                for i in 0..len {
+                    trial_s[i] = s[i] + α * step_s[i];
+                    trial_z[i] = z[i] + α * step_z[i];
+                }
+                self.mul_Winv(
+                    MatrixShape::T,
+                    &mut ss[..len],
+                    &trial_s[..len],
+                    T::one(),
+                    T::zero(),
+                );
+                self.mul_W(
+                    MatrixShape::N,
+                    &mut zz[..len],
+                    &trial_z[..len],
+                    T::one(),
+                    T::zero(),
+                );
+                self.circ_op(&mut v[..len], &ss[..len], &zz[..len]);
+                let Some((a, w)) = svec_eigen_f64(&v[..len], n) else {
+                    return false;
+                };
+                let (lo, hi) = (lo.to_f64().unwrap_or(0.), hi.to_f64().unwrap_or(0.));
+                let t: Vec<f64> = w
+                    .iter()
+                    .map(|&l| band_correction(l, lo, hi).unwrap_or(0.))
+                    .collect();
+                if t.iter().all(|&x| x == 0.) {
+                    return false;
+                }
+                // ds -= svec(Q diag(t) Q').
+                for (d, val) in ds.iter_mut().zip(svec_spectral_f64(&a, n, &t)) {
+                    *d -= T::from_f64(val).unwrap();
+                }
+                true
+            },
+        )
     }
 }
 
@@ -852,6 +1084,46 @@ fn mul_Wx_inner<T>(is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T
 where
     T: FloatT,
 {
+    if Rx.nrows() == 2 {
+        let (a00, a01, a10, a11) = match is_transpose {
+            MatrixShape::T => (Rx[(0, 0)], Rx[(0, 1)], Rx[(1, 0)], Rx[(1, 1)]),
+            MatrixShape::N => (Rx[(0, 0)], Rx[(1, 0)], Rx[(0, 1)], Rx[(1, 1)]),
+        };
+        let x00 = x[0];
+        let x01 = x[1] * T::FRAC_1_SQRT_2();
+        let x11 = x[2];
+        let (y00, y01, y11) = if T::precision_bits() > 64 {
+            let t00 = T::dot_slices(&[a00, a01], &[x00, x01]);
+            let t01 = T::dot_slices(&[a00, a01], &[x01, x11]);
+            let t10 = T::dot_slices(&[a10, a11], &[x00, x01]);
+            let t11 = T::dot_slices(&[a10, a11], &[x01, x11]);
+            (
+                T::dot_slices(&[t00, t01], &[a00, a01]),
+                T::dot_slices(&[t00, t01], &[a10, a11]) * T::SQRT_2(),
+                T::dot_slices(&[t10, t11], &[a10, a11]),
+            )
+        } else {
+            let t00 = a00.mul_add(x00, a01 * x01);
+            let t01 = a00.mul_add(x01, a01 * x11);
+            let t10 = a10.mul_add(x00, a11 * x01);
+            let t11 = a10.mul_add(x01, a11 * x11);
+            (
+                t00.mul_add(a00, t01 * a01),
+                t00.mul_add(a10, t01 * a11) * T::SQRT_2(),
+                t10.mul_add(a10, t11 * a11),
+            )
+        };
+        if β == T::zero() {
+            y[0] = α * y00;
+            y[1] = α * y01;
+            y[2] = α * y11;
+        } else {
+            y[0] = α.mul_add(y00, β * y[0]);
+            y[1] = α.mul_add(y01, β * y[1]);
+            y[2] = α.mul_add(y11, β * y[2]);
+        }
+        return;
+    }
     with_work(Rx.nrows(), |w: &mut PsdWork<T>| {
         mul_Wx_scratch(
             is_transpose,
@@ -865,6 +1137,57 @@ where
             &mut w.svd.Vt,
         )
     })
+}
+
+/// Form `Y = Rx * mat(x) * Rx^T` (transpose) or `Rx^T * mat(x) * Rx` (normal)
+/// into `workmat2`. Returns whether only `workmat2`'s upper triangle is populated.
+#[allow(clippy::too_many_arguments)]
+fn mul_Wx_mat<T>(
+    is_transpose: MatrixShape,
+    x: &[T],
+    Rx: &Matrix<T>,
+    workmat1: &mut Matrix<T>,
+    workmat2: &mut Matrix<T>,
+    workmat3: &mut Matrix<T>,
+) -> bool
+where
+    T: FloatT,
+{
+    let (X, Y, tmp) = (workmat1, workmat2, workmat3);
+    svec_to_mat(X, x);
+
+    let __ts = crate::receipt::start();
+    let upper_only = if T::precision_bits() <= 64 {
+        match is_transpose {
+            MatrixShape::T => {
+                tmp.mul(X, &Rx.t(), T::one(), T::zero());
+                gemm_sym_upper(Y, Rx, tmp);
+            }
+            MatrixShape::N => {
+                tmp.mul(&Rx.t(), X, T::one(), T::zero());
+                gemm_sym_upper(Y, tmp, Rx);
+            }
+        }
+        true
+    } else {
+        match is_transpose {
+            MatrixShape::T => {
+                if !congruence_exact_sym(Y, Rx, false, X, None, None) {
+                    tmp.mul(X, &Rx.t(), T::one(), T::zero());
+                    pooled_gemm_sym(Y, Rx, tmp, None);
+                }
+            }
+            MatrixShape::N => {
+                if !congruence_exact_sym(Y, Rx, true, X, None, None) {
+                    tmp.mul(&Rx.t(), X, T::one(), T::zero());
+                    pooled_gemm_sym(Y, tmp, Rx, None);
+                }
+            }
+        }
+        false
+    };
+    crate::receipt::finish("cone_wprod", __ts);
+    upper_only
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -881,37 +1204,47 @@ fn mul_Wx_scratch<T>(
 ) where
     T: FloatT,
 {
-    let (X, Y, tmp) = (workmat1, workmat2, workmat3);
-    svec_to_mat(X, x);
-
-    let __ts = std::time::Instant::now();
-    match is_transpose {
-        MatrixShape::T => {
-            // Y .= α*(R*X*R') + βY        #W^T*x,   or....
-            // Y .= α*(Rinv*X*Rinv') + βY  #W^{-T}*x
-            if !congruence_exact_sym(Y, Rx, false, X, None, None) {
-                tmp.mul(X, &Rx.t(), T::one(), T::zero());
-                pooled_gemm_sym(Y, Rx, tmp, None);
-            }
-        }
-        MatrixShape::N => {
-            // Y .= α*(R'*X*R) + βY         #W*x
-            // Y .= α*(Rinv'*X*Rinv) + βY   #W^{-1}*x
-            if !congruence_exact_sym(Y, Rx, true, X, None, None) {
-                tmp.mul(&Rx.t(), X, T::one(), T::zero());
-                pooled_gemm_sym(Y, tmp, Rx, None);
-            }
-        }
-    }
-    crate::receipt::phase("cone_wprod", __ts.elapsed());
+    let upper_only = mul_Wx_mat(is_transpose, x, Rx, workmat1, workmat2, workmat3);
+    let Y = &*workmat2;
     if α == T::one() && β == T::zero() {
-        mat_to_svec(y, Y);
+        if upper_only {
+            upper_to_svec(y, Y);
+        } else {
+            mat_to_svec(y, Y);
+        }
+    } else if upper_only {
+        let scale = if Y.ncols() > 1 {
+            T::SQRT_2()
+        } else {
+            T::zero()
+        };
+        let beta_zero = β.is_zero();
+        let mut idx = 0;
+        for col in 0..Y.ncols() {
+            let src = Y.col_slice(col);
+            if beta_zero {
+                for row in 0..col {
+                    y[idx] = α * (src[row] * scale);
+                    idx += 1;
+                }
+                y[idx] = α * src[col];
+                idx += 1;
+            } else {
+                for row in 0..col {
+                    y[idx] = α * (src[row] * scale) + β * y[idx];
+                    idx += 1;
+                }
+                y[idx] = α * src[col] + β * y[idx];
+                idx += 1;
+            }
+        }
     } else {
         let scale = if Y.ncols() > 1 {
             T::FRAC_1_SQRT_2()
         } else {
             T::zero()
         };
+        let beta_zero = β.is_zero();
         let mut idx = 0;
         for col in 0..Y.ncols() {
             for row in 0..=col {
@@ -920,7 +1253,11 @@ fn mul_Wx_scratch<T>(
                 } else {
                     (Y[(row, col)] + Y[(col, row)]) * scale
                 };
-                y[idx] = α * entry + β * y[idx];
+                y[idx] = if beta_zero {
+                    α * entry
+                } else {
+                    α * entry + β * y[idx]
+                };
                 idx += 1;
             }
         }
@@ -1049,13 +1386,14 @@ fn kkt_bounds<T: FloatT>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_component_inner<T>(
     direction: &[T],
     rx: &Matrix<T>,
     Λisqrt: &[T],
     primal: bool,
     αmax: T,
-    wv: &mut Vec<T>,
+    save_wv: Option<&mut Vec<T>>,
     wm1: &mut Matrix<T>,
     wm2: &mut Matrix<T>,
     wm3: &mut Matrix<T>,
@@ -1064,27 +1402,41 @@ fn step_component_inner<T>(
 where
     T: FloatT,
 {
-    mul_Wx_scratch(
+    if direction.is_empty() {
+        return αmax;
+    }
+    let upper_only = mul_Wx_mat(
         if primal {
             MatrixShape::T
         } else {
             MatrixShape::N
         },
-        wv,
         direction,
-        T::one(),
-        T::zero(),
         rx,
         wm1,
         wm2,
         wm3,
     );
-    step_length_psd_component(wm1, eig, wv, Λisqrt, αmax, &mut wm2.data)
+    if let Some(wv) = save_wv {
+        if upper_only {
+            upper_to_svec(wv, wm2);
+        } else {
+            mat_to_svec(wv, wm2);
+        }
+    }
+    // `wm2` already holds the symmetric matrix (upper triangle authoritative),
+    // avoiding a redundant svec pack/unpack round-trip.
+    lrscale_symmetric(wm2, Λisqrt);
+    step_length_psd_mat(wm2, eig, αmax, &mut wm1.data)
 }
 
-/// Binary64 eigendecomposition `mat(v) = A diag(w) Aᵀ` (dsyev, vectors in
-/// the columns of `A`); `None` for a non-finite entry or a LAPACK failure.
+/// Binary64 eigendecomposition `mat(v) = A diag(w) Aᵀ` (divide-and-conquer
+/// `dsyevd` for n >= 32, fallback `dsyev`, vectors in the columns of `A`);
+/// `None` for a non-finite entry or a LAPACK failure.
 pub(crate) fn svec_eigen_f64<T: FloatT>(v: &[T], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+    if n == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
     let mut a = vec![0f64; n * n];
     let r = std::f64::consts::FRAC_1_SQRT_2;
     let mut idx = 0;
@@ -1099,8 +1451,52 @@ pub(crate) fn svec_eigen_f64<T: FloatT>(v: &[T], n: usize) -> Option<(Vec<f64>, 
         return None;
     }
     let mut w = vec![0f64; n];
-    let (mut info, mut query) = (0, [0f64]);
     let ni = n as i32;
+    if n >= 32 {
+        let a_bak = a.clone();
+        let (mut info, mut qwork, mut qiwork) = (0i32, [0f64], [0i32]);
+        unsafe {
+            lapack::dsyevd(
+                b'V',
+                b'U',
+                ni,
+                &mut a,
+                ni,
+                &mut w,
+                &mut qwork,
+                -1,
+                &mut qiwork,
+                -1,
+                &mut info,
+            );
+        }
+        if info == 0 {
+            let lwork = (qwork[0] as usize).max(1 + 6 * n + 2 * n * n);
+            let liwork = (qiwork[0] as usize).max(3 + 5 * n);
+            let mut work = vec![0f64; lwork];
+            let mut iwork = vec![0i32; liwork];
+            unsafe {
+                lapack::dsyevd(
+                    b'V',
+                    b'U',
+                    ni,
+                    &mut a,
+                    ni,
+                    &mut w,
+                    &mut work,
+                    lwork as i32,
+                    &mut iwork,
+                    liwork as i32,
+                    &mut info,
+                );
+            }
+            if info == 0 {
+                return Some((a, w));
+            }
+        }
+        a = a_bak;
+    }
+    let (mut info, mut query) = (0, [0f64]);
     unsafe {
         lapack::dsyev(
             b'V', b'U', ni, &mut a, ni, &mut w, &mut query, -1, &mut info,
@@ -1116,13 +1512,58 @@ pub(crate) fn svec_eigen_f64<T: FloatT>(v: &[T], n: usize) -> Option<(Vec<f64>, 
     (info == 0).then_some((a, w))
 }
 
-/// svec(A diag(t) Aᵀ) over the k with t[k] ≠ 0. Each entry sums in ascending
-/// k from −0, as `Iterator::sum` does, over contiguous scaled columns.
+/// svec(A diag(t) Aᵀ) over the k with t[k] ≠ 0. Uses BLAS `dgemm` when the
+/// active rank is substantial, otherwise contiguous column accumulation.
 pub(crate) fn svec_spectral_f64(a: &[f64], n: usize, t: &[f64]) -> Vec<f64> {
     let kept: Vec<usize> = (0..n).filter(|&k| t[k] != 0.).collect();
-    let mut scaled = Vec::with_capacity(kept.len() * n);
+    let klen = kept.len();
+    if klen == 0 {
+        return vec![0.0; n * (n + 1) / 2];
+    }
+    let mut scaled = Vec::with_capacity(klen * n);
     for &k in &kept {
         scaled.extend(a[k * n..(k + 1) * n].iter().map(|&q| q * t[k]));
+    }
+    let sq2 = std::f64::consts::SQRT_2;
+    if klen >= 16 && n >= 64 {
+        let mut qsub = Vec::with_capacity(klen * n);
+        for &k in &kept {
+            qsub.extend_from_slice(&a[k * n..(k + 1) * n]);
+        }
+        let mut res = vec![0.0f64; n * n];
+        let (ni, ki) = (n as i32, klen as i32);
+        // Compute only the upper block triangle of symmetric `scaled * qsub^T`.
+        const BS: usize = 64;
+        for j0 in (0..n).step_by(BS) {
+            let jb = (n - j0).min(BS);
+            let j1 = j0 + jb;
+            unsafe {
+                blas::dgemm(
+                    b'N',
+                    b'T',
+                    j1 as i32,
+                    jb as i32,
+                    ki,
+                    1.0,
+                    &scaled,
+                    ni,
+                    &qsub[j0..],
+                    ni,
+                    0.0,
+                    &mut res[j0 * n..],
+                    ni,
+                );
+            }
+        }
+        let mut out = Vec::with_capacity(n * (n + 1) / 2);
+        for j in 0..n {
+            let col = &res[j * n..j * n + j + 1];
+            for i in 0..j {
+                out.push(col[i] * sq2);
+            }
+            out.push(col[j]);
+        }
+        return out;
     }
     let mut out = Vec::with_capacity(n * (n + 1) / 2);
     let mut c = vec![-0f64; n];
@@ -1136,7 +1577,6 @@ pub(crate) fn svec_spectral_f64(a: &[f64], n: usize, t: &[f64]) -> Vec<f64> {
                 c.iter_mut().zip(u).for_each(|(c, &u)| *c += u * q);
             }
         }
-        let sq2 = std::f64::consts::SQRT_2;
         out.extend(
             c.iter()
                 .enumerate()
@@ -1149,13 +1589,13 @@ pub(crate) fn svec_spectral_f64(a: &[f64], n: usize, t: &[f64]) -> Vec<f64> {
 /// Whether I + α·Δ is positive definite for the scaled step matrix Δ that
 /// `step_component_inner` would pass to the eigensolve, i.e. whether α is at
 /// most that component's bound.
+#[allow(clippy::too_many_arguments)]
 fn admits_component<T: FloatT>(
     direction: &[T],
     rx: &Matrix<T>,
     Λisqrt: &[T],
     primal: bool,
     α: T,
-    wv: &mut Vec<T>,
     wm1: &mut Matrix<T>,
     wm2: &mut Matrix<T>,
     wm3: &mut Matrix<T>,
@@ -1168,24 +1608,325 @@ fn admits_component<T: FloatT>(
     } else {
         MatrixShape::N
     };
-    mul_Wx_scratch(shape, wv, direction, T::one(), T::zero(), rx, wm1, wm2, wm3);
-    svec_to_mat(wm1, wv);
-    lrscale_symmetric(wm1, Λisqrt);
-    admits(wm1, α, &mut wm2.data)
+    mul_Wx_mat(shape, direction, rx, wm1, wm2, wm3);
+    lrscale_symmetric(wm2, Λisqrt);
+    admits(wm2, α, &mut wm1.data)
 }
 
-/// Whether I + α·Δ is positive definite (Δ symmetric, full storage), by a
-/// Cholesky of a copy in `buf`.
+/// Whether I + α·Δ is positive definite (Δ symmetric), by an upper-triangle
+/// Cholesky in `buf` (touches only the upper triangle of `delta`).
 fn admits<T: FloatT>(delta: &Matrix<T>, α: T, buf: &mut Vec<T>) -> bool {
     let n = delta.nrows();
-    buf.clear();
-    buf.extend(delta.data().iter().map(|&v| v * α));
+    buf.resize(n * n, T::zero());
+    let src = delta.data();
     for j in 0..n {
-        buf[j * (n + 1)] += T::one();
+        let col_off = j * n;
+        for i in 0..j {
+            buf[col_off + i] = src[col_off + i] * α;
+        }
+        buf[col_off + j] = src[col_off + j] * α + T::one();
     }
     let mut info = 0;
     T::xpotrf(b'U', n as i32, buf, n as i32, &mut info);
     info == 0
+}
+
+#[derive(Default)]
+struct BlockLanczosScratch {
+    q: Vec<f64>,
+    w: Vec<f64>,
+    h: Vec<f64>,
+    t_mat: Vec<f64>,
+    eig_mat: Vec<f64>,
+    eig_vals: Vec<f64>,
+    dsyev_work: Vec<f64>,
+}
+
+/// Deterministic pseudorandom starting block column `col_id` (length `n`).
+fn fill_lanczos_seed(dst: &mut [f64], col_id: usize) {
+    let salt = (col_id + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for (i, v) in dst.iter_mut().enumerate() {
+        let h = (i.wrapping_mul(2654435761) ^ salt) % 997;
+        *v = (h as f64 + 1.0) * if (i + col_id) % 2 == 0 { 1.0 } else { -1.0 };
+    }
+}
+
+/// Orthonormalize `block` (`n × b`, column-major) against `prev` (`n × prev_cols`)
+/// via CGS2 BLAS-3 `dgemm` and thin QR via CGS2 MGS. When `r_out` is `Some`,
+/// writes the `b × b` upper-triangular factor `R` (where `block_in = block_out * R`).
+/// On rank deflation with `r_out.is_some()`, replaces the deflated direction with
+/// a deterministic orthogonal vector while keeping `R[c, c] = 0.0`.
+#[allow(clippy::too_many_arguments)]
+fn orthonormalize_block<const B: usize>(
+    block: &mut [f64],
+    prev: &[f64],
+    n: usize,
+    prev_cols: usize,
+    h_buf: &mut [f64],
+    mut r_out: Option<&mut [f64]>,
+    seed_base: usize,
+) -> bool {
+    let ni = n as i32;
+    let bi = B as i32;
+    if prev_cols > 0 {
+        let pi = prev_cols as i32;
+        for _ in 0..2 {
+            unsafe {
+                blas::dgemm(
+                    b'T', b'N', pi, bi, ni, 1.0, prev, ni, block, ni, 0.0, h_buf, pi,
+                );
+                blas::dgemm(
+                    b'N', b'N', ni, bi, pi, -1.0, prev, ni, h_buf, pi, 1.0, block, ni,
+                );
+            }
+        }
+    }
+    if let Some(r) = r_out.as_deref_mut() {
+        r.fill(0.0);
+    }
+    for c in 0..B {
+        for _ in 0..2 {
+            for k in 0..c {
+                let (left, right) = block.split_at_mut(c * n);
+                let ck = &left[k * n..(k + 1) * n];
+                let cc = &mut right[..n];
+                let dot = unsafe { blas::ddot(ni, ck, 1, cc, 1) };
+                unsafe { blas::daxpy(ni, -dot, ck, 1, cc, 1) };
+                if let Some(r) = r_out.as_deref_mut() {
+                    r[k + c * B] += dot;
+                }
+            }
+        }
+        let cc = &mut block[c * n..(c + 1) * n];
+        let nrm = unsafe { blas::ddot(ni, cc, 1, cc, 1) }.sqrt();
+        if !nrm.is_finite() {
+            return false;
+        }
+        if nrm > 1e-13 {
+            if let Some(r) = r_out.as_deref_mut() {
+                r[c + c * B] = nrm;
+            }
+            let inv = nrm.recip();
+            for v in cc.iter_mut() {
+                *v *= inv;
+            }
+            continue;
+        }
+        // Deflate: on initial Q_0 we bail; on subsequent blocks inject a fresh
+        // orthogonal unit vector while leaving R[c, c] = 0.
+        if r_out.is_none() {
+            return false;
+        }
+        fill_lanczos_seed(&mut block[c * n..(c + 1) * n], seed_base + c);
+        for _ in 0..2 {
+            if prev_cols > 0 {
+                let pi = prev_cols as i32;
+                let cur = &mut block[c * n..(c + 1) * n];
+                unsafe {
+                    blas::dgemv(b'T', ni, pi, 1.0, prev, ni, cur, 1, 0.0, h_buf, 1);
+                    blas::dgemv(b'N', ni, pi, -1.0, prev, ni, h_buf, 1, 1.0, cur, 1);
+                }
+            }
+            for k in 0..c {
+                let (left, right) = block.split_at_mut(c * n);
+                let ck = &left[k * n..(k + 1) * n];
+                let cur = &mut right[..n];
+                let dot = unsafe { blas::ddot(ni, ck, 1, cur, 1) };
+                unsafe { blas::daxpy(ni, -dot, ck, 1, cur, 1) };
+            }
+        }
+        let cc = &mut block[c * n..(c + 1) * n];
+        let nrm2 = unsafe { blas::ddot(ni, cc, 1, cc, 1) }.sqrt();
+        if !nrm2.is_finite() || nrm2 <= 1e-13 {
+            return false;
+        }
+        let inv = nrm2.recip();
+        for v in cc.iter_mut() {
+            *v *= inv;
+        }
+    }
+    true
+}
+
+/// `dpotrf`-certified Block Lanczos (`B = 4`, BLAS-3 `dsymm`/`dgemm`, zero
+/// per-call heap allocations via TLS scratch) for the smallest eigenvalue of a
+/// large binary64 symmetric matrix (`n >= 128`) whose `λ_min < -1/αmax < 0`:
+/// handles clustered/degenerate smallest eigenvalues while certifying the bound
+/// via Ritz residual + Cholesky (`admits`), falling back to exact `dsyevr`.
+fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        return None;
+    }
+    let n = delta.nrows();
+    if n < 128 {
+        return None;
+    }
+    let amax = αmax.to_f64()?;
+    // SAFETY: checked `T == f64`.
+    let a = unsafe { std::slice::from_raw_parts(delta.data().as_ptr().cast::<f64>(), n * n) };
+    const B: usize = 4;
+    let max_steps = (n / B).min(12);
+    if max_steps < 3 {
+        return None;
+    }
+    let max_m = max_steps * B;
+    let ni = n as i32;
+    let bi = B as i32;
+    crate::algebra::scratch::with_scratch(|sc: &mut BlockLanczosScratch| {
+        sc.q.resize(max_m * n, 0.0);
+        sc.w.resize(B * n, 0.0);
+        sc.h.resize(max_m * B, 0.0);
+        sc.t_mat.resize(max_m * max_m, 0.0);
+        sc.t_mat[..max_m * max_m].fill(0.0);
+        sc.eig_mat.resize(max_m * max_m, 0.0);
+        sc.eig_vals.resize(max_m, 0.0);
+        let work_len = (4 * max_m).max(1);
+        sc.dsyev_work.resize(work_len, 0.0);
+
+        // Build deterministic orthonormal starting block Q_0 (n × B).
+        for c in 0..B {
+            fill_lanczos_seed(&mut sc.q[c * n..(c + 1) * n], c);
+        }
+        if !orthonormalize_block::<B>(&mut sc.q[..B * n], &[], n, 0, &mut sc.h, None, 0) {
+            return None;
+        }
+        let mut b_prev = [0.0f64; B * B];
+        let mut aj = [0.0f64; B * B];
+        let mut b_cur = [0.0f64; B * B];
+
+        let try_certify = |m_done: usize,
+                           t_mat: &[f64],
+                           b_last: &[f64; B * B],
+                           eig_mat: &mut [f64],
+                           eig_vals: &mut [f64],
+                           work: &mut [f64],
+                           buf: &mut Vec<T>|
+         -> Option<T> {
+            for c in 0..m_done {
+                for r in 0..=c {
+                    eig_mat[r + c * m_done] = t_mat[r + c * max_m];
+                }
+            }
+            let mut info = 0i32;
+            unsafe {
+                lapack::dsyev(
+                    b'V',
+                    b'U',
+                    m_done as i32,
+                    &mut eig_mat[..m_done * m_done],
+                    m_done as i32,
+                    &mut eig_vals[..m_done],
+                    work,
+                    work.len() as i32,
+                    &mut info,
+                );
+            }
+            if info != 0 || !eig_vals[0].is_finite() || eig_vals[0] >= 0.0 {
+                return None;
+            }
+            let lambda = eig_vals[0];
+            let z_last = &eig_mat[m_done - B..m_done];
+            let mut err_sq = 0.0f64;
+            for r in 0..B {
+                let mut s = 0.0f64;
+                for c in 0..B {
+                    s += b_last[r + c * B] * z_last[c];
+                }
+                err_sq += s * s;
+            }
+            let ritz_err = err_sq.sqrt();
+            if ritz_err > 1e-8 * lambda.abs() {
+                return None;
+            }
+            let αc = (-(1.0 - 1e-8) / lambda).min(amax);
+            if admits(delta, T::from_f64(αc)?, buf) {
+                T::from_f64(lambda / (1.0 - 1e-8))
+            } else {
+                None
+            }
+        };
+
+        for j in 0..max_steps {
+            let col0 = j * B;
+            let qj = &sc.q[col0 * n..(col0 + B) * n];
+            // W = A * Q_j: `a` is already symmetrically populated in both
+            // triangles by `lrscale_symmetric`, and `dgemm` is 2–3× faster
+            // than skinny-N `dsymm` on OpenBLAS and Accelerate.
+            unsafe {
+                blas::dgemm(
+                    b'N', b'N', ni, bi, ni, 1.0, a, ni, qj, ni, 0.0, &mut sc.w, ni,
+                );
+            }
+            if j > 0 {
+                let q_prev = &sc.q[(col0 - B) * n..col0 * n];
+                unsafe {
+                    blas::dgemm(
+                        b'N', b'T', ni, bi, bi, -1.0, q_prev, ni, &b_prev, bi, 1.0, &mut sc.w, ni,
+                    );
+                }
+            }
+            // A_j = Q_j^T * W (B × B), symmetrized.
+            unsafe {
+                blas::dgemm(
+                    b'T', b'N', bi, bi, ni, 1.0, qj, ni, &sc.w, ni, 0.0, &mut aj, bi,
+                );
+            }
+            for c in 0..B {
+                for r in 0..=c {
+                    let v = 0.5 * (aj[r + c * B] + aj[c + r * B]);
+                    aj[r + c * B] = v;
+                    aj[c + r * B] = v;
+                    sc.t_mat[(col0 + r) + (col0 + c) * max_m] = v;
+                }
+            }
+            // W -= Q_j * A_j.
+            unsafe {
+                blas::dgemm(
+                    b'N', b'N', ni, bi, bi, -1.0, qj, ni, &aj, bi, 1.0, &mut sc.w, ni,
+                );
+            }
+            // Full CGS2 reorthogonalization against Q[:, 0..(j+1)*B] + thin QR -> B_j.
+            let prev_cols = col0 + B;
+            if !orthonormalize_block::<B>(
+                &mut sc.w[..B * n],
+                &sc.q[..prev_cols * n],
+                n,
+                prev_cols,
+                &mut sc.h,
+                Some(&mut b_cur[..]),
+                (j + 1) * B + 17,
+            ) {
+                return None;
+            }
+            let steps_done = j + 1;
+            let m_done = steps_done * B;
+            if steps_done == 3 || steps_done == 6 || steps_done == 9 || steps_done == max_steps {
+                if let Some(certified) = try_certify(
+                    m_done,
+                    &sc.t_mat,
+                    &b_cur,
+                    &mut sc.eig_mat,
+                    &mut sc.eig_vals,
+                    &mut sc.dsyev_work,
+                    buf,
+                ) {
+                    return Some(certified);
+                }
+            }
+            if steps_done < max_steps {
+                // Store superdiagonal block B_j^T at rows col0..col0+B, cols col0+B..col0+2B.
+                let next_col = col0 + B;
+                for c in 0..B {
+                    for r in 0..B {
+                        sc.t_mat[(col0 + r) + (next_col + c) * max_m] = b_cur[c + r * B];
+                    }
+                }
+                sc.q[next_col * n..(next_col + B) * n].copy_from_slice(&sc.w[..B * n]);
+                b_prev = b_cur;
+            }
+        }
+        None
+    })
 }
 
 fn step_length_psd_component<T>(
@@ -1199,38 +1940,102 @@ fn step_length_psd_component<T>(
 where
     T: FloatT,
 {
-    let γ = {
-        if d.is_empty() {
-            T::max_value()
+    if d.is_empty() {
+        return αmax;
+    }
+    svec_to_mat(workΔ, d);
+    lrscale_symmetric(workΔ, Λisqrt);
+    step_length_psd_mat(workΔ, engine, αmax, work)
+}
+
+fn hypot_t<T: FloatT>(a: T, b: T) -> T {
+    let (aa, bb) = (a.abs(), b.abs());
+    let (hi, lo) = if aa >= bb { (aa, bb) } else { (bb, aa) };
+    if hi == T::zero() {
+        return T::zero();
+    }
+    let r = lo / hi;
+    hi * r.mul_add(r, T::one()).sqrt()
+}
+
+fn step_length_psd_mat<T>(
+    workΔ: &mut Matrix<T>,
+    engine: &mut EigEngine<T>,
+    αmax: T,
+    work: &mut Vec<T>,
+) -> T
+where
+    T: FloatT,
+{
+    if workΔ.nrows() == 2 {
+        let a = workΔ[(0, 0)];
+        let b = workΔ[(0, 1)];
+        let c = workΔ[(1, 1)];
+        let scale = a.abs().max(b.abs()).max(c.abs());
+        if !scale.is_finite() {
+            return T::zero();
+        }
+        if scale == T::zero() {
+            return αmax;
+        }
+        let (as_, bs_, cs_) = (a / scale, b / scale, c / scale);
+        let half: T = (0.5).as_T();
+        let t = (as_ + cs_) * half;
+        let d = (as_ - cs_) * half;
+        let r = hypot_t(d, bs_);
+        let γ_scaled = if t <= T::zero() {
+            t - r
         } else {
-            svec_to_mat(workΔ, d);
-            lrscale_symmetric(workΔ, Λisqrt);
-            let __ts = std::time::Instant::now();
-            // In binary64 a Cholesky shows a cap that does not bind about
-            // 20× cheaper than the eigensolve.
-            if T::precision_bits() <= 53 && workΔ.nrows() > 3 && admits(workΔ, αmax, work) {
-                crate::receipt::phase("cone_eigmin_capped", __ts.elapsed());
-                return αmax;
-            }
-            let fast = if T::precision_bits() > 64 && workΔ.nrows() > 3 {
-                eigval_min_f64(workΔ, αmax, work)
+            let tr = t + r;
+            if tr == T::zero() {
+                T::zero()
             } else {
-                None
-            };
-            let v = match fast {
-                Some(v) => Some(v),
-                None => {
-                    let result = engine.eigval_min(workΔ, work);
-                    work.resize(workΔ.nrows() * workΔ.ncols(), T::zero());
-                    result.ok()
-                }
-            };
-            crate::receipt::phase("cone_eigmin", __ts.elapsed());
-            // a failed eigensolve means an unusable direction: zero step
-            match v {
-                Some(v) => v,
-                None => return T::zero(),
+                let det = if T::precision_bits() > 64 {
+                    T::dot_slices(&[as_, -bs_], &[cs_, bs_])
+                } else {
+                    as_.mul_add(cs_, -(bs_ * bs_))
+                };
+                det / tr
             }
+        };
+        let γ = γ_scaled * scale;
+        if !γ.is_finite() {
+            return T::zero();
+        }
+        return if γ < T::zero() {
+            T::min(-γ.recip(), αmax)
+        } else {
+            αmax
+        };
+    }
+    let γ = {
+        let __ts = crate::receipt::start();
+        // In binary64 a Cholesky shows a cap that does not bind about
+        // 20× cheaper than the eigensolve.
+        if T::precision_bits() <= 53 && workΔ.nrows() > 3 && admits(workΔ, αmax, work) {
+            crate::receipt::finish("cone_eigmin_capped", __ts);
+            return αmax;
+        }
+        let fast = if T::precision_bits() > 64 && workΔ.nrows() > 3 {
+            eigval_min_f64(workΔ, αmax, work)
+        } else if T::precision_bits() <= 53 && workΔ.nrows() >= 128 {
+            lanczos_eigval_min_f64(workΔ, αmax, work)
+        } else {
+            None
+        };
+        let v = match fast {
+            Some(v) => Some(v),
+            None => {
+                let result = engine.eigval_min(workΔ, work);
+                work.resize(workΔ.nrows() * workΔ.ncols(), T::zero());
+                result.ok()
+            }
+        };
+        crate::receipt::finish("cone_eigmin", __ts);
+        // a failed eigensolve means an unusable direction: zero step
+        match v {
+            Some(v) => v,
+            None => return T::zero(),
         }
     };
 
@@ -1300,7 +2105,8 @@ fn eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> O
 /// triangles stored; overwritten) by Householder tridiagonalization without
 /// vectors and Sturm-count bisection.
 fn min_eigenvalue_f64(a: &mut [f64], n: usize) -> Option<f64> {
-    let at = |i: usize, j: usize| i + j * n;
+    // Symmetric matrix: row-major indexing makes all inner `k` loops unit-stride!
+    let at = |i: usize, j: usize| i * n + j;
     let mut d = vec![0f64; n];
     let mut e = vec![0f64; n];
     for i in (1..n).rev() {
@@ -1418,7 +2224,8 @@ where
 
 // Direct packed form of the existing symmetric Kronecker formula. Columns
 // follow svec's upper-triangular order; each operator column writes only rows
-// 0..=col, exactly matching Symmetric::pack_triu. No Hessian scratch is needed.
+// 0..=col, exactly matching Symmetric::pack_triu. Mirroring A once into TLS
+// scratch gives contiguous, branchless inner loops over every column.
 fn skron_packed<T>(out: &mut [T], A: &Symmetric<Matrix<T>>)
 where
     T: FloatT,
@@ -1427,31 +2234,50 @@ where
     let n = A.nrows();
     assert_eq!(out.len(), triangular_number(triangular_number(n)));
     let sqrt2 = T::SQRT_2();
-    let mut col = 0;
-    let mut index = 0;
-    for l in 0..n {
-        for k in 0..=l {
-            let mut row = 0;
-            for j in 0..=l {
-                let Ajl = A[(j, l)];
-                let Ajk = A[(j, k)];
-                for i in 0..=j {
-                    if row > col {
-                        break;
+    crate::algebra::scratch::with_scratch(|g: &mut Vec<T>| {
+        g.resize(n * n, T::zero());
+        for j in 0..n {
+            for i in 0..=j {
+                let v = A[(i, j)];
+                g[i + j * n] = v;
+                g[j + i * n] = v;
+            }
+        }
+        let mut index = 0;
+        for l in 0..n {
+            let gl = &g[l * n..(l + 1) * n];
+            let All = gl[l];
+            for k in 0..l {
+                let gk = &g[k * n..(k + 1) * n];
+                // k != l: j in 0..l covers all i in 0..=j; j == l covers i in 0..=k.
+                for j in 0..l {
+                    let Ajl = gl[j];
+                    let Ajk = gk[j];
+                    for i in 0..j {
+                        out[index] = gk[i] * Ajl + gl[i] * Ajk;
+                        index += 1;
                     }
-                    out[index] = match (i == j, k == l) {
-                        (false, false) => A[(i, k)] * Ajl + A[(i, l)] * Ajk,
-                        (true, false) => sqrt2 * Ajl * Ajk,
-                        (false, true) => sqrt2 * A[(i, l)] * Ajk,
-                        (true, true) => Ajl * Ajl,
-                    };
+                    out[index] = sqrt2 * Ajl * Ajk;
                     index += 1;
-                    row += 1;
+                }
+                let Alk = gl[k];
+                for i in 0..=k {
+                    out[index] = gk[i] * All + gl[i] * Alk;
+                    index += 1;
                 }
             }
-            col += 1;
+            // k == l: j in 0..=l covers all i in 0..=j.
+            for j in 0..=l {
+                let Ajl = gl[j];
+                for i in 0..j {
+                    out[index] = sqrt2 * gl[i] * Ajl;
+                    index += 1;
+                }
+                out[index] = Ajl * Ajl;
+                index += 1;
+            }
         }
-    }
+    });
 }
 
 // Retain the upstream full-matrix implementation only as a test reference.

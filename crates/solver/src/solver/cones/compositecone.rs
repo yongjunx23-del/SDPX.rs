@@ -1,9 +1,11 @@
 use super::*;
 #[path = "parallel.rs"]
 mod cone_parallel;
+#[path = "mpi_shard.rs"]
+mod mpi_shard;
 use crate::algebra::{triangular_number, CscMatrix};
 use cone_parallel::ConeThreading;
-pub(crate) use cone_parallel::{pin_worker, SolveAffinityGuard};
+pub(crate) use cone_parallel::SolveAffinityGuard;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::iter::zip;
@@ -15,7 +17,6 @@ use std::ops::Range;
 
 pub struct CompositeCone<T: FloatT = f64> {
     cones: Vec<SupportedCone<T>>,
-    local_only: bool,
 
     //Type count for each cone type
     pub(crate) type_counts: HashMap<SupportedConeTag, usize>,
@@ -40,23 +41,13 @@ pub struct CompositeCone<T: FloatT = f64> {
     // Measured per-cone scaling cost (ns), identical on every MPI rank; the
     // rank partition balances it once available.
     mpi_costs: Option<Vec<u64>>,
+    mpi_cost_step: u32,
 }
 
 impl<T> CompositeCone<T>
 where
     T: FloatT,
 {
-    /// Owner-local cones never discover or shard over the process MPI world.
-    pub(crate) fn is_local_only(&self) -> bool {
-        self.local_only
-    }
-
-    pub(crate) fn new_local(types: &[SupportedConeT<T>]) -> Self {
-        let mut cones = Self::new(types);
-        cones.local_only = true;
-        cones
-    }
-
     pub fn new(types: &[SupportedConeT<T>]) -> Self {
         // make an internal copy to protect from user modification
         let types = types.to_vec();
@@ -109,7 +100,6 @@ where
         }
 
         Self {
-            local_only: false,
             cones,
             //types,
             type_counts,
@@ -122,6 +112,7 @@ where
             sym_step_bounds: Vec::new(),
             psd_predecessors,
             mpi_costs: None,
+            mpi_cost_step: 0,
         }
     }
 }
@@ -156,6 +147,8 @@ where
             let stop = start + {
                 if cone.Hs_is_diagonal() {
                     nvars
+                } else if let Some([b0, b1]) = cone.hs_subblocks() {
+                    triangular_number(b0) + triangular_number(b1)
                 } else {
                     triangular_number(nvars)
                 }
@@ -175,50 +168,6 @@ impl<T> CompositeCone<T>
 where
     T: FloatT,
 {
-    /// `SDPX_DBG_STEPCONE`: the three PSD cones with the smallest step bound
-    /// (dual `bz`, primal `bs`), the count of cones within 5% of the step,
-    /// and the λ²/μ spread overall and per listed cone.
-    fn diag_step_bounds(&self, α: T) {
-        let (mut sum, mut deg) = (T::zero(), 0usize);
-        let mut stats = Vec::new();
-        for (k, cone) in self.cones.iter().enumerate() {
-            if let SupportedCone::PSDTriangleCone(c) = cone {
-                let (lo, hi, s) = c.diag_lambda_sq();
-                sum += s;
-                deg += c.n;
-                let (bz, bs) = self.sym_step_bounds[k];
-                stats.push((k, c.n, bz, bs, lo, hi));
-            }
-        }
-        if deg == 0 {
-            return;
-        }
-        let mu = sum / T::from_usize(deg).unwrap();
-        stats.sort_by(|a, b| T::min(a.2, a.3).partial_cmp(&T::min(b.2, b.3)).unwrap());
-        let gmin = stats.iter().map(|t| t.4).fold(T::max_value(), T::min) / mu;
-        let gmax = stats.iter().map(|t| t.5).fold(T::zero(), T::max) / mu;
-        let near = stats
-            .iter()
-            .filter(|t| T::min(t.2, t.3) < α * T::from_f64(1.05).unwrap())
-            .count();
-        let mut line = format!(
-            "stepcone α {:.3e} μc {:.3e} cent [{:.2e},{:.2e}] near {}",
-            α, mu, gmin, gmax, near
-        );
-        for t in stats.iter().take(3) {
-            line += &format!(
-                " | k{} n{} bz {:.3e} bs {:.3e} c[{:.2e},{:.2e}]",
-                t.0,
-                t.1,
-                T::min(t.2, T::from_f64(9.99).unwrap()),
-                T::min(t.3, T::from_f64(9.99).unwrap()),
-                t.4 / mu,
-                t.5 / mu
-            );
-        }
-        eprintln!("{line}");
-    }
-
     fn fold_step_bounds(
         &mut self,
         αmax: T,
@@ -416,6 +365,52 @@ where
         changed
     }
 
+    /// Runs a per-cone operation across the cone worker pool (with single-orthant
+    /// chunk fast path when applicable). Returns `None` if no worker pool is
+    /// active so the caller falls through to the serial loop.
+    fn dispatch_parallel<B, FO, FC>(
+        &mut self,
+        buffers: B,
+        orthant_fn: FO,
+        cone_fn: FC,
+    ) -> Option<bool>
+    where
+        B: cone_parallel::RowBuffers,
+        FO: Fn(&mut NonnegativeCone<T>, Range<usize>, B, usize) + Sync,
+        FC: Fn(&mut SupportedCone<T>, Range<usize>, B) -> bool + Sync,
+    {
+        let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1)?;
+        if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
+            (threading.orthant_chunk, self.cones.as_mut_slice())
+        {
+            let full = 0..self.numel;
+            threading
+                .pool
+                .install(|| orthant_fn(cone, full, buffers, chunk));
+            return Some(true);
+        }
+        Some(threading.pool.install(|| {
+            cone_parallel::apply(
+                &mut self.cones,
+                &threading.lanes,
+                threading.inner_parallel,
+                threading.paired,
+                &threading.lane_ways,
+                buffers,
+                &|cone, rows, buf| {
+                    if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
+                        (threading.orthant_chunk, &mut *cone)
+                    {
+                        orthant_fn(c, rows, buf, chunk);
+                        true
+                    } else {
+                        cone_fn(cone, rows, buf)
+                    }
+                },
+            )
+        }))
+    }
+
     pub(crate) fn combined_shift_impl(
         &mut self,
         shift: &mut [T],
@@ -427,48 +422,25 @@ where
         if let Some(world) = self.mpi_world() {
             return self.combined_shift_sharded(world, shift, step_z, step_s, σμ, prepared);
         }
-        if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-                (threading.orthant_chunk, self.cones.as_mut_slice())
-            {
-                threading.pool.install(|| {
-                    cone.combined_ds_shift_parallel(shift, step_z, step_s, σμ, chunk);
-                });
-                return;
-            }
-            threading.pool.install(|| {
-                cone_parallel::apply(
-                    &mut self.cones,
-                    &threading.lanes,
-                    threading.inner_parallel,
-                    threading.paired,
-                    &threading.lane_ways,
-                    (shift, step_z, step_s),
-                    &|cone, _rows, (shift, step_z, step_s)| {
-                        if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
-                            (threading.orthant_chunk, &mut *cone)
-                        {
-                            c.combined_ds_shift_parallel(shift, step_z, step_s, σμ, chunk);
-                        } else {
-                            Self::shift_one(cone, shift, step_z, step_s, σμ, prepared);
-                        }
-                        true
-                    },
-                )
-            });
+        if self
+            .dispatch_parallel(
+                (&mut *shift, &mut *step_z, &mut *step_s),
+                |c, _, (sh, sz, ss), chunk| c.combined_ds_shift_parallel(sh, sz, ss, σμ, chunk),
+                |cone, _, (sh, sz, ss)| {
+                    Self::shift_one(cone, sh, sz, ss, σμ, prepared);
+                    true
+                },
+            )
+            .is_some()
+        {
             return;
         }
-        // Here we must first explicitly borrow the subvector
-        // of cones, since trying to access it using self.iter_mut
-        // causes a borrow conflict with ranges.
-
-        // It is necessary for the function to mutate self since
-        // nonsymmetric cones modify their internal state when
-        // computing the ds_shift
-
         // As in `step_length`: an operator relative entropy shift (Hessian
         // products, mixed points) splits its kernels on the idle pool.
-        let idle = (self.threading.as_ref()).filter(|t| t.pool.current_num_threads() > 1);
+        let idle = self
+            .threading
+            .as_ref()
+            .filter(|t| t.pool.current_num_threads() > 1);
         for (cone, rng) in zip(&mut self.cones, &self.rng_cones) {
             let shifti = &mut shift[rng.clone()];
             let step_zi = &mut step_z[rng.clone()];
@@ -628,6 +600,18 @@ where
         out
     }
 
+    pub(crate) fn has_free_ore(&self) -> bool {
+        self.free_ore_ranges().next().is_some()
+    }
+
+    pub(crate) fn ore_corrector(&mut self, on: bool) {
+        for c in self.iter_mut() {
+            if let SupportedCone::OpRelEntropyCone(c) = c {
+                c.set_corrector(on);
+            }
+        }
+    }
+
     pub(crate) fn free_ore_kkt(&mut self, fraction: Option<T>) {
         for cone in self.cones.iter_mut() {
             if let SupportedCone::OpRelEntropyCone(c) = cone {
@@ -646,24 +630,6 @@ where
                 matches!(cone, SupportedCone::OpRelEntropyCone(c) if c.matrix_free())
                     .then_some(rows)
             })
-    }
-
-    /// Apply Hs on the rows that need it. ORE direction recovery uses the
-    /// linear primal equation, including matrix-free cones with no Hs.
-    pub(crate) fn mul_hs_for_direction(&mut self, y: &mut [T], x: &[T], work: &mut [T]) {
-        if self.free_ore_ranges().next().is_none() {
-            self.mul_Hs(y, x, work);
-            return;
-        }
-        for (cone, rows) in self.cones.iter_mut().zip(&self.rng_cones) {
-            if !cone.is_ore() {
-                cone.mul_Hs(
-                    &mut y[rows.clone()],
-                    &x[rows.clone()],
-                    &mut work[rows.clone()],
-                );
-            }
-        }
     }
 
     /// Choose one combined step certified on every matrix-free ORE block.
@@ -728,7 +694,11 @@ where
                 }));
             }
         };
-        match self.threading.as_ref().filter(|t| t.cone_workers > 1) {
+        match self
+            .threading
+            .as_ref()
+            .filter(|t| t.cone_workers > 1 && dz.is_some())
+        {
             Some(t) => t
                 .pool
                 .install(|| self.cones.par_iter_mut().enumerate().for_each(set)),
@@ -740,6 +710,54 @@ where
         for cone in &mut self.cones {
             if let SupportedCone::PSDTriangleCone(c) = cone {
                 c.use_offset(on);
+            }
+        }
+    }
+
+    /// Evaluate `y = Hs * x` only on cones with `mask[i] == true`, skipping
+    /// cones whose outputs will be overwritten (e.g. ORE cones or eliminated
+    /// binary64 condensed rows).
+    pub(crate) fn mul_Hs_selected(&mut self, y: &mut [T], x: &[T], work: &mut [T], mask: &[bool]) {
+        debug_assert_eq!(mask.len(), self.cones.len());
+        if mask.iter().all(|&v| v) {
+            return self.mul_Hs(y, x, work);
+        }
+        if !mask.iter().any(|&v| v) {
+            return;
+        }
+        let selected_count = mask.iter().filter(|&&v| v).count();
+        if selected_count > 1 {
+            if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
+                let mut y_parts: Vec<&mut [T]> = Vec::with_capacity(self.cones.len());
+                let mut w_parts: Vec<&mut [T]> = Vec::with_capacity(self.cones.len());
+                let (mut y_rest, mut w_rest) = (y, work);
+                for rng in &self.rng_cones {
+                    let (yp, yt) = std::mem::take(&mut y_rest).split_at_mut(rng.len());
+                    let (wp, wt) = std::mem::take(&mut w_rest).split_at_mut(rng.len());
+                    y_parts.push(yp);
+                    w_parts.push(wp);
+                    y_rest = yt;
+                    w_rest = wt;
+                }
+                let rngs = &self.rng_cones;
+                threading.pool.install(|| {
+                    self.cones
+                        .par_iter_mut()
+                        .zip(y_parts.into_par_iter())
+                        .zip(w_parts.into_par_iter())
+                        .enumerate()
+                        .for_each(|(i, ((cone, yi), wi))| {
+                            if mask[i] {
+                                cone.mul_Hs(yi, &x[rngs[i].clone()], wi);
+                            }
+                        });
+                });
+                return;
+            }
+        }
+        for (i, (cone, rng)) in zip(&mut self.cones, &self.rng_cones).enumerate() {
+            if mask[i] {
+                cone.mul_Hs(&mut y[rng.clone()], &x[rng.clone()], &mut work[rng.clone()]);
             }
         }
     }
@@ -819,12 +837,6 @@ where
         }
     }
 
-    /// Run this collection's cone lanes on an existing pool (shared with the
-    /// caller, e.g. an MPI rank's owner pool) instead of building a new one.
-    pub(crate) fn share_pool(&mut self, pool: std::sync::Arc<rayon::ThreadPool>) {
-        self.threading = ConeThreading::with_pool(&self.cones, pool);
-    }
-
     /// Number of workers actually selected after the small-work cutoff.
     pub fn cone_threads(&self) -> usize {
         self.threading
@@ -835,6 +847,24 @@ where
     /// Share the same worker budget with sequential KKT block phases.
     pub(crate) fn thread_pool(&self) -> Option<std::sync::Arc<rayon::ThreadPool>> {
         self.threading.as_ref().map(|t| t.pool.clone())
+    }
+
+    /// Whether any member has rows the centrality correctors act on
+    /// (nonnegative orthant, second-order cone, or binary64 PSD cone).
+    pub(crate) fn has_correctable(&self) -> bool {
+        self.iter().any(|c| {
+            matches!(
+                c,
+                SupportedCone::NonnegativeCone(_) | SupportedCone::SecondOrderCone(_)
+            ) || (matches!(c, SupportedCone::PSDTriangleCone(_)) && T::precision_bits() <= 53)
+        })
+    }
+
+    /// Whether the combined step backtracks to the composite barrier: some
+    /// member has an exact conjugate barrier (exponential, power). Operator
+    /// relative entropy cones keep their own neighbourhood in `step_length`.
+    pub(crate) fn barrier_backtrack(&self) -> bool {
+        self.iter().any(|c| !c.is_symmetric() && !c.is_ore())
     }
 
     pub fn len(&self) -> usize {
@@ -857,160 +887,6 @@ where
         }
     }
 
-    /// Per-cone scaling-state size exchanged between ranks: only PSD
-    /// cones carry nontrivial state (R, Rinv, λ). Every other cone type
-    /// recomputes its (cheap, deterministic) update on all ranks.
-    fn scaling_state_len(cone: &SupportedCone<T>) -> usize {
-        match cone {
-            SupportedCone::PSDTriangleCone(c) => c.scaling_state_len(),
-            _ => 0,
-        }
-    }
-
-    /// Shardable per-cone work ∝ n³ (SVD, congruence products, eig); svec
-    /// numel ~ n², so `numel^1.5` is the cost proxy. Stateless cones carry
-    /// unit cost — they run on every rank anyway.
-    fn mpi_work_cost(cone: &SupportedCone<T>) -> u64 {
-        let numel = cone.numel() as f64;
-        if Self::scaling_state_len(cone) > 0 {
-            numel.powf(1.5).max(1.0) as u64
-        } else {
-            1
-        }
-    }
-
-    /// Cost-balanced contiguous cone partition shared by every sharded
-    /// method and its field gather — all ranks derive identical bounds.
-    fn mpi_blocks(&self, world: crate::mpi::World) -> Vec<(usize, usize)> {
-        let costs: Vec<u64> = match &self.mpi_costs {
-            Some(costs) => costs.clone(),
-            None => self.cones.iter().map(Self::mpi_work_cost).collect(),
-        };
-        crate::mpi::cost_ranges(&costs, world.size())
-    }
-
-    fn pack_scaling_state(cone: &SupportedCone<T>, out: &mut Vec<T>) {
-        match cone {
-            SupportedCone::PSDTriangleCone(c) => c.pack_scaling_state(out),
-            _ => {}
-        }
-    }
-
-    fn unpack_scaling_state(cone: &mut SupportedCone<T>, src: &[T]) {
-        match cone {
-            SupportedCone::PSDTriangleCone(c) => c.unpack_scaling_state(src),
-            _ => {}
-        }
-    }
-
-    /// The shared MPI world when the problem has at least one PSD cone
-    /// (the only cone type worth sharding). Stateless cones still run on
-    /// every rank, so the gate is identical on all ranks.
-    fn mpi_world(&self) -> Option<crate::mpi::World> {
-        if self.local_only {
-            return None;
-        }
-        crate::mpi::World::get()
-            .filter(|_| self.cones.iter().any(|c| Self::scaling_state_len(c) > 0))
-    }
-
-    /// Allgather packed per-cone fields over `world`. `widths[i]` is
-    /// cone `i`'s field count in `T` elements (zero for cones that carry
-    /// no exchanged state); `blocks` is the shared per-rank cone partition
-    /// (see [`Self::mpi_blocks`]); `fields` holds `(index, data)` pairs for
-    /// this rank's owned cones in cone order. Returns every cone's
-    /// fields concatenated in cone order, bitwise identical on all ranks.
-    fn gather_fields(
-        world: crate::mpi::World,
-        ncones: usize,
-        widths: &[usize],
-        blocks: &[(usize, usize)],
-        fields: &[(usize, Vec<T>)],
-    ) -> Vec<T> {
-        let mut offsets = Vec::with_capacity(ncones + 1);
-        offsets.push(0usize);
-        for &w in widths {
-            offsets.push(offsets.last().unwrap() + w);
-        }
-        let gather_ranges: Vec<(usize, usize)> = blocks
-            .iter()
-            .map(|&(b0, len)| (offsets[b0], offsets[b0 + len] - offsets[b0]))
-            .collect();
-        let owned = blocks[world.rank()];
-        let (g0, g1) = (offsets[owned.0], offsets[owned.0 + owned.1]);
-        let mut local = Vec::with_capacity(g1 - g0);
-        for &(i, ref data) in fields {
-            if !(owned.0..owned.0 + owned.1).contains(&i) || widths[i] == 0 {
-                continue;
-            }
-            debug_assert_eq!(data.len(), widths[i]);
-            local.extend_from_slice(data);
-        }
-        debug_assert_eq!(local.len(), g1 - g0);
-        let mut all = vec![T::zero(); *offsets.last().unwrap()];
-        world.gather_slice(crate::mpi::SITE_CONES, &local, &gather_ranges, &mut all);
-        all
-    }
-
-    /// Prefix offsets matching `gather_fields`' layout, so callers can
-    /// locate cone `i`'s fields inside the returned buffer.
-    fn field_offsets(widths: &[usize]) -> Vec<usize> {
-        let mut offsets = Vec::with_capacity(widths.len() + 1);
-        offsets.push(0usize);
-        for &w in widths {
-            offsets.push(offsets.last().unwrap() + w);
-        }
-        offsets
-    }
-
-    /// Runs `eval` on every cone this rank is responsible for under MPI —
-    /// the owned range plus all stateless cones, which are cheap and
-    /// needed locally on every rank — collecting `(index, fields)` pairs.
-    /// `eval` receives the cone's slice range inside the shared vectors.
-    fn mpi_eval_cones(
-        &mut self,
-        owned: &std::ops::Range<usize>,
-        eval: impl Fn(usize, &mut SupportedCone<T>, std::ops::Range<usize>) -> Vec<T> + Sync,
-    ) -> Vec<(usize, Vec<T>)> {
-        let mask =
-            |i: usize, c: &SupportedCone<T>| owned.contains(&i) || Self::scaling_state_len(c) == 0;
-        let pool = self.threading.as_ref().map(|t| t.pool.clone());
-        let (inner, paired) = self
-            .threading
-            .as_ref()
-            .map_or((false, false), |t| (t.inner_parallel, t.paired));
-        let rng = &self.rng_cones;
-        let cones = &mut self.cones;
-        match pool {
-            Some(pool) => pool.install(|| {
-                cones
-                    .par_iter_mut()
-                    .enumerate()
-                    .filter(|(i, c)| mask(*i, c))
-                    .map(|(i, c)| {
-                        // Owned blocks can outnumber free workers; let heavy
-                        // kernels offer inner work to the ambient pool when
-                        // spare workers exist.
-                        let _inner = (inner || paired).then(|| {
-                            sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired)
-                        });
-                        (i, eval(i, c, rng[i].clone()))
-                    })
-                    .collect()
-            }),
-            None => cones
-                .iter_mut()
-                .enumerate()
-                .filter(|(i, c)| mask(*i, c))
-                .map(|(i, c)| (i, eval(i, c, rng[i].clone())))
-                .collect(),
-        }
-    }
-
-    /// Rank-sharded scaling update: each rank factorizes only its block
-    /// range (the expensive SVD/W work), non-PSD cones still update on all
-    /// ranks, then the packed `[R, Rinv, λ]` states are gathered in block
-    /// order so every rank reconstructs the bitwise-serial cone state.
     /// `update_scaling` whose idle cone-queue workers also run `tail`; every
     /// tail job has run when it returns. Without the cone queue (MPI shards,
     /// binary64, no PSD cone or one worker) the tail runs first.
@@ -1040,14 +916,13 @@ where
         tail: Option<crate::algebra::TailJobs<'_>>,
     ) -> bool {
         let world = self.mpi_world();
-        let ranges = &self.rng_cones;
         let mut copies = Vec::new();
         if world.is_none() {
             for &(i, j) in &self.psd_predecessors {
                 let equal = |v: &[T]| {
-                    v[ranges[i].clone()]
+                    v[self.rng_cones[i].clone()]
                         .iter()
-                        .zip(&v[ranges[j].clone()])
+                        .zip(&v[self.rng_cones[j].clone()])
                         .all(|(&a, &b)| crate::algebra::same_scalar(a, b))
                 };
                 if equal(s) && equal(z) {
@@ -1055,11 +930,12 @@ where
                 }
             }
         }
+        let skip_starts: Vec<usize> = copies
+            .iter()
+            .map(|&(i, _)| self.rng_cones[i].start)
+            .collect();
         let skip = |rows: &Range<usize>| {
-            !rows.is_empty()
-                && copies
-                    .binary_search_by_key(&rows.start, |&(i, _)| ranges[i].start)
-                    .is_ok()
+            !rows.is_empty() && skip_starts.binary_search(&rows.start).is_ok()
         };
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1);
         let queued = threading.filter(|_| world.is_none()).and_then(|t| {
@@ -1077,38 +953,16 @@ where
 
         let ok = if let Some(ok) = queued {
             ok
-        } else if let Some(t) = threading {
-            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-                (t.orthant_chunk, self.cones.as_mut_slice())
-            {
-                t.pool.install(|| cone.update_scaling_parallel(s, z, chunk));
-                true
-            } else {
-                t.pool.install(|| {
-                    cone_parallel::apply(
-                        &mut self.cones,
-                        &t.lanes,
-                        t.inner_parallel,
-                        t.paired,
-                        &t.lane_ways,
-                        (),
-                        &|cone, rows, ()| {
-                            if skip(&rows) {
-                                true
-                            } else if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
-                                (t.orthant_chunk, &mut *cone)
-                            {
-                                c.update_scaling_parallel(&s[rows.clone()], &z[rows], chunk);
-                                true
-                            } else {
-                                cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
-                            }
-                        },
-                    )
-                })
-            }
+        } else if let Some(ok) = self.dispatch_parallel(
+            (),
+            |c, rows, (), chunk| c.update_scaling_parallel(&s[rows.clone()], &z[rows], chunk),
+            |cone, rows, ()| {
+                skip(&rows) || cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
+            },
+        ) {
+            ok
         } else {
-            self.cones.iter_mut().zip(ranges).all(|(c, rows)| {
+            self.cones.iter_mut().zip(&self.rng_cones).all(|(c, rows)| {
                 skip(rows) || c.update_scaling(&s[rows.clone()], &z[rows.clone()], μ, strategy)
             })
         };
@@ -1126,467 +980,12 @@ where
         }
         ok
     }
-
-    fn update_scaling_sharded(
-        &mut self,
-        world: crate::mpi::World,
-        s: &[T],
-        z: &[T],
-        μ: T,
-        scaling_strategy: ScalingStrategy,
-    ) -> bool {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let rng = &self.rng_cones;
-        let cones = &mut self.cones;
-        let elapsed: Vec<std::sync::atomic::AtomicU64> = (0..cones.len())
-            .map(|_| std::sync::atomic::AtomicU64::new(0))
-            .collect();
-        let update_one =
-            |i: usize, cone: &mut SupportedCone<T>, inner: bool, paired: bool| -> bool {
-                if owned.contains(&i) || Self::scaling_state_len(cone) == 0 {
-                    let _inner = (inner || paired).then(|| {
-                        sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired)
-                    });
-                    let start = std::time::Instant::now();
-                    let ok = cone.update_scaling(
-                        &s[rng[i].clone()],
-                        &z[rng[i].clone()],
-                        μ,
-                        scaling_strategy,
-                    );
-                    elapsed[i].store(
-                        start.elapsed().as_nanos() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    ok
-                } else {
-                    true
-                }
-            };
-        let (inner, paired) = self
-            .threading
-            .as_ref()
-            .map_or((false, false), |t| (t.inner_parallel, t.paired));
-        let ok = match &self.threading {
-            Some(threading) => threading.pool.install(|| {
-                cones
-                    .par_iter_mut()
-                    .enumerate()
-                    .map(|(i, cone)| update_one(i, cone, inner, paired))
-                    .reduce(|| true, |a, b| a & b)
-            }),
-            None => cones
-                .iter_mut()
-                .enumerate()
-                .map(|(i, cone)| update_one(i, cone, false, false))
-                .fold(true, |a, b| a & b),
-        };
-        // Scaling success must agree on every rank before any collective:
-        // a rank that returned early while another gathers would deadlock.
-        let failed = world.allreduce_max_f64(if ok { 0.0 } else { 1.0 }) > 0.0;
-        if failed {
-            return false;
-        }
-        let lens: Vec<usize> = self.cones.iter().map(Self::scaling_state_len).collect();
-        let fields: Vec<(usize, Vec<T>)> = owned
-            .clone()
-            .map(|i| {
-                let mut data = Vec::with_capacity(lens[i]);
-                Self::pack_scaling_state(&self.cones[i], &mut data);
-                (i, data)
-            })
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &lens, &blocks, &fields);
-        let offsets = Self::field_offsets(&lens);
-        for (i, cone) in self.cones.iter_mut().enumerate() {
-            if lens[i] > 0 && !owned.contains(&i) {
-                Self::unpack_scaling_state(cone, &all[offsets[i]..offsets[i] + lens[i]]);
-            }
-        }
-        // Share the measured costs of the stateful cones (each owned by one
-        // rank); the next partition balances them on every rank alike.
-        let local: Vec<f64> = owned
-            .clone()
-            .map(|i| elapsed[i].load(std::sync::atomic::Ordering::Relaxed) as f64)
-            .collect();
-        let mut measured = vec![0.0f64; self.cones.len()];
-        world.gather_slice(crate::mpi::SITE_CONES, &local, &blocks, &mut measured);
-        if world.rank() == 0 && crate::receipt::profile_requested() {
-            // Observation only: the slowest cones bound the phase.
-            let mut top: Vec<(f64, usize)> =
-                measured.iter().enumerate().map(|(i, &t)| (t, i)).collect();
-            top.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let sums: Vec<f64> = blocks
-                .iter()
-                .map(|&(b0, len)| measured[b0..b0 + len].iter().sum::<f64>() * 1e-9)
-                .collect();
-            eprintln!(
-                "CONE_COSTS rank_sums_s={:?} top_s={:?}",
-                sums,
-                top.iter()
-                    .take(6)
-                    .map(|&(t, i)| (i, self.cones[i].numel(), t * 1e-9))
-                    .collect::<Vec<_>>()
-            );
-        }
-        self.mpi_costs = Some(
-            self.cones
-                .iter()
-                .zip(&measured)
-                .map(|(c, &t)| {
-                    if Self::scaling_state_len(c) > 0 {
-                        (t as u64).max(1)
-                    } else {
-                        1
-                    }
-                })
-                .collect(),
-        );
-        true
-    }
-
-    /// Rank-sharded `mul_Hs`: each rank evaluates only its owned PSD
-    /// cones (two congruence products each) plus every stateless cone,
-    /// then exchanges the `y` slices so all ranks hold the full output.
-    fn mul_Hs_sharded(&mut self, world: crate::mpi::World, y: &mut [T], x: &[T]) {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let results = self.mpi_eval_cones(&owned, |_i, cone, r| {
-            let mut buf = vec![T::zero(); r.len()];
-            let mut w = vec![T::zero(); r.len()];
-            cone.mul_Hs(&mut buf, &x[r], &mut w);
-            buf
-        });
-        let widths: Vec<usize> = self
-            .cones
-            .iter()
-            .map(|c| {
-                if Self::scaling_state_len(c) > 0 {
-                    c.numel()
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
-        let offsets = Self::field_offsets(&widths);
-        for (i, data) in results {
-            if widths[i] == 0 {
-                y[self.rng_cones[i].clone()].copy_from_slice(&data);
-            }
-        }
-        for (i, cone) in self.cones.iter().enumerate() {
-            if widths[i] > 0 {
-                let r = self.rng_cones[i].clone();
-                y[r].copy_from_slice(&all[offsets[i]..offsets[i] + cone.numel()]);
-            }
-        }
-    }
-
-    /// Rank-sharded `Δs_from_Δz_offset` with the same gather pattern.
-    fn Δs_sharded(&mut self, world: crate::mpi::World, out: &mut [T], ds: &[T], z: &[T]) {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let results = self.mpi_eval_cones(&owned, |_i, cone, r| {
-            let mut buf = vec![T::zero(); r.len()];
-            let mut w = vec![T::zero(); r.len()];
-            cone.Δs_from_Δz_offset(&mut buf, &ds[r.clone()], &mut w, &z[r]);
-            buf
-        });
-        let widths: Vec<usize> = self
-            .cones
-            .iter()
-            .map(|c| {
-                if Self::scaling_state_len(c) > 0 {
-                    c.numel()
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
-        let offsets = Self::field_offsets(&widths);
-        for (i, data) in results {
-            if widths[i] == 0 {
-                out[self.rng_cones[i].clone()].copy_from_slice(&data);
-            }
-        }
-        for (i, cone) in self.cones.iter().enumerate() {
-            if widths[i] > 0 {
-                let r = self.rng_cones[i].clone();
-                out[r].copy_from_slice(&all[offsets[i]..offsets[i] + cone.numel()]);
-            }
-        }
-    }
-
-    /// Rank-sharded `combined_shift_impl`: `[shift | step_z | step_s]`
-    /// per cone packed as one field.
-    fn combined_shift_sharded(
-        &mut self,
-        world: crate::mpi::World,
-        shift: &mut [T],
-        step_z: &mut [T],
-        step_s: &mut [T],
-        σμ: T,
-        prepared: bool,
-    ) {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let results = self.mpi_eval_cones(&owned, |_i, cone, r| {
-            let n = r.len();
-            let mut buf = vec![T::zero(); 3 * n];
-            let (sh, rest) = buf.split_at_mut(n);
-            let (sz, ss) = rest.split_at_mut(n);
-            // step_z/step_s carry the affine directions as inputs in both
-            // prepared and unprepared modes; shift is pure scratch.
-            sz.copy_from_slice(&step_z[r.clone()]);
-            ss.copy_from_slice(&step_s[r]);
-            Self::shift_one(cone, sh, sz, ss, σμ, prepared);
-            buf
-        });
-        let widths: Vec<usize> = self
-            .cones
-            .iter()
-            .map(|c| {
-                if Self::scaling_state_len(c) > 0 {
-                    3 * c.numel()
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
-        let offsets = Self::field_offsets(&widths);
-        let mut scatter = |i: usize, data: &[T], this: &mut Self| {
-            let r = this.rng_cones[i].clone();
-            let n = r.len();
-            shift[r.clone()].copy_from_slice(&data[..n]);
-            step_z[r.clone()].copy_from_slice(&data[n..2 * n]);
-            step_s[r].copy_from_slice(&data[2 * n..3 * n]);
-        };
-        for (i, data) in &results {
-            if widths[*i] == 0 {
-                scatter(*i, data, self);
-            }
-        }
-        for i in 0..self.cones.len() {
-            if widths[i] > 0 {
-                scatter(i, &all[offsets[i]..offsets[i] + widths[i]], self);
-            }
-        }
-    }
-
-    /// Rank-sharded `margins`: per-cone `(αi, βi)` exchanged and folded
-    /// in cone order — bitwise identical to the serial fold.
-    fn margins_sharded(
-        &mut self,
-        world: crate::mpi::World,
-        z: &[T],
-        pd: PrimalOrDualCone,
-    ) -> (T, T) {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let results = self.mpi_eval_cones(&owned, |_i, cone, r| {
-            let mut zi = z[r].to_vec();
-            let (αi, βi) = cone.margins(&mut zi, pd);
-            vec![αi, βi]
-        });
-        let widths: Vec<usize> = self
-            .cones
-            .iter()
-            .map(|c| usize::from(Self::scaling_state_len(c) > 0) * 2)
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
-        let offsets = Self::field_offsets(&widths);
-        let mut per_cone: Vec<Option<(T, T)>> = vec![None; self.cones.len()];
-        for (i, data) in &results {
-            if widths[*i] == 0 {
-                per_cone[*i] = Some((data[0], data[1]));
-            }
-        }
-        for i in 0..self.cones.len() {
-            if widths[i] > 0 {
-                per_cone[i] = Some((all[offsets[i]], all[offsets[i] + 1]));
-            }
-        }
-        let mut α = T::max_value();
-        let mut β = T::zero();
-        for v in per_cone.iter().flatten() {
-            α = T::min(α, v.0);
-            β += v.1;
-        }
-        (α, β)
-    }
-
-    /// Rank-sharded `compute_barrier`: per-cone barrier exchanged and
-    /// summed in cone order on every rank.
-    fn compute_barrier_sharded(
-        &mut self,
-        world: crate::mpi::World,
-        z: &[T],
-        s: &[T],
-        dz: &[T],
-        ds: &[T],
-        α: T,
-    ) -> T {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let results = self.mpi_eval_cones(&owned, |_i, cone, r| {
-            vec![cone.compute_barrier(&z[r.clone()], &s[r.clone()], &dz[r.clone()], &ds[r], α)]
-        });
-        let widths: Vec<usize> = self
-            .cones
-            .iter()
-            .map(|c| usize::from(Self::scaling_state_len(c) > 0))
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
-        let offsets = Self::field_offsets(&widths);
-        let mut per_cone: Vec<Option<T>> = vec![None; self.cones.len()];
-        for (i, data) in &results {
-            if widths[*i] == 0 {
-                per_cone[*i] = Some(data[0]);
-            }
-        }
-        for i in 0..self.cones.len() {
-            if widths[i] > 0 {
-                per_cone[i] = Some(all[offsets[i]]);
-            }
-        }
-        let mut barrier = T::zero();
-        for v in per_cone.iter().flatten() {
-            barrier += *v;
-        }
-        barrier
-    }
-
-    /// Rank-sharded symmetric-cone step evaluation shared by
-    /// `step_length` and `prepare_affine_bounds`. Each rank evaluates
-    /// only its owned PSD cones (at the global cap — the min-fold is
-    /// cap-insensitive, so the result is bitwise identical) plus every
-    /// stateless symmetric cone, then exchanges per-cone bounds. Fills
-    /// `sym_step_bounds` for every symmetric cone and, for `prepared`,
-    /// returns the rewritten `(dz, ds)` slices of every PSD cone for the
-    /// caller to scatter.
-    #[allow(clippy::too_many_arguments)]
-    fn mpi_step_bounds(
-        &mut self,
-        world: crate::mpi::World,
-        dz: &[T],
-        ds: &[T],
-        z: &[T],
-        s: &[T],
-        settings: &CoreSettings<T>,
-        αmax: T,
-        prepared: bool,
-    ) -> Vec<(usize, Vec<T>, Vec<T>)> {
-        let blocks = self.mpi_blocks(world);
-        let owned = {
-            let (b0, len) = blocks[world.rank()];
-            b0..b0 + len
-        };
-        let results = self.mpi_eval_cones(&owned, |_i, cone, r| {
-            if !cone.is_symmetric() {
-                return Vec::new();
-            }
-            if let SupportedCone::PSDTriangleCone(cone) = cone {
-                if prepared {
-                    let n = r.len();
-                    let mut buf = vec![T::zero(); 2 * n + 2];
-                    let (dz_i, rest) = buf.split_at_mut(n);
-                    let (ds_i, tail) = rest.split_at_mut(n);
-                    // dz/ds are in/out: seed them with the affine directions.
-                    dz_i.copy_from_slice(&dz[r.clone()]);
-                    ds_i.copy_from_slice(&ds[r]);
-                    let (αz, αs) = cone.prepare_affine_bounds(dz_i, ds_i, αmax);
-                    tail[0] = αz;
-                    tail[1] = αs;
-                    return buf;
-                }
-            }
-            let (αz, αs) = cone.step_length(
-                &dz[r.clone()],
-                &ds[r.clone()],
-                &z[r.clone()],
-                &s[r],
-                settings,
-                αmax,
-            );
-            vec![αz, αs]
-        });
-        let widths: Vec<usize> = self
-            .cones
-            .iter()
-            .map(|c| {
-                if Self::scaling_state_len(c) > 0 {
-                    if prepared {
-                        2 * c.numel() + 2
-                    } else {
-                        2
-                    }
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
-        let offsets = Self::field_offsets(&widths);
-        self.sym_step_bounds.resize(self.cones.len(), (αmax, αmax));
-        let mut writes = Vec::new();
-        let mut absorb = |i: usize, data: &[T], this: &mut Self| {
-            if !this.cones[i].is_symmetric() {
-                return;
-            }
-            if widths[i] > 0 {
-                if prepared {
-                    let n = this.rng_cones[i].len();
-                    writes.push((i, data[..n].to_vec(), data[n..2 * n].to_vec()));
-                }
-                this.sym_step_bounds[i] = (data[widths[i] - 2], data[widths[i] - 1]);
-            } else {
-                this.sym_step_bounds[i] = (data[0], data[1]);
-            }
-        };
-        for (i, data) in &results {
-            if widths[*i] == 0 {
-                absorb(*i, data, self);
-            }
-        }
-        for i in 0..self.cones.len() {
-            if widths[i] > 0 {
-                absorb(i, &all[offsets[i]..offsets[i] + widths[i]], self);
-            }
-        }
-        writes
-    }
 }
 
 impl<T> Cone<T> for CompositeCone<T>
 where
     T: FloatT,
 {
-    fn thread_pool(&self) -> Option<std::sync::Arc<rayon::ThreadPool>> {
-        CompositeCone::thread_pool(self)
-    }
-
     fn degree(&self) -> usize {
         self.degree
     }
@@ -1620,6 +1019,11 @@ where
         for (cone, rng) in zip(&self.cones, &self.rng_cones) {
             let δi = &mut δ[rng.clone()];
             let ei = &e[rng.clone()];
+            if let Some((&first, rest)) = ei.split_first() {
+                if rest.iter().all(|&v| v == first) {
+                    continue;
+                }
+            }
             any_changed |= cone.rectify_equilibration(δi, ei);
         }
         any_changed
@@ -1722,35 +1126,17 @@ where
         if let Some(world) = self.mpi_world() {
             return self.mul_Hs_sharded(world, y, x);
         }
-        if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-                (threading.orthant_chunk, self.cones.as_mut_slice())
-            {
-                threading.pool.install(|| {
-                    cone.mul_Hs_parallel(y, x, chunk);
-                });
-                return;
-            }
-            threading.pool.install(|| {
-                cone_parallel::apply(
-                    &mut self.cones,
-                    &threading.lanes,
-                    threading.inner_parallel,
-                    threading.paired,
-                    &threading.lane_ways,
-                    (y, work),
-                    &|cone, rows, (y, work)| {
-                        if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
-                            (threading.orthant_chunk, &mut *cone)
-                        {
-                            c.mul_Hs_parallel(y, &x[rows], chunk);
-                        } else {
-                            cone.mul_Hs(y, &x[rows], work);
-                        }
-                        true
-                    },
-                )
-            });
+        if self
+            .dispatch_parallel(
+                (&mut *y, &mut *work),
+                |c, rows, (y, _), chunk| c.mul_Hs_parallel(y, &x[rows], chunk),
+                |cone, rows, (y, work)| {
+                    cone.mul_Hs(y, &x[rows], work);
+                    true
+                },
+            )
+            .is_some()
+        {
             return;
         }
         for (cone, rng) in zip(&mut self.cones, &self.rng_cones) {
@@ -1774,43 +1160,28 @@ where
         if let Some(world) = self.mpi_world() {
             return self.Δs_sharded(world, out, ds, z);
         }
-        if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-                (threading.orthant_chunk, self.cones.as_mut_slice())
-            {
-                threading.pool.install(|| {
-                    cone.offset_parallel(out, ds, z, chunk);
-                });
-                return;
-            }
-            threading.pool.install(|| {
-                cone_parallel::apply(
-                    &mut self.cones,
-                    &threading.lanes,
-                    threading.inner_parallel,
-                    threading.paired,
-                    &threading.lane_ways,
-                    (out, work),
-                    &|cone, rows, (out, work)| {
-                        if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
-                            (threading.orthant_chunk, &mut *cone)
-                        {
-                            c.offset_parallel(out, &ds[rows.clone()], &z[rows], chunk);
-                        } else {
-                            cone.Δs_from_Δz_offset(out, &ds[rows.clone()], work, &z[rows]);
-                        }
-                        true
-                    },
-                )
-            });
+        if self
+            .dispatch_parallel(
+                (&mut *out, &mut *work),
+                |c, rows, (out, _), chunk| {
+                    c.offset_parallel(out, &ds[rows.clone()], &z[rows], chunk)
+                },
+                |cone, rows, (out, work)| {
+                    cone.Δs_from_Δz_offset(out, &ds[rows.clone()], work, &z[rows]);
+                    true
+                },
+            )
+            .is_some()
+        {
             return;
         }
         for (cone, rng) in zip(&mut self.cones, &self.rng_cones) {
-            let outi = &mut out[rng.clone()];
-            let dsi = &ds[rng.clone()];
-            let worki = &mut work[rng.clone()];
-            let zi = &z[rng.clone()];
-            cone.Δs_from_Δz_offset(outi, dsi, worki, zi);
+            cone.Δs_from_Δz_offset(
+                &mut out[rng.clone()],
+                &ds[rng.clone()],
+                &mut work[rng.clone()],
+                &z[rng.clone()],
+            );
         }
     }
 
@@ -1886,7 +1257,7 @@ where
             .as_ref()
             .filter(|t| t.pool.current_num_threads() > 1)
             .map(|t| std::sync::Arc::clone(&t.pool));
-        let out = self.fold_step_bounds(αmax, cached_sym, nonsym, |cone, rows, cap| {
+        self.fold_step_bounds(αmax, cached_sym, nonsym, |cone, rows, cap| {
             if let (Some((pool, chunk)), SupportedCone::NonnegativeCone(c)) = (&orthant, &mut *cone)
             {
                 return pool.install(|| {
@@ -1921,11 +1292,7 @@ where
                 settings,
                 cap,
             )
-        });
-        if cached_sym && crate::solver::core::dbg_stepcone() {
-            self.diag_step_bounds(out.0);
-        }
-        out
+        })
     }
 
     fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {

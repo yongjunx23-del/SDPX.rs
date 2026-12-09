@@ -56,7 +56,7 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
     pub fn rank_identity(&self) -> Result<[u8; 32], SolverError> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(crate::solver::distributed::rank_identity(
+        hash.update(problem_rank_identity(
             &self.P,
             &self.q,
             &self.A,
@@ -75,80 +75,7 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
         DefaultSolver::from_prepared(self.into_prepared()?)
     }
 
-    /// Build the partitioned backend through the same validated preparation.
-    /// An active MPI world selects the rank-local owner transport internally;
-    /// an explicit count must equal the MPI world size in that mode.
-    pub fn into_partitioned_solver(
-        self,
-        partitions: usize,
-    ) -> Result<PartitionedSolver<T>, SolverError> {
-        PartitionedSolver::from_prepared(
-            self.into_prepared()?,
-            Some(partitions),
-            CostHistoryOptions::default(),
-        )
-    }
-
-    /// Import optional historical owner costs while constructing an explicit
-    /// partition plan.  Metadata is checked against the exact prepared input.
-    #[cfg(feature = "serde")]
-    pub fn into_partitioned_solver_with_cost_history(
-        self,
-        partitions: usize,
-        options: CostHistoryOptions,
-    ) -> Result<PartitionedSolver<T>, SolverError> {
-        // Keep the exact-input hash opt-in.  A caller can use this common
-        // constructor with the default options for an ordinary partitioned
-        // solve; only importing history or recording a training run needs the
-        // identity payload.
-        let with_identity = options.history.is_some() || options.record;
-        PartitionedSolver::from_prepared(
-            self.into_prepared_with_identity(with_identity)?,
-            Some(partitions),
-            options,
-        )
-    }
-
-    /// Choose structural tasks for the requested thread budget, limiting
-    /// replicated equality storage. In MPI this selects one global owner per
-    /// rank and the returned solver reports the global owner count.
-    pub fn into_auto_partitioned_solver(self) -> Result<PartitionedSolver<T>, SolverError> {
-        PartitionedSolver::from_prepared(self.into_prepared()?, None, CostHistoryOptions::default())
-    }
-
-    /// Choose bounded structural tasks, optionally using validated historical
-    /// owner costs and opt-in training timers.
-    #[cfg(feature = "serde")]
-    pub fn into_auto_partitioned_solver_with_cost_history(
-        self,
-        options: CostHistoryOptions,
-    ) -> Result<PartitionedSolver<T>, SolverError> {
-        let with_identity = options.history.is_some() || options.record;
-        PartitionedSolver::from_prepared(
-            self.into_prepared_with_identity(with_identity)?,
-            None,
-            options,
-        )
-    }
-
     pub(crate) fn into_prepared(self) -> Result<super::PreparedProblem<T>, SolverError> {
-        self.into_prepared_with_identity(false)
-    }
-
-    fn into_prepared_with_identity(
-        self,
-        with_cost_identity: bool,
-    ) -> Result<super::PreparedProblem<T>, SolverError> {
-        let input_fingerprint = with_cost_identity.then(|| {
-            crate::solver::distributed::input_fingerprint(
-                &self.P,
-                &self.q,
-                &self.A,
-                &self.b,
-                &self.cones,
-                (!self.sampled.is_empty()).then_some(self.sampled.as_slice()),
-            )
-        });
         if !self.sampled.is_empty() {
             return super::PreparedProblem::new_sampled_cow(
                 std::borrow::Cow::Owned(self.P),
@@ -158,7 +85,6 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
                 &self.cones,
                 self.sampled,
                 self.settings,
-                input_fingerprint,
             );
         }
         super::PreparedProblem::new_cow(
@@ -168,9 +94,148 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
             std::borrow::Cow::Owned(self.b),
             &self.cones,
             self.settings,
-            input_fingerprint,
         )
     }
+}
+
+fn feed_u64(hash: &mut sha2::Sha256, value: u64) {
+    use sha2::Digest;
+    hash.update(value.to_le_bytes());
+}
+
+fn feed_bytes(hash: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    feed_u64(hash, bytes.len() as u64);
+    hash.update(bytes);
+}
+
+fn feed_scalar<T: FloatT>(hash: &mut sha2::Sha256, value: T) {
+    feed_u64(hash, T::precision_bits() as u64);
+    feed_u64(hash, T::wire_tag());
+    if let Some(size) = T::wire_size() {
+        let (mut stack, mut heap) = ([0u8; 512], Vec::new());
+        let bytes = if size <= stack.len() {
+            &mut stack[..size]
+        } else {
+            heap.resize(size, 0);
+            &mut heap[..]
+        };
+        if T::write_wire(value, bytes) {
+            feed_bytes(hash, bytes);
+            return;
+        }
+    }
+    feed_bytes(hash, value.to_string().as_bytes());
+}
+
+fn feed_chunked<V: Sync>(
+    hash: &mut sha2::Sha256,
+    values: &[V],
+    feed: impl Fn(&mut sha2::Sha256, &V) + Sync,
+) {
+    use rayon::prelude::*;
+    use sha2::{Digest, Sha256};
+    const CHUNK: usize = 1 << 16;
+    let digest = |chunk: &[V]| -> [u8; 32] {
+        let mut hash = Sha256::new();
+        chunk.iter().for_each(|value| feed(&mut hash, value));
+        hash.finalize().into()
+    };
+    feed_u64(hash, values.len() as u64);
+    let digests: Vec<[u8; 32]> = if rayon::current_thread_index().is_some() {
+        values.par_chunks(CHUNK).map(digest).collect()
+    } else {
+        values.chunks(CHUNK).map(digest).collect()
+    };
+    digests.iter().for_each(|digest| hash.update(digest));
+}
+
+fn feed_scalars<T: FloatT>(hash: &mut sha2::Sha256, values: &[T]) {
+    feed_chunked(hash, values, |hash, &value| feed_scalar(hash, value));
+}
+
+fn feed_cones<T: FloatT>(hash: &mut sha2::Sha256, cones: &[SupportedConeT<T>]) {
+    feed_u64(hash, cones.len() as u64);
+    for cone in cones {
+        match cone {
+            SupportedConeT::ZeroConeT(n) => {
+                feed_u64(hash, 0);
+                feed_u64(hash, *n as u64);
+            }
+            SupportedConeT::NonnegativeConeT(n) => {
+                feed_u64(hash, 1);
+                feed_u64(hash, *n as u64);
+            }
+            SupportedConeT::SecondOrderConeT(n) => {
+                feed_u64(hash, 2);
+                feed_u64(hash, *n as u64);
+            }
+            SupportedConeT::ExponentialConeT() => feed_u64(hash, 3),
+            SupportedConeT::PowerConeT(alpha) => {
+                feed_u64(hash, 4);
+                feed_scalar(hash, *alpha);
+            }
+            SupportedConeT::GenPowerConeT(alpha, dim2) => {
+                feed_u64(hash, 5);
+                feed_u64(hash, alpha.len() as u64);
+                feed_u64(hash, *dim2 as u64);
+                for &value in alpha {
+                    feed_scalar(hash, value);
+                }
+            }
+            SupportedConeT::PSDTriangleConeT(n) => {
+                feed_u64(hash, 6);
+                feed_u64(hash, *n as u64);
+            }
+            SupportedConeT::OpRelEntropyConeT(n) => {
+                feed_u64(hash, 7);
+                feed_u64(hash, *n as u64);
+            }
+            SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
+                feed_u64(hash, 8);
+                feed_u64(hash, *n as u64);
+                feed_u64(hash, *m as u64);
+            }
+        }
+    }
+}
+
+fn problem_rank_identity<T: FloatT>(
+    p: &CscMatrix<T>,
+    q: &[T],
+    a: &CscMatrix<T>,
+    b: &[T],
+    cones: &[SupportedConeT<T>],
+    sampled: &[SampledBlock<T>],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    feed_bytes(&mut hash, b"SDPX-rank-identity-v1");
+    for matrix in [p, a] {
+        feed_u64(&mut hash, matrix.m as u64);
+        feed_u64(&mut hash, matrix.n as u64);
+        feed_chunked(&mut hash, &matrix.colptr, |hash, &v| {
+            feed_u64(hash, v as u64)
+        });
+        feed_chunked(&mut hash, &matrix.rowval, |hash, &v| {
+            feed_u64(hash, v as u64)
+        });
+        feed_scalars(&mut hash, &matrix.nzval);
+    }
+    feed_scalars(&mut hash, q);
+    feed_scalars(&mut hash, b);
+    feed_cones(&mut hash, cones);
+    feed_u64(&mut hash, sampled.len() as u64);
+    for block in sampled {
+        feed_u64(&mut hash, block.row_start as u64);
+        feed_u64(&mut hash, block.column_start as u64);
+        feed_u64(&mut hash, block.dim as u64);
+        feed_u64(&mut hash, block.basis_rows as u64);
+        feed_u64(&mut hash, block.basis_cols as u64);
+        feed_scalars(&mut hash, &block.basis);
+        feed_scalars(&mut hash, &block.weights);
+    }
+    hash.finalize().into()
 }
 
 /// High-precision arrays decode after the read: each decimal string is kept
@@ -363,7 +428,7 @@ where
         sanitize_settings(&mut json_data.settings);
 
         // write to file
-        let mut writer = io::BufWriter::new(file);
+        let mut writer = io::BufWriter::with_capacity(1 << 20, file);
         serde_json::to_writer(&mut writer, &json_data)?;
         writer.flush()
     }
@@ -372,7 +437,7 @@ where
         file: &mut File,
         settings: Option<DefaultSettings<T>>,
     ) -> Result<Self, SolverError> {
-        let mut data = JsonProblem::read(file)?;
+        let mut data = JsonProblem::read(io::BufReader::with_capacity(4 << 20, file))?;
         if let Some(settings) = settings {
             data.settings = settings;
         }
@@ -384,29 +449,33 @@ where
 mod tests {
     use super::*;
 
-    fn problem() -> JsonProblem<f64> {
-        JsonProblem {
-            P: CscMatrix::identity(1),
-            q: vec![1.0],
-            A: CscMatrix::identity(1),
-            b: vec![0.0],
-            cones: vec![SupportedConeT::NonnegativeConeT(1)],
-            settings: DefaultSettings {
-                presolve_enable: false,
-                equilibrate_enable: false,
-                ..DefaultSettings::default()
-            },
-            sampled: Vec::new(),
-        }
-    }
-
     #[test]
-    fn cost_identity_is_opt_in() {
-        let without_identity = problem().into_prepared_with_identity(false).unwrap();
-        assert!(without_identity.cost_input_fingerprint.is_none());
-
-        let with_identity = problem().into_prepared_with_identity(true).unwrap();
-        assert!(with_identity.cost_input_fingerprint.is_some());
+    fn rank_identity_is_independent_of_the_pool_and_sees_every_value() {
+        let n = 150_000;
+        let a = CscMatrix::new(
+            n,
+            1,
+            vec![0, n],
+            (0..n).collect(),
+            (0..n).map(|k| k as f64 * 0.5 - 7.0).collect(),
+        );
+        let p = CscMatrix::zeros((1, 1));
+        let b: Vec<f64> = (0..n).map(|k| 1.0 / (k + 1) as f64).collect();
+        let cones = [SupportedConeT::NonnegativeConeT(n)];
+        let identity =
+            |a: &CscMatrix<f64>, b: &[f64]| problem_rank_identity(&p, &[1.0], a, b, &cones, &[]);
+        let serial = identity(&a, &b);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        assert_eq!(pool.install(|| identity(&a, &b)), serial);
+        let mut changed = b.clone();
+        changed[n - 1] = f64::from_bits(changed[n - 1].to_bits() + 1);
+        assert_ne!(identity(&a, &changed), serial);
+        let mut changed = a.clone();
+        changed.rowval.swap(70_000, 70_001);
+        assert_ne!(identity(&changed, &b), serial);
     }
 }
 

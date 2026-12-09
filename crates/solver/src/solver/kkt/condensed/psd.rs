@@ -98,12 +98,13 @@ fn congruence_upper<T: FloatT>(
     work: &mut Matrix<T>,
     gemm: Option<(&rayon::ThreadPool, usize)>,
 ) {
+    let pool = gemm.map(|(p, _)| p);
     if transpose_a {
         pooled_gemm(work, &a.t(), x, gemm);
-        gemm_sym_upper(c, work, a);
+        gemm_sym_upper_pool(c, work, a, pool);
     } else {
         pooled_gemm(work, x, &a.t(), gemm);
-        gemm_sym_upper(c, a, work);
+        gemm_sym_upper_pool(c, a, work, pool);
     }
 }
 
@@ -134,29 +135,35 @@ struct DenseVectorsPtr<T>(*mut T);
 unsafe impl<T: Send> Send for DenseVectorsPtr<T> {}
 unsafe impl<T: Send> Sync for DenseVectorsPtr<T> {}
 
-/// Publish one tile of accumulators: every `(b, a)` pair with `a` in the tile
-/// and `b >= a` is written once with the accumulator `acc[t * width + d]`.
-/// Shared by the mapped and packed publish paths so both write identical pairs.
+/// Publish one tile of accumulators: every `(b, a)` pair with `a` in the tile,
+/// `b >= a`, and `dense_column_map[b]` inside `slab_range` is written once with
+/// the accumulator `acc[t * slab_width + (d - slab_start)]`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn publish_tile<T: FloatT, F: FnMut(usize, usize, usize, T)>(
     acc: &[T],
     columns: &[Column],
     dense_column_map: &[usize],
-    width: usize,
+    slab_start: usize,
+    slab_width: usize,
     a0: usize,
     a1: usize,
     mut write: F,
 ) {
     let tmax_max = a1 - a0;
+    let slab_end = slab_start + slab_width;
     for b in a0..columns.len() {
         if columns[b].sparse {
             continue;
         }
-        let d = dense_column_map[b];
+        let d_global = dense_column_map[b];
+        if d_global < slab_start || d_global >= slab_end {
+            continue;
+        }
+        let d = d_global - slab_start;
         let tmax = (b + 1 - a0).min(tmax_max);
         for t in 0..tmax {
-            write(b, a0 + t, d, acc[t * width + d]);
+            write(b, a0 + t, d, acc[t * slab_width + d]);
         }
     }
 }
@@ -208,6 +215,7 @@ unsafe impl<T: Send> Sync for PackedSchur<T> {}
 pub(super) enum SchurSink<'a, F, T> {
     Mapped(&'a mut F, std::marker::PhantomData<T>),
     Packed(PackedSchur<T>),
+    Add(PackedSchur<T>),
 }
 
 impl<T: FloatT, F: FnMut(usize, usize, usize, T)> SchurSink<'_, F, T> {
@@ -216,6 +224,7 @@ impl<T: FloatT, F: FnMut(usize, usize, usize, T)> SchurSink<'_, F, T> {
         match self {
             SchurSink::Mapped(store, _) => store(b, a, position, value),
             SchurSink::Packed(packed) => packed.write(b, a, value),
+            SchurSink::Add(target) => target.add(position, value),
         }
     }
 }
@@ -233,6 +242,52 @@ const DOT_PANEL_BYTES: usize = 1 << 20;
 ///
 /// Returns true when a column reaches the end of the dense axis, which means
 /// no later column can produce a store either. Shared by the serial and tiled
+/// Lock-free `f64` GEMM for concurrent Rayon lanes (avoids OpenBLAS global
+/// buffer-lock contention on Linux), falling back to `T::xgemm` for non-`f64`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn gemm_nn_concurrent<T: FloatT>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[T],
+    lda: usize,
+    b: &[T],
+    ldb: usize,
+    c: &mut [T],
+    ldc: usize,
+) {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: `T` is `f64`.
+        let (af, bf, cf) = unsafe {
+            (
+                std::slice::from_raw_parts(a.as_ptr().cast::<f64>(), a.len()),
+                std::slice::from_raw_parts(b.as_ptr().cast::<f64>(), b.len()),
+                std::slice::from_raw_parts_mut(c.as_mut_ptr().cast::<f64>(), c.len()),
+            )
+        };
+        crate::algebra::concurrent_f64_gemm(
+            b'N', b'N', m, n, k, 1.0, af, lda, bf, ldb, 0.0, cf, ldc,
+        );
+    } else {
+        T::xgemm(
+            b'N',
+            b'N',
+            i32::try_from(m).unwrap(),
+            i32::try_from(n).unwrap(),
+            i32::try_from(k).unwrap(),
+            T::one(),
+            a,
+            i32::try_from(lda).unwrap(),
+            b,
+            i32::try_from(ldb).unwrap(),
+            T::zero(),
+            c,
+            i32::try_from(ldc).unwrap(),
+        );
+    }
+}
+
 /// paths so both fold every accumulator in exactly the same order.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -250,7 +305,10 @@ fn accumulate_tile<T: FloatT>(
 ) -> bool {
     // Each column's live suffix start, and the earlier tile row an exact
     // coefficient alias copies: earlier rows have a superset of its suffix.
-    let mut live = Vec::with_capacity(a1 - a0);
+    // `tile <= 256` (see `compute_schur_dense_sink`), so keep this on the stack.
+    debug_assert!(a1 - a0 <= 256);
+    let mut live_buf = [(0usize, None); 256];
+    let mut nlive = 0usize;
     let mut exhausted = false;
     for a in a0..a1 {
         let dmin = dense_indices.partition_point(|&c| c < a);
@@ -260,9 +318,76 @@ fn accumulate_tile<T: FloatT>(
         }
         let representative = dense_representatives[a];
         let alias = (a0..a).find(|&p| dense_representatives[p] == representative);
-        live.push((dmin, alias));
+        live_buf[nlive] = (dmin, alias);
+        nlive += 1;
     }
+    let live = &live_buf[..nlive];
     let rows = dense_row_offsets.len() - 1;
+    // Binary64 BLAS Level-3 fast path: when `dense_vectors` is a contiguous
+    // `width × rows` matrix and the non-alias left columns in this tile are
+    // moderately dense, compute `D[c_min..width, :] * A_panel` in one `dgemm`.
+    if T::precision_bits() <= 53
+        && nlive >= 8
+        && rows >= 64
+        && width > 0
+        && dense_row_offsets[rows] == rows * width
+    {
+        let mut unique_cols = 0usize;
+        let mut total_entries = 0usize;
+        let mut c_min = width;
+        for (t, &(dmin, alias)) in live.iter().enumerate() {
+            if alias.is_none() {
+                unique_cols += 1;
+                total_entries += columns[a0 + t].entries.len();
+                c_min = c_min.min(dmin);
+            }
+        }
+        let m_out = width.saturating_sub(c_min);
+        if unique_cols >= 8 && m_out >= 8 && total_entries.saturating_mul(20) >= unique_cols * rows
+        {
+            crate::algebra::scratch::with_scratch(|(a_panel, out_buf): &mut (Vec<T>, Vec<T>)| {
+                let a_len = rows * unique_cols;
+                a_panel.resize(a_len, T::zero());
+                a_panel[..a_len].fill(T::zero());
+                let mut u = 0usize;
+                for (t, &(_, alias)) in live.iter().enumerate() {
+                    if alias.is_none() {
+                        let col_base = u * rows;
+                        for e in &columns[a0 + t].entries {
+                            a_panel[col_base + triangular_number(e.j) + e.i] = values[e.position];
+                        }
+                        u += 1;
+                    }
+                }
+                let out_len = m_out * unique_cols;
+                out_buf.resize(out_len, T::zero());
+                gemm_nn_concurrent(
+                    m_out,
+                    unique_cols,
+                    rows,
+                    &dense_vectors[c_min..],
+                    width,
+                    &a_panel[..a_len],
+                    rows,
+                    &mut out_buf[..out_len],
+                    m_out,
+                );
+                let mut u = 0usize;
+                for (t, &(dmin, alias)) in live.iter().enumerate() {
+                    if let Some(previous) = alias {
+                        let src = (previous - a0) * width + dmin;
+                        acc.copy_within(src..src + (width - dmin), t * width + dmin);
+                    } else {
+                        let skip = dmin - c_min;
+                        let src = &out_buf[u * m_out + skip..(u + 1) * m_out];
+                        acc[t * width + dmin..t * width + width].copy_from_slice(src);
+                        u += 1;
+                    }
+                }
+            });
+            return exhausted;
+        }
+    }
     let panel = (DOT_PANEL_BYTES / (std::mem::size_of::<T>() * rows.max(1)) / 16 * 16).max(64);
     let mut c0 = live.iter().map(|&(dmin, _)| dmin).min().unwrap_or(width);
     while c0 < width {
@@ -357,10 +482,12 @@ fn dot_tile<T: FloatT>(
     dense_row_offsets: &[usize],
     dense_vectors: &[T],
     values: &[T],
+    slab_start: usize,
     width: usize,
     a0: usize,
     a1: usize,
     packed: &PackedSchur<T>,
+    add_global: bool,
 ) {
     accumulate_tile(
         acc,
@@ -374,23 +501,40 @@ fn dot_tile<T: FloatT>(
         a0,
         a1,
     );
-    // An alias b uses a representative r >= b. Every required (a, b) therefore
-    // has a computed (a, r); publish only a <= b.
-    // One bounds check per tile keeps the packed publish honest in release
-    // builds without paying for it on every store.
-    assert!(
-        triangular_number(columns.len() - 1) + a1 - 1 < packed.len,
-        "packed Schur buffer too small for this block"
-    );
-    publish_tile(
-        acc,
-        columns,
-        dense_column_map,
-        width,
-        a0,
-        a1,
-        |b, a, _d, v| packed.write(b, a, v),
-    );
+    if add_global {
+        publish_tile(
+            acc,
+            columns,
+            dense_column_map,
+            slab_start,
+            width,
+            a0,
+            a1,
+            |b, a, _d, v| {
+                let pos = columns[b].schur_position(&columns[a], a);
+                packed.add(pos, v);
+            },
+        );
+    } else {
+        // An alias b uses a representative r >= b. Every required (a, b) therefore
+        // has a computed (a, r); publish only a <= b.
+        // One bounds check per tile keeps the packed publish honest in release
+        // builds without paying for it on every store.
+        assert!(
+            triangular_number(columns.len() - 1) + a1 - 1 < packed.len,
+            "packed Schur buffer too small for this block"
+        );
+        publish_tile(
+            acc,
+            columns,
+            dense_column_map,
+            slab_start,
+            width,
+            a0,
+            a1,
+            |b, a, _d, v| packed.write(b, a, v),
+        );
+    }
 }
 
 /// Tile the dense columns over the pool: SDPB-style within-block splitting, so
@@ -405,21 +549,24 @@ fn dot_tiles_parallel<T: FloatT>(
     dense_row_offsets: &[usize],
     dense_vectors: &[T],
     values: &[T],
+    slab_start: usize,
     width: usize,
     tile: usize,
     packed: &PackedSchur<T>,
+    add_global: bool,
     pool: &rayon::ThreadPool,
 ) {
-    let column_count = columns.len();
+    let column_count = dense_indices
+        .last()
+        .map_or(0, |&last| (last + 1).min(columns.len()));
+    if column_count == 0 {
+        return;
+    }
     // The store work of a tile falls off with its suffix start, so one tile per
     // lane would leave the first lane with most of the work. Keep several tiles
     // per lane (dealt out round robin below) once the pool is wide.
     let tile = tile
-        .min(
-            column_count
-                .div_ceil(pool.current_num_threads() * 3)
-                .max(32),
-        )
+        .min(column_count.div_ceil(pool.current_num_threads() * 3).max(8))
         .max(1);
     let tiles = column_count.div_ceil(tile.max(1)).max(1);
     let lanes = pool.current_num_threads().min(tiles).max(1);
@@ -451,10 +598,12 @@ fn dot_tiles_parallel<T: FloatT>(
                                 dense_row_offsets,
                                 dense_vectors,
                                 values,
+                                slab_start,
                                 width,
                                 a0,
                                 a1,
                                 packed,
+                                add_global,
                             )
                         };
                         index += lanes;
@@ -469,10 +618,12 @@ fn dot_tiles_parallel<T: FloatT>(
                         dense_row_offsets,
                         dense_vectors,
                         values,
+                        slab_start,
                         width,
                         a0,
                         a1,
                         packed,
+                        add_global,
                     );
                     index += lanes;
                 }
@@ -494,10 +645,12 @@ unsafe fn dot_tile_avx2<T: FloatT>(
     dense_row_offsets: &[usize],
     dense_vectors: &[T],
     values: &[T],
+    slab_start: usize,
     width: usize,
     a0: usize,
     a1: usize,
     packed: &PackedSchur<T>,
+    add_global: bool,
 ) {
     dot_tile(
         acc,
@@ -508,10 +661,12 @@ unsafe fn dot_tile_avx2<T: FloatT>(
         dense_row_offsets,
         dense_vectors,
         values,
+        slab_start,
         width,
         a0,
         a1,
         packed,
+        add_global,
     );
 }
 
@@ -621,50 +776,140 @@ fn transform_chunk_body<T: FloatT>(
     panels: &mut TransformPanels<T>,
 ) {
     let n = ginv.nrows();
-    // mat2 = Ginv * A via column AXPYs in GEMM's ascending-p order:
-    // bitwise-identical sums at ~e*n flops instead of 2n^3. The W blocks are
-    // stacked so the second product runs as one GEMM. Use only live rows in
-    // the tail GEMM. resize retains capacity; every active input entry is
-    // overwritten before multiplication.
+    // For larger binary64 blocks (n >= 32), exploit symmetry and BLAS-3:
+    // - dense coefficient columns (>= 20% fill) form `Ginv * A_j` via `dgemm`
+    //   instead of scalar column AXPYs;
+    // - the second product `(Ginv * A_j) * Ginv` evaluates ONLY the upper
+    //   triangle via fixed 32-column BLAS-3 panels (half the flops, bitwise
+    //   invariant across chunk widths and thread counts).
+    let upper_only = T::precision_bits() <= 53 && n >= 32;
     let ld = chunk.len() * n;
     panels.mat2c.resize((ld, n));
     panels.mat3c.resize((ld, n));
     {
         let m2c = panels.mat2c.data_mut();
+        let inv_sqrt2 = T::FRAC_1_SQRT_2();
         for (t, &ci) in chunk.iter().enumerate() {
-            coefficient_product(m2c, ld, t * n, ginv, &columns[ci], &axpy_plans[ci], values);
+            let plan = &axpy_plans[ci];
+            if upper_only && plan.len().saturating_mul(5) >= n * n {
+                crate::algebra::scratch::with_scratch(|a_mat: &mut Vec<T>| {
+                    a_mat.resize(n * n, T::zero());
+                    a_mat[..n * n].fill(T::zero());
+                    let col = &columns[ci];
+                    for &(q, p, eidx) in plan {
+                        let e = &col.entries[eidx as usize];
+                        let v = if e.i == e.j {
+                            values[e.position]
+                        } else {
+                            values[e.position] * inv_sqrt2
+                        };
+                        a_mat[p as usize + (q as usize) * n] = v;
+                    }
+                    gemm_nn_concurrent(
+                        n,
+                        n,
+                        n,
+                        ginv.data(),
+                        n,
+                        &a_mat[..n * n],
+                        n,
+                        &mut m2c[t * n..],
+                        ld,
+                    );
+                });
+            } else {
+                coefficient_product(m2c, ld, t * n, ginv, &columns[ci], plan, values);
+            }
         }
     }
-    // Omit structurally zero intermediate columns. The coefficient support is
-    // exact and survives value updates; this is not a rank approximation.
-    // Route each column on its own: a narrow support multiplies only its k
-    // live columns (2n^2k flops), a wide one takes a full n^3 product. One
-    // wide column no longer drags its whole chunk onto the full path, and
-    // small blocks (n < 64) take the support path too.
-    // An empty support means no plan was built (wide precision): full path.
     let narrow = |ci: usize| {
         let k = coefficient_support.get(ci).map_or(0, Vec::len);
         k > 0 && 3 * k <= n
     };
-    if chunk.iter().all(|&ci| !narrow(ci)) {
+    if upper_only {
+        const PANEL: usize = 32;
+        let num_panels = n.div_ceil(PANEL);
+        for (t, &ci) in chunk.iter().enumerate() {
+            if !narrow(ci) {
+                let m2 = &panels.mat2c.data()[t * n..];
+                let m3 = &mut panels.mat3c.data_mut()[t * n..];
+                for p in 0..num_panels {
+                    let j0 = p * PANEL;
+                    let j1 = (j0 + PANEL).min(n);
+                    gemm_nn_concurrent(
+                        j1,
+                        j1 - j0,
+                        n,
+                        m2,
+                        ld,
+                        &ginv.data()[j0 * n..],
+                        n,
+                        &mut m3[j0 * ld..],
+                        ld,
+                    );
+                }
+            } else {
+                let support = &coefficient_support[ci];
+                let k = support.len();
+                if k >= 8 {
+                    crate::algebra::scratch::with_scratch(
+                        |(a_sub, b_sub): &mut (Vec<T>, Vec<T>)| {
+                            a_sub.resize(n * k, T::zero());
+                            b_sub.resize(k * n, T::zero());
+                            let m2 = panels.mat2c.data();
+                            let g = ginv.data();
+                            for (u, &q) in support.iter().enumerate() {
+                                a_sub[u * n..(u + 1) * n]
+                                    .copy_from_slice(&m2[q * ld + t * n..q * ld + t * n + n]);
+                                for j in 0..n {
+                                    b_sub[u + j * k] = g[q + j * n];
+                                }
+                            }
+                            let m3 = &mut panels.mat3c.data_mut()[t * n..];
+                            for p in 0..num_panels {
+                                let j0 = p * PANEL;
+                                let j1 = (j0 + PANEL).min(n);
+                                gemm_nn_concurrent(
+                                    j1,
+                                    j1 - j0,
+                                    k,
+                                    &a_sub[..n * k],
+                                    n,
+                                    &b_sub[j0 * k..],
+                                    k,
+                                    &mut m3[j0 * ld..],
+                                    ld,
+                                );
+                            }
+                        },
+                    );
+                } else {
+                    support_product_upper(
+                        panels.mat3c.data_mut(),
+                        panels.mat2c.data(),
+                        ld,
+                        t * n,
+                        ginv,
+                        support,
+                    );
+                }
+            }
+        }
+    } else if chunk.iter().all(|&ci| !narrow(ci)) {
         panels.mat3c.mul(&panels.mat2c, ginv, T::one(), T::zero());
     } else {
         for (t, &ci) in chunk.iter().enumerate() {
             if !narrow(ci) {
-                T::xgemm(
-                    b'N',
-                    b'N',
-                    n as i32,
-                    n as i32,
-                    n as i32,
-                    T::one(),
+                gemm_nn_concurrent(
+                    n,
+                    n,
+                    n,
                     &panels.mat2c.data()[t * n..],
-                    ld as i32,
+                    ld,
                     ginv.data(),
-                    n as i32,
-                    T::zero(),
+                    n,
                     &mut panels.mat3c.data_mut()[t * n..],
-                    ld as i32,
+                    ld,
                 );
                 continue;
             }
@@ -687,6 +932,8 @@ fn transform_chunk_body<T: FloatT>(
     let b3 = panels.mat3c.data();
     let d0 = c0 * chunk_width;
     let cw = chunk.len();
+    let sqrt2 = T::SQRT_2();
+    let inv_sqrt2 = T::FRAC_1_SQRT_2();
     let mut pos = 0;
     for col in 0..n {
         for row in 0..=col {
@@ -709,10 +956,13 @@ fn transform_chunk_body<T: FloatT>(
                 for (o, t) in out.iter_mut().zip(begin..) {
                     *o = b3[col * ld + t * n + row];
                 }
+            } else if upper_only {
+                for (o, t) in out.iter_mut().zip(begin..) {
+                    *o = b3[col * ld + t * n + row] * sqrt2;
+                }
             } else {
                 for (o, t) in out.iter_mut().zip(begin..) {
-                    *o = (b3[col * ld + t * n + row] + b3[row * ld + t * n + col])
-                        * T::FRAC_1_SQRT_2();
+                    *o = (b3[col * ld + t * n + row] + b3[row * ld + t * n + col]) * inv_sqrt2;
                 }
             }
             pos += 1;
@@ -721,12 +971,10 @@ fn transform_chunk_body<T: FloatT>(
 }
 
 /// `out = mat2[:, support] * ginv[support, :]` for one stacked column block
-/// (rows `r0..r0 + n` of the `ld`-strided panels). Each output folds the
-/// support terms in ascending order from zero, as a full product folds the
-/// same nonzero terms, so the values match the dense path bit for bit. An
-/// 8 x 4 register tile keeps accumulators out of memory for the k-term loop.
+/// (rows `r0..r0 + n` of the `ld`-strided panels). When `UPPER` is true, only
+/// the upper triangle is populated (for symmetric outputs).
 #[inline(always)]
-fn support_product<T: FloatT>(
+fn support_product_impl<T: FloatT, const UPPER: bool>(
     out: &mut [T],
     mat2: &[T],
     ld: usize,
@@ -740,7 +988,12 @@ fn support_product<T: FloatT>(
     let g = ginv.data();
     let (ni, nj) = (n - n % I, n - n % J);
     for j0 in (0..nj).step_by(J) {
-        for i0 in (0..ni).step_by(I) {
+        let i_end = if UPPER {
+            ((j0 + J).div_ceil(I) * I).min(ni)
+        } else {
+            ni
+        };
+        for i0 in (0..i_end).step_by(I) {
             let mut acc = [[T::zero(); I]; J];
             for &q in support {
                 let x: &[T; I] = mat2[q * ld + r0 + i0..][..I].try_into().unwrap();
@@ -755,18 +1008,61 @@ fn support_product<T: FloatT>(
                 out[(j0 + jj) * ld + r0 + i0..][..I].copy_from_slice(&acc[jj]);
             }
         }
-    }
-    // Ragged edges: same per-element order, scalar accumulators.
-    for j in 0..n {
-        let rows = if j < nj { ni..n } else { 0..n };
-        for i in rows {
-            let mut acc = T::zero();
-            for &q in support {
-                acc = mat2[q * ld + r0 + i].mul_add(g[j * n + q], acc);
+        if UPPER {
+            for j in j0..j0 + J {
+                for i in i_end..=j {
+                    let mut acc = T::zero();
+                    for &q in support {
+                        acc = mat2[q * ld + r0 + i].mul_add(g[j * n + q], acc);
+                    }
+                    out[j * ld + r0 + i] = acc;
+                }
             }
-            out[j * ld + r0 + i] = acc;
         }
     }
+    let j_start = if UPPER { nj } else { 0 };
+    for j in j_start..n {
+        let rows = if UPPER {
+            0..=j
+        } else if j < nj {
+            ni..=n.saturating_sub(1)
+        } else {
+            0..=n.saturating_sub(1)
+        };
+        if n > 0 {
+            for i in rows {
+                let mut acc = T::zero();
+                for &q in support {
+                    acc = mat2[q * ld + r0 + i].mul_add(g[j * n + q], acc);
+                }
+                out[j * ld + r0 + i] = acc;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn support_product_upper<T: FloatT>(
+    out: &mut [T],
+    mat2: &[T],
+    ld: usize,
+    r0: usize,
+    ginv: &Matrix<T>,
+    support: &[usize],
+) {
+    support_product_impl::<T, true>(out, mat2, ld, r0, ginv, support);
+}
+
+#[inline(always)]
+fn support_product<T: FloatT>(
+    out: &mut [T],
+    mat2: &[T],
+    ld: usize,
+    r0: usize,
+    ginv: &Matrix<T>,
+    support: &[usize],
+) {
+    support_product_impl::<T, false>(out, mat2, ld, r0, ginv, support);
 }
 
 // A sufficient two-index cover, using the same last-entry plan as materialization.
@@ -840,6 +1136,7 @@ struct ColumnWork<T> {
     product: Matrix<T>,
     vector: Vec<T>,
     support: Vec<usize>,
+    support_pos: Vec<u32>,
     stamp: Vec<u64>,
     generation: u64,
     lazy: bool,
@@ -851,6 +1148,7 @@ impl<T: FloatT> ColumnWork<T> {
             product: Matrix::zeros((n, n)),
             vector: Vec::new(),
             support: Vec::new(),
+            support_pos: Vec::new(),
             stamp: Vec::new(),
             generation: 0,
             lazy: false,
@@ -860,18 +1158,24 @@ impl<T: FloatT> ColumnWork<T> {
 
 fn with_block_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut BlockWork<T>) -> R) -> R {
     crate::algebra::scratch::with_scratch(|slot: &mut Option<BlockWork<T>>| {
-        if slot.as_ref().map_or(true, |w| w.n != n) {
-            *slot = Some(BlockWork {
-                n,
-                mat1: Matrix::zeros((n, n)),
-                mat3: Matrix::zeros((n, n)),
-                panel: Matrix::zeros((0, 0)),
-                rows: Matrix::zeros((0, 0)),
-                slots: vec![ColumnWork::new(n)],
-                targets: Vec::new(),
-            });
+        let w = slot.get_or_insert_with(|| BlockWork {
+            n,
+            mat1: Matrix::zeros((n, n)),
+            mat3: Matrix::zeros((n, n)),
+            panel: Matrix::zeros((0, 0)),
+            rows: Matrix::zeros((0, 0)),
+            slots: vec![ColumnWork::new(n)],
+            targets: Vec::new(),
+        });
+        if w.n != n {
+            w.n = n;
+            w.mat1.resize((n, n));
+            w.mat3.resize((n, n));
+            for s in &mut w.slots {
+                s.product.resize((n, n));
+            }
         }
-        f(slot.as_mut().unwrap())
+        f(w)
     })
 }
 
@@ -1069,6 +1373,11 @@ impl<T: FloatT> PsdBlock<T> {
             coefficient_support,
             transform_lanes: Vec::new(),
             axpy_plans,
+            mpfr_a_blk: Vec::new(),
+            mpfr_a_cache: ResidueCache::default(),
+            mpfr_a_ready: false,
+            mpfr_v_blk: Vec::new(),
+            mpfr_gram: Vec::new(),
         }
     }
 
@@ -1130,12 +1439,9 @@ impl<T: FloatT> PsdBlock<T> {
         self.prepare_coefficients(values);
         if self.use_batched_columns() {
             let split = pool.filter(|p| p.current_num_threads() > 1 && self.columns.len() >= 128);
-            self.compute_schur_dense_batched(
-                values,
-                split.is_some(),
-                |_, _, k, v| schur[k] += v,
-                pool,
-            );
+            let mut sink: SchurSink<'_, fn(usize, usize, usize, T), T> =
+                SchurSink::Add(PackedSchur::new(schur));
+            self.compute_schur_dense_dispatch(values, split.is_some(), &mut sink, pool);
             if let Some(pool) = split {
                 let timer = crate::receipt::start();
                 let target = PackedSchur::new(schur);
@@ -1150,6 +1456,8 @@ impl<T: FloatT> PsdBlock<T> {
                 });
                 crate::receipt::finish("schur.sparse", timer);
             }
+        } else if self.use_batched_mpfr() {
+            self.compute_schur_dense_mpfr(values, false, |_, _, k, v| schur[k] += v, pool);
         } else if let Some(pool) = self.tile_pool(pool, false) {
             let target = PackedSchur::new(schur);
             self.parallel_schur_tiles(values, false, pool, |_, _, k, v| target.add(k, v));
@@ -1159,10 +1467,183 @@ impl<T: FloatT> PsdBlock<T> {
     }
 
     fn use_batched_columns(&self) -> bool {
-        self.sampled.is_none()
-            && !self.dense_indices.is_empty()
-            && T::precision_bits() <= 53
-            && (self.svec_len() as u128) * (self.dense_indices.len() as u128) <= (1u128 << 26)
+        self.sampled.is_none() && !self.dense_indices.is_empty() && T::precision_bits() <= 53
+    }
+
+    /// High-precision dense PSD Schur batching: when a non-sampled MPFR PSD
+    /// block has enough dense columns and moderate density, cache constant
+    /// `A_blk` (`svec_n × width`), transform `V_d = svec(Ginv·A_d·Ginv)` in
+    /// parallel with shared `ginv_cache`, and evaluate all `width·(width+1)/2`
+    /// dense pairs in one exact RNS-BLAS `Vᵀ·A_blk` product (caching `A_blk`'s
+    /// residues across iterations).
+    fn use_batched_mpfr(&self) -> bool {
+        if T::precision_bits() <= 64 || self.sampled.is_some() {
+            return false;
+        }
+        let width = self.dense_indices.len();
+        let svec_n = self.svec_len();
+        if width < 256 || svec_n < 256 {
+            return false;
+        }
+        if !T::residue_product_applies(width, width, svec_n) {
+            return false;
+        }
+        let bytes = (svec_n as u128)
+            .saturating_mul(width as u128)
+            .saturating_mul(std::mem::size_of::<T>() as u128);
+        if bytes > (64 << 20) {
+            return false;
+        }
+        let dense_nnz: usize = self
+            .dense_indices
+            .iter()
+            .map(|&ci| self.columns[ci].entries.len())
+            .sum();
+        dense_nnz.saturating_mul(6) >= svec_n.saturating_mul(width)
+    }
+
+    pub(super) fn compute_schur_dense_mpfr(
+        &mut self,
+        values: &[T],
+        skip_sparse: bool,
+        mut store: impl FnMut(usize, usize, usize, T),
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        let svec_n = self.svec_len();
+        let width = self.dense_indices.len();
+        let n = self.Ginv.nrows();
+        // Materialize constant `A_blk` (`svec_n × width`) once per A update.
+        if !self.mpfr_a_ready || self.mpfr_a_blk.len() != svec_n * width {
+            self.mpfr_a_blk.resize(svec_n * width, T::zero());
+            self.mpfr_a_blk.fill(T::zero());
+            for (d, &ci) in self.dense_indices.iter().enumerate() {
+                let col = &mut self.mpfr_a_blk[d * svec_n..(d + 1) * svec_n];
+                for e in &self.columns[ci].entries {
+                    col[triangular_number(e.j) + e.i] = values[e.position];
+                }
+            }
+            self.mpfr_a_cache = ResidueCache::default();
+            self.mpfr_a_ready = true;
+        }
+        // Transform each unique dense column into `mpfr_v_blk[:, d] = svec(Ginv·A_d·Ginv)`.
+        let timer = crate::receipt::start();
+        let mut v_blk = std::mem::take(&mut self.mpfr_v_blk);
+        v_blk.resize(svec_n * width, T::zero());
+        let ways = pool
+            .map_or(1, |p| p.current_num_threads())
+            .checked_div(width.max(1))
+            .unwrap_or(1)
+            .max(1);
+        let transform_col = |(d, dst): (usize, &mut [T])| {
+            let b = self.dense_indices[d];
+            with_block_work(n, |w: &mut BlockWork<T>| {
+                if w.slots.is_empty() {
+                    w.slots.push(ColumnWork::new(0));
+                }
+                self.column_vector(values, b, w, 0, ways);
+                let c = &mut w.slots[0];
+                if c.lazy {
+                    // Force every entry of the upper triangle so `V_blk` is complete.
+                    let inv_sqrt2 = T::FRAC_1_SQRT_2();
+                    let mut p = 0usize;
+                    for j in 0..n {
+                        for i in 0..=j {
+                            let m = T::dot_fma(c.support.iter().map(|&q| {
+                                (&c.product.data()[i + q * n], &self.Ginv.data()[q + j * n])
+                            }));
+                            dst[p] = if i == j { m } else { (m + m) * inv_sqrt2 };
+                            p += 1;
+                        }
+                    }
+                } else {
+                    dst.copy_from_slice(&c.vector[..svec_n]);
+                }
+            });
+        };
+        match pool.filter(|p| p.current_num_threads() > 1 && width > 1) {
+            Some(pool) => pool.install(|| {
+                v_blk
+                    .par_chunks_exact_mut(svec_n)
+                    .enumerate()
+                    .for_each(transform_col);
+            }),
+            None => v_blk
+                .chunks_exact_mut(svec_n)
+                .enumerate()
+                .for_each(transform_col),
+        }
+        crate::receipt::finish("schur.mpfr_transform", timer);
+
+        // Compute `upper(Vᵀ · A_blk)` in one exact RNS-BLAS product (caching `A_blk`).
+        let timer = crate::receipt::start();
+        let mut gram = std::mem::take(&mut self.mpfr_gram);
+        gram.resize(width * width, T::zero());
+        let ok = T::xgemm_upper_exact(
+            b'T',
+            b'N',
+            width,
+            width,
+            svec_n,
+            &v_blk,
+            svec_n,
+            &self.mpfr_a_blk,
+            svec_n,
+            &mut gram,
+            pool,
+            Some(&mut self.mpfr_a_cache),
+        );
+        if !ok {
+            // Exact fallback (e.g. extreme exponent spread > MAX_SPREAD).
+            let a_blk = &self.mpfr_a_blk;
+            let fill_col = |(j, col): (usize, &mut [T])| {
+                let aj = &a_blk[j * svec_n..(j + 1) * svec_n];
+                for i in 0..=j {
+                    col[i] = T::dot_slices(&v_blk[i * svec_n..(i + 1) * svec_n], aj);
+                }
+            };
+            match pool.filter(|p| p.current_num_threads() > 1) {
+                Some(pool) => pool.install(|| {
+                    gram.par_chunks_exact_mut(width)
+                        .enumerate()
+                        .for_each(fill_col);
+                }),
+                None => gram.chunks_exact_mut(width).enumerate().for_each(fill_col),
+            }
+        }
+        crate::receipt::finish("schur.mpfr_gemm", timer);
+
+        // Publish all pairs (dense-dense from `gram`, sparse-dense via exact dot,
+        // sparse-sparse via `sparse_schur_value`).
+        let columns = &self.columns;
+        let dmap = &self.dense_column_map;
+        for (b, right) in columns.iter().enumerate() {
+            if right.sparse {
+                if !skip_sparse {
+                    for (a, left) in columns[..=b].iter().enumerate() {
+                        let v = sparse_schur_value(left, right, &self.Ginv, values, self.sqrt2);
+                        store(b, a, right.schur_position(left, a), v);
+                    }
+                }
+            } else {
+                let db = dmap[b];
+                let v_col = &v_blk[db * svec_n..(db + 1) * svec_n];
+                for (a, left) in columns[..=b].iter().enumerate() {
+                    let v =
+                        if left.sparse {
+                            T::dot_fma(left.entries.iter().map(|e| {
+                                (&values[e.position], &v_col[triangular_number(e.j) + e.i])
+                            }))
+                        } else {
+                            let da = dmap[a];
+                            let (lo, hi) = if da <= db { (da, db) } else { (db, da) };
+                            gram[lo + hi * width]
+                        };
+                    store(b, a, right.schur_position(left, a), v);
+                }
+            }
+        }
+        self.mpfr_v_blk = v_blk;
+        self.mpfr_gram = gram;
     }
 
     fn tile_pool<'a>(
@@ -1267,14 +1748,32 @@ impl<T: FloatT> PsdBlock<T> {
             }
         }
         let width = self.dense_indices.len();
-        // Rows retain only their used suffix in the dense-column axis. Exact
-        // column reuse can change the width after A updates, so rebuild offsets.
+        let svec_n = self.dense_row_first.len();
+        // Rows retain only their used suffix in the dense-column axis, EXCEPT
+        // for moderately dense binary64 blocks eligible for the BLAS-3 `dgemm`
+        // fast path in `accumulate_tile` (which requires a contiguous `width × svec_n` slab).
+        let dense_entries: usize = self
+            .dense_indices
+            .iter()
+            .map(|&ci| self.columns[ci].entries.len())
+            .sum();
+        let keep_full_f64_slab = T::precision_bits() <= 53
+            && svec_n >= 64
+            && width >= 8
+            && svec_n.saturating_mul(width) <= 8 * 1024 * 1024
+            && dense_entries.saturating_mul(20) >= width.saturating_mul(svec_n);
         self.dense_row_offsets.clear();
         self.dense_row_offsets.push(0);
-        for (pos, &first) in self.dense_row_first.iter().enumerate() {
-            let start = self.dense_indices.partition_point(|&ci| ci < first);
-            self.dense_row_offsets
-                .push(self.dense_row_offsets[pos] + width - start);
+        if keep_full_f64_slab {
+            for pos in 0..svec_n {
+                self.dense_row_offsets.push((pos + 1) * width);
+            }
+        } else {
+            for (pos, &first) in self.dense_row_first.iter().enumerate() {
+                let start = self.dense_indices.partition_point(|&ci| ci < first);
+                self.dense_row_offsets
+                    .push(self.dense_row_offsets[pos] + width - start);
+            }
         }
         if crate::receipt::profile_requested() {
             let entries: usize = self.columns.iter().map(|c| c.entries.len()).sum();
@@ -1287,6 +1786,7 @@ impl<T: FloatT> PsdBlock<T> {
                 self.columns.iter().filter(|c| c.sparse).count()
             );
         }
+        self.mpfr_a_ready = false;
         self.coefficient_plan_valid = true;
     }
 
@@ -1325,6 +1825,10 @@ impl<T: FloatT> PsdBlock<T> {
         self.prepare_coefficients(values);
         if self.use_batched_columns() {
             self.compute_schur_dense_batched(values, skip_sparse, &mut store, pool);
+            return;
+        }
+        if self.use_batched_mpfr() {
+            self.compute_schur_dense_mpfr(values, skip_sparse, store, pool);
             return;
         }
         let (n, columns) = (self.Ginv.nrows(), self.columns.len());
@@ -1471,28 +1975,38 @@ impl<T: FloatT> PsdBlock<T> {
                     && ways == 1
                     && has_two_index_cover(&self.columns[b], &self.axpy_plans[b], values)))
         {
-            panel.resize((n, r));
             rows.resize((r, r));
             rows.data_mut().fill(T::zero());
-            for (t, &q) in c.support.iter().enumerate() {
-                panel.data_mut()[t * n..(t + 1) * n]
-                    .copy_from_slice(&self.Ginv.data()[q * n..(q + 1) * n]);
+            c.support_pos.resize(n, 0);
+            if r == n {
+                for (t, &q) in c.support.iter().enumerate() {
+                    c.support_pos[q] = t as u32;
+                }
+            } else {
+                panel.resize((n, r));
+                for (t, &q) in c.support.iter().enumerate() {
+                    c.support_pos[q] = t as u32;
+                    panel.data_mut()[t * n..(t + 1) * n]
+                        .copy_from_slice(&self.Ginv.data()[q * n..(q + 1) * n]);
+                }
             }
             let column = &self.columns[b];
+            let inv_sqrt2 = T::FRAC_1_SQRT_2();
             for &(q, p, eidx) in &self.axpy_plans[b] {
                 let e = &column.entries[eidx as usize];
                 let v = if e.i == e.j {
                     values[e.position]
                 } else {
-                    values[e.position] * T::FRAC_1_SQRT_2()
+                    values[e.position] * inv_sqrt2
                 };
-                let tq = c.support.binary_search(&(q as usize)).unwrap();
-                let tp = c.support.binary_search(&(p as usize)).unwrap();
+                let tq = c.support_pos[q as usize] as usize;
+                let tp = c.support_pos[p as usize] as usize;
                 rows.data_mut()[tp + tq * r] = v;
             }
             let mut cache = (r == n).then(|| self.ginv_cache.clone());
+            let left: &Matrix<T> = if r == n { &self.Ginv } else { &*panel };
             if with_split_hint(ways, || {
-                congruence_exact_sym(mat3, &*panel, false, &*rows, None, cache.as_mut())
+                congruence_exact_sym(mat3, left, false, &*rows, None, cache.as_mut())
             }) {
                 mat_to_svec(&mut c.vector, &*mat3);
                 return;
@@ -1536,27 +2050,30 @@ impl<T: FloatT> PsdBlock<T> {
         if T::precision_bits() <= 64 {
             let mut v = T::zero();
             for e in &left.entries {
-                v = values[e.position].mul_add(c.vector[triangular_number(e.j) + e.i], v);
+                v = crate::algebra::fast_fma(
+                    values[e.position],
+                    c.vector[triangular_number(e.j) + e.i],
+                    v,
+                );
             }
             return v;
         }
-        for e in left.entries.iter().filter(|_| c.lazy) {
-            let p = triangular_number(e.j) + e.i;
-            if c.stamp[p] != c.generation {
-                // The upper entry and packing of `pooled_gemm_sym` and
-                // `mat_to_svec`.
-                c.stamp[p] = c.generation;
-                let m = T::dot_fma(c.support.iter().map(|&q| {
-                    (
-                        &c.product.data()[e.i + q * n],
-                        &self.Ginv.data()[q + e.j * n],
-                    )
-                }));
-                c.vector[p] = if e.i == e.j {
-                    m
-                } else {
-                    (m + m) * T::FRAC_1_SQRT_2()
-                };
+        if c.lazy {
+            let inv_sqrt2 = T::FRAC_1_SQRT_2();
+            for e in &left.entries {
+                let p = triangular_number(e.j) + e.i;
+                if c.stamp[p] != c.generation {
+                    // The upper entry and packing of `pooled_gemm_sym` and
+                    // `mat_to_svec`.
+                    c.stamp[p] = c.generation;
+                    let m = T::dot_fma(c.support.iter().map(|&q| {
+                        (
+                            &c.product.data()[e.i + q * n],
+                            &self.Ginv.data()[q + e.j * n],
+                        )
+                    }));
+                    c.vector[p] = if e.i == e.j { m } else { (m + m) * inv_sqrt2 };
+                }
             }
         }
         // One exact dot per entry, the left dots of `wide_dense_work`.
@@ -1624,6 +2141,16 @@ impl<T: FloatT> PsdBlock<T> {
             self.compute_schur_dense_dispatch(values, skip_sparse, &mut sink, pool);
             return;
         }
+        if self.use_batched_mpfr() {
+            let packed = PackedSchur::new(out);
+            self.compute_schur_dense_mpfr(
+                values,
+                skip_sparse,
+                |b, a, _, v| packed.write(b, a, v),
+                pool,
+            );
+            return;
+        }
         // Sampled and wide-precision blocks keep the closure path.
         let packed = PackedSchur::new(out);
         if let Some(pool) = self.tile_pool(pool, skip_sparse) {
@@ -1649,197 +2176,208 @@ impl<T: FloatT> PsdBlock<T> {
         sink: &mut SchurSink<'_, F, T>,
         pool: Option<&rayon::ThreadPool>,
     ) {
+        const MAX_SLAB_ELEMS: usize = 1 << 26;
         let svec_n = self.svec_len();
-        let width = self.dense_indices.len();
-        self.dense_vectors
-            .resize(self.dense_row_offsets[svec_n], T::zero());
-        const CHUNK: usize = 64;
-        let n = self.Ginv.nrows();
-        // Bound each Float64 congruence panel to about 2 MiB. Large PSD
-        // blocks otherwise turn a fixed 64-column tile into a cache spill.
-        let pool_threads = pool.map_or(1, |pool| pool.current_num_threads());
-        let max_panel = CHUNK.min((262144 / (n * n)).max(1));
-        // Dense-position windows are disjoint across chunks, so lanes can
-        // transform different chunks concurrently and publish without a merge
-        // or a lock. Each lane keeps its own panels and reuses them across the
-        // chunks it owns; the serial path is lane zero of the same code.
-        let chunk_width = if pool_threads > 1 {
-            // Split at least once per worker so no lane is idle; panels only
-            // shrink, so the cache bound above still holds.
-            max_panel.min(width.div_ceil(pool_threads)).max(1)
+        let total_width = self.dense_indices.len();
+        let single_slab = self.dense_row_offsets[svec_n] <= MAX_SLAB_ELEMS;
+        let slab_cap = if single_slab {
+            total_width
         } else {
-            max_panel
+            (MAX_SLAB_ELEMS / svec_n.max(1)).clamp(8, total_width)
         };
-        let chunk_count = width.div_ceil(chunk_width).max(1);
-        let lanes = pool_threads.min(chunk_count);
-        let transform_timer = crate::receipt::start();
-        // Larger left tiles amortize Schur-position walks and expose more
-        // exact aliases. Bound the accumulator to 4 MiB at Float64 (or one
-        // row for very wide blocks) rather than growing it with both axes.
-        let tile = 256.min((524288 / width).max(1));
-        let per_lane = chunk_count.div_ceil(lanes);
-        {
-            let ginv = &self.Ginv;
-            let columns = &self.columns;
-            let axpy_plans = &self.axpy_plans;
-            let coefficient_support = &self.coefficient_support;
-            let dense_row_offsets = &self.dense_row_offsets;
-            let dense_indices = &self.dense_indices;
-            let transform_lanes = &mut self.transform_lanes;
-            if transform_lanes.len() < lanes {
-                transform_lanes.resize_with(lanes, TransformPanels::default);
-            }
-            // Bind the wrapper by reference: a closure that reaches `dv.0`
-            // directly would capture the raw pointer, which is not `Sync`.
-            let dv = &DenseVectorsPtr(self.dense_vectors.as_mut_ptr());
-            let dense_len = self.dense_vectors.len();
-            // A rayon lane runs in a separate function body and cannot inherit
-            // the caller's CPU features. Detect once and call the explicit
-            // x86_64 wrapper so `mul_add` still selects hardware FMA there.
-            #[cfg(target_arch = "x86_64")]
-            let lanes_avx2 =
-                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-            // A lane's share of the chunks: one contiguous run, so its panels
-            // are reused by every chunk it owns.
-            let run_lane = |lane: usize, panels: &mut TransformPanels<T>| {
-                let first = lane * per_lane;
-                let last = ((lane + 1) * per_lane).min(chunk_count);
-                for c0 in first..last {
-                    let start = c0 * chunk_width;
-                    let end = (start + chunk_width).min(width);
-                    let chunk = &dense_indices[start..end];
-                    #[cfg(target_arch = "x86_64")]
-                    if lanes_avx2 {
-                        // SAFETY: both features were detected just above.
-                        unsafe {
-                            transform_chunk_avx2(
-                                ginv,
-                                columns,
-                                axpy_plans,
-                                coefficient_support,
-                                dense_row_offsets,
-                                values,
-                                dv.0,
-                                dense_len,
-                                width,
-                                chunk_width,
-                                c0,
-                                chunk,
-                                panels,
-                            )
-                        };
-                        continue;
-                    }
-                    transform_chunk(
-                        ginv,
-                        columns,
-                        axpy_plans,
-                        coefficient_support,
-                        dense_row_offsets,
-                        values,
-                        dv.0,
-                        dense_len,
-                        width,
-                        chunk_width,
-                        c0,
-                        chunk,
-                        panels,
-                    );
-                }
+        let mut slab_offsets_buf: Vec<usize> = Vec::new();
+        let mut s0 = 0usize;
+        while s0 < total_width {
+            let s1 = (s0 + slab_cap).min(total_width);
+            let width = s1 - s0;
+            let dense_row_offsets: &[usize] = if single_slab {
+                &self.dense_row_offsets
+            } else {
+                slab_offsets_buf.clear();
+                slab_offsets_buf.extend((0..=svec_n).map(|r| r * width));
+                &slab_offsets_buf
             };
-            match pool {
-                Some(pool) if lanes > 1 => {
-                    #[cfg(test)]
-                    PARALLEL_TRANSFORM_LANES.fetch_add(lanes, std::sync::atomic::Ordering::Relaxed);
-                    let run_lane = &run_lane;
-                    pool.install(|| {
-                        transform_lanes
-                            .par_iter_mut()
-                            .enumerate()
-                            .for_each(|(lane, panels)| run_lane(lane, panels));
-                    });
+            self.dense_vectors
+                .resize(dense_row_offsets[svec_n], T::zero());
+            const CHUNK: usize = 64;
+            let n = self.Ginv.nrows();
+            // Bound each Float64 congruence panel to about 2 MiB. Large PSD
+            // blocks otherwise turn a fixed 64-column tile into a cache spill.
+            let pool_threads = pool.map_or(1, |pool| pool.current_num_threads());
+            let max_panel = CHUNK.min((262144 / (n * n)).max(1));
+            let chunk_width = if pool_threads > 1 {
+                max_panel.min(width.div_ceil(pool_threads)).max(1)
+            } else {
+                max_panel
+            };
+            let chunk_count = width.div_ceil(chunk_width).max(1);
+            let lanes = pool_threads.min(chunk_count);
+            let transform_timer = crate::receipt::start();
+            let tile = 256.min((524288 / width).max(1));
+            let per_lane = chunk_count.div_ceil(lanes);
+            {
+                let ginv = &self.Ginv;
+                let columns = &self.columns;
+                let axpy_plans = &self.axpy_plans;
+                let coefficient_support = &self.coefficient_support;
+                let dense_indices = &self.dense_indices[s0..s1];
+                let transform_lanes = &mut self.transform_lanes;
+                if transform_lanes.len() < lanes {
+                    transform_lanes.resize_with(lanes, TransformPanels::default);
                 }
-                _ => {
-                    for (lane, panels) in transform_lanes.iter_mut().enumerate().take(lanes) {
-                        run_lane(lane, panels);
+                let dv = &DenseVectorsPtr(self.dense_vectors.as_mut_ptr());
+                let dense_len = self.dense_vectors.len();
+                #[cfg(target_arch = "x86_64")]
+                let lanes_avx2 =
+                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+                let run_lane = |lane: usize, panels: &mut TransformPanels<T>| {
+                    let first = lane * per_lane;
+                    let last = ((lane + 1) * per_lane).min(chunk_count);
+                    for c0 in first..last {
+                        let start = c0 * chunk_width;
+                        let end = (start + chunk_width).min(width);
+                        let chunk = &dense_indices[start..end];
+                        #[cfg(target_arch = "x86_64")]
+                        if lanes_avx2 {
+                            // SAFETY: both features were detected just above.
+                            unsafe {
+                                transform_chunk_avx2(
+                                    ginv,
+                                    columns,
+                                    axpy_plans,
+                                    coefficient_support,
+                                    dense_row_offsets,
+                                    values,
+                                    dv.0,
+                                    dense_len,
+                                    width,
+                                    chunk_width,
+                                    c0,
+                                    chunk,
+                                    panels,
+                                )
+                            };
+                            continue;
+                        }
+                        transform_chunk(
+                            ginv,
+                            columns,
+                            axpy_plans,
+                            coefficient_support,
+                            dense_row_offsets,
+                            values,
+                            dv.0,
+                            dense_len,
+                            width,
+                            chunk_width,
+                            c0,
+                            chunk,
+                            panels,
+                        );
+                    }
+                };
+                match pool {
+                    Some(pool) if lanes > 1 => {
+                        #[cfg(test)]
+                        PARALLEL_TRANSFORM_LANES
+                            .fetch_add(lanes, std::sync::atomic::Ordering::Relaxed);
+                        let run_lane = &run_lane;
+                        pool.install(|| {
+                            transform_lanes
+                                .par_iter_mut()
+                                .enumerate()
+                                .for_each(|(lane, panels)| run_lane(lane, panels));
+                        });
+                    }
+                    _ => {
+                        for (lane, panels) in transform_lanes.iter_mut().enumerate().take(lanes) {
+                            run_lane(lane, panels);
+                        }
                     }
                 }
             }
-        }
-        crate::receipt::finish("schur.transform", transform_timer);
-        let dot_timer = crate::receipt::start();
-        // Tile left columns so the store pass reads each column's
-        // schur_positions once per tile instead of once per (a, d) pair.
-        // Row t of the tile buffer accumulates left column a0 + t over the
-        // same entries in the same FMA order as the untiled loop.
-        let column_count = self.columns.len();
-        // SDPB-style within-block split: with few, large cones the block-level
-        // plan alone leaves most workers idle, so when the caller publishes
-        // into this block's packed buffer the dense tiles also run on the
-        // pool. Tiles write disjoint (b, a) pairs, so values are unchanged.
-        if let (Some(pool), SchurSink::Packed(packed)) = (pool, &*sink) {
-            if pool.current_num_threads() > 1 && column_count > tile {
-                dot_tiles_parallel(
+            crate::receipt::finish("schur.transform", transform_timer);
+            let dot_timer = crate::receipt::start();
+            let slab_indices = &self.dense_indices[s0..s1];
+            let column_count = slab_indices
+                .last()
+                .map_or(0, |&last| (last + 1).min(self.columns.len()));
+            let parallel_target = match &*sink {
+                SchurSink::Packed(packed) => Some((packed, false)),
+                SchurSink::Add(target) => Some((target, true)),
+                SchurSink::Mapped(_, _) => None,
+            };
+            if let (Some(pool), Some((target, add_global))) = (pool, parallel_target) {
+                if pool.current_num_threads() > 1
+                    && column_count >= 16
+                    && (column_count as u128) * (width as u128) >= 512
+                {
+                    dot_tiles_parallel(
+                        &self.columns,
+                        slab_indices,
+                        &self.dense_representatives,
+                        &self.dense_column_map,
+                        dense_row_offsets,
+                        &self.dense_vectors,
+                        values,
+                        s0,
+                        width,
+                        tile,
+                        target,
+                        add_global,
+                        pool,
+                    );
+                    crate::receipt::finish("schur.dot_scatter", dot_timer);
+                    s0 = s1;
+                    continue;
+                }
+            }
+            // No clearing: `accumulate_tile` initializes every live suffix.
+            // Parallel packed tiles use worker scratch instead of this buffer.
+            self.dense_acc.resize(tile * width, T::zero());
+            let mut a0 = 0;
+            while a0 < column_count {
+                let a1 = (a0 + tile).min(column_count);
+                let fma_timer = crate::receipt::start();
+                let exhausted = accumulate_tile(
+                    &mut self.dense_acc,
                     &self.columns,
-                    &self.dense_indices,
+                    slab_indices,
                     &self.dense_representatives,
-                    &self.dense_column_map,
-                    &self.dense_row_offsets,
+                    dense_row_offsets,
                     &self.dense_vectors,
                     values,
                     width,
-                    tile,
-                    packed,
-                    pool,
-                );
-                crate::receipt::finish("schur.dot_scatter", dot_timer);
-                self.publish_sparse(values, skip_sparse, sink);
-                return;
-            }
-        }
-        // No clearing: `accumulate_tile` initializes every live suffix.
-        // Parallel packed tiles use worker scratch instead of this buffer.
-        self.dense_acc.resize(tile * width, T::zero());
-        let mut a0 = 0;
-        while a0 < column_count {
-            let a1 = (a0 + tile).min(column_count);
-            let fma_timer = crate::receipt::start();
-            let exhausted = accumulate_tile(
-                &mut self.dense_acc,
-                &self.columns,
-                &self.dense_indices,
-                &self.dense_representatives,
-                &self.dense_row_offsets,
-                &self.dense_vectors,
-                values,
-                width,
-                a0,
-                a1,
-            );
-            crate::receipt::finish("schur.dot_fma", fma_timer);
-            let store_timer = crate::receipt::start();
-            {
-                let columns = &self.columns;
-                publish_tile(
-                    &self.dense_acc,
-                    columns,
-                    &self.dense_column_map,
-                    width,
                     a0,
                     a1,
-                    |b, a, _d, v| {
-                        let position = columns[b].schur_position(&columns[a], a);
-                        sink.write(b, a, position, v);
-                    },
                 );
+                crate::receipt::finish("schur.dot_fma", fma_timer);
+                let store_timer = crate::receipt::start();
+                {
+                    let columns = &self.columns;
+                    publish_tile(
+                        &self.dense_acc,
+                        columns,
+                        &self.dense_column_map,
+                        s0,
+                        width,
+                        a0,
+                        a1,
+                        |b, a, _d, v| {
+                            let position = columns[b].schur_position(&columns[a], a);
+                            sink.write(b, a, position, v);
+                        },
+                    );
+                }
+                crate::receipt::finish("schur.dot_store", store_timer);
+                if exhausted {
+                    break;
+                }
+                a0 = a1;
             }
-            crate::receipt::finish("schur.dot_store", store_timer);
-            if exhausted {
-                break;
-            }
-            a0 = a1;
+            crate::receipt::finish("schur.dot_scatter", dot_timer);
+            s0 = s1;
         }
-        crate::receipt::finish("schur.dot_scatter", dot_timer);
         self.publish_sparse(values, skip_sparse, sink);
     }
 

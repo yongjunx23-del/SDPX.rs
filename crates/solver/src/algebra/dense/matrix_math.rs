@@ -47,7 +47,7 @@ impl<T: FloatT> MatrixMath<T> for Matrix<T> {
     fn col_norms_sym_no_reset(&self, norms: &mut [T]) {
         for c in 0..self.ncols() {
             for r in 0..=c {
-                let tmp = self[(r, c)];
+                let tmp = T::abs(self[(r, c)]);
                 norms[r] = T::max(norms[r], tmp);
                 norms[c] = T::max(norms[c], tmp);
             }
@@ -171,9 +171,16 @@ where
         dst[col] = src[col];
         idx += col + 1;
     }
+    mirror_upper_to_lower(a, n);
+}
+
+/// Mirror the strict upper triangle (`i < j`) of an `n × n` column-major
+/// matrix into its strict lower triangle using cache-friendly square tiles.
+#[inline]
+pub(crate) fn mirror_upper_to_lower<T: Copy>(data: &mut [T], n: usize) {
     for_upper_tiles(n, |rows, j| {
         for i in rows {
-            a[j + i * n] = a[i + j * n];
+            data[j + i * n] = data[i + j * n];
         }
     });
 }
@@ -294,11 +301,7 @@ pub(crate) fn congruence_exact_sym<T: FloatT>(
     ) {
         return false;
     }
-    for j in 0..m {
-        for i in j + 1..m {
-            c[(i, j)] = c[(j, i)];
-        }
-    }
+    mirror_upper_to_lower(c.data_mut(), m);
     true
 }
 
@@ -327,6 +330,21 @@ where
     MATA: DenseMatrix<T>,
     MATB: DenseMatrix<T>,
 {
+    gemm_sym_upper_pool(c, a, b, None)
+}
+
+/// [`gemm_sym_upper`] with optional thread-pool parallelism across disjoint
+/// upper-triangle column panels. Both serial and pooled paths execute the
+/// exact same panel boundaries, preserving bitwise invariance.
+pub(crate) fn gemm_sym_upper_pool<T: FloatT, MATA, MATB>(
+    c: &mut Matrix<T>,
+    a: &MATA,
+    b: &MATB,
+    pool: Option<&rayon::ThreadPool>,
+) where
+    MATA: DenseMatrix<T>,
+    MATB: DenseMatrix<T>,
+{
     let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
     debug_assert!(m == n && T::precision_bits() <= 64);
     if n == 0 {
@@ -338,24 +356,22 @@ where
     let lda = if a.shape() == MatrixShape::N { m } else { k };
     let ldb = if b.shape() == MatrixShape::N { k } else { n };
     let (adata, bdata) = (a.data(), b.data());
-    // The last panel takes the remainder: a narrow call (one column on
-    // arch0's n = 161) runs another BLAS kernel and rounds differently.
-    const PANEL: usize = 32;
+    let b_no_trans = b.shape() == MatrixShape::N;
+    // Fixed panel width independent of thread count so serial and parallel
+    // runs compute identical column panels.
+    let panel: usize = if n >= 512 { 64 } else { 32 };
     let cdata = c.data_mut();
-    let panels = (n / PANEL).max(1);
-    for p in 0..panels {
-        let j0 = p * PANEL;
-        let j1 = if p + 1 == panels { n } else { j0 + PANEL };
-        let b0 = if b.shape() == MatrixShape::N {
-            j0 * ldb
-        } else {
-            j0
-        };
+    let panels = n.div_ceil(panel);
+    let run_panel = |(p, c_slab): (usize, &mut [T])| {
+        let j0 = p * panel;
+        let nb = c_slab.len() / m;
+        let j1 = j0 + nb;
+        let b0 = if b_no_trans { j0 * ldb } else { j0 };
         T::xgemm(
             ta,
             tb,
             i32::try_from(j1).unwrap(),
-            i32::try_from(j1 - j0).unwrap(),
+            i32::try_from(nb).unwrap(),
             i32::try_from(k).unwrap(),
             T::one(),
             adata,
@@ -363,9 +379,20 @@ where
             &bdata[b0..],
             i32::try_from(ldb).unwrap(),
             T::zero(),
-            &mut cdata[j0 * m..],
+            c_slab,
             i32::try_from(m).unwrap(),
         );
+    };
+    if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && n >= 96 && panels > 1) {
+        pool.install(|| {
+            cdata
+                .par_chunks_mut(panel * m)
+                .enumerate()
+                .with_max_len(1)
+                .for_each(run_panel);
+        });
+    } else {
+        cdata.chunks_mut(panel * m).enumerate().for_each(run_panel);
     }
 }
 
@@ -390,13 +417,8 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
     if T::precision_bits() <= 64 {
         // Primitive floats: mirror the upper triangle so the result is
         // exactly symmetric.
-        gemm_sym_upper(c, a, b);
-        let cdata = c.data_mut();
-        for_upper_tiles(n, |rows, j| {
-            for i in rows {
-                cdata[j + i * n] = cdata[i + j * n];
-            }
-        });
+        gemm_sym_upper_pool(c, a, b, gemm.map(|(p, _)| p));
+        mirror_upper_to_lower(c.data_mut(), n);
         return;
     }
     // Exact residue-BLAS product: same correctly rounded values as the
@@ -415,11 +437,7 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
         gemm.map(|(p, _)| p),
         cache_b,
     ) {
-        for j in 0..n {
-            for i in j + 1..n {
-                c[(i, j)] = c[(j, i)];
-            }
-        }
+        mirror_upper_to_lower(c.data_mut(), n);
         return;
     }
     let ae =
@@ -476,11 +494,7 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
             column(j, &mut c.data_mut()[j * m..(j + 1) * m]);
         }
     }
-    for j in 0..n {
-        for i in j + 1..n {
-            c[(i, j)] = c[(j, i)];
-        }
-    }
+    mirror_upper_to_lower(c.data_mut(), n);
 }
 
 #[test]

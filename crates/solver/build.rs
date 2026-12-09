@@ -5,7 +5,7 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=SDPX_BLAS_LINK");
     println!("cargo:rerun-if-env-changed=OPENBLAS_LIB_DIR");
-    let provider = ["ACCELERATE", "NETLIB", "OPENBLAS", "MKL"]
+    let provider = ["ACCELERATE", "OPENBLAS"]
         .iter()
         .any(|p| std::env::var_os(format!("CARGO_FEATURE_SDP_{p}")).is_some());
     if provider || std::env::var("SDPX_BLAS_LINK").is_ok_and(|v| v == "none") {

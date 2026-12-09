@@ -1,29 +1,22 @@
-//! SDPX solver: one generic HSD predictor/corrector loop (`core`) with the
-//! standard-format implementation (`default`), sampled operators, and the
-//! owner-partitioned MPI implementation (`distributed`).
+//! SDPX solver: unified single-node/MPI HSD predictor/corrector solver and sampled operators.
 
 pub(crate) mod cones;
 pub(crate) mod core;
-#[cfg(feature = "serde")]
-pub use cones::primal_probe;
 pub mod default;
-pub(crate) mod distributed;
+#[cfg(not(test))]
+mod frontend;
 pub(crate) mod kkt;
 pub mod sampled;
 
-pub(crate) mod chordal;
-
 pub use crate::solver::cones::{SupportedConeT, SupportedConeT::*};
-pub use crate::solver::core::traits;
-pub use crate::solver::core::CoreKeepers;
 pub use crate::solver::core::CoreSettings;
 #[cfg(feature = "serde")]
 pub use crate::solver::core::SolverJSONReadWrite;
 pub use crate::solver::core::{IPSolver, SolverStatus};
+#[cfg(not(test))]
+#[doc(hidden)]
+pub use crate::solver::frontend::PrecompiledSolver;
 pub use crate::solver::kkt::LinearSolverInfo;
 
 pub use crate::solver::default::*;
-pub use crate::solver::distributed::{
-    CostComponent, CostHistory, CostHistoryOptions, CostOwnerSample, PartitionedSolver,
-};
 pub use crate::solver::sampled::*;

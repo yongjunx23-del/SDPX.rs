@@ -1,6 +1,5 @@
 use super::*;
 use crate::algebra::*;
-use itertools::izip;
 use std::iter::zip;
 
 // -------------------------------------
@@ -423,7 +422,7 @@ where
         let (gp, gr) = g.split_at_mut(dim1);
         let norm_r = r.norm();
 
-        if norm_r > T::epsilon() {
+        if norm_r > T::epsilon() * phi.sqrt() {
             let g1 = _newton_raphson_genpowcone(norm_r, p, phi, &self.α, data.ψ);
 
             gr.scalarop_from(|r| (g1 / norm_r) * r, r);
@@ -460,13 +459,17 @@ where
         + (ψ * norm_r + ((phi / norm_r / norm_r + ψ * ψ - T::one()) * phi).sqrt())
             / (phi - norm_r * norm_r);
 
+    // Precompute loop-invariant log term -Σ 2 αᵢ ln(pᵢ) once outside Newton iterations
+    let log_p_const = zip(α, p).fold(T::zero(), |acc, (&αi, &pi)| acc - two * αi * pi.logsafe());
+    let two_inv_norm_r = two / norm_r;
+
     // function for f(x) = 0
     let f0 = {
         |x: T| -> T {
-            let finit = -(two * x / norm_r + x * x).logsafe();
+            let finit = log_p_const - (x * (two_inv_norm_r + x)).logsafe();
 
-            zip(α, p).fold(finit, |f, (&αi, &pi)| {
-                f + two * αi * ((x * norm_r + (T::one() + αi) / αi).logsafe() - pi.logsafe())
+            α.iter().fold(finit, |f, &αi| {
+                f + two * αi * (x * norm_r + (T::one() + αi) / αi).logsafe()
             })
         }
     };
@@ -474,10 +477,10 @@ where
     // first derivative
     let f1 = {
         |x: T| -> T {
-            let finit = -(two * x + two / norm_r) / (x * x + two * x / norm_r);
+            let finit = -(two * x + two_inv_norm_r) / (x * (x + two_inv_norm_r));
 
             α.iter().fold(finit, |f, &αi| {
-                f + two * (αi) * norm_r / (norm_r * x + (T::one() + αi) / αi)
+                f + two * αi * norm_r / (norm_r * x + (T::one() + αi) / αi)
             })
         }
     };

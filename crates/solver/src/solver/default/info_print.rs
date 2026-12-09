@@ -1,5 +1,3 @@
-use crate::solver::chordal::ChordalInfo;
-
 use crate::io::{ConfigurablePrintTarget, PrintTarget};
 use crate::{
     algebra::*,
@@ -8,10 +6,7 @@ use crate::{
 use std::io::Write;
 
 use super::*;
-use crate::solver::{
-    cones::{CompositeCone, Cone},
-    core::traits::InfoPrint,
-};
+use crate::solver::cones::{CompositeCone, Cone};
 use std::time::Duration;
 
 impl<T> ConfigurablePrintTarget for DefaultInfo<T> {
@@ -45,15 +40,11 @@ macro_rules! expformat {
     };
 }
 
-impl<T> InfoPrint<T> for DefaultInfo<T>
+impl<T> DefaultInfo<T>
 where
     T: FloatT,
 {
-    type D = DefaultProblemData<T>;
-    type C = CompositeCone<T>;
-    type SE = DefaultSettings<T>;
-
-    fn print_configuration(
+    pub(crate) fn print_configuration(
         &mut self,
         settings: &DefaultSettings<T>,
         data: &DefaultProblemData<T>,
@@ -84,10 +75,6 @@ where
             writeln!(out)?;
         }
 
-        if let Some(ref chordal_info) = data.chordal_info {
-            print_chordal_decomposition(out, chordal_info, settings)?;
-        }
-
         writeln!(out, "\nproblem:")?;
         writeln!(out, "  variables     = {}", data.n)?;
         writeln!(out, "  constraints   = {}", data.m)?;
@@ -113,7 +100,10 @@ where
         std::io::Result::Ok(())
     }
 
-    fn print_status_header(&mut self, settings: &DefaultSettings<T>) -> std::io::Result<()> {
+    pub(crate) fn print_status_header(
+        &mut self,
+        settings: &DefaultSettings<T>,
+    ) -> std::io::Result<()> {
         if !settings.verbose {
             return std::io::Result::Ok(());
         }
@@ -138,7 +128,7 @@ where
         std::io::Result::Ok(())
     }
 
-    fn print_status(&mut self, settings: &DefaultSettings<T>) -> std::io::Result<()> {
+    pub(crate) fn print_status(&mut self, settings: &DefaultSettings<T>) -> std::io::Result<()> {
         if !settings.verbose {
             return std::io::Result::Ok(());
         }
@@ -166,7 +156,7 @@ where
         std::io::Result::Ok(())
     }
 
-    fn print_footer(&mut self, settings: &DefaultSettings<T>) -> std::io::Result<()> {
+    pub(crate) fn print_footer(&mut self, settings: &DefaultSettings<T>) -> std::io::Result<()> {
         if !settings.verbose {
             return std::io::Result::Ok(());
         }
@@ -188,7 +178,7 @@ where
         std::io::Result::Ok(())
     }
 
-    fn print_target(&mut self) -> &mut dyn std::io::Write {
+    pub(crate) fn print_target(&mut self) -> &mut dyn std::io::Write {
         &mut self.stream
     }
 }
@@ -305,52 +295,6 @@ fn print_nthreads(out: &mut PrintTarget, nthreads: usize) -> std::io::Result<()>
         1 => write!(out, "(1 thread)"),
         _ => write!(out, "({nthreads} threads)"),
     }
-}
-
-fn print_chordal_decomposition<T: FloatT>(
-    out: &mut PrintTarget,
-    chordal_info: &ChordalInfo<T>,
-    settings: &DefaultSettings<T>,
-) -> std::io::Result<()> {
-    writeln!(out, "\nchordal decomposition:")?;
-    writeln!(
-        out,
-        "  compact format = {}, dual completion = {}",
-        _bool_on_off(settings.chordal_decomposition_compact),
-        _bool_on_off(settings.chordal_decomposition_complete_dual)
-    )?;
-
-    writeln!(
-        out,
-        "  merge method = {}",
-        settings.chordal_decomposition_merge_method
-    )?;
-
-    writeln!(
-        out,
-        "  PSD cones initial             = {}",
-        chordal_info.init_psd_cone_count()
-    )?;
-
-    writeln!(
-        out,
-        "  PSD cones decomposable        = {}",
-        chordal_info.decomposable_cone_count()
-    )?;
-
-    writeln!(
-        out,
-        "  PSD cones after decomposition = {}",
-        chordal_info.premerge_psd_cone_count()
-    )?;
-
-    writeln!(
-        out,
-        "  PSD cones after merges        = {}",
-        chordal_info.final_psd_cone_count()
-    )?;
-
-    std::io::Result::Ok(())
 }
 
 fn _get_precision_string<T: FloatT>() -> String {

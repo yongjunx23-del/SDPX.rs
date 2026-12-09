@@ -473,62 +473,6 @@ fn primitive_offdiagonal_half_and_scaling() {
     }
 }
 
-fn sampled_adjoint_abs_matches_materialized<T: FloatT>() {
-    // The materialized view is used only as an independent small oracle here;
-    // production accuracy work walks the factors directly. The two basis
-    // columns cancel in the signed adjoint while their individual terms stay
-    // nonzero, which is the failure mode this denominator must expose.
-    let block = SampledBlock {
-        row_start: 0,
-        column_start: 0,
-        dim: 1,
-        basis_rows: 2,
-        basis_cols: 2,
-        basis: vec![c::<T>(1), c(1), c(1), c(-1)],
-        weights: vec![c(1), c(1)],
-    };
-    let op = SampledOperator::new(
-        CscMatrix::zeros((block.row_count(), block.column_count())),
-        vec![block],
-    )
-    .unwrap();
-    let z = vec![c::<T>(1), T::zero(), c(-1)];
-    let mut got = vec![T::zero(); op.dims().1];
-    let mut work = SampledWorkspace::new(&op);
-    op.add_adjoint_abs(&mut got, &z, &mut work, None);
-
-    let mut signed = vec![T::zero(); op.dims().1];
-    op.apply_transpose(&mut signed, &z, T::one(), T::zero(), &mut work);
-    assert!(signed.iter().all(|&v| v == T::zero()));
-    assert!(got.iter().all(|&v| v > T::one()));
-
-    let materialized = op.materialize();
-    let mut expected = vec![T::zero(); op.dims().1];
-    for col in 0..materialized.n {
-        for idx in materialized.colptr[col]..materialized.colptr[col + 1] {
-            expected[col] += T::abs(materialized.nzval[idx] * z[materialized.rowval[idx]]);
-        }
-    }
-    for (&actual, &want) in got.iter().zip(&expected) {
-        close(actual, want);
-    }
-}
-
-#[test]
-fn sampled_adjoint_abs_f64() {
-    sampled_adjoint_abs_matches_materialized::<f64>();
-}
-
-#[test]
-fn sampled_adjoint_abs_256() {
-    sampled_adjoint_abs_matches_materialized::<Bits256>();
-}
-
-#[test]
-fn sampled_adjoint_abs_512() {
-    sampled_adjoint_abs_matches_materialized::<Bits512>();
-}
-
 fn block_forward_abs_matches_materialized<T: FloatT>() {
     // Off-diagonal block rows, off-diagonal basis products and terms that
     // cancel in the signed product (rows 0 and 2 of A·x are zero) all count.

@@ -2,13 +2,13 @@
 
 use crate::algebra::*;
 
-impl<S, T> MultiplySYR2K<T> for DenseStorageMatrix<S, T>
+impl<S, T> DenseStorageMatrix<S, T>
 where
     T: FloatT,
     S: AsMut<[T]> + AsRef<[T]>,
 {
     // implements self = C = α(A*B' + B*A') + βC
-    fn syr2k<S1, S2>(
+    pub(crate) fn syr2k<S1, S2>(
         &mut self,
         A: &DenseStorageMatrix<S1, T>,
         B: &DenseStorageMatrix<S2, T>,
@@ -70,5 +70,4 @@ macro_rules! generate_test_syr2k {
     };
 }
 
-generate_test_syr2k!(f32, test_syr2k_f32);
 generate_test_syr2k!(f64, test_syr2k_f64);

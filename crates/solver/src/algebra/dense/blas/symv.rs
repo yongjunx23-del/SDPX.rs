@@ -1,14 +1,13 @@
 #![allow(non_snake_case)]
 
-use crate::algebra::{DenseMatrix, FloatT, Matrix, MultiplySYMV, ShapedMatrix, Symmetric};
+use crate::algebra::{DenseMatrix, FloatT, Matrix, ShapedMatrix, Symmetric};
 
-impl<T> MultiplySYMV for Symmetric<'_, Matrix<T>>
+impl<T> Symmetric<'_, Matrix<T>>
 where
     T: FloatT,
 {
-    type T = T;
     // implements y = αA*x + βy
-    fn symv(&self, x: &[Self::T], y: &mut [Self::T], α: Self::T, β: Self::T) {
+    pub(crate) fn symv(&self, x: &[T], y: &mut [T], α: T, β: T) {
         let (m, n) = self.size();
         assert!(m == n);
 
@@ -54,5 +53,4 @@ macro_rules! generate_test_gsymv {
     };
 }
 
-generate_test_gsymv!(f32, test_gsymv_f32);
 generate_test_gsymv!(f64, test_gsymv_f64);

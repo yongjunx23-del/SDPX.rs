@@ -1,0 +1,2118 @@
+use super::*;
+
+use sdpx_arithmetic::inner_parallel::{tasks, tasks_if, weight};
+
+// Limb-product weight of one multiply-add at this precision.
+fn w<const N: usize>() -> u128 {
+    weight(<F<N> as Scalar>::precision_bits())
+}
+
+pub(super) fn num<const N: usize>(v: usize) -> F<N> {
+    <F<N> as num_traits::FromPrimitive>::from_usize(v).unwrap()
+}
+pub(super) fn hypot<const N: usize>(x: F<N>, y: F<N>) -> F<N> {
+    x.hypot(y)
+}
+pub(super) fn norm<const N: usize>(a: &[F<N>]) -> F<N> {
+    let s = F::dot_slices(a, a);
+    if s.is_finite() && (!s.is_zero() || a.iter().all(|x| x.is_zero())) {
+        s.sqrt()
+    } else {
+        crate::algebra::VectorMath::norm(a)
+    }
+}
+// Work is owned and retained by the decomposition engine, as in COSMO's
+// PsdBlasWorkspace lifecycle: query once, resize, then reuse across factors.
+pub(super) fn take_work<'a, const N: usize>(
+    work: &mut &'a mut [F<N>],
+    len: usize,
+) -> &'a mut [F<N>] {
+    let (head, tail) = std::mem::take(work).split_at_mut(len);
+    *work = tail;
+    head
+}
+pub(super) fn identity<const N: usize>(v: &mut [F<N>], n: usize) {
+    v.fill(F::zero());
+    for i in 0..n {
+        v[i + i * n] = F::one();
+    }
+}
+// Bidiagonal reduction, Demmel--Kahan iteration, shifted QR, and reflector
+// reconstruction adapted from GenericLinearAlgebra.jl v0.4.0 src/svd.jl and
+// SDPX.jl/src/core/utils/bigfloat_svd.jl (the latter maps v0.4.1 upstream).
+//
+// The MIT License (MIT)
+// Copyright (c) 2014-2018 Andreas Noack
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// Real Givens: [c s; -s c] [x;y] = [r;0]. Stable hypot avoids squares of
+// unscaled entries; all signs, norms, and divisions use the declared precision.
+pub(super) fn givens<const N: usize>(x: F<N>, y: F<N>) -> (F<N>, F<N>, F<N>) {
+    let r = hypot(x, y);
+    if r == F::zero() {
+        (F::one(), F::zero(), r)
+    } else {
+        (x / r, y / r, r)
+    }
+}
+/// A Givens rotation of columns `p, p+1`; the owning log identifies U or V.
+/// `replay_rotations` rewrites `c, s` into its fast-update multipliers.
+#[derive(Clone, Copy)]
+pub(super) struct Rotation<const N: usize> {
+    p: usize,
+    c: F<N>,
+    s: F<N>,
+    swap: bool,
+}
+
+// Keep only the requested factors. NT scaling requests V alone; QR still
+// computes both rotation sequences but need not store the unused U sequence.
+#[derive(Default)]
+pub(super) struct RotationLog<const N: usize> {
+    u: Vec<Rotation<N>>,
+    v: Vec<Rotation<N>>,
+    keep_u: bool,
+    keep_v: bool,
+}
+impl<const N: usize> RotationLog<N> {
+    fn push(&mut self, v: bool, p: usize, c: F<N>, s: F<N>) {
+        let r = Rotation {
+            p,
+            c,
+            s,
+            swap: false,
+        };
+        if v && self.keep_v {
+            self.v.push(r);
+        } else if !v && self.keep_u {
+            self.u.push(r);
+        }
+    }
+}
+
+/// Apply the logged rotations of one factor (`cols` columns of `rows`
+/// entries, column-major) in log order as fast (square-root-free) Givens
+/// updates. The factor is kept as `Â·diag(scale)`: a rotation of columns
+/// `p, p+1` rescales them and leaves `Â` two correctly rounded multiply-adds
+/// per row (type 1, `|c| >= |s|`: `x + αy, y + βx`; type 2: `αx + y,
+/// x + βy`), instead of two `c·x + s·y` pairs of products. Relative to the
+/// true columns each update's rounding error is the plain rotation's;
+/// `scale` stays within `[2^-k/2, 1]` after `k` rotations (MPFR exponents),
+/// and is folded back once at the end. Rows are independent and see the
+/// rotations in order, so row splits are bitwise neutral. The factor is
+/// processed as row-major rows, split across the ambient pool when inner
+/// parallelism is active.
+fn replay_rotations<const N: usize>(
+    log: &mut [Rotation<N>],
+    a: &mut [F<N>],
+    rows: usize,
+    cols: usize,
+    t: &mut [F<N>],
+    scale: &mut [F<N>],
+) {
+    if a.is_empty() || log.is_empty() {
+        return;
+    }
+    debug_assert_eq!(t.len(), rows * cols);
+    let scale = &mut scale[..cols];
+    scale.fill(F::one());
+    for r in log.iter_mut() {
+        let (p, q) = (r.p, r.p + 1);
+        let (dp, dq) = (scale[p], scale[q]);
+        r.swap = r.c.abs() < r.s.abs();
+        let (alpha, beta) = if r.swap {
+            let ratio = r.c / r.s;
+            scale[p] = r.s * dq;
+            scale[q] = -(r.s * dp);
+            (ratio * (dp / dq), -(ratio * (dq / dp)))
+        } else {
+            let ratio = r.s / r.c;
+            scale[p] = r.c * dp;
+            scale[q] = r.c * dq;
+            (ratio * (dq / dp), -(ratio * (dp / dq)))
+        };
+        r.c = alpha;
+        r.s = beta;
+    }
+    for j in 0..cols {
+        for i in 0..rows {
+            t[j + i * cols] = a[i + j * rows];
+        }
+    }
+    // Small row tiles reuse coefficients without changing any row's update
+    // order.
+    let tile = 4 * cols;
+    let log = &*log;
+    let apply = |rows: &mut [F<N>]| {
+        for rows in rows.chunks_mut(tile) {
+            for r in log {
+                for row in rows.chunks_exact_mut(cols) {
+                    let (x, y) = (row[r.p], row[r.p + 1]);
+                    if r.swap {
+                        row[r.p] = r.c.mul_add(x, y);
+                        row[r.p + 1] = r.s.mul_add(y, x);
+                    } else {
+                        row[r.p] = r.c.mul_add(y, x);
+                        row[r.p + 1] = r.s.mul_add(x, y);
+                    }
+                }
+            }
+        }
+    };
+    // Rows are independent (each sees the whole rotation sequence in order),
+    // so splitting them is bitwise neutral. On a pool worker, offer the rows
+    // even without granted ways: rayon splits only when idle threads steal,
+    // letting them finish the last, largest cones of a scaling phase.
+    // Tasks carry at least one grain of work (an update is two multiply-adds
+    // per row), so small blocks stay serial.
+    // Scaling-phase workers without a cone help through the board, one row
+    // tile per item, preferring the cone with the most rows left.
+    let offer =
+        sdpx_arithmetic::inner_parallel::active() || rayon::current_thread_index().is_some();
+    let work = (rows * log.len() * 2) as u128 * w::<N>();
+    let parts = tasks_if(offer, work, rows);
+    if parts > 1 && sdpx_arithmetic::inner_parallel::board::offered() {
+        struct Rows<T>(*mut T);
+        // SAFETY: items write disjoint row tiles of `t`.
+        unsafe impl<T> Sync for Rows<T> {}
+        let base = Rows(t.as_mut_ptr());
+        let len = t.len();
+        let tiles = len.div_ceil(tile);
+        sdpx_arithmetic::inner_parallel::board::run(tiles, &|i| {
+            let start = i * tile;
+            let end = (start + tile).min(len);
+            let base = &base;
+            // SAFETY: tile `i` is `[start, end)`, owned by item `i` alone.
+            apply(unsafe { std::slice::from_raw_parts_mut(base.0.add(start), end - start) });
+        });
+    } else if parts > 1 {
+        t.par_chunks_mut(rows.div_ceil(parts) * cols).for_each(apply);
+    } else {
+        apply(t);
+    }
+    for j in 0..cols {
+        for i in 0..rows {
+            a[i + j * rows] = t[j + i * cols] * scale[j];
+        }
+    }
+}
+
+// Construct H=I-tau*v*v', with v[0]=1 and H*x=beta*e_1.
+pub(super) fn reflector<const N: usize>(x: &mut [F<N>]) -> (F<N>, F<N>) {
+    let magnitude = norm(x);
+    if magnitude == F::zero() {
+        return (F::zero(), F::zero());
+    }
+    let beta = if x[0] >= F::zero() {
+        -magnitude
+    } else {
+        magnitude
+    };
+    let denominator = x[0] - beta;
+    let tau = (beta - x[0]) / beta;
+    for value in &mut x[1..] {
+        *value /= denominator;
+    }
+    x[0] = F::one();
+    (beta, tau)
+}
+pub(super) fn reduce_bidiagonal<const N: usize>(
+    a: &mut [F<N>],
+    m: usize,
+    n: usize,
+    d: &mut [F<N>],
+    e: &mut [F<N>],
+    left: &mut [F<N>],
+    right: &mut [F<N>],
+    scratch: &mut [F<N>],
+) {
+    for k in 0..n {
+        let x = &mut scratch[..m - k];
+        x.copy_from_slice(&a[k + k * m..(k + 1) * m]);
+        let (beta, tau) = reflector(x);
+        d[k] = beta;
+        left[k] = tau;
+        // Column updates are independent; under a solver pool they fill the
+        // block-level tail. Order within each column is unchanged.
+        let cols = n - k - 1;
+        let parts = tasks((2 * cols * (m - k)) as u128 * w::<N>(), cols);
+        if parts > 1 {
+            let x: &[F<N>] = x;
+            let min = cols.div_ceil(parts);
+            a[(k + 1) * m..n * m].par_chunks_mut(m).with_min_len(min).for_each(|col| {
+                let mut dot = F::dot_slices(x, &col[k..m]);
+                dot *= tau;
+                let ndot = -dot;
+                for i in k..m {
+                    col[i] = x[i - k].mul_add(ndot, col[i]);
+                }
+            });
+        } else {
+            for j in k + 1..n {
+                let mut dot = F::dot_slices(x, &a[k + j * m..m + j * m]);
+                dot *= tau;
+                let ndot = -dot;
+                for i in k..m {
+                    a[i + j * m] = x[i - k].mul_add(ndot, a[i + j * m]);
+                }
+            }
+        }
+        a[k + k * m] = beta;
+        for i in k + 1..m {
+            a[i + k * m] = x[i - k];
+        }
+        if k + 1 < n {
+            // Row dots need a second buffer; scratch is sized 2*m so x
+            // occupies the first half and the row-dot results the second.
+            let (xs, ndots) = scratch.split_at_mut(m);
+            let x = &mut xs[..n - k - 1];
+            for j in k + 1..n {
+                x[j - k - 1] = a[k + j * m];
+            }
+            let (beta, tau) = reflector(x);
+            e[k] = beta;
+            right[k] = tau;
+            let rows = m - k - 1;
+            let parts = tasks((2 * rows * (n - k - 1)) as u128 * w::<N>(), rows.min(n - k - 1));
+            if parts > 1 {
+                let x: &[F<N>] = x;
+                // Phase 1: per-row dots (shared reads) into ndots.
+                let a_ro: &[F<N>] = a;
+                ndots[..rows]
+                    .par_iter_mut()
+                    .with_min_len(rows.div_ceil(parts))
+                    .enumerate()
+                    .for_each(|(t, nd)| {
+                        let i = k + 1 + t;
+                        let mut dot =
+                            F::dot_fma((k + 1..n).map(|j| (&a_ro[i + j * m], &x[j - k - 1])));
+                        dot *= tau;
+                        *nd = -dot;
+                    });
+                // Phase 2: independent column updates.
+                a[(k + 1) * m..n * m]
+                    .par_chunks_mut(m)
+                    .with_min_len((n - k - 1).div_ceil(parts))
+                    .enumerate()
+                    .for_each(|(t, col)| {
+                        let xj = x[t];
+                        for i in k + 1..m {
+                            col[i] = xj.mul_add(ndots[i - k - 1], col[i]);
+                        }
+                    });
+            } else {
+                let ndots = &mut ndots[..rows];
+                for (t, ndot) in ndots.iter_mut().enumerate() {
+                    let i = k + 1 + t;
+                    *ndot = -tau * F::dot_fma((k + 1..n).map(|j| (&a[i + j * m], &x[j - k - 1])));
+                }
+                for j in k + 1..n {
+                    let xj = x[j - k - 1];
+                    let col = &mut a[j * m..(j + 1) * m];
+                    for (t, &ndot) in ndots.iter().enumerate() {
+                        let i = k + 1 + t;
+                        col[i] = xj.mul_add(ndot, col[i]);
+                    }
+                }
+            }
+            a[k + (k + 1) * m] = beta;
+            for j in k + 2..n {
+                a[k + j * m] = x[j - k - 1];
+            }
+        }
+    }
+}
+fn demmel_kahan<const N: usize>(
+    d: &mut [F<N>],
+    e: &mut [F<N>],
+    lo: usize,
+    hi: usize,
+    log: &mut RotationLog<N>,
+) {
+    let (mut c, mut oldc, mut olds) = (F::one(), F::one(), F::zero());
+    for i in lo..hi {
+        let (nc, s, r) = givens(d[i] * c, e[i]);
+        c = nc;
+        log.push(true, i, c, s);
+        if i > lo {
+            e[i - 1] = olds * r;
+        }
+        let (nc, ns, r) = givens(oldc * r, d[i + 1] * s);
+        oldc = nc;
+        olds = ns;
+        d[i] = r;
+        log.push(false, i, oldc, olds);
+    }
+    let h = d[hi] * c;
+    e[hi - 1] = h * olds;
+    d[hi] = h * oldc;
+}
+fn shifted_qr<const N: usize>(
+    d: &mut [F<N>],
+    e: &mut [F<N>],
+    lo: usize,
+    hi: usize,
+    shift: F<N>,
+    shift_ratio: F<N>,
+    log: &mut RotationLog<N>,
+) {
+    let (c, s, _) = givens(d[lo] - shift * shift_ratio, e[lo]);
+    log.push(true, lo, c, s);
+    let mut di = d[lo] * c + e[lo] * s;
+    let mut ei1 = -d[lo] * s + e[lo] * c;
+    let mut di1 = d[lo + 1] * c;
+    let mut bulge = d[lo + 1] * s;
+    for i in lo..hi - 1 {
+        let (c, s, _) = givens(di, bulge);
+        log.push(false, i, c, s);
+        d[i] = c * di + s * bulge;
+        let ei = c * ei1 + s * di1;
+        di1 = -s * ei1 + c * di1;
+        ei1 = e[i + 1] * c;
+        bulge = s * e[i + 1];
+        let (c, s, _) = givens(ei, bulge);
+        log.push(true, i + 1, c, s);
+        e[i] = ei * c + bulge * s;
+        di = di1 * c + ei1 * s;
+        ei1 = -di1 * s + ei1 * c;
+        bulge = d[i + 2] * s;
+        di1 = d[i + 2] * c;
+    }
+    let (c, s, _) = givens(di, bulge);
+    log.push(false, hi - 1, c, s);
+    d[hi - 1] = c * di + s * bulge;
+    e[hi - 1] = c * ei1 + s * di1;
+    d[hi] = -s * ei1 + c * di1;
+}
+// LAWN 3 Lemma 1 recurrences. Deflate off-diagonals relative to the estimated
+// smallest singular value, never by an absolute cutoff on diagonal values.
+pub(super) fn estimate_smallest<const N: usize>(
+    d: &[F<N>],
+    e: &mut [F<N>],
+    lo: usize,
+    hi: usize,
+    tol: F<N>,
+) -> F<N> {
+    let mut mu = d[lo].abs();
+    let mut b1 = mu;
+    for j in lo..hi {
+        let denominator = mu + e[j].abs();
+        mu = if denominator == F::zero() {
+            F::zero()
+        } else {
+            d[j + 1].abs() * (mu / denominator)
+        };
+        if e[j].abs() < tol * mu {
+            e[j] = F::zero();
+        }
+        if mu < b1 {
+            b1 = mu;
+        }
+    }
+    let mut lambda = d[hi].abs();
+    let mut binf = lambda;
+    for j in (lo..hi).rev() {
+        let denominator = lambda + e[j].abs();
+        lambda = if denominator == F::zero() {
+            F::zero()
+        } else {
+            d[j].abs() * (lambda / denominator)
+        };
+        if e[j].abs() < tol * lambda {
+            e[j] = F::zero();
+        }
+        if lambda < binf {
+            binf = lambda;
+        }
+    }
+    if binf < b1 {
+        binf
+    } else {
+        b1
+    }
+}
+// Smaller singular value of a 2x2 upper bidiagonal. Scaling and the product
+// formula avoid squaring a tiny singular value when constructing the shift.
+pub(super) fn small_shift<const N: usize>(d1: F<N>, d2: F<N>, e: F<N>) -> F<N> {
+    let mut h = d1.abs();
+    if d2.abs() > h {
+        h = d2.abs();
+    }
+    if e.abs() > h {
+        h = e.abs();
+    }
+    if h == F::zero() {
+        return h;
+    }
+    let a = d1 / h;
+    let b = d2 / h;
+    let c = e / h;
+    let aa = a * a;
+    let bb = b * b;
+    let cc = c * c;
+    let discriminant = hypot(
+        (a + b) * (a - b),
+        c * hypot(<F<N> as num_traits::FloatConst>::SQRT_2() * hypot(a, b), c),
+    );
+    let largest = ((aa + bb + cc + discriminant) / num::<N>(2)).sqrt();
+    if d1.abs() < d2.abs() {
+        (d1.abs() / largest) * (d2.abs() / h)
+    } else {
+        (d2.abs() / largest) * (d1.abs() / h)
+    }
+}
+fn bidiagonal_svd<const N: usize>(
+    d: &mut [F<N>],
+    e: &mut [F<N>],
+    n: usize,
+    log: &mut RotationLog<N>,
+) -> Result<(), i32> {
+    if n < 2 {
+        return Ok(());
+    }
+    // Upstream GenericLinearAlgebra `__svd!` default tol = 100*eps(T); LAPACK
+    // dbdsqr TOLMUL is also 100 at every MPFR precision >= 128 bits.
+    let epsilon = F::epsilon();
+    let sqrt_epsilon = epsilon.sqrt();
+    let tol = epsilon * num::<N>(100);
+    let mut hi = n - 1;
+    // Unlike upstream's unbounded controller, exhaustion is an explicit error.
+    for _ in 0..(64 + 128 * N) * n {
+        while hi > 0 && e[hi - 1] == F::zero() {
+            hi -= 1;
+        }
+        if hi == 0 {
+            return Ok(());
+        }
+        let mut lo = hi - 1;
+        while lo > 0 && e[lo - 1] != F::zero() {
+            lo -= 1;
+        }
+        if d[lo..=hi].iter().any(|&x| x == F::zero()) {
+            demmel_kahan(d, e, lo, hi, log);
+            continue;
+        }
+        let smallest = estimate_smallest(d, e, lo, hi, tol);
+        let threshold = tol * smallest;
+        let mut split = false;
+        for x in &mut e[lo..hi] {
+            if x.abs() <= threshold {
+                *x = F::zero();
+                split = true;
+            }
+        }
+        if split {
+            continue;
+        }
+        let mut largest = F::zero();
+        for x in d[lo..=hi].iter().chain(e[lo..hi].iter()) {
+            if x.abs() > largest {
+                largest = x.abs();
+            }
+        }
+        // Upstream `__svd!` shift guard at its default tolerance:
+        // fudge * tol * sigma^- <= eps * sigma^+.
+        if num::<N>(hi - lo + 1) * tol * smallest <= epsilon * largest {
+            demmel_kahan(d, e, lo, hi, log);
+        } else {
+            let shift = small_shift(d[hi - 1], d[hi], e[hi - 1]);
+            let shift_ratio = shift / d[lo];
+            if shift_ratio.abs() < sqrt_epsilon {
+                demmel_kahan(d, e, lo, hi, log);
+            } else {
+                shifted_qr(d, e, lo, hi, shift, shift_ratio, log);
+            }
+        }
+        if d.iter().chain(e.iter()).any(|x| !x.is_finite()) {
+            return Err(1);
+        }
+    }
+    Err(1)
+}
+/// Reused buffers of [`inverse_vectors`] and the dqds/inverse-iteration SVD.
+#[derive(Default)]
+pub(super) struct InvitWork<const N: usize> {
+    off: Vec<F<N>>,
+    order: Vec<usize>,
+    xs: Vec<F<N>>,
+    used: Vec<F<N>>,
+    groups: Vec<usize>,
+    seeds: Vec<u64>,
+    block: Vec<F<N>>,
+    gram: Vec<F<N>>,
+    prod: Vec<F<N>>,
+    /// Chains left to `dstein`'s order, and one chain's local windows.
+    redo: Vec<(usize, usize)>,
+    local: Vec<usize>,
+}
+
+/// One vector's pivoted LU of the shifted tridiagonal, per thread.
+#[derive(Default)]
+struct InvitRows<const N: usize> {
+    dd: Vec<F<N>>,
+    du: Vec<F<N>>,
+    du2: Vec<F<N>>,
+    dl: Vec<F<N>>,
+    swap: Vec<bool>,
+}
+
+/// Right singular vectors by [`normal_vectors`] when the values lie within
+/// a factor two, else by [`inverse_vectors`].
+fn singular_vectors<const N: usize>(
+    d: &[F<N>],
+    e: &[F<N>],
+    s: &[F<N>],
+    n: usize,
+    v: &mut [F<N>],
+    ws: &mut InvitWork<N>,
+) -> bool {
+    normal_vectors(d, e, s, n, v, ws) || inverse_vectors(d, e, s, n, v, ws)
+}
+
+#[derive(Default)]
+struct SvdScratch<const N: usize> {
+    d0: Vec<F<N>>,
+    e0: Vec<F<N>>,
+    qd: Vec<F<N>>,
+    invit: InvitWork<N>,
+}
+
+/// Right singular vectors of the upper bidiagonal `(d, e)` (taken before the
+/// QR iteration) for the singular values `|s[p]|`, written to column `p` of
+/// `v` (`n`×`n`, column-major). They are the odd-position halves of the
+/// eigenvectors of the Golub–Kahan tridiagonal `T` of order `2n` (zero
+/// diagonal, off-diagonal `d1, e1, d2, …, dn`): `T x = σx` for
+/// `x = (v1, u1, v2, u2, …)/√2`. Inverse iteration follows LAPACK `dstein`:
+/// one pivoted LU of `T − σI` per value (tiny pivots raised to `eps·‖T‖`), a
+/// fixed pseudo-random start, and one more solve after the growth test
+/// passes. Vectors whose shifts lie within `1e-3·‖T‖` of each other (a
+/// window) need explicit orthogonalization. `dstein` orthogonalizes against
+/// the whole chain of values linked by such gaps; vectors further apart than
+/// `1e-3·‖T‖` are already orthogonal to `O(eps·‖T‖/gap)`, the bound it
+/// accepts between chains, so the window keeps that bound with less work.
+/// Each vector is first computed by itself (split over idle workers, the
+/// same bits on every route) and the windows are then orthogonalized
+/// together ([`orthogonalize_windows`]: two matrix products
+/// per chain instead of a Gram–Schmidt pass after every solve, which costs
+/// O(n³) when a clustered spectrum puts most values in one window). If a
+/// window is too far from orthonormal for that (values within roundoff of
+/// each other), the vectors are recomputed in `dstein`'s order, with
+/// Gram–Schmidt against the window's earlier vectors after each solve. Each
+/// vector costs O(n) work instead of replaying O(n²) rotations over n rows.
+/// Returns false, with `v` unspecified, when a value is zero or a vector does
+/// not converge, for the replay fallback.
+pub(super) fn inverse_vectors<const N: usize>(
+    d: &[F<N>],
+    e: &[F<N>],
+    s: &[F<N>],
+    n: usize,
+    v: &mut [F<N>],
+    ws: &mut InvitWork<N>,
+) -> bool {
+    let m = 2 * n;
+    if n < 2 || s.iter().any(|x| *x == F::zero() || !x.is_finite()) {
+        return false;
+    }
+    let InvitWork { off, order, xs, used, groups, seeds, block, gram, prod, redo, local } = ws;
+    // The zero diagonal of T, then its off-diagonal.
+    off.clear();
+    off.resize(m, F::zero());
+    for i in 0..n {
+        off.push(d[i]);
+        if i + 1 < n {
+            off.push(e[i]);
+        }
+    }
+    let sub = &off[m..];
+    let mut tnorm = F::zero();
+    for k in 0..m {
+        let below = if k > 0 { sub[k - 1].abs() } else { F::zero() };
+        let above = if k + 1 < m { sub[k].abs() } else { F::zero() };
+        if below + above > tnorm {
+            tnorm = below + above;
+        }
+    }
+    if tnorm == F::zero() || !tnorm.is_finite() {
+        return false;
+    }
+    let eps = F::epsilon();
+    // A vector's error is about eps·‖T‖/gap, the QR replay's eps·σ/gap: keep
+    // the replay where that loses more than a quarter of the digits.
+    let floor = eps.sqrt().sqrt() * tnorm;
+    if s.iter().any(|x| x.abs() < floor) {
+        return false;
+    }
+    let ortol = tnorm / num::<N>(1000);
+    order.clear();
+    order.extend(0..n);
+    order.sort_unstable_by(|&a, &b| {
+        s[a].abs()
+            .partial_cmp(&s[b].abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    used.clear();
+    groups.clear();
+    let (mut group, mut prev) = (0usize, F::zero());
+    for (j, &p) in order.iter().enumerate() {
+        let mut shift = s[p].abs();
+        if j > 0 {
+            let pertol = eps * num::<N>(10) * shift;
+            if shift - prev < pertol {
+                shift = prev + pertol;
+            }
+        }
+        prev = shift;
+        used.push(shift);
+        while shift - used[group] > ortol {
+            group += 1;
+        }
+        groups.push(group);
+    }
+    start_seeds(seeds, n, m);
+    let sweep = Sweep {
+        len: m,
+        tri: off,
+        tiny: eps * tnorm,
+        least: eps,
+        gain: num::<N>(m) * tnorm,
+        crit: (<F<N> as num_traits::FromPrimitive>::from_f64(0.1).unwrap() / num::<N>(m)).sqrt(),
+    };
+    // V's column is the odd-position half of the unit vector, renormalized.
+    let finish = |x: &[F<N>], column: &mut [F<N>]| {
+        for (i, c) in column.iter_mut().enumerate() {
+            *c = x[2 * i];
+        }
+        let half = norm(column);
+        if half == F::zero() || !half.is_finite() {
+            return false;
+        }
+        let inv = half.recip();
+        for c in column.iter_mut() {
+            *c *= inv;
+        }
+        true
+    };
+    sweep.vectors(used, groups, seeds, order, xs, v, n, &finish, [block, gram, prod], redo, local)
+}
+
+/// One inverse-iteration sweep (the `dstein` steps of [`inverse_vectors`])
+/// over the symmetric tridiagonal of order `len` with diagonal `tri[..len]`
+/// and off-diagonal `tri[len..]`.
+struct Sweep<'a, const N: usize> {
+    len: usize,
+    tri: &'a [F<N>],
+    /// Pivots below `tiny` are raised to it.
+    tiny: F<N>,
+    /// Each solve starts from `x·gain·max(|u_last|, least)/‖x‖₁`.
+    least: F<N>,
+    gain: F<N>,
+    /// Growth test on the solution's largest entry.
+    crit: F<N>,
+}
+
+impl<const N: usize> Sweep<'_, N> {
+    /// Unit vector `x` for `shift`, its largest entry positive, from the
+    /// pseudo-random start drawn after `seed`, with Gram–Schmidt against the
+    /// rows of `window` after each solve; false when it leaves the finite
+    /// range or does not converge.
+    fn vector(
+        &self,
+        shift: F<N>,
+        mut seed: u64,
+        window: &[F<N>],
+        x: &mut [F<N>],
+        r: &mut InvitRows<N>,
+    ) -> bool {
+        const MAXITS: usize = 5;
+        const EXTRA: usize = 1;
+        let len = self.len;
+        let (diag, sub) = self.tri.split_at(len);
+        let InvitRows { dd, du, du2, dl, swap } = r;
+        if dd.len() != len {
+            for buffer in [&mut *dd, &mut *du, &mut *du2, &mut *dl] {
+                buffer.clear();
+                buffer.resize(len, F::zero());
+            }
+            swap.clear();
+            swap.resize(len, false);
+        }
+        // T − shift·I = P·L·U, U with two superdiagonals (LAPACK dgttrf).
+        for (x, &a) in dd.iter_mut().zip(diag) {
+            *x = a - shift;
+        }
+        du2.fill(F::zero());
+        du[..len - 1].copy_from_slice(sub);
+        dl[..len - 1].copy_from_slice(sub);
+        for i in 0..len - 1 {
+            if dd[i].abs() >= dl[i].abs() {
+                swap[i] = false;
+                if dd[i] != F::zero() {
+                    let fact = dl[i] / dd[i];
+                    dl[i] = fact;
+                    dd[i + 1] -= fact * du[i];
+                }
+            } else {
+                swap[i] = true;
+                let fact = dd[i] / dl[i];
+                dd[i] = dl[i];
+                dl[i] = fact;
+                let temp = du[i];
+                du[i] = dd[i + 1];
+                dd[i + 1] = temp - fact * dd[i + 1];
+                if i + 2 < len {
+                    du2[i] = du[i + 1];
+                    du[i + 1] = -fact * du[i + 1];
+                }
+            }
+        }
+        let tiny = self.tiny;
+        for x in dd.iter_mut() {
+            if x.abs() < tiny {
+                *x = if *x < F::zero() { -tiny } else { tiny };
+            }
+        }
+        let last = dd[len - 1].abs();
+        for xi in x.iter_mut() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            *xi = <F<N> as num_traits::FromPrimitive>::from_f64(2.0 * unit - 1.0).unwrap();
+        }
+        let mut passed = 0;
+        for _ in 0..MAXITS {
+            let mut l1 = F::zero();
+            for xi in x.iter() {
+                l1 += xi.abs();
+            }
+            if l1 == F::zero() || !l1.is_finite() {
+                return false;
+            }
+            let grow = if last > self.least { last } else { self.least };
+            let scale = self.gain * grow / l1;
+            for xi in x.iter_mut() {
+                *xi *= scale;
+            }
+            for i in 0..len - 1 {
+                if swap[i] {
+                    let temp = x[i];
+                    x[i] = x[i + 1];
+                    x[i + 1] = temp - dl[i] * x[i];
+                } else {
+                    x[i + 1] -= dl[i] * x[i];
+                }
+            }
+            x[len - 1] /= dd[len - 1];
+            x[len - 2] = (x[len - 2] - du[len - 2] * x[len - 1]) / dd[len - 2];
+            for i in (0..len - 2).rev() {
+                x[i] = (x[i] - du[i] * x[i + 1] - du2[i] * x[i + 2]) / dd[i];
+            }
+            for y in window.chunks_exact(len) {
+                let ndot = -F::dot_fma(x.iter().zip(y));
+                for (xi, &yi) in x.iter_mut().zip(y) {
+                    *xi = yi.mul_add(ndot, *xi);
+                }
+            }
+            let mut big = F::zero();
+            for xi in x.iter() {
+                if !xi.is_finite() {
+                    return false;
+                }
+                if xi.abs() > big {
+                    big = xi.abs();
+                }
+            }
+            if big < self.crit {
+                continue;
+            }
+            passed += 1;
+            if passed > EXTRA {
+                return signed_unit(x);
+            }
+        }
+        false
+    }
+
+    /// Every vector by itself, then each chain's windows orthogonalized
+    /// together ([`orthogonalize_windows`]). A chain too far from orthonormal
+    /// for that is recomputed in `dstein`'s order, Gram–Schmidt inside the
+    /// iteration. No window spans two chains, so those vectors are the ones a
+    /// whole `dstein`-order pass computes.
+    #[allow(clippy::too_many_arguments)]
+    fn vectors(
+        &self,
+        shifts: &[F<N>],
+        groups: &[usize],
+        seeds: &[u64],
+        order: &[usize],
+        xs: &mut Vec<F<N>>,
+        v: &mut [F<N>],
+        n: usize,
+        finish: &(dyn Fn(&[F<N>], &mut [F<N>]) -> bool + Sync),
+        [block, gram, prod]: [&mut Vec<F<N>>; 3],
+        redo: &mut Vec<(usize, usize)>,
+        local: &mut Vec<usize>,
+    ) -> bool {
+        if !self.run(shifts, groups, seeds, order, false, xs, v, n, finish) {
+            return false;
+        }
+        orthogonalize_windows(v, n, order, groups, block, gram, prod, redo);
+        redo.iter().all(|&(a, b)| {
+            local.clear();
+            local.extend(groups[a..b].iter().map(|g| g - a));
+            self.run(&shifts[a..b], local, &seeds[a..b], &order[a..b], true, xs, v, n, finish)
+        })
+    }
+
+    /// Vector `j` of `order` (shift `shifts[j]`, start `seeds[j]`), written
+    /// by `finish(x, column)` to column `order[j]` of the `n`-row `v`. With
+    /// `inline`, the vectors run in order into the rows of `xs`, each solve
+    /// followed by Gram–Schmidt against rows `groups[j]..j`. Otherwise every
+    /// vector runs by itself: as board items in a cone lane, as pool tasks,
+    /// or serially, the same bits on every route.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        shifts: &[F<N>],
+        groups: &[usize],
+        seeds: &[u64],
+        order: &[usize],
+        inline: bool,
+        xs: &mut Vec<F<N>>,
+        v: &mut [F<N>],
+        n: usize,
+        finish: &(dyn Fn(&[F<N>], &mut [F<N>]) -> bool + Sync),
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (len, count) = (self.len, order.len());
+        if inline {
+            xs.clear();
+            xs.resize(count * len, F::zero());
+            return crate::algebra::scratch::with_scratch(|r: &mut InvitRows<N>| {
+                (0..count).all(|j| {
+                    let (done, rest) = xs.split_at_mut(j * len);
+                    let x = &mut rest[..len];
+                    let p = order[j];
+                    self.vector(shifts[j], seeds[j], &done[groups[j] * len..], x, r)
+                        && finish(x, &mut v[p * n..(p + 1) * n])
+                })
+            });
+        }
+        // About 40 multiply-adds per entry: the LU and two or three solves.
+        let offer =
+            sdpx_arithmetic::inner_parallel::active() || rayon::current_thread_index().is_some();
+        let parts = tasks_if(offer, (40 * len * count) as u128 * w::<N>(), count);
+        let size = count.div_ceil(parts);
+        struct Columns<T>(*mut T);
+        // SAFETY: vector `j` writes only column `order[j]` of `v`.
+        unsafe impl<T: Send> Sync for Columns<T> {}
+        let columns = Columns(v.as_mut_ptr());
+        let failed = AtomicBool::new(false);
+        let item = |i: usize| {
+            let columns = &columns;
+            crate::algebra::scratch::with_scratch(|(r, x): &mut (InvitRows<N>, Vec<F<N>>)| {
+                x.resize(len, F::zero());
+                for j in i * size..((i + 1) * size).min(count) {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // SAFETY: column `order[j]` belongs to vector `j` alone.
+                    let column =
+                        unsafe { std::slice::from_raw_parts_mut(columns.0.add(order[j] * n), n) };
+                    if !self.vector(shifts[j], seeds[j], &[], &mut x[..len], r) || !finish(&x[..len], column) {
+                        failed.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            })
+        };
+        let items = count.div_ceil(size);
+        if parts > 1 && sdpx_arithmetic::inner_parallel::board::offered() {
+            sdpx_arithmetic::inner_parallel::board::run(items, &item);
+        } else if parts > 1 {
+            (0..items).into_par_iter().for_each(item);
+        } else {
+            item(0);
+        }
+        !failed.into_inner()
+    }
+}
+
+/// The generator state before each of `count` vectors of `len` draws, as
+/// one stream.
+fn start_seeds(seeds: &mut Vec<u64>, count: usize, len: usize) {
+    seeds.clear();
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..count {
+        seeds.push(seed);
+        for _ in 0..len {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+        }
+    }
+}
+
+/// Scales `x` to unit length with its largest entry positive; false when
+/// its norm is zero or not finite.
+fn signed_unit<const N: usize>(x: &mut [F<N>]) -> bool {
+    let total = norm(x);
+    if total == F::zero() || !total.is_finite() {
+        return false;
+    }
+    let mut jmax = 0;
+    for (i, xi) in x.iter().enumerate() {
+        if xi.abs() > x[jmax].abs() {
+            jmax = i;
+        }
+    }
+    let inv = if x[jmax] < F::zero() { -total.recip() } else { total.recip() };
+    for xi in x.iter_mut() {
+        *xi *= inv;
+    }
+    true
+}
+
+/// Orthonormalizes the unit columns `v[order[j]]` within each window: the
+/// pairs of sorted values `q < j` with `q ≥ groups[j]`, the pairs the
+/// iteration's Gram–Schmidt would join. For each chain of linked values,
+/// `E = VᵀV − I` on its window pairs and diagonal (zero elsewhere) gives
+/// `V ← V (I − E/2)`, which leaves those entries `O(‖E‖²)` and every other
+/// pair as it was; the two products are exact residue GEMMs at larger
+/// sizes. Independent inverse-iteration vectors in a window differ from
+/// the eigenvectors by `O(eps·‖T‖/gap)`, so one step usually suffices; it is
+/// repeated while `(k·max|E|)² > eps` for a chain of `k`. Each step squares
+/// `k·max|E|`, so twelve steps converge from below 1/2 at every width up to
+/// 4096 bits. A chain with `k·max|E| ≥ 1/2` (values too close for
+/// independent vectors), or one that does not converge, keeps its columns
+/// and is pushed to `redo`.
+#[allow(clippy::too_many_arguments)]
+fn orthogonalize_windows<const N: usize>(
+    v: &mut [F<N>],
+    n: usize,
+    order: &[usize],
+    groups: &[usize],
+    block: &mut Vec<F<N>>,
+    gram: &mut Vec<F<N>>,
+    prod: &mut Vec<F<N>>,
+    redo: &mut Vec<(usize, usize)>,
+) {
+    redo.clear();
+    let eps = F::<N>::epsilon();
+    let half = F::<N>::one() / num::<N>(2);
+    let mut a = 0;
+    while a < order.len() {
+        let mut b = a + 1;
+        while b < order.len() && groups[b] < b {
+            b += 1;
+        }
+        let k = b - a;
+        if k > 1 {
+            block.clear();
+            for &p in &order[a..b] {
+                block.extend_from_slice(&v[p * n..(p + 1) * n]);
+            }
+            gram.clear();
+            gram.resize(k * k, F::zero());
+            prod.clear();
+            prod.resize(n * k, F::zero());
+            let (ki, ni) = (k as i32, n as i32);
+            let mut converged = false;
+            for _ in 0..12 {
+                <F<N> as XgemmScalar>::xgemm(b'T', b'N', ki, ki, ni, F::one(), block, ni, block, ni, F::zero(), gram, ki);
+                let mut big = F::<N>::zero();
+                for u in 0..k {
+                    for t in 0..k {
+                        let x = &mut gram[t + u * k];
+                        let (q, j) = if t < u { (a + t, a + u) } else { (a + u, a + t) };
+                        if t == u {
+                            *x -= F::one();
+                        } else if q < groups[j] {
+                            *x = F::zero();
+                        }
+                        if x.abs() > big {
+                            big = x.abs();
+                        }
+                    }
+                }
+                let spread = big * num::<N>(k);
+                if !(spread < half) {
+                    break;
+                }
+                if big == F::zero() {
+                    converged = true;
+                    break;
+                }
+                <F<N> as XgemmScalar>::xgemm(b'N', b'N', ni, ki, ki, F::one(), block, ni, gram, ki, F::zero(), prod, ni);
+                for (x, &y) in block.iter_mut().zip(prod.iter()) {
+                    *x = y.mul_add(-half, *x);
+                }
+                if spread * spread <= eps {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged {
+                redo.push((a, b));
+            } else {
+                for (t, &p) in order[a..b].iter().enumerate() {
+                    v[p * n..(p + 1) * n].copy_from_slice(&block[t * n..(t + 1) * n]);
+                }
+            }
+        }
+        a = b;
+    }
+}
+
+/// Right singular vectors of the upper bidiagonal `(d, e)` whose values lie
+/// within a factor two (`σmin ≥ σmax/2`), as eigenvectors of the shifted
+/// normal tridiagonal `F = BᵀB − c²I` (`c` the mid value) of order `n`.
+/// Same inverse iteration as [`inverse_vectors`] (pivoted LU, growth test,
+/// one extra solve, windows of `1e-3·σmax²` orthogonalized together or else
+/// by Gram–Schmidt), with the growth test taken on `F/‖F‖`. Clustering and
+/// pivot floors retain the unshifted scale: the input singular values do not
+/// gain absolute accuracy when shifted.
+/// Within the factor two, forming `BᵀB` keeps the vectors'
+/// error at the bidiagonalization's backward error over the gap, as for the
+/// Golub–Kahan form.
+fn normal_vectors<const N: usize>(
+    d: &[F<N>],
+    e: &[F<N>],
+    s: &[F<N>],
+    n: usize,
+    v: &mut [F<N>],
+    ws: &mut InvitWork<N>,
+) -> bool {
+    if n < 2 || s.iter().any(|x| *x == F::zero() || !x.is_finite()) {
+        return false;
+    }
+    let (mut lo, mut hi) = (s[0].abs(), s[0].abs());
+    for x in s {
+        if x.abs() < lo {
+            lo = x.abs();
+        }
+        if x.abs() > hi {
+            hi = x.abs();
+        }
+    }
+    if lo * num::<N>(2) < hi {
+        return false;
+    }
+    let c = (lo + hi) / num::<N>(2);
+    let InvitWork { off, order, xs, used, groups, seeds, block, gram, prod, redo, local } = ws;
+    // off[0..n] the diagonal of F, off[n..2n-1] its off-diagonal.
+    off.clear();
+    for i in 0..n {
+        let below = if i > 0 { e[i - 1] * e[i - 1] } else { F::zero() };
+        off.push((d[i].abs() - c) * (d[i].abs() + c) + below);
+    }
+    for i in 0..n - 1 {
+        off.push(d[i] * e[i]);
+    }
+    let (diag, sub) = off.split_at(n);
+    let mut fnorm = F::zero();
+    for k in 0..n {
+        let below = if k > 0 { sub[k - 1].abs() } else { F::zero() };
+        let above = if k + 1 < n { sub[k].abs() } else { F::zero() };
+        if diag[k].abs() + below + above > fnorm {
+            fnorm = diag[k].abs() + below + above;
+        }
+    }
+    if !fnorm.is_finite() {
+        return false;
+    }
+    if fnorm == F::zero() {
+        // BᵀB = c²I exactly: every orthonormal basis is a set of vectors.
+        identity(v, n);
+        return true;
+    }
+    let eps = F::epsilon();
+    // The singular values supplied by dqds have absolute uncertainty on
+    // the scale of B^T B, not of the shifted F. Near a central PSD point,
+    // F can be at roundoff scale. Using its norm here separates numerically
+    // indistinguishable eigenvalues and returns nonorthogonal vectors.
+    let original_norm = hi * hi;
+    let ortol = original_norm / num::<N>(1000);
+    let tiny = eps * original_norm;
+    let pertol = eps * num::<N>(10) * original_norm;
+    let crit = (<F<N> as num_traits::FromPrimitive>::from_f64(0.1).unwrap() / num::<N>(n)).sqrt();
+    order.clear();
+    order.extend(0..n);
+    order.sort_unstable_by(|&a, &b| {
+        s[a].abs()
+            .partial_cmp(&s[b].abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    used.clear();
+    groups.clear();
+    let (mut group, mut prev) = (0usize, F::zero());
+    for (j, &p) in order.iter().enumerate() {
+        let mut shift = (s[p].abs() - c) * (s[p].abs() + c);
+        if j > 0 && shift - prev < pertol {
+            shift = prev + pertol;
+        }
+        prev = shift;
+        used.push(shift);
+        while shift - used[group] > ortol {
+            group += 1;
+        }
+        groups.push(group);
+    }
+    start_seeds(seeds, n, n);
+    // dstein's growth test on F/‖F‖: ‖F‖ is far below one when the values
+    // nearly coincide.
+    let sweep = Sweep { len: n, tri: off, tiny, least: tiny, gain: num::<N>(n), crit };
+    let finish = |x: &[F<N>], column: &mut [F<N>]| {
+        column.copy_from_slice(x);
+        true
+    };
+    // As in `inverse_vectors`.
+    sweep.vectors(used, groups, seeds, order, xs, v, n, &finish, [block, gram, prod], redo, local)
+}
+
+// Packed Householder reconstruction, applied backwards as in SDPX's upstream
+// reflector routines. Initial identity columns also supply all null vectors.
+pub(super) fn apply_reflectors<const N: usize>(
+    a: &[F<N>],
+    m: usize,
+    n: usize,
+    left: &[F<N>],
+    right: &[F<N>],
+    u: &mut [F<N>],
+    uc: usize,
+    v: &mut [F<N>],
+) {
+    for k in (0..n).rev() {
+        let a_col = &a[k + 1 + k * m..m + k * m];
+        let update = |col: &mut [F<N>]| {
+            let mut dot = F::dot_slices(a_col, &col[k + 1..m]) + col[k];
+            dot *= left[k];
+            let ndot = -dot;
+            col[k] += ndot;
+            for (ci, &ai) in col[k + 1..m].iter_mut().zip(a_col) {
+                *ci = ai.mul_add(ndot, *ci);
+            }
+        };
+        let parts = tasks((2 * uc * (m - k)) as u128 * w::<N>(), uc);
+        if parts > 1 {
+            u[..uc * m].par_chunks_mut(m).with_min_len(uc.div_ceil(parts)).for_each(update);
+        } else {
+            for j in 0..uc {
+                update(&mut u[j * m..(j + 1) * m]);
+            }
+        }
+    }
+    if !v.is_empty() {
+        crate::algebra::scratch::with_scratch(|v_row: &mut Vec<F<N>>| {
+            for k in (0..n.saturating_sub(1)).rev() {
+                v_row.clear();
+                v_row.extend((k + 2..n).map(|i| a[k + i * m]));
+                let v_slice: &[F<N>] = v_row;
+                let update = |col: &mut [F<N>]| {
+                    let mut dot = F::dot_slices(v_slice, &col[k + 2..n]) + col[k + 1];
+                    dot *= right[k];
+                    let ndot = -dot;
+                    col[k + 1] += ndot;
+                    for (ci, &ai) in col[k + 2..n].iter_mut().zip(v_slice) {
+                        *ci = ai.mul_add(ndot, *ci);
+                    }
+                };
+                let parts = tasks((2 * n * (n - k)) as u128 * w::<N>(), n);
+                if parts > 1 {
+                    v[..n * n].par_chunks_mut(n).with_min_len(n.div_ceil(parts)).for_each(update);
+                } else {
+                    for j in 0..n {
+                        update(&mut v[j * n..(j + 1) * n]);
+                    }
+                }
+            }
+        });
+    }
+}
+
+// Scale only if every nonzero input remains representable. Returning a
+// bounded failure is preferable to silently replacing a small singular value
+// by zero at MPFR's exponent boundary.
+pub(super) fn scale_checked<const N: usize>(a: &mut [F<N>], scale: F<N>) -> Result<(), i32> {
+    if scale == F::zero() {
+        return Ok(());
+    }
+    let inv = scale.recip();
+    if !inv.is_finite() || inv == F::zero() {
+        for x in a {
+            let old = *x;
+            *x /= scale;
+            if !x.is_finite() || (old != F::zero() && *x == F::zero()) {
+                return Err(1);
+            }
+        }
+        return Ok(());
+    }
+    for x in a {
+        let old = *x;
+        *x *= inv;
+        if !x.is_finite() || (old != F::zero() && *x == F::zero()) {
+            return Err(1);
+        }
+    }
+    Ok(())
+}
+// Work layout for the tall factorization; wide matrices transpose both the
+// input and requested vector counts. GESVD has no integer work argument, so
+// exact integer indices occupy scalar work cells during output ordering.
+pub(super) fn svd_work_len(
+    m: usize,
+    n: usize,
+    lda: usize,
+    uc: usize,
+    vr: usize,
+    direct_vt: bool,
+) -> Option<usize> {
+    let copy = m < n || lda != m;
+    let (m, n, uc, vr) = if m < n {
+        (n, m, vr, uc)
+    } else {
+        (m, n, uc, vr)
+    };
+    let mut size = 0usize;
+    for cells in [
+        if copy { m.checked_mul(n)? } else { 0 },
+        n,
+        n.saturating_sub(1),
+        n,
+        n.saturating_sub(1),
+        m.checked_mul(2)?,
+        m.checked_mul(uc)?,
+        if vr > 0 { n.checked_mul(n)? } else { 0 },
+        n,
+        m.checked_mul(uc)?,
+        if direct_vt { 0 } else { vr.checked_mul(n)? },
+        n,
+    ] {
+        size = size.checked_add(cells)?;
+    }
+    Some(size.max(1))
+}
+// The returned vectors are in the tall orientation. The caller transposes
+// their indexing for a wide input, without allocating intermediate factors.
+pub(super) fn svd<'a, const N: usize>(
+    a: &mut [F<N>],
+    lda: usize,
+    m: usize,
+    n: usize,
+    uc: usize,
+    vr: usize,
+    output_vt: Option<&'a mut [F<N>]>,
+    work: &'a mut [F<N>],
+) -> Result<(&'a [F<N>], &'a [F<N>], &'a [F<N>]), i32> {
+    let wide = m < n;
+    let copy = wide || lda != m;
+    let (m, n, uc, vr) = if wide { (n, m, vr, uc) } else { (m, n, uc, vr) };
+    work.fill(F::zero());
+    let mut work = work;
+    // GESVD destroys A: use compact tall inputs directly, retaining the
+    // packed transpose/copy only for wide matrices or padded columns.
+    let b = if copy {
+        let b = take_work(&mut work, m * n);
+        for j in 0..n {
+            for i in 0..m {
+                b[i + j * m] = if wide { a[j + i * lda] } else { a[i + j * lda] };
+            }
+        }
+        b
+    } else {
+        &mut a[..m * n]
+    };
+    let d = take_work(&mut work, n);
+    let e = take_work(&mut work, n.saturating_sub(1));
+    let left = take_work(&mut work, n);
+    let right = take_work(&mut work, n.saturating_sub(1));
+    let scratch = take_work(&mut work, 2 * m);
+    let u = take_work(&mut work, m * uc);
+    let v = take_work(&mut work, if vr > 0 { n * n } else { 0 });
+    let order = take_work(&mut work, n);
+    let sorted_u = take_work(&mut work, m * uc);
+    // A compact caller Vt is dead until ordering, so it can also hold replay scratch.
+    let vt = match output_vt {
+        Some(vt) => vt,
+        None => take_work(&mut work, vr * n),
+    };
+    let ss = take_work(&mut work, n);
+    let mut scale = F::zero();
+    for &x in b.iter() {
+        if !x.is_finite() {
+            return Err(1);
+        }
+        if x.abs() > scale {
+            scale = x.abs();
+        }
+    }
+    scale_checked(b, scale)?;
+    let timer = crate::receipt::start();
+    reduce_bidiagonal(b, m, n, d, e, left, right, scratch);
+    crate::receipt::finish("svd.bidiagonalize", timer);
+    if b.iter()
+        .chain(d.iter())
+        .chain(e.iter())
+        .any(|x| !x.is_finite())
+    {
+        return Err(1);
+    }
+    for j in 0..uc {
+        u[j + j * m] = F::one();
+    }
+    if vr > 0 {
+        identity(v, n);
+    }
+    // The bidiagonal QR never reads U or V: log its rotations, then replay
+    // them on U and V (see `replay_rotations`).
+    // Independent V signs and repeated-value bases cannot be paired with
+    // QR's U; full factorizations must replay both coherent factors.
+    let invit = uc == 0 && vr > 0 && n >= 2;
+    crate::algebra::scratch::with_scratch(|sc: &mut SvdScratch<N>| {
+    if invit {
+        sc.d0.clear();
+        sc.d0.extend_from_slice(d);
+        sc.e0.clear();
+        sc.e0.extend_from_slice(e);
+    }
+    // Without U, dqds values and inverse-iteration vectors need no
+    // rotations; any failure restores the bidiagonal for the QR below.
+    let mut solved = false;
+    if invit {
+        let timer = crate::receipt::start();
+        let values = dqds_values(d, &sc.e0, n, &mut sc.qd).is_ok();
+        crate::receipt::finish("svd.dqds", timer);
+        if values {
+            let timer = crate::receipt::start();
+            solved = singular_vectors(&sc.d0, &sc.e0, d, n, v, &mut sc.invit);
+            crate::receipt::finish("svd.invit", timer);
+        }
+        if solved {
+            e.fill(F::zero());
+        } else {
+            d.copy_from_slice(&sc.d0);
+            identity(v, n);
+        }
+    }
+    if solved {
+        return Ok(());
+    }
+    crate::algebra::scratch::with_scratch(|log: &mut RotationLog<N>| {
+        log.u.clear();
+        log.v.clear();
+        log.keep_u = uc > 0;
+        log.keep_v = vr > 0;
+        let timer = crate::receipt::start();
+        bidiagonal_svd(d, e, n, log)?;
+        crate::receipt::finish("svd.qr", timer);
+        let mut replay_v = vr > 0;
+        if invit {
+            let timer = crate::receipt::start();
+            replay_v = !singular_vectors(&sc.d0, &sc.e0, d, n, v, &mut sc.invit);
+            if replay_v {
+                identity(v, n);
+            }
+            crate::receipt::finish("svd.invit", timer);
+        }
+        let timer = crate::receipt::start();
+        // Output ordering runs after reflector reconstruction, so its buffers
+        // can hold the row-major replay without another dense allocation.
+        replay_rotations(&mut log.u, u, m, uc, sorted_u, scratch);
+        if replay_v {
+            replay_rotations(&mut log.v, v, n, n, vt, scratch);
+        }
+        crate::receipt::finish("svd.replay", timer);
+        Ok::<(), i32>(())
+    })
+    })?;
+    let timer = crate::receipt::start();
+    apply_reflectors(b, m, n, left, right, u, uc, v);
+    crate::receipt::finish("svd.reflectors", timer);
+    // Sort singular values descending without allocating on the heap.
+    const STACK_SORT_MAX: usize = 256;
+    let mut stack_idx = [0usize; STACK_SORT_MAX];
+    if n <= STACK_SORT_MAX {
+        let idx = &mut stack_idx[..n];
+        for (i, slot) in idx.iter_mut().enumerate() {
+            *slot = i;
+        }
+        idx.sort_unstable_by(|&i, &j| {
+            d[j].abs()
+                .partial_cmp(&d[i].abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(i.cmp(&j))
+        });
+    } else {
+        for (i, cell) in order.iter_mut().enumerate() {
+            *cell = num::<N>(i);
+        }
+        order.sort_unstable_by(|i, j| {
+            let (i, j) = (i.to_usize().unwrap(), j.to_usize().unwrap());
+            d[j].abs()
+                .partial_cmp(&d[i].abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(i.cmp(&j))
+        });
+    }
+    for j in 0..n {
+        let p = if n <= STACK_SORT_MAX {
+            stack_idx[j]
+        } else {
+            order[j].to_usize().unwrap()
+        };
+        ss[j] = d[p].abs() * scale;
+        if !ss[j].is_finite() || (d[p] != F::zero() && ss[j] == F::zero()) {
+            return Err(1);
+        }
+        if j < uc {
+            let sign = if d[p] < F::zero() {
+                -F::one()
+            } else {
+                F::one()
+            };
+            for i in 0..m {
+                sorted_u[i + j * m] = sign * u[i + p * m];
+            }
+        }
+        if j < vr {
+            for i in 0..n {
+                vt[j + i * vr] = v[i + p * n];
+            }
+        }
+    }
+    for j in n..uc {
+        for i in 0..m {
+            sorted_u[i + j * m] = u[i + j * m];
+        }
+    }
+    Ok((ss, sorted_u, vt))
+}
+
+impl<const N: usize> XgesvdScalar for F<N> {
+    fn xgesvd(
+        ju: u8,
+        jv: u8,
+        m: i32,
+        n: i32,
+        a: &mut [Self],
+        lda: i32,
+        s: &mut [Self],
+        u: &mut [Self],
+        ldu: i32,
+        vt: &mut [Self],
+        ldvt: i32,
+        work: &mut [Self],
+        lwork: i32,
+        info: &mut i32,
+    ) {
+        let ju = upper(ju);
+        let jv = upper(jv);
+        let r = m.min(n).max(0);
+        let uc = if ju == b'A' {
+            m
+        } else if ju == b'S' {
+            r
+        } else {
+            0
+        };
+        let vr = if jv == b'A' {
+            n
+        } else if jv == b'S' {
+            r
+        } else {
+            0
+        };
+        *info = if !matches!(ju, b'A' | b'S' | b'O' | b'N') {
+            -1
+        } else if !matches!(jv, b'A' | b'S' | b'O' | b'N') || (ju == b'O' && jv == b'O') {
+            -2
+        } else if m < 0 {
+            -3
+        } else if n < 0 {
+            -4
+        } else if lda < m.max(1) {
+            -6
+        } else if ldu < 1 || (uc > 0 && ldu < m) {
+            -9
+        } else if ldvt < vr.max(1) {
+            -11
+        } else if work.is_empty() || lwork < -1 || (lwork != -1 && lwork < 1) {
+            -13
+        } else {
+            0
+        };
+        if *info != 0 {
+            return;
+        }
+        let out_uc = if ju == b'O' { r } else { uc } as usize;
+        let out_vr = if jv == b'O' { r } else { vr } as usize;
+        let direct_vt = m >= n
+            && vr > 0
+            && ldvt == vr
+            && ju != b'O'
+            && jv != b'O';
+        let Some(required) = svd_work_len(
+            m as usize,
+            n as usize,
+            lda as usize,
+            out_uc,
+            out_vr,
+            direct_vt,
+        )
+        .filter(|&size| size <= i32::MAX as usize) else {
+            *info = -13;
+            return;
+        };
+        work[0] = num::<N>(required);
+        if lwork == -1 {
+            return;
+        }
+        if lwork < required as i32 || work.len() < lwork as usize {
+            *info = -13;
+            return;
+        }
+        if !valid(a.len(), m, n, lda) {
+            *info = -5;
+            return;
+        }
+        if s.len() < r as usize {
+            *info = -7;
+            return;
+        }
+        if uc > 0 && !valid(u.len(), m, uc, ldu) {
+            *info = -8;
+            return;
+        }
+        if vr > 0 && !valid(vt.len(), vr, n, ldvt) {
+            *info = -10;
+            return;
+        }
+        let mm = m as usize;
+        let nn = n as usize;
+        let mut no_vt = [];
+        let (output_vt, copy_vt) = if direct_vt {
+            (Some(&mut vt[..nn * out_vr]), &mut no_vt[..])
+        } else {
+            (None, vt)
+        };
+        match svd(
+            a,
+            lda as usize,
+            mm,
+            nn,
+            out_uc,
+            out_vr,
+            output_vt,
+            &mut work[..required],
+        ) {
+            Err(e) => *info = e,
+            Ok((ss, uu, vv)) => {
+                s[..r as usize].copy_from_slice(ss);
+                let get_u = |i, j| {
+                    if mm < nn {
+                        vv[j + i * out_uc]
+                    } else {
+                        uu[i + j * mm]
+                    }
+                };
+                let get_vt = |i, j| {
+                    if mm < nn {
+                        uu[j + i * nn]
+                    } else {
+                        vv[i + j * out_vr]
+                    }
+                };
+                for j in 0..uc as usize {
+                    for i in 0..mm {
+                        u[i + j * ldu as usize] = get_u(i, j);
+                    }
+                }
+                if !direct_vt {
+                    for j in 0..nn {
+                        for i in 0..vr as usize {
+                            copy_vt[i + j * ldvt as usize] = get_vt(i, j);
+                        }
+                    }
+                }
+                if ju == b'O' {
+                    for j in 0..r as usize {
+                        for i in 0..mm {
+                            a[i + j * lda as usize] = get_u(i, j);
+                        }
+                    }
+                }
+                if jv == b'O' {
+                    for j in 0..nn {
+                        for i in 0..r as usize {
+                            a[i + j * lda as usize] = get_vt(i, j);
+                        }
+                    }
+                }
+            }
+        }
+        work[0] = num::<N>(required);
+    }
+}
+
+#[cfg(test)]
+mod invit_tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn f<const N: usize>(x: f64) -> F<N> {
+        <F<N> as num_traits::FromPrimitive>::from_f64(x).unwrap()
+    }
+
+    /// (orthogonality, BᵀB residual / σmax², 1 − |⟨v, v_replay⟩| max) of
+    /// inverse-iteration vectors, or None when they fall back.
+    fn check<const N: usize>(d: Vec<F<N>>, e: Vec<F<N>>) -> Option<(F<N>, F<N>, F<N>)> {
+        check_with(d, e, false)
+    }
+
+    /// [`check`] of [`normal_vectors`] when `normal`.
+    fn check_with<const N: usize>(
+        d: Vec<F<N>>,
+        e: Vec<F<N>>,
+        normal: bool,
+    ) -> Option<(F<N>, F<N>, F<N>)> {
+        let n = d.len();
+        let (d0, e0) = (d.clone(), e.clone());
+        let (mut dq, mut eq) = (d, e);
+        let mut log = RotationLog::<N>::default();
+        log.keep_v = true;
+        bidiagonal_svd(&mut dq, &mut eq, n, &mut log).unwrap();
+        let mut vref = vec![F::zero(); n * n];
+        identity(&mut vref, n);
+        let (mut t, mut sc) = (vec![F::zero(); n * n], vec![F::zero(); 2 * n]);
+        replay_rotations(&mut log.v, &mut vref, n, n, &mut t, &mut sc);
+        let mut v = vec![F::zero(); n * n];
+        let ok = if normal {
+            normal_vectors(&d0, &e0, &dq, n, &mut v, &mut Default::default())
+        } else {
+            inverse_vectors(&d0, &e0, &dq, n, &mut v, &mut Default::default())
+        };
+        if !ok {
+            return None;
+        }
+        let mut orth = F::zero();
+        for a in 0..n {
+            for b in 0..n {
+                let dot = F::dot_fma(v[a * n..(a + 1) * n].iter().zip(&v[b * n..(b + 1) * n]));
+                let err = if a == b { (dot - F::one()).abs() } else { dot.abs() };
+                if err > orth {
+                    orth = err;
+                }
+            }
+        }
+        let smax = dq.iter().fold(F::zero(), |m, x| if x.abs() > m { x.abs() } else { m });
+        let (mut res, mut agree) = (F::zero(), F::zero());
+        for p in 0..n {
+            let c = &v[p * n..(p + 1) * n];
+            let w: Vec<F<N>> = (0..n)
+                .map(|i| d0[i] * c[i] + if i + 1 < n { e0[i] * c[i + 1] } else { F::zero() })
+                .collect();
+            for i in 0..n {
+                let z = d0[i] * w[i] + if i > 0 { e0[i - 1] * w[i - 1] } else { F::zero() };
+                let r = (z - dq[p] * dq[p] * c[i]).abs() / (smax * smax);
+                if r > res {
+                    res = r;
+                }
+            }
+            let dot = F::dot_fma(c.iter().zip(&vref[p * n..(p + 1) * n])).abs();
+            if (F::one() - dot).abs() > agree {
+                agree = (F::one() - dot).abs();
+            }
+        }
+        Some((orth, res, agree))
+    }
+
+    fn normal_cases<const N: usize>() {
+        let eps = F::<N>::epsilon();
+        let tol = eps * f::<N>(1e4);
+        let mut seed = 5u64;
+        // Values within a factor two, well separated against ‖BᵀB − c²I‖.
+        let n = 40;
+        let d: Vec<F<N>> = (0..n).map(|_| f(1.0 + 0.2 * lcg(&mut seed))).collect();
+        let e: Vec<F<N>> = (0..n - 1).map(|_| f(0.15 * lcg(&mut seed))).collect();
+        let (orth, res, agree) = check_with(d, e, true).unwrap();
+        assert!(orth <= tol && res <= tol, "spread: {orth} {res}");
+        assert!(agree <= eps * f::<N>(1e8), "spread agreement: {agree}");
+        // Nearly centred: every value equal to 15 digits.
+        let d: Vec<F<N>> = (0..n).map(|_| f::<N>(1.0) + f::<N>(1e-15) * f::<N>(lcg(&mut seed))).collect();
+        let e: Vec<F<N>> = (0..n - 1).map(|_| f::<N>(1e-15) * f::<N>(lcg(&mut seed))).collect();
+        let (orth, res, _) = check_with(d, e, true).unwrap();
+        assert!(orth <= tol && res <= tol, "centred: {orth} {res}");
+        // Equal values: any orthonormal basis.
+        let (orth, res, _) = check_with(vec![F::<N>::one(); 8], vec![F::<N>::zero(); 7], true).unwrap();
+        assert!(orth <= tol && res <= tol, "equal: {orth} {res}");
+        // Values beyond a factor two are left to the Golub–Kahan form.
+        let d: Vec<F<N>> = (0..n).map(|k| f(1.0 + k as f64)).collect();
+        let e: Vec<F<N>> = (0..n - 1).map(|_| f(0.1)).collect();
+        assert!(check_with(d, e, true).is_none(), "wide spectrum must fall back");
+    }
+
+    fn cases<const N: usize>() {
+        let eps = F::<N>::epsilon();
+        let tol = eps * f::<N>(1e4);
+        let mut seed = 7u64;
+        // Random: well separated values, vectors match the replay.
+        let n = 40;
+        let d: Vec<F<N>> = (0..n).map(|_| f(0.1 + 0.9 * lcg(&mut seed))).collect();
+        let e: Vec<F<N>> = (0..n - 1).map(|_| f(0.1 + 0.9 * lcg(&mut seed))).collect();
+        let (orth, res, agree) = check(d, e).unwrap();
+        assert!(orth <= tol && res <= tol, "random: {orth} {res}");
+        assert!(agree <= eps * f::<N>(1e8), "random agreement: {agree}");
+        // Clustered: values within 1e-30 of each other share one cluster.
+        let d: Vec<F<N>> = (0..30).map(|k| F::one() + f::<N>(1e-30) * f::<N>(k as f64)).collect();
+        let e: Vec<F<N>> = (0..29).map(|_| f(1e-20)).collect();
+        let (orth, res, _) = check(d, e).unwrap();
+        assert!(orth <= tol && res <= tol, "clustered: {orth} {res}");
+        // Exactly repeated values: two identical blocks split by e = 0.
+        let half: Vec<f64> = (0..10).map(|_| 0.2 + 0.8 * lcg(&mut seed)).collect();
+        let off: Vec<f64> = (0..9).map(|_| 0.2 + 0.8 * lcg(&mut seed)).collect();
+        let d: Vec<F<N>> = half.iter().chain(&half).map(|&x| f(x)).collect();
+        let mut e: Vec<F<N>> = off.iter().map(|&x| f(x)).collect();
+        e.push(F::zero());
+        e.extend(off.iter().map(|&x| f::<N>(x)));
+        let (orth, res, _) = check(d, e).unwrap();
+        assert!(orth <= tol && res <= tol, "repeated: {orth} {res}");
+        // Mild grading stays on inverse iteration; extreme grading falls back.
+        let d: Vec<F<N>> = (0..20).map(|k| f(0.5f64.powi(k))).collect();
+        let e: Vec<F<N>> = (0..19).map(|k| f(0.5f64.powi(k + 1))).collect();
+        let (orth, res, _) = check(d, e).unwrap();
+        assert!(orth <= tol * f::<N>(1e6) && res <= tol, "graded: {orth} {res}");
+        let d: Vec<F<N>> = (0..20).map(|k| f(1e-30f64.powi(k))).collect();
+        let e: Vec<F<N>> = (0..19).map(|k| f(1e-30f64.powi(k + 1))).collect();
+        assert!(check(d, e).is_none(), "extreme grading must fall back");
+    }
+
+    /// Timing probe: `cargo test --release ... invit_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn invit_timing() {
+        let mut seed = 11u64;
+        for n in [16usize, 32, 60] {
+            let d: Vec<F<16>> = (0..n).map(|_| f(0.1 + 0.9 * lcg(&mut seed))).collect();
+            let e: Vec<F<16>> = (0..n - 1).map(|_| f(0.1 + 0.9 * lcg(&mut seed))).collect();
+            let (mut dq, mut eq) = (d.clone(), e.clone());
+            let mut log = RotationLog::<16>::default();
+            log.keep_v = true;
+            let t0 = std::time::Instant::now();
+            bidiagonal_svd(&mut dq, &mut eq, n, &mut log).unwrap();
+            let qr = t0.elapsed();
+            let rotations = log.v.len();
+            let mut vref = vec![F::zero(); n * n];
+            identity(&mut vref, n);
+            let (mut t, mut sc) = (vec![F::zero(); n * n], vec![F::zero(); 2 * n]);
+            let t0 = std::time::Instant::now();
+            replay_rotations(&mut log.v, &mut vref, n, n, &mut t, &mut sc);
+            let replay = t0.elapsed();
+            let mut v = vec![F::zero(); n * n];
+            let t0 = std::time::Instant::now();
+            assert!(inverse_vectors(&d, &e, &dq, n, &mut v, &mut Default::default()));
+            let invit = t0.elapsed();
+            eprintln!("n {n} rotations {rotations} qr {qr:?} replay {replay:?} invit {invit:?}");
+        }
+    }
+
+    fn read_dump<const N: usize>(path: &std::path::Path) -> (Vec<F<N>>, Vec<F<N>>) {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut lines = text.lines();
+        let mut head = lines.next().unwrap().split_whitespace();
+        let n: usize = head.next().unwrap().parse().unwrap();
+        assert_eq!(head.next().unwrap().parse::<usize>().unwrap(), N);
+        let values: Vec<F<N>> = lines
+            .map(|line| {
+                let mut f = line.split_whitespace();
+                let kind = f.next().unwrap().parse().unwrap();
+                let exponent = f.next().unwrap().parse().unwrap();
+                let mut limbs = [0u64; N];
+                for l in &mut limbs {
+                    *l = u64::from_str_radix(f.next().unwrap(), 16).unwrap();
+                }
+                F::<N>::exact_decode(kind, exponent, limbs)
+            })
+            .collect();
+        (values[..n].to_vec(), values[n..2 * n - 1].to_vec())
+    }
+
+    /// Dumped IPM bidiagonals (`SDPX_INVIT_DUMPS=<dir>` of 1024-bit
+    /// `bidiag-*.txt`): QR, replay and inverse-iteration times, fallbacks,
+    /// and the worst orthogonality, residual and replay agreement.
+    #[test]
+    #[ignore]
+    fn invit_dumps() {
+        let Some(dir) = std::env::var_os("SDPX_INVIT_DUMPS") else { return };
+        let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        let (mut tq, mut tr, mut ti) = (0.0, 0.0, 0.0);
+        let (mut fallbacks, mut worst) = (0, (F::<16>::zero(), F::<16>::zero(), F::<16>::zero()));
+        for path in &paths {
+            let (d, e) = read_dump::<16>(path);
+            let n = d.len();
+            let (mut dq, mut eq) = (d.clone(), e.clone());
+            let mut log = RotationLog::<16>::default();
+            log.keep_v = true;
+            let t0 = std::time::Instant::now();
+            bidiagonal_svd(&mut dq, &mut eq, n, &mut log).unwrap();
+            tq += t0.elapsed().as_secs_f64();
+            let mut vref = vec![F::zero(); n * n];
+            identity(&mut vref, n);
+            let (mut t, mut sc) = (vec![F::zero(); n * n], vec![F::zero(); 2 * n]);
+            let t0 = std::time::Instant::now();
+            replay_rotations(&mut log.v, &mut vref, n, n, &mut t, &mut sc);
+            tr += t0.elapsed().as_secs_f64();
+            let mut v = vec![F::zero(); n * n];
+            let t0 = std::time::Instant::now();
+            let ok = inverse_vectors(&d, &e, &dq, n, &mut v, &mut Default::default());
+            ti += t0.elapsed().as_secs_f64();
+            if !ok {
+                fallbacks += 1;
+                continue;
+            }
+            let (o, r, a) = check(d, e).unwrap();
+            if o > worst.0 { worst.0 = o; }
+            if r > worst.1 { worst.1 = r; }
+            if a > worst.2 { worst.2 = a; }
+        }
+        eprintln!(
+            "{} dumps qr {tq:.3}s replay {tr:.3}s invit {ti:.3}s fallbacks {fallbacks} orth {:.2e} res {:.2e} agree {:.2e}",
+            paths.len(),
+            worst.0.to_f64().unwrap(),
+            worst.1.to_f64().unwrap(),
+            worst.2.to_f64().unwrap()
+        );
+    }
+
+    /// `SDPX_INVIT_DUMPS=<dir>`: shifted normal tridiagonal against the
+    /// Golub–Kahan inverse iteration on dumped bidiagonals within a factor two.
+    #[test]
+    #[ignore]
+    fn normal_vectors_dumps() {
+        let Some(dir) = std::env::var_os("SDPX_INVIT_DUMPS") else { return };
+        let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        let (mut tg, mut tn, mut used) = (0.0, 0.0, 0);
+        for path in &paths {
+            let (d, e) = read_dump::<16>(path);
+            let n = d.len();
+            let (mut dq, mut eq) = (d.clone(), e.clone());
+            let mut log = RotationLog::<16>::default();
+            log.keep_v = true;
+            bidiagonal_svd(&mut dq, &mut eq, n, &mut log).unwrap();
+            let mut vref = vec![F::zero(); n * n];
+            identity(&mut vref, n);
+            let (mut t, mut sc) = (vec![F::zero(); n * n], vec![F::zero(); 2 * n]);
+            replay_rotations(&mut log.v, &mut vref, n, n, &mut t, &mut sc);
+            let mut s = d.clone();
+            dqds_values(&mut s, &e, n, &mut Vec::new()).unwrap();
+            let mut vn = vec![F::zero(); n * n];
+            let t0 = std::time::Instant::now();
+            let ok = normal_vectors(&d, &e, &s, n, &mut vn, &mut Default::default());
+            let t_n = t0.elapsed().as_secs_f64() * 1e3;
+            if !ok {
+                continue;
+            }
+            used += 1;
+            let mut vg = vec![F::zero(); n * n];
+            let t0 = std::time::Instant::now();
+            assert!(inverse_vectors(&d, &e, &s, n, &mut vg, &mut Default::default()));
+            let t_g = t0.elapsed().as_secs_f64() * 1e3;
+            tg += t_g;
+            tn += t_n;
+            let metrics = |v: &[F<16>]| {
+                let mut orth = F::<16>::zero();
+                for a in 0..n {
+                    for b in 0..n {
+                        let dot = F::dot_fma(v[a * n..(a + 1) * n].iter().zip(&v[b * n..(b + 1) * n]));
+                        let err = if a == b { (dot - F::one()).abs() } else { dot.abs() };
+                        if err > orth {
+                            orth = err;
+                        }
+                    }
+                }
+                let smax = s.iter().fold(F::zero(), |m, x| if x.abs() > m { x.abs() } else { m });
+                let (mut res, mut agree) = (F::<16>::zero(), F::<16>::zero());
+                for p in 0..n {
+                    let c = &v[p * n..(p + 1) * n];
+                    let w: Vec<F<16>> = (0..n)
+                        .map(|i| d[i] * c[i] + if i + 1 < n { e[i] * c[i + 1] } else { F::zero() })
+                        .collect();
+                    for i in 0..n {
+                        let z = d[i] * w[i] + if i > 0 { e[i - 1] * w[i - 1] } else { F::zero() };
+                        let r = (z - s[p] * s[p] * c[i]).abs() / (smax * smax);
+                        if r > res {
+                            res = r;
+                        }
+                    }
+                    // The replay orders values as QR left them: match by value.
+                    let q = (0..n)
+                        .min_by(|&a, &b| {
+                            (dq[a].abs() - s[p].abs()).abs().partial_cmp(&(dq[b].abs() - s[p].abs()).abs()).unwrap()
+                        })
+                        .unwrap();
+                    let dot = F::dot_fma(c.iter().zip(&vref[q * n..(q + 1) * n])).abs();
+                    if (F::one() - dot).abs() > agree {
+                        agree = (F::one() - dot).abs();
+                    }
+                }
+                (orth.to_f64().unwrap(), res.to_f64().unwrap(), agree.to_f64().unwrap())
+            };
+            let (go, gr, ga) = metrics(&vg);
+            let (no, nr, na) = metrics(&vn);
+            eprintln!(
+                "n {n:3} gk {t_g:6.1} ms orth {go:.1e} res {gr:.1e} agree {ga:.1e} | normal {t_n:6.1} ms orth {no:.1e} res {nr:.1e} agree {na:.1e}"
+            );
+        }
+        eprintln!("{used} of {} within a factor two: gk {tg:.1} ms normal {tn:.1} ms", paths.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn op_costs() {
+        let mut seed = 3u64;
+        let xs: Vec<F<16>> = (0..4096).map(|_| f(0.5 + lcg(&mut seed))).collect();
+        let reps = 50;
+        macro_rules! time {
+            ($name:expr, $body:expr) => {{
+                let t0 = std::time::Instant::now();
+                let mut acc = F::<16>::zero();
+                for _ in 0..reps {
+                    for i in 0..xs.len() - 1 {
+                        let (a, b) = (xs[i], xs[i + 1]);
+                        acc += $body(a, b);
+                    }
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / (reps * (xs.len() - 1)) as f64;
+                eprintln!("{:8} {ns:7.1} ns {}", $name, acc.to_f64().unwrap() > 0.0);
+            }};
+        }
+        time!("add", |a: F<16>, b: F<16>| a + b);
+        time!("mul", |a: F<16>, b: F<16>| a * b);
+        time!("div", |a: F<16>, b: F<16>| a / b);
+        time!("sqrt", |a: F<16>, _b: F<16>| a.sqrt());
+        time!("hypot", |a: F<16>, b: F<16>| a.hypot(b));
+        time!("fma", |a: F<16>, b: F<16>| a.mul_add(b, a));
+        time!("recip", |a: F<16>, _b: F<16>| a.recip());
+    }
+
+    /// Largest relative difference between dqds and QR singular values.
+    fn dqds_vs_qr<const N: usize>(d: &[F<N>], e: &[F<N>]) -> F<N> {
+        let n = d.len();
+        let (mut dq, mut eq) = (d.to_vec(), e.to_vec());
+        bidiagonal_svd(&mut dq, &mut eq, n, &mut RotationLog::<N>::default()).unwrap();
+        let mut qr: Vec<F<N>> = dq.iter().map(|x| x.abs()).collect();
+        qr.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let mut dd = d.to_vec();
+        dqds_values(&mut dd, e, n, &mut Vec::new()).unwrap();
+        let mut worst = F::zero();
+        for (a, b) in dd.iter().zip(&qr) {
+            let r = (*a - *b).abs() / b.abs();
+            if r > worst {
+                worst = r;
+            }
+        }
+        worst
+    }
+
+    fn dqds_cases<const N: usize>() {
+        let eps = F::<N>::epsilon();
+        let mut seed = 5u64;
+        for n in [3usize, 4, 5, 9, 40] {
+            let d: Vec<F<N>> = (0..n).map(|_| f(0.1 + 0.9 * lcg(&mut seed))).collect();
+            let e: Vec<F<N>> = (0..n - 1).map(|_| f(0.1 + 0.9 * lcg(&mut seed))).collect();
+            let r = dqds_vs_qr(&d, &e);
+            assert!(r <= eps * f::<N>(1e3), "random n {n}: {r}");
+        }
+        // Graded: relative accuracy for tiny singular values.
+        let d: Vec<F<N>> = (0..20).map(|k| f(1e-15f64.powi(k))).collect();
+        let e: Vec<F<N>> = (0..19).map(|k| f(1e-15f64.powi(k + 1))).collect();
+        let r = dqds_vs_qr(&d, &e);
+        assert!(r <= eps * f::<N>(1e4), "graded: {r}");
+        // Splits, a zero diagonal and a 2×2.
+        let mut d: Vec<F<N>> = (0..12).map(|_| f(0.2 + lcg(&mut seed))).collect();
+        let mut e: Vec<F<N>> = (0..11).map(|_| f(0.2 + lcg(&mut seed))).collect();
+        e[4] = F::zero();
+        let r = dqds_vs_qr(&d, &e);
+        assert!(r <= eps * f::<N>(1e3), "split: {r}");
+        d[7] = F::zero();
+        let mut dd = d.clone();
+        dqds_values(&mut dd, &e, 12, &mut Vec::new()).unwrap();
+        assert!(dd[11] == F::zero() || dd[11] <= eps, "zero diagonal: {}", dd[11]);
+        let r = dqds_vs_qr(&[f::<N>(3.0), f(0.5)], &[f::<N>(2.0)]);
+        assert!(r <= eps * f::<N>(10.0), "2x2: {r}");
+    }
+
+    #[test]
+    fn dqds_values_512() {
+        dqds_cases::<8>();
+    }
+
+    #[test]
+    fn dqds_values_1024() {
+        dqds_cases::<16>();
+    }
+
+    /// `SDPX_INVIT_DUMPS=<dir>`: dqds against QR on dumped bidiagonals.
+    #[test]
+    #[ignore]
+    fn dqds_dumps() {
+        let Some(dir) = std::env::var_os("SDPX_INVIT_DUMPS") else { return };
+        let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        let (mut tq, mut tdq, mut worst) = (0.0, 0.0, F::<16>::zero());
+        for path in &paths {
+            let (d, e) = read_dump::<16>(path);
+            let n = d.len();
+            let (mut dq, mut eq) = (d.clone(), e.clone());
+            let t0 = std::time::Instant::now();
+            bidiagonal_svd(&mut dq, &mut eq, n, &mut RotationLog::<16>::default()).unwrap();
+            tq += t0.elapsed().as_secs_f64();
+            let mut dd = d.clone();
+            let t0 = std::time::Instant::now();
+            dqds_values(&mut dd, &e, n, &mut Vec::new()).unwrap();
+            tdq += t0.elapsed().as_secs_f64();
+            let r = dqds_vs_qr(&d, &e);
+            if r > worst {
+                worst = r;
+            }
+        }
+        eprintln!(
+            "{} dumps qr {tq:.3}s dqds {tdq:.3}s worst relative {:.2e}",
+            paths.len(),
+            worst.to_f64().unwrap()
+        );
+    }
+
+    #[test]
+    fn inverse_vectors_512() {
+        cases::<8>();
+        normal_cases::<8>();
+    }
+
+    #[test]
+    fn inverse_vectors_1024() {
+        cases::<16>();
+        normal_cases::<16>();
+    }
+}

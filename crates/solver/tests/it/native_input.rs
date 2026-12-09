@@ -47,10 +47,14 @@ fn native_cli_status_settings_and_precision() {
             .output()
             .unwrap()
     };
-    let widest = cfg!(feature = "all-precisions").then_some("2048");
-    for precision in ["53", "128", "256", "512", "768", "1024"]
+    let extra: &[&str] = if cfg!(feature = "all-precisions") {
+        &["768", "2048"]
+    } else {
+        &[]
+    };
+    for precision in ["53", "128", "256", "512", "1024"]
         .into_iter()
-        .chain(widest)
+        .chain(extra.iter().copied())
     {
         let output = run(&["--precision", precision, "--threads", "1"]);
         assert!(
@@ -66,7 +70,6 @@ fn native_cli_status_settings_and_precision() {
         assert_eq!(point["output_rank"], 0);
         assert_eq!(point["settings"]["equilibrate_enable"], true);
         assert_eq!(point["settings"]["presolve_enable"], true);
-        assert_eq!(point["settings"]["chordal_decomposition_enable"], true);
         assert!(point["api_seconds"].as_f64().unwrap() > 0.0);
         assert_eq!(point["x"][0].is_string(), precision != "53");
         if precision == "53" || precision == "256" {

@@ -49,14 +49,14 @@ typedef struct {
  sdpx_scalars basis, weights;
 } sdpx_sampled_block;
 typedef struct {
- /* precision_bits: 53 (binary64), or 128, 256, 512, 768, 1024 (MPFR) by
+ /* precision_bits: 53 (binary64), or 128, 256, 512, 1024 (MPFR) by
   * default; builds with all-precisions accept every 128..2048 step 64. */
  uint32_t abi_version, struct_size, precision_bits, max_iter;
  /* max_threads budgets the cone worker pool and eligible KKT factorization.
   * It is not a total process thread limit. Native BLAS threads are separate.
   * kkt_form: 0 auto, 1 augmented, 2 condensed. */
  /* preprocessing_flags: bit 0 Ruiz equilibration, bit 1 presolve,
-  * bit 2 chordal decomposition. Defaults to SDPX_PREPROCESS_ALL (7).
+  * bit 2 retained as a no-op for ABI compatibility. Defaults to SDPX_PREPROCESS_ALL (7).
   * Clear individual bits to disable; unknown bits are rejected. */
  uint32_t verbose, preprocessing_flags, max_threads, kkt_form;
  uint32_t reserved_0; /* Reserved ABI slot; must be zero. */
@@ -84,6 +84,8 @@ int32_t sdpx_default_settings_v4(sdpx_settings *out);
 /* Initialize optional MPI and return the active world size (1 in serial).
  * Every MPI rank must enter the same sequence of solver operations. */
 int32_t sdpx_mpi_world_size(void);
+/* Finalize MPI only when SDPX initialized it (no-op otherwise). */
+int32_t sdpx_mpi_finalize(void);
 int32_t sdpx_prepare(const sdpx_csc *P, const sdpx_scalars *q, const sdpx_csc *A, const sdpx_scalars *b, const sdpx_cone *cones, uint64_t cone_count, const sdpx_settings *settings, sdpx_handle **out);
 /* Sampled input entrypoint, introduced in ABI 3; uses current settings layout.
  * Factor arrays and blocks are copied before return, as with CSC inputs. */
@@ -91,12 +93,12 @@ int32_t sdpx_prepare_sampled(const sdpx_csc *P, const sdpx_scalars *q, const sdp
 int32_t sdpx_solve(sdpx_handle *handle);
 /* Both q and b required; dimensions fixed. Successful update invalidates result.
  * prepare may change the internal structure when preprocessing is enabled.
- * Updates retain upstream rejection if presolve/chordal actually changed it.
- * To guarantee reusable q/b updates, clear SDPX_PREPROCESS_PRESOLVE and
- * SDPX_PREPROCESS_CHORDAL before prepare; Ruiz may remain enabled. */
+ * Updates retain upstream rejection if presolve actually changed it.
+ * To guarantee reusable q/b updates, clear SDPX_PREPROCESS_PRESOLVE
+ * before prepare; Ruiz may remain enabled. */
 int32_t sdpx_update(sdpx_handle *handle, const sdpx_scalars *q, const sdpx_scalars *b);
 int32_t sdpx_get_info(sdpx_handle *handle, sdpx_info *out);
-/* Actual factorization name (e.g. qdldl, faer, condensed_qdldl).
+/* Actual factorization name (e.g. qdldl, arrow, condensed_dense_block).
  * Available after prepare; locks the handle like other handle operations.
  * Query with NULL,0. required receives bytes including trailing NUL.
  * Insufficient capacity returns 6 without copying a partial name. */

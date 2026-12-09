@@ -6,8 +6,8 @@ MPI, BLAS, Julia or Python runtime.
 
 ```sh
 cargo build --locked --release -p sdpx-pmp
-./target/release/sdpx-pmp2sdp --input problem.json --output problem-sdp --precision 768
-./target/release/sdpx problem-sdp --precision 768
+./target/release/sdpx-pmp2sdp --input problem.json --output problem-sdp --precision 512
+./target/release/sdpx problem-sdp --precision 512
 ```
 
 Use `--threads 8` to convert up to eight independent blocks concurrently.
@@ -26,7 +26,7 @@ prefactor cannot be inferred, the valid supplied samples are retained.
 `--keep-samples` keeps the given points, scalings and bases instead.
 
 Input: SDPB JSON or legacy XML. Output: a new, uncompressed SDP directory.
-Existing paths are refused. The CLI supports MPFR at 128, 256, 512, 768 or 1024 bits by default —
+Existing paths are refused. The CLI supports MPFR at 128, 256, 512 or 1024 bits by default —
 `all-precisions` builds accept every 64-bit increment from 128 through 2048.
 The library accepts `MpFloat<N>` with at least 128 bits.
 Use the same precision when solving the converted problem.

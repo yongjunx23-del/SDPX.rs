@@ -1,10 +1,10 @@
 //! Rust-owned SDPX ABI. See include/sdpx.h for pointer and ownership contracts.
 use sdpx_arithmetic::{with_frontend_precisions, MpFloat, FRONTEND_PRECISION_HELP};
-use sdpx_solver::solver::traits::Settings as SolverSettings;
 use sdpx_solver::{
-    algebra::{CscMatrix, FloatT},
+    algebra::CscMatrix,
     solver::{
-        DefaultSettings, DefaultSolver, IPSolver, SampledBlock as CoreSampledBlock, SupportedConeT,
+        DefaultSettings, DefaultSolver, PrecompiledSolver, SampledBlock as CoreSampledBlock,
+        SupportedConeT,
     },
 };
 use std::{
@@ -25,7 +25,6 @@ type Result<T> = std::result::Result<T, (i32, String)>;
 fn invalid(s: impl Into<String>) -> (i32, String) {
     (1, s.into())
 }
-use sdpx_solver::receipt::peak_rss_bytes;
 thread_local! { static ERROR: RefCell<String> = const { RefCell::new(String::new()) }; }
 fn boundary(f: impl FnOnce() -> Result<()>) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -185,7 +184,7 @@ unsafe fn string<'a>(p: *const c_char) -> Result<&'a str> {
         .to_str()
         .map_err(|_| invalid("decimal is not UTF-8"))
 }
-trait Scalar: FloatT {
+trait Scalar: PrecompiledSolver {
     fn decimal(s: &str) -> Result<Self>;
 }
 impl Scalar for f64 {
@@ -195,7 +194,7 @@ impl Scalar for f64 {
 }
 impl<const N: usize> Scalar for MpFloat<N>
 where
-    MpFloat<N>: FloatT,
+    MpFloat<N>: PrecompiledSolver,
 {
     fn decimal(s: &str) -> Result<Self> {
         s.parse().map_err(|_| invalid("invalid decimal"))
@@ -266,7 +265,9 @@ unsafe fn cones<T: Scalar>(input: &[Cone]) -> Result<Vec<SupportedConeT<T>>> {
             return Err(invalid("nonzero cone reserved field"));
         }
         let d = usize::try_from(c.dim).map_err(|_| invalid("cone dimension overflow"))?;
-        let a = scalars::<T>(&c.alpha)?;
+        let _a = scalars::<T>(&c.alpha)?;
+        #[cfg(feature = "extra-cones")]
+        let a = _a;
         if d == 0 {
             return Err(invalid("cone dimension must be positive"));
         }
@@ -275,9 +276,18 @@ unsafe fn cones<T: Scalar>(input: &[Cone]) -> Result<Vec<SupportedConeT<T>>> {
             1 => NonnegativeConeT(d),
             2 => SecondOrderConeT(d),
             3 => PSDTriangleConeT(d),
+            #[cfg(feature = "extra-cones")]
             4 if d == 3 => ExponentialConeT(),
+            #[cfg(feature = "extra-cones")]
             5 if d == 3 && a.len() == 1 => PowerConeT(a[0]),
+            #[cfg(feature = "extra-cones")]
             6 => GenPowerConeT(a, d),
+            #[cfg(not(feature = "extra-cones"))]
+            4 | 5 | 6 => {
+                return Err(invalid(
+                    "exponential/power cones require the extra-cones feature",
+                ))
+            }
             7 => OpRelEntropyConeT(d),
             8 => OpRelEntropyLimitConeT(d, c.reserved as usize),
             _ => return Err(invalid("invalid cone kind/dimension/parameters")),
@@ -334,16 +344,12 @@ unsafe fn settings<T: Scalar>(s: &Settings) -> Result<DefaultSettings<T>> {
     v.verbose = s.verbose != 0;
     v.equilibrate_enable = s.preprocessing_flags & PREPROCESS_RUIZ != 0;
     v.time_limit = s.time_limit;
-    v.max_threads = s.max_threads.max(1);
+    v.max_threads = s.max_threads;
     // Reuse the core's symbolic fill/work estimate. A thread budget alone
     // does not determine whether supernodal factorization is worthwhile.
     // "auto" keeps QDLDL semantics for MpFloat while allowing the
     // structurally-detected arrow factorization when it applies.
-    // SDPX_DIRECT_SOLVE pins the backend for A/B measurements.
-    v.direct_solve_method = match std::env::var("SDPX_DIRECT_SOLVE") {
-        Ok(m) if m == "qdldl" || m == "auto" => m,
-        _ => "auto".to_string(),
-    };
+    v.direct_solve_method = "auto".to_string();
     v.kkt_form = match s.kkt_form {
         0 => "auto",
         1 => "augmented",
@@ -353,11 +359,11 @@ unsafe fn settings<T: Scalar>(s: &Settings) -> Result<DefaultSettings<T>> {
     .into();
     v.presolve_enable = s.preprocessing_flags & PREPROCESS_PRESOLVE != 0;
     v.input_sparse_dropzeros = false;
-    v.chordal_decomposition_enable = s.preprocessing_flags & PREPROCESS_CHORDAL != 0;
-    let tolerance = v.tol_feas;
-    let parse = |p| -> Result<T> {
+    // PREPROCESS_CHORDAL bit is accepted for C ABI compatibility (no-op).
+    let _ = PREPROCESS_CHORDAL;
+    let parse = |p, default: T| -> Result<T> {
         let x = if p == ptr::null() {
-            tolerance
+            default
         } else {
             T::decimal(string(p)?)?
         };
@@ -367,11 +373,11 @@ unsafe fn settings<T: Scalar>(s: &Settings) -> Result<DefaultSettings<T>> {
             Ok(x)
         }
     };
-    v.tol_gap_abs = parse(s.tol_gap_abs)?;
-    v.tol_gap_rel = parse(s.tol_gap_rel)?;
-    v.tol_feas = parse(s.tol_feas)?;
-    v.tol_infeas_abs = parse(s.tol_infeas_abs)?;
-    v.tol_infeas_rel = parse(s.tol_infeas_rel)?;
+    v.tol_gap_abs = parse(s.tol_gap_abs, v.tol_gap_abs)?;
+    v.tol_gap_rel = parse(s.tol_gap_rel, v.tol_gap_rel)?;
+    v.tol_feas = parse(s.tol_feas, v.tol_feas)?;
+    v.tol_infeas_abs = parse(s.tol_infeas_abs, v.tol_infeas_abs)?;
+    v.tol_infeas_rel = parse(s.tol_infeas_rel, v.tol_infeas_rel)?;
     // Keep the core's independent kappa/tau default; it is not tol_feas.
     // The reduced ("almost solved") tolerances keep the core defaults: Float64
     // gets upstream Clarabel's 5e-5/1e-4/5e-12 values and MPFR gets the
@@ -406,7 +412,7 @@ impl<T: Scalar> Typed<T> {
         let cones = cones(c)?;
         let settings = settings(s)?;
         let solver = match blocks {
-            Some(blocks) => DefaultSolver::new_sampled(
+            Some(blocks) => T::precompiled_new_sampled(
                 &p,
                 &q,
                 &a,
@@ -415,7 +421,7 @@ impl<T: Scalar> Typed<T> {
                 sampled_blocks(blocks)?,
                 settings,
             ),
-            None => DefaultSolver::new(&p, &q, &a, &b, &cones, settings),
+            None => T::precompiled_new(&p, &q, &a, &b, &cones, settings),
         }
         .map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
@@ -426,18 +432,9 @@ impl<T: Scalar> Typed<T> {
     }
     fn solve(&mut self) -> Result<()> {
         self.solved = false;
-        // Reset per-solve phase aggregation so the receipt covers this solve.
-        sdpx_solver::receipt::drain();
-        self.solver.solve();
+        T::precompiled_solve(&mut self.solver);
         self.solved = true;
-        self.emit_receipt();
         Ok(())
-    }
-    /// JSON execution receipt (plan PR-01), written when `SDPX_RECEIPT` names
-    /// a path. Records identities, counts and aggregated phase timings; never
-    /// fails the solve on I/O errors.
-    fn emit_receipt(&self) {
-        sdpx_solver::receipt::write(&self.solver, peak_rss_bytes());
     }
     unsafe fn update(&mut self, q: &Scalars, b: &Scalars) -> Result<()> {
         if q.count != self.solver.solution.x.len() as u64
@@ -447,13 +444,9 @@ impl<T: Scalar> Typed<T> {
         }
         let q: Vec<T> = scalars(q)?;
         let b: Vec<T> = scalars(b)?;
-        self.solver
-            .update_q(&q)
-            .map_err(|e| invalid(e.to_string()))?;
-        self.solver
-            .update_b(&b)
-            .map_err(|e| invalid(e.to_string()))?;
+        T::precompiled_update_q(&mut self.solver, &q).map_err(|e| invalid(e.to_string()))?;
         self.solved = false;
+        T::precompiled_update_b(&mut self.solver, &b).map_err(|e| invalid(e.to_string()))?;
         Ok(())
     }
     fn info(&self) -> Info {
@@ -476,52 +469,112 @@ impl<T: Scalar> Typed<T> {
             n: s.x.len() as u64,
             m: s.z.len() as u64,
             solve_time: if self.solved { s.solve_time } else { 0.0 },
-            objective: s.obj_val.to_f64().unwrap_or(f64::NAN),
-            dual_objective: s.obj_val_dual.to_f64().unwrap_or(f64::NAN),
-            primal_residual: s.r_prim.to_f64().unwrap_or(f64::NAN),
-            dual_residual: s.r_dual.to_f64().unwrap_or(f64::NAN),
-            gap_abs: i.gap_abs.to_f64().unwrap_or(f64::NAN),
-            gap_rel: i.gap_rel.to_f64().unwrap_or(f64::NAN),
+            objective: if self.solved {
+                s.obj_val.to_f64().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            },
+            dual_objective: if self.solved {
+                s.obj_val_dual.to_f64().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            },
+            primal_residual: if self.solved {
+                s.r_prim.to_f64().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            },
+            dual_residual: if self.solved {
+                s.r_dual.to_f64().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            },
+            gap_abs: if self.solved {
+                i.gap_abs.to_f64().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            },
+            gap_rel: if self.solved {
+                i.gap_rel.to_f64().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            },
         }
     }
-    fn result(&self) -> Result<Vec<T>> {
-        if !self.solved {
-            return Err((7, "solve required before reading result".into()));
-        }
+    fn scalars_tail(&self) -> [T; 6] {
         let s = &self.solver.solution;
-        let mut r = Vec::with_capacity(s.x.len() + s.z.len() + s.s.len() + 6);
-        r.extend_from_slice(&s.x);
-        r.extend_from_slice(&s.z);
-        r.extend_from_slice(&s.s);
-        r.extend_from_slice(&[
+        [
             s.obj_val,
             s.obj_val_dual,
             s.r_prim,
             s.r_dual,
             self.solver.info.gap_abs,
             self.solver.info.gap_rel,
-        ]);
+        ]
+    }
+    #[cfg(test)]
+    fn result(&self) -> Result<Vec<T>> {
+        if !self.solved {
+            return Err((7, "solve required before reading result".into()));
+        }
+        let s = &self.solver.solution;
+        let tail = self.scalars_tail();
+        let mut r = Vec::with_capacity(s.x.len() + s.z.len() + s.s.len() + tail.len());
+        r.extend_from_slice(&s.x);
+        r.extend_from_slice(&s.z);
+        r.extend_from_slice(&s.s);
+        r.extend_from_slice(&tail);
         Ok(r)
     }
-    fn f64_result(&self) -> Result<Vec<f64>> {
-        Ok(self
-            .result()?
-            .iter()
-            .map(|x| x.to_f64().unwrap_or(f64::NAN))
-            .collect())
+    unsafe fn write_f64_result(
+        &self,
+        out: *mut f64,
+        capacity: u64,
+        required: *mut u64,
+    ) -> Result<()> {
+        if !self.solved {
+            return Err((7, "solve required before reading result".into()));
+        }
+        pointer(required)?;
+        let s = &self.solver.solution;
+        let tail = self.scalars_tail();
+        let total = s.x.len() + s.z.len() + s.s.len() + tail.len();
+        ptr::write(required, total as u64);
+        if out.is_null() && capacity == 0 {
+            return Ok(());
+        }
+        if capacity < total as u64 {
+            return Err((6, "insufficient output capacity".into()));
+        }
+        pointer(out)?;
+        let mut cursor = out;
+        for slice in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
+            for v in slice {
+                ptr::write(cursor, v.to_f64().unwrap_or(f64::NAN));
+                cursor = cursor.add(1);
+            }
+        }
+        Ok(())
     }
     fn decimal_result(&self) -> Result<Vec<u8>> {
+        if !self.solved {
+            return Err((7, "solve required before reading result".into()));
+        }
+        let s = &self.solver.solution;
+        let tail = self.scalars_tail();
         let digits = (self.bits as usize * 30103 / 100000) + 4;
         let mut bytes = Vec::new();
         // Reuse one formatting buffer instead of allocating per element; the
         // emitted text is identical.
         let mut text = String::new();
-        for x in self.result()? {
-            use std::fmt::Write as _;
-            text.clear();
-            write!(text, "{x:.digits$e}").expect("String formatting is infallible");
-            bytes.extend_from_slice(text.as_bytes());
-            bytes.push(0)
+        for slice in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
+            for x in slice {
+                use std::fmt::Write as _;
+                text.clear();
+                write!(text, "{x:.digits$e}").expect("String formatting is infallible");
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.push(0);
+            }
         }
         Ok(bytes)
     }
@@ -682,7 +735,15 @@ pub unsafe extern "C" fn sdpx_get_info(h: *mut Handle, out: *mut Info) -> i32 {
 /// distributed — callers should treat that as a launch failure.
 #[no_mangle]
 pub unsafe extern "C" fn sdpx_mpi_world_size() -> i32 {
-    sdpx_solver::mpi_world_size()
+    catch_unwind(sdpx_solver::mpi_world_size).unwrap_or(-1)
+}
+/// Finalize MPI if SDPX initialized it (no-op when serial or host-owned).
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_mpi_finalize() -> i32 {
+    boundary(|| {
+        sdpx_solver::mpi_finalize();
+        Ok(())
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sdpx_get_solver_name(
@@ -728,7 +789,7 @@ pub unsafe extern "C" fn sdpx_result_f64(
 ) -> i32 {
     boundary(|| {
         operate(h, |e| {
-            output(&dispatch!(e, s, s.f64_result())?, out, capacity, required)
+            dispatch!(e, s, s.write_f64_result(out, capacity, required))
         })
     })
 }

@@ -104,8 +104,6 @@ fn restart_rejects_different_structure() {
 
 #[test]
 fn restart_rejects_invalid_iterate_and_scaling_before_assignment() {
-    use sdpx_solver::solver::traits::Variables;
-
     let (p, q, a, b, cones) = lp();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("iterate.ckpt");

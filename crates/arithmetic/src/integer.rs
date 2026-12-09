@@ -48,7 +48,11 @@ impl Drop for ExactInteger {
 impl ExactInteger {
     /// Number of significant bits; 0 for zero.
     pub fn bit_length(&self) -> u64 {
-        unsafe { gmp::mpz_sizeinbase(&self.raw, 2) as u64 }
+        if self.is_zero() {
+            0
+        } else {
+            unsafe { gmp::mpz_sizeinbase(&self.raw, 2) as u64 }
+        }
     }
 
     pub fn is_zero(&self) -> bool {
@@ -58,19 +62,30 @@ impl ExactInteger {
     /// Exact reconstruction of `self * 2^shift` with a single rounding at the
     /// destination precision.
     pub fn to_mpfloat_scaled<const N: usize>(&self, shift: i64) -> MpFloat<N> {
-        // Copy the integer into MPFR exactly, then apply one exact power-of-two
-        // scale. mpfr_set_z is exact whenever the value fits; the scale below is
-        // the only inexact step and rounds once, nearest-even.
-        let out = unsafe {
+        // `mpfr_set_z_2exp` applies the binary shift before exponent clamping,
+        // avoiding premature overflow when `self` exceeds `emax` while
+        // `self * 2^shift` is normal, and rounds once nearest-even.
+        unsafe {
             let mut z = MaybeUninit::uninit();
             gmp_mpfr_sys::mpfr::init2(z.as_mut_ptr(), MpFloat::<N>::PRECISION_BITS as _);
             let mut z = z.assume_init();
+            #[allow(irrefutable_let_patterns)]
+            if let Ok(exp) = gmp_mpfr_sys::mpfr::exp_t::try_from(shift) {
+                gmp_mpfr_sys::mpfr::set_z_2exp(
+                    &mut z,
+                    &self.raw,
+                    exp,
+                    gmp_mpfr_sys::mpfr::rnd_t::RNDN,
+                );
+                let out = MpFloat::<N>::from_mpfr_descriptor(&z);
+                gmp_mpfr_sys::mpfr::clear(&mut z);
+                return out;
+            }
             gmp_mpfr_sys::mpfr::set_z(&mut z, &self.raw, gmp_mpfr_sys::mpfr::rnd_t::RNDN);
             let out = MpFloat::<N>::from_mpfr_descriptor(&z);
             gmp_mpfr_sys::mpfr::clear(&mut z);
-            out
-        };
-        scale_by_power_of_two(&out, shift)
+            scale_by_power_of_two(&out, shift)
+        }
     }
 }
 

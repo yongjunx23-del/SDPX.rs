@@ -20,7 +20,6 @@ where
 
 pub(crate) type Matrix<T> = DenseStorageMatrix<Vec<T>, T>;
 pub(crate) type BorrowedMatrix<'a, T> = DenseStorageMatrix<&'a [T], T>;
-pub(crate) type BorrowedMatrixMut<'a, T> = DenseStorageMatrix<&'a mut [T], T>;
 
 impl<S, T> ShapedMatrix for DenseStorageMatrix<S, T>
 where
@@ -202,22 +201,6 @@ where
                 v[k] = self.src[(row, col)];
                 k += 1;
             }
-        }
-    }
-}
-
-// ------------------------------------------------
-// BorrowedMatrixMut implementation
-
-impl<'a, T> BorrowedMatrixMut<'a, T>
-where
-    T: FloatT,
-{
-    pub fn from_slice_mut(data: &'a mut [T], m: usize, n: usize) -> Self {
-        Self {
-            size: (m, n),
-            data,
-            phantom: std::marker::PhantomData::<T>,
         }
     }
 }

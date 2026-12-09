@@ -1077,6 +1077,48 @@ fn exact_div_matches_mpfr_bitwise() {
 }
 
 #[test]
+fn dot_fma2_underflow_and_bit_conversions() {
+    fn check<const N: usize>() {
+        let z = MpFloat::<N>::zero();
+        let m = -MpFloat::<N>::min_positive_value();
+        let r1 = MpFloat::<N>::dot_fma2(&z, &z, &m, &m);
+        let r2 = MpFloat::<N>::dot_fma2(&m, &m, &z, &z);
+        assert!(r1.is_zero() && !r1.is_sign_negative(), "N={N} r1={r1:?}");
+        assert!(r2.is_zero() && !r2.is_sign_negative(), "N={N} r2={r2:?}");
+        // Bit-level from_f64 / to_f64 / scale_pow2 / epsilon consistency
+        for v in [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            std::f64::consts::PI,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let x = MpFloat::<N>::from_f64(v).unwrap();
+            let back = x.to_f64().unwrap();
+            assert_eq!(back.to_bits(), v.to_bits(), "N={N} v={v:e}");
+        }
+        assert!(MpFloat::<N>::from_f64(f64::NAN).unwrap().is_nan());
+        let a = MpFloat::<N>::from_f64(1.375).unwrap();
+        assert_eq!(a.scale_pow2(5), a * MpFloat::<N>::from_u64(32).unwrap());
+        assert_eq!(a.scale_pow2(-3), a / MpFloat::<N>::from_u64(8).unwrap());
+        assert_eq!(
+            MpFloat::<N>::from_i64(i64::MIN).unwrap().to_i64(),
+            Some(i64::MIN)
+        );
+    }
+    check::<2>();
+    check::<4>();
+    check::<8>();
+    check::<12>();
+}
+
+#[test]
 fn external_exponents_do_not_wrap() {
     type F = MpFloat<2>;
     let exponent = i64::from(i32::MAX) + 1;

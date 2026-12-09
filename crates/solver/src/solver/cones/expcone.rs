@@ -1,12 +1,12 @@
 use crate::{
-    algebra::{AsFloatT, DenseMatrixSym3, FloatT, ScalarMath, VectorMath},
+    algebra::{AsFloatT, FloatT, ScalarMath, VectorMath},
     solver::{core::ScalingStrategy, CoreSettings},
 };
 
 use super::{
     nonsymmetric_common::{
-        backtrack_search_screened, certain_positive, certain_sign, Nonsymmetric3DCone,
-        NonsymmetricCone,
+        backtrack_search_screened, certain_positive, certain_sign, DenseMatrixSym3,
+        Nonsymmetric3DCone, NonsymmetricCone,
     },
     Cone, Nonsymmetric3DConeUtils, PrimalOrDualCone,
 };
@@ -464,18 +464,27 @@ where
         w += q * (logz * logz / (3.).as_T() - logz * (1.5).as_T() + T::one());
     }
 
-    // Initialize the residual
+    // Initialize the residual and run fourth-order Fritsch refinement until
+    // full working-precision convergence (at most 8 iterations; covers >4096 bits).
     let mut r = z - w - w.logsafe();
+    let four: T = (4.0).as_T();
+    let tol = four * T::epsilon() * (T::one() + z.abs());
+    let two: T = (2.0).as_T();
+    let three: T = (3.0).as_T();
+    let half: T = (0.5).as_T();
 
-    // Santiago suggests two refinement iterations only
-    for _ in 0..2 {
+    for _ in 0..8 {
+        if !r.is_finite() || r.abs() <= tol {
+            break;
+        }
         let wp1 = w + T::one();
-        let t = wp1 * (wp1 + (r * (2.).as_T()) / (3.0).as_T());
-        w *= T::one() + (r / wp1) * (t - r * (0.5).as_T()) / (t - r);
-
-        let r_4th = r * r * r * r;
-        let wp1_6th = wp1 * wp1 * wp1 * wp1 * wp1 * wp1;
-        r = (w * w * (2.).as_T() - w * (8.).as_T() - T::one()) / (wp1_6th * (72.0).as_T()) * r_4th;
+        let t = wp1 * (wp1 + (r * two) / three);
+        let denom = t - r;
+        if !denom.is_finite() || denom == T::zero() {
+            break;
+        }
+        w *= T::one() + (r / wp1) * (t - r * half) / denom;
+        r = z - w - w.logsafe();
     }
 
     w
@@ -493,6 +502,17 @@ fn test_wright_omega() {
         let err = f64::abs(z - zsolved);
         assert!((err / z) < 1e-9);
     }
+
+    // High-precision Bits256 check at z = 4.14 (just past 1 + π branch boundary).
+    use num_traits::FromPrimitive;
+    use sdpx_arithmetic::Scalar;
+    let z = sdpx_arithmetic::Bits256::from_f64(4.14).unwrap();
+    let y = _wright_omega(z);
+    let resid = (z - y - y.logsafe()).abs();
+    assert!(
+        resid < sdpx_arithmetic::Bits256::from_f64(1e-70).unwrap(),
+        "Bits256 wright_omega residual too large: {resid}"
+    );
 }
 
 /// Binary64 screen for `is_primal_feasible`: s1, s2 > 0 and
@@ -504,11 +524,18 @@ fn exp_primal_screen(w: &[f64], e: &[f64], _: f64) -> Option<bool> {
         _ => return None,
     }
     let eps = f64::EPSILON;
-    let l = (w[2] / w[1]).ln();
+    let ratio = w[2] / w[1];
+    if !(ratio >= f64::MIN_POSITIVE && ratio.is_finite()) {
+        return None;
+    }
+    let l = ratio.ln();
     let r = w[1] * l - w[0];
     let dl = 1.01 * (e[2] / w[2] + e[1] / w[1]) + 4.0 * eps * (1.0 + l.abs());
-    let bound =
-        w[1] * dl + 1.01 * l.abs() * e[1] + e[0] + 8.0 * eps * ((w[1] * l).abs() + w[0].abs());
+    let bound = w[1] * dl
+        + 1.01 * l.abs() * e[1]
+        + e[0]
+        + 8.0 * eps * ((w[1] * l).abs() + w[0].abs())
+        + 4.0 * f64::MIN_POSITIVE;
     certain_sign(r, bound)
 }
 
@@ -521,14 +548,19 @@ fn exp_dual_screen(w: &[f64], e: &[f64], _: f64) -> Option<bool> {
         _ => return None,
     }
     let eps = f64::EPSILON;
-    let l = (-w[2] / w[0]).ln();
+    let ratio = -w[2] / w[0];
+    if !(ratio >= f64::MIN_POSITIVE && ratio.is_finite()) {
+        return None;
+    }
+    let l = ratio.ln();
     let r = w[1] - w[0] - w[0] * l;
     let dl = 1.01 * (e[2] / w[2] + e[0] / -w[0]) + 4.0 * eps * (1.0 + l.abs());
     let bound = e[1]
         + e[0]
         + -w[0] * dl
         + 1.01 * l.abs() * e[0]
-        + 8.0 * eps * (w[1].abs() + w[0].abs() + (w[0] * l).abs());
+        + 8.0 * eps * (w[1].abs() + w[0].abs() + (w[0] * l).abs())
+        + 4.0 * f64::MIN_POSITIVE;
     certain_sign(r, bound)
 }
 
@@ -633,5 +665,38 @@ mod screened_step_tests {
                 fa,
             );
         }
+        // Underflowed α (~2^-1200) with huge dq must fall back to exact MPFR.
+        let cone = PowerCone::<F>::new(F::from_f64(0.5).unwrap());
+        let q = [
+            F::from_f64(1.0).unwrap(),
+            F::from_f64(1.0).unwrap(),
+            F::from_f64(0.999).unwrap(),
+        ];
+        let dq = [F::zero(), F::zero(), F::from_f64(1e140).unwrap()];
+        let alpha_init = F::one().scale_pow2(-1200);
+        let alpha_min = F::one().scale_pow2(-1300);
+        let step = F::from_f64(0.5).unwrap();
+        let mut work = vec![F::zero(); 3];
+        let a = backtrack_search(
+            &dq,
+            &q,
+            alpha_init,
+            alpha_min,
+            step,
+            |s| cone.is_primal_feasible(s),
+            &mut work,
+        );
+        let b = backtrack_search_screened(
+            &dq,
+            &q,
+            alpha_init,
+            alpha_min,
+            step,
+            |s| cone.is_primal_feasible(s),
+            crate::solver::cones::powcone::pow_primal_screen,
+            F::from_f64(0.5).unwrap(),
+            &mut work,
+        );
+        assert_eq!(a, b);
     }
 }

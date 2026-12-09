@@ -7,6 +7,7 @@ use enum_dispatch::*;
 #[enum_dispatch(SparseExpansionMapTrait)]
 pub(crate) enum SparseExpansionMap {
     SOCExpansionMap(SOCExpansionMap),
+    #[cfg(feature = "extra-cones")]
     GenPowExpansionMap(GenPowExpansionMap),
 }
 
@@ -16,6 +17,7 @@ where
     T: FloatT,
 {
     SecondOrderCone(&'a SecondOrderCone<T>),
+    #[cfg(feature = "extra-cones")]
     GenPowerCone(&'a GenPowerCone<T>),
 }
 
@@ -26,6 +28,7 @@ where
     pub(crate) fn to_sparse_expansion(&self) -> Option<SparseExpansionCone<'_, T>> {
         match self {
             SupportedCone::SecondOrderCone(sc) => Some(SparseExpansionCone::SecondOrderCone(sc)),
+            #[cfg(feature = "extra-cones")]
             SupportedCone::GenPowerCone(sc) => Some(SparseExpansionCone::GenPowerCone(sc)),
             _ => None,
         }
@@ -92,12 +95,14 @@ macro_rules! impl_map_recover {
             pub(crate) fn recover_map(&self, map: &'a SparseExpansionMap) -> &'a $MAP {
                 match map {
                     SparseExpansionMap::$MAP(map) => map,
+                    #[cfg(feature = "extra-cones")]
                     _ => panic!(),
                 }
             }
             pub(crate) fn recover_map_mut(&self, map: &'a mut SparseExpansionMap) -> &'a mut $MAP {
                 match map {
                     SparseExpansionMap::$MAP(map) => map,
+                    #[cfg(feature = "extra-cones")]
                     _ => panic!(),
                 }
             }
@@ -224,6 +229,7 @@ where
 // Generalized power cone data map
 //--------------------------------------
 
+#[cfg(feature = "extra-cones")]
 pub(crate) struct GenPowExpansionMap {
     pub(crate) p: Vec<usize>, //off diag dense columns p
     pub(crate) q: Vec<usize>, //off diag dense columns q
@@ -231,6 +237,7 @@ pub(crate) struct GenPowExpansionMap {
     pub(crate) D: [usize; 3], //diag D
 }
 
+#[cfg(feature = "extra-cones")]
 impl GenPowExpansionMap {
     pub fn new<T: FloatT>(cone: &GenPowerCone<T>) -> Self {
         let p = vec![0; cone.numel()];
@@ -241,6 +248,7 @@ impl GenPowExpansionMap {
     }
 }
 
+#[cfg(feature = "extra-cones")]
 impl SparseExpansionMapTrait for GenPowExpansionMap {
     fn pdim(&self) -> usize {
         3
@@ -253,8 +261,10 @@ impl SparseExpansionMapTrait for GenPowExpansionMap {
     }
 }
 
+#[cfg(feature = "extra-cones")]
 impl_map_recover!(GenPowerCone, GenPowExpansionMap);
 
+#[cfg(feature = "extra-cones")]
 impl<T> SparseExpansionConeTrait<T> for &'_ GenPowerCone<T>
 where
     T: FloatT,

@@ -44,150 +44,6 @@ fn updating_test_data() -> (
 }
 
 #[test]
-fn test_update_P_matrix_form() {
-    // original problem
-    let (P, q, A, b, cones, settings) = updating_test_data();
-    let mut solver1 = DefaultSolver::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
-    solver1.solve();
-
-    // change P and re-solve
-    let mut P2 = P.to_triu();
-    P2.nzval[0] = 100.;
-
-    // revised original solver
-    assert!(solver1.update_P(&P2).is_ok());
-    solver1.solve();
-
-    //new solver
-    let mut solver2 = DefaultSolver::new(&P2, &q, &A, &b, &cones, settings).unwrap();
-    solver2.solve();
-
-    assert!(solver1.solution.x.dist(&solver2.solution.x) <= 1e-7);
-}
-
-#[test]
-fn test_update_P_vector_form() {
-    // original problem
-    let (P, q, A, b, cones, settings) = updating_test_data();
-    let mut solver1 = DefaultSolver::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
-    solver1.solve();
-
-    // change P and re-solve
-    let mut P2 = P.to_triu();
-    P2.nzval[0] = 100.;
-
-    // revised original solver
-    assert!(solver1.update_P(&P2.nzval).is_ok());
-    solver1.solve();
-
-    //new solver
-    let mut solver2 = DefaultSolver::new(&P2, &q, &A, &b, &cones, settings).unwrap();
-    solver2.solve();
-
-    assert!(solver1.solution.x.dist(&solver2.solution.x) <= 1e-7);
-}
-
-#[test]
-fn test_update_P_tuple() {
-    // original problem
-    let (P, q, A, b, cones, settings) = updating_test_data();
-    let mut solver1 = DefaultSolver::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
-    solver1.solve();
-
-    // revised original solver
-    let values = [3., 5.];
-    let index = [1, 2];
-    let Pdata = zip(&index, &values);
-    assert!(solver1.update_P(&Pdata).is_ok());
-    solver1.solve();
-
-    //new solver
-    let P00 = P.nzval[0];
-    let P2 = CscMatrix::from(&[
-        [P00, 3.], //
-        [0., 5.],  //
-    ]);
-    let mut solver2 = DefaultSolver::new(&P2, &q, &A, &b, &cones, settings).unwrap();
-    solver2.solve();
-
-    assert!(solver1.solution.x.dist(&solver2.solution.x) <= 1e-7);
-}
-
-#[test]
-fn test_update_A_matrix_form() {
-    // original problem
-    let (P, q, A, b, cones, settings) = updating_test_data();
-    let mut solver1 = DefaultSolver::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
-    //solver1.solve();
-
-    // change A and re-solve
-    let mut A2 = A;
-    A2.nzval[2] = -1000.;
-
-    // intention was to update the entry at position (1,1).  Did it work?
-    assert!(A2.get_entry((1, 1)).unwrap() == -1000.);
-
-    // revised original solver
-    assert!(solver1.update_A(&A2).is_ok());
-    solver1.solve();
-
-    //new solver
-    let mut solver2 = DefaultSolver::new(&P, &q, &A2, &b, &cones, settings).unwrap();
-    solver2.solve();
-
-    assert!(solver1.solution.x.dist(&solver2.solution.x) <= 1e-7);
-}
-
-#[test]
-fn test_update_A_vector_form() {
-    // original problem
-    let (P, q, A, b, cones, settings) = updating_test_data();
-    let mut solver1 = DefaultSolver::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
-    solver1.solve();
-
-    // change A and re-solve
-    let mut A2 = A;
-    A2.nzval[2] = -1000.;
-
-    // intention was to update the entry at position (1,1).  Did it work?
-    assert!(A2.get_entry((1, 1)).unwrap() == -1000.);
-
-    // revised original solver
-    assert!(solver1.update_A(&A2.nzval).is_ok());
-    solver1.solve();
-
-    //new solver
-    let mut solver2 = DefaultSolver::new(&P, &q, &A2, &b, &cones, settings).unwrap();
-    solver2.solve();
-
-    assert!(solver1.solution.x.dist(&solver2.solution.x) <= 1e-7);
-}
-
-#[test]
-fn test_update_A_tuple_form() {
-    // original problem
-    let (P, q, A, b, cones, settings) = updating_test_data();
-    let mut solver1 = DefaultSolver::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
-    solver1.solve();
-
-    // revised original solver
-    let values = [0.5, -0.5];
-    let index = [1, 2];
-    let Adata = zip(&index, &values);
-    assert!(solver1.update_A(&Adata).is_ok());
-    solver1.solve();
-
-    //new solver
-    let mut A2 = A;
-    A2.nzval[1] = 0.5;
-    A2.nzval[2] = -0.5;
-    let mut solver2 = DefaultSolver::new(&P, &q, &A2, &b, &cones, settings).unwrap();
-    solver2.solve();
-
-    assert!(solver1.solution.x.dist(&solver2.solution.x) <= 1e-7);
-}
-
-#[test]
 fn test_update_q() {
     // original problem
     let (P, q, A, b, cones, settings) = updating_test_data();
@@ -235,7 +91,7 @@ fn test_update_q_tuple() {
 #[test]
 fn test_update_q_with_stored_original() {
     // An equality RHS above the infinity sentinel keeps an original-coordinate
-    // copy without presolve or chordal changes; updates must refresh it.
+    // copy without presolve changes; updates must refresh it.
     // x0 = 2e20, -1 <= x1 <= 1.
     let P = CscMatrix::<f64>::zeros((2, 2));
     let A = CscMatrix::new(3, 2, vec![0, 1, 3], vec![0, 1, 2], vec![1., 1., -1.]);
@@ -306,27 +162,8 @@ fn test_update_noops() {
     solver.solve();
 
     // apply no-op updates to check for crashes
-    solver.update_P(&[]).unwrap();
-    solver.update_A(&[]).unwrap();
     solver.update_q(&[]).unwrap();
     solver.update_b(&[]).unwrap();
-
-    // try noops in various combinations
-    let P2 = P.to_triu();
-    let A2 = A;
-    let b2 = b;
-    let b2zip = zip(&[1, 3], &[0., 0.]);
-    let q2 = q;
-
-    solver.update_data(&[], &[], &[], &[]).unwrap();
-    solver.update_data(&P2, &[], &A2, &[]).unwrap();
-    solver.update_data(&P2.nzval, &[], &A2.nzval, &[]).unwrap();
-    solver.update_data(&P2, &[], &A2.nzval, &[]).unwrap(); //mixed formats
-    solver.update_data(&[], &q2, &[], &b2zip).unwrap(); //mixed formats
-    solver.update_data(&P2.nzval, &[], &A2, &b2zip).unwrap(); //mixed formats
-    solver.update_data(&[], &q2, &[], &b2).unwrap();
-    solver.update_data(&P2, &q2, &[], &[]).unwrap();
-    solver.update_data(&[], &[], &A2, &b2).unwrap();
 }
 
 #[test]
@@ -353,14 +190,6 @@ fn test_fail_on_presolve_enable() {
 
     // apply no-op updates to check that updates are rejected
     // when presolve is active
-    assert!(matches!(
-        solver.update_P(&[]).err(),
-        Some(DataUpdateError::PresolveIsActive)
-    ));
-    assert!(matches!(
-        solver.update_A(&[]).err(),
-        Some(DataUpdateError::PresolveIsActive)
-    ));
     assert!(matches!(
         solver.update_b(&[]).err(),
         Some(DataUpdateError::PresolveIsActive)

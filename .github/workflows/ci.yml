@@ -35,14 +35,12 @@ jobs:
       # single-unit thin-LTO test binaries exhausted the runner's memory.
       - name: Workspace tests (system OpenBLAS)
         run: cargo test --locked --profile fast --workspace
-      - name: Solver tests (faer)
+      - name: Solver tests (extra-cones)
         run: >
           cargo test --locked --profile fast -p sdpx-solver
-          --features faer-sparse
+          --features extra-cones
       - name: CLI build
-        run: >
-          cargo build --locked --release -p sdpx-solver --bin sdpx
-          --features faer-sparse
+        run: cargo build --locked --release -p sdpx-solver --bin sdpx
 
   macos:
     # The development platform: Apple Accelerate BLAS/LAPACK.
@@ -53,10 +51,8 @@ jobs:
       - name: Native dependencies
         run: brew install gmp mpfr m4
       - uses: Swatinem/rust-cache@v2
-      - name: Solver tests (faer, Accelerate)
-        run: >
-          cargo test --locked --profile fast -p sdpx-solver
-          --features sdp-accelerate,faer-sparse
+      - name: Solver tests (Accelerate)
+        run: cargo test --locked --profile fast -p sdpx-solver --features extra-cones
 
   build-variants:
     # Compile-only coverage of the opt-in feature sets.
@@ -71,7 +67,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: >
           cargo check --locked -p sdpx-solver --bin sdpx
-          --features faer-sparse,all-precisions
+          --features extra-cones,all-precisions
 
   clippy:
     runs-on: ubuntu-latest
@@ -89,4 +85,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: >
           cargo clippy --locked -p sdpx-solver
-          --features faer-sparse --lib --bins
+          --features extra-cones --lib --bins

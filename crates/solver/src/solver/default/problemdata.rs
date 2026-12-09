@@ -1,22 +1,17 @@
 #![allow(non_snake_case)]
-use itertools::izip;
 
 use super::*;
 use crate::algebra::*;
+use crate::solver::cones::{CompositeCone, Cone, SupportedCone};
 use crate::solver::SupportedConeT;
-use crate::solver::{
-    cones::{CompositeCone, Cone},
-    core::traits::ProblemData,
-};
 
-use crate::solver::chordal::ChordalInfo;
 use crate::solver::sampled::SampledOperator;
 
 // ---------------
 // Data type for default problem format
 // ---------------
 
-/// Standard-form solver type implementing the [`ProblemData`](crate::solver::core::traits::ProblemData) trait
+/// Problem data in standard conic program form.
 pub struct DefaultProblemData<T> {
     /// The matrix P in the quadratic objective term
     pub P: CscMatrix<T>,
@@ -37,10 +32,6 @@ pub struct DefaultProblemData<T> {
     pub n: usize,
     /// Number of constraints
     pub m: usize,
-    /// Whether the optional operator-aware dual feasibility work scan is
-    /// enabled. Keeping this beside the prepared data lets the residual pass
-    /// avoid any extra traversal in the default global-only mode.
-    pub(crate) componentwise_enabled: bool,
     /// Equilibration data for the problem
     pub equilibration: DefaultEquilibrationData<T>,
 
@@ -52,14 +43,6 @@ pub struct DefaultProblemData<T> {
 
     pub(crate) presolver: Option<Presolver<T>>,
     pub(crate) dropped_zeros: usize, // number of eliminated structural zeros
-
-    pub(crate) chordal_info: Option<ChordalInfo<T>>,
-
-    /// Problem data before presolve and chordal decomposition, kept for the
-    /// original-coordinate acceptance test when either changed the problem
-    /// or a structured-cone RHS exceeds the infinity sentinel. Data updates
-    /// write the copy too.
-    pub(crate) original: Option<super::original_check::OriginalData<T>>,
 
     /// Input q and sampled operator for `find_dual_feasible` (sampled only).
     pub(crate) jump: Option<(Vec<T>, std::sync::Arc<SampledOperator<T>>)>,
@@ -177,29 +160,9 @@ where
         if !P.is_triu() {
             P = Cow::Owned(P.to_triu());
         }
-        let copy_original =
-            |P: &CscMatrix<T>, q: &[T], A: &CscMatrix<T>, b: &[T], cones: &[SupportedConeT<T>]| {
-                super::original_check::OriginalData {
-                    P: P.clone(),
-                    q: q.to_vec(),
-                    A: sampled.map_or_else(|| A.clone(), |op| op.linear().clone()),
-                    b: b.to_vec(),
-                    cones: cones.to_vec(),
-                    sampled: sampled.map(|op| std::sync::Arc::new(op.clone())),
-                }
-            };
         let jump = sampled
-            .filter(|op| {
-                settings.find_dual_feasible
-                    && P.nzval.is_empty()
-                    && op.covers_dual_jump(input_cones)
-            })
+            .filter(|_| settings.find_dual_feasible)
             .map(|op| (q.to_vec(), std::sync::Arc::new(op.clone())));
-        let mut original = if preserve_cones && settings.tol_original.is_some() {
-            Some(copy_original(&P, &q, &A, &b, input_cones))
-        } else {
-            None
-        };
 
         // Cap only declared orthant bounds, before presolve can create new
         // orthant rows from SOC tails. Finite matrix and equality entries
@@ -221,9 +184,6 @@ where
         // copied at most once.
         let presolver = try_presolver(&P, &q, &A, &b, &cones, settings, sampled);
         if let Some(presolver) = &presolver {
-            if original.is_none() && settings.tol_original.is_some() {
-                original = Some(copy_original(&P, &q, &A, &b, &cones));
-            }
             let (A_new, b_new, cones_new, objective) = presolver.presolve(&P, &q, &A, &b, &cones);
             (A, b, cones) = (Cow::Owned(A_new), Cow::Owned(b_new), cones_new);
             if let Some((P_new, q_new)) = objective {
@@ -233,30 +193,6 @@ where
 
         if preserve_cones {
             cones = SupportedConeT::new_collapsed(&cones, sampled.is_none());
-        }
-
-        // ChordalInfo must be built on the *reduced* problem: its init_cones
-        // and per-cone row ranges index the presolved A/b, and the cone_maps
-        // it records map decomposed cones back to the presolved cone list.
-        // Chordal lowering changes the sampled factors' operator.
-        let mut chordal_info = if sampled.is_some() {
-            None
-        } else {
-            try_chordal_info(&A, &b, &cones, settings)
-        };
-        if let Some(chordal_info) = &mut chordal_info {
-            if original.is_none() && settings.tol_original.is_some() {
-                original = Some(copy_original(&P, &q, &A, &b, &cones));
-            }
-            let (P_new, q_new, A_new, b_new, cones_new) =
-                chordal_info.decomp_augment(&P, &q, &A, &b, settings);
-            (P, q, A, b, cones) = (
-                Cow::Owned(P_new),
-                Cow::Owned(q_new),
-                Cow::Owned(A_new),
-                Cow::Owned(b_new),
-                cones_new,
-            );
         }
 
         // Scaling owns its inputs; borrowed API data is copied only here.
@@ -296,121 +232,12 @@ where
             cones: cones_new,
             n,
             m,
-            componentwise_enabled: settings.tol_feas_componentwise.is_some(),
             equilibration,
             normq,
             normb,
             dropped_zeros,
             presolver,
-            chordal_info,
-            original,
             jump,
-        }
-    }
-
-    /// Original problem data for the acceptance test: the stored copy, or
-    /// the internal data with the equilibration undone.
-    pub(crate) fn original_data(
-        &self,
-    ) -> std::borrow::Cow<'_, super::original_check::OriginalData<T>> {
-        if let Some(original) = &self.original {
-            return std::borrow::Cow::Borrowed(original);
-        }
-        let eq = &self.equilibration;
-        let cinv = T::recip(eq.c);
-        let mut A = self.A.clone();
-        for col in 0..A.n {
-            for p in A.colptr[col]..A.colptr[col + 1] {
-                let row = A.rowval[p];
-                A.nzval[p] *= eq.einv[row] * eq.dinv[col];
-            }
-        }
-        let mut P = self.P.clone();
-        for col in 0..P.n {
-            for p in P.colptr[col]..P.colptr[col + 1] {
-                let row = P.rowval[p];
-                P.nzval[p] *= eq.dinv[row] * eq.dinv[col] * cinv;
-            }
-        }
-        let q = self
-            .q
-            .iter()
-            .zip(&eq.dinv)
-            .map(|(&v, &d)| v * d * cinv)
-            .collect();
-        let b = self.b.iter().zip(&eq.einv).map(|(&v, &e)| v * e).collect();
-        std::borrow::Cow::Owned(super::original_check::OriginalData {
-            P,
-            q,
-            A,
-            b,
-            cones: self.cones.clone(),
-            sampled: None,
-        })
-    }
-
-    /// Original-coordinate products from the equilibrated operator. Transform
-    /// vectors instead of copying or materializing the sampled coefficients.
-    pub(crate) fn original_products(
-        &self,
-        x: &[T],
-        z: &[T],
-    ) -> super::original_check::OriginalProducts<T> {
-        let eq = &self.equilibration;
-        let cinv = eq.c.recip();
-        let mut xi = x.to_vec();
-        xi.hadamard(&eq.dinv);
-        let mut zi = z.to_vec();
-        zi.hadamard(&eq.einv).scale(eq.c);
-        let mut r = self.b.clone();
-        let mut rd = vec![T::zero(); self.n];
-        if self.P.nnz() > 0 {
-            self.P
-                .sym(MatrixTriangle::Triu)
-                .symv(&mut rd, &xi, T::one(), T::zero());
-        }
-        let xpx = xi.dot(&rd) * cinv;
-        if let Some(op) = &self.sampled {
-            let mut work = crate::solver::sampled::SampledWorkspace::new(op);
-            op.apply(&mut r, &xi, -T::one(), T::one(), &mut work);
-            op.apply_transpose(&mut rd, &zi, T::one(), T::one(), &mut work);
-        } else {
-            self.A.gemv(&mut r, &xi, -T::one(), T::one());
-            self.A.t().gemv(&mut rd, &zi, T::one(), T::one());
-        }
-        r.hadamard(&eq.einv);
-        rd.axpby(T::one(), &self.q, T::one());
-        rd.hadamard(&eq.dinv).scale(cinv);
-        let b = self.b.iter().zip(&eq.einv).map(|(&v, &e)| v * e).collect();
-        let q: Vec<_> = self
-            .q
-            .iter()
-            .zip(&eq.dinv)
-            .map(|(&v, &d)| v * d * cinv)
-            .collect();
-        super::original_check::OriginalProducts::new(b, r, rd, &q, x, z, xpx, &self.cones)
-    }
-
-    pub(crate) fn original_residuals(
-        &self,
-        x: &[T],
-        s: &[T],
-        z: &[T],
-        psd_dual: bool,
-    ) -> super::original_check::OriginalResiduals<T> {
-        if self.sampled.is_some() && self.original.is_none() {
-            self.original_products(x, z)
-                .residuals(s, z, &self.cones, psd_dual)
-        } else {
-            self.original_data().residuals(x, s, z, psd_dual)
-        }
-    }
-
-    pub(crate) fn project_original_slack(&self, x: &[T], s: &mut [T], z: &[T]) {
-        if self.sampled.is_some() && self.original.is_none() {
-            self.original_products(x, z).project_slack(&self.cones, s);
-        } else {
-            self.original_data().project_slack(x, s);
         }
     }
 
@@ -476,9 +303,9 @@ where
         &mut self,
         mut operator: SampledOperator<T>,
         pool: Option<&rayon::ThreadPool>,
+        skip_rematerialize: bool,
     ) {
         self.sampled_input = true;
-        debug_assert!(!self.is_chordal_decomposed());
         if let Some(presolver) = &self.presolver {
             let keep = &presolver.reduce_map.as_ref().unwrap().keep_logical;
             debug_assert!(operator.blocks().iter().all(|b| {
@@ -514,7 +341,7 @@ where
         }
         // Each sampled block takes its first row's scale; blocks own disjoint
         // rows, so they are rescaled in parallel (one division per row).
-        {
+        let e_changed = {
             let eq = &mut self.equilibration;
             let mut spans: Vec<(usize, usize, T)> = operator
                 .blocks()
@@ -536,11 +363,19 @@ where
                 offset = start + len;
                 parts.push((b, e, einv, sigma));
             }
+            let changed = std::sync::atomic::AtomicBool::new(false);
             let rescale = |(b, e, einv, sigma): (&mut [T], &mut [T], &mut [T], T)| {
+                let mut local_changed = false;
                 for ((b, e), einv) in b.iter_mut().zip(e.iter_mut()).zip(einv.iter_mut()) {
-                    *b *= sigma / *e;
-                    *e = sigma;
-                    *einv = sigma.recip();
+                    if *e != sigma {
+                        *b *= sigma / *e;
+                        *e = sigma;
+                        *einv = sigma.recip();
+                        local_changed = true;
+                    }
+                }
+                if local_changed {
+                    changed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             };
             match pool {
@@ -550,19 +385,21 @@ where
                 }
                 _ => parts.into_iter().for_each(rescale),
             }
-        }
+            changed.into_inner()
+        };
         let (d, e) = (&self.equilibration.d, &self.equilibration.e);
         operator.scale_with(d, e, |linear| lrscale_pooled(linear, e, Some(d), pool));
-        // The stored factors define this input. Assembly and operator products
-        // are allowed their ordinary working-precision rounding differences.
-        // Release the Ruiz-scaled copy before assembling its replacement.
-        self.A = CscMatrix::zeros((0, 0));
-        self.A = operator.materialize_pooled(pool);
+        // When condensed KKT covers all PSD cones and row scales did not change,
+        // `self.A` already holds the exact sparsity pattern and equilibrated
+        // values until `compact_sampled_matrix` replaces it with `operator.linear`.
+        if !skip_rematerialize || e_changed {
+            self.A = CscMatrix::zeros((0, 0));
+            self.A = operator.materialize_pooled(pool);
+        }
         self.sampled = Some(std::sync::Arc::new(operator));
     }
 
-    // data updating not supported following presolve
-    //reduction or chordal decomposition
+    // data updating not supported following presolve reduction
     pub(crate) fn is_presolved(&self) -> bool {
         self.presolver.is_some()
     }
@@ -571,13 +408,6 @@ where
     // have been eliminated
     pub(crate) fn is_dropped_zeros(&self) -> bool {
         self.dropped_zeros != 0
-    }
-
-    pub(crate) fn is_chordal_decomposed(&self) -> bool {
-        if self.chordal_info.is_some() {
-            return true;
-        }
-        false
     }
 }
 
@@ -593,50 +423,20 @@ pub(crate) fn unit_start_tau<T: FloatT>(dmax: T) -> T {
     T::min(T::one(), T::recip(dmax))
 }
 
-impl<T> ProblemData<T> for DefaultProblemData<T>
+impl<T> DefaultProblemData<T>
 where
     T: FloatT,
 {
-    type V = DefaultVariables<T>;
-    type C = CompositeCone<T>;
-    type SE = DefaultSettings<T>;
-
-    fn scale_stats(&self) -> String {
-        let f = |v: T| v.to_f64().unwrap_or(f64::NAN);
-        let range = |v: &[T]| {
-            let lo = v.iter().copied().fold(T::infinity(), T::min);
-            let hi = v.iter().copied().fold(T::zero(), T::max);
-            (f(lo), f(hi))
-        };
-        let eq = &self.equilibration;
-        format!(
-            "n={} m={} q_inf={:.3e} q_2={:.3e} b_inf={:.3e} b_2={:.3e} c={:.3e} d=[{:.3e},{:.3e}] e=[{:.3e},{:.3e}]",
-            self.q.len(),
-            self.b.len(),
-            f(self.q.norm_inf()),
-            f(self.q.norm()),
-            f(self.b.norm_inf()),
-            f(self.b.norm()),
-            f(eq.c),
-            range(&eq.d).0,
-            range(&eq.d).1,
-            range(&eq.e).0,
-            range(&eq.e).1
-        )
-    }
-
     /// `min(1, 1/max(d))`: the largest column equilibration scale. A column
     /// scaled up by `d` carries data `d` times below the unit start, and
     /// the slacks balancing it reach that scale (Λ27: max d 7.5e27, final
     /// τ 5.5e-29; Λ19 6.1e25; ising11 2.2). Overshooting the solution scale
     /// costs about one iteration per decade, undershooting about ten.
-    fn unit_start_tau(&self) -> Option<T> {
-        Some(unit_start_tau(
-            self.equilibration.d.iter().copied().fold(T::one(), T::max),
-        ))
+    pub(crate) fn unit_start_tau(&self) -> T {
+        unit_start_tau(self.equilibration.d.iter().copied().fold(T::one(), T::max))
     }
 
-    fn equilibrate(&mut self, cones: &CompositeCone<T>, settings: &DefaultSettings<T>) {
+    pub(crate) fn equilibrate(&mut self, cones: &CompositeCone<T>, settings: &DefaultSettings<T>) {
         let data = self;
         let equil = &mut data.equilibration;
 
@@ -661,10 +461,27 @@ where
         let scale_min = settings.equilibrate_min_scaling;
         let scale_max = settings.equilibrate_max_scaling;
         let pool = cones.thread_pool();
+        let _vpool = crate::algebra::VectorPoolGuard::install(pool.clone());
 
         // perform scaling operations for a fixed number of steps
         for _ in 0..settings.equilibrate_max_iter {
             kkt_col_norms_pooled(P, A, dwork, ework, pool.as_deref());
+
+            // Scalar-scaled cones (SOC, PSD, exponential, power, etc.) cannot
+            // use elementwise row scaling: scaling rows independently and
+            // averaging afterwards lets a tiny row blow up O(1) rows in the
+            // same cone to O(scale_max). Using the cone block's infinity norm
+            // inside Ruiz keeps all rows <= O(1) and equilibrates `d` against
+            // the true cone scaling.
+            for (cone, rng) in izip!(cones.iter(), &cones.rng_cones) {
+                if !matches!(
+                    cone,
+                    SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_)
+                ) {
+                    let block_max = ework[rng.clone()].norm_inf();
+                    ework[rng.clone()].fill(block_max);
+                }
+            }
 
             //zero rows or columns should not get scaled
             dwork.scalarop(|x| if x == T::zero() { T::one() } else { x });
@@ -767,9 +584,11 @@ fn kkt_col_norms<T: FloatT>(
 const POOLED_RUIZ_MIN: usize = 1 << 14;
 const RUIZ_CHUNK: usize = 1 << 12;
 
-/// [`kkt_col_norms`] on the pool for large `A`: columns split over workers;
-/// rows split into ranges, each scanning every column's sorted rows within
-/// its range. Maxima of the same values, so the norms are identical.
+/// [`kkt_col_norms`] on the pool for large `A`: single-pass O(nnz) fused
+/// column-partitioned scan (eliminating repeated binary searches over every
+/// column). Each partition computes its own column norms and thread-local
+/// row maxima, followed by a parallel row-wise reduction. Maxima are
+/// order-independent, so results are bitwise identical to the serial path.
 fn kkt_col_norms_pooled<T: FloatT>(
     P: &CscMatrix<T>,
     A: &CscMatrix<T>,
@@ -778,43 +597,81 @@ fn kkt_col_norms_pooled<T: FloatT>(
     pool: Option<&rayon::ThreadPool>,
 ) {
     use rayon::prelude::*;
-    let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && A.m >= POOLED_RUIZ_MIN) else {
+    let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && A.nnz() >= (1 << 16)) else {
         return kkt_col_norms(P, A, norm_LHS, norm_RHS);
     };
-    P.col_norms_sym(norm_LHS);
     let (colptr, rowval, nzval) = (&A.colptr, &A.rowval, &A.nzval);
-    pool.install(|| {
-        rayon::join(
-            || {
-                norm_LHS
-                    .par_iter_mut()
-                    .enumerate()
-                    .with_min_len(64)
-                    .for_each(|(j, v)| {
-                        *v = nzval[colptr[j]..colptr[j + 1]]
-                            .iter()
-                            .fold(*v, |m, &x| T::max(m, T::abs(x)));
-                    })
-            },
-            || {
-                norm_RHS
-                    .par_chunks_mut(RUIZ_CHUNK)
-                    .enumerate()
-                    .for_each(|(k, out)| {
-                        out.fill(T::zero());
-                        let (r0, r1) = (k * RUIZ_CHUNK, k * RUIZ_CHUNK + out.len());
-                        for j in 0..A.n {
-                            let rows = &rowval[colptr[j]..colptr[j + 1]];
-                            let lo = rows.partition_point(|&r| r < r0);
-                            let hi = lo + rows[lo..].partition_point(|&r| r < r1);
-                            for p in colptr[j] + lo..colptr[j] + hi {
-                                let v = &mut out[rowval[p] - r0];
-                                *v = T::max(*v, T::abs(nzval[p]));
-                            }
+    let m = A.m;
+    let n = A.n;
+    let workers = pool.current_num_threads();
+    // Cap per-worker row-max memory at ~256 MiB total; if too wide for that,
+    // use fewer partitions.
+    let elem_bytes = std::mem::size_of::<T>().max(1);
+    let max_parts = ((256usize << 20) / (m.max(1) * elem_bytes)).clamp(1, workers);
+    let parts = max_parts.min(n.max(1));
+    if parts <= 1 {
+        return kkt_col_norms(P, A, norm_LHS, norm_RHS);
+    }
+    P.col_norms_sym(norm_LHS);
+    let nnz = A.nnz();
+    let target = nnz.div_ceil(parts).max(1);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(parts);
+    let mut col = 0usize;
+    while col < n {
+        let first = colptr[col];
+        let mut end = col + 1;
+        while end < n && colptr[end] - first < target {
+            end += 1;
+        }
+        ranges.push(col..end);
+        col = end;
+    }
+    let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> = Vec::with_capacity(ranges.len());
+    let mut rest = &mut norm_LHS[..];
+    for r in &ranges {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
+        lhs_slices.push((r.clone(), head));
+        rest = tail;
+    }
+    let locals: Vec<Vec<T>> = pool.install(|| {
+        lhs_slices
+            .into_par_iter()
+            .map(|(cols, lhs)| {
+                let mut row_max = vec![T::zero(); m];
+                for (local_j, j) in cols.enumerate() {
+                    let mut cmax = lhs[local_j];
+                    for p in colptr[j]..colptr[j + 1] {
+                        let a = T::abs(nzval[p]);
+                        if a > cmax {
+                            cmax = a;
                         }
-                    })
-            },
-        )
+                        let r = rowval[p];
+                        if a > row_max[r] {
+                            row_max[r] = a;
+                        }
+                    }
+                    lhs[local_j] = cmax;
+                }
+                row_max
+            })
+            .collect()
+    });
+    pool.install(|| {
+        norm_RHS
+            .par_chunks_mut(RUIZ_CHUNK)
+            .enumerate()
+            .for_each(|(k, out)| {
+                let r0 = k * RUIZ_CHUNK;
+                let len = out.len();
+                out.copy_from_slice(&locals[0][r0..r0 + len]);
+                for loc in &locals[1..] {
+                    for (dst, &v) in out.iter_mut().zip(&loc[r0..r0 + len]) {
+                        if v > *dst {
+                            *dst = v;
+                        }
+                    }
+                }
+            });
     });
 }
 
@@ -899,37 +756,6 @@ fn lrscale_pooled<T: FloatT>(
     });
 }
 
-fn try_chordal_info<T>(
-    A: &CscMatrix<T>,
-    b: &[T],
-    cones: &[SupportedConeT<T>],
-    settings: &DefaultSettings<T>,
-) -> Option<ChordalInfo<T>>
-where
-    T: FloatT,
-{
-    if !settings.chordal_decomposition_enable {
-        return None;
-    }
-
-    // nothing to do if there are no PSD cones or they are all small
-    if !cones
-        .iter()
-        .any(|c| matches!(c, SupportedConeT::PSDTriangleConeT(dim) if *dim > 3))
-    {
-        return None;
-    }
-
-    let chordal_info = ChordalInfo::new(A, b, cones, settings);
-
-    // no decomposition possible, or not worth its overlap variables
-    if !chordal_info.is_decomposed() || !chordal_info.decomposition_pays(A) {
-        return None;
-    }
-
-    Some(chordal_info)
-}
-
 fn try_presolver<T>(
     P: &CscMatrix<T>,
     q: &[T],
@@ -974,7 +800,7 @@ mod start_tau_tests {
         let mut data = DefaultProblemData::new(&P, &[1.0, 1.0], &A, &[1.0, 1.0], &cones, &settings);
         let composite = CompositeCone::new(&cones);
         data.equilibrate(&composite, &settings);
-        let tau = data.unit_start_tau().unwrap();
+        let tau = data.unit_start_tau();
         let dmax = data.equilibration.d.iter().copied().fold(1.0, f64::max);
         assert_eq!(tau, f64::min(1.0, 1.0 / dmax));
         tau

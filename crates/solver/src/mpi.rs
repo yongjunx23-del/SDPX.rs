@@ -39,43 +39,15 @@ const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const MPI_THREAD_MULTIPLE: c_int = 3;
 const MPI_SUCCESS: c_int = 0;
-const MPI_INT_MAX: usize = c_int::MAX as usize;
-const WIRE_META_BYTES: usize = 56;
-const WIRE_META_OK: u64 = 1;
-const WIRE_META_BAD: u64 = 0;
 
-// Main-thread control decisions must agree before a branch enters another
-// numerical collective. Serial calls preserve their existing behavior.
+/// True only when every rank passes `true` (identity in serial runs).
 pub(crate) fn all_succeeded(value: bool) -> bool {
-    World::get().map_or(value, |world| {
-        let started = std::time::Instant::now();
-        let agreed = world.all_true(value);
-        crate::receipt::site_record(SITE_SUCCESS, started.elapsed());
-        agreed
-    })
+    World::get().map_or(value, |world| world.all_true(value))
 }
 
-pub(crate) fn decision_agrees(value: u32) -> bool {
-    World::get().is_none_or(|world| {
-        let started = std::time::Instant::now();
-        let agreed = world.agree_u32(value);
-        crate::receipt::site_record(SITE_DECISION, started.elapsed());
-        agreed
-    })
-}
-
-/// Whether any rank holds `value` (false when not running under MPI ranks).
+/// Whether any rank holds `value` (identity in serial runs).
 pub(crate) fn any_true(value: bool) -> bool {
     World::get().map_or(value, |world| !world.all_true(!value))
-}
-
-/// All replicated ranks must hold the same `value`; a mismatch aborts.
-pub(crate) fn assert_agree(value: u32, message: &str) {
-    if let Some(world) = World::get() {
-        if !world.agree_u32(value) {
-            world.abort(message);
-        }
-    }
 }
 
 /// Maximum of `v` over all ranks (`v` itself in serial runs).
@@ -87,32 +59,6 @@ pub(crate) fn max_all_f64(v: f64) -> f64 {
 pub(crate) fn is_root() -> bool {
     World::get().is_none_or(|world| world.rank() == 0)
 }
-
-/// Receipt labels for the unnumbered world agreements above.
-const SITE_SUCCESS: usize = 9000;
-const SITE_DECISION: usize = 9001;
-
-/// Branching on a local step decision must never change collective order.
-pub(crate) fn agreed_branch(value: bool) -> bool {
-    if let Some(world) = World::get() {
-        if !world.agree_u32(u32::from(value)) {
-            world.abort("inconsistent replicated solver step decision");
-        }
-    }
-    value
-}
-
-/// Shard sites run collectives on dedicated communicators so concurrent
-/// gathers from different solver phases never interleave on one stream.
-pub(crate) const SITE_FORWARD: usize = 0;
-pub(crate) const SITE_ADJOINT: usize = 1;
-pub(crate) const SITE_SCALING: usize = 2;
-pub(crate) const SITE_GRAM: usize = 3;
-pub(crate) const SITE_RX: usize = 4;
-pub(crate) const SITE_RZ: usize = 5;
-pub(crate) const SITE_CONES: usize = 6;
-pub(crate) const SITE_ARROW: usize = 7;
-const NSITES: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Fns {
@@ -135,17 +81,6 @@ struct Fns {
         *const c_int,
         *const c_int,
         MpiDatatype,
-        MpiComm,
-    ) -> c_int,
-    gatherv: unsafe extern "C" fn(
-        *const c_void,
-        c_int,
-        MpiDatatype,
-        *mut c_void,
-        *const c_int,
-        *const c_int,
-        MpiDatatype,
-        c_int,
         MpiComm,
     ) -> c_int,
     alltoallv: unsafe extern "C" fn(
@@ -324,7 +259,6 @@ fn load() -> Option<Fns> {
                 comm_split_type: sym!(lib, "MPI_Comm_split_type"),
                 comm_free: sym!(lib, "MPI_Comm_free"),
                 allgatherv: sym!(lib, "MPI_Allgatherv"),
-                gatherv: sym!(lib, "MPI_Gatherv"),
                 alltoallv: sym!(lib, "MPI_Alltoallv"),
                 allreduce: sym!(lib, "MPI_Allreduce"),
                 comm_world: handles[0],
@@ -360,82 +294,18 @@ fn advertised_size() -> usize {
     1
 }
 
-/// Check node-local rank allocations while the shared communicator is live.
-#[cfg(target_os = "linux")]
-fn local_affinity_disjoint(fns: &Fns, local: MpiComm, size: usize) -> bool {
-    let width = (libc::CPU_SETSIZE as usize).div_ceil(8);
-    let mut mask = vec![0u8; width];
-    // SAFETY: the zeroed set has libc's required size; CPU indices are bounded.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-            for cpu in 0..libc::CPU_SETSIZE as usize {
-                if libc::CPU_ISSET(cpu, &set) {
-                    mask[cpu / 8] |= 1 << (cpu % 8);
-                }
-            }
-        }
-    }
-    let counts = vec![width as c_int; size];
-    let displs: Vec<c_int> = (0..size).map(|i| (i * width) as c_int).collect();
-    let mut masks = vec![0u8; width * size];
-    // SAFETY: each rank exchanges one fixed-size byte mask on its shared node.
-    if unsafe {
-        (fns.allgatherv)(
-            mask.as_ptr().cast(),
-            width as c_int,
-            fns.byte,
-            masks.as_mut_ptr().cast(),
-            counts.as_ptr(),
-            displs.as_ptr(),
-            fns.byte,
-            local,
-        )
-    } != MPI_SUCCESS
-    {
-        return false;
-    }
-    let mut seen = vec![0u8; width];
-    for mask in masks.chunks_exact(width) {
-        if mask.iter().all(|&b| b == 0) {
-            return false;
-        }
-        for (seen, &bits) in seen.iter_mut().zip(mask) {
-            if *seen & bits != 0 {
-                return false;
-            }
-            *seen |= bits;
-        }
-    }
-    true
-}
-
-#[cfg(not(target_os = "linux"))]
-fn local_affinity_disjoint(_fns: &Fns, _local: MpiComm, _size: usize) -> bool {
-    false
-}
-
-/// A live MPI world. The function table and communicator handle are
-/// process-global and constant after initialization; collectives are only
-/// invoked from the calling thread.
+/// A live MPI world. The function table and duplicated communicator are
+/// process-global and constant after initialization; collectives are invoked
+/// sequentially from the control thread.
 #[derive(Clone, Copy)]
 pub(crate) struct World {
     fns: &'static Fns,
-    comms: &'static [MpiComm; NSITES],
+    comm: MpiComm,
     rank: i32,
     size: i32,
     local_size: i32,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    local_affinity_disjoint: bool,
     owns_init: bool,
     init_thread: Option<ThreadId>,
-    /// Thread which owns the solver/control-side collective sequence.
-    ///
-    /// MPI is initialized with `MPI_THREAD_MULTIPLE` for compatibility with
-    /// hosts that have their own worker pool, but SDPX's canonical reductions
-    /// are deliberately serialized on this thread.  Keeping this identity in
-    /// the world makes a misplaced worker call fail by aborting the MPI job
-    /// instead of allowing ranks to enter mismatched collectives.
     collective_thread: ThreadId,
 }
 
@@ -445,6 +315,22 @@ unsafe impl Sync for Fns {}
 
 static WORLD: OnceLock<Option<World>> = OnceLock::new();
 static OWNED_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static IN_COLLECTIVE: AtomicBool = AtomicBool::new(false);
+
+struct CollectiveGuard;
+impl CollectiveGuard {
+    fn enter(world: &World) -> Self {
+        if IN_COLLECTIVE.swap(true, Ordering::AcqRel) {
+            world.abort("concurrent MPI collective on shared communicator");
+        }
+        Self
+    }
+}
+impl Drop for CollectiveGuard {
+    fn drop(&mut self) {
+        IN_COLLECTIVE.store(false, Ordering::Release);
+    }
+}
 
 /// Control operations for a replicated MPI application using the solver.
 /// Numerical operations remain in the shared solver core. Every rank must
@@ -489,7 +375,7 @@ impl MpiContext {
         let local = signature.map(f64::from);
         let ranges: Vec<_> = (0..world.size()).map(|r| (r * 32, 32)).collect();
         let mut all = vec![0.0; world.size() * 32];
-        world.gather_slice(NSITES - 1, &local, &ranges, &mut all);
+        world.gather_slice(&local, &ranges, &mut all);
         all.chunks_exact(32).all(|part| part == local)
     }
 
@@ -576,44 +462,8 @@ extern "C" fn finalize_owned_world() {
 }
 
 impl World {
-    /// Require a canonical collective to run on the control thread.
-    ///
-    /// A worker that violates this invariant cannot safely return a local
-    /// error: peer ranks may already be waiting in the same MPI operation.
-    /// Abort therefore gives every rank the same failure mode and avoids a
-    /// partial reduction or a deadlock.
-    pub(crate) fn ensure_collective_thread(&self) {
-        if std::thread::current().id() != self.collective_thread {
-            eprintln!(
-                "mpi: collective from a non-control thread:\n{}",
-                std::backtrace::Backtrace::force_capture()
-            );
-            self.abort("MPI collective called from a non-control thread");
-        }
-    }
-
-    pub(crate) fn valid_collective_site(&self, site: usize) -> bool {
-        site < NSITES
-    }
-
-    /// Map an owner-local numerical stream id onto one of the fixed MPI
-    /// communicators. Sequence and operation handshakes still distinguish
-    /// successive calls, so callers may use a larger deterministic site space
-    /// without allocating one communicator per phase.
-    pub(crate) fn collective_site(&self, site: usize) -> usize {
-        site % NSITES
-    }
-
     pub(crate) fn all_true(&self, value: bool) -> bool {
         self.allreduce_max_f64(if value { 0.0 } else { 1.0 }) == 0.0
-    }
-
-    pub(crate) fn agree_u32(&self, value: u32) -> bool {
-        let value = f64::from(value);
-        // One reduction of (v, -v) yields both max and -min.
-        let mut pair = [value, -value];
-        self.allreduce_max_f64_slice(&mut pair);
-        pair[0] == -pair[1]
     }
 
     /// The shared world, initialized once. `None` unless the environment
@@ -765,7 +615,6 @@ impl World {
                 "MPI returned an invalid node-local size",
             );
         }
-        let local_affinity_disjoint = local_affinity_disjoint(&fns, local, local_size as usize);
         if unsafe { (fns.comm_free)(&mut local) } != MPI_SUCCESS {
             return activation_failed_with_abort(
                 &fns,
@@ -778,26 +627,22 @@ impl World {
         if debug {
             eprintln!("mpi: local_size={local_size}");
         }
-        let comms: &'static mut [MpiComm; NSITES] =
-            Box::leak(Box::new([std::ptr::null_mut(); NSITES]));
-        for c in comms.iter_mut() {
-            if unsafe { (fns.comm_dup)(fns.comm_world, c) } != MPI_SUCCESS {
-                return activation_failed_with_abort(
-                    &fns,
-                    fns.comm_world,
-                    advertised,
-                    requested,
-                    "MPI_Comm_dup returned an error",
-                );
-            }
+        let mut comm = std::ptr::null_mut();
+        if unsafe { (fns.comm_dup)(fns.comm_world, &mut comm) } != MPI_SUCCESS {
+            return activation_failed_with_abort(
+                &fns,
+                fns.comm_world,
+                advertised,
+                requested,
+                "MPI_Comm_dup returned an error",
+            );
         }
         let world = Self {
             fns: Box::leak(Box::new(fns)),
-            comms,
+            comm,
             rank,
             size,
             local_size,
-            local_affinity_disjoint,
             owns_init,
             init_thread: owns_init.then(|| std::thread::current().id()),
             collective_thread: std::thread::current().id(),
@@ -829,11 +674,6 @@ impl World {
         self.local_size as usize
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn local_affinity_disjoint(&self) -> bool {
-        self.local_affinity_disjoint
-    }
-
     fn shutdown_owned_inner(&self, source: &str) {
         if !self.owns_init {
             return;
@@ -858,15 +698,10 @@ impl World {
                 "call sdpx_solver::mpi_finalize() on the MPI initialization thread before it exits",
             );
         }
-        // The duplicated communicators are owned by this module. Freeing them
-        // is collective on each communicator; every rank must call this hook
-        // before finalizing its process.
-        for &comm in self.comms.iter() {
-            let mut owned = comm;
-            let rc = unsafe { (self.fns.comm_free)(&mut owned) };
-            if rc != MPI_SUCCESS {
-                self.abort("MPI_Comm_free failed during owned shutdown");
-            }
+        let mut owned = self.comm;
+        let rc = unsafe { (self.fns.comm_free)(&mut owned) };
+        if rc != MPI_SUCCESS {
+            self.abort("MPI_Comm_free failed during owned shutdown");
         }
         let rc = unsafe { (self.fns.finalize)() };
         if rc != MPI_SUCCESS {
@@ -882,9 +717,8 @@ impl World {
             "mpi: rank {}/{} fatal collective error: {reason}",
             self.rank, self.size
         );
-        // A finalized MPI runtime must not receive MPI_Abort. Recheck here in
-        // addition to `ensure_live` so a host finalizing concurrently cannot
-        // turn an ordinary validation failure into an illegal MPI call.
+        // A finalized MPI runtime must not receive MPI_Abort, so query
+        // MPI_Finalized before calling it.
         let mut finalized = 0;
         let finalized_rc = unsafe { (self.fns.finalized)(&mut finalized) };
         if finalized_rc != MPI_SUCCESS || finalized == 0 {
@@ -906,770 +740,478 @@ impl World {
         std::process::abort();
     }
 
-    fn ensure_live(&self) {
-        let mut finalized = 0;
-        let rc = unsafe { (self.fns.finalized)(&mut finalized) };
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Finalized reports an inactive world");
-        }
-        if finalized != 0 {
-            eprintln!(
-                "mpi: rank {}/{} attempted a collective after MPI_Finalize",
-                self.rank, self.size
-            );
-            std::process::abort();
-        }
-    }
-
-    fn metadata_u64(bytes: &[u8], offset: usize) -> u64 {
-        let mut value = [0u8; 8];
-        value.copy_from_slice(&bytes[offset..offset + 8]);
-        u64::from_le_bytes(value)
-    }
-
-    fn put_metadata_u64(bytes: &mut [u8], offset: usize, value: u64) {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-
-    /// Check receive intervals before constructing MPI byte displacements.
-    /// Empty ranges may repeat an offset, but two non-empty intervals must be
-    /// disjoint: `MPI_Allgatherv` writes each received segment directly into
-    /// `out`, so overlapping destinations would make the result undefined.
-    ///
-    /// The temporary interval list uses fallible reservation. A malformed or
-    /// adversarially large range list therefore reports failure to the
-    /// metadata handshake instead of panicking before peers can participate.
-    fn ranges_nonoverlapping(ranges: &[(usize, usize)]) -> bool {
-        let mut intervals = Vec::new();
-        if intervals.try_reserve_exact(ranges.len()).is_err() {
-            return false;
-        }
-        for &(offset, length) in ranges {
-            if length == 0 {
-                continue;
-            }
-            let Some(end) = offset.checked_add(length) else {
-                return false;
+    /// Elementwise gather using a direct `MPI_DOUBLE` fast path for `f64` and
+    /// the Scalar wire codec with compact byte packing for MPFR types. Only
+    /// `segment` is sent and only covered `ranges` are written into `out`,
+    /// leaving untouched gaps intact.
+    pub(crate) fn gather_slice<T: Scalar>(
+        &self,
+        segment: &[T],
+        ranges: &[(usize, usize)],
+        out: &mut [T],
+    ) {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+            // SAFETY: checked `T == f64`.
+            let seg = unsafe {
+                std::slice::from_raw_parts(segment.as_ptr().cast::<f64>(), segment.len())
             };
-            intervals.push((offset, end));
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f64>(), out.len())
+            };
+            self.gather_f64(seg, ranges, dst);
+            return;
         }
-        intervals.sort_unstable_by_key(|&(offset, _)| offset);
-        intervals
-            .windows(2)
-            .all(|window| window[0].1 <= window[1].0)
+        let rank = self.rank as usize;
+        if !out.is_empty() && !segment.is_empty() {
+            let (off, len) = ranges[rank];
+            out[off..off + len].copy_from_slice(segment);
+        }
+        self.gather_with(
+            segment.len(),
+            true,
+            |_out, buf, width| {
+                for (i, value) in segment.iter().copied().enumerate() {
+                    if !value.write_wire(&mut buf[i * width..(i + 1) * width]) {
+                        self.abort("wire encoding failed");
+                    }
+                }
+            },
+            ranges,
+            out,
+        );
     }
 
-    fn try_zeroed(length: usize) -> (Vec<u8>, bool) {
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(length).is_err() {
-            return (bytes, false);
-        }
-        // The exact reservation above makes this resize infallible without an
-        // additional allocation; the initialized bytes are required because
-        // MPI writes only the received ranges and leaves gaps untouched.
-        bytes.resize(length, 0);
-        (bytes, true)
-    }
-
-    fn layout_hash(ranges: &[(usize, usize)], out_len: usize) -> Option<u64> {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let feed = |hash: &mut u64, value: u64| {
-            *hash ^= value;
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        feed(&mut hash, u64::try_from(out_len).ok()?);
-        feed(&mut hash, u64::try_from(ranges.len()).ok()?);
-        for &(offset, length) in ranges {
-            feed(&mut hash, u64::try_from(offset).ok()?);
-            feed(&mut hash, u64::try_from(length).ok()?);
-        }
-        Some(hash)
-    }
-
-    /// Exchange a fixed metadata record before sending payload bytes. A rank
-    /// with an unsupported wire type, a malformed local segment, or a
-    /// different layout still enters this handshake; all ranks then abort
-    /// together instead of one rank returning before `MPI_Allgatherv`.
-    fn exchange_wire_metadata(&self, site: usize, metadata: &[u8; WIRE_META_BYTES]) {
-        let size = self.size as usize;
-        let total = size
-            .checked_mul(WIRE_META_BYTES)
-            .filter(|&n| n <= MPI_INT_MAX)
-            .unwrap_or_else(|| self.abort("wire metadata exceeds MPI int count"));
-        let counts = vec![WIRE_META_BYTES as c_int; size];
-        let displs: Vec<c_int> = (0..size)
-            .map(|rank| (rank * WIRE_META_BYTES) as c_int)
-            .collect();
-        let mut all = vec![0u8; total];
-        let rc = unsafe {
-            (self.fns.allgatherv)(
-                metadata.as_ptr().cast(),
-                WIRE_META_BYTES as c_int,
-                self.fns.byte,
-                all.as_mut_ptr().cast(),
-                counts.as_ptr(),
-                displs.as_ptr(),
-                self.fns.byte,
-                self.comms[site],
-            )
-        };
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Allgatherv failed during wire metadata handshake");
-        }
-        let first = &all[..WIRE_META_BYTES];
-        let expected_ok = Self::metadata_u64(first, 0) == WIRE_META_OK;
-        for chunk in all.chunks_exact(WIRE_META_BYTES) {
-            // Segment length at offset 48 is rank-local and may differ for a
-            // deliberately uneven partition; all other fields describe the
-            // shared wire/layout contract and must match exactly.
-            if Self::metadata_u64(chunk, 0) != WIRE_META_OK
-                || Self::metadata_u64(chunk, 8) != Self::metadata_u64(first, 8)
-                || Self::metadata_u64(chunk, 16) != Self::metadata_u64(first, 16)
-                || Self::metadata_u64(chunk, 24) != Self::metadata_u64(first, 24)
-                || Self::metadata_u64(chunk, 32) != Self::metadata_u64(first, 32)
-                || Self::metadata_u64(chunk, 40) != Self::metadata_u64(first, 40)
-            {
-                self.abort("wire type, precision, or gather layout differs across ranks");
+    /// In-place [`Self::gather_slice`] where this rank's segment already lives
+    /// at `buf[local]`, avoiding a temporary `Vec<T>` clone before packing and
+    /// skipping self-rank decoding on receive.
+    pub(crate) fn gather_subslice<T: Scalar>(
+        &self,
+        buf: &mut [T],
+        local: std::ops::Range<usize>,
+        ranges: &[(usize, usize)],
+    ) {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+            thread_local! {
+                static F64_SEND: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
             }
+            // SAFETY: checked `T == f64`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<f64>(), buf.len())
+            };
+            F64_SEND.with(|cell| {
+                let mut send = cell.borrow_mut();
+                send.clear();
+                send.extend_from_slice(&dst[local.clone()]);
+                self.gather_f64(&send, ranges, dst);
+                if send.capacity() * std::mem::size_of::<f64>() > (64 << 20) {
+                    *send = Vec::new();
+                }
+            });
+            return;
         }
-        if !expected_ok {
-            self.abort("local wire encoding or gather range validation failed");
-        }
+        let len = local.len();
+        self.gather_with(
+            len,
+            true,
+            |out, bytes, width| {
+                for (i, value) in out[local.clone()].iter().copied().enumerate() {
+                    if !value.write_wire(&mut bytes[i * width..(i + 1) * width]) {
+                        self.abort("wire encoding failed");
+                    }
+                }
+            },
+            ranges,
+            buf,
+        );
     }
 
-    fn exchange_status(&self, site: usize, ok: bool) {
+    fn gather_f64(&self, segment: &[f64], ranges: &[(usize, usize)], out: &mut [f64]) {
+        debug_assert_eq!(
+            std::thread::current().id(),
+            self.collective_thread,
+            "MPI collective called from a non-control thread"
+        );
+        let _guard = CollectiveGuard::enter(self);
         let size = self.size as usize;
-        let counts = vec![1i32; size];
-        let displs: Vec<c_int> = (0..size).map(|rank| rank as c_int).collect();
-        let local = [u8::from(ok)];
-        let mut all = vec![0u8; size];
-        let rc = unsafe {
-            (self.fns.allgatherv)(
-                local.as_ptr().cast(),
-                1,
-                self.fns.byte,
-                all.as_mut_ptr().cast(),
-                counts.as_ptr(),
-                displs.as_ptr(),
-                self.fns.byte,
-                self.comms[site],
-            )
-        };
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Allgatherv failed during wire status handshake");
+        let rank = self.rank as usize;
+        debug_assert_eq!(ranges.len(), size);
+        debug_assert_eq!(segment.len(), ranges[rank].1);
+        if out.is_empty() {
+            return;
         }
-        if all.iter().any(|&value| value == 0) {
-            self.abort("wire encode/decode failed on at least one rank");
+        let send_count = c_int::try_from(segment.len())
+            .unwrap_or_else(|_| self.abort("local MPI element count exceeds INT_MAX"));
+        let mut lens = Vec::with_capacity(size);
+        let mut displs = Vec::with_capacity(size);
+        for &(offset, length) in ranges {
+            debug_assert!(offset + length <= out.len());
+            lens.push(
+                c_int::try_from(length)
+                    .unwrap_or_else(|_| self.abort("MPI gather length exceeds INT_MAX")),
+            );
+            displs.push(
+                c_int::try_from(offset)
+                    .unwrap_or_else(|_| self.abort("MPI gather offset exceeds INT_MAX")),
+            );
         }
-    }
-
-    /// Gather variable-length byte segments on the site's communicator.
-    /// `ranges` lists every rank's `(offset, len)` position in `out`; `local`
-    /// is this rank's segment. All range arithmetic is checked before this
-    /// function is called.
-    fn gather_bytes(&self, site: usize, local: &[u8], ranges: &[(i32, i32)], out: &mut [u8]) {
-        let lens: Vec<i32> = ranges.iter().map(|&(_, length)| length).collect();
-        let displs: Vec<i32> = ranges.iter().map(|&(offset, _)| offset).collect();
-        let send_count = c_int::try_from(local.len())
-            .unwrap_or_else(|_| self.abort("local MPI byte count exceeds INT_MAX"));
-        // OpenMPI uses address 1 as MPI_IN_PLACE. An empty Vec<u8> has
-        // that same dangling sentinel; use a real address for empty owners.
-        let empty_send = 0u8;
-        let send_buffer = if local.is_empty() {
-            &empty_send as *const u8
+        let empty_send = 0.0f64;
+        let send_buffer = if segment.is_empty() {
+            &empty_send as *const f64
         } else {
-            local.as_ptr()
+            segment.as_ptr()
         };
-        let t0 = std::time::Instant::now();
+        let timer = crate::receipt::start();
         let rc = unsafe {
             (self.fns.allgatherv)(
                 send_buffer.cast(),
                 send_count,
-                self.fns.byte,
+                self.fns.double,
                 out.as_mut_ptr().cast(),
                 lens.as_ptr(),
                 displs.as_ptr(),
-                self.fns.byte,
-                self.comms[site],
+                self.fns.double,
+                self.comm,
             )
         };
-        let elapsed = t0.elapsed();
-        if crate::receipt::profile_requested() {
-            eprintln!("PHASE mpi.gather{site} {elapsed:?}");
-        }
-        crate::receipt::phase_record("mpi.gather", elapsed);
+        crate::receipt::finish("mpi.gather", timer);
         if rc != MPI_SUCCESS {
             self.abort("MPI_Allgatherv failed");
         }
     }
 
-    /// Gather variable-length byte segments only on `root`. The receive
-    /// counts/displacements are still supplied in canonical rank order on
-    /// every rank, but non-root ranks pass a dummy receive buffer and retain
-    /// no assembled payload.
-    fn gather_bytes_root(
+    fn gather_with<T: Scalar>(
         &self,
-        site: usize,
-        local: &[u8],
-        ranges: &[(i32, i32)],
-        root: usize,
-        out: &mut [u8],
-    ) {
-        let lens: Vec<i32> = ranges.iter().map(|&(_, length)| length).collect();
-        let displs: Vec<i32> = ranges.iter().map(|&(offset, _)| offset).collect();
-        let send_count = c_int::try_from(local.len())
-            .unwrap_or_else(|_| self.abort("local MPI byte count exceeds INT_MAX"));
-        let empty_send = 0u8;
-        let send_buffer = if local.is_empty() {
-            &empty_send as *const u8
-        } else {
-            local.as_ptr()
-        };
-        let mut empty_receive = 0u8;
-        let receive_buffer = if out.is_empty() {
-            &mut empty_receive as *mut u8
-        } else {
-            out.as_mut_ptr()
-        };
-        let t0 = std::time::Instant::now();
-        let rc = unsafe {
-            (self.fns.gatherv)(
-                send_buffer.cast(),
-                send_count,
-                self.fns.byte,
-                receive_buffer.cast(),
-                lens.as_ptr(),
-                displs.as_ptr(),
-                self.fns.byte,
-                c_int::try_from(root).unwrap_or_else(|_| self.abort("MPI root exceeds INT_MAX")),
-                self.comms[site],
-            )
-        };
-        let elapsed = t0.elapsed();
-        if crate::receipt::profile_requested() {
-            eprintln!("PHASE mpi.gather_root{site} {elapsed:?}");
-        }
-        crate::receipt::phase_record("mpi.gather_root", elapsed);
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Gatherv failed");
-        }
-    }
-
-    /// Elementwise gather through the Scalar wire codec. Raw Rust object
-    /// bytes are never sent: the metadata handshake checks format, precision,
-    /// element width, and the complete range layout on every rank.
-    pub(crate) fn gather_slice<T: Scalar>(
-        &self,
-        site: usize,
-        segment: &[T],
+        local_elems: usize,
+        skip_self_decode: bool,
+        pack_local: impl FnOnce(&[T], &mut [u8], usize),
         ranges: &[(usize, usize)],
         out: &mut [T],
     ) {
-        self.ensure_live();
-        if site >= NSITES {
-            self.abort("invalid MPI collective site");
+        #[derive(Default)]
+        struct GatherScratch {
+            local_bytes: Vec<u8>,
+            output_bytes: Vec<u8>,
+            lens: Vec<c_int>,
+            displs: Vec<c_int>,
         }
+        thread_local! {
+            static GATHER_SCRATCH: std::cell::RefCell<GatherScratch> =
+                std::cell::RefCell::new(GatherScratch::default());
+        }
+
+        debug_assert_eq!(
+            std::thread::current().id(),
+            self.collective_thread,
+            "MPI collective called from a non-control thread"
+        );
+        let _guard = CollectiveGuard::enter(self);
         let size = self.size as usize;
         let rank = self.rank as usize;
-        let wire_size = T::wire_size();
-        let layout_hash = Self::layout_hash(ranges, out.len());
-        let mut valid = ranges.len() == size
-            && rank < ranges.len()
-            && wire_size.is_some_and(|n| n > 0)
-            && T::wire_tag() != 0
-            && layout_hash.is_some();
-        let width = wire_size.unwrap_or(0);
-        let expected = ranges.get(rank).copied().unwrap_or((0, 0));
-        if segment.len() != expected.1 {
-            valid = false;
-        }
-        let local_bytes_len = expected
-            .1
-            .checked_mul(width)
-            .filter(|&length| length <= MPI_INT_MAX);
-        let output_bytes_len = out
-            .len()
-            .checked_mul(width)
-            .filter(|&length| length <= MPI_INT_MAX);
-        if local_bytes_len.is_none() || output_bytes_len.is_none() {
-            valid = false;
-        }
-
-        // Do not allocate payload buffers until every local range check has
-        // passed. An invalid rank still sends a zero-length payload after the
-        // metadata exchange, allowing all ranks to fail together without an
-        // attacker-controlled range forcing a multi-gigabyte allocation.
-        let mut byte_ranges = Vec::new();
-        if valid && !Self::ranges_nonoverlapping(ranges) {
-            valid = false;
-        }
-        if valid {
-            if byte_ranges.try_reserve_exact(ranges.len()).is_err() {
-                valid = false;
-            } else {
-                for &(offset, length) in ranges {
-                    let Some(byte_offset) = offset.checked_mul(width) else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(byte_length) = length.checked_mul(width) else {
-                        valid = false;
-                        break;
-                    };
-                    let in_output = offset
-                        .checked_add(length)
-                        .is_some_and(|end| end <= out.len());
-                    let in_mpi_int = byte_offset <= MPI_INT_MAX
-                        && byte_length <= MPI_INT_MAX
-                        && byte_offset
-                            .checked_add(byte_length)
-                            .is_some_and(|end| end <= MPI_INT_MAX);
-                    if !in_output || !in_mpi_int {
-                        valid = false;
-                        break;
-                    }
-                    byte_ranges.push((
-                        c_int::try_from(byte_offset).unwrap_or(0),
-                        c_int::try_from(byte_length).unwrap_or(0),
-                    ));
-                }
-            }
-        }
-
-        let mut local_bytes = Vec::new();
-        let mut output_bytes = Vec::new();
-        if valid {
-            let (bytes, allocated) = Self::try_zeroed(local_bytes_len.unwrap_or(0));
-            local_bytes = bytes;
-            valid &= allocated;
-        }
-        if valid {
-            let (bytes, allocated) = Self::try_zeroed(output_bytes_len.unwrap_or(0));
-            output_bytes = bytes;
-            valid &= allocated;
-        }
-        if valid {
-            for (index, value) in segment.iter().copied().enumerate() {
-                let begin = index * width;
-                if !value.write_wire(&mut local_bytes[begin..begin + width]) {
-                    valid = false;
-                }
-            }
-            for (index, value) in out.iter().copied().enumerate() {
-                let begin = index * width;
-                if !value.write_wire(&mut output_bytes[begin..begin + width]) {
-                    valid = false;
-                }
-            }
-        }
-        let mut metadata = [0u8; WIRE_META_BYTES];
-        Self::put_metadata_u64(
-            &mut metadata,
-            0,
-            if valid { WIRE_META_OK } else { WIRE_META_BAD },
-        );
-        Self::put_metadata_u64(
-            &mut metadata,
-            8,
-            wire_size.and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
-        );
-        Self::put_metadata_u64(&mut metadata, 16, T::wire_tag());
-        Self::put_metadata_u64(&mut metadata, 24, u64::try_from(out.len()).unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 32, u64::try_from(ranges.len()).unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 40, layout_hash.unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 48, u64::try_from(segment.len()).unwrap_or(0));
-        self.exchange_wire_metadata(site, &metadata);
-        // The checked metadata proves every rank has zero payload here.
-        // Empty Vec<u8> uses address 1, which OpenMPI interprets as
-        // MPI_IN_PLACE and rejects for a receive buffer even at count zero.
-        // Keep the common handshake, then omit that vacuous payload exchange.
+        debug_assert_eq!(ranges.len(), size);
+        debug_assert_eq!(local_elems, ranges[rank].1);
         if out.is_empty() {
             return;
         }
-        self.gather_bytes(site, &local_bytes, &byte_ranges, &mut output_bytes);
+        let width = T::wire_size().expect("MPI scalar type must have a wire encoding");
+        let local_len = local_elems * width;
+        let send_count = c_int::try_from(local_len)
+            .unwrap_or_else(|_| self.abort("local MPI byte count exceeds INT_MAX"));
 
-        let mut decode_ok = width > 0 && output_bytes.len() % width == 0;
-        if decode_ok {
-            for (value, bytes) in out.iter_mut().zip(output_bytes.chunks_exact(width)) {
-                match T::read_wire(bytes) {
-                    Some(decoded) => *value = decoded,
-                    None => {
-                        decode_ok = false;
-                        break;
-                    }
-                }
+        GATHER_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.local_bytes.resize(local_len, 0);
+            pack_local(out, &mut scratch.local_bytes, width);
+            scratch.lens.clear();
+            scratch.displs.clear();
+            scratch.lens.reserve(size);
+            scratch.displs.reserve(size);
+            let mut packed_bytes = 0usize;
+            for &(offset, length) in ranges {
+                debug_assert!(offset + length <= out.len());
+                let blen = length * width;
+                scratch.lens.push(
+                    c_int::try_from(blen)
+                        .unwrap_or_else(|_| self.abort("MPI gather length exceeds INT_MAX")),
+                );
+                scratch.displs.push(
+                    c_int::try_from(packed_bytes)
+                        .unwrap_or_else(|_| self.abort("MPI gather offset exceeds INT_MAX")),
+                );
+                packed_bytes += blen;
             }
-        }
-        self.exchange_status(site, decode_ok);
-    }
-
-    /// Gather variable-length Scalar segments only on `root` through the
-    /// canonical wire codec. Non-root ranks allocate no output payload and
-    /// return `None`.
-    pub(crate) fn gather_slice_root<T: Scalar>(
-        &self,
-        site: usize,
-        segment: &[T],
-        ranges: &[(usize, usize)],
-        root: usize,
-        out_len: usize,
-    ) -> Option<Vec<T>> {
-        self.ensure_live();
-        if site >= NSITES {
-            self.abort("invalid MPI collective site");
-        }
-        let size = self.size as usize;
-        let rank = self.rank as usize;
-        if root >= size {
-            self.abort("invalid MPI root rank");
-        }
-        let wire_size = T::wire_size();
-        let layout_hash = Self::layout_hash(ranges, out_len);
-        let mut valid = ranges.len() == size
-            && rank < ranges.len()
-            && wire_size.is_some_and(|n| n > 0)
-            && T::wire_tag() != 0
-            && layout_hash.is_some();
-        let width = wire_size.unwrap_or(0);
-        let expected = ranges.get(rank).copied().unwrap_or((0, 0));
-        if segment.len() != expected.1 {
-            valid = false;
-        }
-        let local_bytes_len = expected
-            .1
-            .checked_mul(width)
-            .filter(|&length| length <= MPI_INT_MAX);
-        let output_bytes_len = if rank == root {
-            out_len
-                .checked_mul(width)
-                .filter(|&length| length <= MPI_INT_MAX)
-        } else {
-            Some(0)
-        };
-        if local_bytes_len.is_none() || output_bytes_len.is_none() {
-            valid = false;
-        }
-        let mut byte_ranges = Vec::new();
-        if valid && !Self::ranges_nonoverlapping(ranges) {
-            valid = false;
-        }
-        if valid {
-            if byte_ranges.try_reserve_exact(ranges.len()).is_err() {
-                valid = false;
+            scratch.output_bytes.resize(packed_bytes, 0);
+            // OpenMPI treats address 1 (dangling empty Vec ptr) as MPI_IN_PLACE.
+            let empty_send = 0u8;
+            let send_buffer = if scratch.local_bytes.is_empty() {
+                &empty_send as *const u8
             } else {
-                for &(offset, length) in ranges {
-                    let Some(byte_offset) = offset.checked_mul(width) else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(byte_length) = length.checked_mul(width) else {
-                        valid = false;
-                        break;
-                    };
-                    let in_output = offset.checked_add(length).is_some_and(|end| end <= out_len);
-                    let in_mpi_int = byte_offset <= MPI_INT_MAX
-                        && byte_length <= MPI_INT_MAX
-                        && byte_offset
-                            .checked_add(byte_length)
-                            .is_some_and(|end| end <= MPI_INT_MAX);
-                    if !in_output || !in_mpi_int {
-                        valid = false;
-                        break;
-                    }
-                    byte_ranges.push((
-                        c_int::try_from(byte_offset).unwrap_or(0),
-                        c_int::try_from(byte_length).unwrap_or(0),
-                    ));
-                }
+                scratch.local_bytes.as_ptr()
+            };
+            let mut empty_recv = 0u8;
+            let recv_buffer = if scratch.output_bytes.is_empty() {
+                &mut empty_recv as *mut u8
+            } else {
+                scratch.output_bytes.as_mut_ptr()
+            };
+            let timer = crate::receipt::start();
+            let rc = unsafe {
+                (self.fns.allgatherv)(
+                    send_buffer.cast(),
+                    send_count,
+                    self.fns.byte,
+                    recv_buffer.cast(),
+                    scratch.lens.as_ptr(),
+                    scratch.displs.as_ptr(),
+                    self.fns.byte,
+                    self.comm,
+                )
+            };
+            crate::receipt::finish("mpi.gather", timer);
+            if rc != MPI_SUCCESS {
+                self.abort("MPI_Allgatherv failed");
             }
-        }
-        let mut local_bytes = Vec::new();
-        let mut output_bytes = Vec::new();
-        if valid {
-            let (bytes, allocated) = Self::try_zeroed(local_bytes_len.unwrap_or(0));
-            local_bytes = bytes;
-            valid &= allocated;
-        }
-        if valid && rank == root {
-            let (bytes, allocated) = Self::try_zeroed(output_bytes_len.unwrap_or(0));
-            output_bytes = bytes;
-            valid &= allocated;
-        }
-        if valid {
-            for (index, value) in segment.iter().copied().enumerate() {
-                let begin = index * width;
-                if !value.write_wire(&mut local_bytes[begin..begin + width]) {
-                    valid = false;
-                }
-            }
-        }
-        let mut metadata = [0u8; WIRE_META_BYTES];
-        Self::put_metadata_u64(
-            &mut metadata,
-            0,
-            if valid { WIRE_META_OK } else { WIRE_META_BAD },
-        );
-        Self::put_metadata_u64(
-            &mut metadata,
-            8,
-            wire_size.and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
-        );
-        Self::put_metadata_u64(&mut metadata, 16, T::wire_tag());
-        Self::put_metadata_u64(&mut metadata, 24, u64::try_from(out_len).unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 32, u64::try_from(ranges.len()).unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 40, layout_hash.unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 48, u64::try_from(segment.len()).unwrap_or(0));
-        self.exchange_wire_metadata(site, &metadata);
-        if out_len == 0 {
-            return (rank == root).then(Vec::new);
-        }
-        self.gather_bytes_root(site, &local_bytes, &byte_ranges, root, &mut output_bytes);
-        let mut decoded = Vec::new();
-        let mut decode_ok = rank != root || (width > 0 && output_bytes.len() % width == 0);
-        if decode_ok && rank == root && decoded.try_reserve_exact(out_len).is_err() {
-            decode_ok = false;
-        }
-        if decode_ok && rank == root {
-            for bytes in output_bytes.chunks_exact(width) {
-                match T::read_wire(bytes) {
-                    Some(value) => decoded.push(value),
-                    None => {
-                        decode_ok = false;
-                        break;
+            let mut packed_off = 0usize;
+            for (r, &(offset, length)) in ranges.iter().enumerate() {
+                let blen = length * width;
+                if !(skip_self_decode && r == rank) && length > 0 {
+                    let bytes = &scratch.output_bytes[packed_off..packed_off + blen];
+                    for (dst, chunk) in out[offset..offset + length]
+                        .iter_mut()
+                        .zip(bytes.chunks_exact(width))
+                    {
+                        *dst = T::read_wire(chunk)
+                            .unwrap_or_else(|| self.abort("wire decoding failed"));
                     }
                 }
+                packed_off += blen;
             }
-        }
-        self.exchange_status(
-            site,
-            decode_ok && (rank != root || decoded.len() == out_len),
-        );
-        (rank == root).then_some(decoded)
+            // Release transient oversized buffers (> 64 MiB) so peak RSS does
+            // not stay pinned across subsequent iterations.
+            const CAP_LIMIT: usize = 64 << 20;
+            if scratch.local_bytes.capacity() > CAP_LIMIT {
+                scratch.local_bytes = Vec::new();
+            }
+            if scratch.output_bytes.capacity() > CAP_LIMIT {
+                scratch.output_bytes = Vec::new();
+            }
+        });
     }
 
-    /// Sum equal-length vectors in rank order, in place on every rank.
-    /// Rank r folds only its slice `ranges(len, size)[r]`: one all-to-all
-    /// brings it every rank's copy of that slice, which it adds in rank order
-    /// exactly as the all-gather fold does, and one all-gather returns the
-    /// folded slices. Each rank receives about 2·len values instead of
-    /// size·len and decodes and adds 1/size of the terms; the sums are
-    /// bitwise those of the all-gather fold.
-    pub(crate) fn reduce_sum_slice<T: Scalar>(&self, site: usize, values: &mut [T]) {
-        self.ensure_live();
-        if site >= NSITES {
-            self.abort("invalid MPI collective site");
-        }
-        let size = self.size as usize;
-        let rank = self.rank as usize;
-        let len = values.len();
-        let ranges = ranges(len, size);
-        let wire_size = T::wire_size();
-        let layout_hash = Self::layout_hash(&ranges, len);
-        let width = wire_size.unwrap_or(0);
-        let own_len = ranges.get(rank).map_or(0, |&(_, length)| length);
-        let mut valid = rank < size
-            && wire_size.is_some_and(|n| n > 0)
-            && T::wire_tag() != 0
-            && layout_hash.is_some();
-        // Every byte count and displacement is bounded by the full payload
-        // (len·width) or the received copies of this rank's slice
-        // (size·own_len·width).
-        let own_bytes = own_len.checked_mul(width).unwrap_or(usize::MAX);
-        let all_bytes = len.checked_mul(width).unwrap_or(usize::MAX);
-        let received_bytes = own_bytes.checked_mul(size).unwrap_or(usize::MAX);
-        if all_bytes > MPI_INT_MAX || received_bytes > MPI_INT_MAX {
-            valid = false;
-        }
-        let mut send_bytes = Vec::new();
-        let mut copies = Vec::new();
-        let mut folded_bytes = Vec::new();
-        if valid {
-            let (bytes, allocated) = Self::try_zeroed(all_bytes);
-            send_bytes = bytes;
-            valid &= allocated;
-        }
-        if valid {
-            let (bytes, allocated) = Self::try_zeroed(received_bytes);
-            copies = bytes;
-            valid &= allocated;
-        }
-        if valid {
-            let (bytes, allocated) = Self::try_zeroed(own_bytes);
-            folded_bytes = bytes;
-            valid &= allocated;
-        }
-        if valid {
-            for (index, value) in values.iter().copied().enumerate() {
-                let begin = index * width;
-                if !value.write_wire(&mut send_bytes[begin..begin + width]) {
-                    valid = false;
-                }
-            }
-        }
-        let mut metadata = [0u8; WIRE_META_BYTES];
-        Self::put_metadata_u64(
-            &mut metadata,
-            0,
-            if valid { WIRE_META_OK } else { WIRE_META_BAD },
-        );
-        Self::put_metadata_u64(
-            &mut metadata,
-            8,
-            wire_size.and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
-        );
-        Self::put_metadata_u64(&mut metadata, 16, T::wire_tag());
-        Self::put_metadata_u64(&mut metadata, 24, u64::try_from(len).unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 32, u64::try_from(size).unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 40, layout_hash.unwrap_or(0));
-        Self::put_metadata_u64(&mut metadata, 48, u64::try_from(own_len).unwrap_or(0));
-        self.exchange_wire_metadata(site, &metadata);
+    /// Deterministic rank-order sum `out[i] = Σ_{r=0..size} local_r[i]` using
+    /// reduce-scatter (`MPI_Alltoallv`) + rank-order sum + `MPI_Allgatherv`.
+    /// Cuts communication volume from `O(P·N)` to `O(2·N)` and peak memory
+    /// from `P·N` to `N`, while producing bitwise-identical sums to gathering
+    /// every rank and adding in rank order `0..size`.
+    pub(crate) fn allreduce_sum_ordered<T: crate::algebra::FloatT>(
+        &self,
+        local: &[T],
+        out: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        use rayon::prelude::*;
+        let len = local.len();
+        assert_eq!(out.len(), len);
         if len == 0 {
             return;
         }
-        // The checked metadata proves all counts below fit in c_int.
-        let byte_ranges: Vec<(c_int, c_int)> = ranges
-            .iter()
-            .map(|&(offset, length)| ((offset * width) as c_int, (length * width) as c_int))
-            .collect();
-        let receive_ranges: Vec<(c_int, c_int)> = (0..size)
-            .map(|from| ((from * own_bytes) as c_int, own_bytes as c_int))
-            .collect();
-        self.alltoall_bytes(
-            site,
-            &send_bytes,
-            &byte_ranges,
-            &mut copies,
-            &receive_ranges,
-        );
-
-        let mut decode_ok = true;
-        'fold: for i in 0..own_len {
-            let mut sum = T::zero();
-            for from in 0..size {
-                let begin = from * own_bytes + i * width;
-                let Some(value) = T::read_wire(&copies[begin..begin + width]) else {
-                    decode_ok = false;
-                    break 'fold;
-                };
-                if from == 0 {
-                    sum = value;
-                } else {
-                    sum += value;
-                }
-            }
-            if !sum.write_wire(&mut folded_bytes[i * width..(i + 1) * width]) {
-                decode_ok = false;
-                break;
-            }
-        }
-        // A failed decode still enters the all-gather (with zero-filled
-        // bytes) so no rank leaves a peer inside it; the status exchange
-        // then aborts all ranks together.
-        let mut output_bytes = send_bytes;
-        self.gather_bytes(site, &folded_bytes, &byte_ranges, &mut output_bytes);
-        if decode_ok {
-            for (value, bytes) in values.iter_mut().zip(output_bytes.chunks_exact(width)) {
-                match T::read_wire(bytes) {
-                    Some(decoded) => *value = decoded,
-                    None => {
-                        decode_ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        self.exchange_status(site, decode_ok);
-    }
-
-    /// All-to-all of byte segments on the site's communicator: segment
-    /// `send_ranges[r]` of `send` goes to rank r, and rank r's segment lands
-    /// at `receive_ranges[r]` of `out`. Counts were checked by the caller.
-    fn alltoall_bytes(
-        &self,
-        site: usize,
-        send: &[u8],
-        send_ranges: &[(c_int, c_int)],
-        out: &mut [u8],
-        receive_ranges: &[(c_int, c_int)],
-    ) {
-        let send_counts: Vec<c_int> = send_ranges.iter().map(|&(_, length)| length).collect();
-        let send_displs: Vec<c_int> = send_ranges.iter().map(|&(offset, _)| offset).collect();
-        let receive_counts: Vec<c_int> = receive_ranges.iter().map(|&(_, length)| length).collect();
-        let receive_displs: Vec<c_int> = receive_ranges.iter().map(|&(offset, _)| offset).collect();
-        // OpenMPI reads address 1 (an empty Vec's pointer) as MPI_IN_PLACE.
-        let empty_send = 0u8;
-        let mut empty_receive = 0u8;
-        let send_buffer = if send.is_empty() {
-            &empty_send as *const u8
-        } else {
-            send.as_ptr()
-        };
-        let receive_buffer = if out.is_empty() {
-            &mut empty_receive as *mut u8
-        } else {
-            out.as_mut_ptr()
-        };
-        let t0 = std::time::Instant::now();
-        let rc = unsafe {
-            (self.fns.alltoallv)(
-                send_buffer.cast(),
-                send_counts.as_ptr(),
-                send_displs.as_ptr(),
-                self.fns.byte,
-                receive_buffer.cast(),
-                receive_counts.as_ptr(),
-                receive_displs.as_ptr(),
-                self.fns.byte,
-                self.comms[site],
-            )
-        };
-        let elapsed = t0.elapsed();
-        if crate::receipt::profile_requested() {
-            eprintln!("PHASE mpi.alltoall{site} {elapsed:?}");
-        }
-        crate::receipt::phase_record("mpi.alltoall", elapsed);
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Alltoallv failed");
-        }
-    }
-
-    /// Maximum of `v` over all ranks on the world communicator. Order-free
-    /// and deterministic; callers must not invoke it concurrently with other
-    /// collectives on the same stream.
-    /// Elementwise maximum of `values` over all ranks, in place. One
-    /// collective for several small agreement values.
-    pub(crate) fn allreduce_max_f64_slice(&self, values: &mut [f64]) {
-        self.ensure_collective_thread();
-        self.ensure_live();
-        if values.is_empty() {
+        let size = self.size as usize;
+        if size <= 1 {
+            out.copy_from_slice(local);
             return;
         }
-        let send = values.to_vec();
-        let t0 = std::time::Instant::now();
-        let rc = unsafe {
-            (self.fns.allreduce)(
-                send.as_ptr().cast::<c_void>(),
-                values.as_mut_ptr().cast::<c_void>(),
-                c_int::try_from(values.len()).unwrap_or(c_int::MAX),
-                self.fns.double,
-                self.fns.max,
-                self.fns.comm_world,
-            )
+        let is_f64 = std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
+        let width = if is_f64 {
+            std::mem::size_of::<f64>()
+        } else {
+            T::wire_size().expect("MPI scalar type must have a wire encoding")
         };
-        crate::receipt::phase_record("mpi.allreduce", t0.elapsed());
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Allreduce failed");
+        #[derive(Default)]
+        struct ReduceScratch {
+            sendcounts: Vec<c_int>,
+            sdispls: Vec<c_int>,
+            recvcounts: Vec<c_int>,
+            rdispls: Vec<c_int>,
+            recv_f64: Vec<f64>,
+            send_bytes: Vec<u8>,
+            recv_bytes: Vec<u8>,
+        }
+        thread_local! {
+            static REDUCE_SCRATCH: std::cell::RefCell<ReduceScratch> =
+                std::cell::RefCell::new(ReduceScratch::default());
+        }
+        let to_cint = |v: usize, label: &str| -> c_int {
+            c_int::try_from(v).unwrap_or_else(|_| self.abort(label))
+        };
+        // Slab so per-rank alltoallv send (`slab * width`) and recv
+        // (`size * my_len * width ≈ slab * width`) byte counts stay well below
+        // INT_MAX (at most ~256 MiB per slab).
+        let max_slab_elems = ((256usize << 20) / width).max(1);
+        let mut start = 0usize;
+        while start < len {
+            let slab = (len - start).min(max_slab_elems);
+            let local_slab = &local[start..start + slab];
+            let out_slab = &mut out[start..start + slab];
+            let slices = ranges(slab, size);
+            let my_len = slices[self.rank as usize].1;
+
+            let mut my_sum = vec![T::zero(); my_len];
+            REDUCE_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                let elem_scale = if is_f64 { 1 } else { width };
+                sc.sendcounts.clear();
+                sc.sdispls.clear();
+                sc.recvcounts.clear();
+                sc.rdispls.clear();
+                for &(off, cnt) in &slices {
+                    sc.sendcounts.push(to_cint(
+                        cnt * elem_scale,
+                        "MPI alltoallv send count exceeds INT_MAX",
+                    ));
+                    sc.sdispls.push(to_cint(
+                        off * elem_scale,
+                        "MPI alltoallv send offset exceeds INT_MAX",
+                    ));
+                }
+                let my_units = my_len * elem_scale;
+                let my_cnt = to_cint(my_units, "MPI alltoallv recv count exceeds INT_MAX");
+                for r in 0..size {
+                    sc.recvcounts.push(my_cnt);
+                    sc.rdispls.push(to_cint(
+                        r * my_units,
+                        "MPI alltoallv recv offset exceeds INT_MAX",
+                    ));
+                }
+
+                let mut empty_f64 = 0.0f64;
+                let mut empty_u8 = 0u8;
+                let (send_ptr, recv_ptr, mpi_ty) = if is_f64 {
+                    sc.recv_f64.resize(size * my_len, 0.0);
+                    let send = if local_slab.is_empty() {
+                        (&empty_f64 as *const f64).cast::<c_void>()
+                    } else {
+                        local_slab.as_ptr().cast::<c_void>()
+                    };
+                    let recv = if sc.recv_f64.is_empty() {
+                        (&mut empty_f64 as *mut f64).cast::<c_void>()
+                    } else {
+                        sc.recv_f64.as_mut_ptr().cast::<c_void>()
+                    };
+                    (send, recv, self.fns.double)
+                } else {
+                    sc.send_bytes.resize(slab * width, 0);
+                    for (i, &val) in local_slab.iter().enumerate() {
+                        if !val.write_wire(&mut sc.send_bytes[i * width..(i + 1) * width]) {
+                            self.abort("wire encoding failed");
+                        }
+                    }
+                    sc.recv_bytes.resize(size * my_units, 0);
+                    let send = if sc.send_bytes.is_empty() {
+                        (&empty_u8 as *const u8).cast::<c_void>()
+                    } else {
+                        sc.send_bytes.as_ptr().cast::<c_void>()
+                    };
+                    let recv = if sc.recv_bytes.is_empty() {
+                        (&mut empty_u8 as *mut u8).cast::<c_void>()
+                    } else {
+                        sc.recv_bytes.as_mut_ptr().cast::<c_void>()
+                    };
+                    (send, recv, self.fns.byte)
+                };
+                {
+                    let _guard = CollectiveGuard::enter(self);
+                    let timer = crate::receipt::start();
+                    let rc = unsafe {
+                        (self.fns.alltoallv)(
+                            send_ptr,
+                            sc.sendcounts.as_ptr(),
+                            sc.sdispls.as_ptr(),
+                            mpi_ty,
+                            recv_ptr,
+                            sc.recvcounts.as_ptr(),
+                            sc.rdispls.as_ptr(),
+                            mpi_ty,
+                            self.comm,
+                        )
+                    };
+                    crate::receipt::finish("mpi.alltoallv", timer);
+                    if rc != MPI_SUCCESS {
+                        self.abort("MPI_Alltoallv failed");
+                    }
+                }
+                if is_f64 {
+                    let recv_f64: &[f64] = &sc.recv_f64;
+                    // SAFETY: checked `T == f64`.
+                    let sum_f64 = unsafe {
+                        std::slice::from_raw_parts_mut(my_sum.as_mut_ptr().cast::<f64>(), my_len)
+                    };
+                    let sum_slice = |(i, dst): (usize, &mut f64)| {
+                        let mut acc = recv_f64[i];
+                        for r in 1..size {
+                            acc += recv_f64[r * my_len + i];
+                        }
+                        *dst = acc;
+                    };
+                    match pool.filter(|p| p.current_num_threads() > 1 && my_len >= 4096) {
+                        Some(pool) => pool.install(|| {
+                            sum_f64.par_iter_mut().enumerate().for_each(sum_slice);
+                        }),
+                        None => sum_f64.iter_mut().enumerate().for_each(sum_slice),
+                    }
+                } else {
+                    let recv_bytes: &[u8] = &sc.recv_bytes;
+                    let decode_failed = std::sync::atomic::AtomicBool::new(false);
+                    let sum_slice = |(i, dst): (usize, &mut T)| {
+                        let b0 = &recv_bytes[i * width..(i + 1) * width];
+                        let Some(mut acc) = T::read_wire(b0) else {
+                            decode_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        for r in 1..size {
+                            let off = (r * my_len + i) * width;
+                            let Some(v) = T::read_wire(&recv_bytes[off..off + width]) else {
+                                decode_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            };
+                            acc += v;
+                        }
+                        *dst = acc;
+                    };
+                    match pool.filter(|p| p.current_num_threads() > 1 && my_len >= 512) {
+                        Some(pool) => pool.install(|| {
+                            my_sum.par_iter_mut().enumerate().for_each(sum_slice);
+                        }),
+                        None => my_sum.iter_mut().enumerate().for_each(sum_slice),
+                    }
+                    // Abort on the collective thread (never from a Rayon worker).
+                    if decode_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.abort("wire decoding failed");
+                    }
+                }
+                const CAP_LIMIT: usize = 64 << 20;
+                if sc.recv_f64.capacity() * std::mem::size_of::<f64>() > CAP_LIMIT {
+                    sc.recv_f64 = Vec::new();
+                }
+                if sc.send_bytes.capacity() > CAP_LIMIT {
+                    sc.send_bytes = Vec::new();
+                }
+                if sc.recv_bytes.capacity() > CAP_LIMIT {
+                    sc.recv_bytes = Vec::new();
+                }
+            });
+            self.gather_slice(&my_sum, &slices, out_slab);
+            start += slab;
         }
     }
 
     pub(crate) fn allreduce_max_f64(&self, v: f64) -> f64 {
-        // Every collective shares this world stream; one issued from a pool
-        // worker concurrently with the control thread's would deadlock or
-        // corrupt MPI state, so fail loudly instead.
-        self.ensure_collective_thread();
-        self.ensure_live();
+        debug_assert_eq!(
+            std::thread::current().id(),
+            self.collective_thread,
+            "MPI collective called from a non-control thread"
+        );
+        let _guard = CollectiveGuard::enter(self);
         let mut out = 0.0f64;
-        let t0 = std::time::Instant::now();
+        let timer = crate::receipt::start();
         let rc = unsafe {
             (self.fns.allreduce)(
                 (&v as *const f64).cast::<c_void>(),
@@ -1677,12 +1219,10 @@ impl World {
                 1,
                 self.fns.double,
                 self.fns.max,
-                self.fns.comm_world,
+                self.comm,
             )
         };
-        // Includes waiting for the slowest rank: the first decision after
-        // unbalanced work absorbs the imbalance.
-        crate::receipt::phase_record("mpi.allreduce", t0.elapsed());
+        crate::receipt::finish("mpi.allreduce", timer);
         if rc != MPI_SUCCESS {
             self.abort("MPI_Allreduce failed");
         }
@@ -1702,37 +1242,58 @@ pub(crate) fn ranges(count: usize, size: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Partition `costs` into `size` contiguous `(offset, len)` ranges of
-/// near-equal total cost. Boundaries sit at the prefix sum closest to each
-/// `rank * total / size` mark, so equal-cost items split exactly like
-/// [`ranges`]. Deterministic for a fixed cost array — every rank computes
-/// the identical partition. Empty ranges are allowed.
+/// Partition `costs` into `size` contiguous `(offset, len)` ranges minimizing
+/// the maximum rank cost (exact 1D bottleneck partitioning via binary search).
+/// Never leaves a rank empty when `costs.len() >= size`. Deterministic for a
+/// fixed cost array — every rank computes the identical partition.
 pub(crate) fn cost_ranges(costs: &[u64], size: usize) -> Vec<(usize, usize)> {
     let n = costs.len();
     let size = size.max(1);
-    let mut prefix = Vec::with_capacity(n + 1);
-    prefix.push(0u128);
-    for &c in costs {
-        prefix.push(prefix.last().unwrap().saturating_add(c as u128));
-    }
-    let total = prefix[n];
-    if total == 0 {
+    let total: u128 = costs
+        .iter()
+        .fold(0u128, |s, &c| s.saturating_add(c as u128));
+    if total == 0 || size == 1 || n <= size {
         return ranges(n, size);
     }
+    let max_item = costs.iter().copied().max().unwrap_or(0) as u128;
+    let avg = total.div_ceil(size as u128);
+    let mut lo = max_item.max(avg);
+    let mut hi = total;
+    let feasible = |cap: u128| -> bool {
+        let mut parts = 1usize;
+        let mut acc = 0u128;
+        for &c in costs {
+            let c = c as u128;
+            if acc.saturating_add(c) > cap {
+                parts += 1;
+                if parts > size {
+                    return false;
+                }
+                acc = c;
+            } else {
+                acc = acc.saturating_add(c);
+            }
+        }
+        true
+    };
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if feasible(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let cap = lo;
     let mut out = Vec::with_capacity(size);
     let mut begin = 0usize;
-    for rank in 1..size {
-        // Avoid `total * rank` overflow even for a synthetic cost vector
-        // whose saturated prefix reaches u128::MAX.
-        let q = total / size as u128;
-        let r = total % size as u128;
-        let target = q.saturating_mul(rank as u128) + r.saturating_mul(rank as u128) / size as u128;
-        let mut end = begin;
-        while end < n && prefix[end + 1] <= target {
-            end += 1;
-        }
-        // prefix[end] <= target < prefix[end+1]; take the closer boundary.
-        if end < n && (prefix[end + 1] - target) < (target - prefix[end]) {
+    for rank in 0..size - 1 {
+        let remaining_ranks = size - 1 - rank;
+        let max_end = n - remaining_ranks;
+        let mut end = begin + 1;
+        let mut acc = costs[begin] as u128;
+        while end < max_end && acc.saturating_add(costs[end] as u128) <= cap {
+            acc = acc.saturating_add(costs[end] as u128);
             end += 1;
         }
         out.push((begin, end - begin));
@@ -1797,19 +1358,6 @@ mod tests {
     }
 
     #[test]
-    fn receive_ranges_reject_overlap_but_allow_empty_and_gaps() {
-        assert!(World::ranges_nonoverlapping(&[
-            (0, 0),
-            (2, 1),
-            (5, 0),
-            (5, 2)
-        ]));
-        assert!(World::ranges_nonoverlapping(&[(0, 0), (0, 0)]));
-        assert!(!World::ranges_nonoverlapping(&[(0, 2), (1, 1)]));
-        assert!(!World::ranges_nonoverlapping(&[(usize::MAX, 2)]));
-    }
-
-    #[test]
     fn single_process_world() {
         // No MPI environment: the world is absent and callers take the serial
         // path.
@@ -1839,7 +1387,7 @@ mod tests {
             vec![-3.5, 8.75]
         };
         let mut all_f64 = [0.0f64; 3];
-        world.gather_slice(SITE_FORWARD, &local_f64, &f64_layout, &mut all_f64);
+        world.gather_slice(&local_f64, &f64_layout, &mut all_f64);
         assert_eq!(all_f64, [1.25, -3.5, 8.75]);
 
         // The MPFR wire path must preserve decimal values and tiny exponents
@@ -1863,10 +1411,10 @@ mod tests {
             expected_mpfr.to_vec()
         };
         let mut all_mpfr = vec![Bits768::zero(); 3];
-        world.gather_slice(SITE_ADJOINT, &local_mpfr, &mpfr_layout, &mut all_mpfr);
+        world.gather_slice(&local_mpfr, &mpfr_layout, &mut all_mpfr);
         assert_eq!(all_mpfr, expected_mpfr);
-        world.gather_slice::<f64>(SITE_GRAM, &[], &[(0, 0), (0, 0)], &mut []);
-        world.gather_slice::<Bits768>(SITE_GRAM, &[], &[(0, 0), (0, 0)], &mut []);
+        world.gather_slice::<f64>(&[], &[(0, 0), (0, 0)], &mut []);
+        world.gather_slice::<Bits768>(&[], &[(0, 0), (0, 0)], &mut []);
         finalize_owned();
     }
 
@@ -1912,25 +1460,5 @@ mod tests {
         assert_eq!(solver.solution.status, SolverStatus::CallbackTerminated);
         assert_eq!(solver.solution.iterations, 0);
         context.finish();
-    }
-
-    /// This probe is expected to terminate the two-rank launcher collectively
-    /// with a nonzero status. Rank one mutates the global range layout; the
-    /// wire metadata handshake must reject the mismatch before payload gather.
-    /// Run with `mpiexec -n 2 cargo test -p
-    /// sdpx-solver --lib mpi::tests::mpi_probe_two_rank_mismatched_layout
-    /// -- --ignored --exact`; do not include it in a passing test batch.
-    #[test]
-    #[ignore]
-    fn mpi_probe_two_rank_mismatched_layout() {
-        let world = World::get().expect("MPI mismatch probe requires an active MPI world");
-        assert_eq!(world.size(), 2, "probe requires exactly two MPI ranks");
-        let mut layout = ranges(2, world.size());
-        if world.rank() == 1 {
-            layout[0].1 = layout[0].1.saturating_add(1);
-        }
-        let local = [world.rank() as f64];
-        let mut all = [0.0f64; 2];
-        world.gather_slice(SITE_FORWARD, &local, &layout, &mut all);
     }
 }

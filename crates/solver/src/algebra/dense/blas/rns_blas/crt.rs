@@ -1,0 +1,1360 @@
+//! Streamed and tiled CRT reconstruction and chunked exact slot accumulation.
+
+use super::*;
+
+/// Streamed CRT: `X = Σ_q r'_q·(M/p_q) − round(Σ_q r'_q/p_q)·M` is linear in
+/// the primes, so each group's residues update `Y` (digit sums) and `frac`
+/// and are then discarded. Every `Y` entry is an integer below 2^53 at every
+/// step (the plan bounds the full sum), so the result equals [`decode`]'s.
+pub(super) struct CrtAccumulator<'a> {
+    pub(super) crt: Arc<Crt>,
+    /// Empty for contiguous outputs; otherwise explicit source/destination indices.
+    pub(super) selected: &'a [usize],
+    pub(super) y: Vec<f64>,
+    pub(super) frac: Vec<f64>,
+}
+
+impl<'a> CrtAccumulator<'a> {
+    pub(super) fn new(plan: &Plan, n: usize, selected: &'a [usize]) -> Self {
+        let crt = crt_constants(plan);
+        let y = take_buffer(n * crt.chunks);
+        Self {
+            crt,
+            selected,
+            y,
+            frac: take_buffer(n),
+        }
+    }
+
+    /// Fold primes `q0..q1`, whose reduced residues are `prod[(q-q0)·outputs + o]`.
+    pub(super) fn add(
+        &mut self,
+        plan: &Plan,
+        q0: usize,
+        q1: usize,
+        prod: &mut [f64],
+        outputs: usize,
+        split: &Split<'_>,
+    ) {
+        let (n, g, rows) = (self.frac.len(), q1 - q0, plan.count() + 1);
+        // Sorted selections put each packed destination at or before its source;
+        // the caller discards these residues after the CRT update.
+        #[inline(always)]
+        fn scale_dense_body<const FMA: bool>(
+            plan: &Plan,
+            crt: &Crt,
+            q0: usize,
+            q1: usize,
+            n: usize,
+            prod: &mut [f64],
+            frac: &mut [f64],
+        ) {
+            for q in q0..q1 {
+                let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                let slice = &mut prod[(q - q0) * n..(q - q0 + 1) * n];
+                for (pv, f) in slice.iter_mut().zip(frac.iter_mut()) {
+                    let v = residue_product_with_fma::<FMA>(*pv, u, p, pinv);
+                    *pv = v;
+                    *f = if FMA { v.mul_add(pinv, *f) } else { *f + v * pinv };
+                }
+            }
+        }
+        if self.selected.is_empty() && n == outputs {
+            #[cfg(target_arch = "x86_64")]
+            if avx2_fma() {
+                #[target_feature(enable = "avx2,fma")]
+                unsafe fn wide(
+                    plan: &Plan,
+                    crt: &Crt,
+                    q0: usize,
+                    q1: usize,
+                    n: usize,
+                    prod: &mut [f64],
+                    frac: &mut [f64],
+                ) {
+                    scale_dense_body::<true>(plan, crt, q0, q1, n, prod, frac);
+                }
+                // SAFETY: CPU supports AVX2 and FMA.
+                unsafe { wide(plan, &self.crt, q0, q1, n, prod, &mut self.frac) };
+            } else {
+                scale_dense_body::<NATIVE_FMA>(plan, &self.crt, q0, q1, n, prod, &mut self.frac);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            scale_dense_body::<NATIVE_FMA>(plan, &self.crt, q0, q1, n, prod, &mut self.frac);
+        } else {
+            #[inline(always)]
+            fn scale_other_body<const FMA: bool>(
+                plan: &Plan,
+                crt: &Crt,
+                q0: usize,
+                q1: usize,
+                n: usize,
+                outputs: usize,
+                selected: &[usize],
+                prod: &mut [f64],
+                frac: &mut [f64],
+            ) {
+                for q in q0..q1 {
+                    let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                    let src_base = (q - q0) * outputs;
+                    let dst_base = (q - q0) * n;
+                    if selected.is_empty() {
+                        for (i, f) in frac.iter_mut().enumerate() {
+                            let v = residue_product_with_fma::<FMA>(prod[src_base + i], u, p, pinv);
+                            prod[dst_base + i] = v;
+                            *f = if FMA { v.mul_add(pinv, *f) } else { *f + v * pinv };
+                        }
+                    } else {
+                        for (i, (f, &o)) in frac.iter_mut().zip(selected.iter()).enumerate() {
+                            let v = residue_product_with_fma::<FMA>(prod[src_base + o], u, p, pinv);
+                            prod[dst_base + i] = v;
+                            *f = if FMA { v.mul_add(pinv, *f) } else { *f + v * pinv };
+                        }
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if avx2_fma() {
+                #[target_feature(enable = "avx2,fma")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn wide(
+                    plan: &Plan,
+                    crt: &Crt,
+                    q0: usize,
+                    q1: usize,
+                    n: usize,
+                    outputs: usize,
+                    selected: &[usize],
+                    prod: &mut [f64],
+                    frac: &mut [f64],
+                ) {
+                    scale_other_body::<true>(plan, crt, q0, q1, n, outputs, selected, prod, frac);
+                }
+                // SAFETY: CPU supports AVX2 and FMA.
+                unsafe {
+                    wide(
+                        plan,
+                        &self.crt,
+                        q0,
+                        q1,
+                        n,
+                        outputs,
+                        self.selected,
+                        prod,
+                        &mut self.frac,
+                    )
+                };
+            } else {
+                scale_other_body::<NATIVE_FMA>(
+                    plan,
+                    &self.crt,
+                    q0,
+                    q1,
+                    n,
+                    outputs,
+                    self.selected,
+                    prod,
+                    &mut self.frac,
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            scale_other_body::<NATIVE_FMA>(
+                plan,
+                &self.crt,
+                q0,
+                q1,
+                n,
+                outputs,
+                self.selected,
+                prod,
+                &mut self.frac,
+            );
+        }
+        let digits = self.crt.chunks.div_ceil(split_ways(split));
+        let table = &self.crt.table;
+        // Digit columns are contiguous, disjoint pieces of the one accumulator.
+        // Each update is an integer below 2^53, independent of GEMM summation order.
+        let update = |first: usize, cols: usize, y: &mut [f64]| {
+            int_gemm_acc(
+                b'N',
+                b'N',
+                n,
+                cols,
+                g,
+                &prod[..n * g],
+                n,
+                &table[q0 + first * rows..],
+                rows,
+                y,
+                n,
+            );
+        };
+        match split {
+            Split::Serial => update(0, self.crt.chunks, &mut self.y),
+            _ => ways_chunks(split, &mut self.y, n * digits, |i, y| {
+                update(i * digits, y.len() / n, y)
+            }),
+        }
+    }
+
+    /// Subtract `round(frac)·M`, then pack and emit each output's `(index, negative, mag)`.
+    /// Non-generic core shared across all `MpFloat<N>` precisions.
+    pub(super) fn finish_raw(
+        mut self,
+        plan: &Plan,
+        split: &Split<'_>,
+        emit: &(dyn Fn(usize, bool, &[u64]) + Sync),
+    ) -> bool {
+        let (n, rows, kp) = (self.frac.len(), plan.count() + 1, plan.count());
+        let ways = split_ways(split).min(n.div_ceil(64)).max(1);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let yptr = SendValues(self.y.as_mut_ptr());
+        let (crt, frac, selected) = (&self.crt, &self.frac, &self.selected);
+        let range = |w: usize| {
+            let mut mag = Vec::new();
+            for i in w * n / ways..(w + 1) * n / ways {
+                let o = if selected.is_empty() { i } else { selected[i] };
+                // SAFETY: output i owns y[i + l·n] for every l.
+                let y = |l: usize| unsafe { yptr.get().add(i + l * n) };
+                let kk = fast_round_int(frac[i]);
+                if kk != 0.0 {
+                    for l in 0..crt.chunks {
+                        unsafe { *y(l) -= kk * crt.table[kp + l * rows] };
+                    }
+                }
+                let digits = (0..crt.chunks).map(|l| unsafe { *y(l) });
+                match pack(digits, crt.width, crt.chunks, &mut mag) {
+                    Some(negative) => emit(o, negative, &mag),
+                    None => {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        };
+        run_ways(split, ways, range);
+        !failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Subtract `round(frac)·M`, then pack and round each output once;
+    /// outputs are independent, so a split call shares them over its ways.
+    pub(super) fn finish<const N: usize>(
+        self,
+        plan: &Plan,
+        scale: i64,
+        out: &mut [F<N>],
+        split: &Split<'_>,
+    ) -> bool {
+        let optr = SendValues(out.as_mut_ptr());
+        self.finish_raw(plan, split, &|o, negative, mag| {
+            // SAFETY: each output index `o` is emitted once by one way.
+            unsafe { *optr.get().add(o) = scaled_float(negative, mag, scale) };
+        })
+    }
+
+    /// Add each packed upper output's exact integer, times `2^shift`, into
+    /// shared chunked slot buffers (`chunk_size` packed outputs per mutex).
+    /// `columns` is strictly ascending, so each touched chunk is locked at most once.
+    pub(super) fn accumulate_chunks(
+        self,
+        plan: &Plan,
+        shift: usize,
+        columns: &[usize],
+        chunks: &[Mutex<Vec<i128>>],
+        chunk_size: usize,
+        width: usize,
+    ) {
+        let (n, rows, kp) = (self.frac.len(), plan.count() + 1, plan.count());
+        let (crt, y) = (&self.crt, &self.y);
+        let mut cur_chunk = usize::MAX;
+        crate::algebra::scratch::with_scratch(|delta: &mut Vec<i128>| {
+            delta.clear();
+            delta.resize(chunk_size * width, 0);
+            let mut touched: Vec<(usize, usize)> = Vec::with_capacity(chunk_size);
+            let mut kks: Vec<(usize, usize, f64)> = Vec::with_capacity(chunk_size);
+            let flush = |chunk_idx: usize,
+                         touched: &mut Vec<(usize, usize)>,
+                         kks: &mut Vec<(usize, usize, f64)>,
+                         delta: &mut [i128]| {
+                if chunk_idx == usize::MAX || touched.is_empty() {
+                    return;
+                }
+                kks.clear();
+                for &(local, i) in touched.iter() {
+                    kks.push((local, i, fast_round_int(self.frac[i])));
+                }
+                for l in 0..crt.chunks {
+                    let m_l = crt.table[kp + l * rows];
+                    let y_l = &y[l * n..(l + 1) * n];
+                    let sh = shift + l * crt.width as usize;
+                    for &(local, i, kk) in kks.iter() {
+                        let d = y_l[i] - kk * m_l;
+                        if d != 0.0 {
+                            add_shifted(&mut delta[local * width..(local + 1) * width], d as i64, sh);
+                        }
+                    }
+                }
+                let mut guard = chunks[chunk_idx].lock().unwrap();
+                for &(local, _) in touched.iter() {
+                    let dst = &mut guard[local * width..(local + 1) * width];
+                    let src = &mut delta[local * width..(local + 1) * width];
+                    for (a, b) in dst.iter_mut().zip(src.iter_mut()) {
+                        *a += *b;
+                        *b = 0;
+                    }
+                }
+                touched.clear();
+            };
+            let mut i = 0;
+            for (j, &column) in columns.iter().enumerate() {
+                let col_base = column * (column + 1) / 2;
+                for &row in &columns[..=j] {
+                    let o = col_base + row;
+                    let c = o / chunk_size;
+                    if c != cur_chunk {
+                        flush(cur_chunk, &mut touched, &mut kks, delta);
+                        cur_chunk = c;
+                    }
+                    touched.push((o - c * chunk_size, i));
+                    i += 1;
+                }
+            }
+            flush(cur_chunk, &mut touched, &mut kks, delta);
+        });
+    }
+
+    /// [`Self::accumulate_chunks`] when all `0..n` global packed outputs are present.
+    /// `start_chunk` staggers workers across chunks to avoid lock convoying.
+    pub(super) fn accumulate_chunks_full(
+        self,
+        plan: &Plan,
+        shift: usize,
+        chunks: &[Mutex<Vec<i128>>],
+        chunk_size: usize,
+        width: usize,
+        start_chunk: usize,
+    ) {
+        let (n, rows, kp) = (self.frac.len(), plan.count() + 1, plan.count());
+        let (crt, y) = (&self.crt, &self.y);
+        let n_chunks = chunks.len();
+        if n_chunks == 0 {
+            return;
+        }
+        crate::algebra::scratch::with_scratch(|delta: &mut Vec<i128>| {
+            delta.resize(chunk_size * width, 0);
+            let mut kks: Vec<f64> = Vec::with_capacity(chunk_size);
+            for step in 0..n_chunks {
+                let c = (start_chunk + step) % n_chunks;
+                let o0 = c * chunk_size;
+                let o1 = (o0 + chunk_size).min(n);
+                if o0 >= o1 {
+                    continue;
+                }
+                let count = o1 - o0;
+                let buf = &mut delta[..count * width];
+                buf.fill(0);
+                kks.clear();
+                kks.extend(self.frac[o0..o1].iter().map(|&v| fast_round_int(v)));
+                for l in 0..crt.chunks {
+                    let m_l = crt.table[kp + l * rows];
+                    let y_l = &y[l * n + o0..l * n + o1];
+                    let sh = shift + l * crt.width as usize;
+                    for (local, (&yv, &kk)) in y_l.iter().zip(&kks).enumerate() {
+                        let d = yv - kk * m_l;
+                        if d != 0.0 {
+                            add_shifted(&mut buf[local * width..(local + 1) * width], d as i64, sh);
+                        }
+                    }
+                }
+                let mut guard = chunks[c].lock().unwrap();
+                for (dst, &d) in guard.iter_mut().zip(buf.iter()) {
+                    *dst += d;
+                }
+            }
+        });
+    }
+}
+
+impl Drop for CrtAccumulator<'_> {
+    fn drop(&mut self) {
+        for v in [&mut self.y, &mut self.frac] {
+            release_buffer(std::mem::take(v));
+        }
+    }
+}
+
+/// Scratch of the shared streamed kernels (pooled buffers).
+pub(super) struct Scratch {
+    pub(super) a: Vec<f64>,
+    pub(super) b: Vec<f64>,
+    pub(super) c: Vec<f64>,
+    pub(super) prod: Vec<f64>,
+    pub(super) t: Vec<f64>,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            a: Vec::new(),
+            b: Vec::new(),
+            c: Vec::new(),
+            prod: Vec::new(),
+            t: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for v in [
+            &mut self.a,
+            &mut self.b,
+            &mut self.c,
+            &mut self.prod,
+            &mut self.t,
+        ] {
+            release_buffer(std::mem::take(v));
+        }
+    }
+}
+
+/// Stream one CRT state; independent prime products and digit columns split
+/// over the granted workers.
+pub(super) fn stream_products<'a>(
+    plan: &Plan,
+    split: &Split<'_>,
+    n: usize,
+    selected: &'a [usize],
+    group_cap: usize,
+    group: impl Fn(&mut CrtAccumulator<'a>, usize, usize, &mut Scratch, &Split<'_>) + Sync + Send,
+) -> CrtAccumulator<'a> {
+    let mut acc = CrtAccumulator::new(plan, n, selected);
+    let mut scratch = Scratch::default();
+    for q0 in (0..plan.count()).step_by(group_cap) {
+        group(
+            &mut acc,
+            q0,
+            (q0 + group_cap).min(plan.count()),
+            &mut scratch,
+            split,
+        );
+    }
+    acc
+}
+
+/// Prime products own disjoint output slices and short pooled scratch.
+pub(super) fn prime_products(
+    split: &Split<'_>,
+    outputs: usize,
+    prod: &mut [f64],
+    t: &mut Vec<f64>,
+    product: impl Fn(usize, &mut [f64], &mut Vec<f64>) + Sync + Send,
+) {
+    if split_ways(split) == 1 {
+        for (qi, prod) in prod.chunks_mut(outputs).enumerate() {
+            product(qi, prod, t);
+        }
+        return;
+    }
+    let primes = (prod.len() / outputs).div_ceil(split_ways(split));
+    ways_chunks(split, prod, primes * outputs, |i, chunk| {
+        let mut t = take_buffer(0);
+        for (j, prod) in chunk.chunks_mut(outputs).enumerate() {
+            product(i * primes + j, prod, &mut t);
+        }
+        release_buffer(t);
+    });
+}
+
+/// CRT reconstruction constants: `u_q = (M/p_q)^{-1} mod p_q` and the
+/// `(K+1) × L` chunk table of `M/p_q` (rows `q < K`) and `-M` scaled row.
+pub(super) struct Crt {
+    /// Symmetric `u_q`.
+    pub(super) u: Vec<f64>,
+    pub(super) table: Vec<f64>,
+    /// Pre-transposed `chunks × (K+1)` column-major copy of `table` so tiled CRT
+    /// GEMMs use `ta = 'N'` (contiguous `copy_nonoverlapping` packing).
+    pub(super) table_t: Vec<f64>,
+    /// Pre-packed `MR`-panel layout of `table_t` (non-empty when `chunks <= CRT_MC`
+    /// and `rows <= CRT_KC`), letting tiled CRT bypass `pack_a_panel` & `pack_b_panel`.
+    pub(super) table_packed: Vec<f64>,
+    pub(super) width: u32,
+    pub(super) chunks: usize,
+}
+
+impl CacheBytes for Crt {
+    fn cache_bytes(&self) -> usize {
+        (self.u.capacity()
+            + self.table.capacity()
+            + self.table_t.capacity()
+            + self.table_packed.capacity())
+            * 8
+    }
+}
+
+/// The shared [`Crt`] constants of `plan`'s primes.
+pub(super) fn crt_constants(plan: &Plan) -> Arc<Crt> {
+    static CRT: OnceLock<RwLock<HashMap<(u32, usize), Arc<Crt>>>> = OnceLock::new();
+    cached(&CRT, (plan.bits, plan.count()), || crt(plan))
+}
+
+/// Outputs reconstructed together by [`crt_tiled`]: their digit sums
+/// (`CRT_TILE × chunks`, about 90 KiB at 1024 bits) stay in a core's L2.
+pub(super) const CRT_TILE: usize = 64;
+
+/// Type-erased per-prime residue buffer so [`crt_tiled_raw`] compiles once
+/// instead of once per `(N, R)` pair.
+#[derive(Clone, Copy)]
+pub(super) enum ProdSlice<'a> {
+    F64(&'a [f64]),
+    I32(&'a [i32]),
+}
+
+pub(super) trait IntoProdSlice {
+    fn as_prod_slice(&self) -> ProdSlice<'_>;
+}
+
+impl IntoProdSlice for [f64] {
+    #[inline(always)]
+    fn as_prod_slice(&self) -> ProdSlice<'_> {
+        ProdSlice::F64(self)
+    }
+}
+
+impl IntoProdSlice for [i32] {
+    #[inline(always)]
+    fn as_prod_slice(&self) -> ProdSlice<'_> {
+        ProdSlice::I32(self)
+    }
+}
+
+#[inline(always)]
+fn scaled_float<const N: usize>(negative: bool, mag: &[u64], scale: i64) -> F<N> {
+    if mag.is_empty() {
+        F::zero()
+    } else {
+        F::from_scaled_integer(negative, mag, scale)
+    }
+}
+
+trait ProdElem: Copy {
+    fn to_f64(self) -> f64;
+}
+impl ProdElem for f64 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+impl ProdElem for i32 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_crt_tile<E: ProdElem>(
+    plan: &Plan,
+    crt: &Crt,
+    prod: &[E],
+    stride: usize,
+    read: &[usize],
+    t0: usize,
+    t: usize,
+    local: &mut [f64],
+    frac: &mut [f64],
+) {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn body<E: ProdElem, const FMA: bool>(
+        plan: &Plan,
+        crt: &Crt,
+        prod: &[E],
+        stride: usize,
+        read: &[usize],
+        t0: usize,
+        t: usize,
+        local: &mut [f64],
+        frac: &mut [f64],
+    ) {
+        let kp = plan.count();
+        for q in 0..kp {
+            let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+            let row = &prod[q * stride..(q + 1) * stride];
+            let dst = &mut local[q * t..(q + 1) * t];
+            if read.is_empty() {
+                for ((d, &x), f) in dst.iter_mut().zip(&row[t0..t0 + t]).zip(&mut frac[..t]) {
+                    let v = residue_product_with_fma::<FMA>(x.to_f64(), u, p, pinv);
+                    *d = v;
+                    *f = if FMA { v.mul_add(pinv, *f) } else { *f + v * pinv };
+                }
+            } else {
+                for (d, &r) in dst.iter_mut().zip(&read[t0..t0 + t]) {
+                    *d = row[r].to_f64();
+                }
+                for (d, f) in dst.iter_mut().zip(&mut frac[..t]) {
+                    let v = residue_product_with_fma::<FMA>(*d, u, p, pinv);
+                    *d = v;
+                    *f = if FMA { v.mul_add(pinv, *f) } else { *f + v * pinv };
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn wide<E: ProdElem>(
+            plan: &Plan,
+            crt: &Crt,
+            prod: &[E],
+            stride: usize,
+            read: &[usize],
+            t0: usize,
+            t: usize,
+            local: &mut [f64],
+            frac: &mut [f64],
+        ) {
+            body::<E, true>(plan, crt, prod, stride, read, t0, t, local, frac);
+        }
+        // SAFETY: CPU supports AVX2 and FMA.
+        return unsafe { wide(plan, crt, prod, stride, read, t0, t, local, frac) };
+    }
+    body::<E, NATIVE_FMA>(plan, crt, prod, stride, read, t0, t, local, frac);
+}
+
+/// Fill `local` directly in `microgemm` `NR`-panel layout (`(jr/NR) * rows * NR + q * NR + j`)
+/// including the final `-round(frac)` row at `q = kp`, so `gemm_prepacked_crt`
+/// runs directly with zero `pack_a_panel` or `pack_b_panel` overhead.
+#[allow(clippy::too_many_arguments)]
+fn fill_crt_tile_packed<E: ProdElem>(
+    plan: &Plan,
+    crt: &Crt,
+    prod: &[E],
+    stride: usize,
+    read: &[usize],
+    t0: usize,
+    t: usize,
+    local: &mut [f64],
+    frac: &mut [f64],
+) {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn body<E: ProdElem, const FMA: bool>(
+        plan: &Plan,
+        crt: &Crt,
+        prod: &[E],
+        stride: usize,
+        read: &[usize],
+        t0: usize,
+        t: usize,
+        local: &mut [f64],
+        frac: &mut [f64],
+    ) {
+        const NR: usize = microgemm::CRT_NR;
+        let kp = plan.count();
+        let rows = kp + 1;
+        let panel_stride = rows * NR;
+        // Keep `q` outer so each huge `prod[q * stride + t0 .. t0 + t]` row is read
+        // sequentially in a single cache-line stream; `local` (~13 KB) stays in L1D.
+        if read.is_empty() {
+            for q in 0..kp {
+                let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                let row = &prod[q * stride + t0..q * stride + t0 + t];
+                let mut jr = 0;
+                let mut off = q * NR;
+                while jr + NR <= t {
+                    let dst = &mut local[off..off + NR];
+                    let fslice = &mut frac[jr..jr + NR];
+                    for j in 0..NR {
+                        let v = residue_product_with_fma::<FMA>(row[jr + j].to_f64(), u, p, pinv);
+                        dst[j] = v;
+                        fslice[j] = if FMA {
+                            v.mul_add(pinv, fslice[j])
+                        } else {
+                            fslice[j] + v * pinv
+                        };
+                    }
+                    jr += NR;
+                    off += panel_stride;
+                }
+                let rn = t - jr;
+                if rn > 0 {
+                    let dst = &mut local[off..off + NR];
+                    let fslice = &mut frac[jr..jr + rn];
+                    for j in 0..rn {
+                        let v = residue_product_with_fma::<FMA>(row[jr + j].to_f64(), u, p, pinv);
+                        dst[j] = v;
+                        fslice[j] = if FMA {
+                            v.mul_add(pinv, fslice[j])
+                        } else {
+                            fslice[j] + v * pinv
+                        };
+                    }
+                    for d in &mut dst[rn..NR] {
+                        *d = 0.0;
+                    }
+                }
+            }
+        } else {
+            let rslice = &read[t0..t0 + t];
+            for q in 0..kp {
+                let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                let row = &prod[q * stride..(q + 1) * stride];
+                let mut jr = 0;
+                let mut off = q * NR;
+                while jr + NR <= t {
+                    let dst = &mut local[off..off + NR];
+                    let fslice = &mut frac[jr..jr + NR];
+                    for j in 0..NR {
+                        let v = residue_product_with_fma::<FMA>(
+                            row[rslice[jr + j]].to_f64(),
+                            u,
+                            p,
+                            pinv,
+                        );
+                        dst[j] = v;
+                        fslice[j] = if FMA {
+                            v.mul_add(pinv, fslice[j])
+                        } else {
+                            fslice[j] + v * pinv
+                        };
+                    }
+                    jr += NR;
+                    off += panel_stride;
+                }
+                let rn = t - jr;
+                if rn > 0 {
+                    let dst = &mut local[off..off + NR];
+                    let fslice = &mut frac[jr..jr + rn];
+                    for j in 0..rn {
+                        let v = residue_product_with_fma::<FMA>(
+                            row[rslice[jr + j]].to_f64(),
+                            u,
+                            p,
+                            pinv,
+                        );
+                        dst[j] = v;
+                        fslice[j] = if FMA {
+                            v.mul_add(pinv, fslice[j])
+                        } else {
+                            fslice[j] + v * pinv
+                        };
+                    }
+                    for d in &mut dst[rn..NR] {
+                        *d = 0.0;
+                    }
+                }
+            }
+        }
+        let mut jr = 0;
+        let mut off = kp * NR;
+        while jr + NR <= t {
+            let dst = &mut local[off..off + NR];
+            let fslice = &frac[jr..jr + NR];
+            for j in 0..NR {
+                dst[j] = -fast_round_int(fslice[j]);
+            }
+            jr += NR;
+            off += panel_stride;
+        }
+        let rn = t - jr;
+        if rn > 0 {
+            let dst = &mut local[off..off + NR];
+            let fslice = &frac[jr..jr + rn];
+            for j in 0..rn {
+                dst[j] = -fast_round_int(fslice[j]);
+            }
+            for d in &mut dst[rn..NR] {
+                *d = 0.0;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn wide<E: ProdElem>(
+            plan: &Plan,
+            crt: &Crt,
+            prod: &[E],
+            stride: usize,
+            read: &[usize],
+            t0: usize,
+            t: usize,
+            local: &mut [f64],
+            frac: &mut [f64],
+        ) {
+            body::<E, true>(plan, crt, prod, stride, read, t0, t, local, frac);
+        }
+        // SAFETY: CPU supports AVX2 and FMA.
+        return unsafe { wide(plan, crt, prod, stride, read, t0, t, local, frac) };
+    }
+    body::<E, NATIVE_FMA>(plan, crt, prod, stride, read, t0, t, local, frac);
+}
+
+/// Evaluate `y = table_t * local^T` for one CRT output tile (`t <= CRT_TILE`),
+/// using zero-pack prepacked microgemm whenever `crt.table_packed` is populated.
+#[allow(clippy::too_many_arguments)]
+fn eval_crt_tile(
+    plan: &Plan,
+    crt: &Crt,
+    prod: ProdSlice<'_>,
+    stride: usize,
+    read: &[usize],
+    t0: usize,
+    t: usize,
+    local: &mut [f64],
+    frac: &mut [f64],
+    y: &mut [f64],
+) {
+    let (kp, rows, chunks) = (plan.count(), plan.count() + 1, crt.chunks);
+    frac[..t].fill(0.0);
+    if !crt.table_packed.is_empty() {
+        match prod {
+            ProdSlice::F64(s) => fill_crt_tile_packed(plan, crt, s, stride, read, t0, t, local, frac),
+            ProdSlice::I32(s) => fill_crt_tile_packed(plan, crt, s, stride, read, t0, t, local, frac),
+        }
+        microgemm::gemm_prepacked_crt(chunks, t, rows, &crt.table_packed, local, y, chunks);
+    } else {
+        match prod {
+            ProdSlice::F64(s) => fill_crt_tile(plan, crt, s, stride, read, t0, t, local, frac),
+            ProdSlice::I32(s) => fill_crt_tile(plan, crt, s, stride, read, t0, t, local, frac),
+        }
+        for (d, &f) in local[kp * t..rows * t].iter_mut().zip(&frac[..t]) {
+            *d = -fast_round_int(f);
+        }
+        int_gemm(b'N', b'T', chunks, t, rows, &crt.table_t, chunks, local, t, y, chunks);
+    }
+}
+
+/// Non-generic tiled CRT reconstruction shared by every `MpFloat<N>` width.
+pub(super) fn crt_tiled_raw(
+    plan: &Plan,
+    prod: ProdSlice<'_>,
+    stride: usize,
+    read: &[usize],
+    outputs: std::ops::Range<usize>,
+    emit: &(dyn Fn(usize, bool, &[u64]) + Sync),
+) -> bool {
+    let crt = crt_constants(plan);
+    let (rows, chunks) = (plan.count() + 1, crt.chunks);
+    let mut local = take_scratch(CRT_TILE.div_ceil(microgemm::CRT_NR) * microgemm::CRT_NR * rows);
+    let mut y = take_scratch(CRT_TILE * chunks);
+    let mut frac = take_scratch(CRT_TILE);
+    let mut mag = Vec::new();
+    let mut ok = true;
+    'tiles: for t0 in outputs.clone().step_by(CRT_TILE) {
+        let t = (outputs.end - t0).min(CRT_TILE);
+        eval_crt_tile(plan, &crt, prod, stride, read, t0, t, &mut local, &mut frac, &mut y);
+        for i in 0..t {
+            let digits = y[i * chunks..(i + 1) * chunks].iter().copied();
+            match pack(digits, crt.width, chunks, &mut mag) {
+                Some(negative) => emit(t0 + i, negative, &mag),
+                None => {
+                    ok = false;
+                    break 'tiles;
+                }
+            }
+        }
+    }
+    for v in [local, y, frac] {
+        release_buffer(v);
+    }
+    ok
+}
+
+/// Non-generic split tiled CRT reconstruction shared by every `MpFloat<N>` width.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn crt_tiled_split_raw(
+    plan: &Plan,
+    prod: ProdSlice<'_>,
+    stride: usize,
+    read: &[usize],
+    total: usize,
+    split: &Split<'_>,
+    emit: &(dyn Fn(usize, bool, &[u64]) + Sync),
+) -> bool {
+    let tiles = total.div_ceil(CRT_TILE);
+    let ways = split_ways(split).min(tiles).max(1);
+    if ways == 1 {
+        return crt_tiled_raw(plan, prod, stride, read, 0..total, emit);
+    }
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    run_ways(split, ways, |w| {
+        let (t0, t1) = (w * tiles / ways, (w + 1) * tiles / ways);
+        let range = t0 * CRT_TILE..(t1 * CRT_TILE).min(total);
+        if !crt_tiled_raw(plan, prod, stride, read, range, emit) {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    !failed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// CRT of every prime's reduced product at once: `prod[q·stride + r]` holds
+/// prime `q`'s residue of output `i`, read at `r = read[i]` (or `r = i` when
+/// `read` is empty), for `i` in `outputs`; `write(i, value)` receives each
+/// rounded output.
+#[cfg(test)]
+pub(super) fn crt_tiled<const N: usize, R>(
+    plan: &Plan,
+    prod: &[R],
+    stride: usize,
+    read: &[usize],
+    outputs: std::ops::Range<usize>,
+    scale: i64,
+    write: &(impl Fn(usize, F<N>) + Sync),
+) -> bool
+where
+    [R]: IntoProdSlice,
+{
+    crt_tiled_raw(plan, prod.as_prod_slice(), stride, read, outputs, &|i, negative, mag| {
+        write(i, scaled_float(negative, mag, scale));
+    })
+}
+
+/// [`crt_tiled`] over outputs `0..total`, whole tiles shared over the
+/// split's ways.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn crt_tiled_split<const N: usize, R>(
+    plan: &Plan,
+    prod: &[R],
+    stride: usize,
+    read: &[usize],
+    total: usize,
+    scale: i64,
+    split: &Split<'_>,
+    write: &(impl Fn(usize, F<N>) + Sync),
+) -> bool
+where
+    [R]: IntoProdSlice,
+{
+    crt_tiled_split_raw(plan, prod.as_prod_slice(), stride, read, total, split, &|i, negative, mag| {
+        write(i, scaled_float(negative, mag, scale));
+    })
+}
+
+pub(super) fn crt(plan: &Plan) -> Crt {
+    let kp = plan.count();
+    let mut modulus = vec![1u64];
+    for &p in &plan.primes {
+        mul_word(&mut modulus, p);
+    }
+    // (K+1)·2^(bits-1)·2^width < 2^53.
+    let width =
+        (EXACT_BITS - 0.5 - (plan.bits - 1) as f64 - ((kp + 1) as f64).log2()).floor() as u32;
+    let total_bits = modulus.len() * 64;
+    let chunks = total_bits.div_ceil(width as usize) + 1;
+    let rows = kp + 1;
+    let mut table = vec![0.0f64; rows * chunks];
+    let mut u = Vec::with_capacity(kp);
+    for (q, &p) in plan.primes.iter().enumerate() {
+        let cofactor = div_word(&modulus, p);
+        u.push(symmetric(inverse(rem_word(&cofactor, p), p), p));
+        for (l, column) in table.chunks_mut(rows).enumerate() {
+            let start = (l * width as usize) as i64;
+            column[q] = bits_at(&cofactor, start, width) as f64;
+        }
+    }
+    for (l, column) in table.chunks_mut(rows).enumerate() {
+        let start = (l * width as usize) as i64;
+        column[kp] = bits_at(&modulus, start, width) as f64;
+    }
+    let mut table_t = vec![0.0f64; chunks * rows];
+    for l in 0..chunks {
+        let col = &table[l * rows..(l + 1) * rows];
+        for r in 0..rows {
+            table_t[l + r * chunks] = col[r];
+        }
+    }
+    let table_packed = if chunks <= microgemm::CRT_MC && rows <= microgemm::CRT_KC {
+        microgemm::pack_a_full(chunks, rows, &table_t, chunks)
+    } else {
+        Vec::new()
+    };
+    Crt {
+        u,
+        table,
+        table_t,
+        table_packed,
+        width,
+        chunks,
+    }
+}
+
+pub(super) fn mul_word(x: &mut Vec<u64>, m: u64) {
+    let mut carry = 0u128;
+    for limb in x.iter_mut() {
+        let cur = *limb as u128 * m as u128 + carry;
+        *limb = cur as u64;
+        carry = cur >> 64;
+    }
+    if carry != 0 {
+        x.push(carry as u64);
+    }
+}
+
+pub(super) fn div_word(x: &[u64], d: u64) -> Vec<u64> {
+    let mut out = vec![0u64; x.len()];
+    let mut rem = 0u128;
+    for i in (0..x.len()).rev() {
+        let cur = (rem << 64) | x[i] as u128;
+        out[i] = (cur / d as u128) as u64;
+        rem = cur % d as u128;
+    }
+    out
+}
+
+pub(super) fn rem_word(x: &[u64], d: u64) -> u64 {
+    let mut rem = 0u128;
+    for &limb in x.iter().rev() {
+        rem = ((rem << 64) | limb as u128) % d as u128;
+    }
+    rem as u64
+}
+
+/// Pack signed base-`2^width` digit sums into a sign and magnitude limbs.
+/// Returns `None` if the value does not fit the digit range (never for a
+/// correctly sized plan).
+pub(super) fn pack(
+    digits: impl Iterator<Item = f64>,
+    width: u32,
+    chunks: usize,
+    mag: &mut Vec<u64>,
+) -> Option<bool> {
+    let nbits = width as usize * chunks;
+    mag.clear();
+    // |y| < 2^53 and |carry| < 2^(53-width+1): i64 never overflows.
+    let mut carry = 0i64;
+    let mask = (1i64 << width) - 1;
+    // Digit `l` fills bits `[l·width, (l+1)·width)`; whole limbs leave `bits`.
+    let (mut bits, mut filled) = (0u128, 0);
+    for y in digits {
+        let t = y as i64 + carry;
+        carry = t >> width;
+        bits |= ((t & mask) as u128) << filled;
+        filled += width;
+        if filled >= 64 {
+            mag.push(bits as u64);
+            bits >>= 64;
+            filled -= 64;
+        }
+    }
+    mag.push(bits as u64);
+    mag.resize(nbits.div_ceil(64) + 1, 0);
+    match carry {
+        0 => {}
+        -1 => {
+            // Two's complement over `nbits` bits gives |X| = 2^nbits - D.
+            let mut borrow_one = true;
+            for limb in mag.iter_mut() {
+                *limb = !*limb;
+                if borrow_one {
+                    let (v, o) = limb.overflowing_add(1);
+                    *limb = v;
+                    borrow_one = o;
+                }
+            }
+            let used = nbits % 64;
+            let top = nbits / 64;
+            if used != 0 {
+                mag[top] &= (1u64 << used) - 1;
+            } else {
+                mag[top] = 0;
+            }
+            for limb in mag.iter_mut().skip(top + 1) {
+                *limb = 0;
+            }
+        }
+        _ => return None,
+    }
+    while mag.last() == Some(&0) {
+        mag.pop();
+    }
+    Some(carry == -1)
+}
+
+/// `(row, column)` of entry `o` of a column-major packed upper triangle.
+pub(super) fn packed_entry(o: usize) -> (usize, usize) {
+    let mut c = (((8 * o + 1) as f64).sqrt() as usize).saturating_sub(1) / 2;
+    while c * (c + 1) / 2 > o {
+        c -= 1;
+    }
+    while (c + 1) * (c + 2) / 2 <= o {
+        c += 1;
+    }
+    (o - c * (c + 1) / 2, c)
+}
+
+/// Shared exact upper-triangle accumulator across exponent-window groups.
+/// Each chunk of `CHUNK_SIZE` packed upper outputs is guarded by its own mutex,
+/// and each output holds signed 64-bit-aligned partial sums relative to `base`.
+pub(super) struct ChunkedSlots {
+    m: usize,
+    outputs: usize,
+    base: i64,
+    base128: i128,
+    slots_per: usize,
+    chunks: Vec<Mutex<Vec<i128>>>,
+}
+
+impl ChunkedSlots {
+    const CHUNK_SIZE: usize = 256;
+
+    /// Allocate chunked slots for an `m × m` packed upper triangle spanning
+    /// `groups`, where each item is `(group_base_exp, plan_total_bits)`.
+    /// Returns `None` if exponents overflow or exceed `SLOT_BUDGET`.
+    pub(super) fn new<I>(m: usize, groups: I) -> Option<Self>
+    where
+        I: Iterator<Item = (i128, usize)> + Clone,
+    {
+        let base128 = groups.clone().map(|(e, _)| e).min().unwrap_or(0);
+        let base = i64::try_from(base128).ok()?;
+        let mut top = 0usize;
+        for (exp, bits) in groups {
+            let shift = usize::try_from(exp - base128).ok()?;
+            let g_top = shift.checked_add(bits)?.checked_add(192)?;
+            top = top.max(g_top);
+        }
+        let slots_per = top.div_ceil(64) + 2;
+        let outputs = m * (m + 1) / 2;
+        if slots_per.saturating_mul(outputs) > SLOT_BUDGET {
+            return None;
+        }
+        let n_chunks = outputs.div_ceil(Self::CHUNK_SIZE);
+        let chunks = (0..n_chunks)
+            .map(|c| {
+                let count = Self::CHUNK_SIZE.min(outputs - c * Self::CHUNK_SIZE);
+                Mutex::new(vec![0i128; count * slots_per])
+            })
+            .collect();
+        Some(Self {
+            m,
+            outputs,
+            base,
+            base128,
+            slots_per,
+            chunks,
+        })
+    }
+
+    /// Reconstruct one output chunk `c` from per-prime `i32` residues into
+    /// `delta` and add it into `self.chunks[c]`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_chunk_tiled(
+        &self,
+        plan: &Plan,
+        crt: &Crt,
+        prod: &[i32],
+        shift: usize,
+        c: usize,
+        local: &mut [f64],
+        y: &mut [f64],
+        frac: &mut [f64],
+        delta: &mut Vec<i128>,
+    ) {
+        let (chunks, width) = (crt.chunks, self.slots_per);
+        let outputs = self.outputs;
+        let o0 = c * Self::CHUNK_SIZE;
+        let o1 = (o0 + Self::CHUNK_SIZE).min(outputs);
+        if o0 >= o1 {
+            return;
+        }
+        let count = o1 - o0;
+        delta.resize(Self::CHUNK_SIZE * width, 0);
+        let buf = &mut delta[..count * width];
+        buf.fill(0);
+        for t0 in (o0..o1).step_by(CRT_TILE) {
+            let t = (o1 - t0).min(CRT_TILE);
+            eval_crt_tile(plan, crt, ProdSlice::I32(prod), outputs, &[], t0, t, local, frac, y);
+            for i in 0..t {
+                let dest = &mut buf[(t0 - o0 + i) * width..(t0 - o0 + i + 1) * width];
+                let digits = &y[i * chunks..(i + 1) * chunks];
+                for (l, &d) in digits.iter().enumerate() {
+                    if d != 0.0 {
+                        add_shifted(dest, d as i64, shift + l * crt.width as usize);
+                    }
+                }
+            }
+        }
+        let mut guard = self.chunks[c].lock().unwrap();
+        for (dst, &d) in guard.iter_mut().zip(buf.iter()) {
+            *dst += d;
+        }
+    }
+
+    /// Add a full packed upper-triangle group directly from its per-prime
+    /// `i32` residue table (`prod[q * outputs + o]`) using L1-resident
+    /// `CRT_TILE` reconstruction into a lock-free local chunk delta before
+    /// merging into each chunk mutex. Avoids allocating an `outputs × chunks`
+    /// `CrtAccumulator` per group and keeps mutex hold times minimal.
+    pub(super) fn add_full_tiled(
+        &self,
+        plan: &Plan,
+        prod: &[i32],
+        exp128: i128,
+        worker_id: usize,
+        delta: &mut Vec<i128>,
+    ) {
+        debug_assert!(exp128 >= self.base128);
+        let n_chunks = self.chunks.len();
+        if n_chunks == 0 {
+            return;
+        }
+        let shift = (exp128 - self.base128) as usize;
+        let crt = crt_constants(plan);
+        let (rows, chunks) = (plan.count() + 1, crt.chunks);
+        let mut local = take_scratch(CRT_TILE * rows);
+        let mut y = take_scratch(CRT_TILE * chunks);
+        let mut frac = take_scratch(CRT_TILE);
+        for step in 0..n_chunks {
+            let c = (worker_id + step) % n_chunks;
+            self.add_chunk_tiled(
+                plan, &crt, prod, shift, c, &mut local, &mut y, &mut frac, delta,
+            );
+        }
+        for v in [local, y, frac] {
+            release_buffer(v);
+        }
+    }
+
+    /// Add a full packed upper-triangle group accumulator at `exp128`.
+    pub(super) fn add_full(
+        &self,
+        acc: CrtAccumulator<'_>,
+        plan: &Plan,
+        exp128: i128,
+        worker_id: usize,
+    ) {
+        debug_assert!(exp128 >= self.base128);
+        let shift = (exp128 - self.base128) as usize;
+        acc.accumulate_chunks_full(
+            plan,
+            shift,
+            &self.chunks,
+            Self::CHUNK_SIZE,
+            self.slots_per,
+            worker_id,
+        );
+    }
+
+    /// Add a column-subset upper-triangle group accumulator at `exp128`.
+    pub(super) fn add_columns(
+        &self,
+        acc: CrtAccumulator<'_>,
+        plan: &Plan,
+        exp128: i128,
+        columns: &[usize],
+    ) {
+        debug_assert!(exp128 >= self.base128);
+        let shift = (exp128 - self.base128) as usize;
+        acc.accumulate_chunks(
+            plan,
+            shift,
+            columns,
+            &self.chunks,
+            Self::CHUNK_SIZE,
+            self.slots_per,
+        );
+    }
+
+    /// Non-generic slot-rounding loop shared across all `MpFloat<N>` widths.
+    fn finish_raw(
+        self,
+        split: &Split<'_>,
+        emit: &(dyn Fn(usize, usize, bool, &[u64]) + Sync),
+    ) {
+        let (outputs, slots_per) = (self.outputs, self.slots_per);
+        let round_chunk = |(ci, mutex): (usize, Mutex<Vec<i128>>)| {
+            let slots = mutex.into_inner().unwrap();
+            let o0 = ci * Self::CHUNK_SIZE;
+            let o1 = (o0 + Self::CHUNK_SIZE).min(outputs);
+            let mut mag = Vec::with_capacity(slots_per);
+            let (mut row, mut col) = packed_entry(o0);
+            for o in o0..o1 {
+                let local = o - o0;
+                let negative = pack_slots(&slots[local * slots_per..(local + 1) * slots_per], &mut mag);
+                emit(row, col, negative, &mag);
+                row += 1;
+                if row > col {
+                    row = 0;
+                    col += 1;
+                }
+            }
+        };
+        let n_chunks = self.chunks.len();
+        let ways = split_ways(split).min(n_chunks).max(1);
+        if ways <= 1 {
+            self.chunks.into_iter().enumerate().for_each(round_chunk);
+        } else {
+            let chunks = self.chunks;
+            run_ways(split, ways, |w| {
+                let c0 = w * n_chunks / ways;
+                let c1 = (w + 1) * n_chunks / ways;
+                let mut mag = Vec::with_capacity(slots_per);
+                for ci in c0..c1 {
+                    let slots = chunks[ci].lock().unwrap();
+                    let o0 = ci * Self::CHUNK_SIZE;
+                    let o1 = (o0 + Self::CHUNK_SIZE).min(outputs);
+                    let (mut row, mut col) = packed_entry(o0);
+                    for o in o0..o1 {
+                        let local = o - o0;
+                        let negative =
+                            pack_slots(&slots[local * slots_per..(local + 1) * slots_per], &mut mag);
+                        emit(row, col, negative, &mag);
+                        row += 1;
+                        if row > col {
+                            row = 0;
+                            col += 1;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Round packed upper-triangle slot chunks into `out[row + col * m]` across `split`.
+    pub(super) fn finish<const N: usize>(self, out: &mut [F<N>], split: &Split<'_>) {
+        let (m, base) = (self.m, self.base);
+        debug_assert!(out.len() >= m * m);
+        let optr = SendValues(out.as_mut_ptr());
+        self.finish_raw(split, &|row, col, negative, mag| {
+            let v = F::from_scaled_integer(negative, mag, base);
+            // SAFETY: packed index maps bijectively to `(row, col)` with `row <= col < m`.
+            unsafe { *optr.get().add(row + col * m) = v };
+        });
+    }
+}
+
+/// Adds `value · 2^bit` to 64-bit-aligned signed slots.
+#[inline]
+pub(super) fn add_shifted(slots: &mut [i128], value: i64, bit: usize) {
+    let v = (value as i128) << (bit % 64);
+    slots[bit / 64] += (v as u64) as i128;
+    slots[bit / 64 + 1] += v >> 64;
+}
+
+/// Convert signed 64-bit-aligned partial sums `Σ slots[s]·2^(64s)` into
+/// `(negative, mag)` little-endian magnitude limbs.
+pub(super) fn pack_slots(slots: &[i128], mag: &mut Vec<u64>) -> bool {
+    mag.clear();
+    let mut carry = 0i128;
+    for &s in slots {
+        let t = s + carry;
+        mag.push(t as u64);
+        carry = t >> 64;
+    }
+    // The top slots only carry sign extension: `carry` is 0 or -1.
+    let negative = carry < 0;
+    if negative {
+        let mut one = true;
+        for limb in mag.iter_mut() {
+            *limb = !*limb;
+            if one {
+                (*limb, one) = limb.overflowing_add(1);
+            }
+        }
+    }
+    negative
+}

@@ -73,7 +73,6 @@ where
         match self.n() {
             1 => self.eigvals1(A),
             2 => self.eigvals2(A),
-            3 => self.eigvals3(A),
             _ => self.syevr(A, work),
         }
     }
@@ -102,9 +101,7 @@ where
             }
             2 => {
                 self.eigvals2(A)?;
-            }
-            3 => {
-                self.eigvals3(A)?;
+                return Ok(self.λ[0]);
             }
             _ if T::precision_bits() > 53 => {
                 self.syevr_range(A, b'I', 1, 1, work)?;
@@ -136,14 +133,10 @@ where
         self.λ[0] = A[(0, 0)];
         Ok(())
     }
-}
 
-// implementation for 2x2 matrices
-
-impl<T> EigEngine<T>
-where
-    T: FloatT,
-{
+    /// Exact cancellation-free eigenvalues of a symmetric 2×2 matrix
+    /// (authoritative upper triangle: `a = A[(0,0)]`, `b = A[(0,1)]`, `d = A[(1,1)]`),
+    /// stored in ascending order `λ[0] <= λ[1]`.
     fn eigvals2<S>(
         &mut self,
         A: &mut DenseStorageMatrix<S, T>,
@@ -151,31 +144,90 @@ where
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
-        // symmetric 2x2, stack allocated
-        let mut As = DenseMatrixSym2::<T>::from(A.sym_up());
-        let e = As.eigvals();
-        self.λ.copy_from_slice(&e);
-        Ok(())
-    }
-}
-
-// implementation for 3x3 matrices
-
-impl<T> EigEngine<T>
-where
-    T: FloatT,
-{
-    fn eigvals3<S>(
-        &mut self,
-        A: &mut DenseStorageMatrix<S, T>,
-    ) -> Result<(), DenseFactorizationError>
-    where
-        S: AsMut<[T]> + AsRef<[T]>,
-    {
-        // symmetric 3x3, stack allocated
-        let mut As = DenseMatrixSym3::<T>::from(A.sym_up());
-        let e = As.eigvals();
-        self.λ.copy_from_slice(&e);
+        let a = A[(0, 0)];
+        let b = A[(0, 1)];
+        let d = A[(1, 1)];
+        if !a.is_finite() || !b.is_finite() || !d.is_finite() {
+            return Err(DenseFactorizationError::Eigen(1));
+        }
+        if b == T::zero() {
+            if a <= d {
+                self.λ[0] = a;
+                self.λ[1] = d;
+            } else {
+                self.λ[0] = d;
+                self.λ[1] = a;
+            }
+            return Ok(());
+        }
+        let det2 = |x: T, y: T, z: T| -> T {
+            if T::precision_bits() > 64 {
+                T::dot_slices(&[x, -z], &[y, z])
+            } else {
+                // Kahan's exact 2×2 determinant using FMA: z^2 = w + e, x*y - z^2 = fma(x, y, -w) - e.
+                let w = z * z;
+                let e = z.mul_add(z, -w);
+                x.mul_add(y, -w) - e
+            }
+        };
+        let hypot2 = |x: T, y: T| -> T {
+            let ax = x.abs();
+            let ay = y.abs();
+            let (hi, lo) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+            if hi == T::zero() {
+                T::zero()
+            } else if !hi.is_finite() {
+                hi
+            } else {
+                let r = lo / hi;
+                hi * r.mul_add(r, T::one()).sqrt()
+            }
+        };
+        let half: T = (0.5).as_T();
+        let ad = a * d;
+        let bb = b * b;
+        let direct_ok = ad.is_finite()
+            && bb.is_finite()
+            && (a == T::zero() || d == T::zero() || ad != T::zero())
+            && bb != T::zero();
+        let (mut l0, mut l1) = if direct_ok {
+            let t = a * half + d * half;
+            let diff = a * half - d * half;
+            let delta = hypot2(diff, b);
+            if t == T::zero() {
+                (-delta, delta)
+            } else if t > T::zero() {
+                let big = t + delta;
+                (det2(a, d, b) / big, big)
+            } else {
+                let big = t - delta;
+                (big, det2(a, d, b) / big)
+            }
+        } else {
+            let scale = a.abs().max(b.abs()).max(d.abs());
+            let (an, bn, dn) = (a / scale, b / scale, d / scale);
+            let t = an * half + dn * half;
+            let diff = an * half - dn * half;
+            let delta = hypot2(diff, bn);
+            let (x0, x1) = if t == T::zero() {
+                (-delta, delta)
+            } else if t > T::zero() {
+                let big = t + delta;
+                (det2(an, dn, bn) / big, big)
+            } else {
+                let big = t - delta;
+                (big, det2(an, dn, bn) / big)
+            };
+            (x0 * scale, x1 * scale)
+        };
+        if !l0.is_finite() || !l1.is_finite() {
+            return Err(DenseFactorizationError::Eigen(1));
+        }
+        if l0 > l1 {
+            std::mem::swap(&mut l0, &mut l1);
+        }
+        self.λ[0] = l0;
+        self.λ[1] = l1;
         Ok(())
     }
 }
@@ -279,5 +331,100 @@ macro_rules! generate_test_eigen {
     };
 }
 
-generate_test_eigen!(f32, test_eigen_f32);
 generate_test_eigen!(f64, test_eigen_f64);
+
+#[cfg(test)]
+mod eig2_tests {
+    use super::*;
+
+    fn check_eig2<T: FloatT>() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f64) * (1.0 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let eps = T::epsilon();
+        let tol = eps * T::from_f64(64.0).unwrap();
+        let mut cases = Vec::new();
+        for _ in 0..64 {
+            let a = T::from_f64(next()).unwrap();
+            let b = T::from_f64(next()).unwrap();
+            let d = T::from_f64(next()).unwrap();
+            cases.push((a, b, d));
+        }
+        // Near-singular, rank-1, zero, negative, diagonal, and extreme-exponent matrices.
+        let one = T::one();
+        let tiny = T::from_f64(1e-25)
+            .unwrap()
+            .max(eps * T::from_f64(16.0).unwrap());
+        cases.extend([
+            (one, one, one + tiny),
+            (one, one, one),
+            (-one, one, -one - tiny),
+            (one, -one, -one),
+            (T::zero(), T::zero(), T::zero()),
+            (
+                T::from_f64(3.0).unwrap(),
+                T::zero(),
+                T::from_f64(-2.0).unwrap(),
+            ),
+            (
+                T::from_f64(1e200).unwrap(),
+                T::from_f64(0.5).unwrap(),
+                T::from_f64(1e-200).unwrap(),
+            ),
+            (
+                T::from_f64(1e200).unwrap(),
+                T::from_f64(1e200).unwrap(),
+                T::from_f64(1e200).unwrap(),
+            ),
+            (
+                T::from_f64(1e-200).unwrap(),
+                T::from_f64(1e-200).unwrap(),
+                T::from_f64(1e-200).unwrap(),
+            ),
+        ]);
+        for (a, b, d) in cases {
+            let mut m1 = Matrix::<T>::from(&[[a, b], [b, d]]);
+            let mut m2 = m1.clone();
+            let mut eng = EigEngine::<T>::new(2);
+            eng.eigvals(&mut m1, &mut Vec::new()).unwrap();
+            let (l0, l1) = (eng.λ[0], eng.λ[1]);
+            assert!(l0 <= l1);
+            // Characteristic polynomial invariants: trace = l0 + l1, det = l0 * l1.
+            let scale = a.abs().max(b.abs()).max(d.abs()).max(T::one());
+            assert!(
+                ((l0 + l1) - (a + d)).abs() <= tol * scale,
+                "trace mismatch: ({a}, {b}, {d}) -> ({l0}, {l1})"
+            );
+            // Compare with syevr oracle when not in extreme overflow range.
+            if (a * d).is_finite()
+                && (b * b).is_finite()
+                && a.abs().max(b.abs()).max(d.abs()) < T::from_f64(1e100).unwrap()
+            {
+                let mut ref_eng = EigEngine::<T>::new(2);
+                ref_eng.syevr(&mut m2, &mut vec![T::one()]).unwrap();
+                let scale_ref = ref_eng.λ[0].abs().max(ref_eng.λ[1].abs()).max(T::one());
+                assert!(
+                    (l0 - ref_eng.λ[0]).abs() <= tol * scale_ref,
+                    "l0 mismatch: got {l0}, ref {} for ({a}, {b}, {d})",
+                    ref_eng.λ[0]
+                );
+                assert!(
+                    (l1 - ref_eng.λ[1]).abs() <= tol * scale_ref,
+                    "l1 mismatch: got {l1}, ref {} for ({a}, {b}, {d})",
+                    ref_eng.λ[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_eigvals2_f64_and_mpfr() {
+        check_eig2::<f64>();
+        check_eig2::<sdpx_arithmetic::Bits128>();
+        check_eig2::<sdpx_arithmetic::Bits256>();
+    }
+}

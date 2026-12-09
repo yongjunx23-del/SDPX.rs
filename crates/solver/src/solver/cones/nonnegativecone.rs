@@ -1,6 +1,5 @@
 use super::*;
 use crate::algebra::*;
-use itertools::izip;
 use rayon::prelude::*;
 use std::iter::zip;
 
@@ -60,12 +59,9 @@ where
             .zip(self.w.par_chunks(chunk))
             .for_each(|(((shift, step_z), step_s), w)| {
                 for (shift, step_z, step_s, w) in izip!(shift, step_z, step_s, w) {
-                    // Match mul_W/mul_Winv, including their alpha/beta terms,
-                    // followed by circ_op and scaled_unit_shift. No reduction.
-                    *step_z = T::one() * (*step_z * *w) + T::zero() * *step_z;
-                    *step_s = T::one() * (*step_s / *w) + T::zero() * *step_s;
-                    *shift = *step_s * *step_z;
-                    *shift += -sigma_mu;
+                    *step_z *= *w;
+                    *step_s /= *w;
+                    *shift = *step_s * *step_z - sigma_mu;
                 }
             });
     }
@@ -223,8 +219,11 @@ where
     }
 
     fn combined_ds_shift(&mut self, dz: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
-        // could be done faster for nonnegatives?
-        self._combined_ds_shift_symmetric(dz, step_z, step_s, σμ);
+        for (shift, sz, ss, &w) in izip!(dz, step_z, step_s, &self.w) {
+            *sz *= w;
+            *ss /= w;
+            *shift = *ss * *sz - σμ;
+        }
     }
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], z: &[T]) {
@@ -289,16 +288,28 @@ where
     fn mul_W(&mut self, _is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
         assert_eq!(y.len(), x.len());
         assert_eq!(y.len(), self.w.len());
-        for i in 0..y.len() {
-            y[i] = α * (x[i] * self.w[i]) + β * y[i];
+        if β.is_zero() {
+            for i in 0..y.len() {
+                y[i] = α * (x[i] * self.w[i]);
+            }
+        } else {
+            for i in 0..y.len() {
+                y[i] = α * (x[i] * self.w[i]) + β * y[i];
+            }
         }
     }
 
     fn mul_Winv(&mut self, _is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
         assert_eq!(y.len(), x.len());
         assert_eq!(y.len(), self.w.len());
-        for i in 0..y.len() {
-            y[i] = α * (x[i] / self.w[i]) + β * y[i];
+        if β.is_zero() {
+            for i in 0..y.len() {
+                y[i] = α * (x[i] / self.w[i]);
+            }
+        } else {
+            for i in 0..y.len() {
+                y[i] = α * (x[i] / self.w[i]) + β * y[i];
+            }
         }
     }
 }

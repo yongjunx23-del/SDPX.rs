@@ -1,12 +1,8 @@
 use super::*;
 use crate::solver::{
     cones::{CompositeCone, Cone},
-    core::{
-        traits::{KKTSystem, Settings},
-        StepDirection,
-    },
+    core::StepDirection,
     kkt::{direct::*, *},
-    SupportedConeT,
 };
 
 use crate::algebra::sparse_parallel::SparseParallel;
@@ -19,7 +15,7 @@ use std::iter::zip;
 
 type BoxedKKTSolver<T> = Box<dyn KKTSolver<T> + Send + Sync>;
 
-/// Standard-form solver type implementing the [`KKTSystem`](crate::solver::core::traits::KKTSystem) trait
+/// KKT linear system wrapper for standard-form conic programs.
 pub struct DefaultKKTSystem<T> {
     kktsolver: BoxedKKTSolver<T>,
 
@@ -30,9 +26,6 @@ pub struct DefaultKKTSystem<T> {
     // Constant (x2,z2), then affine/corrector (x1,z1), in RHS column order.
     batch_out: Vec<T>,
     affine_ready: Option<bool>,
-    // All retained rows have zero cone Hessian, so the primal equation
-    // supplies every other slack direction in an ordinary binary64 solve.
-    linear_slack: bool,
     hs2: Vec<T>,
     // The constant column's W·z pre-images and the blocks they cover.
     pre2: (Vec<T>, Vec<bool>),
@@ -46,6 +39,10 @@ pub struct DefaultKKTSystem<T> {
     // Operator relative entropy rows of A and a row plan over the cone
     // workers, built at the first solve that takes their Δs from AΔx.
     ore_rows: Option<(Vec<usize>, SparseParallel)>,
+    // Parallel forward plan on A for binary64 condensed Δs recovery.
+    linear_plan: Option<SparseParallel>,
+    // Cached non-ORE cone mask and retained row indices for binary64 condensed Δs recovery.
+    f64_retained_needed: Option<(Vec<bool>, Vec<usize>)>,
 }
 
 impl<T> DefaultKKTSystem<T>
@@ -58,13 +55,13 @@ where
         settings: &DefaultSettings<T>,
     ) -> bool {
         // A matrix-free ORE cone has no dense Hs for the augmented form.
-        if cones.free_ore_ranges().next().is_some() {
+        if cones.has_free_ore() {
             return true;
         }
         match settings.kkt_form.as_str() {
             "condensed" => data.n > 0,
             "augmented" => false,
-            _ => CondensedKKTSolver::prefer_condensed(&data.P, &data.A, cones, settings.core()),
+            _ => CondensedKKTSolver::prefer_condensed(&data.P, &data.A, cones, settings),
         }
     }
     /// Create a new KKT system solver
@@ -78,14 +75,9 @@ where
         // Both formulations share the embedding and recovery.
         let use_condensed = Self::uses_condensed(data, cones, settings);
         let augmented = || -> BoxedKKTSolver<T> {
-            Box::new(DirectLDLKKTSolver::<T>::new(
-                &data.P,
-                &data.A,
-                cones,
-                m,
-                n,
-                settings.core(),
-            ))
+            let mut solver = DirectLDLKKTSolver::<T>::new(&data.P, &data.A, cones, m, n, settings);
+            solver.set_world(crate::mpi::World::get());
+            Box::new(solver)
         };
         let mut kktsolver: BoxedKKTSolver<T> = if use_condensed {
             let fully_sampled = data
@@ -97,7 +89,7 @@ where
             } else {
                 CondensedKKTSolver::<T>::new
             };
-            Box::new(build(&data.P, &data.A, &data.cones, cones, settings.core()))
+            Box::new(build(&data.P, &data.A, &data.cones, cones, settings))
         } else {
             augmented()
         };
@@ -108,31 +100,20 @@ where
             crate::receipt::memory_mark("kkt sampled installed");
         }
 
-        let linear_slack = T::precision_bits() <= 53
-            && data.sampled.is_none()
-            && kktsolver.retained_rows().is_some_and(|rows| {
-                rows.is_empty()
-                    || rows.iter().copied().eq(data
-                        .cones
-                        .iter()
-                        .zip(&cones.rng_cones)
-                        .filter(|(cone, _)| matches!(cone, SupportedConeT::ZeroConeT(_)))
-                        .flat_map(|(_, range)| range.clone()))
-            });
-
         Self {
             kktsolver,
             workx: vec![T::zero(); n],
             batch_rhs: vec![T::zero(); 2 * (n + m)],
             batch_out: vec![T::zero(); 2 * (n + m)],
             affine_ready: None,
-            linear_slack,
             hs2: Vec::new(),
             pre2: (Vec::new(), Vec::new()),
             fixed_tau: false,
             const_terms: None,
             prepared_affine: false,
             ore_rows: None,
+            linear_plan: None,
+            f64_retained_needed: None,
         }
     }
 }
@@ -153,27 +134,22 @@ impl<T: FloatT> DefaultKKTSystem<T> {
     }
 }
 
-impl<T> KKTSystem<T> for DefaultKKTSystem<T>
+impl<T> DefaultKKTSystem<T>
 where
     T: FloatT,
 {
-    type D = DefaultProblemData<T>;
-    type V = DefaultVariables<T>;
-    type C = CompositeCone<T>;
-    type SE = DefaultSettings<T>;
-
-    fn reset_solve(&mut self) {
+    pub(crate) fn reset_solve(&mut self) {
         self.kktsolver.reset_solve();
         self.affine_ready = None;
         self.const_terms = None;
         self.fixed_tau = false;
     }
 
-    fn refine_further(&mut self) {
+    pub(crate) fn refine_further(&mut self) {
         self.kktsolver.refine_further();
     }
 
-    fn update(
+    pub(crate) fn update(
         &mut self,
         data: &DefaultProblemData<T>,
         cones: &CompositeCone<T>,
@@ -187,12 +163,11 @@ where
         // systems even though the shifted matrix is benign, and iterative
         // refinement still runs against the unshifted matrix.
         loop {
-            let updated = all_succeeded(self.kktsolver.update(cones, settings.core()));
+            let updated = all_succeeded(self.kktsolver.update(cones, settings));
             let is_success = updated
-                && (self.fixed_tau
-                    || all_succeeded(self.solve_constant_rhs(data, settings.core())));
+                && (self.fixed_tau || all_succeeded(self.solve_constant_rhs(data, settings)));
             if is_success
-                || !settings.core().static_regularization_enable
+                || !settings.static_regularization_enable
                 || !all_succeeded(self.kktsolver.escalate_regularization())
             {
                 return is_success;
@@ -200,11 +175,11 @@ where
         }
     }
 
-    fn set_prepared_affine(&mut self, prepared: bool) {
-        self.prepared_affine = prepared && !full_affine_hs();
+    pub(crate) fn set_prepared_affine(&mut self, prepared: bool) {
+        self.prepared_affine = prepared;
     }
 
-    fn update_affine(
+    pub(crate) fn update_affine(
         &mut self,
         data: &DefaultProblemData<T>,
         cones: &CompositeCone<T>,
@@ -222,21 +197,19 @@ where
             self.hs2.clear();
             self.pre2.0.clear();
             loop {
-                let updated = all_succeeded(self.kktsolver.update(cones, settings.core()));
+                let updated = all_succeeded(self.kktsolver.update(cones, settings));
                 let mut affine_ok = false;
                 if updated {
                     let (rhs_x, rhs_z) = self.batch_rhs[width..].split_at_mut(n);
                     rhs_x.copy_from_slice(&rhs.x);
                     rhs_z.waxpby(T::one(), &variables.s, -T::one(), &rhs.z);
-                    if !refine_predictor() {
-                        self.kktsolver.skip_refinement(0, self.prepared_affine);
-                    }
+                    self.kktsolver.skip_refinement(0, self.prepared_affine);
                     let ok = self.kktsolver.solve_many(
                         n,
                         &self.batch_rhs[width..],
                         &mut self.batch_out[width..],
                         1,
-                        settings.core(),
+                        settings,
                     );
                     affine_ok = all_succeeded(ok[0]);
                     if affine_ok {
@@ -244,7 +217,7 @@ where
                     }
                 }
                 if affine_ok
-                    || !settings.core().static_regularization_enable
+                    || !settings.static_regularization_enable
                     || !all_succeeded(self.kktsolver.escalate_regularization())
                 {
                     return affine_ok;
@@ -252,7 +225,7 @@ where
             }
         }
         loop {
-            let updated = all_succeeded(self.kktsolver.update(cones, settings.core()));
+            let updated = all_succeeded(self.kktsolver.update(cones, settings));
             let mut constant_ok = false;
             if updated {
                 for (v, &q) in self.batch_rhs[..n].iter_mut().zip(&data.q) {
@@ -261,16 +234,10 @@ where
                 self.batch_rhs[n..width].copy_from_slice(&data.b);
                 self.batch_rhs[width..width + n].copy_from_slice(&rhs.x);
                 self.batch_rhs[width + n..].waxpby(T::one(), &variables.s, -T::one(), &rhs.z);
-                if !refine_predictor() {
-                    self.kktsolver.skip_refinement(1, self.prepared_affine);
-                }
-                let ok = self.kktsolver.solve_many(
-                    n,
-                    &self.batch_rhs,
-                    &mut self.batch_out,
-                    2,
-                    settings.core(),
-                );
+                self.kktsolver.skip_refinement(1, self.prepared_affine);
+                let ok =
+                    self.kktsolver
+                        .solve_many(n, &self.batch_rhs, &mut self.batch_out, 2, settings);
                 constant_ok = all_succeeded(ok[0]);
                 let affine_ok = all_succeeded(ok[1]);
                 if constant_ok {
@@ -282,7 +249,7 @@ where
             // Match the existing retry policy: only factor/constant failure
             // escalates regularization; affine failure remains a failed step.
             if constant_ok
-                || !settings.core().static_regularization_enable
+                || !settings.static_regularization_enable
                 || !all_succeeded(self.kktsolver.escalate_regularization())
             {
                 return constant_ok;
@@ -290,7 +257,8 @@ where
         }
     }
 
-    fn solve(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve(
         &mut self,
         lhs: &mut DefaultVariables<T>,
         rhs: &DefaultVariables<T>,
@@ -310,51 +278,37 @@ where
 
         // solve for (x1,z1)
         // -----------
-        workx.copy_from(&rhs.x);
-
-        // compute the vector c in the step equation HₛΔz + Δs = -c,
-        // with shortcut in affine case
-        match step_direction {
-            StepDirection::Affine => {
-                Δs_const_term.copy_from(&variables.s);
-            }
-            StepDirection::Combined => {
-                cones.Δs_from_Δz_offset(Δs_const_term, &rhs.s, &mut lhs.z, &variables.z);
-            }
-        }
-
-        // c − z: the ±1 products are exact, so this rounds as the
-        // subtraction does.
-        workz.waxpby(T::one(), Δs_const_term, -T::one(), &rhs.z);
-        if step_direction == StepDirection::Combined {
-            shift_ore_rhs(
-                &data.A,
-                cones,
-                Δs_const_term,
-                &rhs.z,
-                workx,
-                workz,
-                &mut lhs.z,
-            );
-        }
-
-        // ---------------------------------------------------
-        // this solves the variable part of reduced KKT system
         let cached = self.affine_ready.take();
         let prepared = match step_direction {
             StepDirection::Affine => cached,
             StepDirection::Combined => None,
         };
+
+        // compute the vector c in the step equation HₛΔz + Δs = -c,
+        // with shortcut in affine case (avoids copying variables.s).
+        if step_direction == StepDirection::Combined {
+            cones.Δs_from_Δz_offset(Δs_const_term, &rhs.s, &mut lhs.z, &variables.z);
+        }
+        let Δs_const: &[T] = match step_direction {
+            StepDirection::Affine => &variables.s,
+            StepDirection::Combined => Δs_const_term,
+        };
+
         let is_success = prepared.unwrap_or_else(|| {
+            workx.copy_from(&rhs.x);
+            workz.waxpby(T::one(), Δs_const, -T::one(), &rhs.z);
+            if step_direction == StepDirection::Combined {
+                shift_ore_rhs(&data.A, cones, Δs_const, &rhs.z, workx, workz, &mut lhs.z);
+            }
             self.kktsolver.setrhs(workx, workz);
             self.kktsolver
-                .solve(Some(&mut *x1), Some(&mut *z1), settings.core())
+                .solve(Some(&mut *x1), Some(&mut *z1), settings)
         });
         if !all_succeeded(is_success) {
             return false;
         }
         if step_direction == StepDirection::Combined {
-            unshift_ore_duals(cones, Δs_const_term, z1);
+            unshift_ore_duals(cones, Δs_const, z1);
         }
 
         // One shared homogeneous scalar formula, independent of storage layout.
@@ -363,7 +317,7 @@ where
             lhs.x.copy_from(x1);
             lhs.z.copy_from(z1);
         } else {
-            let pool = crate::solver::core::traits::ConeCollection::worker_pool(&*cones);
+            let pool = cones.thread_pool();
             let constant = &mut self.const_terms;
             let terms = hsd_terms_reusing(
                 workx,
@@ -374,7 +328,6 @@ where
                 constant,
                 pool.as_deref(),
             );
-            trace_dtau(&terms, rhs.τ, rhs.κ, variables.τ, variables.κ);
             lhs.τ = hsd_tau(terms, rhs.τ, rhs.κ, variables.τ, variables.κ);
             lhs.x.waxpby(T::one(), x1, lhs.τ, x2);
             lhs.z.waxpby(T::one(), z1, lhs.τ, z2);
@@ -401,47 +354,82 @@ where
                     )),
                 }),
         );
-        let retained = if T::precision_bits() <= 53 && data.sampled.is_none() {
+        let hs1 = self
+            .kktsolver
+            .scaled_solution(column)
+            .filter(|_| T::precision_bits() > 53)
+            .unwrap_or(&[]);
+        let has_ore = cones.iter().any(|c| c.is_ore());
+        let f64_condensed_retained = if T::precision_bits() <= 53 && data.sampled.is_none() {
             self.kktsolver.retained_rows()
         } else {
             None
         };
-        let linear_slack = self.linear_slack && retained.is_some();
-        if !linear_slack {
-            let hs1 = self
-                .kktsolver
-                .scaled_solution(column)
-                .filter(|_| T::precision_bits() > 53)
-                .unwrap_or(&[]);
+        if let Some(retained) = f64_condensed_retained {
+            // Binary64 condensed rows: eliminated rows and ORE rows take Δs
+            // from the linear row AΔx + Δs − bΔτ = −r_z; only retained non-ORE
+            // cones need Hs·Δz.
+            let (needed, needed_rows) = self.f64_retained_needed.get_or_insert_with(|| {
+                let needed: Vec<bool> = cones
+                    .iter()
+                    .zip(&cones.rng_cones)
+                    .map(|(cone, rng)| {
+                        if cone.is_ore() {
+                            return false;
+                        }
+                        let pos = retained.partition_point(|&r| r < rng.start);
+                        pos < retained.len() && retained[pos] < rng.end
+                    })
+                    .collect();
+                let mut needed_rows = Vec::new();
+                for (i, rng) in cones.rng_cones.iter().enumerate() {
+                    if needed[i] {
+                        let lo = retained.partition_point(|&r| r < rng.start);
+                        let hi = retained.partition_point(|&r| r < rng.end);
+                        needed_rows.extend_from_slice(&retained[lo..hi]);
+                    }
+                }
+                (needed, needed_rows)
+            });
+            if !needed_rows.is_empty() {
+                cones.mul_Hs_selected(&mut lhs.s, &lhs.z, workz, needed);
+                for &row in needed_rows.iter() {
+                    lhs.s[row] = -(lhs.s[row] + Δs_const[row]);
+                }
+            }
+            workz.waxpby(-T::one(), &rhs.z, lhs.τ, &data.b);
+            let pool = cones.thread_pool();
+            if pool.as_ref().is_some_and(|p| p.current_num_threads() > 1)
+                && crate::algebra::sparse_parallel::worthwhile(&data.A)
+            {
+                let plan = self.linear_plan.get_or_insert_with(|| {
+                    let mut p = SparseParallel::new(&data.A);
+                    p.configure(&data.A, pool);
+                    p
+                });
+                plan.product_local(&data.A, false, workz, &lhs.x, -T::one(), T::one());
+            } else {
+                data.A.gemv(workz, &lhs.x, -T::one(), T::one());
+            }
+            for &row in needed_rows.iter() {
+                workz[row] = lhs.s[row];
+            }
+            lhs.s.copy_from(workz);
+        } else {
             if hs1.len() == data.m && variables.fixed_tau {
                 lhs.s.copy_from(hs1);
             } else if hs1.len() == data.m && self.hs2.len() == data.m {
+                // Linearity: reuse original-operator products from the two accepted
+                // KKT solutions. No product from a rejected refinement is reused.
                 lhs.s.waxpby(T::one(), hs1, lhs.τ, &self.hs2);
+            } else if has_ore {
+                // ORE rows are overwritten from AΔx below, so skip their O(n⁴) Hs·Δz.
+                let needed: Vec<bool> = cones.iter().map(|c| !c.is_ore()).collect();
+                cones.mul_Hs_selected(&mut lhs.s, &lhs.z, workz, &needed);
             } else {
-                cones.mul_hs_for_direction(&mut lhs.s, &lhs.z, workz);
+                cones.mul_Hs(&mut lhs.s, &lhs.z, workz);
             }
-            lhs.s.axpby(-T::one(), Δs_const_term, -T::one());
-        }
-
-        // Binary64 condensed rows: the solve recovers Δz = H⁻¹(AΔx − bΔτ − r)
-        // there, so take Δs from the same linear row, AΔx + Δs − bΔτ = −r_z,
-        // as SDPT3 takes ΔZ from dual feasibility. Recomputing HΔz instead
-        // rounds H·H⁻¹ at cond(H)·eps, which near convergence put errors of
-        // 1e-3 into the primal row (SDP_qap6 and the gpp cases ended
-        // AlmostSolved with primal residuals 1e-6 to 1e-5).
-        if let Some(retained) = retained {
-            for &row in retained {
-                workz[row] = if linear_slack {
-                    -Δs_const_term[row] // Hs is zero for an equality.
-                } else {
-                    lhs.s[row]
-                };
-            }
-            lhs.s.waxpby(-T::one(), &rhs.z, lhs.τ, &data.b);
-            data.A.gemv(&mut lhs.s, &lhs.x, -T::one(), T::one());
-            for &row in retained {
-                lhs.s[row] = workz[row];
-            }
+            lhs.s.axpby(-T::one(), Δs_const, -T::one()); // lhs.s = -(lhs.s+Δs_const);
         }
 
         // Operator relative entropy rows: Hs = N·D·Nᵀ with N as ill-conditioned
@@ -449,7 +437,7 @@ where
         // by cond(N)·eps (two_matrix_L6 at 128 bits: primal residual 7e-23 →
         // 1e-15 over the last eight iterations). Take Δs from the linear row
         // as the binary64 condensed rows above do.
-        if cones.iter().any(|c| c.is_ore()) {
+        if has_ore && f64_condensed_retained.is_none() {
             workz.waxpby(-T::one(), &rhs.z, lhs.τ, &data.b);
             // Only these rows are read: each equals the full product's, and
             // the workers take them (BFSS L13 t5: 1.5 s serial per solve).
@@ -460,7 +448,7 @@ where
                     .flat_map(|(_, rng)| rng.clone())
                     .collect();
                 let mut plan = SparseParallel::new(&data.A);
-                let pool = crate::solver::core::traits::ConeCollection::worker_pool(&*cones);
+                let pool = cones.thread_pool();
                 plan.configure(&data.A, pool);
                 (rows, plan)
             });
@@ -486,7 +474,7 @@ where
         is_success
     }
 
-    fn solve_initial_point(
+    pub(crate) fn solve_initial_point(
         &mut self,
         variables: &mut DefaultVariables<T>,
         data: &DefaultProblemData<T>,
@@ -503,11 +491,9 @@ where
             workx.fill(T::zero());
             workz.copy_from(&data.b);
             self.kktsolver.setrhs(workx, workz);
-            is_success = self.kktsolver.solve(
-                Some(&mut variables.x),
-                Some(&mut variables.s),
-                settings.core(),
-            );
+            is_success =
+                self.kktsolver
+                    .solve(Some(&mut variables.x), Some(&mut variables.s), settings);
             variables.s.negate();
 
             if !all_succeeded(is_success) {
@@ -520,19 +506,15 @@ where
             workz.fill(T::zero());
 
             self.kktsolver.setrhs(workx, workz);
-            is_success = self
-                .kktsolver
-                .solve(None, Some(&mut variables.z), settings.core());
+            is_success = self.kktsolver.solve(None, Some(&mut variables.z), settings);
         } else {
             //QP initialization
             workx.scalarop_from(|q| -q, &data.q);
             workz.copy_from(&data.b);
             self.kktsolver.setrhs(workx, workz);
-            is_success = self.kktsolver.solve(
-                Some(&mut variables.x),
-                Some(&mut variables.z),
-                settings.core(),
-            );
+            is_success =
+                self.kktsolver
+                    .solve(Some(&mut variables.x), Some(&mut variables.z), settings);
             variables.s.scalarop_from(|z| -z, &variables.z);
         }
         all_succeeded(is_success && !initial_point_degenerate(variables, data))
@@ -550,56 +532,8 @@ pub(crate) struct HsdTerms<T> {
     pub delta: T,
     pub quad2: T,
 }
-impl<T: FloatT> HsdTerms<T> {
-    pub fn add(&mut self, rhs: Self) {
-        self.q1 += rhs.q1;
-        self.b1 += rhs.b1;
-        self.quad1 += rhs.quad1;
-        self.q2 += rhs.q2;
-        self.b2 += rhs.b2;
-        self.delta += rhs.delta;
-        self.quad2 += rhs.quad2;
-    }
-}
-/// Test switch `SDPX_TEST_AFFINE_HS=1`: form the affine column's PSD Hs·z
-/// even when the prepared step bounds do not read it.
-fn full_affine_hs() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SDPX_TEST_AFFINE_HS").is_some_and(|v| v != "0"))
-}
 
-/// Test switch `SDPX_REFINE_PREDICTOR=1`: refine the affine column too.
-pub(crate) fn refine_predictor() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SDPX_REFINE_PREDICTOR").is_some_and(|v| v != "0"))
-}
-
-pub(crate) fn hsd_terms<T: FloatT>(
-    xi: &mut [T],
-    x: &[T],
-    tau: T,
-    data: &DefaultProblemData<T>,
-    x1: &[T],
-    z1: &[T],
-    x2: &[T],
-    z2: &[T],
-) -> HsdTerms<T> {
-    xi.axpby(T::recip(tau), x, T::zero());
-    let q1 = data.q.dot(x1);
-    let b1 = data.b.dot(z1);
-    let quad1 = data.P.sym_up().quad_form(xi, x1);
-    xi.axpby(-T::one(), x2, T::one());
-    HsdTerms {
-        q1,
-        b1,
-        quad1,
-        q2: data.q.dot(x2),
-        b2: data.b.dot(z2),
-        delta: data.P.sym_up().quad_form(xi, xi),
-        quad2: data.P.sym_up().quad_form(x2, x2),
-    }
-}
-/// [`hsd_terms`] for the default system. The constant column's terms (q2,
+/// Contributions to the HSD tau equation. The constant column's terms (q2,
 /// b2, delta, quad2) depend on x, τ and that column only, so later directions
 /// after the same factorization reuse them; a fresh evaluation runs its two
 /// long dots side by side on `pool`, each in its serial order. Same values.
@@ -612,14 +546,21 @@ fn hsd_terms_reusing<T: FloatT>(
     constant: &mut Option<HsdTerms<T>>,
     pool: Option<&rayon::ThreadPool>,
 ) -> HsdTerms<T> {
-    xi.axpby(T::recip(tau), x, T::zero());
+    let has_p = data.P.nnz() > 0;
     let q1 = data.q.dot(x1);
-    let quad1 = data.P.sym_up().quad_form(xi, x1);
-    xi.axpby(-T::one(), x2, T::one());
+    let quad1 = if has_p {
+        xi.axpby(T::recip(tau), x, T::zero());
+        data.P.sym_up().quad_form(xi, x1)
+    } else {
+        T::zero()
+    };
     let b = &data.b[..];
     let (b1, mut terms) = match *constant {
         Some(terms) => (b.dot(z1), terms),
         None => {
+            if has_p {
+                xi.axpby(-T::one(), x2, T::one());
+            }
             let dots = || rayon::join(|| b.dot(z1), || b.dot(z2));
             let (b1, b2) = match pool {
                 Some(pool) => pool.install(dots),
@@ -631,8 +572,16 @@ fn hsd_terms_reusing<T: FloatT>(
                 quad1,
                 q2: data.q.dot(x2),
                 b2,
-                delta: data.P.sym_up().quad_form(xi, xi),
-                quad2: data.P.sym_up().quad_form(x2, x2),
+                delta: if has_p {
+                    data.P.sym_up().quad_form(xi, xi)
+                } else {
+                    T::zero()
+                },
+                quad2: if has_p {
+                    data.P.sym_up().quad_form(x2, x2)
+                } else {
+                    T::zero()
+                },
             };
             *constant = Some(terms);
             (b1, terms)
@@ -640,30 +589,6 @@ fn hsd_terms_reusing<T: FloatT>(
     };
     (terms.q1, terms.b1, terms.quad1) = (q1, b1, quad1);
     terms
-}
-
-/// Diagnostic only (`SDPX_TRACE_TAU`): the Δτ numerator and denominator and
-/// their cancellation (sum of absolute terms over the absolute sum).
-fn trace_dtau<T: FloatT>(v: &HsdTerms<T>, rt: T, rk: T, tau: T, kappa: T) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("SDPX_TRACE_TAU").is_some()) {
-        return;
-    }
-    let two = T::from_f64(2.).unwrap();
-    let num = [rt, -rk / tau, v.q1, v.b1, two * v.quad1];
-    let den = [kappa / tau, -v.q2, -v.b2, v.delta, -v.quad2];
-    let sum = |a: &[T]| a.iter().fold(T::zero(), |s, &x| s + x);
-    let abs = |a: &[T]| a.iter().fold(T::zero(), |s, &x| s + T::abs(x));
-    let (n, d) = (sum(&num), sum(&den));
-    eprintln!(
-        "dtau-trace num {:.3e} cancel {:.3e} den {:.3e} cancel {:.3e} q1 {:.3e} b1 {:.3e}",
-        n,
-        abs(&num) / T::abs(n),
-        d,
-        abs(&den) / T::abs(d),
-        v.q1,
-        v.b1
-    );
 }
 
 pub(crate) fn hsd_tau<T: FloatT>(v: HsdTerms<T>, rt: T, rk: T, tau: T, kappa: T) -> T {
@@ -723,23 +648,11 @@ where
         workz.copy_from_slice(&data.b);
         self.kktsolver.setrhs(workx, workz);
         let (x2, z2) = self.batch_out[..data.n + data.m].split_at_mut(data.n);
-        let is_success = self.kktsolver.solve(Some(x2), Some(z2), settings.core());
+        let is_success = self.kktsolver.solve(Some(x2), Some(z2), settings);
 
         take_scaled(&mut *self.kktsolver, 0, &mut self.hs2);
         self.kktsolver.take_scaled_preimage(0, &mut self.pre2);
         is_success
-    }
-
-    pub(crate) fn update_P(&mut self, P: &CscMatrix<T>) {
-        self.affine_ready = None;
-        self.const_terms = None;
-        self.kktsolver.update_P(P);
-    }
-
-    pub(crate) fn update_A(&mut self, A: &CscMatrix<T>) {
-        self.affine_ready = None;
-        self.const_terms = None;
-        self.kktsolver.update_A(A);
     }
 }
 
@@ -801,8 +714,6 @@ mod tests {
             self.calls.lock().unwrap().retries += 1;
             true
         }
-        fn update_P(&mut self, _: &CscMatrix<f64>) {}
-        fn update_A(&mut self, _: &CscMatrix<f64>) {}
     }
     #[test]
     fn affine_batch_retry_and_cache_lifetime() {
@@ -887,12 +798,7 @@ mod tests {
             fn event(&self, event: u32) {
                 let world = crate::mpi::World::get().unwrap();
                 let mut received = [0.0; 2];
-                world.gather_slice(
-                    crate::mpi::SITE_GRAM,
-                    &[f64::from(event)],
-                    &[(0, 1), (1, 1)],
-                    &mut received,
-                );
+                world.gather_slice(&[f64::from(event)], &[(0, 1), (1, 1)], &mut received);
                 if received != [f64::from(event); 2] {
                     world.abort("KKT fault probe observed different call sequences");
                 }
@@ -943,8 +849,6 @@ mod tests {
                 self.retries += 1;
                 self.retries <= 2
             }
-            fn update_P(&mut self, _: &CscMatrix<f64>) {}
-            fn update_A(&mut self, _: &CscMatrix<f64>) {}
         }
 
         let mpi = crate::MpiContext::initialize();
@@ -1044,10 +948,56 @@ mod tests {
         v.x[0] = f64::NAN;
         assert!(initial_point_degenerate(&v, &data));
     }
+
+    #[test]
+    fn f64_condensed_ore_preserves_linear_ds_recovery() {
+        // Minimize t_00 + t_11 + u subject to u >= 0 and (T, X, Y) in K_ore(2),
+        // X = diag(2, 1), Y = I, forcing binary64 condensed KKT where Nonnegative
+        // is eliminated and ORE is retained. Optimal value = 2 ln 2.
+        use crate::solver::cones::SupportedConeT::{NonnegativeConeT, OpRelEntropyConeT};
+        use crate::solver::core::{IPSolver, SolverStatus};
+        let n = 4;
+        let m = 10;
+        let P = CscMatrix::<f64>::zeros((n, n));
+        let q = vec![1.0, 0.0, 1.0, 1.0];
+        let mut rows = Vec::new();
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        rows.push(0);
+        cols.push(3);
+        vals.push(-1.0);
+        for k in 0..3 {
+            rows.push(1 + k);
+            cols.push(k);
+            vals.push(-1.0);
+        }
+        let A = CscMatrix::new_from_triplets(m, n, rows, cols, vals);
+        let b = vec![0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let cones = vec![NonnegativeConeT(1), OpRelEntropyConeT(2)];
+        let settings = DefaultSettings::<f64> {
+            verbose: false,
+            kkt_form: "condensed".to_string(),
+            presolve_enable: false,
+            max_threads: 2,
+            ..DefaultSettings::default()
+        };
+        let mut solver = DefaultSolver::new(&P, &q, &A, &b, &cones, settings).unwrap();
+        solver.solve();
+        assert_eq!(solver.solution.status, SolverStatus::Solved);
+        let expected = 2.0 * 2.0_f64.ln();
+        assert!(
+            (solver.solution.obj_val - expected).abs() < 1e-7,
+            "got {} expected {}",
+            solver.solution.obj_val,
+            expected
+        );
+        assert!(solver.solution.r_prim < 1e-8);
+        assert!(solver.solution.r_dual < 1e-8);
+    }
 }
 
-/// Free ORE's combined offset is in dual coordinates, c = Hs⁻¹Δs.
-/// Solve for z + c on those rows by moving Aᵀc into the primal RHS.
+/// Free ORE's combined offset is in dual coordinates, `c = Hs⁻¹ Δs`.
+/// Solve for `z + c` on those rows by moving `Aᵀ c` into the primal RHS.
 pub(crate) fn shift_ore_rhs<T: FloatT>(
     a: &CscMatrix<T>,
     cones: &CompositeCone<T>,

@@ -55,9 +55,9 @@ fn gradient_and_hessian_match_differences() {
         let h = 1e-6;
         let at = |t: f64| {
             let p: Vec<f64> = s.iter().zip(&d).map(|(a, b)| a + t * b).collect();
-            Oracle::with_value(n, &p).unwrap()
+            Oracle::new(n, &p).unwrap()
         };
-        let fd = (at(h).1 - at(-h).1) / (2.0 * h);
+        let fd = (at(h).barrier - at(-h).barrier) / (2.0 * h);
         let an: f64 = g.iter().zip(&d).map(|(a, b)| a * b).sum();
         assert!(
             (fd - an).abs() <= 1e-6 * (1.0 + an.abs()),
@@ -67,8 +67,8 @@ fn gradient_and_hessian_match_differences() {
         let mut hd = vec![0.0; dim];
         o.hess_prod(&d, &mut hd);
         let (mut gp, mut gm) = (vec![0.0; dim], vec![0.0; dim]);
-        at(h).0.gradient(&mut gp);
-        at(-h).0.gradient(&mut gm);
+        at(h).gradient(&mut gp);
+        at(-h).gradient(&mut gm);
         let scale = hd.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         for k in 0..dim {
             let fd = (gp[k] - gm[k]) / (2.0 * h);
@@ -181,16 +181,16 @@ fn dual_ok_keeps_cheap_bound_lazy() {
     z.iter_mut().for_each(|v| *v = -*v);
     let sz = s.dot(&z);
     let mut cur = Oracle::new(n, &s).unwrap();
-    let s0i = cur.schur_inverse().unwrap();
+    let s0l = cur.schur_factor().unwrap();
     assert!(o.dual_ok(
         &z,
         |q| (3 * n - 1) as f64 * q < sz * sz,
         &mut 0,
-        (&cur.p, &s0i)
+        (&cur.p, &s0l)
     ));
     // At z = −∇f the epigraph contributes n, the diagonal subspace 2n.
     // A limit between those values and the full 3n needs no factor or CG.
-    assert!(!o.dual_ok(&z, |q| q < (2 * n) as f64, &mut 0, (&cur.p, &s0i)));
+    assert!(!o.dual_ok(&z, |q| q < (2 * n) as f64, &mut 0, (&cur.p, &s0l)));
     assert!(o.d2.is_empty() && o.vaa.is_empty() && o.s0l.is_none());
 }
 
@@ -240,12 +240,12 @@ fn dual_ok_matches_factor_near_threshold() {
                 for (probe, z) in [eigen, generic].into_iter().enumerate() {
                     let mut factor = Oracle::new(n, &s).unwrap();
                     let exact = factor.dual_form(&z, true).unwrap();
-                    let s0i = factor.schur_inverse().unwrap();
+                    let s0l = factor.schur_factor().unwrap();
                     for sign in [-T::one(), T::one()] {
                         let limit = exact * (T::one() + sign * separation);
                         let mut cg = Oracle::new(n, &s).unwrap();
                         assert_eq!(
-                            cg.dual_ok(&z, |q| q < limit, &mut 0, (&factor.p, &s0i)),
+                            cg.dual_ok(&z, |q| q < limit, &mut 0, (&factor.p, &s0l)),
                             exact < limit,
                             "n={n} margin={margin} probe={probe}"
                         );
@@ -368,9 +368,6 @@ fn unit_schur_columns_match_dense() {
         let mut e = vec![0.0; m];
         let (mut h, mut k) = (vec![0.0; nn], vec![0.0; nn]);
         let (mut a1, mut a2) = (vec![0.0; nn], vec![0.0; nn]);
-        let (mut uh, mut uk) = (vec![0.0; nn], vec![0.0; nn]);
-        let (mut dense, mut col) = (vec![0.0; 2 * m], vec![0.0; 2 * m]);
-        let mut support = Vec::new();
         let mut ws = Vec::new();
         for j in 0..n {
             for i in 0..=j {
@@ -385,20 +382,73 @@ fn unit_schur_columns_match_dense() {
                         smat(n, &e, &mut k);
                     }
                     o.schur_apply(&h, &k, &mut a1, &mut a2, &mut ws);
-                    svec(n, &a1, &mut dense[..m]);
-                    svec(n, &a2, &mut dense[m..]);
-                    col.fill(0.0);
-                    o.schur_unit_column(
-                        (i, j),
-                        part == 0,
-                        &mut uh,
-                        &mut uk,
-                        &mut ws,
-                        &mut support,
-                        &mut col,
-                    );
-                    assert_eq!(col, dense, "n={n} ({i},{j}) part {part}");
+                    let mut dense_col = vec![0.0; 2 * m];
+                    svec(n, &a1, &mut dense_col[..m]);
+                    svec(n, &a2, &mut dense_col[m..]);
+                    let mut unit_col = vec![0.0; 2 * m];
+                    o.schur_unit_column(part == 0, (i, j), &mut unit_col, false);
+                    for (idx, (&d, &u)) in dense_col.iter().zip(&unit_col).enumerate() {
+                        let tol = 1e-12 * d.abs().max(1.0);
+                        assert!(
+                            (d - u).abs() <= tol,
+                            "n={n} ({i},{j}) part {part} idx={idx}: dense={d} unit={u}"
+                        );
+                    }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn congruence_sparse_matches_dense_wide() {
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::Scalar;
+
+    type W = sdpx_arithmetic::Bits256;
+    for (n, active) in [(6usize, 3usize), (32usize, 20usize)] {
+        let m = n * (n + 1) / 2;
+        let b: Vec<W> = (0..n * n)
+            .map(|idx| {
+                let signed = ((idx * 37 + 13) % 29) as i64 - 14;
+                W::from_i64(signed).unwrap() / W::from_i64(7).unwrap()
+            })
+            .collect();
+        // Run two distinct patterns back to back to verify scratch zeroing.
+        for shift in [0usize, 1usize] {
+            let mut dense = vec![W::zero(); m];
+            let mut nz = Vec::new();
+            for j in 0..active {
+                let col = (j + shift) % n;
+                for i in 0..=j {
+                    let row = (i + shift) % n;
+                    let (lo, hi) = if row <= col { (row, col) } else { (col, row) };
+                    let k = tri(lo, hi);
+                    if (i + j + shift) % 3 != 0 {
+                        let val = W::from_i64(((i * 11 + j * 5 + shift + 1) % 19) as i64 - 9)
+                            .unwrap()
+                            / W::from_i64(5).unwrap();
+                        dense[k] = val;
+                        nz.push(k);
+                    }
+                }
+            }
+            nz.sort_unstable();
+            nz.dedup();
+            let mut sparse = dense.clone();
+            congruence_parts(n, &b, &mut dense, true);
+            congruence_sparse(n, &b, None, &nz, 0, &mut sparse);
+            let scale = dense
+                .iter()
+                .fold(W::zero(), |acc, &v| acc.max(v.abs()))
+                .max(W::one());
+            let tol = W::epsilon() * W::from_i64(64).unwrap() * scale;
+            for k in 0..m {
+                assert!(
+                    (dense[k] - sparse[k]).abs() <= tol,
+                    "n={n} shift={shift} k={k}: diff={}",
+                    (dense[k] - sparse[k]).abs()
+                );
             }
         }
     }

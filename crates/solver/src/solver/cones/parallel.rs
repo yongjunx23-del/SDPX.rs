@@ -74,23 +74,13 @@ impl ConeThreading {
         kkt: Option<(&CscMatrix<T>, &CscMatrix<T>)>,
         assembly: Option<u128>,
     ) -> Result<Option<Self>, rayon::ThreadPoolBuildError> {
-        Self::build(cones, requested, kkt, assembly, None)
-    }
-
-    /// Plan lanes for `cones` on an existing pool (its width is the budget).
-    pub(super) fn with_pool<T: FloatT>(
-        cones: &[SupportedCone<T>],
-        pool: std::sync::Arc<rayon::ThreadPool>,
-    ) -> Option<Self> {
-        let width = pool.current_num_threads();
-        Self::build(cones, width, None, None, Some(pool))
-            .ok()
-            .flatten()
+        Self::build(cones, requested, kkt, assembly)
     }
 
     // Scale heavy PSD cones first. Whole cones remain independent; workers
     // pull the next largest job instead of waiting for a fixed lane's tail.
     // Workers left without a job help the running cones (see below).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_scaling<T: FloatT>(
         &self,
         cones: &mut [SupportedCone<T>],
@@ -102,14 +92,23 @@ impl ConeThreading {
         skip: impl Fn(&Range<usize>) -> bool,
     ) -> Option<bool> {
         let workers = self.pool.current_num_threads();
-        if T::precision_bits() <= 64
-            || cones.len() < 2
-            || !cones
-                .iter()
-                .any(|c| matches!(c, SupportedCone::PSDTriangleCone(_)))
+        if cones.len() < 2
+            || !cones.iter().any(|c| {
+                matches!(
+                    c,
+                    SupportedCone::PSDTriangleCone(_)
+                        | SupportedCone::OpRelEntropyCone(_)
+                        | SupportedCone::OpRelEntropyLimitCone(_)
+                )
+            })
         {
             return None;
         }
+        let has_board = cones.iter().any(|c| match c {
+            SupportedCone::OpRelEntropyCone(_) | SupportedCone::OpRelEntropyLimitCone(_) => true,
+            SupportedCone::PSDTriangleCone(k) => T::precision_bits() > 64 && k.n > 8,
+            _ => false,
+        });
         let mut row = 0;
         let mut jobs: Vec<_> = cones
             .iter_mut()
@@ -117,10 +116,17 @@ impl ConeThreading {
             .filter_map(|(cone, &ways)| {
                 let rows = row..row + cone.numel();
                 row = rows.end;
-                (!skip(&rows)).then(|| (cone_cost(cone), cone, rows, ways))
+                (!skip(&rows)).then_some((cone_cost(cone), cone, rows, ways))
             })
             .collect();
         jobs.sort_unstable_by_key(|job| job.0);
+        // Cones at or below this cost (e.g. PSD(2..4), SOC, orthant) are popped
+        // in small batches under a single mutex lock so thousands of tiny cones
+        // do not serialize on the queue lock or per-cone timers/atomics.
+        let small_cutoff = {
+            let words = T::precision_bits().div_ceil(64) as u128;
+            64u128.saturating_mul(words.saturating_mul(words))
+        };
         let total = jobs.len();
         let jobs = std::sync::Mutex::new(jobs);
         let done = std::sync::atomic::AtomicUsize::new(0);
@@ -164,26 +170,50 @@ impl ConeThreading {
                     }
                     let _leave = Leave(outer);
                     let mut ok = true;
+                    let mut batch = Vec::new();
                     loop {
-                        let Some((_, cone, rows, ways)) = jobs.lock().unwrap().pop() else {
-                            break;
-                        };
-                        let _offer = sdpx_arithmetic::inner_parallel::board::Offer::enter();
-                        let _inner = (self.inner_parallel || self.paired).then(|| {
-                            sdpx_arithmetic::inner_parallel::Guard::enter_levels(
-                                self.inner_parallel,
-                                self.paired,
-                            )
-                        });
-                        let began = std::time::Instant::now();
-                        ok &= crate::algebra::with_split_hint(ways, || {
-                            cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy)
-                        });
-                        slowest.fetch_max(
-                            began.elapsed().as_nanos() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        batch.clear();
+                        {
+                            let mut guard = jobs.lock().unwrap();
+                            let Some(top) = guard.last() else {
+                                break;
+                            };
+                            if top.0 > small_cutoff || top.3 > 1 {
+                                batch.push(guard.pop().unwrap());
+                            } else {
+                                let take = (guard.len() / (workers * 4)).clamp(1, 64);
+                                let start_idx = guard.len() - take;
+                                batch.extend(guard.drain(start_idx..));
+                            }
+                        }
+                        if batch.len() == 1 {
+                            let (_, cone, rows, ways) = batch.pop().unwrap();
+                            let _offer = has_board
+                                .then(sdpx_arithmetic::inner_parallel::board::Offer::enter);
+                            let _inner = (self.inner_parallel || self.paired).then(|| {
+                                sdpx_arithmetic::inner_parallel::Guard::enter_levels(
+                                    self.inner_parallel,
+                                    self.paired,
+                                )
+                            });
+                            let began = has_board.then(std::time::Instant::now);
+                            ok &= crate::algebra::with_split_hint(ways, || {
+                                cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy)
+                            });
+                            if let Some(began) = began {
+                                slowest.fetch_max(
+                                    began.elapsed().as_nanos() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                            done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        } else {
+                            let count = batch.len();
+                            for (_, cone, rows, _) in batch.drain(..).rev() {
+                                ok &= cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy);
+                            }
+                            done.fetch_add(count, std::sync::atomic::Ordering::Release);
+                        }
                     }
                     // Out of cones: help the running cones' posted items (SVD
                     // replays start late in a cone), else run the caller's
@@ -195,6 +225,10 @@ impl ConeThreading {
                     // helpers: a fixed deadline left the ORE cone of a slower
                     // phase to run alone (one_L12/128, T=4: 1.66 s helped,
                     // 2.97 s after its helpers left at 1.08 s).
+                    if !has_board {
+                        while tail.is_some_and(|tail| tail.run_one()) {}
+                        return ok;
+                    }
                     let mut deadline = start + wait;
                     loop {
                         if sdpx_arithmetic::inner_parallel::board::help() {
@@ -232,7 +266,6 @@ impl ConeThreading {
         requested: usize,
         kkt: Option<(&CscMatrix<T>, &CscMatrix<T>)>,
         assembly: Option<u128>,
-        existing: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) -> Result<Option<Self>, rayon::ThreadPoolBuildError> {
         let budget = crate::solver::core::worker_budget(requested);
         let single_orthant = matches!(cones, [SupportedCone::NonnegativeCone(_)]);
@@ -255,16 +288,23 @@ impl ConeThreading {
             .filter(|c| c.numel() > 0)
             .filter(|_| single_orthant || T::precision_bits() > 53)
             .map(|c| c.numel());
-        let has_psd = cones.iter().any(|cone| {
-            if matches!(cone, SupportedCone::PSDTriangleCone(_)) {
-                return true;
-            }
-            let _ = cone;
-            false
-        });
+        let has_psd = cones
+            .iter()
+            .any(|cone| matches!(cone, SupportedCone::PSDTriangleCone(_)));
+        let has_heavy_inner = has_psd
+            || cones.iter().any(|cone| {
+                matches!(
+                    cone,
+                    SupportedCone::OpRelEntropyCone(_) | SupportedCone::OpRelEntropyLimitCone(_)
+                )
+            });
         if budget <= 1
             || cones.is_empty()
-            || (kkt.is_none() && cones.len() < 2 && !single_orthant && !single_zero && !has_psd)
+            || (kkt.is_none()
+                && cones.len() < 2
+                && !single_orthant
+                && !single_zero
+                && !has_heavy_inner)
         {
             return Ok(None);
         }
@@ -276,11 +316,7 @@ impl ConeThreading {
         let total = *prefix.last().unwrap();
         // Preserve the measured PSD admission. Materialized PSD A columns
         // do not describe the condensed factor's work.
-        let cap = if existing.is_none() {
-            useful_width(cones, kkt.map(|(_, a)| a.n), assembly)
-        } else {
-            usize::MAX
-        };
+        let cap = useful_width(cones, kkt.map(|(_, a)| a.n), assembly);
         let cone_workers = budget
             .min(cap)
             .min(if single_orthant {
@@ -289,7 +325,8 @@ impl ConeThreading {
                 budget
             })
             .min((total / MIN_LANE_WORK).min(usize::MAX as u128) as usize);
-        let cone_workers = if cones.len() < 2 && !single_orthant && !single_zero && !has_psd {
+        let cone_workers = if cones.len() < 2 && !single_orthant && !single_zero && !has_heavy_inner
+        {
             1
         } else {
             cone_workers.max(1)
@@ -322,10 +359,24 @@ impl ConeThreading {
         // cones overlap the largest). Otherwise (`light`) PSD phases stay
         // serial and the pool stays only if the KKT factor runs on it
         // (`CompositeCone::release_idle_pool`).
+        let lone_large_f64_psd = T::precision_bits() <= 64
+            && cones
+                .iter()
+                .any(|c| matches!(c, SupportedCone::PSDTriangleCone(k) if k.n >= 128));
+        // Binary64 ORE / ORE-Limit cones of order >= 8 split their S₀ assembly,
+        // divided differences, and speculative step trials across the pool, so
+        // they must never be flagged `light` (which would drop the idle pool).
+        let has_large_f64_ore = T::precision_bits() <= 64
+            && cones.iter().any(|c| match c {
+                SupportedCone::OpRelEntropyCone(k) => k.n >= 8,
+                SupportedCone::OpRelEntropyLimitCone(k) => k.n >= 8,
+                _ => false,
+            });
         let light = T::precision_bits() <= 64
-            && existing.is_none()
             && orthant_size.is_none()
             && !single_zero
+            && !lone_large_f64_psd
+            && !has_large_f64_ore
             && {
                 let largest = cones.iter().map(cone_cost).max().unwrap_or(0);
                 4 * total < 5 * largest || total < 2 * F64_LANE_WORK
@@ -358,9 +409,10 @@ impl ConeThreading {
         // (Λ35-rs: 72 equal cones on 64 workers run in two waves, the second
         // with 8 cones).
         let spare = cone_workers > lanes.len().max(1) || uneven_tail(&lane_costs, cone_workers);
-        let inner_parallel = spare;
-        // Any spare worker can steal the second half of a paired join.
-        let paired = spare;
+        let inner_parallel = (spare && !lone_large_f64_psd) || (has_large_f64_ore && workers > 1);
+        // Any spare worker can steal the second half of a paired join, including
+        // a lone large binary64 PSD cone (order >= 128) or ORE cone (order >= 8).
+        let paired = spare || ((lone_large_f64_psd || has_large_f64_ore) && workers > 1);
         let sym_step_lanes = {
             // Step-to-boundary bounds are cap-insensitive for symmetric
             // cones (Nonnegative/SOC/PSD/Zero): every cone is evaluated at
@@ -385,21 +437,18 @@ impl ConeThreading {
                 .min((*prefix.last().unwrap() / MIN_LANE_WORK).min(usize::MAX as u128) as usize);
             // One lane is worth the queue only when spare workers can take
             // its inner splits (a lone PSD block's congruences, Cholesky).
-            if lanes > 1 || (lanes == 1 && spare) {
+            if lanes > 1 || (lanes == 1 && paired) {
                 balanced_lanes(cones, &prefix, lanes)
             } else {
                 Vec::new()
             }
         };
-        let pool = match existing {
-            Some(pool) => pool,
-            None => std::sync::Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(workers)
-                    .start_handler(pin_worker(budget, workers))
-                    .build()?,
-            ),
-        };
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .start_handler(pin_worker(budget, workers))
+                .build()?,
+        );
         let lane_ways = crate::algebra::planned_ways(&lane_costs, cone_workers);
         let step_lane_ways = if sym_step_lanes.is_empty() {
             Vec::new()
@@ -774,6 +823,13 @@ impl<'a, T: Send> RowBuffers for &'a mut [T] {
         self.split_at_mut(at)
     }
 }
+impl<T: Sync> RowBuffers for (&[T], &[T]) {
+    fn split(self, at: usize) -> (Self, Self) {
+        let (a, b) = self.0.split_at(at);
+        let (c, d) = self.1.split_at(at);
+        ((a, c), (b, d))
+    }
+}
 impl<T: Send> RowBuffers for (&mut [T], &mut [T]) {
     fn split(self, at: usize) -> (Self, Self) {
         let (a, b) = self.0.split_at_mut(at);
@@ -856,90 +912,6 @@ where
     }
 }
 
-// The only shared inputs are immutable direction/state slices. Every cone
-// writes one disjoint cone-indexed bound pair; symmetric cones evaluate
-// `step_length` at the common cap, which the ordered fold then reduces —
-// bitwise identical to the serial running-cap fold because their step
-// lengths are cap-insensitive.
-pub(super) fn sym_step_bounds<T: FloatT>(
-    cones: &mut [SupportedCone<T>],
-    bounds: &mut [(T, T)],
-    lanes: &[Lane],
-    inner: bool,
-    paired: bool,
-    ways: &[usize],
-    dz: &[T],
-    ds: &[T],
-    z: &[T],
-    s: &[T],
-    settings: &CoreSettings<T>,
-    alpha: T,
-) {
-    if lanes.len() == 1 {
-        // Leaf task on a pool worker: per-cone step kernels may re-offer
-        // independent inner work (paired dz/ds bounds, dense kernels) to
-        // the ambient pool when spare workers exist.
-        let _inner = (inner || paired)
-            .then(|| sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired));
-        crate::algebra::with_split_hint(ways[0], || {
-            let mut row = lanes[0].row_start;
-            for (cone, bound) in cones.iter_mut().zip(bounds) {
-                let end = row + cone.numel();
-                if cone.is_symmetric() {
-                    *bound = cone.step_length(
-                        &dz[row..end],
-                        &ds[row..end],
-                        &z[row..end],
-                        &s[row..end],
-                        settings,
-                        alpha,
-                    );
-                }
-                row = end;
-            }
-        })
-    } else {
-        let mid = lanes.len() / 2;
-        let cut = lanes[mid].cone_start - lanes[0].cone_start;
-        let (left, right) = cones.split_at_mut(cut);
-        let (left_bounds, right_bounds) = bounds.split_at_mut(cut);
-        rayon::join(
-            || {
-                sym_step_bounds(
-                    left,
-                    left_bounds,
-                    &lanes[..mid],
-                    inner,
-                    paired,
-                    &ways[..mid],
-                    dz,
-                    ds,
-                    z,
-                    s,
-                    settings,
-                    alpha,
-                )
-            },
-            || {
-                sym_step_bounds(
-                    right,
-                    right_bounds,
-                    &lanes[mid..],
-                    inner,
-                    paired,
-                    &ways[mid..],
-                    dz,
-                    ds,
-                    z,
-                    s,
-                    settings,
-                    alpha,
-                )
-            },
-        );
-    }
-}
-
 /// `(cones, rows)` of each lane of a top-level lane list over `cones` cones
 /// and `rows` rows.
 fn lane_extents(lanes: &[Lane], cones: usize, rows: usize) -> Vec<(usize, usize)> {
@@ -955,12 +927,6 @@ fn lane_extents(lanes: &[Lane], cones: usize, rows: usize) -> Vec<(usize, usize)
         .collect()
 }
 
-/// A lane run on its own sub-slices.
-const LEAF: [Lane; 1] = [Lane {
-    cone_start: 0,
-    row_start: 0,
-}];
-
 fn seconds(cost: &std::sync::atomic::AtomicU64) -> f64 {
     f64::from_bits(cost.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -970,9 +936,69 @@ fn record(cost: &std::sync::atomic::AtomicU64, start: std::time::Instant) {
     cost.store(elapsed, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`sym_step_bounds`] as one queued job per lane ([`crate::algebra::run_queue`]),
-/// the longest last measured lane first. Each job runs that lane's leaf on
-/// its own rows, so every bound is the one the join tree computes.
+/// Evaluates symmetric-cone step bounds as one queued job per lane
+/// ([`crate::algebra::run_queue`]), the longest last measured lane first.
+/// Shared by [`queued_sym_step_bounds`] (`B = (&[T], &[T])`) and
+/// [`queued_affine_bounds`] (`B = (&mut [T], &mut [T])`).
+#[allow(clippy::too_many_arguments)]
+fn queued_step_bounds<'a, T: FloatT, B: RowBuffers + 'a, F>(
+    cones: &'a mut [SupportedCone<T>],
+    bounds: &'a mut [(T, T)],
+    lanes: &[Lane],
+    inner: bool,
+    paired: bool,
+    ways: &[usize],
+    costs: &'a [std::sync::atomic::AtomicU64],
+    workers: usize,
+    mut dz_ds: B,
+    z: &'a [T],
+    s: &'a [T],
+    eval_cone: &'a F,
+) where
+    F: Fn(&mut SupportedCone<T>, B, &[T], &[T]) -> Option<(T, T)> + Sync,
+{
+    let extents = lane_extents(lanes, cones.len(), z.len());
+    let (mut cones, mut bounds, mut row) = (cones, bounds, 0);
+    let mut jobs = Vec::with_capacity(lanes.len());
+    for (i, &(count, len)) in extents.iter().enumerate() {
+        let (c, rest) = std::mem::take(&mut cones).split_at_mut(count);
+        cones = rest;
+        let (b, rest) = std::mem::take(&mut bounds).split_at_mut(count);
+        bounds = rest;
+        let (lane_dz_ds, rest) = dz_ds.split(len);
+        dz_ds = rest;
+        let (zl, sl) = (&z[row..row + len], &s[row..row + len]);
+        row += len;
+        let (way, cost) = (ways[i], &costs[i]);
+        let job = move || {
+            let start = std::time::Instant::now();
+            let _inner = (inner || paired)
+                .then(|| sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired));
+            crate::algebra::with_split_hint(way, || {
+                let mut cur = lane_dz_ds;
+                let mut r = 0;
+                for (cone, bound) in c.iter_mut().zip(b) {
+                    let n = cone.numel();
+                    let (cone_buf, next) = cur.split(n);
+                    cur = next;
+                    if let Some(pair) = eval_cone(cone, cone_buf, &zl[r..r + n], &sl[r..r + n]) {
+                        *bound = pair;
+                    }
+                    r += n;
+                }
+            });
+            record(cost, start);
+        };
+        jobs.push((
+            seconds(cost),
+            len,
+            Box::new(job) as Box<dyn FnOnce() + Send + 'a>,
+        ));
+    }
+    crate::algebra::run_queue(jobs, workers);
+}
+
+/// Evaluates symmetric-cone `step_length` as one queued job per lane.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn queued_sym_step_bounds<T: FloatT>(
     cones: &mut [SupportedCone<T>],
@@ -990,36 +1016,27 @@ pub(super) fn queued_sym_step_bounds<T: FloatT>(
     settings: &CoreSettings<T>,
     alpha: T,
 ) {
-    let extents = lane_extents(lanes, cones.len(), dz.len());
-    let (mut cones, mut bounds, mut row) = (cones, bounds, 0);
-    let mut jobs = Vec::with_capacity(lanes.len());
-    for (i, &(count, len)) in extents.iter().enumerate() {
-        let (c, rest) = std::mem::take(&mut cones).split_at_mut(count);
-        cones = rest;
-        let (b, rest) = std::mem::take(&mut bounds).split_at_mut(count);
-        bounds = rest;
-        let r = row..row + len;
-        row += len;
-        let (dz, ds, z, s) = (&dz[r.clone()], &ds[r.clone()], &z[r.clone()], &s[r]);
-        let (way, cost) = (&ways[i..=i], &costs[i]);
-        let job = move || {
-            let start = std::time::Instant::now();
-            sym_step_bounds(
-                c, b, &LEAF, inner, paired, way, dz, ds, z, s, settings, alpha,
-            );
-            record(cost, start);
-        };
-        jobs.push((
-            seconds(cost),
-            len,
-            Box::new(job) as Box<dyn FnOnce() + Send + '_>,
-        ));
-    }
-    crate::algebra::run_queue(jobs, workers);
+    queued_step_bounds(
+        cones,
+        bounds,
+        lanes,
+        inner,
+        paired,
+        ways,
+        costs,
+        workers,
+        (dz, ds),
+        z,
+        s,
+        &|cone, (dz, ds), z, s| {
+            cone.is_symmetric()
+                .then(|| cone.step_length(dz, ds, z, s, settings, alpha))
+        },
+    );
 }
 
-/// [`prepare_affine_bounds`] as one queued job per lane, as
-/// [`queued_sym_step_bounds`].
+/// Evaluates affine step bounds (with PSD `prepare_affine_bounds`) as one
+/// queued job per lane.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn queued_affine_bounds<T: FloatT>(
     cones: &mut [SupportedCone<T>],
@@ -1037,35 +1054,28 @@ pub(super) fn queued_affine_bounds<T: FloatT>(
     settings: &CoreSettings<T>,
     alpha: T,
 ) {
-    let extents = lane_extents(lanes, cones.len(), dz.len());
-    let (mut cones, mut bounds, mut dz, mut ds, mut row) = (cones, bounds, dz, ds, 0);
-    let mut jobs = Vec::with_capacity(lanes.len());
-    for (i, &(count, len)) in extents.iter().enumerate() {
-        let (c, rest) = std::mem::take(&mut cones).split_at_mut(count);
-        cones = rest;
-        let (b, rest) = std::mem::take(&mut bounds).split_at_mut(count);
-        bounds = rest;
-        let (lz, rest) = std::mem::take(&mut dz).split_at_mut(len);
-        dz = rest;
-        let (ls, rest) = std::mem::take(&mut ds).split_at_mut(len);
-        ds = rest;
-        let (z, s) = (&z[row..row + len], &s[row..row + len]);
-        row += len;
-        let (way, cost) = (&ways[i..=i], &costs[i]);
-        let job = move || {
-            let start = std::time::Instant::now();
-            prepare_affine_bounds(
-                c, b, &LEAF, inner, paired, way, lz, ls, z, s, settings, alpha,
-            );
-            record(cost, start);
-        };
-        jobs.push((
-            seconds(cost),
-            len,
-            Box::new(job) as Box<dyn FnOnce() + Send + '_>,
-        ));
-    }
-    crate::algebra::run_queue(jobs, workers);
+    queued_step_bounds(
+        cones,
+        bounds,
+        lanes,
+        inner,
+        paired,
+        ways,
+        costs,
+        workers,
+        (dz, ds),
+        z,
+        s,
+        &|cone, (dz, ds), z, s| {
+            if let SupportedCone::PSDTriangleCone(cone) = cone {
+                Some(cone.prepare_affine_bounds(dz, ds, alpha))
+            } else if cone.is_symmetric() {
+                Some(cone.step_length(dz, ds, z, s, settings, alpha))
+            } else {
+                None
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1108,89 +1118,5 @@ mod tests {
             assert_eq!(a[i], ((i / 4096) * 4096 + 1) as f64);
             assert_eq!(b[i], ((i / 4096 + 1) * 4096 + 1) as f64);
         }
-    }
-}
-
-pub(super) fn prepare_affine_bounds<T: FloatT>(
-    cones: &mut [SupportedCone<T>],
-    bounds: &mut [(T, T)],
-    lanes: &[Lane],
-    inner: bool,
-    paired: bool,
-    ways: &[usize],
-    dz: &mut [T],
-    ds: &mut [T],
-    z: &[T],
-    s: &[T],
-    settings: &CoreSettings<T>,
-    alpha: T,
-) {
-    if lanes.len() <= 1 {
-        let _inner = (inner || paired)
-            .then(|| sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired));
-        crate::algebra::with_split_hint(ways[0], || {
-            let mut row = 0;
-            for (cone, bound) in cones.iter_mut().zip(bounds) {
-                let end = row + cone.numel();
-                if let SupportedCone::PSDTriangleCone(cone) = cone {
-                    *bound =
-                        cone.prepare_affine_bounds(&mut dz[row..end], &mut ds[row..end], alpha);
-                } else if cone.is_symmetric() {
-                    *bound = cone.step_length(
-                        &dz[row..end],
-                        &ds[row..end],
-                        &z[row..end],
-                        &s[row..end],
-                        settings,
-                        alpha,
-                    );
-                }
-                row = end;
-            }
-        })
-    } else {
-        let mid = lanes.len() / 2;
-        let cut = lanes[mid].cone_start - lanes[0].cone_start;
-        let row = lanes[mid].row_start - lanes[0].row_start;
-        let (lc, rc) = cones.split_at_mut(cut);
-        let (lb, rb) = bounds.split_at_mut(cut);
-        let (lz, rz) = dz.split_at_mut(row);
-        let (ls, rs) = ds.split_at_mut(row);
-        let (lv, rv) = z.split_at(row);
-        let (lw, rw) = s.split_at(row);
-        rayon::join(
-            || {
-                prepare_affine_bounds(
-                    lc,
-                    lb,
-                    &lanes[..mid],
-                    inner,
-                    paired,
-                    &ways[..mid],
-                    lz,
-                    ls,
-                    lv,
-                    lw,
-                    settings,
-                    alpha,
-                )
-            },
-            || {
-                prepare_affine_bounds(
-                    rc,
-                    rb,
-                    &lanes[mid..],
-                    inner,
-                    paired,
-                    &ways[mid..],
-                    rz,
-                    rs,
-                    rv,
-                    rw,
-                    settings,
-                    alpha,
-                )
-            },
-        );
     }
 }

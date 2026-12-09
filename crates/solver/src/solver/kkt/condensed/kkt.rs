@@ -1,9 +1,27 @@
-use super::super::refinement::{refine, Refinement};
+use super::super::refinement::{step_outcome, Hessenberg, StepOutcome};
 use super::*;
 
 impl<T: FloatT> HasLinearSolverInfo for CondensedKKTSolver<T> {
     fn linear_solver_info(&self) -> LinearSolverInfo {
         let mut info = self.reduced.linear_solver_info();
+        if let Some(pool) = &self.pool {
+            let parallel_kkt = self.sampled.is_some()
+                || self
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.scaling, Scaling::OreElim(_)))
+                || (self.parallel_assembly
+                    && (self.n >= 128
+                        || self
+                            .blocks
+                            .iter()
+                            .filter(|b| matches!(b.scaling, Scaling::Psd(_)))
+                            .count()
+                            >= 2));
+            if parallel_kkt {
+                info.threads = info.threads.max(pool.current_num_threads());
+            }
+        }
         info.name = if self.sampled.is_some() {
             format!("condensed_sampled_{}", info.name)
         } else {
@@ -16,19 +34,61 @@ impl<T: FloatT> HasLinearSolverInfo for CondensedKKTSolver<T> {
 impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
     fn set_sampled_operator(&mut self, operator: Arc<SampledOperator<T>>) {
         self.matching_psd = None;
-        debug_assert!(
-            !self.local_only || operator.is_local_only(),
-            "local KKT requires local sampled policy"
-        );
         // Fused sampled solves condense and recover through Rinv and apply H
         // through G; only the MPI path's inverse application reads Ginv.
         let fused = self.mpi_world().is_none();
+        let sparse_schur = self.schur_nnz != triangular_number(self.n);
         for (bi, sampled_block) in operator.blocks().iter().enumerate() {
             if let Some(block) = self
                 .blocks
                 .iter_mut()
                 .find(|b| b.rows.start == sampled_block.row_start)
             {
+                if let Scaling::Psd2Elim { rows, .. } = &mut block.scaling {
+                    // Upgrade an eliminated 2×2 PSD block back to `Scaling::Psd`
+                    // so the sampled operator owns it.
+                    let mut union: Vec<usize> = rows.iter().flatten().map(|&(j, _)| j).collect();
+                    union.sort_unstable();
+                    union.dedup();
+                    let mut columns: Vec<Column> = union
+                        .into_iter()
+                        .map(|index| Column {
+                            index,
+                            entries: Vec::new(),
+                            sparse: false,
+                            schur_start: 0,
+                            schur_positions: Vec::new(),
+                        })
+                        .collect();
+                    if sparse_schur {
+                        let kkt = self.reduced.kkt_matrix();
+                        let mut pos_of = vec![0u32; self.n];
+                        let index: Vec<usize> = columns.iter().map(|c| c.index).collect();
+                        let mut positions: Vec<Vec<u32>> =
+                            (0..index.len()).map(|b| vec![0; b + 1]).collect();
+                        let mut order: Vec<usize> = (0..index.len()).collect();
+                        order.sort_unstable_by_key(|&c| index[c]);
+                        for (t, &c) in order.iter().enumerate() {
+                            let j = index[c];
+                            for (offset, &row) in kkt.rowval[kkt.colptr[j]..kkt.colptr[j + 1]]
+                                .iter()
+                                .enumerate()
+                            {
+                                pos_of[row] = offset as u32;
+                            }
+                            for &m in &order[..=t] {
+                                positions[c.max(m)][c.min(m)] = pos_of[index[m]];
+                            }
+                        }
+                        for (col, pos) in columns.iter_mut().zip(positions) {
+                            col.schur_start = kkt.colptr[col.index];
+                            col.schur_positions = pos;
+                        }
+                    }
+                    block.scaling =
+                        Scaling::Psd(Box::new(PsdBlock::from_columns(2, 3, columns, false)));
+                    self.eliminated = None;
+                }
                 if let Scaling::Psd(p) = &mut block.scaling {
                     // Sampled Schur values come from the Gram workspace; the
                     // per-column A entry lists (one record per nonzero) are
@@ -49,6 +109,11 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
                     p.dense_acc = Vec::new();
                     p.transform_lanes = Vec::new();
                     p.coefficient_support = Vec::new();
+                    p.mpfr_a_blk = Vec::new();
+                    p.mpfr_a_cache = ResidueCache::default();
+                    p.mpfr_a_ready = false;
+                    p.mpfr_v_blk = Vec::new();
+                    p.mpfr_gram = Vec::new();
                     if fused {
                         p.mat3c = Matrix::zeros(p.Rinv.size());
                         p.Ginv = Matrix::zeros((0, 0));
@@ -91,13 +156,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
                 "condensed KKT built without A values needs every PSD block sampled"
             );
         }
-        // Sampled A updates are rejected; the reduced KKT owns these values.
-        self.retained_A = CscMatrix::zeros(self.retained_A.size());
-        self.retained_positions = Vec::new();
-        // Owner kernels reserve together after installing all factors.
-        if !self.local_only {
-            self.prepare_shared_pool(&mut parallel_assembly_budget_bytes());
-        }
+        self.prepare_shared_pool();
         self.refresh_parallel_plan();
     }
     fn update(&mut self, cones: &CompositeCone<T>, settings: &CoreSettings<T>) -> bool {
@@ -219,7 +278,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         saved.resize_with(cols * per_column, || Matrix::zeros((0, 0)));
         let valid: Vec<bool> = rhs
             .chunks(width)
-            .map(|b| local_success(self.local_only, b.is_finite()))
+            .map(|b| crate::mpi::all_succeeded(b.is_finite()))
             .collect();
         for c in 0..cols {
             let dest = &mut b[c * reduced_width..(c + 1) * reduced_width];
@@ -238,7 +297,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
             .solve_many(n, &b, &mut reduced_out, cols, settings);
         let mut x = std::mem::take(&mut self.x);
         for c in 0..cols {
-            flags[c] = local_success(self.local_only, flags[c]) && valid[c];
+            flags[c] = crate::mpi::all_succeeded(flags[c]) && valid[c];
             if !flags[c] {
                 continue;
             }
@@ -248,7 +307,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
             self.retained_rhs.copy_from_slice(&r[n..]);
             self.swap_rhs_mats(&mut saved[c * per_column..(c + 1) * per_column]);
             let corrections = self.counters.outer_refinements;
-            flags[c] = local_success(self.local_only, self.recover_rhs(&mut x, rhs, false))
+            flags[c] = crate::mpi::all_succeeded(self.recover_rhs(&mut x, rhs))
                 && if let Some((_, prepared)) = unrefined.filter(|&(u, _)| u == c) {
                     self.scale_solution(&x, prepared)
                 } else {
@@ -292,8 +351,8 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         let mut x = std::mem::take(&mut self.x);
         let success = (|| {
             let corrections = self.counters.outer_refinements;
-            if !local_success(self.local_only, b.is_finite())
-                || !local_success(self.local_only, self.solve_raw(&mut x, &b, settings))
+            if !crate::mpi::all_succeeded(b.is_finite())
+                || !crate::mpi::all_succeeded(self.solve_raw(&mut x, &b, settings))
                 || !self.refine_solution(&mut x, &b, settings)
             {
                 return false;
@@ -333,48 +392,6 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
 
     fn refine_further(&mut self) {
         self.gmres_continuation = T::precision_bits() <= 53;
-    }
-
-    fn update_P(&mut self, P: &CscMatrix<T>) {
-        self.scaled_valid.fill(false);
-        self.preimage_valid.fill(false);
-        // The solver built both patterns; only the values change.
-        debug_assert!(
-            P.size() == self.P.size() && P.colptr == self.P.colptr && P.rowval == self.P.rowval
-        );
-        self.P.nzval.copy_from_slice(&P.nzval);
-    }
-
-    fn update_A(&mut self, A: &CscMatrix<T>) {
-        self.scaled_valid.fill(false);
-        self.preimage_valid.fill(false);
-        // The eliminated-row plan may cache constant A rows.
-        self.eliminated = None;
-        self.matching_psd = None;
-        self.linear_abs.take();
-        debug_assert_eq!(A.size(), self.A.size());
-        // An empty copy means only the sampled factors define these rows.
-        if !self.A.nzval.is_empty() {
-            debug_assert!(A.colptr == self.A.colptr && A.rowval == self.A.rowval);
-            self.A.nzval.copy_from_slice(&A.nzval);
-            if self.a_panel.is_some() {
-                self.a_panel = DenseColumns::new(&self.A);
-            }
-        }
-        for block in &mut self.blocks {
-            if let Scaling::Psd(psd) = &mut block.scaling {
-                psd.coefficient_plan_valid = false;
-            }
-        }
-        for (v, &p) in self
-            .retained_A
-            .nzval
-            .iter_mut()
-            .zip(&self.retained_positions)
-        {
-            *v = A.nzval[p];
-        }
-        self.reduced.update_A(&self.retained_A);
     }
 }
 
@@ -457,19 +474,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     fn refine_solution(&mut self, x: &mut Vec<T>, b: &[T], settings: &CoreSettings<T>) -> bool {
         let mut error = std::mem::take(&mut self.error);
         let mut candidate = std::mem::take(&mut self.candidate);
-        let success = refine(
-            &mut LocalRefinement {
-                kernel: self,
-                x,
-                b,
-                error: &mut error,
-                candidate: &mut candidate,
-                continued: false,
-                basis: Vec::new(),
-                directions: Vec::new(),
-            },
-            settings,
-        );
+        let mut local = LocalRefinement {
+            kernel: self,
+            x,
+            b,
+            error: &mut error,
+            candidate: &mut candidate,
+            continued: false,
+            basis: Vec::new(),
+            directions: Vec::new(),
+        };
+        let success = local.refine(settings);
         self.error = error;
         self.candidate = candidate;
         success
@@ -564,18 +579,13 @@ impl<T: FloatT> RowFloor<T> {
                 }
             }
             let mut t = vec![0f64; k * k];
-            for j in 0..k {
-                for l in 0..k {
-                    let zl = zm[l + j * k];
-                    for i in 0..k {
-                        t[i + j * k] += g[i + l * k] * zl;
-                    }
-                }
-            }
+            crate::algebra::gemm_f64_ab(b'N', b'N', k, k, k, 1.0, &g, k, &zm, k, 0.0, &mut t, k);
+            let mut prod = vec![0f64; k * k];
+            crate::algebra::gemm_f64_ab(b'N', b'N', k, k, k, 1.0, &t, k, &g, k, 0.0, &mut prod, k);
             let mut idx = 0;
             for col in 0..k {
                 for row in 0..=col {
-                    let s: f64 = (0..k).map(|l| t[row + l * k] * g[l + col * k]).sum();
+                    let s = prod[row + col * k];
                     f[idx] = if row == col {
                         s
                     } else {
@@ -631,10 +641,6 @@ fn abs_product<T: FloatT>(
 }
 
 impl<T: FloatT> CondensedKKTSolver<T> {
-    /// `Σ_p |A[r,p] x[p]|` of the ordinary (non-sampled) rows ([`abs_product`]).
-    pub(crate) fn linear_abs_product(&self, x: &[T]) -> (T, Vec<f64>) {
-        abs_product(self.linear_rows(), &self.linear_abs, x)
-    }
     fn linear_rows(&self) -> &CscMatrix<T> {
         self.sampled.as_ref().map_or(&self.A, |(op, _)| op.linear())
     }
@@ -684,16 +690,165 @@ struct LocalRefinement<'a, T: FloatT> {
     basis: Vec<Vec<T>>,
     directions: Vec<Vec<T>>,
 }
-impl<T: FloatT> Refinement<T> for LocalRefinement<'_, T> {
-    fn all_succeeded(&self, value: bool) -> bool {
-        local_success(self.kernel.local_only, value)
+impl<T: FloatT> LocalRefinement<'_, T> {
+    fn refine(&mut self, settings: &CoreSettings<T>) -> bool {
+        if !settings.iterative_refinement_enable {
+            return true;
+        }
+        if settings.iterative_refinement_gmres && self.continued {
+            return self.refine_gmres(settings, None);
+        }
+        let normb = self.b.norm_inf();
+        let tol =
+            settings.iterative_refinement_abstol + settings.iterative_refinement_reltol * normb;
+        let mut norme = self.residual(false, true);
+        if !norme.is_finite() {
+            return false;
+        }
+        let mut error_valid = true;
+        if settings.iterative_refinement_max_iter > 0 {
+            let mut converged = norme <= tol || self.at_floor(false, tol);
+            for _ in 0..settings.iterative_refinement_max_iter {
+                if converged {
+                    break;
+                }
+                let previous = norme;
+                self.kernel.counters.outer_refinements += 1;
+                if !self.kernel.solve_raw(self.candidate, self.error, settings) {
+                    return false;
+                }
+                crate::algebra::add_assign(self.candidate, self.x);
+                norme = self.residual(true, false);
+                if !norme.is_finite() {
+                    return false;
+                }
+                match step_outcome(previous, norme, settings.iterative_refinement_stop_ratio) {
+                    StepOutcome::Reject => {
+                        self.kernel.restore_scaled_product(self.x);
+                        norme = previous;
+                        error_valid = false;
+                        break;
+                    }
+                    StepOutcome::AcceptStop => {
+                        std::mem::swap(self.x, self.candidate);
+                        error_valid = true;
+                        break;
+                    }
+                    StepOutcome::AcceptContinue => {
+                        std::mem::swap(self.x, self.candidate);
+                        error_valid = true;
+                        converged = norme <= tol || self.at_floor(true, tol);
+                    }
+                }
+            }
+        }
+        // In binary64, once the driver sees a residual norm grow (`refine_further`),
+        // a stalled stationary refinement continues with GMRES-IR here: late in
+        // the solve the static shift and the Schur rounding leave a few slowly
+        // contracting directions. Above binary64 only the reduced DirectLDL level
+        // runs GMRES-IR.
+        if T::precision_bits() <= 53 && norme > tol && self.kernel.gmres_continuation {
+            self.continued = true;
+            return self.refine_gmres(settings, error_valid.then_some(norme));
+        }
+        true
     }
-    fn decision_agrees(&self, value: u32) -> bool {
-        self.kernel.local_only || crate::mpi::decision_agrees(value)
+
+    fn refine_gmres(&mut self, settings: &CoreSettings<T>, initial_norme: Option<T>) -> bool {
+        let normb = self.b.norm_inf();
+        let tol =
+            settings.iterative_refinement_abstol + settings.iterative_refinement_reltol * normb;
+        let mut norme = match initial_norme {
+            Some(n) => n,
+            None => self.residual(false, true),
+        };
+        if !norme.is_finite() {
+            return false;
+        }
+        let maxiter = settings.iterative_refinement_max_iter as usize;
+        let mut cap = usize::MAX;
+        let mut steps = 0;
+        while steps < maxiter && norme > tol {
+            self.basis.clear();
+            self.directions.clear();
+            let beta = self.error.norm();
+            if !(beta.is_finite() && beta > T::zero()) {
+                return false;
+            }
+            let mut v0 = self.error.clone();
+            v0.scale(T::recip(beta));
+            self.basis.push(v0);
+            let mut hess = Hessenberg::new(beta);
+            while steps < maxiter {
+                steps += 1;
+                self.kernel.counters.outer_refinements += 1;
+                let v = self.basis.last().unwrap();
+                let mut z = vec![T::zero(); v.len()];
+                if !self.kernel.solve_raw(&mut z, v, settings) {
+                    return false;
+                }
+                let norm = self.kernel.residual_zero_rhs(self.error, &z);
+                self.error.negate();
+                self.directions.push(z);
+                if !norm.is_finite() {
+                    return false;
+                }
+                // Classical Gram–Schmidt applied twice for working-precision orthogonality.
+                let j = hess.len();
+                let mut col = vec![T::zero(); j + 2];
+                for _ in 0..2 {
+                    let c: Vec<T> = self.basis.iter().map(|v| self.error.dot(v)).collect();
+                    if c.len() != j + 1 || !c.iter().all(|v| v.is_finite()) {
+                        return false;
+                    }
+                    for (v, &a) in self.basis.iter().zip(&c) {
+                        self.error.axpby(-a, v, T::one());
+                    }
+                    for (dst, v) in col.iter_mut().zip(c) {
+                        *dst += v;
+                    }
+                }
+                let hnext = self.error.norm();
+                col[j + 1] = hnext;
+                let estimate = hess.push_column(col);
+                if !estimate.is_finite()
+                    || hnext == T::zero()
+                    || estimate <= tol
+                    || hess.len() >= cap
+                {
+                    break;
+                }
+                let mut vk = self.error.clone();
+                vk.scale(T::recip(hnext));
+                self.basis.push(vk);
+            }
+            let y = hess.solve();
+            if !y.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            self.candidate.copy_from_slice(self.x);
+            for (z, &yi) in self.directions.iter().zip(&y) {
+                self.candidate.axpby(yi, z, T::one());
+            }
+            let trial = self.residual(true, false);
+            if !trial.is_finite() {
+                return false;
+            }
+            let ratio = norme / trial;
+            if ratio <= T::one() {
+                self.kernel.restore_scaled_product(self.x);
+                break;
+            }
+            std::mem::swap(self.x, self.candidate);
+            norme = trial;
+            if trial <= tol || ratio < settings.iterative_refinement_stop_ratio {
+                break;
+            }
+            cap = 1;
+        }
+        true
     }
-    fn rhs_norm(&self) -> T {
-        self.b.norm_inf()
-    }
+
     fn residual(&mut self, candidate: bool, reuse: bool) -> T {
         self.kernel.residual(
             self.error,
@@ -702,146 +857,14 @@ impl<T: FloatT> Refinement<T> for LocalRefinement<'_, T> {
             reuse && !self.continued,
         )
     }
-    fn solve_correction(&mut self, settings: &CoreSettings<T>) -> bool {
-        self.kernel.counters.outer_refinements += 1;
-        self.kernel.solve_raw(self.candidate, self.error, settings)
-    }
-    fn add_correction(&mut self) {
-        crate::algebra::add_assign(self.candidate, self.x);
-    }
-    fn accept_candidate(&mut self) {
-        std::mem::swap(self.x, self.candidate);
-    }
-    fn restore_product(&mut self) {
-        self.kernel.restore_scaled_product(self.x);
-    }
+
     fn at_floor(&mut self, candidate: bool, tol: T) -> bool {
         // Binary64 keeps the upstream rule; MPI ranks would need to agree.
-        if T::precision_bits() <= 53 || local_world(self.kernel.local_only).is_some() {
+        if T::precision_bits() <= 53 || crate::mpi::World::get().is_some() {
             return false;
         }
         let point: &[T] = if candidate { self.candidate } else { self.x };
         self.kernel.at_floor(self.error, point, self.b, tol)
-    }
-    /// max |e_x|, max |e_z|, the x-row floor eps·max(|Aᵀ||z| + |b_x|), and
-    /// the z rows above `tol` against [`rows_at_floor`]: the largest |e| in
-    /// blocks without a floor, the largest |e|/floor and the rows over it.
-    fn trace_parts(&mut self, candidate: bool, tol: T) -> Option<String> {
-        let n = self.kernel.n;
-        let point: &[T] = if candidate { self.candidate } else { self.x };
-        let (ex, ez) = self.error.split_at(n);
-        let mut abs = vec![T::zero(); n];
-        if let Some((operator, work)) = &mut self.kernel.sampled {
-            let z: Vec<T> = point[n..].iter().map(|v| v.abs()).collect();
-            operator.add_adjoint_abs(&mut abs, &z, work, self.kernel.pool.as_ref());
-        }
-        let floor = abs
-            .iter()
-            .zip(&self.b[..n])
-            .map(|(&a, &b)| a + b.abs())
-            .fold(T::zero(), T::max)
-            * T::epsilon();
-        let retained = self
-            .kernel
-            .retained_rows
-            .iter()
-            .fold(T::zero(), |m, &r| T::max(m, ez[r].abs()));
-        let (x, z) = point.split_at(n);
-        let b = &self.b[n..];
-        let offset = self.kernel.blocks.first().map_or(0, |b| b.rows.start);
-        let (mut hard, mut ratio, mut over) = (T::zero(), T::zero(), 0usize);
-        let linear = std::sync::OnceLock::new();
-        for block in &self.kernel.blocks {
-            let r = block.rows.start - offset..block.rows.end - offset;
-            let e = &ez[r.clone()];
-            if e.iter().all(|v| v.abs() <= tol) {
-                continue;
-            }
-            let zero = || {
-                let (scale, acc) = linear.get_or_init(|| self.kernel.linear_abs_product(x));
-                (*scale, &acc[r.clone()])
-            };
-            let Some(rows) = RowFloor::new(block, &z[r.clone()], x, zero) else {
-                hard = e.iter().fold(hard, |m, v| T::max(m, v.abs()));
-                continue;
-            };
-            for (i, v) in e.iter().enumerate() {
-                let v = v.abs();
-                if v > tol {
-                    let q = v / rows.at(i, &b[r.clone()]);
-                    over += usize::from(!(q <= T::one()));
-                    ratio = T::max(ratio, q);
-                }
-            }
-        }
-        Some(format!(
-            "ex {:.3e} ez {:.3e} floor_x {:.3e} ret {:.3e} hard {:.3e} ratio {:.3e} over {}",
-            ex.norm_inf(),
-            ez.norm_inf(),
-            floor,
-            retained,
-            hard,
-            ratio,
-            over
-        ))
-    }
-    // Each correction here runs a complete refined reduced solve: GMRES-IR
-    // at this level multiplied those solves (L35, 30 iterations: 180 -> 690 s)
-    // while stationary steps converge in about two, so above binary64 only
-    // the reduced DirectLDL level runs GMRES-IR. In binary64, once the driver
-    // sees a residual norm grow (`refine_further`), a stalled stationary
-    // refinement continues with GMRES-IR here: late in the solve
-    // the static shift and the Schur rounding leave a few slowly contracting
-    // directions (SDP_gpp250-1: dual residual 1e-8 to 1e-7 from iteration 20
-    // with the constant column's x-row residual at 1e-5 of its right-hand
-    // side; GMRES-IR reaches Solved in 21 iterations).
-    fn gmres_continuation(&mut self) -> bool {
-        self.continued = self.kernel.gmres_continuation;
-        self.continued
-    }
-    fn gmres_supported(&self) -> bool {
-        self.continued
-    }
-    fn gmres_reset(&mut self) {
-        self.basis.clear();
-        self.directions.clear();
-    }
-    fn gmres_push_basis(&mut self, scale: T) {
-        let mut v = self.error.clone();
-        v.scale(scale);
-        self.basis.push(v);
-    }
-    fn gmres_precondition(&mut self, settings: &CoreSettings<T>) -> bool {
-        self.kernel.counters.outer_refinements += 1;
-        let v = self.basis.last().unwrap();
-        let mut z = vec![T::zero(); v.len()];
-        let ok = self.kernel.solve_raw(&mut z, v, settings);
-        self.directions.push(z);
-        ok
-    }
-    fn gmres_operator(&mut self) -> bool {
-        let z = self.directions.last().unwrap();
-        let zero = vec![T::zero(); z.len()];
-        let norm = self.kernel.residual(self.error, &zero, z, false);
-        self.error.negate();
-        norm.is_finite()
-    }
-    fn gmres_dots(&mut self) -> Vec<T> {
-        self.basis.iter().map(|v| self.error.dot(v)).collect()
-    }
-    fn gmres_subtract(&mut self, c: &[T]) {
-        for (v, &a) in self.basis.iter().zip(c) {
-            self.error.axpby(-a, v, T::one());
-        }
-    }
-    fn gmres_norm2(&mut self) -> T {
-        self.error.norm()
-    }
-    fn gmres_candidate(&mut self, y: &[T]) {
-        self.candidate.copy_from_slice(self.x);
-        for (z, &yi) in self.directions.iter().zip(y) {
-            self.candidate.axpby(yi, z, T::one());
-        }
     }
 }
 
@@ -1012,7 +1035,7 @@ mod mpi_tests {
             let point = vec![T::one(); n + m];
             let zero = vec![T::zero(); n + m];
             let mut rhs = zero.clone();
-            kkt.original_residual(&mut rhs, &zero, &point);
+            kkt.residual(&mut rhs, &zero, &point, false);
             rhs.negate();
             kkt.setrhs(&rhs[..n], &rhs[n..]);
             let mut actual = zero.clone();
@@ -1140,6 +1163,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         return false;
                     }
                 }
+                (Scaling::Psd2Elim { r, rinv, .. }, SupportedCone::PSDTriangleCone(c)) => {
+                    r.copy_from_slice(c.scaling_R().data());
+                    rinv.copy_from_slice(c.scaling_Rinv().data());
+                    if !r.is_finite() || !rinv.is_finite() {
+                        return false;
+                    }
+                }
                 (Scaling::Orthant { w, .. }, SupportedCone::NonnegativeCone(c)) => {
                     w.copy_from_slice(&c.w);
                     if !w.iter().all(|v| v.is_finite() && *v > T::zero()) {
@@ -1152,13 +1182,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     w.copy_from_slice(&c.w);
                     *eta = c.η;
                 }
+                #[cfg(feature = "extra-cones")]
                 (Scaling::Dense3(h), SupportedCone::ExponentialCone(_))
                 | (Scaling::Dense3(h), SupportedCone::PowerCone(_)) => cone.get_Hs(h),
-                (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.as_mut().clone_from(c),
-                (Scaling::OreElim(o), SupportedCone::OpRelEntropyCone(c)) => o.cone.clone_from(c),
+                (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.copy_scaling_from(c),
+                (Scaling::OreElim(b), SupportedCone::OpRelEntropyCone(c)) => {
+                    b.cone.copy_scaling_from(c)
+                }
                 (Scaling::OreLimit(o), SupportedCone::OpRelEntropyLimitCone(c)) => {
                     o.as_mut().clone_from(c)
                 }
+                #[cfg(feature = "extra-cones")]
                 (
                     Scaling::GenPower {
                         p,
@@ -1194,8 +1228,20 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     Scaling::Psd(p) => p
                         .sampled
                         .as_ref()
-                        .map(|s| s.work.gram_len().max(1) as u64)
+                        .map(|s| {
+                            let sb = &s.operator.blocks()[s.block];
+                            let h = sb.basis_rows as u64;
+                            let side = sb.side() as u64;
+                            let rank = sb.basis_cols.max(1) as u64;
+                            side.saturating_mul(rank)
+                                .saturating_mul(h.saturating_add(rank / 2).max(1))
+                                .max(s.work.gram_len() as u64)
+                                .max(1)
+                        })
                         .unwrap_or_else(|| rows.powf(1.5).max(1.0) as u64),
+                    Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
+                        rows.powf(1.5).max(1.0) as u64
+                    }
                     _ => rows.max(1.0) as u64,
                 }
             })
@@ -1207,12 +1253,53 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             })
             .unwrap_or(0..self.blocks.len());
         let owned = |i: usize| owned_range.contains(&i);
-        let valid = if let Some(pool) = &self.pool {
-            // Queued: the longest updates (last measured) start first. Only
-            // the dominant block (`inner_sampled`) uses inner pool lanes; the
-            // others update serially inside their own job.
+        let heavy_sync = self.blocks.iter().any(|b| {
+            matches!(
+                b.scaling,
+                Scaling::Psd(_) | Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_)
+            )
+        });
+        let valid = if let Some(pool) = self.pool.as_ref().filter(|_| heavy_sync) {
+            // Queued: the longest updates (last measured) start first. Grant
+            // split hints based on measured sync work so RNS-BLAS kernels in
+            // dominant blocks parallelize across idle pool workers.
             let mut ok = vec![true; self.blocks.len()];
             let workers = pool.current_num_threads();
+            let sync_costs: Vec<f64> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    if !owned(i) {
+                        0.0
+                    } else if b.sync_cost > 0.0 {
+                        b.sync_cost
+                    } else {
+                        block_costs[i] as f64
+                    }
+                })
+                .collect();
+            let total_sync: f64 = sync_costs.iter().sum();
+            let share = if total_sync > 0.0 && workers > 0 {
+                total_sync / workers as f64
+            } else {
+                0.0
+            };
+            let mut sync_ways: Vec<usize> = sync_costs
+                .iter()
+                .map(|&c| {
+                    if share > 0.0 {
+                        crate::algebra::measured_ways(c, share)
+                    } else {
+                        1
+                    }
+                })
+                .collect();
+            for (i, b) in self.blocks.iter().enumerate() {
+                if inner_sampled == Some(b.rows.start) && owned(i) {
+                    sync_ways[i] = sync_ways[i].max(workers.min(8));
+                }
+            }
             let jobs = self
                 .blocks
                 .iter_mut()
@@ -1220,12 +1307,28 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 .zip(ok.iter_mut())
                 .enumerate()
                 .map(|(i, ((b, c), ok))| {
-                    let (seconds, len) = (b.sync_cost, b.rows.len());
-                    let (sync, owned) = (&sync, &owned);
+                    let is_owned = owned(i);
+                    let (seconds, len, ways) = (
+                        if is_owned { b.sync_cost } else { 0.0 },
+                        b.rows.len(),
+                        if is_owned { sync_ways[i] } else { 1 },
+                    );
+                    let sync = &sync;
                     let job = move || {
                         let start = std::time::Instant::now();
-                        *ok = sync((&mut *b, c, owned(i)));
-                        b.sync_cost = start.elapsed().as_secs_f64();
+                        *ok =
+                            crate::algebra::with_split_hint(ways, || sync((&mut *b, c, is_owned)));
+                        if is_owned {
+                            // Keep sync_cost grounded to wall-clock time when
+                            // ways == 1, and smooth split timings to avoid
+                            // runaway amplification on sub-millisecond blocks.
+                            let elapsed = start.elapsed().as_secs_f64();
+                            b.sync_cost = if ways <= 1 {
+                                elapsed
+                            } else {
+                                elapsed * (ways as f64).min(2.0)
+                            };
+                        }
                     };
                     (seconds, len, Box::new(job) as Box<dyn FnOnce() + Send + '_>)
                 })
@@ -1274,7 +1377,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
             debug_assert_eq!(local.len(), g1 - g0);
             let mut all = vec![T::zero(); *offsets.last().unwrap()];
-            world.gather_slice(crate::mpi::SITE_GRAM, &local, &gather_ranges, &mut all);
+            world.gather_slice(&local, &gather_ranges, &mut all);
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 let n = gram_lens[i];
                 if n == 0 {

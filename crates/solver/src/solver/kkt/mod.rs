@@ -7,7 +7,6 @@ pub mod direct;
 pub mod ldl;
 pub(crate) mod refinement;
 pub(crate) use condensed::CondensedKKTSolver;
-pub(crate) use condensed::{columns_touching, parallel_assembly_budget_bytes, psd_form_costs};
 
 /// Per-solve accounting. Diagnoses how many factorizations and right-hand-side
 /// applications a solver actually performs, so an iteration's cost can be
@@ -115,9 +114,6 @@ pub trait KKTSolver<T: FloatT>: HasLinearSolverInfo {
     fn retained_rows(&self) -> Option<&[usize]> {
         None
     }
-
-    fn update_P(&mut self, P: &CscMatrix<T>);
-    fn update_A(&mut self, A: &CscMatrix<T>);
 
     /// Raise the static regularization level used by the next factorization.
     /// Returns false once the escalation budget is exhausted; solvers that

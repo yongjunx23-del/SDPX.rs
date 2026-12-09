@@ -32,14 +32,10 @@
 //! order mk + 2t(k). Its B block has no cheap bound (the log-dets give it no
 //! curvature), so the dual test takes S₀'s factor.
 
-use super::oprelentrcone::{
-    atanh_ratio, barrier_value, central_point, cholesky, congruence, gemm, heavy, join_if,
-    lower_inverse, pieces, product, search, smat, spd_inverse, svec, sym_eig, symmetrize, tri,
-    zeros, OpRelEntropyRows, Oracle as Ore,
-};
+use super::oprelentrcone::{atanh_ratio, central_point, OpRelEntropyRows, Oracle as Ore};
+use super::ore_linalg::*;
 use super::*;
 use crate::algebra::*;
-use rayon::prelude::*;
 
 /// `op(a)·op(b)` (`rows × cols`, inner `k`; zero when a dimension is).
 fn mul<T: FloatT>(
@@ -467,6 +463,89 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
         self.join((&t, &h, &a, &c), v);
     }
 
+    /// [`Self::to_eigen`] of a `v` that is zero outside the sorted indices `nz`,
+    /// skipping congruences, GEMMs, and `dg` for empty blocks and reusing
+    /// thread-local scratch buffers.
+    pub(crate) fn to_eigen_sparse(&self, v: &mut [T], nz: &[usize]) {
+        let (n, m, k) = (self.n, self.m, self.k());
+        let (tn, mk, tk) = (triangular_number(n), m * k, triangular_number(k));
+        let lo_h = nz.partition_point(|&i| i < tn);
+        let lo_a = nz.partition_point(|&i| i < tn + mk);
+        let lo_c = nz.partition_point(|&i| i < tn + mk + tk);
+        let has_t = lo_h > 0;
+        let has_h = lo_h < lo_a;
+        let has_a = lo_a < lo_c;
+        let has_c = lo_c < nz.len();
+        if !(has_t || has_h || has_a || has_c) {
+            return;
+        }
+        let (nn, kk) = (n * n, k * k);
+        crate::algebra::scratch::with_scratch(
+            |(t, h, a, c, d, tmp, o): &mut (
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+            )| {
+                t.resize(nn, T::zero());
+                if has_t {
+                    smat(n, &v[..tn], &mut t[..nn]);
+                    d.resize(nn, T::zero());
+                    pi_congruence(n, m, &self.q, &t[..nn], true, &mut d[..nn]);
+                    t[..nn].copy_from_slice(&d[..nn]);
+                } else {
+                    t[..nn].fill(T::zero());
+                }
+                h.resize(mk, T::zero());
+                if has_h {
+                    if m > 0 {
+                        product(
+                            (b'N', b'N'),
+                            (m, k, k),
+                            (&v[tn..tn + mk], m),
+                            (&self.q, k),
+                            &mut h[..mk],
+                        );
+                    }
+                } else {
+                    h[..mk].fill(T::zero());
+                }
+                a.resize(kk, T::zero());
+                if has_a {
+                    smat(k, &v[tn + mk..tn + mk + tk], &mut a[..kk]);
+                    tmp.resize(kk, T::zero());
+                    o.resize(kk, T::zero());
+                    congruence(k, &self.q, &a[..kk], true, &mut tmp[..kk], &mut o[..kk]);
+                    a[..kk].copy_from_slice(&o[..kk]);
+                } else {
+                    a[..kk].fill(T::zero());
+                }
+                c.resize(kk, T::zero());
+                if has_c {
+                    smat(k, &v[tn + mk + tk..], &mut c[..kk]);
+                    tmp.resize(kk, T::zero());
+                    o.resize(kk, T::zero());
+                    congruence(k, &self.q, &c[..kk], true, &mut tmp[..kk], &mut o[..kk]);
+                    c[..kk].copy_from_slice(&o[..kk]);
+                } else {
+                    c[..kk].fill(T::zero());
+                }
+                if has_h || has_a || has_c {
+                    d.resize(nn, T::zero());
+                    d[..nn].fill(T::zero());
+                    self.dg(&h[..mk], &a[..kk], &c[..kk], &mut d[..nn]);
+                    for i in 0..nn {
+                        t[i] -= d[i];
+                    }
+                }
+                self.join((&t[..nn], &h[..mk], &a[..kk], &c[..kk]), v);
+            },
+        );
+    }
+
     /// v ← N⁻ᵀv = 𝒬ᵀ·[I 0; −DĜᵀ I]v
     pub(crate) fn from_eigen(&self, v: &mut [T]) {
         let (mut t, mut h, mut a, mut c) = self.split(v);
@@ -525,7 +604,7 @@ impl<T: FloatT> EigenRows<T> {
     pub(crate) fn to_eigen_sparse(&self, v: &mut [T], nz: &[usize]) {
         match self {
             Self::Ore(t) => t.to_eigen_sparse(v, nz),
-            Self::Limit(t) => t.to_eigen(v),
+            Self::Limit(t) => t.to_eigen_sparse(v, nz),
         }
     }
 
@@ -563,136 +642,193 @@ pub(crate) struct Oracle<T> {
     border: Border<T>,
     /// Lower Cholesky factor of S₀ (built on demand; None if not ≻ 0).
     s0l: Option<Option<Vec<T>>>,
+    /// F(s) (the tests check the gradient against it)
+    #[cfg(test)]
+    pub barrier: T,
 }
 
 impl<T: FloatT> Oracle<T> {
     /// None unless s is interior.
     pub(crate) fn new(n: usize, m: usize, s: &[T]) -> Option<Self> {
-        Self::factor(n, m, s, None)
-    }
-
-    /// Also evaluate the barrier for feasible-primal line search.
-    #[cfg(any(test, feature = "serde"))]
-    pub(super) fn with_value(n: usize, m: usize, s: &[T]) -> Option<(Self, T)> {
-        let mut value = T::zero();
-        let oracle = Self::factor(n, m, s, Some(&mut value))?;
-        Some((oracle, value))
-    }
-
-    fn factor(n: usize, m: usize, s: &[T], value: Option<&mut T>) -> Option<Self> {
         let k = n - m;
         let (tn, mk, tk, kk) = (triangular_number(n), m * k, triangular_number(k), k * k);
         let (st, rest) = s.split_at(tn);
         let (sb, rest) = rest.split_at(mk);
-        let (sa, sc) = rest.split_at(tk);
-        let mut la = vec![T::zero(); kk];
-        smat(k, sa, &mut la);
-        if !cholesky(k, &mut la) {
-            return None;
-        }
-        let mut li = vec![T::zero(); kk];
-        lower_inverse(k, &la, &mut li);
-        let mut cm = vec![T::zero(); kk];
-        smat(k, sc, &mut cm);
-        let mut tmp = vec![T::zero(); kk];
-        let mut psi = vec![T::zero(); kk];
-        congruence(k, &li, &cm, false, &mut tmp, &mut psi);
-        let mut lam = vec![T::zero(); k];
-        let mut u = vec![T::zero(); kk];
-        if !sym_eig(k, &mut psi, &mut lam, &mut u) {
-            return None;
-        }
-        if !lam.iter().all(|&l| l.is_finite() && l > T::zero()) {
-            return None;
-        }
-        let mut q = vec![T::zero(); kk];
-        gemm(true, false, k, &li, &u, &mut q);
-        let mut p = vec![T::zero(); kk];
-        gemm(false, false, k, &la, &u, &mut p);
-        let g: Vec<T> = lam.iter().map(|&l| -l.ln()).collect();
-        let nodes = Nodes::new(&lam);
-        let mut rows = OpRelEntropyLimitRows {
-            n,
-            m,
-            ..Default::default()
-        };
-        if m > 0 {
-            rows.bh = mul((b'N', b'N'), (m, k, k), (sb, m), (&q, k));
-            rows.nt = (0..k).map(|i| nodes.divided(&[i, k, k], 1)[0]).collect();
-            rows.mg = (0..k).map(|i| -nodes.pair[i + k * (k + 1)]).collect();
-        }
-        let mut tm = vec![T::zero(); n * n];
-        smat(n, st, &mut tm);
-        let mut sh = vec![T::zero(); n * n];
-        pi_congruence(n, m, &q, &tm, true, &mut sh);
+        let (sa, sc_in) = rest.split_at(tk);
         for i in 0..k {
-            sh[(m + i) + (m + i) * n] -= g[i];
-        }
-        if m > 0 {
-            let bh = &rows.bh;
-            let hn: Vec<T> = (0..mk).map(|e| bh[e] * rows.nt[e / m]).collect();
-            let bnb = mul((b'N', b'T'), (m, m, k), (&hn, m), (bh, m));
-            let half: T = (0.5).as_T();
-            for j in 0..m {
-                for i in 0..m {
-                    sh[i + j * n] -= half * (bnb[i + j * m] + bnb[j + i * m]);
-                }
-            }
-            for j in 0..k {
-                for i in 0..m {
-                    let v = bh[i + j * m] * rows.mg[j];
-                    sh[i + (m + j) * n] -= v;
-                    sh[(m + j) + i * n] -= v;
-                }
+            let d = tri(i, i);
+            if !(sa[d].is_finite()
+                && sa[d] > T::zero()
+                && sc_in[d].is_finite()
+                && sc_in[d] > T::zero())
+            {
+                return None;
             }
         }
-        let mut ls = sh.clone();
-        if !cholesky(n, &mut ls) {
-            return None;
+        #[derive(Default)]
+        struct LimitOracleScratch<T> {
+            la: Vec<T>,
+            li: Vec<T>,
+            cm: Vec<T>,
+            tmp: Vec<T>,
+            psi: Vec<T>,
+            u: Vec<T>,
+            tm: Vec<T>,
         }
-        let w = spd_inverse(n, ls.clone())?;
-        if let Some(value) = value {
-            *value = barrier_value(n, &ls, k, &la, &g);
-        }
-        let mut wvv = vec![T::zero(); kk];
-        for j in 0..k {
+        let is_f64 = std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
+        crate::algebra::scratch::with_scratch(|sc: &mut LimitOracleScratch<T>| {
+            sc.la.resize(kk, T::zero());
+            smat(k, sa, &mut sc.la[..kk]);
+            if !cholesky(k, &mut sc.la[..kk]) {
+                return None;
+            }
+            sc.li.resize(kk, T::zero());
+            lower_inverse(k, &sc.la[..kk], &mut sc.li[..kk]);
+            sc.cm.resize(kk, T::zero());
+            smat(k, sc_in, &mut sc.cm[..kk]);
+            sc.tmp.resize(kk, T::zero());
+            sc.psi.resize(kk, T::zero());
+            congruence(
+                k,
+                &sc.li[..kk],
+                &sc.cm[..kk],
+                false,
+                &mut sc.tmp[..kk],
+                &mut sc.psi[..kk],
+            );
+            let mut lam = vec![T::zero(); k];
+            sc.u.resize(kk, T::zero());
+            if !sym_eig(k, &mut sc.psi[..kk], &mut lam, &mut sc.u[..kk]) {
+                return None;
+            }
+            if !lam.iter().all(|&l| l.is_finite() && l > T::zero()) {
+                return None;
+            }
+            let mut q = vec![T::zero(); kk];
+            if is_f64 && k > 0 {
+                q.copy_from_slice(&sc.u[..kk]);
+                let ki = k as i32;
+                // SAFETY: checked `T == f64`.
+                unsafe {
+                    let li_f = std::slice::from_raw_parts(sc.li.as_ptr() as *const f64, kk);
+                    let q_f = std::slice::from_raw_parts_mut(q.as_mut_ptr() as *mut f64, kk);
+                    blas::dtrmm(b'L', b'L', b'T', b'N', ki, ki, 1.0, li_f, ki, q_f, ki);
+                }
+            } else {
+                gemm(true, false, k, &sc.li[..kk], &sc.u[..kk], &mut q);
+            }
+            let g: Vec<T> = lam.iter().map(|&l| -l.ln()).collect();
+            let nodes = Nodes::new(&lam);
+            let mut rows = OpRelEntropyLimitRows {
+                n,
+                m,
+                ..Default::default()
+            };
+            if m > 0 {
+                rows.bh = mul((b'N', b'N'), (m, k, k), (sb, m), (&q, k));
+                rows.nt = (0..k).map(|i| nodes.divided(&[i, k, k], 1)[0]).collect();
+                rows.mg = (0..k).map(|i| -nodes.pair[i + k * (k + 1)]).collect();
+            }
+            sc.tm.resize(n * n, T::zero());
+            smat(n, st, &mut sc.tm[..n * n]);
+            let mut sh = vec![T::zero(); n * n];
+            pi_congruence(n, m, &q, &sc.tm[..n * n], true, &mut sh);
             for i in 0..k {
-                wvv[i + j * k] = w[(m + i) + (m + j) * n];
+                sh[(m + i) + (m + i) * n] -= g[i];
             }
-        }
-        let vv = Ore::eigen_part(lam, wvv);
-        rows.q = q;
-        rows.c = vv.c.clone();
-        rows.d1 = vv.d1.clone();
-        if m > 0 {
-            for v in [&mut rows.at, &mut rows.ct, &mut rows.ea, &mut rows.ec] {
-                v.resize(kk, T::zero());
-            }
-            let lam = &vv.lam;
-            for j in 0..k {
-                for i in 0..=j {
-                    let [a4, c4, _] = nodes.divided(&[i, j, k, k], 2);
-                    let g3 = nodes.divided(&[i, j, k], 1)[0];
-                    for (ij, lj) in [(i + j * k, lam[j]), (j + i * k, lam[i])] {
-                        rows.at[ij] = a4;
-                        rows.ct[ij] = c4;
-                        rows.ec[ij] = -g3;
-                        rows.ea[ij] = lj * g3;
+            if m > 0 {
+                let bh = &rows.bh;
+                let hn: Vec<T> = (0..mk).map(|e| bh[e] * rows.nt[e / m]).collect();
+                let bnb = mul((b'N', b'T'), (m, m, k), (&hn, m), (bh, m));
+                let half: T = (0.5).as_T();
+                for j in 0..m {
+                    for i in 0..m {
+                        sh[i + j * n] -= half * (bnb[i + j * m] + bnb[j + i * m]);
+                    }
+                }
+                for j in 0..k {
+                    for i in 0..m {
+                        let v = bh[i + j * m] * rows.mg[j];
+                        sh[i + (m + j) * n] -= v;
+                        sh[(m + j) + i * n] -= v;
                     }
                 }
             }
-        }
-        Some(Self {
-            rows,
-            p,
-            vv,
-            nodes,
-            sh,
-            ls,
-            w,
-            k3: Vec::new(),
-            border: Border::default(),
-            s0l: None,
+            let mut ls = sh.clone();
+            if !cholesky(n, &mut ls) {
+                return None;
+            }
+            // Defer P = L_A U past `T' - G ≻ 0` Cholesky check.
+            let mut p = vec![T::zero(); kk];
+            if is_f64 && k > 0 {
+                p.copy_from_slice(&sc.u[..kk]);
+                let ki = k as i32;
+                // SAFETY: checked `T == f64`.
+                unsafe {
+                    let la_f = std::slice::from_raw_parts(sc.la.as_ptr() as *const f64, kk);
+                    let p_f = std::slice::from_raw_parts_mut(p.as_mut_ptr() as *mut f64, kk);
+                    blas::dtrmm(b'L', b'L', b'N', b'N', ki, ki, 1.0, la_f, ki, p_f, ki);
+                }
+            } else {
+                gemm(false, false, k, &sc.la[..kk], &sc.u[..kk], &mut p);
+            }
+            let w = spd_inverse(n, ls.clone())?;
+            #[cfg(test)]
+            let barrier = {
+                let two = T::one() + T::one();
+                let mut logdet_s = T::zero();
+                let mut logdet_a = T::zero();
+                for i in 0..n {
+                    logdet_s += two * ls[i + i * n].ln();
+                }
+                for i in 0..k {
+                    logdet_a += two * sc.la[i + i * k].ln();
+                }
+                let three: T = (3.0).as_T();
+                -logdet_s - three * logdet_a + g.iter().fold(T::zero(), |a, &v| a + v)
+            };
+            let mut wvv = vec![T::zero(); kk];
+            for j in 0..k {
+                for i in 0..k {
+                    wvv[i + j * k] = w[(m + i) + (m + j) * n];
+                }
+            }
+            let vv = Ore::eigen_part(lam, wvv);
+            rows.q = q;
+            rows.c = vv.c.clone();
+            rows.d1 = vv.d1.clone();
+            if m > 0 {
+                for v in [&mut rows.at, &mut rows.ct, &mut rows.ea, &mut rows.ec] {
+                    v.resize(kk, T::zero());
+                }
+                let lam = &vv.lam;
+                for j in 0..k {
+                    for i in 0..=j {
+                        let [a4, c4, _] = nodes.divided(&[i, j, k, k], 2);
+                        let g3 = nodes.divided(&[i, j, k], 1)[0];
+                        for (ij, lj) in [(i + j * k, lam[j]), (j + i * k, lam[i])] {
+                            rows.at[ij] = a4;
+                            rows.ct[ij] = c4;
+                            rows.ec[ij] = -g3;
+                            rows.ea[ij] = lj * g3;
+                        }
+                    }
+                }
+            }
+            Some(Self {
+                rows,
+                p,
+                vv,
+                nodes,
+                sh,
+                ls,
+                w,
+                k3: Vec::new(),
+                border: Border::default(),
+                s0l: None,
+                #[cfg(test)]
+                barrier,
+            })
         })
     }
 
@@ -747,6 +883,7 @@ impl<T: FloatT> Oracle<T> {
     }
 
     /// Primal gradient ∇F(s).
+    #[cfg(test)]
     pub(crate) fn gradient(&self, out: &mut [T]) {
         let rows = &self.rows;
         let (m, k) = (rows.m, rows.k());
@@ -921,72 +1058,114 @@ impl<T: FloatT> Oracle<T> {
         rows.join((&r, &oh, &oa, &oc), out);
     }
 
-    /// S₀ (column-major, order mk + 2t(k)) in eigen coordinates
-    /// (vec H | svec A | svec C): the ORE's block of (A, C) plus the
-    /// border's unit columns.
-    fn schur_matrix(&mut self) -> Vec<T> {
+    /// Direct O(m + k) scatter of one unit column's border contribution into
+    /// `column` (pre-populated with the ORE VV block), dropping `schur_matrix`
+    /// from O(n⁴) to O(n³).
+    fn schur_border_unit_column(&self, col: usize, upper: &[(usize, usize)], column: &mut [T]) {
+        let rows = &self.rows;
+        let (m, k) = (rows.m, rows.k());
+        let (mk, tk) = (m * k, triangular_number(k));
+        let Border {
+            wuu,
+            wuv,
+            wb,
+            om,
+            z,
+        } = &self.border;
+        let (nt, ct, at, ea, ec, lam) = (
+            &rows.nt,
+            &rows.ct,
+            &rows.at,
+            &rows.ea,
+            &rows.ec,
+            &self.vv.lam,
+        );
+        let two = T::one() + T::one();
+        let inv_sqrt2 = T::FRAC_1_SQRT_2();
+        let add_svec = |column: &mut [T], part_offset: usize, r: usize, c: usize, val: T| {
+            let (i, j) = if r <= c { (r, c) } else { (c, r) };
+            column[part_offset + tri(i, j)] += if i == j { val } else { val * inv_sqrt2 };
+        };
+        if col < mk {
+            let (b, l) = (col % m, col / m);
+            let f = two * nt[l];
+            for i in 0..m {
+                column[i + l * m] += f * wuu[i + b * m];
+            }
+            for qq in 0..k {
+                let xw = wb[b + qq * m];
+                let x4 = wuv[b + qq * m];
+                let (lq, ql) = (l + qq * k, qq + l * k);
+                add_svec(column, mk, l, qq, ct[lq] * xw + two * ea[lq] * x4);
+                add_svec(column, mk, qq, l, ct[ql] * xw);
+                add_svec(column, mk + tk, l, qq, at[lq] * xw + two * ec[lq] * x4);
+                add_svec(column, mk + tk, qq, l, at[ql] * xw);
+            }
+        } else {
+            let e = col - mk;
+            let is_a = e < tk;
+            let (pi, pj) = upper[e % tk];
+            let u = if pi == pj { T::one() } else { inv_sqrt2 };
+            let pair_buf = [(pi, pj), (pj, pi)];
+            let pairs = if pi == pj {
+                &pair_buf[..1]
+            } else {
+                &pair_buf[..2]
+            };
+            for &(x, y) in pairs {
+                let (ax, cx) = if is_a { (u, T::zero()) } else { (T::zero(), u) };
+                let d = cx - lam[y] * ax;
+                for zz in 0..k {
+                    let kv = &self.k3[5 * (x + k * (y + k * zz))..][..5];
+                    let (ua, uc) = (kv[0] * ax + kv[1] * cx, kv[1] * ax + kv[2] * cx);
+                    let (oy, ox) = (om[y + zz * k], om[zz + x * k]);
+                    add_svec(column, mk, x, zz, ua * oy);
+                    add_svec(column, mk + tk, x, zz, uc * oy);
+                    add_svec(column, mk, zz, y, ua * ox);
+                    add_svec(column, mk + tk, zz, y, uc * ox);
+                    let f = two * z[zz + y * k] * d;
+                    add_svec(column, mk + tk, zz, x, kv[3] * f);
+                    add_svec(column, mk, zz, x, kv[4] * f);
+                    let s = two * z[x + zz * k] * (kv[3] * cx + kv[4] * ax);
+                    add_svec(column, mk + tk, y, zz, s);
+                    add_svec(column, mk, y, zz, -lam[zz] * s);
+                }
+            }
+        }
+    }
+
+    /// Lower triangle of S₀ (column-major, order mk + 2t(k)) in eigen coordinates
+    /// (vec H | svec A | svec C): the ORE's lower block of (A, C) plus the
+    /// border's unit columns in O(n³) time.
+    pub(super) fn schur_matrix_lower(&mut self) -> Vec<T> {
         self.ensure_k3();
         let (m, k) = (self.rows.m, self.rows.k());
-        let core = self.vv.schur_matrix();
+        let core = self.vv.schur_matrix_lower();
         if m == 0 {
             return core;
         }
-        let (mk, tk, kk) = (m * k, triangular_number(k), k * k);
+        let (mk, tk) = (m * k, triangular_number(k));
         let (nc, ny) = (2 * tk, mk + 2 * tk);
         let mut s0 = zeros::<T>(ny * ny);
         for j in 0..nc {
-            s0[(mk + j) * ny + mk..][..nc].copy_from_slice(&core[j * nc..(j + 1) * nc]);
+            s0[(mk + j) * ny + mk + j..][..nc - j].copy_from_slice(&core[j * nc + j..(j + 1) * nc]);
         }
         drop(core);
         let upper: Vec<(usize, usize)> =
             (0..k).flat_map(|j| (0..=j).map(move |i| (i, j))).collect();
         let this = &*self;
         pieces::<T>(&mut s0, k * ny, 32 * k * ny, |piece, cols| {
-            let (mut h, mut oh) = (vec![T::zero(); mk], vec![T::zero(); mk]);
-            let (mut a, mut c) = (vec![T::zero(); kk], vec![T::zero(); kk]);
-            let (mut ra, mut rc) = (vec![T::zero(); kk], vec![T::zero(); kk]);
-            let mut v = vec![T::zero(); tk];
             for (cidx, column) in cols.chunks_exact_mut(ny).enumerate() {
                 let col = piece * k + cidx;
-                for x in [&mut h, &mut oh, &mut a, &mut c, &mut ra, &mut rc] {
-                    x.fill(T::zero());
-                }
-                let (hcols, pairs) = if col < mk {
-                    h[col] = T::one();
-                    (vec![col / m], Vec::new())
-                } else {
-                    let e = col - mk;
-                    let (i, j) = upper[e % tk];
-                    let x = if e < tk { &mut a } else { &mut c };
-                    let u = if i == j { T::one() } else { T::FRAC_1_SQRT_2() };
-                    x[i + j * k] = u;
-                    x[j + i * k] = u;
-                    let pairs = if i == j {
-                        vec![(i, i)]
-                    } else {
-                        vec![(i, j), (j, i)]
-                    };
-                    (Vec::new(), pairs)
-                };
-                this.schur_border((&h, &a, &c), &hcols, &pairs, &mut oh, &mut ra, &mut rc);
-                column[..mk].iter_mut().zip(&oh).for_each(|(o, &x)| *o += x);
-                // svec symmetrizes the raw partials
-                for (part, r) in [(0, &ra), (1, &rc)] {
-                    svec(k, r, &mut v);
-                    column[mk + part * tk..][..tk]
-                        .iter_mut()
-                        .zip(&v)
-                        .for_each(|(o, &x)| *o += x);
-                }
+                this.schur_border_unit_column(col, &upper, column);
             }
         });
-        symmetrize(ny, &mut s0);
         s0
     }
 
     /// Lower Cholesky factor of S₀.
     fn schur_factor(&mut self) -> Option<Vec<T>> {
-        let mut s0 = self.schur_matrix();
+        let mut s0 = self.schur_matrix_lower();
         let ny = self.ny();
         let timer = crate::receipt::start();
         let ok = cholesky(ny, &mut s0);
@@ -1046,21 +1225,12 @@ impl<T: FloatT> Oracle<T> {
 
     /// wᵀS₀⁻¹w = ‖L₀⁻¹w‖² by forward substitution (S₀'s factor built once
     /// per oracle).
-    fn schur_norm(&mut self, mut w: Vec<T>) -> Option<T> {
+    fn schur_norm(&mut self, w: Vec<T>) -> Option<T> {
         if self.s0l.is_none() {
             self.s0l = Some(self.schur_factor());
         }
         let l = self.s0l.as_ref().unwrap().as_ref()?;
-        let ny = w.len();
-        let mut q = T::zero();
-        for j in 0..ny {
-            let wj = w[j] / l[j + j * ny];
-            q += wj * wj;
-            for i in j + 1..ny {
-                w[i] -= l[i + j * ny] * wj;
-            }
-        }
-        Some(q)
+        Some(cholesky_norm(w.len(), l, w))
     }
 
     /// `ok(⟨z, (∇²F)⁻¹z⟩)` for a monotone `ok` (true below a limit): the
@@ -1068,6 +1238,22 @@ impl<T: FloatT> Oracle<T> {
     pub(crate) fn dual_ok(&mut self, z: &[T], ok: impl Fn(T) -> bool) -> bool {
         let (t, v) = self.dual_parts(z);
         ok(t) && self.schur_norm(v).is_some_and(|q| ok(t + q))
+    }
+}
+
+impl<T: FloatT> OreOracle<T> for Oracle<T> {
+    fn ensure_second_order(&mut self) {
+        self.ensure_k3();
+    }
+    fn hess_prod(&mut self, d: &[T], out: &mut [T]) {
+        Oracle::hess_prod(self, d, out);
+    }
+    #[cfg(test)]
+    fn gradient(&self, out: &mut [T]) {
+        Oracle::gradient(self, out);
+    }
+    fn barrier_dual_form(&mut self, z: &[T]) -> Option<T> {
+        self.dual_form(z)
     }
 }
 
@@ -1123,146 +1309,96 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         (3 * self.n - 2 * self.m).as_T()
     }
 
-    /// ∇³F(s)[h, h] by central differences of the gradient along h/‖h‖ₛ.
     #[cfg(test)]
     fn third_order(&self, h: &[T]) -> Option<Vec<T>> {
-        let s = &self.data.s;
-        let mut o = Oracle::new(self.n, self.m, s)?;
-        let mut hh = vec![T::zero(); h.len()];
-        o.hess_prod(h, &mut hh);
-        let norm2 = hh.dot(h);
-        if !(norm2 > T::zero()) || !norm2.is_finite() {
-            return None;
-        }
-        let eps = T::epsilon().sqrt().sqrt().min((0.25).as_T());
-        let step = eps / norm2.sqrt();
-        let mut g0 = vec![T::zero(); h.len()];
-        o.gradient(&mut g0);
-        let mut out = vec![T::zero(); h.len()];
-        let mut w = vec![T::zero(); h.len()];
-        for sign in [T::one(), -T::one()] {
-            w.waxpby(T::one(), s, sign * step, h);
-            let p = Oracle::new(self.n, self.m, &w)?;
-            p.gradient(&mut hh);
-            out.iter_mut().zip(&hh).for_each(|(o, &g)| *o += g);
-        }
-        let scale = norm2 / (eps * eps);
-        out.iter_mut()
-            .zip(&g0)
-            .for_each(|(o, &g)| *o = (*o - g - g) * scale);
-        out.iter().all(|v| v.is_finite()).then_some(out)
+        let (n, m) = (self.n, self.m);
+        ore_third_order(&self.data.s, h, |w| Oracle::new(n, m, w))
     }
 
     #[cfg(test)]
     fn third_mixed(&self, a: &[T], b: &[T]) -> Option<Vec<T>> {
-        self.third_mixed_at(self.mixed_points(None, a, false)?, b, false)
-    }
-
-    /// The points s ± ta of [`Self::third_mixed_at`] with ‖ta‖ₛ = ε_mach^¼,
-    /// as for the ORE cone.
-    #[allow(clippy::type_complexity)]
-    fn mixed_points(
-        &self,
-        at_s: Option<&mut Oracle<T>>,
-        a: &[T],
-        paired: bool,
-    ) -> Option<(T, Oracle<T>, Oracle<T>)> {
-        let s = &self.data.s;
-        let mut fresh = None;
-        let o = match at_s {
-            Some(o) => o,
-            None => fresh.insert(Oracle::new(self.n, self.m, s)?),
-        };
-        let mut ha = vec![T::zero(); a.len()];
-        o.hess_prod(a, &mut ha);
-        let norm2 = ha.dot(a);
-        if !(norm2 > T::zero()) || !norm2.is_finite() {
-            return None;
-        }
-        let eps = T::epsilon().sqrt().sqrt().min((0.1).as_T());
-        let t = eps / norm2.sqrt();
-        let point = |sign: T| {
-            let mut w = vec![T::zero(); a.len()];
-            w.waxpby(T::one(), s, sign * t, a);
-            let mut p = Oracle::new(self.n, self.m, &w)?;
-            p.ensure_k3();
-            Some(p)
-        };
-        let (plus, minus) = join_if(paired, || point(T::one()), || point(-T::one()));
-        Some((t, plus?, minus?))
-    }
-
-    /// ∇³F(s)[a, b] = d/dt ∇²F(s + ta)b by central differences.
-    fn third_mixed_at(
-        &self,
-        (t, mut plus, mut minus): (T, Oracle<T>, Oracle<T>),
-        b: &[T],
-        paired: bool,
-    ) -> Option<Vec<T>> {
-        let prod = |o: &mut Oracle<T>| {
-            let mut h = vec![T::zero(); b.len()];
-            o.hess_prod(b, &mut h);
-            h
-        };
-        let (hp, hm) = join_if(paired, || prod(&mut plus), || prod(&mut minus));
-        let mut out = vec![T::zero(); b.len()];
-        for (sign, h) in [(T::one(), &hp), (-T::one(), &hm)] {
-            out.iter_mut().zip(h).for_each(|(o, &h)| *o += sign * h);
-        }
-        let scale = (t + t).recip();
-        out.iter_mut().for_each(|o| *o *= scale);
-        out.iter().all(|v| v.is_finite()).then_some(out)
+        let (n, m) = (self.n, self.m);
+        let pts = ore_mixed_points(&self.data.s, None, a, false, &|w| Oracle::new(n, m, w))?;
+        ore_third_mixed_at(pts, b, false)
     }
 
     /// y = Hs x = N·D·Nᵀx.
     fn hs_prod(&self, y: &mut [T], x: &[T]) {
+        struct LimitHsScratch<T> {
+            oh: Vec<T>,
+            oa: Vec<T>,
+            oc: Vec<T>,
+            v: Vec<T>,
+            u: Vec<T>,
+            tmp: Vec<T>,
+            b: Vec<T>,
+            uh: Vec<T>,
+            d: Vec<T>,
+        }
+        impl<T> Default for LimitHsScratch<T> {
+            fn default() -> Self {
+                Self {
+                    oh: Vec::new(),
+                    oa: Vec::new(),
+                    oc: Vec::new(),
+                    v: Vec::new(),
+                    u: Vec::new(),
+                    tmp: Vec::new(),
+                    b: Vec::new(),
+                    uh: Vec::new(),
+                    d: Vec::new(),
+                }
+            }
+        }
         let data = &self.data;
         let rows = &data.rows;
         let (n, m, k) = (self.n, self.m, self.n - self.m);
-        let (mk, tk, kk) = (m * k, triangular_number(k), k * k);
+        let (mk, tk, kk, nn) = (m * k, triangular_number(k), k * k, n * n);
         let ny = mk + 2 * tk;
         let (mut t, mut h, mut a, mut c) = rows.split(x);
         rows.map(&data.p, true, (&mut t, &mut h, &mut a, &mut c));
-        let (mut oh, mut oa, mut oc) = (
-            vec![T::zero(); mk],
-            vec![T::zero(); kk],
-            vec![T::zero(); kk],
-        );
-        rows.dg_adj(&t, &mut oh, &mut oa, &mut oc);
-        let mut v = vec![T::zero(); ny];
-        for e in 0..mk {
-            v[e] = h[e] + oh[e];
-        }
-        a.iter_mut().zip(&oa).for_each(|(a, &d)| *a += d);
-        c.iter_mut().zip(&oc).for_each(|(c, &d)| *c += d);
-        svec(k, &a, &mut v[mk..mk + tk]);
-        svec(k, &c, &mut v[mk + tk..]);
-        let inv = data.μ.recip();
-        // S₀⁻¹v in row pieces: each entry sums its columns in order
-        let mut u = vec![T::zero(); ny];
-        let s0i = &data.s0i;
-        pieces::<T>(&mut u, n, ny * ny, |piece, out| {
-            let i0 = piece * n;
-            out.fill(T::zero());
-            for (j, &vj) in v.iter().enumerate() {
-                let col = &s0i[j * ny + i0..][..out.len()];
-                for (y, &c) in out.iter_mut().zip(col) {
-                    *y += c * vj;
-                }
+        crate::algebra::scratch::with_scratch(|sc: &mut LimitHsScratch<T>| {
+            sc.oh.resize(mk, T::zero());
+            sc.oh[..mk].fill(T::zero());
+            sc.oa.resize(kk, T::zero());
+            sc.oa[..kk].fill(T::zero());
+            sc.oc.resize(kk, T::zero());
+            sc.oc[..kk].fill(T::zero());
+            rows.dg_adj(&t, &mut sc.oh[..mk], &mut sc.oa[..kk], &mut sc.oc[..kk]);
+            sc.v.resize(ny, T::zero());
+            for e in 0..mk {
+                sc.v[e] = h[e] + sc.oh[e];
             }
+            a.iter_mut().zip(&sc.oa[..kk]).for_each(|(a, &d)| *a += d);
+            c.iter_mut().zip(&sc.oc[..kk]).for_each(|(c, &d)| *c += d);
+            svec(k, &a, &mut sc.v[mk..mk + tk]);
+            svec(k, &c, &mut sc.v[mk + tk..ny]);
+            let inv = data.μ.recip();
+            sc.u.resize(ny, T::zero());
+            sym_matvec(ny, n, &data.s0i, &sc.v[..ny], &mut sc.u[..ny]);
+            sc.u[..ny].iter_mut().for_each(|u| *u *= inv);
+            sc.tmp.resize(nn, T::zero());
+            sc.b.resize(nn, T::zero());
+            congruence(n, &data.sh, &t, false, &mut sc.tmp[..nn], &mut sc.b[..nn]);
+            sc.b[..nn].iter_mut().for_each(|b| *b *= inv);
+            sc.uh.resize(mk, T::zero());
+            sc.uh[..mk].copy_from_slice(&sc.u[..mk]);
+            smat(k, &sc.u[mk..mk + tk], &mut a);
+            smat(k, &sc.u[mk + tk..ny], &mut c);
+            sc.d.resize(nn, T::zero());
+            sc.d[..nn].fill(T::zero());
+            rows.dg(&sc.uh[..mk], &a, &c, &mut sc.d[..nn]);
+            sc.b[..nn]
+                .iter_mut()
+                .zip(&sc.d[..nn])
+                .for_each(|(b, &d)| *b += d);
+            rows.map(
+                &data.p,
+                false,
+                (&mut sc.b[..nn], &mut sc.uh, &mut a, &mut c),
+            );
+            rows.join((&sc.b[..nn], &sc.uh[..mk], &a, &c), y);
         });
-        u.iter_mut().for_each(|u| *u *= inv);
-        let (mut tmp, mut b) = (vec![T::zero(); n * n], vec![T::zero(); n * n]);
-        congruence(n, &data.sh, &t, false, &mut tmp, &mut b);
-        b.iter_mut().for_each(|b| *b *= inv);
-        let mut uh = u[..mk].to_vec();
-        smat(k, &u[mk..mk + tk], &mut a);
-        smat(k, &u[mk + tk..], &mut c);
-        let mut d = vec![T::zero(); n * n];
-        rows.dg(&uh, &a, &c, &mut d);
-        b.iter_mut().zip(&d).for_each(|(b, &d)| *b += d);
-        rows.map(&data.p, false, (&mut b, &mut uh, &mut a, &mut c));
-        rows.join((&b, &uh, &a, &c), y);
     }
 
     pub(crate) fn rows(&self) -> &OpRelEntropyLimitRows<T> {
@@ -1373,42 +1509,15 @@ where
     }
 
     fn get_Hs(&self, Hsblock: &mut [T]) {
-        // D in the KKT's eigen row coordinates (`OpRelEntropyLimitRows`)
-        let n = self.n;
-        let (sh, s0i) = (&self.data.sh, &self.data.s0i);
-        let inv = self.data.μ.recip();
-        let sqrt2 = T::SQRT_2();
-        let z = |i: usize, j: usize| sh[i + j * n];
-        let mut idx = 0;
-        for l in 0..n {
-            for k in 0..=l {
-                for j in 0..=l {
-                    for i in 0..=j {
-                        if tri(i, j) > tri(k, l) {
-                            break;
-                        }
-                        Hsblock[idx] = inv
-                            * match (i == j, k == l) {
-                                (false, false) => z(i, k) * z(j, l) + z(i, l) * z(j, k),
-                                (true, false) => sqrt2 * z(j, l) * z(j, k),
-                                (false, true) => sqrt2 * z(i, l) * z(j, k),
-                                (true, true) => z(j, l) * z(j, l),
-                            };
-                        idx += 1;
-                    }
-                }
-            }
-        }
-        let tn = triangular_number(n);
-        let ny = self.numel() - tn;
-        for j in 0..ny {
-            Hsblock[idx..idx + tn].fill(T::zero());
-            idx += tn;
-            for i in 0..=j {
-                Hsblock[idx] = inv * s0i[i + j * ny];
-                idx += 1;
-            }
-        }
+        let ny = self.numel() - triangular_number(self.n);
+        pack_ore_hs(
+            self.n,
+            ny,
+            self.data.μ.recip(),
+            &self.data.sh,
+            &self.data.s0i,
+            Hsblock,
+        );
     }
 
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], _work: &mut [T]) {
@@ -1420,44 +1529,25 @@ where
     }
 
     fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
-        // As for the ORE cone: ds = Hs z − (σμ/μ)s (the caller adds
-        // affine_ds = s), less the weighted third-order term
-        // ½ Hs ∇³F(s)[Δs, H⁻¹Δz].
-        let paired = sdpx_arithmetic::inner_parallel::paired();
+        let (n, m) = (self.n, self.m);
         let mut hz = std::mem::take(&mut self.data.work);
         let mut at_s = self.data.at_s.take();
-        let (this, len, step_z) = (&*self, shift.len(), &*step_z);
-        let mu = this.data.μ;
-        let ((_, w), points) = join_if(
-            paired,
-            || {
-                join_if(
-                    paired,
-                    || this.hs_prod(&mut hz, &this.data.z),
-                    || {
-                        let mut w = vec![T::zero(); len];
-                        this.hs_prod(&mut w, step_z);
-                        w.iter_mut().for_each(|v| *v *= mu);
-                        w
-                    },
-                )
-            },
-            || this.mixed_points(at_s.as_mut(), step_s, paired),
+        let this = &*self;
+        ore_combined_ds_shift(
+            shift,
+            step_z,
+            step_s,
+            σμ,
+            this.data.μ,
+            &this.data.s,
+            &this.data.z,
+            &mut hz,
+            at_s.as_mut(),
+            &|y, x| this.hs_prod(y, x),
+            &|w| Oracle::new(n, m, w),
         );
-        let c = T::one() + σμ / mu;
-        for ((o, &h), &s) in shift.iter_mut().zip(&hz).zip(&self.data.s) {
-            *o = h - c * s;
-        }
         self.data.work = hz;
         self.data.at_s = at_s;
-        if let Some(v) = points.and_then(|p| self.third_mixed_at(p, &w, paired)) {
-            let mut u = vec![T::zero(); v.len()];
-            self.hs_prod(&mut u, &v);
-            let σ = (σμ / mu).max(T::zero()).min(T::one());
-            let half: T = (0.5).as_T();
-            let w = half * (T::one() - σ.cbrt());
-            shift.iter_mut().zip(&u).for_each(|(o, &u)| *o -= w * u);
-        }
     }
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], _z: &[T]) {
@@ -1473,90 +1563,38 @@ where
         settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T) {
-        let step = settings.linesearch_backtrack_step;
-        let αmin = settings.min_terminate_step_length;
         let (n, m) = (self.n, self.m);
-        let mut work = std::mem::take(&mut self.data.work);
-        let mut wz = vec![T::zero(); work.len()];
-        // primal: s + α ds interior; the oracle at αs serves the dual test
-        let mut at = None;
-        let αs = search(αmax, αmin, step, |α| {
-            work.waxpby(T::one(), s, α, ds);
-            at = Oracle::new(n, m, &work).map(|o| (α, o));
-            at.is_some()
-        });
-        // dual: z + α dz certified at the trial primal point s + min(α, αs) ds,
-        // trials below αs batched on idle pool workers (as for the ORE cone),
-        // within the ORE cone's 512 MiB allowance: most trials factor S₀
-        let ways = rayon::current_thread_index().map_or(1, |_| rayon::current_num_threads());
         let k = n - m;
         let ny = m * k + k * (k + 1);
-        let trial_bytes = 2 * ny * ny * std::mem::size_of::<T>();
-        let ways = ways.min(((512 << 20) / trial_bytes).max(1));
-        let split = heavy::<T>(n);
+        let mut work = std::mem::take(&mut self.data.work);
+        let mut cg = 0u32;
         let this = &*self;
-        let mut α = αmax;
-        let mut αz = T::zero();
-        while α > αmin {
-            if α >= αs || ways == 1 {
-                wz.waxpby(T::one(), z, α, dz);
-                let a = α.min(αs);
-                if at.as_ref().is_none_or(|(b, _)| *b != a) {
-                    work.waxpby(T::one(), s, a, ds);
-                    at = Oracle::new(n, m, &work).map(|o| (a, o));
-                }
-                if at
-                    .as_mut()
-                    .is_some_and(|(_, o)| this.dual_ok(o, &work, &wz))
-                {
-                    αz = α;
-                    break;
-                }
-                α *= step;
-                continue;
-            }
-            let mut batch = Vec::with_capacity(ways);
-            while batch.len() < ways && α > αmin {
-                batch.push(α);
-                α *= step;
-            }
-            let trials: Vec<bool> = batch
-                .par_iter()
-                .map(|&a| {
-                    let _inner = split.then(sdpx_arithmetic::inner_parallel::Guard::enter);
-                    let mut p = vec![T::zero(); s.len()];
-                    p.waxpby(T::one(), s, a, ds);
-                    let mut q = vec![T::zero(); z.len()];
-                    q.waxpby(T::one(), z, a, dz);
-                    Oracle::new(n, m, &p).is_some_and(|mut o| this.dual_ok(&mut o, &p, &q))
-                })
-                .collect();
-            if let Some(i) = trials.iter().position(|&t| t) {
-                αz = batch[i];
-                break;
-            }
-        }
+        let res = ore_step_length(
+            n,
+            2 * ny * ny * std::mem::size_of::<T>(),
+            false,
+            dz,
+            ds,
+            z,
+            s,
+            settings.linesearch_backtrack_step,
+            settings.min_terminate_step_length,
+            αmax,
+            &mut work,
+            &mut cg,
+            &|w| Oracle::new(n, m, w),
+            &|o, ws, wz, _| this.dual_ok(o, ws, wz),
+        );
         self.data.work = work;
-        (αz, αs)
+        res
     }
 
     fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        // f(s) + f*(z) ≈ −ν(1 + ln μ̃) + ½(⟨z, ∇²F(s)⁻¹z⟩/μ̃² − ν), as for
-        // the ORE cone with the exact form (no cheap bound here).
-        let mut ws = std::mem::take(&mut self.data.work);
-        ws.waxpby(T::one(), s, α, ds);
-        let mut wz = vec![T::zero(); ws.len()];
-        wz.waxpby(T::one(), z, α, dz);
+        let (n, m) = (self.n, self.m);
         let nu = self.nu();
-        let out = Oracle::new(self.n, self.m, &ws)
-            .and_then(|mut o| {
-                let mu = ws.dot(&wz) / nu;
-                let q = o.dual_form(&wz)?;
-                let half: T = (0.5).as_T();
-                (mu > T::zero()).then(|| -nu * (T::one() + mu.ln()) + half * (q / (mu * mu) - nu))
-            })
-            .unwrap_or(T::infinity());
-        self.data.work = ws;
+        let mut work = std::mem::take(&mut self.data.work);
+        let out = ore_compute_barrier(nu, z, s, dz, ds, α, &mut work, |w| Oracle::new(n, m, w));
+        self.data.work = work;
         out
     }
 }

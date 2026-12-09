@@ -21,6 +21,7 @@ fn close<T: FloatT>(actual: &[T], expected: &[T]) {
 }
 
 fn kinds<T: FloatT>(overlap_fallback: bool) -> Vec<SupportedConeT<T>> {
+    #[cfg(feature = "extra-cones")]
     let half = T::one() / num::<T>(2);
     let mut kinds = vec![
         SupportedConeT::ZeroConeT(0),
@@ -31,8 +32,11 @@ fn kinds<T: FloatT>(overlap_fallback: bool) -> Vec<SupportedConeT<T>> {
         SupportedConeT::PSDTriangleConeT(16),
         SupportedConeT::NonnegativeConeT(0),
         SupportedConeT::ZeroConeT(1),
+        #[cfg(feature = "extra-cones")]
         SupportedConeT::ExponentialConeT(),
+        #[cfg(feature = "extra-cones")]
         SupportedConeT::PowerConeT(half),
+        #[cfg(feature = "extra-cones")]
         SupportedConeT::GenPowerConeT(vec![half, half], 2),
         SupportedConeT::PSDTriangleConeT(0),
     ];
@@ -115,9 +119,19 @@ fn repeated_psd_requires_current_coefficients_and_scaling() {
     let one = num::<T>(1);
     let zero = num::<T>(0);
     let tiny = T::epsilon() * num::<T>(32);
-    let kinds = vec![SupportedConeT::PSDTriangleConeT(2); 3];
+    let kinds = vec![SupportedConeT::PSDTriangleConeT(3); 3];
     let p = CscMatrix::identity(2);
-    let a = CscMatrix::from(&[[one, zero], [one, one], [zero, one]].repeat(3));
+    let a = CscMatrix::from(
+        &[
+            [one, zero],
+            [one, one],
+            [zero, one],
+            [one, zero],
+            [zero, one],
+            [one, one],
+        ]
+        .repeat(3),
+    );
 
     for threads in [1, 2] {
         let mut cones = CompositeCone::new(&kinds);
@@ -126,20 +140,18 @@ fn repeated_psd_requires_current_coefficients_and_scaling() {
             max_threads: threads as u32,
             ..Default::default()
         };
-        let new = || CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
-        let (mut actual, mut reference) = (new(), new());
-        for turn in 0..4 {
+        for turn in 0..3 {
             let mut changed = a.clone();
             if turn == 2 {
-                // In the second block, keep the f64 bucket and change a full-precision coefficient.
-                let pos = changed.rowval.iter().position(|&r| r == 3).unwrap();
+                // Keep the f64 hash bucket and change only a full-precision coefficient
+                // in the second 3×3 PSD block (rows 6..12).
+                let pos = changed.rowval.iter().position(|&r| r == 6).unwrap();
                 changed.nzval[pos] += tiny;
                 assert_eq!(changed.nzval[pos].to_f64(), one.to_f64());
             }
+            let mut actual = CondensedKKTSolver::new(&p, &changed, &kinds, &cones, &settings);
+            let mut reference = CondensedKKTSolver::new(&p, &changed, &kinds, &cones, &settings);
             for (solver, reuse) in [(&mut actual, true), (&mut reference, false)] {
-                if turn >= 2 {
-                    solver.update_A(&changed);
-                }
                 if !reuse {
                     solver.matching_psd = Some(Vec::new());
                 }
@@ -149,6 +161,7 @@ fn repeated_psd_requires_current_coefficients_and_scaling() {
                     };
                     psd.Ginv[(0, 0)] = if turn == 1 && i == 1 { one + tiny } else { one };
                     psd.Ginv[(1, 1)] = one;
+                    psd.Ginv[(2, 2)] = one;
                 }
                 assert!(solver.assemble());
             }
@@ -177,31 +190,6 @@ fn assembly_buffer_budget_bounds_extra_storage() {
     assert!(!parallel_assembly_allowed(true, budget as u128 + 1, budget));
     // Without a cone pool the allocation-free serial path is kept.
     assert!(!parallel_assembly_allowed(false, 1, 1));
-
-    // Several in-process owners must share one allowance, including their
-    // retained column publication indices. The third owner stays serial.
-    let kinds = vec![SupportedConeT::PSDTriangleConeT(2)];
-    let mut cones = CompositeCone::<f64>::new_local(&kinds);
-    cones.configure_threads(2).unwrap();
-    let a = CscMatrix::from(&[[1., 0.], [0., 1.], [1., 1.]]);
-    let p = CscMatrix::zeros((2, 2));
-    let settings = CoreSettings::<f64>::default();
-    let mut budget = 2 * (3 * std::mem::size_of::<f64>() + 2 * std::mem::size_of::<u32>());
-    let mut owners = Vec::new();
-    for owner in 0..3 {
-        let mut kernel =
-            CondensedKKTSolver::new_local_partition(&p, &a, &kinds, &cones, &settings, false);
-        assert!(!kernel.blocks.iter().any(|b| matches!(&b.scaling,
-            Scaling::Psd(p) if !p.schur_values.is_empty())));
-        kernel.prepare_shared_pool(&mut budget);
-        let reserved = kernel.blocks.iter().any(|b| {
-            matches!(&b.scaling,
-            Scaling::Psd(p) if !p.schur_values.is_empty())
-        });
-        assert_eq!(reserved, owner < 2);
-        owners.push(kernel);
-    }
-    assert_eq!(budget, 0);
 }
 
 fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
@@ -210,7 +198,7 @@ fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
     let mut pooled_cones = CompositeCone::new(&kinds);
     pooled_cones.configure_threads(4).unwrap();
     assert_eq!(pooled_cones.cone_threads(), 4);
-    let (mut p, mut a, mut s, mut z) = data(&serial_cones);
+    let (p, a, mut s, mut z) = data(&serial_cones);
     let m = a.m;
     let mut settings = CoreSettings::<T>::default();
     settings.max_threads = 1;
@@ -258,20 +246,12 @@ fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
     for (iteration, width) in [4, 1, 2, 8].into_iter().enumerate() {
         pooled_cones.configure_threads(width).unwrap();
         if iteration > 0 {
-            for (i, value) in a.nzval.iter_mut().enumerate() {
-                *value *= T::one() + num::<T>(i % 5 + 1) / num::<T>(128);
-            }
-            p.nzval[0] += T::one() / num::<T>(16);
             for value in &mut s {
                 *value *= T::one() + T::one() / num::<T>(16);
             }
             for value in &mut z {
                 *value *= T::one() + T::one() / num::<T>(32);
             }
-            serial.update_A(&a);
-            pooled.update_A(&a);
-            serial.update_P(&p);
-            pooled.update_P(&p);
         }
         let mu = T::one() / num::<T>(iteration + 1);
         assert!(serial_cones.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
@@ -301,7 +281,6 @@ fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
             pooled.reduced.kkt_matrix().nzval[..pooled.schur_nnz]
         );
         assert_eq!(serial.retained_rows, pooled.retained_rows);
-        assert_eq!(serial.retained_A.nzval, pooled.retained_A.nzval);
         assert!(!pooled.retained_rows.is_empty());
         for (a, b) in serial.blocks.iter().zip(&pooled.blocks) {
             if let (Scaling::Psd(a), Scaling::Psd(b)) = (&a.scaling, &b.scaling) {
@@ -342,7 +321,10 @@ fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
                 for block in &pooled.blocks {
                     if !matches!(
                         block.scaling,
-                        Scaling::Psd(_) | Scaling::Orthant { .. } | Scaling::SocElim { .. }
+                        Scaling::Psd(_)
+                            | Scaling::Orthant { .. }
+                            | Scaling::SocElim { .. }
+                            | Scaling::Psd2Elim { .. }
                     ) {
                         expected[block.rows.clone()].fill(T::zero());
                         assert!(yp[block.rows.clone()].iter().all(|x| *x == T::zero()));
@@ -705,7 +687,7 @@ fn dominant_sparse_psd<T: FloatT>() {
         }
         colptr.push(nzval.len());
     }
-    let mut a = CscMatrix::new(m, n, colptr, rowval, nzval);
+    let a = CscMatrix::new(m, n, colptr, rowval, nzval);
     let p = CscMatrix::identity(n);
     let settings = CoreSettings::<T> {
         max_threads: 1,
@@ -714,17 +696,8 @@ fn dominant_sparse_psd<T: FloatT>() {
     };
     let mut serial = CondensedKKTSolver::new(&p, &a, &kinds, &serial_cones, &settings);
     let mut pooled = CondensedKKTSolver::new(&p, &a, &kinds, &pooled_cones, &settings);
-    // Exercise the owner override explicitly.  The planner must still keep
-    // inner admission off for a one-worker pool and enable it only after the
-    // shared pool grows, preserving the existing single-level thresholds.
-    pooled.set_owner_inner_admission(true);
     for workers in [2, 4, 8, 1, 4] {
         pooled_cones.configure_threads(workers).unwrap();
-        for (i, v) in a.nzval.iter_mut().enumerate() {
-            *v *= T::one() + num::<T>(i % 3 + 1) / num::<T>(128);
-        }
-        serial.update_A(&a);
-        pooled.update_A(&a);
         assert!(serial.update(&serial_cones, &settings));
         assert!(pooled.update(&pooled_cones, &settings));
         assert_eq!(pooled.plan_threads, workers);
@@ -1145,7 +1118,7 @@ fn cached_orthant_division<T: FloatT>() {
             for v in &mut changed.nzval {
                 *v *= num::<T>(2);
             }
-            solver.update_A(&changed);
+            solver = CondensedKKTSolver::new(&p, &changed, &kinds, &cones, &settings);
         }
         for block in &mut solver.blocks {
             if let Scaling::Orthant { w, .. } = &mut block.scaling {
@@ -1358,7 +1331,7 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
     };
     let mut serial = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
     let mut pooled = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
-    pooled.prepare_shared_pool(&mut parallel_assembly_budget_bytes());
+    pooled.prepare_shared_pool();
     let storage: Vec<_> = pooled
         .blocks
         .iter()
@@ -1373,7 +1346,7 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
         .collect();
     let zeros = vec![T::zero(); known.len()];
     let mut rhs = zeros.clone();
-    serial.original_residual(&mut rhs, &zeros, &known);
+    serial.residual(&mut rhs, &zeros, &known, false);
     rhs.negate();
     let mut xs = vec![T::zero(); a.n];
     let mut zs = vec![T::zero(); a.m];
@@ -1428,7 +1401,7 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
         xp.extend(zp);
         let mut residual = zeros.clone();
         assert!(
-            pooled.original_residual(&mut residual, &rhs, &xp)
+            pooled.residual(&mut residual, &rhs, &xp, false)
                 <= num::<T>(65536) * T::epsilon() * (T::one() + rhs.norm_inf())
         );
         let current: Vec<_> = pooled
@@ -1444,12 +1417,11 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
     // Failed numerical update must not prevent replacing/removing the pool
     // and refactoring valid values on the next update.
     let pool = test_shared_pool(4);
-    let mut bad = p.clone();
-    bad.nzval[0] = T::nan();
-    pooled.update_P(&bad);
+    let saved = pooled.P.nzval[0];
+    pooled.P.nzval[0] = T::nan();
     assert!(!pooled.update_partition_with_pool(&cones, &settings, true, pool.clone()));
     assert_shared_pool(&pooled, &pool);
-    pooled.update_P(&p);
+    pooled.P.nzval[0] = saved;
     assert!(pooled.update_partition_with_pool(&cones, &settings, true, None));
     assert_shared_pool(&pooled, &None);
     assert_eq!(

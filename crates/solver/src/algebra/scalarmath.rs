@@ -48,27 +48,9 @@ pub(crate) fn upper_triangular_index_to_coord(linearidx: usize) -> (usize, usize
     (row, col)
 }
 
-// given a row and column position, return the index into the upper
-// triangular part of the matrix
-pub(crate) fn coord_to_upper_triangular_index(coord: (usize, usize)) -> usize {
-    if coord == (0, 0) {
-        return 0;
-    }
-
-    let (i, j) = coord;
-    if i <= j {
-        triangular_index(j - 1) + i + 1
-    } else {
-        triangular_index(i - 1) + j + 1
-    }
-}
-
-// isqrt : rust does not currently have a stable isqrt yet.   See issue
-// here: https://github.com/rust-lang/rust/issues/116226
-// For now, implement a simple truncation method, which works
-// for inputs < 2^53 or so (otherwise possibly off-by-one).
+#[inline]
 pub(crate) fn isqrt(v: usize) -> usize {
-    (v as f64).sqrt() as usize
+    v.isqrt()
 }
 
 #[test]
@@ -105,7 +87,6 @@ fn test_triangular_index_and_coord() {
         (3, 3),
     ];
     for (i, c) in core::iter::zip(idx, coord) {
-        assert_eq!(i, coord_to_upper_triangular_index(c));
         assert_eq!(upper_triangular_index_to_coord(i), c);
     }
 }

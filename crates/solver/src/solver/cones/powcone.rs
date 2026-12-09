@@ -381,29 +381,34 @@ where
         let phi = (z[0] / α).powf(two * α) * (z[1] / (T::one() - α)).powf(two - two * α);
         let ψ = phi - z[2] * z[2];
 
+        let inv_z0 = z[0].recip();
+        let inv_z1 = z[1].recip();
+        let inv_ψ = ψ.recip();
+        let phi_inv_ψ = phi * inv_ψ;
+        let one_m_α = T::one() - α;
+
         // use K.grad as a temporary workspace
         let gψ = &mut self.grad;
-        gψ[0] = two * α * phi / (z[0] * ψ);
-        gψ[1] = two * (T::one() - α) * phi / (z[1] * ψ);
-        gψ[2] = -two * z[2] / ψ;
+        gψ[0] = two * α * phi_inv_ψ * inv_z0;
+        gψ[1] = two * one_m_α * phi_inv_ψ * inv_z1;
+        gψ[2] = -two * z[2] * inv_ψ;
 
         // compute_Hessian(K,z,H).   Type is symmetric, so
         // only need to assign upper triangle.
-        H[(0, 0)] = gψ[0] * gψ[0] - two * α * (two * α - T::one()) * phi / (z[0] * z[0] * ψ)
-            + (T::one() - α) / (z[0] * z[0]);
-        H[(0, 1)] = gψ[0] * gψ[1] - four * α * (T::one() - α) * phi / (z[0] * z[1] * ψ);
+        H[(0, 0)] = gψ[0] * gψ[0] - two * α * (two * α - T::one()) * phi_inv_ψ * (inv_z0 * inv_z0)
+            + one_m_α * (inv_z0 * inv_z0);
+        H[(0, 1)] = gψ[0] * gψ[1] - four * α * one_m_α * phi_inv_ψ * (inv_z0 * inv_z1);
         H[(1, 1)] = gψ[1] * gψ[1]
-            - two * (T::one() - α) * (T::one() - two * α) * phi / (z[1] * z[1] * ψ)
-            + α / (z[1] * z[1]);
+            - two * one_m_α * (T::one() - two * α) * phi_inv_ψ * (inv_z1 * inv_z1)
+            + α * (inv_z1 * inv_z1);
         H[(0, 2)] = gψ[0] * gψ[2];
         H[(1, 2)] = gψ[1] * gψ[2];
-        H[(2, 2)] = gψ[2] * gψ[2] + two / ψ;
+        H[(2, 2)] = gψ[2] * gψ[2] + two * inv_ψ;
 
         // compute the gradient at z
-        let grad = &mut self.grad;
-        grad[0] = -two * α * phi / (z[0] * ψ) - (T::one() - α) / z[0];
-        grad[1] = -two * (T::one() - α) * phi / (z[1] * ψ) - α / z[1];
-        grad[2] = two * z[2] / ψ;
+        gψ[0] = -gψ[0] - one_m_α * inv_z0;
+        gψ[1] = -gψ[1] - α * inv_z1;
+        gψ[2] = -gψ[2];
     }
 }
 
@@ -425,7 +430,7 @@ where
 
         // obtain last element of g from the Newton-Raphson method
         let abs_s = s[2].abs();
-        if abs_s > T::epsilon() {
+        if abs_s > T::epsilon() * phi.sqrt() {
             g[2] = _newton_raphson_powcone(abs_s, phi, α);
             if s[2] < T::zero() {
                 g[2] = -g[2];
@@ -470,17 +475,17 @@ where
     T: FloatT,
 {
     let two: T = (2.).as_T();
-    let three: T = (3.).as_T();
+    let one_m_α = T::one() - α;
+    let ψ = (α * α + one_m_α * one_m_α).recip();
+    let s3_sq = s3 * s3;
 
-    // init point x0: since our dual barrier has an additional
-    // shift -2α*log(α) - 2(1-α)*log(1-α) > 0 in f(x),
-    // the previous selection is still feasible, i.e. f(x0) > 0
-
+    // init point x0: by Jensen's inequality on convex t -> ln(c + 1/t),
+    // f0(x0) >= 0 (exact root at α = 0.5, strictly 0 < x0 < x* otherwise).
     let x0 =
-        -s3.recip() + (s3 * two + T::sqrt((phi * phi) / (s3 * s3) + phi * three)) / (phi - s3 * s3);
+        -s3.recip() + (ψ * s3 + ((phi / s3_sq + ψ * ψ - T::one()) * phi).sqrt()) / (phi - s3_sq);
 
     // additional shift due to the choice of dual barrier
-    let t0 = -two * α * (α.logsafe()) - two * (T::one() - α) * (T::one() - α).logsafe();
+    let t0 = -two * α * (α.logsafe()) - two * one_m_α * one_m_α.logsafe();
 
     // function for f(x) = 0
     let f0 = {
@@ -514,17 +519,26 @@ where
 /// Shared binary64 test `exp(2a·ln u + 2(1−a)·ln v) − w2² > 0` for u, v > 0,
 /// where `u`, `v` carry relative errors `ru`, `rv`.
 fn pow_residual_sign(u: f64, v: f64, ru: f64, rv: f64, w2: f64, e2: f64, a: f64) -> Option<bool> {
+    if !(a >= 1e-100 && (1.0 - a) >= 1e-100) || !u.is_finite() || !v.is_finite() || !w2.is_finite()
+    {
+        return None;
+    }
     let eps = f64::EPSILON;
     let (lu, lv) = (u.ln(), v.ln());
     let x = 2.0 * a * lu + 2.0 * (1.0 - a) * lv;
     let g = x.exp();
+    if !g.is_finite() {
+        return None;
+    }
     let dx = 1.01 * (2.0 * a * ru + 2.0 * (1.0 - a) * rv)
         + 8.0
             * eps
             * ((2.0 * a * lu).abs() + (2.0 * (1.0 - a) * lv).abs() + lu.abs() + lv.abs() + 1.0);
-    let dg = 1.01 * g * dx.exp_m1() + 4.0 * eps * g;
-    let r = g - w2 * w2;
-    let bound = dg + 2.0 * w2.abs() * e2 + e2 * e2 + 4.0 * eps * w2 * w2;
+    let g_hi = g.max(f64::MIN_POSITIVE);
+    let dg = 1.01 * g_hi * dx.exp_m1() + 4.0 * eps * g_hi + 2.0 * f64::MIN_POSITIVE;
+    let w2_sq = w2 * w2;
+    let r = g - w2_sq;
+    let bound = dg + 2.0 * w2.abs() * e2 + e2 * e2 + 4.0 * eps * w2_sq + 2.0 * f64::MIN_POSITIVE;
     certain_sign(r, bound)
 }
 
@@ -545,6 +559,9 @@ pub(super) fn pow_dual_screen(w: &[f64], e: &[f64], a: f64) -> Option<bool> {
         (Some(true), Some(true)) => {}
         _ => return None,
     }
+    if !(a >= 1e-100 && (1.0 - a) >= 1e-100) {
+        return None;
+    }
     let eps = f64::EPSILON;
     pow_residual_sign(
         w[0] / a,
@@ -555,4 +572,63 @@ pub(super) fn pow_dual_screen(w: &[f64], e: &[f64], a: f64) -> Option<bool> {
         e[2],
         a,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_traits::FromPrimitive;
+    use sdpx_arithmetic::{Bits256, Scalar};
+
+    #[test]
+    fn powcone_gradient_primal_matches_dual_inverse_for_asymmetric_alpha() {
+        // For a barrier with Legendre dual f*(z), s = -∇f*(z) implies z = -∇f(s).
+        // Previously _newton_raphson_powcone hardcoded ψ = 2, failing for α != 0.5.
+        for α in [0.1_f64, 0.25, 0.5, 0.9] {
+            let mut cone = PowerCone::<f64>::new(α);
+            for z in [[1.5, 2.3, 0.8], [3.0, 0.4, -0.35], [1e-18, 1e-18, 0.4e-18]] {
+                assert!(cone.is_dual_feasible(&z));
+                cone.update_dual_grad_H(&z);
+                let g_dual = cone.grad;
+                let s = [-g_dual[0], -g_dual[1], -g_dual[2]];
+                assert!(cone.is_primal_feasible(&s));
+                let g_primal = cone.gradient_primal(&s);
+                for k in 0..3 {
+                    let err = (g_primal[k] + z[k]).abs();
+                    assert!(
+                        err <= 1e-11 * z[k].abs().max(1e-30),
+                        "α={α} z={z:?} k={k}: -g_primal={} != z={}",
+                        -g_primal[k],
+                        z[k]
+                    );
+                }
+            }
+        }
+        // High-precision Bits256 check at α = 0.1.
+        let α = Bits256::from_f64(0.1).unwrap();
+        let mut cone = PowerCone::<Bits256>::new(α);
+        let z = [
+            Bits256::from_f64(1.5).unwrap(),
+            Bits256::from_f64(2.3).unwrap(),
+            Bits256::from_f64(0.8).unwrap(),
+        ];
+        cone.update_dual_grad_H(&z);
+        let g_dual = cone.grad;
+        let s = [-g_dual[0], -g_dual[1], -g_dual[2]];
+        let g_primal = cone.gradient_primal(&s);
+        let tol = Bits256::from_f64(1e-70).unwrap();
+        for k in 0..3 {
+            assert!((g_primal[k] + z[k]).abs() <= tol * z[k].abs());
+        }
+    }
+
+    #[test]
+    fn pow_screen_rejects_subnormal_and_tiny_alpha_fallbacks() {
+        // Subnormal g with underflowed w2^2 must return None (never false Some(true)).
+        let g_sub = pow_residual_sign(1e-160, 1e-160, 1e-15, 1e-15, 1e-170, 1e-185, 0.5);
+        assert_eq!(g_sub, None);
+        // Underflowed α must return None.
+        assert_eq!(pow_primal_screen(&[1.0, 1.0, 0.5], &[1e-15; 3], 0.0), None);
+        assert_eq!(pow_dual_screen(&[1.0, 1.0, 0.5], &[1e-15; 3], 0.0), None);
+    }
 }

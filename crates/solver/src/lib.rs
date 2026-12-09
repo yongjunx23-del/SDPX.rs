@@ -8,6 +8,34 @@
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Lockstep zip for 2–4 iterators (replaces the external `itertools::izip!`).
+macro_rules! izip {
+    ($a:expr, $b:expr $(,)?) => {
+        ::core::iter::Iterator::zip(::core::iter::IntoIterator::into_iter($a), $b)
+    };
+    ($a:expr, $b:expr, $c:expr $(,)?) => {
+        ::core::iter::Iterator::map(
+            ::core::iter::Iterator::zip(
+                ::core::iter::Iterator::zip(::core::iter::IntoIterator::into_iter($a), $b),
+                $c,
+            ),
+            |((a, b), c)| (a, b, c),
+        )
+    };
+    ($a:expr, $b:expr, $c:expr, $d:expr $(,)?) => {
+        ::core::iter::Iterator::map(
+            ::core::iter::Iterator::zip(
+                ::core::iter::Iterator::zip(
+                    ::core::iter::Iterator::zip(::core::iter::IntoIterator::into_iter($a), $b),
+                    $c,
+                ),
+                $d,
+            ),
+            |(((a, b), c), d)| (a, b, c, d),
+        )
+    };
+}
+
 pub mod algebra;
 pub mod io;
 pub(crate) mod mpi;

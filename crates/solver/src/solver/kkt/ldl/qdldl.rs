@@ -32,16 +32,15 @@ where
 
         //make a logical factorization to determine memory allocations
 
-        let mut opts = QDLDLSettingsBuilder::default()
-            .logical(true) //allocate memory only on init
-            .Dsigns(Dsigns.to_vec())
-            .regularize_enable(settings.dynamic_regularization_enable)
-            .regularize_eps(settings.dynamic_regularization_eps)
-            .regularize_delta(settings.dynamic_regularization_delta)
-            .amd_dense_scale(1.5)
-            .build()
-            .unwrap();
-        opts.perm = perm;
+        let opts = QDLDLSettings {
+            logical: true, // allocate memory only on init
+            Dsigns: Some(Dsigns.to_vec()),
+            regularize_enable: settings.dynamic_regularization_enable,
+            regularize_eps: settings.dynamic_regularization_eps,
+            regularize_delta: settings.dynamic_regularization_delta,
+            amd_dense_scale: 1.5,
+            perm,
+        };
 
         let factors = QDLDLFactorisation::<T>::new(KKT, Some(opts)).unwrap();
 
@@ -56,7 +55,7 @@ where
     fn linear_solver_info(&self) -> LinearSolverInfo {
         LinearSolverInfo {
             name: "qdldl".to_string(),
-            threads: self.factors.threads(),
+            threads: 1,
             direct: true,
             nnzA: self.factors.nnzA(),
             nnzL: self.factors.nnzL(),
@@ -72,6 +71,10 @@ where
         //Update values that are stored within
         //the reordered copy held internally by QDLDL.
         self.factors.update_values(index, values);
+    }
+
+    fn update_from_kkt(&mut self, kkt: &CscMatrix<T>, index: &[usize]) {
+        self.factors.update_from_kkt(&kkt.nzval, index);
     }
 
     fn update_prefix(&mut self, values: &[T]) {
@@ -97,9 +100,5 @@ where
         //KKT matrix through custom update/scale/offset methods,
         //so we ignore the KKT matrix provided by the caller
         self.factors.refactor().is_ok() && self.factors.Dinv.is_finite()
-    }
-
-    fn set_pool(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
-        self.factors.set_pool(pool);
     }
 }

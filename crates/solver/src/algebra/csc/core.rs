@@ -4,7 +4,7 @@ use crate::algebra::utils::sortperm_by;
 use crate::algebra::{permute, MatrixTriangle, TriangularMatrixChecks};
 use crate::algebra::{Adjoint, MatrixShape, ShapedMatrix, SparseFormatError, Symmetric};
 use num_traits::Num;
-use std::iter::{repeat, zip};
+use std::iter::zip;
 
 #[cfg(feature = "serde")]
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -269,20 +269,6 @@ where
         self.nzval.resize(writeidx, T::zero());
 
         dropcount
-    }
-
-    /// Return matrix data in triplet format.
-    ///
-    pub(crate) fn findnz(&self) -> (Vec<usize>, Vec<usize>, Vec<T>) {
-        let I = self.rowval.clone();
-        let mut J = Vec::with_capacity(self.nnz());
-        let V = self.nzval.clone();
-
-        for c in 0..self.ncols() {
-            let times = self.colptr[c + 1] - self.colptr[c];
-            J.extend(repeat(c).take(times));
-        }
-        (I, J, V)
     }
 
     /// number of nonzeros

@@ -17,7 +17,6 @@ fn settings<T: FloatT>(form: &str) -> DefaultSettings<T> {
         kkt_form: form.into(),
         equilibrate_enable: true,
         presolve_enable: false,
-        chordal_decomposition_enable: false,
         input_sparse_dropzeros: false,
         tol_feas: tol,
         tol_gap_abs: tol,
@@ -337,9 +336,9 @@ fn dim2_signed_parities_ruiz_mpfr512() {
     parity_comparison::<sdpx_arithmetic::Bits512>();
 }
 
-fn structural_fallback<T: FloatT>(presolve: bool) {
-    let h = if presolve { 2 } else { 4 };
-    let offset = usize::from(presolve);
+fn actual_presolve_retains_factors<T: FloatT>() {
+    let h = 2;
+    let offset = 1;
     let m = offset + h * (h + 1) / 2;
     let mut basis = vec![T::zero(); h * h];
     for i in 0..h {
@@ -359,34 +358,18 @@ fn structural_fallback<T: FloatT>(presolve: bool) {
     let p = CscMatrix::identity(h);
     let q = vec![num::<T>(-2.); h];
     let mut b = vec![T::zero(); m];
-    if presolve {
-        b[0] = num(sdpx_solver::get_infinity());
-    }
+    b[0] = num(sdpx_solver::get_infinity());
     for j in 0..h {
         b[offset + j * (j + 1) / 2 + j] = T::one();
     }
-    let mut cones = Vec::new();
-    if presolve {
-        cones.push(NonnegativeConeT(1));
-    }
-    cones.push(PSDTriangleConeT(h));
+    let cones = vec![NonnegativeConeT(1), PSDTriangleConeT(h)];
     let mut settings = settings::<T>("condensed");
-    settings.presolve_enable = presolve;
-    settings.chordal_decomposition_enable = !presolve;
-    settings.chordal_decomposition_merge_method = "none".into();
+    settings.presolve_enable = true;
     let mut generic = DefaultSolver::new(&p, &q, &original, &b, &cones, settings.clone()).unwrap();
     let mut sampled =
         DefaultSolver::new_sampled(&p, &q, &linear, &b, &cones, vec![block], settings).unwrap();
     // Presolve must actually change the matrix while keeping the factors.
-    // Chordal lowering would change the factors' operator, so sampled input
-    // skips it (5b9980e) and keeps the sampled solver; the generic solve of
-    // the same fixture does decompose.
-    if presolve {
-        assert_eq!(sampled.data.m, m - 1);
-    } else {
-        assert_eq!((sampled.data.m, sampled.data.n), (m, h));
-        assert!(generic.data.m != m || generic.data.n != h);
-    }
+    assert_eq!(sampled.data.m, m - 1);
     assert_eq!(sampled.info.linsolver.name, "condensed_sampled_qdldl");
     generic.solve();
     sampled.solve();
@@ -403,17 +386,9 @@ fn structural_fallback<T: FloatT>(presolve: bool) {
 
 #[test]
 fn actual_presolve_retains_factors_f64() {
-    structural_fallback::<f64>(true);
+    actual_presolve_retains_factors::<f64>();
 }
 #[test]
 fn actual_presolve_retains_factors_mpfr256() {
-    structural_fallback::<sdpx_arithmetic::Bits256>(true);
-}
-#[test]
-fn actual_chordal_keeps_factors_f64() {
-    structural_fallback::<f64>(false);
-}
-#[test]
-fn actual_chordal_keeps_factors_mpfr256() {
-    structural_fallback::<sdpx_arithmetic::Bits256>(false);
+    actual_presolve_retains_factors::<sdpx_arithmetic::Bits256>();
 }

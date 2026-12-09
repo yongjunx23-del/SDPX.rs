@@ -106,10 +106,19 @@ pub fn make_cone<T: FloatT>(cone: &SupportedConeT<T>) -> SupportedCone<T> {
         SupportedConeT::NonnegativeConeT(dim) => NonnegativeCone::<T>::new(*dim).into(),
         SupportedConeT::ZeroConeT(dim) => ZeroCone::<T>::new(*dim).into(),
         SupportedConeT::SecondOrderConeT(dim) => SecondOrderCone::<T>::new(*dim).into(),
+        #[cfg(feature = "extra-cones")]
         SupportedConeT::ExponentialConeT() => ExponentialCone::<T>::new().into(),
+        #[cfg(feature = "extra-cones")]
         SupportedConeT::PowerConeT(α) => PowerCone::<T>::new(*α).into(),
+        #[cfg(feature = "extra-cones")]
         SupportedConeT::GenPowerConeT(α, dim2) => {
             GenPowerCone::<T>::new((*α).clone(), *dim2).into()
+        }
+        #[cfg(not(feature = "extra-cones"))]
+        SupportedConeT::ExponentialConeT()
+        | SupportedConeT::PowerConeT(_)
+        | SupportedConeT::GenPowerConeT(_, _) => {
+            panic!("exponential/power cones require the extra-cones feature")
         }
         SupportedConeT::PSDTriangleConeT(dim) => PSDTriangleCone::<T>::new(*dim).into(),
         SupportedConeT::OpRelEntropyConeT(dim) => OpRelEntropyCone::<T>::new(*dim).into(),
@@ -199,8 +208,11 @@ where
     ZeroCone(ZeroCone<T>),
     NonnegativeCone(NonnegativeCone<T>),
     SecondOrderCone(SecondOrderCone<T>),
+    #[cfg(feature = "extra-cones")]
     ExponentialCone(ExponentialCone<T>),
+    #[cfg(feature = "extra-cones")]
     PowerCone(PowerCone<T>),
+    #[cfg(feature = "extra-cones")]
     GenPowerCone(GenPowerCone<T>),
     PSDTriangleCone(PSDTriangleCone<T>),
     OpRelEntropyCone(OpRelEntropyCone<T>),
@@ -215,6 +227,23 @@ impl<T: FloatT> SupportedCone<T> {
             self,
             SupportedCone::OpRelEntropyCone(_) | SupportedCone::OpRelEntropyLimitCone(_)
         )
+    }
+
+    /// Two-block diagonal structure `[b0, b1]` of the KKT Hessian `D` in eigen
+    /// coordinates when the off-diagonal rectangle is structurally zero.
+    pub(crate) fn hs_subblocks(&self) -> Option<[usize; 2]> {
+        match self {
+            SupportedCone::OpRelEntropyCone(c) => {
+                let m = triangular_number(c.n);
+                (m > 0).then_some([m, 2 * m])
+            }
+            SupportedCone::OpRelEntropyLimitCone(c) => {
+                let tn = triangular_number(c.n);
+                let ny = c.numel().saturating_sub(tn);
+                (tn > 0 && ny > 0).then_some([tn, ny])
+            }
+            _ => None,
+        }
     }
 }
 
@@ -272,9 +301,12 @@ impl<T: FloatT> SupportedConeAsTag for SupportedCone<T> {
             SupportedCone::NonnegativeCone(_) => SupportedConeTag::NonnegativeCone,
             SupportedCone::ZeroCone(_) => SupportedConeTag::ZeroCone,
             SupportedCone::SecondOrderCone(_) => SupportedConeTag::SecondOrderCone,
+            #[cfg(feature = "extra-cones")]
             SupportedCone::ExponentialCone(_) => SupportedConeTag::ExponentialCone,
+            #[cfg(feature = "extra-cones")]
             SupportedCone::PowerCone(_) => SupportedConeTag::PowerCone,
             SupportedCone::PSDTriangleCone(_) => SupportedConeTag::PSDTriangleCone,
+            #[cfg(feature = "extra-cones")]
             SupportedCone::GenPowerCone(_) => SupportedConeTag::GenPowerCone,
             SupportedCone::OpRelEntropyCone(_) => SupportedConeTag::OpRelEntropyCone,
             SupportedCone::OpRelEntropyLimitCone(_) => SupportedConeTag::OpRelEntropyLimitCone,
@@ -299,67 +331,11 @@ impl SupportedConeTag {
     }
 }
 
-// ----------------------------------------------
-// Iterator for the range of indices of the cone
-
-// type names are not satisfactory.   Try to combine
-//with the internal cone generators.
-
-pub(crate) struct RangeSupportedConesIterator<'a, T> {
-    cones: &'a [SupportedConeT<T>],
-    index: usize,
-    start: usize,
-}
-
-impl<T> Iterator for RangeSupportedConesIterator<'_, T> {
-    type Item = std::ops::Range<usize>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.index < self.cones.len() {
-            let cone = &self.cones[self.index];
-            let stop = self.start + cone.nvars();
-            let range = self.start..stop;
-            self.index += 1;
-            self.start = stop;
-            Some(range)
-        } else {
-            None
-        }
-    }
-}
-pub(crate) trait ConeRanges<'a, T> {
-    fn rng_cones_iter(&'a self) -> RangeSupportedConesIterator<'a, T>;
-}
-
-impl<'a, T> ConeRanges<'a, T> for [SupportedConeT<T>] {
-    fn rng_cones_iter(&'a self) -> RangeSupportedConesIterator<'a, T> {
-        RangeSupportedConesIterator::<'a, T> {
-            cones: self,
-            index: 0,
-            start: 0,
-        }
-    }
-}
-
-#[test]
-fn test_cone_ranges() {
-    let cones = [
-        SupportedConeT::NonnegativeConeT::<f64>(3),
-        SupportedConeT::NonnegativeConeT::<f64>(0),
-        SupportedConeT::SecondOrderConeT::<f64>(4),
-    ];
-
-    let rngs: Vec<std::ops::Range<usize>> = vec![0..3, 3..3, 3..7];
-
-    for (rng, conerng) in std::iter::zip(rngs.iter(), cones.rng_cones_iter()) {
-        assert_eq!(*rng, conerng);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "extra-cones")]
     #[test]
     fn test_new_collapsed_no_changes() {
         let cones = vec![
@@ -441,6 +417,7 @@ mod tests {
         assert_eq!(result, expected);
     }
 
+    #[cfg(feature = "extra-cones")]
     #[test]
     fn test_new_collapsed_mixed() {
         let cones = vec![

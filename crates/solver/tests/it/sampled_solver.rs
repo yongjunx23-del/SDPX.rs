@@ -64,12 +64,7 @@ fn compare<T: FloatT>() {
     for (r, s) in residual.iter().zip(&sampled.solution.s) {
         assert!((*r + *s).abs() <= bound);
     }
-    // Updating affine terms retains factors. Arbitrary A updates cannot leave
-    // a stale operator behind; preparing a fresh factor input is explicit.
-    assert!(matches!(
-        sampled.update_A(&a),
-        Err(DataUpdateError::SampledMatrixUpdate)
-    ));
+    // Updating affine terms retains factors.
     let twice_b: Vec<_> = b.iter().map(|v| number::<T>(2.) * *v).collect();
     sampled.update_b(&twice_b).unwrap();
     sampled.update_q(&q).unwrap();
@@ -78,17 +73,6 @@ fn compare<T: FloatT>() {
     for x in &sampled.solution.x {
         assert!((*x - number::<T>(2.) * expected).abs() <= number::<T>(4.) * bound);
     }
-    // Empty matrix updates preserve the standard batched q/b update API.
-    sampled.update_data(&[], &q, &[], &b).unwrap();
-    let saved_q = sampled.data.q.clone();
-    let saved_b = sampled.data.b.clone();
-    let replacement_q = vec![number::<T>(3.); 2];
-    assert!(matches!(
-        sampled.update_data(&[], &replacement_q, &a, &twice_b),
-        Err(DataUpdateError::SampledMatrixUpdate)
-    ));
-    assert_eq!(sampled.data.q, saved_q);
-    assert_eq!(sampled.data.b, saved_b);
 }
 
 #[test]
@@ -131,10 +115,6 @@ fn sampled_singleton_retains_factors() {
     .unwrap();
     assert!(solver.info.linsolver.name.contains("sampled"));
     assert!(matches!(solver.data.cones[0], PSDTriangleConeT(1)));
-    assert!(matches!(
-        solver.update_A(&CscMatrix::identity(1)),
-        Err(DataUpdateError::SampledMatrixUpdate)
-    ));
     solver.solve();
     assert_eq!(solver.solution.status, SolverStatus::Solved);
     assert!((solver.solution.x[0] - 1.).abs() < 1e-7);
@@ -253,10 +233,11 @@ fn sampled_presolve_512() {
 }
 
 #[test]
-fn jump_uses_current_objective_and_requires_complete_coverage() {
-    // min q*x, x >= 1. Dual feasibility is exactly q >= 0.
-    let p = CscMatrix::zeros((1, 1));
-    let a = CscMatrix::zeros((1, 1));
+fn sampled_update_q_syncs_dual_jump() {
+    // Regression: DefaultSolver::update_q must also update data.jump.0 so
+    // find_dual_feasible certifies the updated q rather than the stale q.
+    let p = CscMatrix::<f64>::zeros((1, 1));
+    let linear = CscMatrix::<f64>::zeros((1, 1));
     let block = SampledBlock {
         row_start: 0,
         column_start: 0,
@@ -268,56 +249,27 @@ fn jump_uses_current_objective_and_requires_complete_coverage() {
     };
     let mut settings = DefaultSettings::<f64>::default();
     settings.verbose = false;
-    settings.find_dual_feasible = true;
     settings.presolve_enable = false;
-    settings.max_threads = 1;
-    settings.tol_feas = 1e-8;
-    settings.tol_gap_abs = 1e-12;
-    settings.tol_gap_rel = 1e-12;
-    for (initial, q) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
-        let mut s = DefaultSolver::new_sampled(
-            &p,
-            &[initial],
-            &a,
-            &[-1.0],
-            &[PSDTriangleConeT(1)],
-            vec![block.clone()],
-            settings.clone(),
-        )
-        .unwrap();
-        if q != initial {
-            if initial < 0. {
-                s.update_q(&vec![q]).unwrap();
-            } else {
-                s.update_q(&(vec![0usize], vec![q])).unwrap();
-            }
-        }
-        s.solve();
-        assert_eq!(
-            s.solution.status,
-            if q > 0. {
-                SolverStatus::DualFeasible
-            } else {
-                SolverStatus::DualInfeasible
-            }
-        );
-    }
-    // min x1 - x2, x1 >= 1 (sampled), x2 >= 1 (ordinary). No dual feasible point exists.
-    let a = CscMatrix::new(2, 2, vec![0, 0, 1], vec![1], vec![-1.0]);
-    for enabled in [false, true] {
-        let mut opts = settings.clone();
-        opts.find_dual_feasible = enabled;
-        let mut s = DefaultSolver::new_sampled(
-            &CscMatrix::zeros((2, 2)),
-            &[1.0, -1.0],
-            &a,
-            &[-1.0, -1.0],
-            &[PSDTriangleConeT(1), NonnegativeConeT(1)],
-            vec![block.clone()],
-            opts,
-        )
-        .unwrap();
-        s.solve();
-        assert_eq!(s.solution.status, SolverStatus::DualInfeasible);
-    }
+    settings.find_dual_feasible = true;
+    settings.kkt_form = "condensed".into();
+    let mut solver = DefaultSolver::new_sampled(
+        &p,
+        &[1.0],
+        &linear,
+        &[-1.0],
+        &[PSDTriangleConeT(1)],
+        vec![block],
+        settings,
+    )
+    .unwrap();
+    // Update q to -1.0 (dual feasible requires -z = -1 => z = 1 >= 0; wait:
+    // A^T z + q = 0 with A = [-1] => -z + q = 0 => z = q. So q = 1 -> z = 1 >= 0
+    // is dual feasible, while q = -1 -> z = -1 < 0 is NOT dual feasible!).
+    solver.update_q(&[-1.0_f64][..]).unwrap();
+    solver.solve();
+    assert_ne!(
+        solver.solution.status,
+        SolverStatus::DualFeasible,
+        "stale jump q=1 must not falsely certify q=-1 as dual feasible"
+    );
 }

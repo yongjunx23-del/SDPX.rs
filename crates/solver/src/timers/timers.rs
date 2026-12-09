@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
-/// Wall clock of one solver: construction time plus the current solve. Phase
-/// timings (wall and CPU) are recorded by [`timeit!`] in [`crate::receipt`].
+/// Wall clock of one solver: construction time plus the current solve.
 #[derive(Debug, Default, Clone)]
 pub struct Timers {
     setup: Duration,
@@ -47,14 +46,14 @@ impl Timers {
     }
 }
 
-/// Run a block as a named receipt phase (wall and calling-thread CPU time).
+/// Run a timed solver phase block (prints under `SDPX_PROFILE`).
 macro_rules! timeit {
     ($key:literal; $($tt:tt)+) => {
-        let __cpu = $crate::receipt::cpu_start();
+        let __t = $crate::receipt::start();
         $(
             $tt
         )+
-        $crate::receipt::cpu_finish(concat!("cpu.", $key), concat!("wall.", $key), __cpu);
+        $crate::receipt::finish($key, __t);
     }
 }
 pub(crate) use timeit;

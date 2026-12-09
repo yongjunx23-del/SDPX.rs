@@ -374,11 +374,29 @@ impl SparseParallel {
     ) {
         if let Some(pool) = &self.pool {
             if self.row_lanes.len() > 1 {
-                y.scale(beta);
+                if beta.is_zero() {
+                    y.fill(T::zero());
+                } else if beta == -T::one() {
+                    y.negate();
+                } else if beta != T::one() {
+                    y.scale(beta);
+                }
+                let one = alpha == T::one();
+                let minus_one = alpha == -T::one();
                 pool.install(|| {
-                    split_outputs(y, &self.row_lanes, &|row, out| {
-                        self.symmetric_row(a, row, |col, v| *out += alpha * v * x[col]);
-                    })
+                    if one {
+                        split_outputs(y, &self.row_lanes, &|row, out| {
+                            self.symmetric_row(a, row, |col, v| *out += v * x[col]);
+                        });
+                    } else if minus_one {
+                        split_outputs(y, &self.row_lanes, &|row, out| {
+                            self.symmetric_row(a, row, |col, v| *out += (-v) * x[col]);
+                        });
+                    } else {
+                        split_outputs(y, &self.row_lanes, &|row, out| {
+                            self.symmetric_row(a, row, |col, v| *out += alpha * v * x[col]);
+                        });
+                    }
                 });
                 return;
             }
@@ -401,15 +419,43 @@ impl SparseParallel {
         let [y0, y1] = y;
         if let Some(pool) = &self.pool {
             if self.row_lanes.len() > 1 {
-                y0.scale(beta);
-                y1.scale(beta);
+                if beta.is_zero() {
+                    y0.fill(T::zero());
+                    y1.fill(T::zero());
+                } else if beta == -T::one() {
+                    y0.negate();
+                    y1.negate();
+                } else if beta != T::one() {
+                    y0.scale(beta);
+                    y1.scale(beta);
+                }
+                let one = alpha == T::one();
+                let minus_one = alpha == -T::one();
                 pool.install(|| {
-                    split_output_pair(y0, y1, &self.row_lanes, &|row, o0, o1| {
-                        self.symmetric_row(a, row, |col, v| {
-                            *o0 += alpha * v * x[0][col];
-                            *o1 += alpha * v * x[1][col];
+                    if one {
+                        split_output_pair(y0, y1, &self.row_lanes, &|row, o0, o1| {
+                            self.symmetric_row(a, row, |col, v| {
+                                *o0 += v * x[0][col];
+                                *o1 += v * x[1][col];
+                            });
                         });
-                    })
+                    } else if minus_one {
+                        split_output_pair(y0, y1, &self.row_lanes, &|row, o0, o1| {
+                            self.symmetric_row(a, row, |col, v| {
+                                let nv = -v;
+                                *o0 += nv * x[0][col];
+                                *o1 += nv * x[1][col];
+                            });
+                        });
+                    } else {
+                        split_output_pair(y0, y1, &self.row_lanes, &|row, o0, o1| {
+                            self.symmetric_row(a, row, |col, v| {
+                                let av = alpha * v;
+                                *o0 += av * x[0][col];
+                                *o1 += av * x[1][col];
+                            });
+                        });
+                    }
                 });
                 return;
             }
@@ -426,54 +472,9 @@ impl SparseParallel {
         rx: &mut [T],
         rz: &mut [T],
     ) {
-        self.residual_products_impl(a, x, z, rx, rz, crate::mpi::World::get());
-    }
-
-    /// Evaluate both ordinary residual products using only this plan's local
-    /// worker pool.  Owned rank-local solvers must use this route: consulting
-    /// the implicit MPI world from a worker would shard an already-local block
-    /// a second time and can also introduce a collective into the owner pool.
-    pub(crate) fn residual_products_local<T: FloatT>(
-        &self,
-        a: &CscMatrix<T>,
-        x: &[T],
-        z: &[T],
-        rx: &mut [T],
-        rz: &mut [T],
-    ) {
-        self.residual_products_impl(a, x, z, rx, rz, None);
-    }
-
-    fn residual_products_impl<T: FloatT>(
-        &self,
-        a: &CscMatrix<T>,
-        x: &[T],
-        z: &[T],
-        rx: &mut [T],
-        rz: &mut [T],
-        world: Option<crate::mpi::World>,
-    ) {
-        if let Some(world) = world {
-            self.product_sharded(
-                a,
-                true,
-                rx,
-                z,
-                -T::one(),
-                T::zero(),
-                world,
-                crate::mpi::SITE_RX,
-            );
-            self.product_sharded(
-                a,
-                false,
-                rz,
-                x,
-                T::one(),
-                T::one(),
-                world,
-                crate::mpi::SITE_RZ,
-            );
+        if let Some(world) = crate::mpi::World::get() {
+            self.product_sharded(a, true, rx, z, -T::one(), T::zero(), world);
+            self.product_sharded(a, false, rz, x, T::one(), T::one(), world);
             return;
         }
         // Pooled and serial products share the CSC gemv arithmetic, so every
@@ -575,7 +576,6 @@ impl SparseParallel {
         alpha: T,
         beta: T,
         world: crate::mpi::World,
-        site: usize,
     ) {
         let count = if transpose { a.n } else { a.m };
         let rank_lanes = partitions(
@@ -592,33 +592,28 @@ impl SparseParallel {
             .collect();
         let (o0, len) = gather_ranges[world.rank()];
         let timer = crate::receipt::start();
-        // The local segment inherits y's current values so `beta` applies to
-        // the same base as the serial product.
-        let mut local = y[o0..o0 + len].to_vec();
+        // Compute directly into this rank's slice of `y` so `beta` applies in
+        // place without allocating a temporary `local` vector or zeroing `y`.
         let ptr = if transpose { &a.colptr } else { &self.rowptr };
         let compute =
             |output: usize, value: &mut T| self.output(a, transpose, output, value, x, alpha, beta);
-        // Two-level parallelism: the rank's output span also splits across
-        // the thread pool; every output keeps its original order either way.
         let workers = self.pool.as_ref().map_or(1, |p| p.current_num_threads());
         if workers > 1 && len > 0 {
             let lanes = partitions(&ptr[o0..o0 + len + 1], workers.min(len));
             if let Some(pool) = &self.pool {
                 let base = o0;
+                let seg = &mut y[o0..o0 + len];
                 pool.install(|| {
-                    split_outputs(&mut local, &lanes, &|offset, value| {
-                        compute(base + offset, value)
-                    })
+                    split_outputs(seg, &lanes, &|offset, value| compute(base + offset, value))
                 });
             }
         } else {
-            for (i, value) in local.iter_mut().enumerate() {
+            for (i, value) in y[o0..o0 + len].iter_mut().enumerate() {
                 compute(o0 + i, value);
             }
         }
         crate::receipt::finish("sharded.compute", timer);
-        y.fill(T::zero());
-        world.gather_slice(site, &local, &gather_ranges, y);
+        world.gather_subslice(y, o0..o0 + len, &gather_ranges);
     }
 
     /// Rows of `a` holding entries, for [`Self::forward_sharded_active`].
@@ -640,7 +635,6 @@ impl SparseParallel {
         alpha: T,
         beta: T,
         world: crate::mpi::World,
-        site: usize,
         active: &[usize],
     ) {
         // Deal rows round-robin before the contiguous split: exact-dot cost
@@ -688,12 +682,16 @@ impl SparseParallel {
         }
         crate::receipt::finish("sharded.active_compute", timer);
         let timer = crate::receipt::start();
-        for value in y.iter_mut() {
-            scale_output(value, beta);
+        if beta == T::zero() {
+            y.fill(T::zero());
+        } else if beta != T::one() {
+            for value in y.iter_mut() {
+                scale_output(value, beta);
+            }
         }
         crate::receipt::finish("sharded.scale_rest", timer);
         let mut all = vec![T::zero(); count];
-        world.gather_slice(site, &local, &ranges, &mut all);
+        world.gather_slice(&local, &ranges, &mut all);
         for (&r, v) in active.iter().zip(all) {
             y[r] = v;
         }
@@ -729,6 +727,12 @@ impl SparseParallel {
         if lanes.len() <= 1 && !long {
             if transpose {
                 a.t().gemv(y, x, alpha, beta);
+            } else if T::precision_bits() > 64 && a.nnz() >= 4 * a.m {
+                // Reuse prebuilt `self.entries` instead of rebuilding a fresh
+                // CSR transpose inside `_csc_axpby_N` on every call.
+                for (r, yr) in y.iter_mut().enumerate() {
+                    self.output(a, false, r, yr, x, alpha, beta);
+                }
             } else {
                 a.gemv(y, x, alpha, beta);
             }
@@ -760,15 +764,17 @@ impl SparseParallel {
         if long {
             self.forward_long(a, y, x, alpha, beta);
         }
-        let mut values: Vec<T> = self.active.iter().map(|&r| y[r]).collect();
-        split_outputs(&mut values, &self.active_lanes, &|k, value| {
-            let row = self.active[k];
-            if !(long && self.is_long(row)) {
-                self.output(a, false, row, value, x, alpha, beta)
+        if !(long && self.active.len() == self.long_rows.len()) {
+            let mut values: Vec<T> = self.active.iter().map(|&r| y[r]).collect();
+            split_outputs(&mut values, &self.active_lanes, &|k, value| {
+                let row = self.active[k];
+                if !(long && self.is_long(row)) {
+                    self.output(a, false, row, value, x, alpha, beta)
+                }
+            });
+            for (&r, value) in self.active.iter().zip(values) {
+                y[r] = value;
             }
-        });
-        for (&r, value) in self.active.iter().zip(values) {
-            y[r] = value;
         }
         let exact = T::precision_bits() > 64 && a.nnz() >= 4 * a.m;
         if !exact || alpha == T::zero() {

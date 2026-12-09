@@ -2,7 +2,7 @@
 
 use crate::algebra::*;
 
-impl<T> MultiplySYRK<T> for Matrix<T>
+impl<T> Matrix<T>
 where
     T: FloatT,
 {
@@ -10,7 +10,7 @@ where
     // The matrix input A can itself be
     // an Adjoint matrix, in which case the
     // result amounts to C = αA'*A + βC
-    fn syrk<MATA>(&mut self, A: &MATA, α: T, β: T, uplo: MatrixTriangle)
+    pub(crate) fn syrk<MATA>(&mut self, A: &MATA, α: T, β: T, uplo: MatrixTriangle)
     where
         MATA: DenseMatrix<T>,
     {
@@ -70,5 +70,4 @@ macro_rules! generate_test_syrk {
     };
 }
 
-generate_test_syrk!(f32, test_syrk_f32);
 generate_test_syrk!(f64, test_syrk_f64);

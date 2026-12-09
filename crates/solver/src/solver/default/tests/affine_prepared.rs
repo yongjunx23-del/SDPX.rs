@@ -2,7 +2,7 @@ use super::*;
 use crate::solver::SupportedConeT::*;
 use crate::solver::{
     cones::*,
-    core::{traits::Variables, ScalingStrategy, StepDirection},
+    core::{ScalingStrategy, StepDirection},
 };
 
 fn equal<T: FloatT>(a: &[T], b: &[T]) {
@@ -27,7 +27,10 @@ fn fixture<T: FloatT>(
         PSDTriangleConeT(16),
     ];
     if asymmetric {
+        #[cfg(feature = "extra-cones")]
         kinds.insert(3, ExponentialConeT());
+        #[cfg(not(feature = "extra-cones"))]
+        kinds.insert(3, OpRelEntropyConeT(1));
     }
     let mut cones = CompositeCone::new(&kinds);
     cones.configure_threads(threads).unwrap();
@@ -96,13 +99,12 @@ fn check<T: FloatT>() {
             let (mut prep, _, mut dp) = fixture::<T>(threads, false);
             let saved_z = dr.z.clone();
             let saved_s = dr.s.clone();
-            let a = raw.step_length(&dr.z, &dr.s, &v.z, &v.s, settings.core(), cap);
-            let again = raw.step_length(&dr.z, &dr.s, &v.z, &v.s, settings.core(), cap);
+            let a = raw.step_length(&dr.z, &dr.s, &v.z, &v.s, &settings, cap);
+            let again = raw.step_length(&dr.z, &dr.s, &v.z, &v.s, &settings, cap);
             equal(&[a.0, a.1], &[again.0, again.1]);
             equal(&dr.z, &saved_z);
             equal(&dr.s, &saved_s);
-            let b =
-                prep.prepare_affine_bounds(&mut dp.z, &mut dp.s, &v.z, &v.s, settings.core(), cap);
+            let b = prep.prepare_affine_bounds(&mut dp.z, &mut dp.s, &v.z, &v.s, &settings, cap);
             close(&[a.0, a.1], &[b.0, b.1]);
             let mut sr = vec![T::zero(); v.s.len()];
             let mut sp = sr.clone();
@@ -129,8 +131,8 @@ fn check<T: FloatT>() {
         }
         ds[..6].fill(T::zero());
         let cap = T::from_usize(1 << 20).unwrap();
-        let a = raw.step_length(&d.z, &ds, &v.z, &v.s, settings.core(), cap);
-        let b = raw.kkt_step_length(&d.z, &ds, &v.z, &v.s, settings.core(), cap);
+        let a = raw.step_length(&d.z, &ds, &v.z, &v.s, &settings, cap);
+        let b = raw.kkt_step_length(&d.z, &ds, &v.z, &v.s, &settings, cap);
         assert!(a.0 < cap && a.1 < cap);
         close(&[a.0, a.1], &[b.0, b.1]);
         let (mut raw, v, mut dr) = fixture::<T>(threads, true);
@@ -172,54 +174,4 @@ fn consuming_affine_mpfr256() {
 #[test]
 fn consuming_affine_mpfr512() {
     check::<sdpx_arithmetic::Bits512>();
-}
-
-fn curve_preserves<T: FloatT>() {
-    let (cones, point, affine) = fixture::<T>(1, false);
-    let mut cones = cones;
-    let mut combined = affine.new_like();
-    combined.copy_from(&affine);
-    combined.s.scale((0.2).as_T());
-    combined.z.scale((0.3).as_T());
-    let saved_s = affine.s.clone();
-    let saved_z = affine.z.clone();
-    let mut direction = affine.new_like();
-    let t: T = (0.25).as_T();
-    direction.interpolate(&affine, &combined, t);
-    let mut trial = point.new_like();
-    trial.copy_from(&point);
-    trial.add_step(&direction, t);
-    for ((got, base), (a, b)) in trial
-        .s
-        .iter()
-        .zip(&point.s)
-        .zip(affine.s.iter().zip(&combined.s))
-    {
-        let expected = *base + t * *a + t * t * (*b - *a);
-        assert!(
-            (*got - expected).abs() <= T::epsilon() * (64.).as_T() * (T::one() + expected.abs())
-        );
-    }
-    equal(&saved_s, &affine.s);
-    equal(&saved_z, &affine.z);
-    let settings = DefaultSettings::<T>::default();
-    let bound = point.calc_step_length(&direction, &mut cones, &settings, StepDirection::Combined);
-    trial.copy_from(&point);
-    trial.add_step(&direction, bound);
-    assert!(cones.margins(&mut trial.s, PrimalOrDualCone::PrimalCone).0 >= T::zero());
-    assert!(cones.margins(&mut trial.z, PrimalOrDualCone::DualCone).0 >= T::zero());
-    assert!(trial.τ > T::zero() && trial.κ > T::zero());
-}
-
-#[test]
-fn curve_f64() {
-    curve_preserves::<f64>();
-}
-#[test]
-fn curve_256() {
-    curve_preserves::<sdpx_arithmetic::Bits256>();
-}
-#[test]
-fn curve_512() {
-    curve_preserves::<sdpx_arithmetic::Bits512>();
 }

@@ -57,7 +57,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
     panel: &mut Matrix<T>,
     mut cache_q: Option<&mut ResidueCache>,
 ) {
-    let kernel = T::residue_blas_applies(b.basis_rows, b.basis_rows, b.basis_cols);
+    let kernel = T::residue_product_applies(b.basis_rows, b.basis_rows, b.basis_cols);
     if s_range.len() == 1 && chunks > 1 && !kernel {
         // A lone `s` level owns a contiguous svec row band; split it into
         // `j` bands so a pool wider than the block count still fills. Each
@@ -79,7 +79,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
         );
         return;
     }
-    if chunks <= 1 || s_range.len() < 2 || kernel {
+    if chunks <= 1 || s_range.len() < 2 {
         let s_offset = triangular_number(s_range.start * b.basis_rows);
         for s in s_range {
             for r in 0..=s {
@@ -103,13 +103,58 @@ pub(super) fn forward_split_chunks<T: FloatT>(
     }
     let h = b.basis_rows;
     let kmax = b.basis_cols;
+    // When RNS-BLAS applies (`kernel == true`) and `dim > 1`, warm `cache_q` on
+    // pair `(0, 0)` once before fanning out across `s`-bands so parallel workers
+    // share the `Arc`-backed `ResidueCache` without redundant basis encoding.
+    let mut s_range = s_range;
+    let mut out = out;
+    if kernel && s_range.start == 0 {
+        forward_pair(
+            b,
+            q,
+            x,
+            alpha,
+            0,
+            0,
+            sqrt2,
+            inv_sqrt2,
+            square,
+            panel,
+            cache_q.as_deref_mut(),
+            |idx, v| out[idx] += v,
+        );
+        let skip = triangular_number(h);
+        out = &mut out[skip..];
+        s_range = 1..s_range.end;
+        if s_range.len() < 2 {
+            let s_offset = triangular_number(s_range.start * h);
+            for s in s_range {
+                for r in 0..=s {
+                    forward_pair(
+                        b,
+                        q,
+                        x,
+                        alpha,
+                        s,
+                        r,
+                        sqrt2,
+                        inv_sqrt2,
+                        square,
+                        panel,
+                        cache_q.as_deref_mut(),
+                        |idx, v| out[idx - s_offset] += v,
+                    );
+                }
+            }
+            return;
+        }
+    }
     let mid = balanced_level_split(s_range.start, s_range.end, chunks / 2, chunks);
     let split_idx = triangular_number(mid * h) - triangular_number(s_range.start * h);
     let (left, right) = out.split_at_mut(split_idx);
     let left_chunks = chunks / 2;
     let right_chunks = chunks - left_chunks;
-    let mut local_square = Matrix::<T>::zeros((h, h));
-    let mut local_panel = Matrix::<T>::zeros((h, kmax));
+    let mut right_cache = cache_q.as_ref().map(|c| (**c).clone());
     rayon::join(
         || {
             forward_split_chunks(
@@ -128,20 +173,22 @@ pub(super) fn forward_split_chunks<T: FloatT>(
             )
         },
         || {
-            forward_split_chunks(
-                b,
-                q,
-                x,
-                alpha,
-                mid..s_range.end,
-                right,
-                sqrt2,
-                inv_sqrt2,
-                right_chunks,
-                &mut local_square,
-                &mut local_panel,
-                None,
-            )
+            with_panels(h, kmax, |local_square, local_panel| {
+                forward_split_chunks(
+                    b,
+                    q,
+                    x,
+                    alpha,
+                    mid..s_range.end,
+                    right,
+                    sqrt2,
+                    inv_sqrt2,
+                    right_chunks,
+                    local_square,
+                    local_panel,
+                    right_cache.as_mut(),
+                );
+            });
         },
     );
 }
@@ -333,8 +380,6 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
     let (left, right) = out.split_at_mut(split_idx);
     let left_chunks = chunks / 2;
     let right_chunks = chunks - left_chunks;
-    let mut local_square = Matrix::<T>::zeros((h, h));
-    let mut local_panel = Matrix::<T>::zeros((h, kmax));
     rayon::join(
         || {
             adjoint_split_chunks(
@@ -352,19 +397,21 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
             )
         },
         || {
-            adjoint_split_chunks(
-                b,
-                q,
-                wdiag,
-                x,
-                alpha,
-                mid..s_range.end,
-                right,
-                inv_sqrt2,
-                right_chunks,
-                &mut local_square,
-                &mut local_panel,
-            )
+            with_panels(h, kmax, |local_square, local_panel| {
+                adjoint_split_chunks(
+                    b,
+                    q,
+                    wdiag,
+                    x,
+                    alpha,
+                    mid..s_range.end,
+                    right,
+                    inv_sqrt2,
+                    right_chunks,
+                    local_square,
+                    local_panel,
+                );
+            });
         },
     );
 }
@@ -429,8 +476,6 @@ fn adjoint_level_chunks<T: FloatT>(
         let (left, right) = out.split_at_mut((mid - r0) * kmax);
         let left_chunks = chunks / 2;
         let right_chunks = chunks - left_chunks;
-        let mut local_square = Matrix::<T>::zeros((h, h));
-        let mut local_panel = Matrix::<T>::zeros((h, kmax));
         rayon::join(
             || {
                 adjoint_level_chunks(
@@ -449,20 +494,22 @@ fn adjoint_level_chunks<T: FloatT>(
                 )
             },
             || {
-                adjoint_level_chunks(
-                    b,
-                    q,
-                    wdiag,
-                    x,
-                    alpha,
-                    s,
-                    mid..=r1,
-                    right,
-                    inv_sqrt2,
-                    right_chunks,
-                    &mut local_square,
-                    &mut local_panel,
-                )
+                with_panels(h, kmax, |local_square, local_panel| {
+                    adjoint_level_chunks(
+                        b,
+                        q,
+                        wdiag,
+                        x,
+                        alpha,
+                        s,
+                        mid..=r1,
+                        right,
+                        inv_sqrt2,
+                        right_chunks,
+                        local_square,
+                        local_panel,
+                    );
+                });
             },
         );
         return;
@@ -548,14 +595,19 @@ pub(super) fn forward_disjoint<T: FloatT>(
     if blocks.len() <= 1 {
         if let Some(b) = blocks.first() {
             let offset = b.row_start - row_start;
-            forward_leaf(
-                b,
-                &mut work[0],
-                &mut y[offset..offset + b.row_count()],
-                x,
-                alpha,
-                chunks,
-            );
+            let ways = work[0].ways[0];
+            let start = std::time::Instant::now();
+            with_split_hint(ways, || {
+                forward_leaf(
+                    b,
+                    &mut work[0],
+                    &mut y[offset..offset + b.row_count()],
+                    x,
+                    alpha,
+                    chunks,
+                );
+            });
+            work[0].cost[0] = start.elapsed().as_secs_f64() * ways as f64;
         }
         return;
     }
@@ -606,7 +658,6 @@ fn forward_band_chunks<T: FloatT>(
         let (left, right) = out.split_at_mut(split_idx);
         let left_chunks = chunks / 2;
         let right_chunks = chunks - left_chunks;
-        let mut local_panel = Matrix::<T>::zeros((h, kmax));
         rayon::join(
             || {
                 forward_band_chunks(
@@ -624,19 +675,21 @@ fn forward_band_chunks<T: FloatT>(
                 )
             },
             || {
-                forward_band_chunks(
-                    b,
-                    q,
-                    x,
-                    alpha,
-                    s,
-                    mid..j_range.end,
-                    right,
-                    sqrt2,
-                    inv_sqrt2,
-                    right_chunks,
-                    &mut local_panel,
-                )
+                with_panels(h, kmax, |_local_square, local_panel| {
+                    forward_band_chunks(
+                        b,
+                        q,
+                        x,
+                        alpha,
+                        s,
+                        mid..j_range.end,
+                        right,
+                        sqrt2,
+                        inv_sqrt2,
+                        right_chunks,
+                        local_panel,
+                    );
+                });
             },
         );
         return;

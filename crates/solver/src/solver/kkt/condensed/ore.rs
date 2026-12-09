@@ -1,0 +1,323 @@
+//! Condensed elimination of binary64 operator relative entropy cones (`Scaling::OreElim`).
+//!
+//! Because `Hs = N·D·Nᵀ` with `D = μ⁻¹ diag(Ẑ ⊗_s Ẑ, S₀⁻¹)`, `Ẑ = L_Z L_Zᵀ`,
+//! and `S₀ = L₀ L₀ᵀ`, the inverse Hessian factors as
+//! `Hs⁻¹ = N⁻ᵀ · μ diag(W ⊗_s W, S₀) · N⁻¹` (`W = L_Z⁻ᵀ L_Z⁻¹`).
+//! Letting `Ã = N⁻¹ A`, `F_c = svec(L_Z⁻¹ smat(Ã_{T,c}) L_Z⁻ᵀ)`, and
+//! `U = L₀ᵀ Ã_{XY}`, stacking `Z = [F; U]` (`3m × d`) yields
+//! `Aᵀ Hs⁻¹ A = μ Zᵀ Z` in BLAS-3 SYRK without forming `S₀⁻¹` or factoring the
+//! `m`/`2m` KKT leaves.
+
+use super::*;
+
+/// Eliminate matrix-free ORE cones (`matrix_free`: binary64 `n >= 64` or
+/// wide-precision `S₀ > 1 GiB`, any rank configuration) and single-process
+/// binary64 ORE cones (`n >= 4`, via factored `L₀ᵀ` + SYRK).
+pub(super) fn eliminated_ore<T: FloatT>(n: usize) -> bool {
+    crate::solver::cones::matrix_free::<T>(n)
+        || (T::PRECISION_BITS <= 53 && n >= 4 && crate::mpi::World::get().is_none())
+}
+
+/// Dispatch upper-triangle `C = alpha * op(A) * op(A)ᵀ` (or `Aᵀ * A`) with optional pool.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn syrk_upper_dispatch<T: FloatT>(
+    trans: u8,
+    d: usize,
+    k: usize,
+    alpha: T,
+    a: &[T],
+    lda: usize,
+    gram: &mut [T],
+    pool: Option<&rayon::ThreadPool>,
+    tile: usize,
+) {
+    let di = i32::try_from(d).unwrap();
+    let ki = i32::try_from(k).unwrap();
+    let ldai = i32::try_from(lda).unwrap();
+    match pool.filter(|p| p.current_num_threads() > 1) {
+        Some(pool) => T::xsyrk_pool(
+            b'U',
+            trans,
+            di,
+            ki,
+            alpha,
+            a,
+            ldai,
+            T::zero(),
+            gram,
+            di,
+            pool,
+            tile,
+        ),
+        None => T::xsyrk(b'U', trans, di, ki, alpha, a, ldai, T::zero(), gram, di),
+    }
+}
+
+/// Apply `X[row_off..row_off+m2, :] = L₀ᵀ · X[row_off..row_off+m2, :]` in column chunks
+/// for binary64 `L₀` (`m2 × m2` lower triangular) and `X` (`ldx × ncols`).
+fn apply_dtrmm_chunks<T: FloatT>(
+    s0l: &[T],
+    m2: usize,
+    buf: &mut [T],
+    ldx: usize,
+    row_off: usize,
+    ncols: usize,
+    pool: Option<&rayon::ThreadPool>,
+) {
+    let tile = pool
+        .map(|p| ncols.div_ceil(p.current_num_threads() * 2).clamp(8, 32))
+        .unwrap_or(32);
+    let apply_chunk = |chunk: &mut [T]| {
+        let cb = chunk.len() / ldx;
+        if cb == 0 {
+            return;
+        }
+        // SAFETY: caller verified `TypeId::of::<T>() == TypeId::of::<f64>()`.
+        unsafe {
+            let s0l_f = std::slice::from_raw_parts(s0l.as_ptr() as *const f64, m2 * m2);
+            let chunk_f =
+                std::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut f64, chunk.len());
+            blas::dtrmm(
+                b'L',
+                b'L',
+                b'T',
+                b'N',
+                m2 as i32,
+                cb as i32,
+                1.0,
+                s0l_f,
+                m2 as i32,
+                &mut chunk_f[row_off..],
+                ldx as i32,
+            );
+        }
+    };
+    match pool.filter(|p| p.current_num_threads() > 1 && ncols > tile) {
+        Some(pool) => pool.install(|| buf.par_chunks_mut(tile * ldx).for_each(apply_chunk)),
+        None => buf.chunks_mut(tile * ldx).for_each(apply_chunk),
+    }
+}
+
+pub(super) struct OreElimBlock<T> {
+    pub(super) cone: OpRelEntropyCone<T>,
+    /// Sorted global primal columns touching this ORE cone's rows.
+    pub(super) columns: Vec<usize>,
+    /// Indices into `columns` whose `A` entries touch rows `m..3m` (`X` or `Y`).
+    xy_cols: Vec<usize>,
+    /// Per-column spans into `nz` and `a_pos` (`ptr.len() == columns.len() + 1`).
+    ptr: Vec<usize>,
+    /// Cone-local row indices (`0..3m`), strictly ascending within each column.
+    nz: Vec<usize>,
+    /// Positions into `A.nzval` corresponding to `nz`.
+    a_pos: Vec<usize>,
+    /// Sparse Schur mapping (empty when the Schur matrix is dense).
+    pub(super) schur_start: Vec<usize>,
+    pub(super) schur_positions: Vec<Vec<u32>>,
+    /// Reusable workspaces (`Z = [F; U]` `3m × d`, packed active `B_xy` `2m × d_xy`, `gram`).
+    z_mat: Vec<T>,
+    b_xy: Vec<T>,
+    gram: Vec<T>,
+}
+
+impl<T: FloatT> OreElimBlock<T> {
+    pub(super) fn new(
+        cone: OpRelEntropyCone<T>,
+        columns: Vec<usize>,
+        ptr: Vec<usize>,
+        nz: Vec<usize>,
+        a_pos: Vec<usize>,
+    ) -> Self {
+        debug_assert_eq!(ptr.len(), columns.len() + 1);
+        let m = triangular_number(cone.n);
+        let xy_cols: Vec<usize> = (0..columns.len())
+            .filter(|&c| nz[ptr[c]..ptr[c + 1]].last().is_some_and(|&r| r >= m))
+            .collect();
+        Self {
+            cone,
+            columns,
+            xy_cols,
+            ptr,
+            nz,
+            a_pos,
+            schur_start: Vec::new(),
+            schur_positions: Vec::new(),
+            z_mat: Vec::new(),
+            b_xy: Vec::new(),
+            gram: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn schur_pos(&self, b: usize, a: usize) -> usize {
+        if self.schur_positions.is_empty() {
+            triangular_number(self.columns[b]) + self.columns[a]
+        } else {
+            self.schur_start[b] + self.schur_positions[b][a] as usize
+        }
+    }
+
+    /// Accumulate `A_kᵀ Hs⁻¹ A_k` into `schur` without forming `S₀` (matrix-free):
+    /// one Hessian product `U = Hs⁻¹ V` per touching column in parallel, then
+    /// `G = Vᵀ U` symmetrized by averaging both halves.
+    fn add_schur_free(&mut self, values: &[T], schur: &mut [T], pool: Option<&rayon::ThreadPool>) {
+        let d = self.columns.len();
+        let dim = 3 * triangular_number(self.cone.n);
+        if d == 0 || dim == 0 {
+            return;
+        }
+        let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
+        self.gram.resize(d * d, T::zero());
+        let scratch = || (vec![T::zero(); dim], vec![T::zero(); dim]);
+        let column = |(v, u): &mut (Vec<T>, Vec<T>), (k, g): (usize, &mut [T])| {
+            let span = ptr[k]..ptr[k + 1];
+            for (&r, &p) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
+                v[r] = values[p];
+            }
+            cone.hess_mul(u, v);
+            for &r in &nz[span] {
+                v[r] = T::zero();
+            }
+            for (i, gi) in g.iter_mut().enumerate() {
+                let ispan = ptr[i]..ptr[i + 1];
+                *gi = nz[ispan.clone()]
+                    .iter()
+                    .zip(&a_pos[ispan])
+                    .fold(T::zero(), |acc, (&r, &p)| acc + values[p] * u[r]);
+            }
+        };
+        if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1) {
+            pool.install(|| {
+                self.gram[..d * d]
+                    .par_chunks_mut(d)
+                    .enumerate()
+                    .for_each_init(scratch, column)
+            });
+        } else {
+            let mut work = scratch();
+            self.gram[..d * d]
+                .chunks_mut(d)
+                .enumerate()
+                .for_each(|item| column(&mut work, item));
+        }
+        let half: T = (0.5).as_T();
+        for b in 0..d {
+            for a in 0..=b {
+                schur[self.schur_pos(b, a)] += half * (self.gram[a + b * d] + self.gram[b + a * d]);
+            }
+        }
+    }
+
+    /// Accumulate `μ · (N⁻¹ A_k)ᵀ diag(W ⊗_s W, S₀) (N⁻¹ A_k)` into `schur`
+    /// (or matrix-free Hessian products when `self.cone.matrix_free()`).
+    pub(super) fn add_schur(
+        &mut self,
+        values: &[T],
+        schur: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        if self.cone.matrix_free() {
+            return self.add_schur_free(values, schur, pool);
+        }
+        assert!(
+            std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>(),
+            "OreElimBlock factored path is only enabled for binary64"
+        );
+        let d = self.columns.len();
+        let n = self.cone.n;
+        let m = triangular_number(n);
+        if d == 0 || m == 0 {
+            return;
+        }
+        let m2 = 2 * m;
+        let m3 = 3 * m;
+        self.z_mat.resize(m3 * d, T::zero());
+
+        let cone = &self.cone;
+        let (rows, _lzi, s0l, mu) = cone.condensed_factors();
+        let ptr = &self.ptr;
+        let nz = &self.nz;
+        let a_pos = &self.a_pos;
+
+        // Stage 1: per-column eigen transform + T-block factor; store B_xy in-place in z_mat[m..m3].
+        let transform_col = |(c, z_col): (usize, &mut [T])| {
+            let span = ptr[c]..ptr[c + 1];
+            crate::algebra::scratch::with_scratch(|v: &mut Vec<T>| {
+                v.resize(m3, T::zero());
+                v[..m3].fill(T::zero());
+                for (&loc, &ap) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
+                    v[loc] = values[ap];
+                }
+                rows.to_eigen_sparse(&mut v[..m3], &nz[span]);
+                cone.factor_t_column(&v[..m], &mut z_col[..m]);
+                z_col[m..m3].copy_from_slice(&v[m..m3]);
+            });
+        };
+        match pool.filter(|p| p.current_num_threads() > 1 && d >= 4) {
+            Some(pool) => pool.install(|| {
+                self.z_mat
+                    .par_chunks_exact_mut(m3)
+                    .enumerate()
+                    .for_each(transform_col)
+            }),
+            None => self
+                .z_mat
+                .chunks_exact_mut(m3)
+                .enumerate()
+                .for_each(transform_col),
+        }
+
+        // Stage 2: U = L₀ᵀ · B_xy on columns touching (X, Y) only.
+        let d_xy = self.xy_cols.len();
+        if d_xy == d {
+            apply_dtrmm_chunks(s0l, m2, &mut self.z_mat, m3, m, d, pool);
+        } else if d_xy > 0 {
+            self.b_xy.resize(m2 * d_xy, T::zero());
+            for (k, &c) in self.xy_cols.iter().enumerate() {
+                self.b_xy[k * m2..(k + 1) * m2]
+                    .copy_from_slice(&self.z_mat[c * m3 + m..(c + 1) * m3]);
+            }
+            apply_dtrmm_chunks(s0l, m2, &mut self.b_xy[..m2 * d_xy], m2, 0, d_xy, pool);
+        }
+
+        // Stage 3: G = μ · Zᵀ Z (upper triangle) and scatter.
+        self.gram.resize(d * d, T::zero());
+        let k_main = if d_xy == d { m3 } else { m };
+        syrk_upper_dispatch(
+            b'T',
+            d,
+            k_main,
+            mu,
+            &self.z_mat,
+            m3,
+            &mut self.gram,
+            pool,
+            32,
+        );
+        for b in 0..d {
+            let col = &self.gram[b * d..b * d + b + 1];
+            for (a, &v) in col.iter().enumerate() {
+                schur[self.schur_pos(b, a)] += v;
+            }
+        }
+        if d_xy < d && d_xy > 0 {
+            syrk_upper_dispatch(
+                b'T',
+                d_xy,
+                m2,
+                mu,
+                &self.b_xy[..m2 * d_xy],
+                m2,
+                &mut self.gram[..d_xy * d_xy],
+                pool,
+                32,
+            );
+            for (kb, &cb) in self.xy_cols.iter().enumerate() {
+                let col = &self.gram[kb * d_xy..kb * d_xy + kb + 1];
+                for (ka, &v) in col.iter().enumerate() {
+                    let ca = self.xy_cols[ka];
+                    schur[self.schur_pos(cb, ca)] += v;
+                }
+            }
+        }
+    }
+}

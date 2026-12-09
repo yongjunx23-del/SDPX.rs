@@ -39,46 +39,52 @@ impl<T: FloatT> DenseColumns<T> {
 
     /// `y = α·op(A)·x + β·y`.
     pub(crate) fn gemv(&self, transpose: bool, y: &mut [T], x: &[T], alpha: T, beta: T) {
-        let (m, d) = (self.rest.m, self.cols.len());
-        if transpose {
-            self.rest.t().gemv(y, x, alpha, beta);
-            let mut t = vec![T::zero(); d];
-            T::xgemm(
-                b'T',
-                b'N',
-                d as i32,
-                1,
-                m as i32,
-                T::one(),
-                &self.panel,
-                m as i32,
-                x,
-                m as i32,
-                T::zero(),
-                &mut t,
-                d as i32,
-            );
-            for (&j, &v) in self.cols.iter().zip(&t) {
-                y[j] = alpha.mul_add(v, y[j]);
-            }
-        } else {
-            self.rest.gemv(y, x, alpha, beta);
-            let xd: Vec<T> = self.cols.iter().map(|&j| x[j]).collect();
-            T::xgemm(
-                b'N',
-                b'N',
-                m as i32,
-                1,
-                d as i32,
-                alpha,
-                &self.panel,
-                m as i32,
-                &xd,
-                d as i32,
-                T::one(),
-                y,
-                m as i32,
-            );
+        if T::PRECISION_BITS > 53 {
+            unreachable!("DenseColumns is binary64-only");
         }
+        let (m, d) = (self.rest.m, self.cols.len());
+        crate::algebra::scratch::with_scratch(|buf: &mut Vec<T>| {
+            if transpose {
+                self.rest.t().gemv(y, x, alpha, beta);
+                buf.resize(d, T::zero());
+                T::xgemm(
+                    b'T',
+                    b'N',
+                    d as i32,
+                    1,
+                    m as i32,
+                    T::one(),
+                    &self.panel,
+                    m as i32,
+                    x,
+                    m as i32,
+                    T::zero(),
+                    &mut buf[..d],
+                    d as i32,
+                );
+                for (&j, &v) in self.cols.iter().zip(&buf[..d]) {
+                    y[j] = crate::algebra::fast_fma(alpha, v, y[j]);
+                }
+            } else {
+                self.rest.gemv(y, x, alpha, beta);
+                buf.clear();
+                buf.extend(self.cols.iter().map(|&j| x[j]));
+                T::xgemm(
+                    b'N',
+                    b'N',
+                    m as i32,
+                    1,
+                    d as i32,
+                    alpha,
+                    &self.panel,
+                    m as i32,
+                    &buf[..d],
+                    d as i32,
+                    T::one(),
+                    y,
+                    m as i32,
+                );
+            }
+        });
     }
 }

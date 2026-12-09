@@ -1,5 +1,5 @@
 #![cfg_attr(rustfmt, rustfmt_skip)]
-#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments, missing_docs)]
 
 // Standard imports via blas-lapack-rs crates. The solver crate has no Python
 // runtime dependency; the public language boundary is the separate native ABI.
@@ -12,22 +12,17 @@ pub trait BlasFloatT:
     private::BlasFloatSealed
     + XsyevrScalar
     + XpotrfScalar
-    + XpotrsScalar
-    + XgesddScalar
     + XgesvdScalar
     + XgemmScalar
     + XsymvScalar
     + XsyrkScalar
     + Xsyr2kScalar
-    + XgesvScalar
 {}
 
-	impl BlasFloatT for f32 {}
 impl BlasFloatT for f64 {}
 
 mod private {
   pub trait BlasFloatSealed {}
-  impl BlasFloatSealed for f32 {}
   impl BlasFloatSealed for f64 {}
 }
 
@@ -63,7 +58,6 @@ macro_rules! impl_blas_xsyevr {
     };
 }
 
-impl_blas_xsyevr!(f32, ssyevr);
 impl_blas_xsyevr!(f64, dsyevr);
 
 // --------------------------------------
@@ -74,47 +68,146 @@ pub trait XpotrfScalar: Sized {
     fn xpotrf(
         uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32
     );
-}
-
-pub trait XpotrsScalar: Sized {
-    fn xpotrs(
-        uplo: u8, n: i32, nrhs: i32, a: &[Self], lda: i32,  b: &mut [Self], ldb: i32, info: &mut i32
-    );
     /// Solve L*X=B (or L'*X=B), with a square lower-triangular factor.
-    /// MPFR takes each entry from one exact dot; native types use TRSM.
+    /// MPFR uses recursive Level-3 RNS-BLAS halving above `n = 64` (multi-RHS)
+    /// and unit-stride row-staged `dot_slices` in the basecase; native types use TRSM.
     fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool)
     where Self: crate::algebra::FloatT {
         use rayon::prelude::*;
         if n == 0 { return; }
         assert_eq!(a.len(), n*n);
         assert_eq!(b.len() % n, 0);
-        // Each entry subtracts one exact dot of the solved entries.
-        let solve = |column: &mut [Self]| {
+        let rhs = b.len() / n;
+        if rhs == 0 { return; }
+        // Single-RHS triangular solves divide directly without scratch allocation.
+        if rhs == 1 {
             for step in 0..n {
-                let i = if transpose { n-1-step } else { step };
+                let i = if transpose { n - 1 - step } else { step };
                 let solved = if transpose {
-                    Self::dot_slices(&a[i*n+i+1..(i+1)*n], &column[i+1..n])
+                    Self::dot_slices(&a[i * n + i + 1..(i + 1) * n], &b[i + 1..n])
                 } else {
-                    Self::dot_fma((0..i).map(|k| (&a[i+k*n], &column[k])))
+                    Self::dot_fma((0..i).map(|k| (&a[i + k * n], &b[k])))
                 };
-                column[i] = (column[i] - solved) / a[i+i*n];
+                b[i] = (b[i] - solved) / a[i + i * n];
             }
-        };
-        let rhs = b.len() / n.max(1);
-        let tasks = sdpx_arithmetic::inner_parallel::tasks(
-            (n * n * rhs) as u128 / 2 * sdpx_arithmetic::inner_parallel::weight(Self::precision_bits()),
-            rhs,
-        );
-        if tasks > 1 {
-            b.par_chunks_mut(n).with_min_len(rhs.div_ceil(tasks)).for_each(solve);
-        } else {
-            b.chunks_mut(n).for_each(solve);
+            return;
         }
+        // Recursive Level-3 halving for large wide-precision multi-RHS solves:
+        // moves >75% of flops into RNS-BLAS `xgemm` with fixed block boundaries.
+        const TRSM_BASE: usize = 128;
+        if Self::precision_bits() > 64 && n > TRSM_BASE && rhs >= 16 {
+            fn solve_rec<T: crate::algebra::FloatT>(
+                n: usize, rhs: usize, a: &[T], lda: usize, b: &mut [T], ldb: usize, transpose: bool,
+            ) {
+                if n <= TRSM_BASE {
+                    let mut a_sub = vec![T::zero(); n * n];
+                    for j in 0..n {
+                        a_sub[j * n + j..(j + 1) * n].copy_from_slice(&a[j * lda + j..j * lda + n]);
+                    }
+                    let mut b_sub = vec![T::zero(); n * rhs];
+                    for c in 0..rhs {
+                        b_sub[c * n..(c + 1) * n].copy_from_slice(&b[c * ldb..c * ldb + n]);
+                    }
+                    T::xtrsm_lower(n, &a_sub, &mut b_sub, transpose);
+                    for c in 0..rhs {
+                        b[c * ldb..c * ldb + n].copy_from_slice(&b_sub[c * n..(c + 1) * n]);
+                    }
+                    return;
+                }
+                let (n1, n2) = (n / 2, n - n / 2);
+                if !transpose {
+                    solve_rec(n1, rhs, a, lda, b, ldb, false);
+                    let mut prod = vec![T::zero(); n2 * rhs];
+                    T::xgemm(
+                        b'N', b'N', n2 as i32, rhs as i32, n1 as i32,
+                        T::one(), &a[n1..], lda as i32, b, ldb as i32,
+                        T::zero(), &mut prod, n2 as i32,
+                    );
+                    for c in 0..rhs {
+                        let dst = &mut b[c * ldb + n1..c * ldb + n];
+                        let src = &prod[c * n2..(c + 1) * n2];
+                        for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
+                    }
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false);
+                } else {
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true);
+                    let mut prod = vec![T::zero(); n1 * rhs];
+                    T::xgemm(
+                        b'T', b'N', n1 as i32, rhs as i32, n2 as i32,
+                        T::one(), &a[n1..], lda as i32, &b[n1..], ldb as i32,
+                        T::zero(), &mut prod, n1 as i32,
+                    );
+                    for c in 0..rhs {
+                        let dst = &mut b[c * ldb..c * ldb + n1];
+                        let src = &prod[c * n1..(c + 1) * n1];
+                        for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
+                    }
+                    solve_rec(n1, rhs, a, lda, b, ldb, true);
+                }
+            }
+            solve_rec(n, rhs, a, n, b, n, transpose);
+            return;
+        }
+        // Basecase multi-RHS: cache safe diagonal reciprocals and, for `L*X=B`,
+        // stage L's strict lower triangle in packed row-major order so every
+        // inner dot is unit-stride `dot_slices` instead of strided `dot_fma`.
+        crate::algebra::scratch::with_scratch(|(inv_diag, l_rows): &mut (Vec<Self>, Vec<Self>)| {
+            inv_diag.clear();
+            inv_diag.reserve(n);
+            for i in 0..n {
+                let inv = a[i + i * n].recip();
+                inv_diag.push(if inv.is_finite() && !inv.is_zero() { inv } else { Self::zero() });
+            }
+            if !transpose {
+                l_rows.clear();
+                l_rows.reserve(n * (n - 1) / 2);
+                for i in 0..n {
+                    for k in 0..i {
+                        l_rows.push(a[i + k * n]);
+                    }
+                }
+            }
+            let inv_slice: &[Self] = inv_diag;
+            let l_slice: &[Self] = l_rows;
+            let solve = |column: &mut [Self]| {
+                if transpose {
+                    for i in (0..n).rev() {
+                        let solved = Self::dot_slices(&a[i * n + i + 1..(i + 1) * n], &column[i + 1..n]);
+                        let inv = inv_slice[i];
+                        column[i] = if !inv.is_zero() {
+                            (column[i] - solved) * inv
+                        } else {
+                            (column[i] - solved) / a[i + i * n]
+                        };
+                    }
+                } else {
+                    for i in 0..n {
+                        let row_off = i * i.saturating_sub(1) / 2;
+                        let solved = Self::dot_slices(&l_slice[row_off..row_off + i], &column[..i]);
+                        let inv = inv_slice[i];
+                        column[i] = if !inv.is_zero() {
+                            (column[i] - solved) * inv
+                        } else {
+                            (column[i] - solved) / a[i + i * n]
+                        };
+                    }
+                }
+            };
+            let tasks = sdpx_arithmetic::inner_parallel::tasks(
+                (n * n * rhs) as u128 / 2 * sdpx_arithmetic::inner_parallel::weight(Self::precision_bits()),
+                rhs,
+            );
+            if tasks > 1 {
+                b.par_chunks_mut(n).with_min_len(rhs.div_ceil(tasks)).for_each(solve);
+            } else {
+                b.chunks_mut(n).for_each(solve);
+            }
+        });
     }
 }
 
-macro_rules! impl_blas_xpotrfs{
-    ($T:ty, $XPOTRF:path, $XPOTRS:path, $XTRSM:path) => {
+macro_rules! impl_blas_xpotrf{
+    ($T:ty, $XPOTRF:path, $XTRSM:path) => {
         impl XpotrfScalar for $T {
             fn xpotrf(
                 uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32
@@ -125,8 +218,6 @@ macro_rules! impl_blas_xpotrfs{
                     );
                 }
             }
-        }
-        impl XpotrsScalar for $T {
             fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool) {
                 if n == 0 { return; }
                 assert_eq!(a.len(), n*n);
@@ -136,55 +227,11 @@ macro_rules! impl_blas_xpotrfs{
                 unsafe { $XTRSM(b'L', b'L', if transpose { b'T' } else { b'N' },
                     b'N', rows, cols, 1.0, a, rows, b, rows); }
             }
-            fn xpotrs(
-                uplo: u8, n: i32, nrhs: i32, a: &[Self], lda: i32, b: &mut [Self], ldb: i32, info: &mut i32
-            ) {
-                unsafe{
-                    $XPOTRS(
-                        uplo, n, nrhs, a, lda, b, ldb, info
-                    );
-                }
-            }
         }
     };
 }
 
-impl_blas_xpotrfs!(f32, spotrf, spotrs, strsm);
-impl_blas_xpotrfs!(f64, dpotrf, dpotrs, dtrsm);
-
-
-// --------------------------------------
-// ?gesdd : SVD (divide and conquer method)
-// --------------------------------------
-
-pub trait XgesddScalar: Sized {
-    fn xgesdd(
-        jobz: u8, m: i32, n: i32, a: &mut [Self], lda: i32,
-        s: &mut [Self], u: &mut [Self], ldu: i32, vt: &mut [Self], ldvt: i32,
-        work: &mut [Self], lwork: i32, iwork: &mut [i32], info: &mut i32
-    );
-}
-
-macro_rules! impl_blas_xgesdd{
-    ($T:ty, $XGESDD:path) => {
-        impl XgesddScalar for $T {
-            fn xgesdd(
-                jobz: u8, m: i32, n: i32, a: &mut [Self], lda: i32,
-                s: &mut [Self], u: &mut [Self], ldu: i32, vt: &mut [Self], ldvt: i32,
-                work: &mut [Self], lwork: i32, iwork: &mut [i32], info: &mut i32
-            ) {
-                unsafe{
-                    $XGESDD(
-                        jobz, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork, info
-                    );
-                }
-            }
-        }
-    };
-}
-
-impl_blas_xgesdd!(f32, sgesdd);
-impl_blas_xgesdd!(f64, dgesdd);
+impl_blas_xpotrf!(f64, dpotrf, dtrsm);
 
 
 // --------------------------------------
@@ -217,7 +264,6 @@ macro_rules! impl_blas_xgesvd{
     };
 }
 
-impl_blas_xgesvd!(f32, sgesvd);
 impl_blas_xgesvd!(f64, dgesvd);
 
 
@@ -237,6 +283,14 @@ pub trait XgemmScalar: Sized {
         lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
         _pool: &rayon::ThreadPool, _column_tile: usize
     ) { Self::xgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc); }
+    // Full exact product `op(a)·op(b)` into `c` (ldc = m) with optional constant
+    // `cache_b` residue cache. Only exact residue-BLAS implements it; `false`
+    // means nothing was written.
+    fn xgemm_exact(
+        _transa: u8, _transb: u8, _m: usize, _n: usize, _k: usize, _a: &[Self], _lda: usize,
+        _b: &[Self], _ldb: usize, _c: &mut [Self], _pool: Option<&rayon::ThreadPool>,
+        _cache_b: Option<&mut ResidueCache>
+    ) -> bool { false }
     // Upper triangle (`i <= j`) of `op(a)·op(b)` into `c` when the exact
     // product is known to be symmetric. Square outputs of length n*(n+1)/2
     // are packed by column; other outputs use ldc = m. Only exact residue-BLAS
@@ -254,6 +308,13 @@ pub trait XgemmScalar: Sized {
     // Use the output only on success: `false` may leave partial writes.
     fn xgemm_blocks_upper_exact(
         _m: usize, _blocks: &[(&[Self], &[Self], &[usize])], _c: &mut [Self],
+        _pool: Option<&rayon::ThreadPool>
+    ) -> bool { false }
+    // Upper triangle of `bᵀ·b` for a row-major `k × m` operand `b`, each entry
+    // the exact sum rounded once into `c[i + j*m]` (`i <= j`).
+    // Use the output only on success: `false` may leave partial writes.
+    fn xsyrk_rows_upper_exact(
+        _m: usize, _k: usize, _b: &[Self], _c: &mut [Self],
         _pool: Option<&rayon::ThreadPool>
     ) -> bool { false }
     // Upper triangle of `aᵀ·diag(d)·a` for a constant column-major `k × m`
@@ -309,11 +370,45 @@ macro_rules! impl_blas_gemm {
                     );
                 }
             }
+            fn xgemm_pool(
+                transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: Self, a: &[Self],
+                lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
+                pool: &rayon::ThreadPool, column_tile: usize
+            ) {
+                let (mu, nu, ku) = (m.max(0) as usize, n.max(0) as usize, k.max(0) as usize);
+                let (ldb_u, ldc_u) = (ldb.max(0) as usize, ldc.max(0) as usize);
+                if pool.current_num_threads() <= 1
+                    || nu < 128
+                    || (mu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
+                    || ldc_u == 0
+                    || c.len() < ldc_u.saturating_mul(nu)
+                {
+                    return Self::xgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+                }
+                use rayon::prelude::*;
+                let tile = column_tile.clamp(32, 64);
+                let b_no_trans = transb == b'N' || transb == b'n';
+                pool.install(|| {
+                    c[..ldc_u * nu]
+                        .par_chunks_mut(tile * ldc_u)
+                        .enumerate()
+                        .for_each(|(p, c_slab)| {
+                            let j0 = p * tile;
+                            let nb = c_slab.len() / ldc_u;
+                            let b_off = if b_no_trans { j0 * ldb_u } else { j0 };
+                            unsafe {
+                                $XGEMM(
+                                    transa, transb, m, nb as i32, k, alpha, a, lda,
+                                    &b[b_off..], ldb, beta, c_slab, ldc,
+                                );
+                            }
+                        });
+                });
+            }
         }
     };
 }
 
-impl_blas_gemm!(f32, sgemm);
 impl_blas_gemm!(f64, dgemm);
 
 // --------------------------------------
@@ -345,7 +440,6 @@ macro_rules! impl_blas_gsymv {
     };
 }
 
-impl_blas_gsymv!(f32, ssymv);
 impl_blas_gsymv!(f64, dsymv);
 
 
@@ -383,11 +477,53 @@ macro_rules! impl_blas_gsyrk {
                     );
                 }
             }
+            fn xsyrk_pool(
+                uplo: u8, trans: u8, n: i32, k: i32, alpha: Self,
+                a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
+                pool: &rayon::ThreadPool, column_tile: usize
+            ) {
+                let (nu, ku) = (n.max(0) as usize, k.max(0) as usize);
+                let (lda_u, ldc_u) = (lda.max(0) as usize, ldc.max(0) as usize);
+                if pool.current_num_threads() <= 1
+                    || nu < 128
+                    || (nu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
+                    || (uplo != b'U' && uplo != b'u')
+                    || ldc_u == 0
+                    || c.len() < ldc_u.saturating_mul(nu)
+                {
+                    return Self::xsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
+                }
+                use rayon::prelude::*;
+                let tile = column_tile.clamp(32, 64);
+                let is_nt = trans == b'N' || trans == b'n';
+                let (ta, tb) = if is_nt { (b'N', b'T') } else { (b'T', b'N') };
+                pool.install(|| {
+                    c[..ldc_u * nu]
+                        .par_chunks_mut(tile * ldc_u)
+                        .enumerate()
+                        .for_each(|(p, c_slab)| {
+                            let j0 = p * tile;
+                            let nb = c_slab.len() / ldc_u;
+                            let a_j0 = if is_nt { &a[j0..] } else { &a[j0 * lda_u..] };
+                            unsafe {
+                                if j0 > 0 {
+                                    dgemm(
+                                        ta, tb, j0 as i32, nb as i32, k, alpha, a, lda,
+                                        a_j0, lda, beta, c_slab, ldc,
+                                    );
+                                }
+                                $XSYRK(
+                                    b'U', trans, nb as i32, k, alpha, a_j0, lda,
+                                    beta, &mut c_slab[j0..], ldc,
+                                );
+                            }
+                        });
+                });
+            }
         }
     };
 }
 
-impl_blas_gsyrk!(f32, ssyrk);
 impl_blas_gsyrk!(f64, dsyrk);
 
 // --------------------------------------
@@ -420,45 +556,12 @@ macro_rules! impl_blas_gsyr2k {
     };
 }
 
-impl_blas_gsyr2k!(f32, ssyr2k);
 impl_blas_gsyr2k!(f64, dsyr2k);
 
-
-// --------------------------------------
-// ?gesv : Generalized (LU) linear solve, multiple right hand side
-// --------------------------------------
-
-pub trait XgesvScalar: Sized {
-    fn xgesv(
-        n: i32, nrhs: i32, a: &mut [Self], lda: i32, ipiv: &mut [i32],
-                b: &mut [Self], ldb: i32, info:&mut i32,
-    );
-}
-
-macro_rules! impl_blas_xgesv{
-    ($T:ty, $XGESV:path) => {
-        impl XgesvScalar for $T {
-            fn xgesv(
-                n: i32, nrhs: i32, a: &mut [Self], lda: i32, ipiv: &mut [i32],
-                b: &mut [Self], ldb: i32, info:&mut i32,
-            ) {
-                unsafe{
-                    $XGESV(
-                        n, nrhs, a, lda, ipiv, b, ldb, info,
-                    );
-                }
-            }
-        }
-    };
-}
-
-impl_blas_xgesv!(f32, sgesv);
-impl_blas_xgesv!(f64, dgesv);
 // Inline MPFR precision modes share the dense provider boundary.
-#[path = "mpfr.rs"]
+#[path = "mpfr/mod.rs"]
 mod mpfr;
-#[path = "rns_blas.rs"]
+#[path = "rns_blas/mod.rs"]
 mod rns_blas;
-// Integration tests include this file by `#[path]` and use only part of it.
-#[allow(unused_imports)]
+pub(crate) use rns_blas::microgemm::{concurrent_f64_gemm, gemm_f64_ab};
 pub(crate) use rns_blas::{measured_ways, planned_ways, split_hint, with_split_hint, ResidueCache};
