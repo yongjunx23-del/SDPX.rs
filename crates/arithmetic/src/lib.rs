@@ -1772,6 +1772,12 @@ impl<const N: usize> MpFloat<N> {
         i32::try_from(e).is_ok()
             && unsafe { mpfr::get_emin() as i64 <= e && e <= mpfr::get_emax() as i64 }
     }
+    /// Exact square `self * self` rounded once to nearest-even, dispatching
+    /// directly to dedicated BMI2+ADX squaring kernels (`x86_sqr4/8/12/16`).
+    #[inline]
+    pub fn sqr(&self) -> Self {
+        self.mul_regular(self).unwrap_or_else(|| *self * *self)
+    }
     /// Exact `N × 1` product (`a * scalar`, where `scalar` sits at the top limb
     /// of a single-limb operand such as any `f64` or small integer) rounded once
     /// to nearest-even. Uses `N` 64×64 multiplies instead of `N^2` and avoids

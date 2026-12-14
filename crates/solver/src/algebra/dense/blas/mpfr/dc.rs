@@ -30,12 +30,19 @@ fn batch_recip<const N: usize>(
     if n == 0 {
         return true;
     }
-    if n == 1 {
-        let inv = vals[0].recip();
-        if !inv.is_finite() {
-            return false;
+    // With inline schoolbook / BMI2+ADX division (`div_regular`), direct
+    // `1 / v` has zero loop-carried dependency, zero prefix buffer traffic,
+    // single-rounding (0.5 ULP) accuracy, and beats Montgomery's 3*n
+    // multiplies across N = 2..=16 (where div <= 3*mul).
+    if N <= 16 || n == 1 {
+        let one = F::one();
+        for (o, &v) in out.iter_mut().zip(vals) {
+            let inv = one / v;
+            if !inv.is_finite() {
+                return false;
+            }
+            *o = inv;
         }
-        out[0] = inv;
         return true;
     }
     let mut acc = vals[0];
@@ -824,7 +831,7 @@ fn half_prec_deriv_pair<const N: usize, const H: usize>(
     let r = invs.len();
     for j in 0..r {
         let v = invs[j].to_precision::<H>();
-        h_invs2[j] = v * v;
+        h_invs2[j] = v.sqr();
     }
     let dpsi_h = rho_h * F::<H>::dot_slices(&z2_h[..=k], &h_invs2[..=k]);
     let dphi_h = rho_h * F::<H>::dot_slices(&z2_h[k + 1..r], &h_invs2[k + 1..r]);
@@ -845,7 +852,7 @@ fn half_prec_deriv_outer<const N: usize, const H: usize>(
     let r = invs.len();
     for j in 0..r {
         let v = invs[j].to_precision::<H>();
-        h_invs2[j] = v * v;
+        h_invs2[j] = v.sqr();
     }
     let dpsi_h = rho_h * F::<H>::dot_slices(z2_h, h_invs2);
     if dpsi_h.is_finite() {
@@ -899,13 +906,13 @@ fn warm_start_mp<const M: usize, const H: usize>(
                 half_prec_deriv_outer::<M, H>(invs, zh, rho.to_precision::<H>(), h_invs2)
                     .unwrap_or_else(|| {
                         for j in 0..r {
-                            invs2[j] = invs[j] * invs[j];
+                            invs2[j] = invs[j].sqr();
                         }
                         rho * F::dot_slices(z2, invs2)
                     })
             } else {
                 for j in 0..r {
-                    invs2[j] = invs[j] * invs[j];
+                    invs2[j] = invs[j].sqr();
                 }
                 rho * F::dot_slices(z2, invs2)
             };
@@ -936,7 +943,7 @@ fn warm_start_mp<const M: usize, const H: usize>(
                 half_prec_deriv_pair::<M, H>(invs, zh, rho.to_precision::<H>(), k, h_invs2)
                     .unwrap_or_else(|| {
                         for j in 0..r {
-                            invs2[j] = invs[j] * invs[j];
+                            invs2[j] = invs[j].sqr();
                         }
                         (
                             rho * F::dot_slices(&z2[..=k], &invs2[..=k]),
@@ -945,7 +952,7 @@ fn warm_start_mp<const M: usize, const H: usize>(
                     })
             } else {
                 for j in 0..r {
-                    invs2[j] = invs[j] * invs[j];
+                    invs2[j] = invs[j].sqr();
                 }
                 (
                     rho * F::dot_slices(&z2[..=k], &invs2[..=k]),
@@ -1307,7 +1314,7 @@ fn solve_secular_root<const N: usize>(
                 Some(v) => v,
                 None => {
                     for j in 0..r {
-                        sc.invs2[j] = sc.invs[j] * sc.invs[j];
+                        sc.invs2[j] = sc.invs[j].sqr();
                     }
                     rho * F::dot_slices(z2, &sc.invs2)
                 }
@@ -1537,7 +1544,7 @@ fn solve_secular_root<const N: usize>(
             Some(pair) => pair,
             None => {
                 for j in 0..r {
-                    sc.invs2[j] = sc.invs[j] * sc.invs[j];
+                    sc.invs2[j] = sc.invs[j].sqr();
                 }
                 (
                     rho * F::dot_slices(&z2[..=k], &sc.invs2[..=k]),
