@@ -266,28 +266,58 @@ pub(super) fn scale_soc3_rank2_panel_block<T: FloatT>(
     b_blk: &mut [T],
     d: usize,
 ) {
-    // For a 3D SOC with `A_k = [rho*a1; a1; a2] = P [a1; a2]`, `|rho| < 1`:
+    // For a 3D SOC with `A_k = [rho*a1; a1; a2] = P [a1; a2]`, `|rho| <= 1`:
     //   Pᵀ W⁻² P = η⁻² [[(1 - rho²) + 2 u1², 2 u1 u2], [2 u1 u2, 1 + 2 u2²]] = Lᵀ L
-    // where `u1 = rho * w0 - w1`, `u2 = -w2`, `c = (1 - rho)(1 + rho) > 0`, and
+    // where `u1 = rho * w0 - w1`, `u2 = -w2`, `c = (1 - rho)(1 + rho) >= 0`.
+    // When `c > 0`:
     //   l00 = sqrt(c + 2 u1²),  l01 = (2 u1 u2) / l00,
     //   l11 = sqrt(c * (1 + 2 u2²) + 2 u1²) / l00.
-    // Subtraction-free and exact to full working precision (reduces to
-    // constant-s_0 formula when rho = 0, c = 1).
+    // When `c == 0` (exact paraboloid limit `|rho| == 1`):
+    //   u1 is strictly nonzero (`w0 > |w1|`) and computed subtraction-free via
+    //   `w0 ± w1 = (1 + w2²) / (w0 ∓ w1)`, giving `l00 = sqrt(2)|u1|`,
+    //   `l01 = sgn(u1) sqrt(2) u2`, `l11 = 1`.
     let inv = eta.recip();
     let two: T = (2.0).as_T();
-    let u1 = if blk.rho == T::zero() {
-        -w[1]
-    } else {
-        blk.rho * w[0] - w[1]
-    };
     let u2 = -w[2];
-    let u1sq2 = two * (u1 * u1);
-    let u2sq2 = two * (u2 * u2);
     let c = blk.one_minus_rho2;
-    let l00 = (c + u1sq2).sqrt();
-    let l00_inv = l00.recip();
-    let l01 = (two * u1 * u2) * l00_inv;
-    let l11 = (c * (T::one() + u2sq2) + u1sq2).sqrt() * l00_inv;
+    let (l00, l01, l11) = if c == T::zero() {
+        let u1 = if blk.rho < T::zero() {
+            // rho == -1 => u1 = -(w0 + w1)
+            if w[1] < T::zero() {
+                -((T::one() + w[2] * w[2]) / (w[0] - w[1]))
+            } else {
+                -(w[0] + w[1])
+            }
+        } else {
+            // rho == +1 => u1 = w0 - w1
+            if w[1] > T::zero() {
+                (T::one() + w[2] * w[2]) / (w[0] + w[1])
+            } else {
+                w[0] - w[1]
+            }
+        };
+        let sqrt2 = T::SQRT_2();
+        let l00 = sqrt2 * u1.abs();
+        let l01 = if u1 < T::zero() {
+            -(sqrt2 * u2)
+        } else {
+            sqrt2 * u2
+        };
+        (l00, l01, T::one())
+    } else {
+        let u1 = if blk.rho == T::zero() {
+            -w[1]
+        } else {
+            blk.rho * w[0] - w[1]
+        };
+        let u1sq2 = two * (u1 * u1);
+        let u2sq2 = two * (u2 * u2);
+        let l00 = (c + u1sq2).sqrt();
+        let l00_inv = l00.recip();
+        let l01 = (two * u1 * u2) * l00_inv;
+        let l11 = (c * (T::one() + u2sq2) + u1sq2).sqrt() * l00_inv;
+        (l00, l01, l11)
+    };
     let s00 = l00 * inv;
     let s01 = l01 * inv;
     let s11 = l11 * inv;
@@ -435,13 +465,18 @@ fn detect_soc3_rank2<T: FloatT>(positions: &[usize], width: usize, a: &[T]) -> O
         return None;
     }
     let rho = get(row0[piv_c]) / get(row1[piv_c]);
-    if !rho.is_finite() || rho.abs() >= T::one() {
+    if !rho.is_finite() || rho.abs() > T::one() {
         return None;
     }
-    let one_minus_rho2 = (T::one() - rho) * (T::one() + rho);
-    if !(one_minus_rho2 > T::epsilon() * (1e6).as_T()) {
-        return None;
-    }
+    let one_minus_rho2 = if rho.abs() == T::one() {
+        T::zero()
+    } else {
+        let c = (T::one() - rho) * (T::one() + rho);
+        if !(c > T::epsilon() * (1e6).as_T()) {
+            return None;
+        }
+        c
+    };
     let tol = T::epsilon() * (32.0).as_T();
     for c in 0..width {
         let v0 = get(row0[c]);
@@ -552,7 +587,63 @@ impl<T: FloatT> EliminatedRows<T> {
         // A strict majority: any two panel columns share a row, so every
         // pair `out` scatters is a structural Schur entry.
         let threshold = (narrow / 2 + 1).max(16);
-        let dense: Vec<usize> = (0..n).filter(|&j| count[j] >= threshold).collect();
+        let mut dense: Vec<usize> = (0..n).filter(|&j| count[j] >= threshold).collect();
+        // Zero-fill clique completion: if a few remaining columns (e.g., an
+        // l=0 constant column in S-matrix bootstrap) co-occur in narrow rows
+        // with EVERY column already in `dense`, adding them preserves the
+        // structural Schur clique with zero fill-in while keeping 100% of
+        // blocks inside `soc_panel` and enabling `d == n` row-major GEMVs.
+        if !dense.is_empty() && dense.len() < n {
+            let mut in_dense = vec![false; n];
+            for &j in &dense {
+                in_dense[j] = true;
+            }
+            let mut cands: Vec<usize> = (0..n)
+                .filter(|&j| !in_dense[j] && count[j] > 0)
+                .collect();
+            cands.sort_unstable_by(|&a, &b| count[b].cmp(&count[a]));
+            if cands.len() <= 64 {
+                let mut cand_id = vec![usize::MAX; n];
+                for (ci, &j) in cands.iter().enumerate() {
+                    cand_id[j] = ci;
+                }
+                let mut cand_rows: Vec<Vec<usize>> = vec![Vec::new(); cands.len()];
+                for (i, &(start, end)) in rows.iter().enumerate() {
+                    if !is_wide(i) {
+                        for &j in &cols[start..end] {
+                            let ci = cand_id[j];
+                            if ci != usize::MAX {
+                                cand_rows[ci].push(i);
+                            }
+                        }
+                    }
+                }
+                let mut stamp = vec![0usize; n];
+                let mut cur_stamp = 0usize;
+                for (ci, &j) in cands.iter().enumerate() {
+                    cur_stamp += 1;
+                    let mut hit = 0usize;
+                    let need = dense.len();
+                    for &ri in &cand_rows[ci] {
+                        let (start, end) = rows[ri];
+                        for &col in &cols[start..end] {
+                            if in_dense[col] && stamp[col] != cur_stamp {
+                                stamp[col] = cur_stamp;
+                                hit += 1;
+                            }
+                        }
+                        if hit == need {
+                            break;
+                        }
+                    }
+                    if hit == need {
+                        in_dense[j] = true;
+                        dense.push(j);
+                    }
+                }
+                dense.sort_unstable();
+            }
+        }
         let mut slot = vec![usize::MAX; n];
         for (d, &j) in dense.iter().enumerate() {
             slot[j] = d;
@@ -1426,7 +1517,8 @@ impl<T: FloatT> EliminatedRows<T> {
         {
             let mut rest = &mut *y;
             let mut at = 0usize;
-            let mut items: Vec<(&mut [T], &[T], Option<T>)> = Vec::with_capacity(soc.blocks.len());
+            let mut items: Vec<(&mut [T], &[T], Option<T>)> =
+                Vec::with_capacity(soc.blocks.len());
             let mut non_panel_handled = true;
             for ((blk, &off), &start) in soc
                 .blocks
@@ -1470,6 +1562,141 @@ impl<T: FloatT> EliminatedRows<T> {
         if !soc.non_panel_rows.is_empty() {
             plan.unwrap()
                 .forward_rows_local(a, &soc.non_panel_rows, y, x, alpha, beta);
+        }
+        true
+    }
+
+    /// Parallel row-major transpose GEMV `y = alpha * Aᵀ * x + beta * y` using
+    /// `soc.a_rows` when all rows are contiguous panel-only SOC/PSD2 blocks
+    /// covering `0..m` with `d == y.len()`. For `Soc3Rank2`, fuses `x0 * rho + x1`
+    /// before the multiply-accumulate, cutting work by 1/3 with unit-stride reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transpose_gemv(
+        &self,
+        a: &CscMatrix<T>,
+        y: &mut [T],
+        x: &[T],
+        alpha: T,
+        beta: T,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> bool {
+        if !T::IS_MPFR || a.nnz() < 4 * a.m {
+            return false;
+        }
+        let Some(soc) = self.soc_panel.as_ref() else {
+            return false;
+        };
+        let d = self.dense.len();
+        if !soc.filled
+            || soc.sharded
+            || soc.k == 0
+            || d == 0
+            || d != y.len()
+            || !soc.non_panel_rows.is_empty()
+            || !self.dense.iter().enumerate().all(|(i, &c)| i == c)
+        {
+            return false;
+        }
+        let has_rank2 = soc
+            .blocks
+            .iter()
+            .any(|b| b.kind == PanelBlockKind::Soc3Rank2);
+        let fast_rank2 = has_rank2
+            && soc.uniform_dim == Some(2)
+            && soc.blocks.len() * 3 == x.len()
+            && soc
+                .block_global_starts
+                .iter()
+                .enumerate()
+                .all(|(i, &g)| g == 3 * i);
+        let fast_plain = !has_rank2
+            && soc.k == x.len()
+            && soc
+                .block_global_starts
+                .iter()
+                .zip(&soc.block_row_offsets)
+                .all(|(&g, &off)| g == off);
+        if !fast_rank2 && !fast_plain {
+            return false;
+        }
+        let zero = T::zero();
+        let one = T::one();
+        if beta == zero {
+            y.fill(zero);
+        } else if beta == -one {
+            for v in y.iter_mut() {
+                *v = -*v;
+            }
+        } else if beta != one {
+            for v in y.iter_mut() {
+                *v *= beta;
+            }
+        }
+        if alpha == zero {
+            return true;
+        }
+        let a_rows = &soc.a_rows;
+        let blocks = &soc.blocks;
+        let workers = pool.map_or(1, |p| p.current_num_threads());
+        let n_items = if fast_rank2 { blocks.len() } else { soc.k };
+        let chunks = workers.min(n_items.div_ceil(32)).max(1);
+        let accum_chunk = |c: usize| -> Vec<T> {
+            let mut acc = vec![zero; d];
+            let i0 = c * n_items / chunks;
+            let i1 = (c + 1) * n_items / chunks;
+            if fast_rank2 {
+                for bi in i0..i1 {
+                    let rho = blocks[bi].rho;
+                    let w1 = if rho == zero {
+                        x[3 * bi + 1]
+                    } else {
+                        crate::algebra::fast_fma(rho, x[3 * bi], x[3 * bi + 1])
+                    };
+                    let w2 = x[3 * bi + 2];
+                    let r1 = &a_rows[(2 * bi) * d..(2 * bi + 1) * d];
+                    let r2 = &a_rows[(2 * bi + 1) * d..(2 * bi + 2) * d];
+                    if w1 != zero {
+                        for (dst, &a_val) in acc.iter_mut().zip(r1) {
+                            *dst = crate::algebra::fast_fma(w1, a_val, *dst);
+                        }
+                    }
+                    if w2 != zero {
+                        for (dst, &a_val) in acc.iter_mut().zip(r2) {
+                            *dst = crate::algebra::fast_fma(w2, a_val, *dst);
+                        }
+                    }
+                }
+            } else {
+                for r in i0..i1 {
+                    let w = x[r];
+                    if w != zero {
+                        let row = &a_rows[r * d..(r + 1) * d];
+                        for (dst, &a_val) in acc.iter_mut().zip(row) {
+                            *dst = crate::algebra::fast_fma(w, a_val, *dst);
+                        }
+                    }
+                }
+            }
+            acc
+        };
+        let partials: Vec<Vec<T>> = if chunks > 1 {
+            pool.unwrap()
+                .install(|| (0..chunks).into_par_iter().map(accum_chunk).collect())
+        } else {
+            vec![accum_chunk(0)]
+        };
+        for j in 0..d {
+            let mut sum = zero;
+            for p in &partials {
+                sum += p[j];
+            }
+            if alpha == one {
+                y[j] += sum;
+            } else if alpha == -one {
+                y[j] -= sum;
+            } else {
+                y[j] = crate::algebra::fast_fma(alpha, sum, y[j]);
+            }
         }
         true
     }
@@ -1859,7 +2086,7 @@ mod soc3_rank2_tests {
                 }
             }
         }
-        for &rho in &[0.0, -0.5, -0.999999, 0.75] {
+        for &rho in &[0.0, -0.5, -0.999999, -1.0, 0.75, 1.0] {
             check::<f64>(rho);
             check::<sdpx_arithmetic::Bits128>(rho);
             check::<sdpx_arithmetic::Bits512>(rho);

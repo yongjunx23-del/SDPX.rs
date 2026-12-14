@@ -259,7 +259,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         let unrefined = self
             .unrefined
             .take()
-            .filter(|_| T::IS_MPFR && self.fused_sampled() && settings.iterative_refinement_enable);
+            .filter(|_| T::IS_MPFR && settings.iterative_refinement_enable);
         self.counters.batches += 1;
         self.counters.rhs_applied += cols as u64;
         let reduced_width = n + self.retained_rows.len();
@@ -442,7 +442,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     /// Λ35-rs iteration).
     fn scale_solution(&mut self, x: &[T], prepared: bool) -> bool {
         let z = &x[self.n..];
-        if prepared {
+        let has_psd = self
+            .blocks
+            .iter()
+            .any(|b| matches!(b.scaling, Scaling::Psd(_)));
+        if prepared && has_psd {
             self.workh.fill(T::zero());
             let offset = self.blocks.first().map_or(0, |b| b.rows.start);
             for block in self.blocks.iter_mut() {
@@ -542,6 +546,57 @@ impl<T: FloatT> RowFloor<T> {
                 let (f, ax) = (vec![0f64; ax.len()], ax.to_vec());
                 return Some(Self {
                     ug: T::zero(),
+                    ua,
+                    f,
+                    ax,
+                });
+            }
+            Scaling::Orthant { w, .. } => {
+                let (ua, ax) = linear();
+                let ax = ax.to_vec();
+                let wmax = w.iter().fold(T::zero(), |m, &v| T::max(m, v.abs()));
+                let zmax = z.iter().fold(T::zero(), |m, &v| T::max(m, v.abs()));
+                let mut f = vec![0f64; z.len()];
+                if wmax > T::zero() && zmax > T::zero() {
+                    let conv = |v: T| v.to_f64().unwrap_or(0.0);
+                    for (fi, (&wi, &zi)) in f.iter_mut().zip(w.iter().zip(z.iter())) {
+                        let wf = conv(wi.abs() / wmax);
+                        let zf = conv(zi.abs() / zmax);
+                        *fi = wf * wf * zf;
+                    }
+                }
+                return Some(Self {
+                    ug: wmax * wmax * zmax,
+                    ua,
+                    f,
+                    ax,
+                });
+            }
+            Scaling::SocElim { w, eta, .. } => {
+                let (ua, ax) = linear();
+                let ax = ax.to_vec();
+                let wmax = w.iter().fold(T::zero(), |m, &v| T::max(m, v.abs()));
+                let zmax = z.iter().fold(T::zero(), |m, &v| T::max(m, v.abs()));
+                let mut f = vec![0f64; z.len()];
+                let eta2 = *eta * *eta;
+                let w_scale = T::max(T::one(), wmax);
+                if eta2 > T::zero() && zmax > T::zero() {
+                    let conv = |v: T| v.to_f64().unwrap_or(0.0);
+                    let mut wz = 0.0f64;
+                    let w_inv_scale = T::recip(w_scale);
+                    let z_inv = T::recip(zmax);
+                    for (&wi, &zi) in w.iter().zip(z.iter()) {
+                        wz += conv(wi.abs() * w_inv_scale) * conv(zi.abs() * z_inv);
+                    }
+                    let inv_ws2 = conv(w_inv_scale * w_inv_scale);
+                    for (fi, (&wi, &zi)) in f.iter_mut().zip(w.iter().zip(z.iter())) {
+                        let wf = conv(wi.abs() * w_inv_scale);
+                        let zf = conv(zi.abs() * z_inv);
+                        *fi = zf * inv_ws2 + 2.0 * wf * wz;
+                    }
+                }
+                return Some(Self {
+                    ug: eta2 * (w_scale * w_scale) * zmax,
                     ua,
                     f,
                     ax,

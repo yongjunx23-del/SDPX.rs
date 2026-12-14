@@ -571,4 +571,6 @@ mod mpfr;
 mod rns_blas;
 pub(crate) use rns_blas::microgemm::{concurrent_f64_gemm, gemm_f64_ab};
 pub(crate) use rns_blas::trim_buffers as trim_rns_buffers;
-pub(crate) use rns_blas::{measured_ways, planned_ways, split_hint, with_split_hint, ResidueCache};
+pub(crate) use rns_blas::{
+    measured_ways, planned_ways, split_hint, with_split_hint, ResidueCache,
+};

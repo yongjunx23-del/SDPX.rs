@@ -19,8 +19,11 @@
 use crate::algebra::{CscMatrix, FloatT};
 use crate::qdldl::{QDLDLFactorisation, QDLDLSettings};
 
-/// Minimum KKT dimension where `f64` preconditioning beats full-precision
-/// factorization after accounting for exact-residual IR steps.
+/// Minimum dense SPD (`n_neg == 0`) KKT dimension where `f64` LAPACK Cholesky
+/// preconditioning beats full-precision factorization.
+const MIN_DENSE_SPD_MIXED_DIM: usize = 64;
+/// Minimum general KKT dimension where `f64` preconditioning beats
+/// full-precision factorization after accounting for exact-residual IR steps.
 const MIN_MIXED_DIM: usize = 128;
 /// Cap dense `f64` workspace at `4096 × 4096` (~128 MiB).
 const MAX_DENSE_DIM: usize = 4096;
@@ -196,7 +199,7 @@ impl<T: FloatT> MixedF64Precond<T> {
             return false;
         }
         let dim = kkt.n;
-        if dim < MIN_MIXED_DIM || dim > MAX_SPARSE_DIM || dsigns.len() != dim {
+        if dim < MIN_DENSE_SPD_MIXED_DIM || dim > MAX_SPARSE_DIM || dsigns.len() != dim {
             return false;
         }
         let mut n_pos = 0usize;
@@ -208,6 +211,9 @@ impl<T: FloatT> MixedF64Precond<T> {
             }
         }
         let n_neg = dim - n_pos;
+        if n_neg > 0 && dim < MIN_MIXED_DIM {
+            return false;
+        }
         if !self.extract_equilibration(kkt, dsigns) {
             return false;
         }
@@ -224,6 +230,9 @@ impl<T: FloatT> MixedF64Precond<T> {
             return false;
         }
 
+        if dim < MIN_MIXED_DIM {
+            return false;
+        }
         if self.try_factor_sparse(kkt, dsigns) {
             self.backend = Backend::SparseQdldl;
             return true;

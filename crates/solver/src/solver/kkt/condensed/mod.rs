@@ -759,9 +759,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         alpha: T,
         beta: T,
     ) {
-        if !transpose && world.is_none() {
+        if world.is_none() {
             if let Some(elim) = eliminated {
-                if elim.try_forward_gemv(a, plan, y, x, alpha, beta, pool) {
+                if !transpose {
+                    if elim.try_forward_gemv(a, plan, y, x, alpha, beta, pool) {
+                        return;
+                    }
+                } else if elim.try_transpose_gemv(a, y, x, alpha, beta, pool) {
                     return;
                 }
             }

@@ -1218,7 +1218,9 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
             let nhi = hi.max(w[1]);
             let cur_spread = hi.saturating_sub(lo);
             let new_spread = nhi.saturating_sub(nlo);
-            if new_spread > 192 && new_spread > cur_spread.saturating_add(64) {
+            let max_spread_cap = if N <= 2 { 64 } else { 192 };
+            let spread_step = if N <= 2 { 32 } else { 64 };
+            if new_spread > max_spread_cap && new_spread > cur_spread.saturating_add(spread_step) {
                 break;
             }
             (lo, hi) = (nlo, nhi);
