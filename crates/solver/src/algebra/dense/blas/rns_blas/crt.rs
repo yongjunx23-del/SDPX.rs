@@ -1391,9 +1391,135 @@ unsafe fn pack_step(
     }
 }
 
+/// Compile-time-width 8-chunk carry propagation + branchless constant-shift byte-packing.
+/// Keeps the loop-carried dependency strictly to `add + sar imm8` (2 cycles/chunk) while
+/// bit-packing and unaligned stores execute completely off the carry critical path.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,bmi2")]
+unsafe fn pack_loop_avx512dq_const<const W: u32>(
+    digits: &[f64],
+    ptr: *mut u64,
+) -> (usize, u64, i64) {
+    use std::arch::x86_64::{_mm512_cvttpd_epi64, _mm512_loadu_pd, _mm512_storeu_si512};
+    let chunks = digits.len();
+    let mask = (1i64 << W) - 1;
+    let mut byte_ptr = ptr as *mut u8;
+    let mut carry = 0i64;
+    let mut k = 0usize;
+    while k + 8 <= chunks {
+        let mut vals = [0i64; 8];
+        // SAFETY: `k + 8 <= chunks`; CRT digit sums are finite exact integers bounded by |y| < 2^53.
+        unsafe {
+            let vd = _mm512_loadu_pd(digits.as_ptr().add(k));
+            let vi = _mm512_cvttpd_epi64(vd);
+            _mm512_storeu_si512(vals.as_mut_ptr().cast(), vi);
+        }
+        let mut d = [0u64; 8];
+        for i in 0..8 {
+            let t = vals[i] + carry;
+            carry = t >> W;
+            d[i] = (t & mask) as u64;
+        }
+        // SAFETY: `byte_off + (if W <= 24 { 24 } else { 32 }) <= out_len * 8` for `k + 8 <= chunks`
+        // and `W in 20..=25` since `out_len = nbits.div_ceil(64) + 1`.
+        unsafe {
+            match W {
+                20 => {
+                    let w0 = d[0] | (d[1] << 20) | (d[2] << 40) | (d[3] << 60);
+                    let w1 = (d[3] >> 4) | (d[4] << 16) | (d[5] << 36) | (d[6] << 56);
+                    let w2 = (d[6] >> 8) | (d[7] << 12);
+                    (byte_ptr as *mut u64).write_unaligned(w0);
+                    (byte_ptr.add(8) as *mut u64).write_unaligned(w1);
+                    (byte_ptr.add(16) as *mut u64).write_unaligned(w2);
+                }
+                21 => {
+                    let w0 = d[0] | (d[1] << 21) | (d[2] << 42) | (d[3] << 63);
+                    let w1 = (d[3] >> 1) | (d[4] << 20) | (d[5] << 41) | (d[6] << 62);
+                    let w2 = (d[6] >> 2) | (d[7] << 19);
+                    (byte_ptr as *mut u64).write_unaligned(w0);
+                    (byte_ptr.add(8) as *mut u64).write_unaligned(w1);
+                    (byte_ptr.add(16) as *mut u64).write_unaligned(w2);
+                }
+                22 => {
+                    let w0 = d[0] | (d[1] << 22) | (d[2] << 44);
+                    let w1 = (d[2] >> 20) | (d[3] << 2) | (d[4] << 24) | (d[5] << 46);
+                    let w2 = (d[5] >> 18) | (d[6] << 4) | (d[7] << 26);
+                    (byte_ptr as *mut u64).write_unaligned(w0);
+                    (byte_ptr.add(8) as *mut u64).write_unaligned(w1);
+                    (byte_ptr.add(16) as *mut u64).write_unaligned(w2);
+                }
+                23 => {
+                    let w0 = d[0] | (d[1] << 23) | (d[2] << 46);
+                    let w1 = (d[2] >> 18) | (d[3] << 5) | (d[4] << 28) | (d[5] << 51);
+                    let w2 = (d[5] >> 13) | (d[6] << 10) | (d[7] << 33);
+                    (byte_ptr as *mut u64).write_unaligned(w0);
+                    (byte_ptr.add(8) as *mut u64).write_unaligned(w1);
+                    (byte_ptr.add(16) as *mut u64).write_unaligned(w2);
+                }
+                24 => {
+                    let w0 = d[0] | (d[1] << 24) | (d[2] << 48);
+                    let w1 = (d[2] >> 16) | (d[3] << 8) | (d[4] << 32) | (d[5] << 56);
+                    let w2 = (d[5] >> 8) | (d[6] << 16) | (d[7] << 40);
+                    (byte_ptr as *mut u64).write_unaligned(w0);
+                    (byte_ptr.add(8) as *mut u64).write_unaligned(w1);
+                    (byte_ptr.add(16) as *mut u64).write_unaligned(w2);
+                }
+                25 => {
+                    let w0 = d[0] | (d[1] << 25) | (d[2] << 50);
+                    let w1 = (d[2] >> 14) | (d[3] << 11) | (d[4] << 36) | (d[5] << 61);
+                    let w2 = (d[5] >> 3) | (d[6] << 22) | (d[7] << 47);
+                    let w3 = d[7] >> 17;
+                    (byte_ptr as *mut u64).write_unaligned(w0);
+                    (byte_ptr.add(8) as *mut u64).write_unaligned(w1);
+                    (byte_ptr.add(16) as *mut u64).write_unaligned(w2);
+                    (byte_ptr.add(24) as *mut u64).write_unaligned(w3);
+                }
+                _ => unreachable!(),
+            }
+            byte_ptr = byte_ptr.add(W as usize);
+        }
+        k += 8;
+    }
+    let byte_off = (k / 8) * (W as usize);
+    let mut written = byte_off / 8;
+    let rem_bytes = byte_off % 8;
+    let mut filled = (rem_bytes * 8) as u32;
+    let mut acc = 0u64;
+    if rem_bytes > 0 {
+        let mut tmp = [0u8; 8];
+        // SAFETY: all bytes in `0..byte_off` were written above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (ptr as *const u8).add(written * 8),
+                tmp.as_mut_ptr(),
+                rem_bytes,
+            );
+        }
+        acc = u64::from_le_bytes(tmp);
+    }
+    while k < chunks {
+        // SAFETY: `k < chunks`; CRT digit sums are finite exact integers bounded by |y| < 2^53.
+        unsafe {
+            let v = digits.get_unchecked(k).to_int_unchecked::<i64>();
+            pack_step(v, W, mask, ptr, &mut written, &mut carry, &mut acc, &mut filled);
+        }
+        k += 1;
+    }
+    (written, acc, carry)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,bmi2")]
 unsafe fn pack_loop_avx512dq_bmi2(digits: &[f64], width: u32, ptr: *mut u64) -> (usize, u64, i64) {
+    match width {
+        20 => return unsafe { pack_loop_avx512dq_const::<20>(digits, ptr) },
+        21 => return unsafe { pack_loop_avx512dq_const::<21>(digits, ptr) },
+        22 => return unsafe { pack_loop_avx512dq_const::<22>(digits, ptr) },
+        23 => return unsafe { pack_loop_avx512dq_const::<23>(digits, ptr) },
+        24 => return unsafe { pack_loop_avx512dq_const::<24>(digits, ptr) },
+        25 => return unsafe { pack_loop_avx512dq_const::<25>(digits, ptr) },
+        _ => {}
+    }
     use std::arch::x86_64::{_mm512_cvttpd_epi64, _mm512_loadu_pd, _mm512_storeu_si512};
     let chunks = digits.len();
     let mask = (1i64 << width) - 1;
