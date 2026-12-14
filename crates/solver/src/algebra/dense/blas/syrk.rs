@@ -33,6 +33,89 @@ where
     }
 }
 
+/// Dispatch upper-triangle `C = alpha * op(A) * op(A)^T` (or `A^T * A`) with
+/// optional Rayon pool (`beta = 0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn syrk_upper_dispatch<T: FloatT>(
+    trans: u8,
+    d: usize,
+    k: usize,
+    alpha: T,
+    a: &[T],
+    lda: usize,
+    gram: &mut [T],
+    pool: Option<&rayon::ThreadPool>,
+    tile: usize,
+) {
+    let di = i32::try_from(d).unwrap();
+    let ki = i32::try_from(k).unwrap();
+    let ldai = i32::try_from(lda).unwrap();
+    match pool.filter(|p| p.current_num_threads() > 1) {
+        Some(pool) => T::xsyrk_pool(
+            b'U',
+            trans,
+            di,
+            ki,
+            alpha,
+            a,
+            ldai,
+            T::zero(),
+            gram,
+            di,
+            pool,
+            tile,
+        ),
+        None => T::xsyrk(b'U', trans, di, ki, alpha, a, ldai, T::zero(), gram, di),
+    }
+}
+
+#[test]
+fn syrk_upper_dispatch_covers_alpha_stride_layouts_and_pools() {
+    // Non-unit alpha, strided lda > k_main, both 'T' and 'N' layouts, 1-thread and 2-thread pools.
+    let (d, k, lda) = (3usize, 2usize, 4usize);
+    // Column-major lda × d matrix with sentinel garbage in rows k..lda.
+    let mut a_t = vec![999.0f64; lda * d];
+    // Effective k × d matrix: [[1, 2, 3], [4, 5, 6]]
+    a_t[0] = 1.0;
+    a_t[1] = 4.0;
+    a_t[lda] = 2.0;
+    a_t[lda + 1] = 5.0;
+    a_t[2 * lda] = 3.0;
+    a_t[2 * lda + 1] = 6.0;
+
+    // Row-major k × d (== col-major d × k) for 'N' layout.
+    let a_n = vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let alpha = 2.5f64;
+    // Upper triangle of 2.5 * A^T A:
+    // (0,0)=2.5*17=42.5, (0,1)=2.5*22=55.0, (1,1)=2.5*29=72.5,
+    // (0,2)=2.5*27=67.5, (1,2)=2.5*36=90.0, (2,2)=2.5*45=112.5
+    let expected = [
+        (0, 0, 42.5),
+        (0, 1, 55.0),
+        (1, 1, 72.5),
+        (0, 2, 67.5),
+        (1, 2, 90.0),
+        (2, 2, 112.5),
+    ];
+
+    for workers in [0usize, 1, 2] {
+        let pool = (workers > 0).then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+        });
+        let mut g_t = vec![-123.0f64; d * d];
+        syrk_upper_dispatch(b'T', d, k, alpha, &a_t, lda, &mut g_t, pool.as_ref(), 1);
+        let mut g_n = vec![-123.0f64; d * d];
+        syrk_upper_dispatch(b'N', d, k, alpha, &a_n, d, &mut g_n, pool.as_ref(), 1);
+        for &(i, j, val) in &expected {
+            assert!((g_t[i + j * d] - val).abs() < 1e-12);
+            assert!((g_n[i + j * d] - val).abs() < 1e-12);
+        }
+    }
+}
+
 macro_rules! generate_test_syrk {
     ($fxx:ty, $test_name:ident) => {
         #[test]

@@ -44,8 +44,12 @@ pub struct DefaultProblemData<T> {
     pub(crate) presolver: Option<Presolver<T>>,
     pub(crate) dropped_zeros: usize, // number of eliminated structural zeros
 
-    /// Input q and sampled operator for `find_dual_feasible` (sampled only).
-    pub(crate) jump: Option<(Vec<T>, std::sync::Arc<SampledOperator<T>>)>,
+    /// Input q, original cones, and original sampled operator for `find_dual_feasible`.
+    pub(crate) jump: Option<(
+        Vec<T>,
+        Vec<SupportedConeT<T>>,
+        std::sync::Arc<SampledOperator<T>>,
+    )>,
 }
 
 impl<T> DefaultProblemData<T>
@@ -160,9 +164,13 @@ where
         if !P.is_triu() {
             P = Cow::Owned(P.to_triu());
         }
-        let jump = sampled
-            .filter(|_| settings.find_dual_feasible)
-            .map(|op| (q.to_vec(), std::sync::Arc::new(op.clone())));
+        let jump = sampled.filter(|_| settings.find_dual_feasible).map(|op| {
+            (
+                q.to_vec(),
+                input_cones.to_vec(),
+                std::sync::Arc::new(op.clone()),
+            )
+        });
 
         // Cap only declared orthant bounds, before presolve can create new
         // orthant rows from SOC tails. Finite matrix and equality entries

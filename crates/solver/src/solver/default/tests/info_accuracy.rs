@@ -356,3 +356,193 @@ fn ordinary_convergence_requires_gap_and_both_residuals() {
         assert_eq!(info.status, SolverStatus::MaxIterations);
     }
 }
+
+#[test]
+fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() {
+    use crate::solver::IPSolver;
+
+    // 1. Exact review counterexample:
+    // Source: min -x s.t. -x <= 0 (unbounded).
+    // Target: append x <= 1 (optimum -1 at x = 1).
+    // Synthetic checkpoint with tau = 2^-34, x = s = kappa = 1, z = 2^-34.
+    let mut cfg = settings::<f64>();
+    cfg.verbose = false;
+    let p = CscMatrix::zeros((1, 1));
+    let q = [-1.0];
+    let a_src = CscMatrix::from(&[[-1.0]]);
+    let b_src = [0.0];
+    let c_src = [SupportedConeT::NonnegativeConeT(1)];
+
+    let mut src_solver = DefaultSolver::new(&p, &q, &a_src, &b_src, &c_src, cfg.clone()).unwrap();
+    src_solver.solve();
+    assert_eq!(src_solver.solution.status, SolverStatus::DualInfeasible);
+
+    let a_tgt = CscMatrix::from(&[[-1.0], [1.0]]);
+    let b_tgt = [0.0, 1.0];
+    let c_tgt = [
+        SupportedConeT::NonnegativeConeT(1),
+        SupportedConeT::NonnegativeConeT(1),
+    ];
+
+    // Cold solve of bounded target.
+    let mut cold = DefaultSolver::new(&p, &q, &a_tgt, &b_tgt, &c_tgt, cfg.clone()).unwrap();
+    cold.solve();
+    assert_eq!(cold.solution.status, SolverStatus::Solved);
+    assert!((cold.solution.obj_val - (-1.0)).abs() < 1e-7);
+
+    // Restarted solve from actual unbounded solver checkpoint must NOT declare DualInfeasible.
+    let mut restarted = DefaultSolver::new(&p, &q, &a_tgt, &b_tgt, &c_tgt, cfg.clone()).unwrap();
+    restarted.warm_start_from(&src_solver).unwrap();
+    restarted.solve();
+    assert_eq!(
+        restarted.solution.status,
+        SolverStatus::Solved,
+        "restarted bounded LP must solve instead of falsely certifying DualInfeasible"
+    );
+    assert!((restarted.solution.obj_val - (-1.0)).abs() < 1e-7);
+
+    // Direct replay of the synthetic restart state: L = 2^34, x = s0 = kappa = L, z0 = tau = 1, s1 = z1 = 1000.
+    let mut data_tgt = DefaultProblemData::new(&p, &q, &a_tgt, &b_tgt, &c_tgt, &cfg);
+    let big = 2.0f64.powi(34);
+    let vars_bad = DefaultVariables {
+        x: vec![big],
+        s: vec![big, 1000.0],
+        z: vec![1.0, 1000.0],
+        τ: 1.0,
+        κ: big,
+        fixed_tau: false,
+    };
+    let mut res = DefaultResiduals::new(1, 2);
+    res.update(&vars_bad, &data_tgt);
+    let mut info = DefaultInfo::new();
+    info.update(&mut data_tgt, &vars_bad, &res, &Timers::default());
+    info.check_convergence_full(&res, &cfg);
+    assert_eq!(
+        info.status,
+        SolverStatus::Unsolved,
+        "bounded LP ray with ||Ax+s||/(-q^Tx) > 1 must never pass DualInfeasible"
+    );
+    info.status = SolverStatus::MaxIterations;
+    info.post_process(&res, &cfg);
+    assert_eq!(
+        info.status,
+        SolverStatus::MaxIterations,
+        "reduced-accuracy check must also reject the invalid ray"
+    );
+
+    // 2. Ray-scaling invariance across powers of two spanning both sides of unity,
+    // with both unit and non-unit Ruiz equilibration, for primal and dual infeasibility.
+    for equil in [false, true] {
+        let mut s = settings::<f64>();
+        s.equilibrate_enable = equil;
+        // Primal-infeasible problem: x >= 0, -x <= -1 (wait: A x + s = b with A = [[1], [-1]], b = [0, -1], s >= 0 -> x <= 0 and x >= 1).
+        let a_pinf = CscMatrix::from(&[[1.0], [-1.0]]);
+        let b_pinf = [0.0, -1.0];
+        let q_pinf = [1.0];
+        let p_pinf = CscMatrix::zeros((1, 1));
+        let cones_pinf = [SupportedConeT::NonnegativeConeT(2)];
+        let mut d_pinf =
+            DefaultProblemData::new(&p_pinf, &q_pinf, &a_pinf, &b_pinf, &cones_pinf, &s);
+        if equil {
+            d_pinf.equilibrate(&CompositeCone::new(&cones_pinf), &s);
+        }
+        let eq_c = d_pinf.equilibration.c;
+        let eq_einv = d_pinf.equilibration.einv.clone();
+        for exp in [-30i32, -10, 0, 10, 30] {
+            let alpha = 2.0f64.powi(exp);
+            // Valid primal-infeas ray in original coords: z = alpha * [1, 1] => A^T z = 0, b^T z = -alpha < 0.
+            let v_ok = DefaultVariables {
+                x: vec![0.0],
+                s: vec![0.0, 0.0],
+                z: vec![alpha * eq_c * eq_einv[0], alpha * eq_c * eq_einv[1]],
+                τ: 1e-12 * alpha,
+                κ: alpha,
+                fixed_tau: false,
+            };
+            let mut r = DefaultResiduals::new(1, 2);
+            r.update(&v_ok, &d_pinf);
+            let mut inf = DefaultInfo::new();
+            inf.update(&mut d_pinf, &v_ok, &r, &Timers::default());
+            inf.check_convergence_full(&r, &s);
+            assert_eq!(
+                inf.status,
+                SolverStatus::PrimalInfeasible,
+                "valid primal ray must be accepted at scale 2^{exp}, equil={equil}"
+            );
+
+            // Invalid primal ray: z = alpha * [0.5, 1.0] => ||A^T z|| / (-b^T z) = 0.5 >> tol.
+            let v_bad = DefaultVariables {
+                x: vec![0.0],
+                s: vec![0.0, 0.0],
+                z: vec![0.5 * alpha * eq_c * eq_einv[0], alpha * eq_c * eq_einv[1]],
+                τ: 1e-12 * alpha,
+                κ: alpha,
+                fixed_tau: false,
+            };
+            r.update(&v_bad, &d_pinf);
+            let mut inf2 = DefaultInfo::new();
+            inf2.update(&mut d_pinf, &v_bad, &r, &Timers::default());
+            inf2.check_convergence_full(&r, &s);
+            assert_eq!(
+                inf2.status,
+                SolverStatus::Unsolved,
+                "invalid primal ray must be rejected at scale 2^{exp}, equil={equil}"
+            );
+        }
+
+        // Dual-infeasible scaling invariance (with non-zero P and A, equil on/off).
+        let p_dinf = CscMatrix::from(&[[0.0, 0.0], [0.0, 4.0]]);
+        let q_dinf = [-2.0, 1.0];
+        let a_dinf = CscMatrix::from(&[[-3.0, 0.0], [0.0, 1.0]]);
+        let b_dinf = [0.0, 1.0];
+        let cones_dinf = [SupportedConeT::NonnegativeConeT(2)];
+        let mut d_dinf =
+            DefaultProblemData::new(&p_dinf, &q_dinf, &a_dinf, &b_dinf, &cones_dinf, &s);
+        if equil {
+            d_dinf.equilibrate(&CompositeCone::new(&cones_dinf), &s);
+        }
+        let eqd_dinv = d_dinf.equilibration.dinv.clone();
+        let eqd_e = d_dinf.equilibration.e.clone();
+        for exp in [-30i32, -10, 0, 10, 30] {
+            let alpha = 2.0f64.powi(exp);
+            // Valid dual ray: x = alpha * [1, 0], s = alpha * [3, 0] => Px = 0, Ax + s = 0, q^T x = -2*alpha < 0.
+            let v_ok = DefaultVariables {
+                x: vec![alpha * eqd_dinv[0], 0.0],
+                s: vec![3.0 * alpha * eqd_e[0], 0.0],
+                z: vec![0.0, 0.0],
+                τ: 1e-12 * alpha,
+                κ: alpha,
+                fixed_tau: false,
+            };
+            let mut r = DefaultResiduals::new(2, 2);
+            r.update(&v_ok, &d_dinf);
+            let mut inf = DefaultInfo::new();
+            inf.update(&mut d_dinf, &v_ok, &r, &Timers::default());
+            inf.check_convergence_full(&r, &s);
+            assert_eq!(
+                inf.status,
+                SolverStatus::DualInfeasible,
+                "valid dual ray must be accepted at scale 2^{exp}, equil={equil}"
+            );
+
+            // Invalid dual ray: x = alpha * [1, 0.1] => ||Px||/(-q^Tx) = 0.4/1.9 >> tol.
+            let v_bad = DefaultVariables {
+                x: vec![alpha * eqd_dinv[0], 0.1 * alpha * eqd_dinv[1]],
+                s: vec![3.0 * alpha * eqd_e[0], 0.0],
+                z: vec![0.0, 0.0],
+                τ: 1e-12 * alpha,
+                κ: alpha,
+                fixed_tau: false,
+            };
+            r.update(&v_bad, &d_dinf);
+            let mut inf2 = DefaultInfo::new();
+            inf2.update(&mut d_dinf, &v_bad, &r, &Timers::default());
+            inf2.check_convergence_full(&r, &s);
+            assert_eq!(
+                inf2.status,
+                SolverStatus::Unsolved,
+                "invalid dual ray must be rejected at scale 2^{exp}, equil={equil}"
+            );
+        }
+    }
+}

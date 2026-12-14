@@ -117,23 +117,29 @@ Each HSD iteration:
    once α ≥ 0.9) — and updates the iterate, keeping the previous accepted
    iterate for rollback recovery.
 
-Newton solves use iterative refinement against the true, unshifted operator;
-batched right-hand sides share each correction solve, and on the parallel
-Float64 row plan each residual pass (MPFR exact residual rows and serial
-Float64 residuals run per right-hand side).
-At MPFR precision every refinement residual row is an exact dot product
-rounded once, so refinement keeps working on badly scaled bootstrap systems.
+Newton solves use iterative refinement against the true, unshifted original
+operator (never compressed elimination panels); batched right-hand sides share
+each correction solve, and on the parallel Float64 row plan each residual pass
+(MPFR exact residual rows and serial Float64 residuals run per right-hand side).
+At MPFR precision every refinement residual row is an exact dot product rounded
+once, so refinement keeps working on badly scaled bootstrap systems.
 Refined right-hand sides use their own residual and measured correction gain;
 stalls from another right-hand side or factorization do not skip refinement.
-MPFR fused sampled solves can leave the affine predictor unrefined; the
-combined direction is refined with unchanged tolerances.
+MPFR condensed KKT solves may leave the affine predictor unrefined (via
+`skip_refinement` on the marked predictor solve); the combined direction is
+always strictly refined with unchanged tolerances.
 Condensed solves retain the final accepted H·z product in refinement workspace
 and snapshot only earlier right-hand sides. MPI completes the product gather
 before marking it valid; rejected refinement steps restore the accepted product.
-Clarabel stopping rules, reduced tolerances, infeasibility detection,
-regularization with escalation and the distinct `AlmostSolved` status are
-part of the engine. There is no low-precision solver, mixed-precision
-factorization or precision-ladder warm start.
+Clarabel stopping rules (with scale-invariant original-coordinate infeasibility
+certificate ratios), reduced tolerances, regularization with escalation and the
+distinct `AlmostSolved` status are part of the engine.
+For eligible large dense MPFR KKT systems (`n >= 64` SPD or `n >= 128`
+indefinite), the direct solver may first factor an equilibrated binary64
+LAPACK preconditioner (`MixedF64Precond`) and run stationary IR + short
+GMRES-IR certified strictly against a fresh full-precision residual `b - K·x`
+with finite rounding-floor targets; any column that fails strict certification
+falls back automatically to the full-precision MPFR factorization.
 The default MPFR shift starts at zero. After a failed factor, its first retry
 is at least `eps · max|diag(KKT)|`, then follows the existing ×100 escalation;
 refinement still uses the unshifted operator.

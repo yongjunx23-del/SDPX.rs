@@ -359,39 +359,12 @@ pub fn sdpb_out<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path, out: &Path
     result
 }
 
-/// Cholesky of a symmetric positive definite matrix (row-major, in place);
-/// returns the smallest pivot relative to the largest diagonal, or None
-/// at the first nonpositive pivot.
-fn cholesky<T: Scalar>(a: &mut [T], n: usize) -> Option<T> {
-    let largest = (0..n).fold(T::zero(), |m, i| m.max(a[i * n + i].abs()));
-    let mut smallest = T::infinity();
-    for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            d -= a[j * n + k] * a[j * n + k];
-        }
-        if !(d > T::zero()) {
-            return None;
-        }
-        smallest = smallest.min(d / largest.max(T::min_positive_value()));
-        let d = d.sqrt();
-        a[j * n + j] = d;
-        for i in j + 1..n {
-            let mut v = a[i * n + j];
-            for k in 0..j {
-                v -= a[i * n + k] * a[j * n + k];
-            }
-            a[i * n + j] = v / d;
-        }
-    }
-    Some(smallest)
-}
-
 /// `sdpx-bootstrap certify`: SDPB-style dual "jump". Keep the functional y,
 /// add to each Gram matrix Y the smallest (Frobenius) correction that makes
-/// <Q_p, Y> = c_p - B_p y hold for every sample column, and test the
-/// corrected Y by Cholesky. Success certifies c - B y as a sum of squares at
-/// working precision: the functional is positive and the point is excluded.
+/// <Q_p, Y> = c_p - B_p y hold for every sample column, and verify both the
+/// post-correction residuals and a Weyl spectral lower bound on each corrected
+/// Gram matrix. Success certifies c - B y as a sum of squares at working
+/// precision: the functional is positive and the point is excluded.
 /// Column p = (s, r, k) pairs with q_k'((Y_rs + Y_sr)/2)q_k in each parity's
 /// basis (the solver's sampled operator, `sym` averaging off-diagonals).
 pub fn certify<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path) -> Result<Value> {
@@ -401,7 +374,11 @@ pub fn certify<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path) -> Result<V
         sol.y.len() == sdp.b.len(),
         "solution y does not match the SDP",
     )?;
-    let half = T::one() / T::from_usize(2).unwrap();
+    require(
+        sol.y.iter().all(|v| v.is_finite()) && sol.z.iter().all(|v| v.is_finite()),
+        "solution contains nonfinite values",
+    )?;
+    require(!sdp.blocks.is_empty(), "SDP contains no blocks to certify")?;
     // Gram layout per (block, parity).
     let mut grams = std::collections::BTreeMap::new();
     for g in sol.raw["sampled"]["grams"]
@@ -419,14 +396,18 @@ pub fn certify<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path) -> Result<V
             (get("row_start")?, get("side")?),
         );
     }
-    let (mut certified, mut worst_pivot, mut worst_before, mut worst_after) =
-        (true, T::infinity(), T::zero(), T::zero());
+    let mut certified = true;
+    let mut worst_pivot = T::infinity();
+    let mut worst_eig_lb = T::infinity();
+    let mut worst_rem = T::zero();
+    let mut worst_before = T::zero();
+    let mut worst_after = T::zero();
     let mut report = Vec::new();
     for (j, block) in sdp.blocks.iter().enumerate() {
         let (dim, np) = (block.dim, block.num_points);
         let block_bases = block.bases.as_ref().ok_or("missing bilinear basis")?;
-        // Per parity: basis q (h x np) and the Gram matrix Y (side x side).
-        let mut parts = Vec::new();
+        // Per parity: column-major basis q (np * h) and the Gram matrix Y (side x side).
+        let mut basis_storage: Vec<(usize, usize, Vec<T>, Vec<T>)> = Vec::new();
         for (parity, q) in block_bases.iter().enumerate() {
             if q.is_empty() {
                 continue;
@@ -441,116 +422,66 @@ pub fn certify<T: Scalar + FromStr>(sdp_dir: &Path, solution: &Path) -> Result<V
                 .ok_or("gram size overflow")?;
             let end = start.checked_add(len).ok_or("gram layout outside z")?;
             require(end <= sol.z.len(), "gram layout outside z")?;
-            parts.push((q, unpack(&sol.z[start..end], side), side));
-        }
-        let qkq = |q: &[Vec<T>], y: &[T], side: usize, r: usize, s: usize, k: usize| {
-            // q_k' Y[r, s] q_k with Y's (r, s) block of size h.
             let h = q.len();
-            let mut total = T::zero();
-            for a in 0..h {
-                for b in 0..h {
-                    total += q[a][k] * y[(r * h + a) * side + s * h + b] * q[b][k];
-                }
-            }
-            total
-        };
-        let (mut before, mut after) = (T::zero(), T::zero());
-        // Build and factor the constant unscaled Gram G[k, l] = Σ_parity (q_k · q_l)²
-        // once per block (reused across all dim*(dim+1)/2 pairs).
-        let mut g_factor = vec![T::zero(); np * np];
-        for (q, _, _) in &parts {
+            let mut q_col = Vec::with_capacity(h * np);
             for k in 0..np {
-                for l in 0..=k {
-                    let d = q.iter().fold(T::zero(), |acc, row| acc + row[k] * row[l]);
-                    g_factor[k * np + l] += d * d;
+                for row in q {
+                    q_col.push(row[k]);
                 }
             }
+            basis_storage.push((h, side, q_col, unpack(&sol.z[start..end], side)));
         }
-        cholesky(&mut g_factor, np).ok_or("sample Gram system is singular")?;
-        let two = T::one() + T::one();
-        let mut e = 0;
-        for s in 0..dim {
-            for r in 0..=s {
-                let factor = if r == s { T::one() } else { half };
-                let inv_factor = if r == s { T::one() } else { two };
-                let target: Vec<T> = (0..np)
-                    .map(|k| block.c[e * np + k] - dot(&block.b[e * np + k], &sol.y))
-                    .collect();
-                let value = |parts: &Vec<(&Vec<Vec<T>>, Vec<T>, usize)>, k: usize| {
-                    parts.iter().fold(T::zero(), |acc, (q, y, side)| {
-                        acc + qkq(q, y, *side, r, s, k)
-                    })
-                };
-                let residual: Vec<T> = (0..np).map(|k| target[k] - value(&parts, k)).collect();
-                let scale = norm(&target).max(T::min_positive_value());
-                before = before.max(norm(&residual) / scale);
-                let mut w: Vec<T> = residual.iter().map(|&v| v * inv_factor).collect();
-                for i in 0..np {
-                    for k in 0..i {
-                        let v = g_factor[i * np + k] * w[k];
-                        w[i] -= v;
-                    }
-                    w[i] /= g_factor[i * np + i];
-                }
-                for i in (0..np).rev() {
-                    for k in i + 1..np {
-                        let v = g_factor[k * np + i] * w[k];
-                        w[i] -= v;
-                    }
-                    w[i] /= g_factor[i * np + i];
-                }
-                for (q, y, side) in parts.iter_mut() {
-                    let h = q.len();
-                    if r == s {
-                        for a in 0..h {
-                            for b in a..h {
-                                let d = (0..np)
-                                    .fold(T::zero(), |acc, k| acc + w[k] * q[a][k] * q[b][k]);
-                                y[(r * h + a) * *side + r * h + b] += d;
-                                if a != b {
-                                    y[(r * h + b) * *side + r * h + a] += d;
-                                }
-                            }
-                        }
-                    } else {
-                        for a in 0..h {
-                            for b in 0..h {
-                                let d = (0..np)
-                                    .fold(T::zero(), |acc, k| acc + w[k] * q[a][k] * q[b][k])
-                                    * factor;
-                                y[(r * h + a) * *side + s * h + b] += d;
-                                y[(s * h + b) * *side + r * h + a] += d;
-                            }
-                        }
-                    }
-                }
-                let residual: Vec<T> = (0..np).map(|k| target[k] - value(&parts, k)).collect();
-                after = after.max(norm(&residual) / scale);
-                e += 1;
-            }
+        let pairs = dim * (dim + 1) / 2;
+        let mut targets = Vec::with_capacity(pairs * np);
+        for idx in 0..pairs * np {
+            targets.push(block.c[idx] - dot(&block.b[idx], &sol.y));
         }
-        let mut pivots = Vec::new();
-        for (_, y, side) in parts.iter_mut() {
-            match cholesky(y, *side) {
-                Some(p) => {
-                    worst_pivot = worst_pivot.min(p);
-                    pivots.push(s(p));
-                }
-                None => {
-                    certified = false;
-                    worst_pivot = T::zero();
-                    pivots.push("not positive definite".into());
-                }
-            }
+        let mut parts: Vec<sdpx_arithmetic::sampled_cert::ParityGram<'_, T>> = basis_storage
+            .iter_mut()
+            .map(
+                |(h, side, q_col, y)| sdpx_arithmetic::sampled_cert::ParityGram {
+                    h: *h,
+                    side: *side,
+                    basis_col_major: q_col.as_slice(),
+                    y: y.as_mut_slice(),
+                },
+            )
+            .collect();
+        let rep = sdpx_arithmetic::sampled_cert::correct_and_verify_block_group(
+            dim, np, &targets, &mut parts,
+        )?;
+        if !rep.certified {
+            certified = false;
         }
-        worst_before = worst_before.max(before);
-        worst_after = worst_after.max(after);
-        report.push(json!({"block": j, "residual_before": s(before), "residual_after": s(after), "min_pivot": pivots}));
+        worst_pivot = worst_pivot.min(rep.min_rel_pivot);
+        worst_eig_lb = worst_eig_lb.min(rep.min_eigenvalue_lb);
+        worst_rem = worst_rem.max(rep.rem_correction_norm);
+        worst_before = worst_before.max(rep.residual_before);
+        worst_after = worst_after.max(rep.residual_after);
+        let pivots: Vec<Value> = rep
+            .parity_pivots
+            .into_iter()
+            .map(|p| match p {
+                Some(v) => Value::String(s(v)),
+                None => Value::String("not positive definite".into()),
+            })
+            .collect();
+        report.push(json!({
+            "block": j,
+            "certified": rep.certified,
+            "residual_before": s(rep.residual_before),
+            "residual_after": s(rep.residual_after),
+            "rem_correction_norm": s(rep.rem_correction_norm),
+            "min_eigenvalue_lb": s(rep.min_eigenvalue_lb),
+            "min_pivot": pivots,
+        }));
     }
     Ok(json!({
         "certified": certified,
         "status": sol.raw["status"], "iterations": sol.raw["iterations"],
         "min_pivot": s(worst_pivot),
+        "min_eigenvalue_lb": s(worst_eig_lb),
+        "max_rem_correction_norm": s(worst_rem),
         "max_residual_before": s(worst_before), "max_residual_after": s(worst_after),
         "blocks": report,
     }))

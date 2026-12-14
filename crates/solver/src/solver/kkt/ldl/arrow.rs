@@ -1089,9 +1089,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     s_ro.par_chunks(t).enumerate().for_each(|(j, s_col)| {
                         let off = j * (j + 1) / 2;
                         // SAFETY: disjoint `[off, off + j + 1)` slices per column `j`.
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(send_ref.0.add(off), j + 1)
-                        };
+                        let dst =
+                            unsafe { std::slice::from_raw_parts_mut(send_ref.0.add(off), j + 1) };
                         dst.copy_from_slice(&s_col[..=j]);
                     });
                 });
@@ -1101,7 +1100,11 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     self.border_send[off..off + j + 1].copy_from_slice(&s_col[..=j]);
                 }
             }
-            ranks.sum(&self.border_send, &mut self.border_recv, self.pool.as_deref());
+            ranks.sum(
+                &self.border_send,
+                &mut self.border_recv,
+                self.pool.as_deref(),
+            );
             let recv: &[T] = &self.border_recv;
             if let Some(pool) = self.pool.as_deref().filter(|_| t >= 128) {
                 pool.install(|| {
@@ -1388,9 +1391,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // replacement so huge leaves (e.g. 3.5 GiB) never double peak RSS.
         let spread_zero = |v: &mut Vec<T>| {
             let len = v.len();
-            if pool.current_num_threads() > 1
-                && len * std::mem::size_of::<T>() >= (32 << 20)
-            {
+            if pool.current_num_threads() > 1 && len * std::mem::size_of::<T>() >= (32 << 20) {
                 *v = Vec::new();
                 if let Some(copy) = crate::algebra::scratch::spread_vec(len, |_| T::zero(), pool) {
                     *v = copy;

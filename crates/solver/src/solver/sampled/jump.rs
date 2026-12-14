@@ -1,37 +1,14 @@
 //! SDPB-style dual feasibility "jump" for `find_dual_feasible`.
 //!
-//! Keep y (the zero-cone part of z) and ask whether c - B y is a sum of
-//! squares in the sampled bases: give each Gram matrix the smallest
-//! (Frobenius) correction that satisfies every sampled dual equality
-//! exactly, then factor the corrected matrices. Columns pair with
-//! weight * q_k' sym(Y_rs) q_k (see `SampledBlock`), so for one level pair
-//! (r, s) the correction is sum_k w_k f q_k q_k' with f = 1 on the diagonal
-//! and 1/2 off it, and w solves G w = residual with
-//! G_kl = f * sum over parities of (q_k . q_l)^2.
+//! Uses the shared [`sdpx_arithmetic::sampled_cert::correct_and_verify_block_group`]
+//! correction and Weyl spectral certification, then re-evaluates every
+//! stationarity equation `q + A^T z_corr = 0` against the full original
+//! [`SampledOperator`] (including uncovered and linear-only columns) and checks
+//! dual-cone membership of all non-sampled rows.
 use super::*;
-
-/// Cholesky in place (row-major); false at the first nonpositive pivot.
-fn cholesky<T: FloatT>(a: &mut [T], n: usize) -> bool {
-    for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            d -= a[j * n + k] * a[j * n + k];
-        }
-        if !(d > T::zero()) {
-            return false;
-        }
-        let d = d.sqrt();
-        a[j * n + j] = d;
-        for i in j + 1..n {
-            let mut v = a[i * n + j];
-            for k in 0..j {
-                v -= a[i * n + k] * a[j * n + k];
-            }
-            a[i * n + j] = v / d;
-        }
-    }
-    true
-}
+use crate::solver::SupportedConeT;
+use sdpx_arithmetic::sampled_cert::{correct_and_verify_block_group, ParityGram};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Full symmetric matrix from svec (upper triangle by columns, sqrt(2) off-diagonal).
 fn unpack<T: FloatT>(svec: &[T], side: usize) -> Vec<T> {
@@ -40,154 +17,217 @@ fn unpack<T: FloatT>(svec: &[T], side: usize) -> Vec<T> {
     m.data
 }
 
+/// Pack a symmetric row/column-major `side × side` matrix back into svec.
+fn pack<T: FloatT>(data: &[T], side: usize, out: &mut [T]) {
+    let mut m = Matrix::zeros((side, side));
+    m.data.copy_from_slice(data);
+    mat_to_svec(out, &m);
+}
+
 impl<T: FloatT> SampledOperator<T> {
-    /// Whether original-coordinate `z` passes the jump test for the input
-    /// objective `q`. Blocks sharing a column range are the parities of one
-    /// polynomial matrix block.
-    pub(crate) fn dual_jump(&self, q: &[T], z: &[T]) -> bool {
-        // t_p = -(q_p + (linear' z)_p) / weight_p: the value <Q_p, Y> must take.
+    /// Attempt to construct and rigorously certify a corrected original-coordinate
+    /// dual witness `z_corr` satisfying `q + A^T z_corr = 0` and dual cone
+    /// membership (`cones`). Returns `Some(z_corr)` only if every sampled Gram
+    /// group passes the shared Weyl spectral certificate, every non-sampled cone
+    /// row is dual-feasible, and every column of `q + A^T z_corr` meets the
+    /// componentwise residual tolerance.
+    pub(crate) fn dual_jump(
+        &self,
+        q: &[T],
+        z: &[T],
+        cones: &[SupportedConeT<T>],
+        tol_feas: T,
+    ) -> Option<Vec<T>> {
         let lin = &self.linear;
-        let column = |p: usize| {
+        if q.len() != lin.n || z.len() != lin.m {
+            return None;
+        }
+        if !q.iter().all(|v| v.is_finite()) || !z.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if self.blocks.is_empty() {
+            return None;
+        }
+
+        // Verify non-sampled cones are dual-feasible and every PSD cone is
+        // owned by a sampled block (so all PSD rows are certified via Cholesky).
+        let mut sampled_psd_ranges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for b in &self.blocks {
+            let side = b.dim.checked_mul(b.basis_rows)?;
+            let len = side.checked_mul(side + 1)?.checked_div(2)?;
+            sampled_psd_ranges.insert((b.row_start, len));
+        }
+        let mut offset = 0usize;
+        for cone in cones {
+            let nvars = cone.nvars();
+            let end = offset.checked_add(nvars)?;
+            if end > z.len() {
+                return None;
+            }
+            match cone {
+                SupportedConeT::ZeroConeT(_) => {
+                    // Dual of ZeroCone is R^d (all finite entries valid).
+                }
+                SupportedConeT::NonnegativeConeT(_) => {
+                    if !z[offset..end].iter().all(|&v| v >= T::zero()) {
+                        return None;
+                    }
+                }
+                SupportedConeT::PSDTriangleConeT(_) => {
+                    if !sampled_psd_ranges.contains(&(offset, nvars)) {
+                        // Uncovered PSD cone cannot be certified by sampled Gram jump.
+                        return None;
+                    }
+                }
+                _ => {
+                    // Other cone families are not handled by the sampled Gram jump.
+                    return None;
+                }
+            }
+            offset = end;
+        }
+        if offset != z.len() {
+            return None;
+        }
+
+        // Group blocks by column_start (supports non-adjacent parities) and
+        // reject overlapping or inconsistent column layouts.
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, b) in self.blocks.iter().enumerate() {
+            groups.entry(b.column_start).or_default().push(idx);
+        }
+
+        let mut z_corr = z.to_vec();
+        let mut prev_col_end = 0usize;
+        let mut col_abs_scale = vec![T::zero(); lin.n];
+        for p in 0..lin.n {
+            let mut s = q[p].abs();
+            for idx in lin.colptr[p]..lin.colptr[p + 1] {
+                s += (lin.nzval[idx] * z_corr[lin.rowval[idx]]).abs();
+            }
+            col_abs_scale[p] = s;
+        }
+
+        let lin_col = |p: usize| {
             (lin.colptr[p]..lin.colptr[p + 1])
                 .fold(q[p], |acc, i| acc + lin.nzval[i] * z[lin.rowval[i]])
         };
-        let half: T = (0.5).as_T();
-        let mut start = 0;
-        while start < self.blocks.len() {
-            let first = &self.blocks[start];
-            let end = start
-                + self.blocks[start..]
-                    .iter()
-                    .take_while(|b| b.column_start == first.column_start)
-                    .count();
-            let parts = &self.blocks[start..end];
-            start = end;
+
+        for (col_start, block_indices) in groups {
+            if col_start < prev_col_end {
+                // Overlapping column ranges across distinct groups.
+                return None;
+            }
+            let first = &self.blocks[block_indices[0]];
             let (dim, np) = (first.dim, first.basis_cols);
-            if np == 0 || first.basis_rows == 0 {
-                continue;
+            if dim == 0 || np == 0 || first.basis_rows == 0 {
+                return None;
             }
-            if !parts
-                .iter()
-                .all(|b| b.dim == dim && b.basis_cols == np && b.weights == first.weights)
-            {
-                return false;
+            let pairs = dim.checked_mul(dim + 1)?.checked_div(2)?;
+            let cols = pairs.checked_mul(np)?;
+            let col_end = col_start.checked_add(cols)?;
+            if col_end > lin.n {
+                return None;
             }
-            let mut grams: Vec<(usize, usize, Vec<T>)> = parts
-                .iter()
-                .map(|b| {
-                    let side = dim * b.basis_rows;
-                    let len = side * (side + 1) / 2;
-                    (
-                        b.basis_rows,
-                        side,
-                        unpack(&z[b.row_start..b.row_start + len], side),
-                    )
+            prev_col_end = col_end;
+
+            if !block_indices.iter().all(|&bi| {
+                let b = &self.blocks[bi];
+                b.dim == dim && b.basis_cols == np && b.weights == first.weights
+            }) {
+                return None;
+            }
+
+            let mut targets = Vec::with_capacity(cols);
+            for p in 0..cols {
+                let w = first.weights[p];
+                if w == T::zero() || !w.is_finite() {
+                    return None;
+                }
+                let t = -lin_col(col_start + p) / w;
+                if !t.is_finite() {
+                    return None;
+                }
+                targets.push(t);
+            }
+
+            let mut gram_storage: Vec<(usize, usize, usize, usize, Vec<T>)> =
+                Vec::with_capacity(block_indices.len());
+            for &bi in &block_indices {
+                let b = &self.blocks[bi];
+                let side = dim * b.basis_rows;
+                let len = side * (side + 1) / 2;
+                let y = unpack(&z_corr[b.row_start..b.row_start + len], side);
+                gram_storage.push((bi, b.basis_rows, side, len, y));
+            }
+
+            let mut parts: Vec<ParityGram<'_, T>> = gram_storage
+                .iter_mut()
+                .map(|(bi, h, side, _, y)| ParityGram {
+                    h: *h,
+                    side: *side,
+                    basis_col_major: &self.blocks[*bi].basis,
+                    y: y.as_mut_slice(),
                 })
                 .collect();
-            // q_k' Y[r, s] q_l of one part.
-            let form = |b: &SampledBlock<T>, y: &[T], side: usize, r: usize, s: usize, k: usize| {
-                let h = b.basis_rows;
-                let qk = &b.basis[k * h..(k + 1) * h];
-                let mut total = T::zero();
-                for a in 0..h {
-                    let row = &y[(r * h + a) * side + s * h..(r * h + a) * side + s * h + h];
-                    total += qk[a]
-                        * row
-                            .iter()
-                            .zip(qk)
-                            .fold(T::zero(), |acc, (&v, &w)| acc + v * w);
-                }
-                total
-            };
-            // Build and Cholesky-factor the constant unscaled Gram G_kl = Σ_parity (q_k · q_l)²
-            // once per polynomial block group (reused across all dim*(dim+1)/2 pairs).
-            let mut g = vec![T::zero(); np * np];
-            for b in parts {
-                let h = b.basis_rows;
-                for k in 0..np {
-                    let qk = &b.basis[k * h..(k + 1) * h];
-                    for l in 0..=k {
-                        let ql = &b.basis[l * h..(l + 1) * h];
-                        let d = T::dot_slices(qk, ql);
-                        g[k * np + l] += d * d;
-                    }
-                }
+
+            let report = correct_and_verify_block_group(dim, np, &targets, &mut parts).ok()?;
+            if !report.certified {
+                return None;
             }
-            if !cholesky(&mut g, np) {
-                return false;
-            }
-            let two = T::one() + T::one();
-            let mut pair = 0;
-            for s in 0..dim {
-                for r in 0..=s {
-                    let factor = if r == s { T::one() } else { half };
-                    let inv_factor = if r == s { T::one() } else { two };
-                    let mut residual = Vec::with_capacity(np);
-                    for k in 0..np {
-                        let p = pair * np + k;
-                        let w = first.weights[p];
-                        if w == T::zero() || !w.is_finite() {
-                            return false;
-                        }
-                        let target = -column(first.column_start + p) / w;
-                        // Y is symmetric, so form(r, s) == form(s, r).
-                        let value = parts
-                            .iter()
-                            .zip(&grams)
-                            .fold(T::zero(), |acc, (b, (_, side, y))| {
-                                acc + form(b, y, *side, r, s, k)
+
+            // Write corrected Gram matrices back into z_corr and accumulate
+            // per-column magnitude scales for the full-operator residual audit.
+            for (bi, h, side, len, y) in &gram_storage {
+                let b = &self.blocks[*bi];
+                pack(y, *side, &mut z_corr[b.row_start..b.row_start + *len]);
+                let y_diag_max = (0..*side).fold(T::zero(), |m, i| m.max(y[i * *side + i].abs()));
+                let mut pair = 0usize;
+                for s in 0..dim {
+                    for r in 0..=s {
+                        for k in 0..np {
+                            let p = pair * np + k;
+                            let qk = &b.basis[k * *h..(k + 1) * *h];
+                            let mut abs_form = T::zero();
+                            let mut q_norm_sq = T::zero();
+                            for a in 0..*h {
+                                q_norm_sq += qk[a] * qk[a];
+                                let mut inner = T::zero();
+                                for c in 0..*h {
+                                    let y_ac = y[(r * *h + a) * *side + s * *h + c].abs();
+                                    inner += y_ac * qk[c].abs();
+                                }
+                                abs_form += qk[a].abs() * inner;
+                            }
+                            let eff = abs_form.max(if r != s {
+                                y_diag_max * q_norm_sq
+                            } else {
+                                T::zero()
                             });
-                        residual.push((target - value) * inv_factor);
-                    }
-                    for i in 0..np {
-                        for k in 0..i {
-                            let v = g[i * np + k] * residual[k];
-                            residual[i] -= v;
+                            col_abs_scale[col_start + p] += b.weights[p].abs() * eff;
                         }
-                        residual[i] /= g[i * np + i];
+                        pair += 1;
                     }
-                    for i in (0..np).rev() {
-                        for k in i + 1..np {
-                            let v = g[k * np + i] * residual[k];
-                            residual[i] -= v;
-                        }
-                        residual[i] /= g[i * np + i];
-                    }
-                    for (b, (h, side, y)) in parts.iter().zip(grams.iter_mut()) {
-                        let (h, side) = (*h, *side);
-                        if r == s {
-                            for a in 0..h {
-                                for c in a..h {
-                                    let d = (0..np).fold(T::zero(), |acc, k| {
-                                        acc + residual[k] * b.basis[k * h + a] * b.basis[k * h + c]
-                                    }) * factor;
-                                    y[(r * h + a) * side + r * h + c] += d;
-                                    if a != c {
-                                        y[(r * h + c) * side + r * h + a] += d;
-                                    }
-                                }
-                            }
-                        } else {
-                            for a in 0..h {
-                                for c in 0..h {
-                                    let d = (0..np).fold(T::zero(), |acc, k| {
-                                        acc + residual[k] * b.basis[k * h + a] * b.basis[k * h + c]
-                                    }) * factor;
-                                    y[(r * h + a) * side + s * h + c] += d;
-                                    y[(s * h + c) * side + r * h + a] += d;
-                                }
-                            }
-                        }
-                    }
-                    pair += 1;
-                }
-            }
-            for (_, side, y) in grams.iter_mut() {
-                if !cholesky(y, *side) {
-                    return false;
                 }
             }
         }
-        true
+
+        // Re-evaluate EVERY stationarity equation q + A^T z_corr = 0 using the
+        // full original SampledOperator (including uncovered and linear-only columns).
+        let mut r_full = q.to_vec();
+        let mut work = SampledWorkspace::new(self);
+        self.apply_transpose(&mut r_full, &z_corr, T::one(), T::one(), &mut work);
+
+        let strict_tol = tol_feas.min(T::epsilon().sqrt()).min((1e-6).as_T());
+        for p in 0..lin.n {
+            if !r_full[p].is_finite() || !col_abs_scale[p].is_finite() {
+                return None;
+            }
+            if r_full[p].abs() > strict_tol * col_abs_scale[p] {
+                return None;
+            }
+        }
+
+        Some(z_corr)
     }
 }

@@ -16,3 +16,4 @@ pub(crate) use gram::{exact_gram_upper, GramLayout};
 mod symv;
 mod syr2k;
 mod syrk;
+pub(crate) use syrk::syrk_upper_dispatch;

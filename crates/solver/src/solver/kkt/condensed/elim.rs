@@ -121,6 +121,75 @@ fn scatter_upper_gram<T: FloatT>(
     }
 }
 
+/// Reusable upper-triangle Gram workspace owned by [`EliminatedRows`] and
+/// shared sequentially by `FixedRows`, `SocPanel`, and the ordinary `panel`.
+///
+/// Allocation of the MPI triangle buffers is decoupled from whether a given
+/// accumulation performs an MPI reduction: each caller passes its own
+/// `sharded` flag to [`Self::add_upper`].
+pub(super) struct GramWorkspace<T> {
+    gram: Matrix<T>,
+    local_tri: Vec<T>,
+    total_tri: Vec<T>,
+}
+
+impl<T: FloatT> GramWorkspace<T> {
+    fn new(d: usize, need_gram: bool, need_mpi: bool) -> Self {
+        let gram = if d > 0 && need_gram {
+            Matrix::zeros((d, d))
+        } else {
+            Matrix::zeros((0, 0))
+        };
+        let tri_len = if need_mpi { d * (d + 1) / 2 } else { 0 };
+        Self {
+            gram,
+            local_tri: vec![T::zero(); tri_len],
+            total_tri: vec![T::zero(); tri_len],
+        }
+    }
+
+    /// Compute one upper-triangle Gram contribution into the shared scratch
+    /// matrix and immediately scatter-add it into `schur` (with ordered MPI
+    /// reduction iff `sharded` is true).
+    fn add_upper(
+        &mut self,
+        k: usize,
+        sharded: bool,
+        out: &[usize],
+        schur: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+        write: impl FnOnce(&mut [T]),
+    ) {
+        let d = self.gram.ncols();
+        if d == 0 {
+            if sharded {
+                scatter_upper_gram(
+                    &self.gram,
+                    0,
+                    out,
+                    schur,
+                    Some((&mut self.local_tri, &mut self.total_tri, pool)),
+                );
+            }
+            return;
+        }
+        if k == 0 {
+            if !sharded {
+                return;
+            }
+            self.gram.data_mut().fill(T::zero());
+        } else {
+            write(self.gram.data_mut());
+        }
+        let mpi = sharded.then_some((
+            self.local_tri.as_mut_slice(),
+            self.total_tri.as_mut_slice(),
+            pool,
+        ));
+        scatter_upper_gram(&self.gram, d, out, schur, mpi);
+    }
+}
+
 pub(super) struct EliminatedRows<T> {
     /// Per source block: orthant rows or one SOC; entries index `values`.
     pub(super) sources: Vec<Source>,
@@ -138,7 +207,7 @@ pub(super) struct EliminatedRows<T> {
     pub(super) cell_of: Vec<usize>,
     pub(super) panel_only: Vec<bool>,
     pub(super) panel: Matrix<T>,
-    pub(super) gram: Matrix<T>,
+    pub(super) gram_work: GramWorkspace<T>,
     pub(super) out: Vec<usize>,
     pub(super) plan: OrthantPlan,
     /// Wide precision: panel-only orthant rows keep their constant A rows and
@@ -161,12 +230,9 @@ pub(super) struct FixedRows<T> {
     /// assembly; the solver rebuilds this plan when A changes).
     pub(super) a: Vec<T>,
     pub(super) weights: Vec<T>,
-    pub(super) gram: Matrix<T>,
     pub(super) cache: ResidueCache,
     pub(super) filled: bool,
     pub(super) sharded: bool,
-    pub(super) local_tri: Vec<T>,
-    pub(super) total_tri: Vec<T>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,12 +271,9 @@ pub(super) struct SocPanel<T> {
     pub(super) a_rows: Vec<T>,
     /// Row-major `k × d` workspace for `B_k = W_k⁻¹A_k`.
     pub(super) b_rows: Vec<T>,
-    pub(super) gram: Matrix<T>,
     pub(super) filled: bool,
     /// True when blocks are distributed across MPI ranks (`world.size() > 1`).
     pub(super) sharded: bool,
-    pub(super) local_tri: Vec<T>,
-    pub(super) total_tri: Vec<T>,
     /// Row offset inside `a_rows` and global row start of each block (for
     /// contiguous `A*x`), plus sorted global row indices not covered by this panel.
     pub(super) block_row_offsets: Vec<usize>,
@@ -443,7 +506,10 @@ pub(super) enum Source {
 }
 
 /// Detect whether a 3D SOC block has `a_0 = rho * a_1` across all columns
-/// with `|rho| < 1` and strictly positive `1 - rho^2`. Returns `Some((rho, 1 - rho^2))`.
+/// with `|rho| <= 1`. Returns `Some((rho, 1 - rho^2))`.
+///
+/// For `|rho| == 1` we require exact signed equality across every column so
+/// row 0 is never discarded when it differs from `±row 1`.
 fn detect_soc3_rank2<T: FloatT>(positions: &[usize], width: usize, a: &[T]) -> Option<(T, T)> {
     let row0 = &positions[..width];
     let row1 = &positions[width..2 * width];
@@ -468,15 +534,22 @@ fn detect_soc3_rank2<T: FloatT>(positions: &[usize], width: usize, a: &[T]) -> O
     if !rho.is_finite() || rho.abs() > T::one() {
         return None;
     }
-    let one_minus_rho2 = if rho.abs() == T::one() {
-        T::zero()
-    } else {
-        let c = (T::one() - rho) * (T::one() + rho);
-        if !(c > T::epsilon() * (1e6).as_T()) {
+    if rho == T::one() {
+        if (0..width).any(|c| get(row0[c]) != get(row1[c])) {
             return None;
         }
-        c
-    };
+        return Some((rho, T::zero()));
+    }
+    if rho == -T::one() {
+        if (0..width).any(|c| get(row0[c]) != -get(row1[c])) {
+            return None;
+        }
+        return Some((rho, T::zero()));
+    }
+    let one_minus_rho2 = (T::one() - rho) * (T::one() + rho);
+    if !(one_minus_rho2 > T::epsilon() * (1e6).as_T()) {
+        return None;
+    }
     let tol = T::epsilon() * (32.0).as_T();
     for c in 0..width {
         let v0 = get(row0[c]);
@@ -598,9 +671,7 @@ impl<T: FloatT> EliminatedRows<T> {
             for &j in &dense {
                 in_dense[j] = true;
             }
-            let mut cands: Vec<usize> = (0..n)
-                .filter(|&j| !in_dense[j] && count[j] > 0)
-                .collect();
+            let mut cands: Vec<usize> = (0..n).filter(|&j| !in_dense[j] && count[j] > 0).collect();
             cands.sort_unstable_by(|&a, &b| count[b].cmp(&count[a]));
             if cands.len() <= 64 {
                 let mut cand_id = vec![usize::MAX; n];
@@ -845,7 +916,6 @@ impl<T: FloatT> EliminatedRows<T> {
                 }
             }
         }
-        let tri_len = dense.len() * (dense.len() + 1) / 2;
         let fixed = (!all_fixed_members.is_empty()).then(|| FixedRows {
             w_index: owned_fixed_members
                 .iter()
@@ -855,20 +925,9 @@ impl<T: FloatT> EliminatedRows<T> {
             owned_member: owned_fixed_row,
             a: vec![T::zero(); k_fixed * dense.len()],
             weights: vec![T::zero(); k_fixed],
-            gram: Matrix::zeros((dense.len(), dense.len())),
             cache: ResidueCache::default(),
             filled: false,
             sharded: fixed_sharded,
-            local_tri: if fixed_sharded {
-                vec![T::zero(); tri_len]
-            } else {
-                Vec::new()
-            },
-            total_tri: if fixed_sharded {
-                vec![T::zero(); tri_len]
-            } else {
-                Vec::new()
-            },
         });
         let has_soc_panel = soc_row.iter().any(|&v| v);
         let soc_panel = has_soc_panel.then(|| {
@@ -902,24 +961,16 @@ impl<T: FloatT> EliminatedRows<T> {
                 uniform_dim,
                 a_rows: vec![T::zero(); k_soc * d],
                 b_rows: vec![T::zero(); k_soc * d],
-                gram: Matrix::zeros((d, d)),
                 filled: false,
                 sharded: soc_sharded,
-                local_tri: if soc_sharded {
-                    vec![T::zero(); tri_len]
-                } else {
-                    Vec::new()
-                },
-                total_tri: if soc_sharded {
-                    vec![T::zero(); tri_len]
-                } else {
-                    Vec::new()
-                },
                 block_row_offsets,
                 block_global_starts,
                 non_panel_rows,
             }
         });
+        let need_gram = fixed.is_some() || soc_panel.is_some() || k > 0;
+        let need_mpi = fixed_sharded || soc_sharded;
+        let gram_work = GramWorkspace::new(dense.len(), need_gram, need_mpi);
         // Panel-only orthant rows are written to the panel directly; cone
         // rows always go through `values` unless handled by `soc_panel`.
         let cells = rows
@@ -953,7 +1004,7 @@ impl<T: FloatT> EliminatedRows<T> {
             rows,
             wide,
             panel: Matrix::zeros((k, dense.len())),
-            gram: Matrix::zeros((dense.len(), dense.len())),
+            gram_work,
             dense,
             cells,
             cell_of,
@@ -1099,7 +1150,9 @@ impl<T: FloatT> EliminatedRows<T> {
         }
         crate::receipt::finish("elim.values", timer);
         let timer = crate::receipt::start();
+        let d = self.dense.len();
         if let Some(fixed) = self.fixed.as_mut() {
+            debug_assert!(T::IS_MPFR);
             fixed.filled = true;
             for (v, &(block, r)) in fixed.weights.iter_mut().zip(&fixed.w_index) {
                 let Scaling::Orthant { w, .. } = &blocks[block].scaling else {
@@ -1108,65 +1161,20 @@ impl<T: FloatT> EliminatedRows<T> {
                 let inv = w[r].recip();
                 *v = inv * inv;
             }
-            let d = self.dense.len();
             let k = fixed.weights.len();
-            if k == 0 {
-                fixed.gram.data_mut().fill(T::zero());
-            } else if T::IS_MPFR {
-                exact_gram_upper(
-                    d,
-                    k,
-                    &fixed.a,
-                    GramLayout::Columns,
-                    Some(&fixed.weights[..]),
-                    fixed.gram.data_mut(),
-                    pool,
-                    Some(&mut fixed.cache),
-                );
-            } else {
-                // Binary64: scale the rows into reusable scratch and use SYRK.
-                crate::algebra::scratch::with_scratch(|(b, inv): &mut (Vec<T>, Vec<T>)| {
-                    inv.resize(k, T::zero());
-                    for (dst, &(block, r)) in inv[..k].iter_mut().zip(&fixed.w_index) {
-                        let Scaling::Orthant { w, .. } = &blocks[block].scaling else {
-                            unreachable!()
-                        };
-                        *dst = w[r].recip();
-                    }
-                    let len = k * d;
-                    b.resize(len, T::zero());
-                    for c in 0..d {
-                        let col_a = &fixed.a[c * k..(c + 1) * k];
-                        let col_b = &mut b[c * k..(c + 1) * k];
-                        for i in 0..k {
-                            col_b[i] = col_a[i] * inv[i];
-                        }
-                    }
-                    if d > 0 {
-                        let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
-                        super::ore::syrk_upper_dispatch(
-                            b'T',
-                            d,
-                            k,
-                            T::one(),
-                            &b[..len],
-                            k,
-                            fixed.gram.data_mut(),
-                            pool,
-                            tile,
-                        );
-                    }
+            self.gram_work
+                .add_upper(k, fixed.sharded, &self.out, schur, pool, |dst| {
+                    exact_gram_upper(
+                        d,
+                        k,
+                        &fixed.a,
+                        GramLayout::Columns,
+                        Some(&fixed.weights[..]),
+                        dst,
+                        pool,
+                        Some(&mut fixed.cache),
+                    );
                 });
-            }
-            scatter_upper_gram(
-                &fixed.gram,
-                d,
-                &self.out,
-                schur,
-                fixed
-                    .sharded
-                    .then_some((&mut fixed.local_tri, &mut fixed.total_tri, pool)),
-            );
         }
         crate::receipt::finish("elim.fixed", timer);
         let timer = crate::receipt::start();
@@ -1208,27 +1216,27 @@ impl<T: FloatT> EliminatedRows<T> {
             }
             let scale_timer = crate::receipt::start();
             let sqrt2 = T::SQRT_2();
-            let run_one = |(blk, (a_blk, b_blk)): (&SocPanelBlock<T>, (&[T], &mut [T]))| match blk.kind
-            {
-                PanelBlockKind::Soc => {
-                    let Scaling::SocElim { w, eta, .. } = &blocks[blk.block].scaling else {
-                        unreachable!()
-                    };
-                    scale_soc_panel_block(blk, w, *eta, a_blk, b_blk, d);
-                }
-                PanelBlockKind::Soc3Rank2 => {
-                    let Scaling::SocElim { w, eta, .. } = &blocks[blk.block].scaling else {
-                        unreachable!()
-                    };
-                    scale_soc3_rank2_panel_block(blk, w, *eta, a_blk, b_blk, d);
-                }
-                PanelBlockKind::Psd2 => {
-                    let Scaling::Psd2Elim { rinv, .. } = &blocks[blk.block].scaling else {
-                        unreachable!()
-                    };
-                    scale_psd2_panel_block(blk, rinv, sqrt2, a_blk, b_blk, d);
-                }
-            };
+            let run_one =
+                |(blk, (a_blk, b_blk)): (&SocPanelBlock<T>, (&[T], &mut [T]))| match blk.kind {
+                    PanelBlockKind::Soc => {
+                        let Scaling::SocElim { w, eta, .. } = &blocks[blk.block].scaling else {
+                            unreachable!()
+                        };
+                        scale_soc_panel_block(blk, w, *eta, a_blk, b_blk, d);
+                    }
+                    PanelBlockKind::Soc3Rank2 => {
+                        let Scaling::SocElim { w, eta, .. } = &blocks[blk.block].scaling else {
+                            unreachable!()
+                        };
+                        scale_soc3_rank2_panel_block(blk, w, *eta, a_blk, b_blk, d);
+                    }
+                    PanelBlockKind::Psd2 => {
+                        let Scaling::Psd2Elim { rinv, .. } = &blocks[blk.block].scaling else {
+                            unreachable!()
+                        };
+                        scale_psd2_panel_block(blk, rinv, sqrt2, a_blk, b_blk, d);
+                    }
+                };
             if let Some(dim) = soc.uniform_dim {
                 let stride = dim * d;
                 match pool.filter(|p| p.current_num_threads() > 1) {
@@ -1271,49 +1279,41 @@ impl<T: FloatT> EliminatedRows<T> {
                 }
             }
             crate::receipt::finish("elim.soc_scale", scale_timer);
-            if soc.k == 0 {
-                soc.gram.data_mut().fill(T::zero());
-            } else if T::IS_MPFR {
-                let gram = soc.gram.data_mut();
-                exact_gram_upper(
-                    d,
-                    soc.k,
-                    &soc.b_rows,
-                    GramLayout::Rows,
-                    None,
-                    gram,
-                    pool,
-                    None,
-                );
-            } else if d > 0 {
-                // `soc.b_rows` is row-major `k × d`, which is column-major `d × k` (`Bᵀ`),
-                // so `BᵀB = M·Mᵀ` via `xsyrk('U', 'N', d, k, ...)` with zero copy/transpose.
-                let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
-                super::ore::syrk_upper_dispatch(
-                    b'N',
-                    d,
-                    soc.k,
-                    T::one(),
-                    &soc.b_rows,
-                    d,
-                    soc.gram.data_mut(),
-                    pool,
-                    tile,
-                );
-            }
-            scatter_upper_gram(
-                &soc.gram,
-                d,
-                &self.out,
-                schur,
-                soc.sharded
-                    .then_some((&mut soc.local_tri, &mut soc.total_tri, pool)),
-            );
+            let k_soc = soc.k;
+            self.gram_work
+                .add_upper(k_soc, soc.sharded, &self.out, schur, pool, |dst| {
+                    if T::IS_MPFR {
+                        exact_gram_upper(
+                            d,
+                            k_soc,
+                            &soc.b_rows,
+                            GramLayout::Rows,
+                            None,
+                            dst,
+                            pool,
+                            None,
+                        );
+                    } else {
+                        // `soc.b_rows` is row-major `k × d`, which is column-major `d × k` (`Bᵀ`),
+                        // so `BᵀB = M·Mᵀ` via `xsyrk('U', 'N', d, k, ...)` with zero copy/transpose.
+                        let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
+                        crate::algebra::syrk_upper_dispatch(
+                            b'N',
+                            d,
+                            k_soc,
+                            T::one(),
+                            &soc.b_rows,
+                            d,
+                            dst,
+                            pool,
+                            tile,
+                        );
+                    }
+                });
         }
         crate::receipt::finish("elim.soc", timer);
         let timer = crate::receipt::start();
         if self.panel.nrows() > 0 {
-            let d = self.dense.len();
             // Written cells are structurally fixed and fully rewritten; all
             // others stay zero from construction.
             let panel = self.panel.data_mut();
@@ -1321,33 +1321,35 @@ impl<T: FloatT> EliminatedRows<T> {
                 panel[cell] = self.values[e];
             }
             let k = self.panel.nrows();
-            if T::IS_MPFR {
-                let gram = self.gram.data_mut();
-                exact_gram_upper(
-                    d,
-                    k,
-                    self.panel.data(),
-                    GramLayout::Columns,
-                    None,
-                    gram,
-                    pool,
-                    None,
-                );
-            } else if d > 0 {
-                let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
-                super::ore::syrk_upper_dispatch(
-                    b'T',
-                    d,
-                    self.panel.nrows(),
-                    T::one(),
-                    self.panel.data(),
-                    self.panel.nrows(),
-                    self.gram.data_mut(),
-                    pool,
-                    tile,
-                );
-            }
-            scatter_upper_gram(&self.gram, d, &self.out, schur, None);
+            let panel_data = self.panel.data();
+            self.gram_work
+                .add_upper(k, false, &self.out, schur, pool, |dst| {
+                    if T::IS_MPFR {
+                        exact_gram_upper(
+                            d,
+                            k,
+                            panel_data,
+                            GramLayout::Columns,
+                            None,
+                            dst,
+                            pool,
+                            None,
+                        );
+                    } else {
+                        let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
+                        crate::algebra::syrk_upper_dispatch(
+                            b'T',
+                            d,
+                            k,
+                            T::one(),
+                            panel_data,
+                            k,
+                            dst,
+                            pool,
+                            tile,
+                        );
+                    }
+                });
         }
         if let Some(wide) = self.wide.as_mut() {
             wide.accumulate(schur, &self.values);
@@ -1436,18 +1438,23 @@ impl<T: FloatT> EliminatedRows<T> {
                 } else {
                     *y1 = crate::algebra::wide_output(*y1, row1.iter().zip(x), alpha, one);
                 }
+            } else if rho == one {
+                *y0 = crate::algebra::wide_output(*y0, row1.iter().zip(x), alpha, one);
+                *y1 = crate::algebra::wide_output(*y1, row1.iter().zip(x), alpha, one);
             } else {
-                let s = T::dot_slices(row1, x);
-                if beta == zero && alpha == one {
-                    let v0 = rho * s;
-                    *y0 = if v0.is_zero() { zero } else { v0 };
-                    *y1 = if s.is_zero() { zero } else { s };
-                } else {
-                    *y0 += alpha * (rho * s);
-                    *y1 += alpha * s;
-                }
+                // rho == -one (guaranteed exact by try_forward_gemv guard below)
+                *y0 = crate::algebra::wide_output(*y0, row1.iter().zip(x), -alpha, one);
+                *y1 = crate::algebra::wide_output(*y1, row1.iter().zip(x), alpha, one);
             }
         };
+        // Only use the compressed forward path when every Soc3Rank2 block is
+        // bitwise exact (rho == 0 or exact ±1). Near-proportional general rho
+        // stays in Schur assembly only; forward products read original CSC `a`.
+        if soc.blocks.iter().any(|b| {
+            b.kind == PanelBlockKind::Soc3Rank2 && b.rho != zero && b.rho != one && b.rho != -one
+        }) {
+            return false;
+        }
         let has_rank2 = soc
             .blocks
             .iter()
@@ -1517,8 +1524,7 @@ impl<T: FloatT> EliminatedRows<T> {
         {
             let mut rest = &mut *y;
             let mut at = 0usize;
-            let mut items: Vec<(&mut [T], &[T], Option<T>)> =
-                Vec::with_capacity(soc.blocks.len());
+            let mut items: Vec<(&mut [T], &[T], Option<T>)> = Vec::with_capacity(soc.blocks.len());
             let mut non_panel_handled = true;
             for ((blk, &off), &start) in soc
                 .blocks
@@ -1567,9 +1573,10 @@ impl<T: FloatT> EliminatedRows<T> {
     }
 
     /// Parallel row-major transpose GEMV `y = alpha * Aᵀ * x + beta * y` using
-    /// `soc.a_rows` when all rows are contiguous panel-only SOC/PSD2 blocks
-    /// covering `0..m` with `d == y.len()`. For `Soc3Rank2`, fuses `x0 * rho + x1`
-    /// before the multiply-accumulate, cutting work by 1/3 with unit-stride reads.
+    /// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over
+    /// the original CSC matrix `a`. Bit-for-bit identical to `a.t().gemv` for
+    /// every worker count, avoiding both compressed-panel discrepancies and
+    /// worker-dependent chunk reductions.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transpose_gemv(
         &self,
@@ -1580,126 +1587,66 @@ impl<T: FloatT> EliminatedRows<T> {
         beta: T,
         pool: Option<&rayon::ThreadPool>,
     ) -> bool {
-        if !T::IS_MPFR || a.nnz() < 4 * a.m {
-            return false;
-        }
-        let Some(soc) = self.soc_panel.as_ref() else {
-            return false;
-        };
-        let d = self.dense.len();
-        if !soc.filled
-            || soc.sharded
-            || soc.k == 0
-            || d == 0
-            || d != y.len()
-            || !soc.non_panel_rows.is_empty()
-            || !self.dense.iter().enumerate().all(|(i, &c)| i == c)
-        {
-            return false;
-        }
-        let has_rank2 = soc
-            .blocks
-            .iter()
-            .any(|b| b.kind == PanelBlockKind::Soc3Rank2);
-        let fast_rank2 = has_rank2
-            && soc.uniform_dim == Some(2)
-            && soc.blocks.len() * 3 == x.len()
-            && soc
-                .block_global_starts
-                .iter()
-                .enumerate()
-                .all(|(i, &g)| g == 3 * i);
-        let fast_plain = !has_rank2
-            && soc.k == x.len()
-            && soc
-                .block_global_starts
-                .iter()
-                .zip(&soc.block_row_offsets)
-                .all(|(&g, &off)| g == off);
-        if !fast_rank2 && !fast_plain {
-            return false;
-        }
-        let zero = T::zero();
-        let one = T::one();
+        parallel_csc_transpose_gemv(a, y, x, alpha, beta, pool)
+    }
+}
+
+/// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over
+/// the original CSC matrix `a`. Bit-for-bit identical to `a.t().gemv` for
+/// every worker count, avoiding both compressed-panel discrepancies and
+/// worker-dependent chunk reductions.
+pub(super) fn parallel_csc_transpose_gemv<T: FloatT>(
+    a: &CscMatrix<T>,
+    y: &mut [T],
+    x: &[T],
+    alpha: T,
+    beta: T,
+    pool: Option<&rayon::ThreadPool>,
+) -> bool {
+    if !T::IS_MPFR || a.nnz() < 4 * a.m {
+        return false;
+    }
+    let Some(pool) = pool.filter(|p| p.current_num_threads() > 1) else {
+        return false;
+    };
+    let zero = T::zero();
+    let one = T::one();
+    let eval_col = |(j, yj): (usize, &mut T)| {
         if beta == zero {
-            y.fill(zero);
+            *yj = zero;
         } else if beta == -one {
-            for v in y.iter_mut() {
-                *v = -*v;
-            }
+            *yj = -*yj;
         } else if beta != one {
-            for v in y.iter_mut() {
-                *v *= beta;
-            }
+            *yj *= beta;
         }
         if alpha == zero {
-            return true;
+            return;
         }
-        let a_rows = &soc.a_rows;
-        let blocks = &soc.blocks;
-        let workers = pool.map_or(1, |p| p.current_num_threads());
-        let n_items = if fast_rank2 { blocks.len() } else { soc.k };
-        let chunks = workers.min(n_items.div_ceil(32)).max(1);
-        let accum_chunk = |c: usize| -> Vec<T> {
-            let mut acc = vec![zero; d];
-            let i0 = c * n_items / chunks;
-            let i1 = (c + 1) * n_items / chunks;
-            if fast_rank2 {
-                for bi in i0..i1 {
-                    let rho = blocks[bi].rho;
-                    let w1 = if rho == zero {
-                        x[3 * bi + 1]
-                    } else {
-                        crate::algebra::fast_fma(rho, x[3 * bi], x[3 * bi + 1])
-                    };
-                    let w2 = x[3 * bi + 2];
-                    let r1 = &a_rows[(2 * bi) * d..(2 * bi + 1) * d];
-                    let r2 = &a_rows[(2 * bi + 1) * d..(2 * bi + 2) * d];
-                    if w1 != zero {
-                        for (dst, &a_val) in acc.iter_mut().zip(r1) {
-                            *dst = crate::algebra::fast_fma(w1, a_val, *dst);
-                        }
-                    }
-                    if w2 != zero {
-                        for (dst, &a_val) in acc.iter_mut().zip(r2) {
-                            *dst = crate::algebra::fast_fma(w2, a_val, *dst);
-                        }
-                    }
-                }
-            } else {
-                for r in i0..i1 {
-                    let w = x[r];
-                    if w != zero {
-                        let row = &a_rows[r * d..(r + 1) * d];
-                        for (dst, &a_val) in acc.iter_mut().zip(row) {
-                            *dst = crate::algebra::fast_fma(w, a_val, *dst);
-                        }
-                    }
+        let (s, e) = (a.colptr[j], a.colptr[j + 1]);
+        if e - s < 4 {
+            for k in s..e {
+                let (v, xv) = (a.nzval[k], x[a.rowval[k]]);
+                if alpha == one {
+                    *yj += v * xv;
+                } else if alpha == -one {
+                    *yj -= v * xv;
+                } else {
+                    *yj += alpha * v * xv;
                 }
             }
-            acc
-        };
-        let partials: Vec<Vec<T>> = if chunks > 1 {
-            pool.unwrap()
-                .install(|| (0..chunks).into_par_iter().map(accum_chunk).collect())
-        } else {
-            vec![accum_chunk(0)]
-        };
-        for j in 0..d {
-            let mut sum = zero;
-            for p in &partials {
-                sum += p[j];
-            }
-            if alpha == one {
-                y[j] += sum;
-            } else if alpha == -one {
-                y[j] -= sum;
-            } else {
-                y[j] = crate::algebra::fast_fma(alpha, sum, y[j]);
-            }
+            return;
         }
-        true
-    }
+        let terms = (s..e).map(|k| (&a.nzval[k], &x[a.rowval[k]]));
+        *yj = crate::algebra::wide_output(*yj, terms, alpha, one);
+    };
+    pool.install(|| {
+        y.par_iter_mut()
+            .enumerate()
+            .take(a.n)
+            .with_min_len(4)
+            .for_each(eval_col);
+    });
+    true
 }
 
 /// Shortest eliminated row a `RowPanel` considers.
@@ -2091,5 +2038,193 @@ mod soc3_rank2_tests {
             check::<sdpx_arithmetic::Bits128>(rho);
             check::<sdpx_arithmetic::Bits512>(rho);
         }
+    }
+
+    #[test]
+    fn detect_soc3_rank2_rejects_near_unit_proportionality_4b() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Scalar;
+        // Review 4b counterexample at 256 bits:
+        // a_0 = (1, 1 + eps, 1, 1), a_1 = (1, 1, 1, 1), v = (1/eps, -1/eps, 0, 0).
+        // rho = 1 must require exact signed equality; a 1-ulp deviation must be rejected.
+        type T = sdpx_arithmetic::Bits256;
+        let one = T::one();
+        let eps = T::epsilon();
+        let a_vals = vec![
+            one,
+            one + eps,
+            one,
+            one, // row 0
+            one,
+            one,
+            one,
+            one, // row 1
+        ];
+        let positions: Vec<usize> = (0..8).collect();
+        assert!(
+            detect_soc3_rank2(&positions, 4, &a_vals).is_none(),
+            "rho=1 with 1-ulp deviation must NOT discard row 0"
+        );
+        // Exact signed equality for rho = +1 and rho = -1 must be accepted.
+        let exact_pos = vec![one, one, one, one, one, one, one, one];
+        assert_eq!(
+            detect_soc3_rank2(&positions, 4, &exact_pos),
+            Some((one, T::zero()))
+        );
+        let exact_neg = vec![-one, -one, -one, -one, one, one, one, one];
+        assert_eq!(
+            detect_soc3_rank2(&positions, 4, &exact_neg),
+            Some((-one, T::zero()))
+        );
+    }
+
+    #[test]
+    fn transpose_gemv_exact_across_worker_counts_4a() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Scalar;
+        // Review 4a counterexample at 256 bits:
+        // 64 consecutive 3D SOC blocks, 4 dense columns, a_0 = a_1, a_2[0] = 1,
+        // x has H = 2^260 at row 3*0+2, -H at row 3*32+2, 1 at row 3*33+2.
+        // Exact dot product = 1; must be bit-for-bit identical for 1, 2, 4 workers
+        // and match CSC reference for both beta = 0 and nonzero initial output.
+        type T = sdpx_arithmetic::Bits256;
+        let n_blocks = 64usize;
+        let m = 3 * n_blocks;
+        let n = 4usize;
+        let one = T::one();
+        let zero = T::zero();
+        let two = one + one;
+        let h = two.powi(260);
+
+        let mut colptr = Vec::with_capacity(n + 1);
+        let mut rowval = Vec::new();
+        let mut nzval = Vec::new();
+        colptr.push(0);
+        for c in 0..n {
+            for b in 0..n_blocks {
+                rowval.push(3 * b);
+                nzval.push(one);
+                rowval.push(3 * b + 1);
+                nzval.push(one);
+                rowval.push(3 * b + 2);
+                nzval.push(if c == 0 { one } else { zero });
+            }
+            colptr.push(rowval.len());
+        }
+        let a = CscMatrix::new(m, n, colptr, rowval, nzval);
+        let mut x = vec![zero; m];
+        x[2] = h;
+        x[3 * 32 + 2] = -h;
+        x[3 * 33 + 2] = one;
+
+        for &(alpha, beta, init0) in &[(one, zero, zero), (-one, one, two)] {
+            let mut y_ref = vec![init0; n];
+            a.t().gemv(&mut y_ref, &x, alpha, beta);
+            let expected0 = if beta == zero { one } else { two - one };
+            assert_eq!(y_ref[0], expected0);
+
+            for workers in [1usize, 2, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .unwrap();
+                let mut y = vec![init0; n];
+                let handled = parallel_csc_transpose_gemv(&a, &mut y, &x, alpha, beta, Some(&pool));
+                if !handled {
+                    a.t().gemv(&mut y, &x, alpha, beta);
+                }
+                assert_eq!(
+                    y, y_ref,
+                    "transpose gemv mismatch for workers={workers}, alpha={alpha}, beta={beta}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gram_workspace_sequential_three_panel_accumulation_and_sentinels() {
+        // Phase 1 hand-calculated 2-column sequential example:
+        //   A_f = [[1, 2], [0, 1]], D = diag(4, 1) -> upper (4, 8, 17)
+        //   B   = [[1, -1], [2, 0]]                -> upper (5, -1, 1)
+        //   P   = [[1, 3]]                         -> upper (1, 3, 9)
+        // Initial Schur entries at non-contiguous positions [1, 4, 6] are (100, 200, 300),
+        // surrounded by sentinel values (-777) that must remain untouched.
+        fn run<T: FloatT>() {
+            let c = |v: i32| T::from_i32(v).unwrap();
+            let d = 2usize;
+            let mut work = GramWorkspace::<T>::new(d, true, false);
+            assert!(work.local_tri.is_empty());
+            assert!(work.total_tri.is_empty());
+
+            let out = vec![1usize, 4, 6];
+            let sentinel = c(-777);
+            let mut schur = vec![
+                sentinel,
+                c(100),
+                sentinel,
+                sentinel,
+                c(200),
+                sentinel,
+                c(300),
+                sentinel,
+            ];
+
+            // Poison lower triangle (index 1 in 2×2 col-major) with a sentinel that must never be read.
+            work.gram.data_mut()[1] = c(99999);
+
+            // 1. Fixed: A_f = [[1, 2], [0, 1]] (col-major: [1, 0, 2, 1]), D = [4, 1] -> (4, 8, 17).
+            let a_f = vec![c(1), c(0), c(2), c(1)];
+            let w_f = vec![c(4), c(1)];
+            work.add_upper(2, false, &out, &mut schur, None, |dst| {
+                if T::IS_MPFR {
+                    exact_gram_upper(d, 2, &a_f, GramLayout::Columns, Some(&w_f), dst, None, None);
+                } else {
+                    // Direct weighted Gram for f64 unit test
+                    dst[0] = c(4);
+                    dst[2] = c(8);
+                    dst[3] = c(17);
+                }
+            });
+            assert_eq!((schur[1], schur[4], schur[6]), (c(104), c(208), c(317)));
+            assert_eq!(
+                (schur[0], schur[2], schur[3], schur[5], schur[7]),
+                (sentinel, sentinel, sentinel, sentinel, sentinel)
+            );
+
+            // 2. SOC: B = [[1, -1], [2, 0]] (row-major: [1, -1, 2, 0]) -> (5, -1, 1).
+            let b_rows = vec![c(1), c(-1), c(2), c(0)];
+            work.gram.data_mut()[1] = c(-88888);
+            work.add_upper(2, false, &out, &mut schur, None, |dst| {
+                if T::IS_MPFR {
+                    exact_gram_upper(d, 2, &b_rows, GramLayout::Rows, None, dst, None, None);
+                } else {
+                    crate::algebra::syrk_upper_dispatch(b'N', d, 2, c(1), &b_rows, d, dst, None, 1);
+                }
+            });
+            assert_eq!((schur[1], schur[4], schur[6]), (c(109), c(207), c(318)));
+
+            // 3. Ordinary panel: P = [[1, 3]] (col-major: [1, 3]) -> (1, 3, 9).
+            let p_cols = vec![c(1), c(3)];
+            work.add_upper(1, false, &out, &mut schur, None, |dst| {
+                if T::IS_MPFR {
+                    exact_gram_upper(d, 1, &p_cols, GramLayout::Columns, None, dst, None, None);
+                } else {
+                    crate::algebra::syrk_upper_dispatch(b'T', d, 1, c(1), &p_cols, 1, dst, None, 1);
+                }
+            });
+            assert_eq!((schur[1], schur[4], schur[6]), (c(110), c(210), c(327)));
+
+            // 4. Subsequent k = 0 call must leave Schur unchanged (no stale residual from panel).
+            work.add_upper(0, false, &out, &mut schur, None, |_| {
+                panic!("write closure must not be called when k == 0");
+            });
+            assert_eq!((schur[1], schur[4], schur[6]), (c(110), c(210), c(327)));
+            assert_eq!(
+                (schur[0], schur[2], schur[3], schur[5], schur[7]),
+                (sentinel, sentinel, sentinel, sentinel, sentinel)
+            );
+        }
+        run::<f64>();
+        run::<sdpx_arithmetic::Bits256>();
     }
 }

@@ -159,13 +159,19 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
     let created_dir = AtomicBool::new(false);
 
     let res = std::thread::scope(|scope| -> Result<Option<(usize, usize)>> {
-        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, Result<Vec<(usize, serde_json::Value)>>>> =
-            Vec::new();
+        let mut handles: Vec<
+            std::thread::ScopedJoinHandle<'_, Result<Vec<(usize, serde_json::Value)>>>,
+        > = Vec::new();
         let mut sender_opt = Some(sender);
         let mut index = 0usize;
 
         let mut on_objective = |objective: &[String]| -> Result<()> {
-            let prep = Arc::new(crate::init_output::<T>(objective, None, destination, resample)?);
+            let prep = Arc::new(crate::init_output::<T>(
+                objective,
+                None,
+                destination,
+                resample,
+            )?);
             created_dir.store(true, Ordering::Relaxed);
             if threads > 1 {
                 handles.reserve(threads);
@@ -173,30 +179,33 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
                     let rx = Arc::clone(&receiver);
                     let prep = Arc::clone(&prep);
                     let failed = &failed;
-                    let handle = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<Vec<_>> {
-                        let mut completed = Vec::new();
-                        loop {
-                            let next = rx.lock().map_err(|_| "input queue poisoned")?.recv();
-                            let Ok((idx, raw)) = next else {
-                                return Ok(completed);
-                            };
-                            let matrix = match crate::xml::parse_matrix_bytes(&raw) {
-                                Ok(m) => m,
-                                Err(error) => {
-                                    failed.store(true, Ordering::Relaxed);
-                                    return Err(error);
-                                }
-                            };
-                            drop(raw);
-                            match write_block(&matrix, &prep, idx, destination) {
-                                Ok(info) => completed.push(info),
-                                Err(error) => {
-                                    failed.store(true, Ordering::Relaxed);
-                                    return Err(error);
+                    let handle = std::thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> Result<Vec<_>> {
+                            let mut completed = Vec::new();
+                            loop {
+                                let next = rx.lock().map_err(|_| "input queue poisoned")?.recv();
+                                let Ok((idx, raw)) = next else {
+                                    return Ok(completed);
+                                };
+                                let matrix = match crate::xml::parse_matrix_bytes(&raw) {
+                                    Ok(m) => m,
+                                    Err(error) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Err(error);
+                                    }
+                                };
+                                drop(raw);
+                                match write_block(&matrix, &prep, idx, destination) {
+                                    Ok(info) => completed.push(info),
+                                    Err(error) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Err(error);
+                                    }
                                 }
                             }
-                        }
-                    })?;
+                        },
+                    )?;
                     handles.push(handle);
                 }
             }
@@ -248,7 +257,10 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
                 .flatten()
                 .collect()
         };
-        require(completed.len() == count, "matrix count changed while reading input")?;
+        require(
+            completed.len() == count,
+            "matrix count changed while reading input",
+        )?;
         completed.sort_unstable_by_key(|(idx, _)| *idx);
         let metadata: Vec<_> = completed.into_iter().map(|(_, info)| info).collect();
         let prep = prepared_cell.get().expect("objective initialized");

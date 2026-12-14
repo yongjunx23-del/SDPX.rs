@@ -137,7 +137,11 @@ impl<R: BufRead> Xml<R> {
                 }
                 Event::CData(part) => {
                     let s = part.decode()?;
-                    let trimmed = if text.is_empty() { s.trim_start() } else { s.as_ref() };
+                    let trimmed = if text.is_empty() {
+                        s.trim_start()
+                    } else {
+                        s.as_ref()
+                    };
                     if !trimmed.is_empty() {
                         text.push_str(trimmed);
                     }

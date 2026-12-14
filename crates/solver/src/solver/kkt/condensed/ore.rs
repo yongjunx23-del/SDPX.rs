@@ -18,41 +18,6 @@ pub(super) fn eliminated_ore<T: FloatT>(n: usize) -> bool {
         || (!T::IS_MPFR && n >= 4 && crate::mpi::World::get().is_none())
 }
 
-/// Dispatch upper-triangle `C = alpha * op(A) * op(A)ᵀ` (or `Aᵀ * A`) with optional pool.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn syrk_upper_dispatch<T: FloatT>(
-    trans: u8,
-    d: usize,
-    k: usize,
-    alpha: T,
-    a: &[T],
-    lda: usize,
-    gram: &mut [T],
-    pool: Option<&rayon::ThreadPool>,
-    tile: usize,
-) {
-    let di = i32::try_from(d).unwrap();
-    let ki = i32::try_from(k).unwrap();
-    let ldai = i32::try_from(lda).unwrap();
-    match pool.filter(|p| p.current_num_threads() > 1) {
-        Some(pool) => T::xsyrk_pool(
-            b'U',
-            trans,
-            di,
-            ki,
-            alpha,
-            a,
-            ldai,
-            T::zero(),
-            gram,
-            di,
-            pool,
-            tile,
-        ),
-        None => T::xsyrk(b'U', trans, di, ki, alpha, a, ldai, T::zero(), gram, di),
-    }
-}
-
 /// Apply `X[row_off..row_off+m2, :] = L₀ᵀ · X[row_off..row_off+m2, :]` in column chunks
 /// for binary64 `L₀` (`m2 × m2` lower triangular) and `X` (`ldx × ncols`).
 fn apply_dtrmm_chunks<T: FloatT>(
@@ -282,7 +247,7 @@ impl<T: FloatT> OreElimBlock<T> {
         // Stage 3: G = μ · Zᵀ Z (upper triangle) and scatter.
         self.gram.resize(d * d, T::zero());
         let k_main = if d_xy == d { m3 } else { m };
-        syrk_upper_dispatch(
+        crate::algebra::syrk_upper_dispatch(
             b'T',
             d,
             k_main,
@@ -300,7 +265,7 @@ impl<T: FloatT> OreElimBlock<T> {
             }
         }
         if d_xy < d && d_xy > 0 {
-            syrk_upper_dispatch(
+            crate::algebra::syrk_upper_dispatch(
                 b'T',
                 d_xy,
                 m2,

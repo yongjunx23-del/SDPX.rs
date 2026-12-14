@@ -30,6 +30,7 @@ mod exactdot;
 #[cfg(test)]
 mod integer;
 pub use exact::Exact;
+pub mod sampled_cert;
 pub mod sys;
 mod wire;
 

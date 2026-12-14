@@ -1175,3 +1175,117 @@ fn fused_sampled_256() {
 fn fused_sampled_512() {
     fused_oracle::<Bits512>();
 }
+
+#[test]
+fn dual_jump_rejects_uncovered_column_and_impossible_scalar_gram() {
+    use crate::solver::SupportedConeT;
+
+    // 1. Uncovered column counterexample: A = [-1, 0], q = (1, 1e-6), z = [1].
+    // The first equation -z_0 + 1 = 0 holds, but the second 1e-6 = 0 is impossible.
+    let linear = CscMatrix::<f64>::zeros((1, 2));
+    let block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 1,
+        basis_cols: 1,
+        basis: vec![1.0],
+        weights: vec![-1.0],
+    };
+    let op = SampledOperator::new(linear, vec![block]).unwrap();
+    let cones = vec![SupportedConeT::PSDTriangleConeT(1)];
+    assert!(
+        op.dual_jump(&[1.0, 1e-6], &[1.0], &cones, 1e-8).is_none(),
+        "uncovered column with nonzero q must be rejected"
+    );
+    // Exact zero uncovered column succeeds.
+    let witness = op
+        .dual_jump(&[1.0, 0.0], &[1.05], &cones, 1e-8)
+        .expect("consistent witness with zero uncovered column should certify");
+    assert!((witness[0] - 1.0).abs() < 1e-12);
+
+    // 2. 256-bit impossible negative scalar Gram: basis [3], weight -1, q = -2^-339
+    // => t = -q / (-1) = -2^-339 < 0, Y_0 = 2^-80.
+    let pow2 = |exp: i32| -> Bits256 {
+        let two = Bits256::from_f64(2.0).unwrap();
+        let mut out = Bits256::one();
+        let mut base = if exp >= 0 { two } else { Bits256::one() / two };
+        let mut e = exp.unsigned_abs();
+        while e > 0 {
+            if e & 1 == 1 {
+                out *= base;
+            }
+            base *= base;
+            e >>= 1;
+        }
+        out
+    };
+    let lin256 = CscMatrix::<Bits256>::zeros((1, 1));
+    let blk256 = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 1,
+        basis_cols: 1,
+        basis: vec![Bits256::from_f64(3.0).unwrap()],
+        weights: vec![-Bits256::one()],
+    };
+    let op256 = SampledOperator::new(lin256, vec![blk256]).unwrap();
+    let cones256 = vec![SupportedConeT::PSDTriangleConeT(1)];
+    assert!(
+        op256
+            .dual_jump(
+                &[-pow2(-339)],
+                &[pow2(-80)],
+                &cones256,
+                Bits256::from_f64(1e-30).unwrap()
+            )
+            .is_none(),
+        "impossible negative scalar Gram must be rejected at 256 bits"
+    );
+
+    // 3. Non-adjacent parity groups with same column_start must be grouped together
+    // and certify a positive control (group A at cols 0..1 split by group B at cols 1..2).
+    let lin_na = CscMatrix::<f64>::zeros((3, 2));
+    let blocks_na = vec![
+        SampledBlock {
+            row_start: 0,
+            column_start: 0,
+            dim: 1,
+            basis_rows: 1,
+            basis_cols: 1,
+            basis: vec![1.0],
+            weights: vec![-1.0],
+        },
+        SampledBlock {
+            row_start: 1,
+            column_start: 1,
+            dim: 1,
+            basis_rows: 1,
+            basis_cols: 1,
+            basis: vec![2.0],
+            weights: vec![-1.0],
+        },
+        SampledBlock {
+            row_start: 2,
+            column_start: 0,
+            dim: 1,
+            basis_rows: 1,
+            basis_cols: 1,
+            basis: vec![1.0],
+            weights: vec![-1.0],
+        },
+    ];
+    let op_na = SampledOperator::new(lin_na, blocks_na).unwrap();
+    let cones_na = vec![
+        SupportedConeT::PSDTriangleConeT(1),
+        SupportedConeT::PSDTriangleConeT(1),
+        SupportedConeT::PSDTriangleConeT(1),
+    ];
+    // q = [3.0, 4.0]: group 0 needs Y_0 + Y_2 = 3, group 1 needs 4*Y_1 = 4 -> Y_1 = 1.
+    let w_na = op_na
+        .dual_jump(&[3.0, 4.0], &[1.6, 1.1, 1.5], &cones_na, 1e-8)
+        .expect("non-adjacent parity group should certify");
+    assert!((w_na[0] + w_na[2] - 3.0).abs() < 1e-12);
+    assert!((4.0 * w_na[1] - 4.0).abs() < 1e-12);
+}

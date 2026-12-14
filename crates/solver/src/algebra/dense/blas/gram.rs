@@ -130,3 +130,72 @@ fn transpose<T: FloatT>(a: &[T], rows: usize, cols: usize) -> Vec<T> {
     }
     t
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::{Bits256, Scalar};
+
+    #[test]
+    fn weighted_gram_preserves_cancellation_below_working_precision() {
+        // Phase 1 numerical invariant test at p = 256 bits:
+        // delta = 2^(2-p) = 2^-254
+        // A = [[1, 1 - delta], [-1, 1]], D = diag(1 + delta, 1).
+        // Exact G_01 = (1 + delta)(1 - delta) - 1 = -delta^2 = -2^(4-2p) = -2^-508.
+        // Pre-rounding D*A loses delta^2 and wrongly yields 0.
+        type T = Bits256;
+        let one = T::one();
+        let two = one + one;
+        let delta = two.powi(2 - T::PRECISION_BITS as i32);
+        let expected_g01 = -(delta * delta);
+        assert_ne!(expected_g01, T::zero());
+
+        // Column-major 2 × 2 matrix A = [[1, 1 - delta], [-1, 1]].
+        let a_col = vec![one, -one, one - delta, one];
+        let w = vec![one + delta, one];
+        let mut gram = vec![T::zero(); 4];
+        exact_gram_upper(
+            2,
+            2,
+            &a_col,
+            GramLayout::Columns,
+            Some(&w),
+            &mut gram,
+            None,
+            None,
+        );
+        assert_eq!(
+            gram[2], expected_g01,
+            "weighted exact_gram_upper must preserve -delta^2 without pre-rounding D*A"
+        );
+
+        // Also exercise the RNS-BLAS path with a wide enough matrix (d = 32, k = 32)
+        // embedding the exact same cancellation in columns (0, 1) and rows (0, 1).
+        let (d, k) = (32usize, 32usize);
+        let mut a_big = vec![T::zero(); k * d];
+        a_big[0] = one;
+        a_big[1] = -one;
+        a_big[k] = one - delta;
+        a_big[k + 1] = one;
+        let mut w_big = vec![T::zero(); k];
+        w_big[0] = one + delta;
+        w_big[1] = one;
+        let mut gram_big = vec![T::zero(); d * d];
+        let mut cache = ResidueCache::default();
+        exact_gram_upper(
+            d,
+            k,
+            &a_big,
+            GramLayout::Columns,
+            Some(&w_big),
+            &mut gram_big,
+            None,
+            Some(&mut cache),
+        );
+        assert_eq!(
+            gram_big[d], expected_g01,
+            "RNS weighted congruence must match exact single-rounding -delta^2"
+        );
+    }
+}

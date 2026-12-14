@@ -185,8 +185,12 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             return None;
         }
         let mut target: Vec<T> = (0..cols)
-            .map(|c| T::max(tol[c], self.rounding_floor(&x[column(c)]) * four))
+            .map(|c| self.mixed_target(tol[c], &x[column(c)], four))
             .collect();
+        if target.iter().any(|t| !t.is_finite()) {
+            (self.work1, self.work2) = (e, dx);
+            return None;
+        }
 
         // Phase 1: Stationary IR with 1-limb incremental residuals (`e_next = e - K*dx`).
         // Because `precond.solve_many` emits 1-limb `dx` (`limbs[0..N-1] == 0`), each
@@ -307,7 +311,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                     if trial.is_finite() && trial < norme[c] {
                         x[r.clone()].copy_from_slice(&dx[r.clone()]);
                         norme[c] = trial;
-                        target[c] = T::max(tol[c], self.rounding_floor(&x[r]) * four);
+                        target[c] = self.mixed_target(tol[c], &x[r], four);
                     }
                 }
             }
@@ -316,15 +320,20 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         // Phase 3: Strict full-residual certification gate for every column that
         // converged via incremental residual updates (`e = b - K * x` from scratch).
         let need_cert: Vec<usize> = (0..cols)
-            .filter(|&c| used_incremental[c] && norme[c].is_finite() && norme[c] <= target[c])
+            .filter(|&c| {
+                used_incremental[c]
+                    && norme[c].is_finite()
+                    && target[c].is_finite()
+                    && norme[c] <= target[c]
+            })
             .collect();
         if !need_cert.is_empty() {
             let cert = self.refine_residual(&mut e, Some(b), x, &need_cert, cols);
             let mut polish = Vec::new();
             for &c in &need_cert {
                 norme[c] = cert[c];
-                target[c] = T::max(tol[c], self.rounding_floor(&x[column(c)]) * four);
-                if norme[c].is_finite() && norme[c] > target[c] {
+                target[c] = self.mixed_target(tol[c], &x[column(c)], four);
+                if norme[c].is_finite() && target[c].is_finite() && norme[c] > target[c] {
                     polish.push(c);
                 }
             }
@@ -350,7 +359,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                             let r = column(c);
                             x[r.clone()].copy_from_slice(&dx[r.clone()]);
                             norme[c] = recert[c];
-                            target[c] = T::max(tol[c], self.rounding_floor(&x[r]) * four);
+                            target[c] = self.mixed_target(tol[c], &x[r], four);
                         }
                     }
                 }
@@ -358,7 +367,8 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         }
 
         (self.work1, self.work2) = (e, dx);
-        let certified = (0..cols).all(|c| norme[c].is_finite() && norme[c] <= target[c]);
+        let certified = (0..cols)
+            .all(|c| norme[c].is_finite() && target[c].is_finite() && norme[c] <= target[c]);
         if certified {
             Some(vec![true; cols])
         } else {
@@ -440,7 +450,12 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let target: Vec<T> = (0..cols)
             .map(|c| {
                 if active[c] {
-                    T::max(tol[c], self.rounding_floor(&x[column(c)]))
+                    let floor = self.rounding_floor(&x[column(c)]);
+                    if floor.is_finite() {
+                        T::max(tol[c], floor)
+                    } else {
+                        tol[c]
+                    }
                 } else {
                     tol[c]
                 }
@@ -579,8 +594,28 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         ok
     }
 
-    /// `4u·‖|K||x|‖∞` in binary64 arithmetic: the residual level below
-    /// which rounding the refined `x` stops further progress.
+    /// Compute a finite mixed-precision acceptance target `max(tol, mult * floor)`.
+    /// Returns `NaN` if either `tol` or the rounding floor is non-finite so the
+    /// caller never accepts a non-finite error threshold and falls back cleanly.
+    fn mixed_target(&mut self, tol: T, x_col: &[T], mult: T) -> T {
+        if !tol.is_finite() {
+            return T::nan();
+        }
+        let floor = self.rounding_floor(x_col);
+        if !floor.is_finite() {
+            return T::nan();
+        }
+        let scaled = floor * mult;
+        if !scaled.is_finite() {
+            return T::nan();
+        }
+        T::max(tol, scaled)
+    }
+
+    /// `4u·‖|K||x|‖∞`: the residual level below which rounding the refined `x`
+    /// stops further progress. Uses a fast binary64 pass and converts the finite
+    /// maximum to `T` before multiplying by `4` (avoiding `f64::MAX / 4` overflow),
+    /// falling back to exact `T`-precision accumulation when binary64 overflows.
     fn rounding_floor(&mut self, x: &[T]) -> T {
         let kkt = &self.KKT;
         let abs = self.abs_kkt.get_or_insert_with(|| {
@@ -604,10 +639,34 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             }
         }
         let max = acc.into_iter().fold(0.0f64, f64::max);
-        if !max.is_finite() {
-            return T::zero();
+        let four: T = (4.0).as_T();
+        let max_t = if max.is_finite() {
+            T::from_f64(max).unwrap()
+        } else {
+            // Recompute || |K| |x| ||_inf in working precision `T` for extreme exponents.
+            let mut acc_t = vec![T::zero(); kkt.n];
+            for j in 0..kkt.n {
+                let xj = x[j].abs();
+                for p in kkt.colptr[j]..kkt.colptr[j + 1] {
+                    let i = kkt.rowval[p];
+                    let aij = kkt.nzval[p].abs();
+                    acc_t[i] += aij * xj;
+                    if i != j {
+                        acc_t[j] += aij * x[i].abs();
+                    }
+                }
+            }
+            acc_t.into_iter().fold(T::zero(), T::max)
+        };
+        if !max_t.is_finite() {
+            return T::nan();
         }
-        T::from_f64(4.0 * max).unwrap() * T::epsilon()
+        let floor = (max_t * four) * T::epsilon();
+        if floor.is_finite() {
+            floor
+        } else {
+            T::nan()
+        }
     }
 
     /// `e = b − K·x` (or `−K·x` when `b` is `None`) and its infinity norm for
@@ -1163,4 +1222,69 @@ fn _get_refine_error_dense<T: FloatT>(
         return e.norm_inf();
     }
     _get_refine_error_opt(e, b, KKTsym, ξ, plan, runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::cones::CompositeCone;
+    use crate::solver::core::CoreSettings;
+    use crate::solver::kkt::KKTSolver;
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::{Bits256, Scalar};
+
+    #[test]
+    fn mixed_refinement_handles_extreme_exponents_around_f64_max_over_4() {
+        // Review Finding 5 counterexample:
+        // K = I_128 at 256 bits, b_0 = 2^1023 + 2^963 (above f64::MAX / 4),
+        // plus a second column below f64::MAX / 4 (2^1021 + 2^961) and a third
+        // above f64::MAX (2^1500 + 2^1440). The rounding floor must never
+        // overflow to +inf and every column must be refined to full 256-bit precision.
+        type T = Bits256;
+        let n = 128usize;
+        let p = CscMatrix::<T>::identity(n);
+        let a = CscMatrix::<T>::zeros((0, n));
+        let cones = CompositeCone::<T>::new(&[]);
+        let mut settings = CoreSettings::<T>::default();
+        settings.direct_solve_method = "qdldl".to_string();
+        let mut solver = DirectLDLKKTSolver::<T>::new(&p, &a, &cones, 0, n, &settings);
+        assert!(solver.update(&cones, &settings));
+
+        let two = T::one() + T::one();
+        let b_vals = [
+            two.powi(1023) + two.powi(963), // > f64::MAX / 4 (4.0 * max overflows f64!)
+            two.powi(1021) + two.powi(961), // < f64::MAX / 4
+            two.powi(1500) + two.powi(1440), // > f64::MAX (f64 pass overflows)
+        ];
+        // Verify rounding_floor directly on x = [2^1023, 0, ...] and [2^1500, 0, ...].
+        for &bv in &b_vals {
+            let mut x_probe = vec![T::zero(); n];
+            x_probe[0] = bv;
+            let floor = solver.rounding_floor(&x_probe);
+            assert!(
+                floor.is_finite() && floor > T::zero(),
+                "rounding_floor must be finite and positive for extreme exponent {bv}, got {floor}"
+            );
+            assert!(
+                floor < bv * (1e-60).as_T(),
+                "rounding_floor too loose: {floor} vs {bv}"
+            );
+        }
+
+        // Test every column via KKTSolver::solve (which invokes try_solve_mixed_precond
+        // and falls back to full-precision LDL when needed).
+        for (c, &bv) in b_vals.iter().enumerate() {
+            let mut rhs = vec![T::zero(); n];
+            rhs[0] = bv;
+            let mut x = vec![T::zero(); n];
+            solver.setrhs(&rhs, &[]);
+            let ok = solver.solve(Some(&mut x), None, &settings);
+            assert!(ok, "solve failed for column {c}");
+            let rel_err = (x[0] - bv).abs() / bv.abs();
+            assert!(
+                rel_err < (1e-60).as_T(),
+                "column {c} was not refined accurately (rel_err={rel_err}, expected < 1e-60)"
+            );
+        }
+    }
 }

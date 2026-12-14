@@ -458,6 +458,7 @@ where
         check_immutable_setting!(self, prev, dynamic_regularization_delta);
         check_immutable_setting!(self, prev, presolve_enable);
         check_immutable_setting!(self, prev, input_sparse_dropzeros);
+        check_immutable_setting!(self, prev, find_dual_feasible);
 
         Ok(())
     }
@@ -644,4 +645,17 @@ fn removed_direction_setting_is_rejected() {
     let settings = DefaultSettings::<f64>::default();
     let serialized = serde_json::to_value(&settings).unwrap();
     assert!(serialized.get("psd_direction").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn find_dual_feasible_is_construction_only() {
+    let mut off = DefaultSettings::<f64>::default();
+    off.find_dual_feasible = false;
+    let mut on = off.clone();
+    on.find_dual_feasible = true;
+    assert!(on.validate_as_update(&off).is_err());
+    assert!(off.validate_as_update(&on).is_err());
+    assert!(off.validate_as_update(&off).is_ok());
+    assert!(on.validate_as_update(&on).is_ok());
 }

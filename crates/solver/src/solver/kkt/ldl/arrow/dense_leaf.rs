@@ -605,8 +605,19 @@ impl<T: FloatT> DenseLeaf<T> {
             } else {
                 unsafe {
                     blas::dgemm(
-                        b'N', b'T', rows as i32, cb as i32, k as i32, -1.0, a, lda as i32, b,
-                        ldb as i32, 1.0, c, ldc as i32,
+                        b'N',
+                        b'T',
+                        rows as i32,
+                        cb as i32,
+                        k as i32,
+                        -1.0,
+                        a,
+                        lda as i32,
+                        b,
+                        ldb as i32,
+                        1.0,
+                        c,
+                        ldc as i32,
                     );
                 }
             }
@@ -622,8 +633,7 @@ impl<T: FloatT> DenseLeaf<T> {
                 while q0 < pe {
                     let q1 = (q0 + SUB).min(pe);
                     for k in q0..q1 {
-                        let s =
-                            T::from_i8(signs[if signs.len() == 1 { 0 } else { k }]).unwrap();
+                        let s = T::from_i8(signs[if signs.len() == 1 { 0 } else { k }]).unwrap();
                         let dk = Self::pivot(self.l[k + k * n], s, reg, regularize_count)?;
                         d[k] = dk.to_f64().unwrap();
                         self.dinv[k] = T::one() / dk;
@@ -648,10 +658,7 @@ impl<T: FloatT> DenseLeaf<T> {
                         let rows = n - q1;
                         // SAFETY: checked `T == f64`.
                         let l_f64 = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                self.l.as_mut_ptr().cast::<f64>(),
-                                n * n,
-                            )
+                            std::slice::from_raw_parts_mut(self.l.as_mut_ptr().cast::<f64>(), n * n)
                         };
                         let (l_head, l_rest) = l_f64.split_at_mut(q1 * n);
                         let sub_panel = &l_head[q0 * n..];
@@ -720,10 +727,7 @@ impl<T: FloatT> DenseLeaf<T> {
                             .enumerate()
                             .for_each(scale_w);
                     } else {
-                        w[..rem * b]
-                            .chunks_mut(rem)
-                            .enumerate()
-                            .for_each(scale_w);
+                        w[..rem * b].chunks_mut(rem).enumerate().for_each(scale_w);
                     }
                     let w_ref = &w[..rem * b];
                     let update_slab = |(s, slab): (usize, &mut [f64])| {
@@ -980,8 +984,7 @@ impl<T: FloatT> DenseLeaf<T> {
         {
             // SAFETY: checked `T == f64`.
             let l_f64 = unsafe { std::slice::from_raw_parts(self.l.as_ptr().cast::<f64>(), n * n) };
-            let x_f64 =
-                unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
+            let x_f64 = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
             const B: usize = 256;
             let mut r0 = 0;
             while r0 < n {
@@ -1208,8 +1211,7 @@ impl<T: FloatT> DenseLeaf<T> {
         {
             // SAFETY: checked `T == f64`.
             let l_f64 = unsafe { std::slice::from_raw_parts(self.l.as_ptr().cast::<f64>(), n * n) };
-            let x_f64 =
-                unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
+            let x_f64 = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
             const B: usize = 256;
             let mut r1 = n;
             while r1 > 0 {

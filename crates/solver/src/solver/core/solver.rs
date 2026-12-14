@@ -654,7 +654,9 @@ impl<T: FloatT> Solver<T> {
         if !is_done {
             let jump = self.settings.find_dual_feasible
                 && T::max(self.info.res_primal, self.info.res_dual) < self.settings.tol_feas.sqrt()
-                && self.solution.dual_jump(&self.data, &self.variables);
+                && self
+                    .solution
+                    .dual_jump(&self.data, &self.variables, &self.settings);
             if !jump {
                 return Flow::Proceed;
             }

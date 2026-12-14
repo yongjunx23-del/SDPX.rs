@@ -37,6 +37,7 @@ import decimal
 import fractions
 import json
 import math
+import numbers
 import os
 import platform
 import struct
@@ -265,7 +266,8 @@ def _value_to_mp_parts(value, precision_bits):
 
     if isinstance(value, bool):
         value = int(value)
-    if isinstance(value, int):
+    if isinstance(value, numbers.Integral):
+        value = int(value)
         if value == 0:
             return _MPFR_ZERO_KIND, 0, 0
         sign = 1 if value < 0 else 0
@@ -287,16 +289,17 @@ def _value_to_mp_parts(value, precision_bits):
                 mp_exp += 1
         return (-_MPFR_REGULAR_KIND if sign else _MPFR_REGULAR_KIND), mp_exp, q
 
-    if isinstance(value, float):
-        if math.isnan(value):
+    if isinstance(value, float) or (_np is not None and isinstance(value, _np.floating)):
+        fval = float(value)
+        if math.isnan(fval):
             return _MPFR_NAN_KIND, 0, 0
-        if math.isinf(value):
-            return (-_MPFR_INF_KIND if value < 0 else _MPFR_INF_KIND), 0, 0
-        if value == 0.0:
-            neg = math.copysign(1.0, value) < 0.0
+        if math.isinf(fval):
+            return (-_MPFR_INF_KIND if fval < 0 else _MPFR_INF_KIND), 0, 0
+        if fval == 0.0:
+            neg = math.copysign(1.0, fval) < 0.0
             return (-_MPFR_ZERO_KIND if neg else _MPFR_ZERO_KIND), 0, 0
-        sign = 1 if value < 0.0 else 0
-        m, e = math.frexp(abs(value))  # abs(value) = m * 2^e, 0.5 <= m < 1
+        sign = 1 if fval < 0.0 else 0
+        m, e = math.frexp(abs(fval))  # abs(fval) = m * 2^e, 0.5 <= m < 1
         man53 = int(math.ldexp(m, 53))
         q = man53 << (precision_bits - 53)
         return (-_MPFR_REGULAR_KIND if sign else _MPFR_REGULAR_KIND), e, q
@@ -316,12 +319,16 @@ def _value_to_mp_parts(value, precision_bits):
         if value.is_zero():
             return (-_MPFR_ZERO_KIND if value.is_signed() else _MPFR_ZERO_KIND), 0, 0
         sign = 1 if value.is_signed() else 0
-        frac = fractions.Fraction(abs(value))
+        # copy_abs() preserves all significant digits regardless of active Decimal context.
+        frac = fractions.Fraction(value.copy_abs())
         q, mp_exp = _round_ratio_to_mp(frac.numerator, frac.denominator, precision_bits)
         return (-_MPFR_REGULAR_KIND if sign else _MPFR_REGULAR_KIND), mp_exp, q
 
-    # Fallback for numpy scalar types etc.
-    return _value_to_mp_parts(float(value), precision_bits)
+    raise TypeError(
+        "unsupported scalar type {!r} for {}-bit lossless MPFR wire encoding".format(
+            type(value).__name__, precision_bits
+        )
+    )
 
 
 def encode_wire(values, precision_bits):
@@ -930,7 +937,10 @@ def _make_scalars(values, precision_bits, keepalive):
         return sc
 
     if _np is not None and isinstance(values, _np.ndarray):
-        if values.dtype.kind in ("f", "i", "u"):
+        kind = values.dtype.kind
+        # Keep the zero-copy binary64 path for actual floating-point arrays,
+        # for 53-bit solves, and for <=32-bit integer arrays (exact in f64).
+        if kind == "f" or (kind in ("i", "u") and (precision_bits == 53 or values.dtype.itemsize <= 4)):
             arr = _np.ascontiguousarray(values, dtype=ctypes.c_double)
             keepalive.append(arr)
             sc.kind = 0
@@ -939,6 +949,10 @@ def _make_scalars(values, precision_bits, keepalive):
             sc.f64 = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if arr.size else None
             sc.decimal = None
             return sc
+        if kind in ("i", "u") and precision_bits > 53:
+            # 64-bit integer arrays can exceed 53 bits of precision; encode losslessly.
+            raw = encode_wire(values.ravel().tolist(), precision_bits)
+            return _make_scalars(raw, precision_bits, keepalive)
 
     seq = list(values)
     count = len(seq)
@@ -950,8 +964,9 @@ def _make_scalars(values, precision_bits, keepalive):
         sc.decimal = None
         return sc
 
-    first = seq[0]
-    if isinstance(first, str):
+    # Classify the entire sequence so a leading int/float never downgrades
+    # later Decimal/Fraction/str/mpf/wide-int entries to binary64.
+    if all(isinstance(x, str) for x in seq):
         enc = [s.encode("utf-8") for s in seq]
         arr = (ctypes.c_char_p * count)(*enc)
         keepalive.extend((enc, arr))
@@ -962,11 +977,27 @@ def _make_scalars(values, precision_bits, keepalive):
         sc.decimal = arr
         return sc
 
-    if precision_bits > 53 and (
-        isinstance(first, (decimal.Decimal, fractions.Fraction)) or hasattr(first, "_mpf_")
-    ):
-        raw = encode_wire(seq, precision_bits)
-        return _make_scalars(raw, precision_bits, keepalive)
+    if precision_bits > 53:
+        needs_wire = False
+        for x in seq:
+            if isinstance(x, (str, decimal.Decimal, fractions.Fraction)) or hasattr(x, "_mpf_"):
+                needs_wire = True
+                break
+            if isinstance(x, numbers.Integral) and not isinstance(x, bool):
+                if abs(int(x)) > (1 << 53):
+                    needs_wire = True
+                    break
+            elif isinstance(x, (float, bool)) or (_np is not None and isinstance(x, _np.floating)):
+                continue
+            else:
+                raise TypeError(
+                    "unsupported scalar type {!r} for {}-bit SDPX input".format(
+                        type(x).__name__, precision_bits
+                    )
+                )
+        if needs_wire:
+            raw = encode_wire(seq, precision_bits)
+            return _make_scalars(raw, precision_bits, keepalive)
 
     if _np is not None:
         arr = _np.ascontiguousarray(seq, dtype=ctypes.c_double)
@@ -1287,8 +1318,14 @@ class Solver(object):
             "gap_rel": float(tail[5]),
         }
 
-    def result_wire(self, as_fraction=False):
-        """Return lossless binary-wire solution decoded at full working precision."""
+    def result_wire(self, as_fraction=True):
+        """Return lossless binary-wire solution decoded at full working precision.
+
+        For MPFR precisions (`precision_bits > 53`), defaults to `as_fraction=True`
+        so finite results are returned as exact `fractions.Fraction` values without
+        truncation; pass `as_fraction=False` for a fast top-53-bit `float` view.
+        For `precision_bits == 53`, returns `float64` values directly.
+        """
         info = self.info()
         n, m = info["n"], info["m"]
         req = ctypes.c_uint64()

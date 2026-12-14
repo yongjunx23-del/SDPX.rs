@@ -1500,7 +1500,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         solution: &[T],
         reuse_forward: bool,
     ) -> T {
-        let reuse_forward = reuse_forward && !self.fused_sampled();
+        // Never reuse a forward product computed through the compressed
+        // elimination panel when certifying a refinement residual: always
+        // evaluate both A^T z and A x against the original matrix A.
+        let reuse_forward = reuse_forward && !self.fused_sampled() && self.eliminated.is_none();
         // Aligned partitions: forward and scaling fill only this rank's rows
         // of ez, exchanged once at the end instead of twice.
         let aligned = if self.fused_sampled() {
@@ -1530,7 +1533,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             workz,
             workh,
             blocks,
-            eliminated,
+            eliminated: _,
             scaling_lanes,
             scaling_tiles,
             scaling_workers,
@@ -1636,12 +1639,14 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     crate::receipt::phase("residual.fwd", __t.elapsed());
                 }
             } else {
+                // Residual verification always evaluates against the original
+                // CSC matrix A (never through compressed eliminated panels).
                 Self::sparse_gemv(
                     world,
                     sparse_products.as_ref(),
                     A,
                     a_panel.as_ref(),
-                    eliminated.as_ref(),
+                    None,
                     pool.as_deref(),
                     true,
                     ex,
@@ -1655,7 +1660,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         sparse_products.as_ref(),
                         A,
                         a_panel.as_ref(),
-                        eliminated.as_ref(),
+                        None,
                         pool.as_deref(),
                         false,
                         ez,

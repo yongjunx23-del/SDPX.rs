@@ -85,15 +85,15 @@ sdpx-bootstrap sdpb-out --sdp ising_sdp --solution sol.json --out sdpb_out
 ### 3. Zero-Copy Python & Rust APIs
 
 ```python
-import numpy as np
 from scipy.sparse import csc_matrix
-from python.sdpx import Solver, Cone, Settings
+from python.sdpx import Solver, NonnegativeCone
 
-A = csc_matrix(np.array([[-1.0], [1.0]]))
-b = np.array([0.0, 1.0])
-q = np.array([1.0])
-sol = Solver(q=q, A=A, b=b, cones=[Cone.nonnegative(2)], settings=Settings(precision=53)).solve()
-print(sol.status, sol.objective, sol.x)
+P = csc_matrix((1, 1))
+A = csc_matrix([[-1.0], [1.0]])
+with Solver(P, [1.0], A, [0.0, 1.0], [NonnegativeCone(2)],
+            precision_bits=53) as solver:
+    info = solver.solve()
+    print(info["status"], info["objective"], solver.result_f64()["x"])
 ```
 
 ```rust

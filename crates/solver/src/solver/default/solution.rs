@@ -24,6 +24,9 @@ pub struct DefaultSolution<T> {
     pub r_prim: T,
     /// dual residual
     pub r_dual: T,
+    /// Certified corrected dual witness produced by `find_dual_feasible` jump,
+    /// preserved across `post_process` so `solution.z` holds the verified witness.
+    jump_certified_z: Option<Vec<T>>,
 }
 
 impl<T> DefaultSolution<T>
@@ -47,6 +50,7 @@ where
             iterations: 0,
             r_prim: T::nan(),
             r_dual: T::nan(),
+            jump_certified_z: None,
         }
     }
 }
@@ -103,17 +107,25 @@ where
         self.r_dual = info.res_dual;
 
         self.reconstruct(data, variables, is_infeasible);
+        if info.status == SolverStatus::DualFeasible {
+            if let Some(z_corr) = self.jump_certified_z.take() {
+                self.z = z_corr;
+            }
+        } else {
+            self.jump_certified_z = None;
+        }
     }
 
     pub(crate) fn dual_jump(
         &mut self,
         data: &DefaultProblemData<T>,
         variables: &DefaultVariables<T>,
+        settings: &DefaultSettings<T>,
     ) -> bool {
         if data.P.nnz() > 0 {
             return false;
         }
-        let Some((q, operator)) = &data.jump else {
+        let Some((q, orig_cones, operator)) = &data.jump else {
             return false;
         };
         let mut scratch = variables.copy_of();
@@ -121,7 +133,17 @@ where
         self.status = SolverStatus::Solved;
         self.reconstruct(data, &mut scratch, false);
         self.status = status;
-        operator.dual_jump(q, &self.z)
+        match operator.dual_jump(q, &self.z, orig_cones, settings.tol_feas) {
+            Some(z_corr) => {
+                self.z = z_corr.clone();
+                self.jump_certified_z = Some(z_corr);
+                true
+            }
+            None => {
+                self.jump_certified_z = None;
+                false
+            }
+        }
     }
 
     pub(crate) fn finalize(&mut self, info: &DefaultInfo<T>) {

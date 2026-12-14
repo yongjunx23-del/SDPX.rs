@@ -43,7 +43,7 @@ where
         let d = &self.data.equilibration.d;
         let c = self.data.equilibration.c;
         data.update_vector(&mut self.data.q, d, Some(c))?;
-        if let Some((jump_q, _)) = &mut self.data.jump {
+        if let Some((jump_q, _, _)) = &mut self.data.jump {
             let ones = vec![T::one(); jump_q.len()];
             data.update_vector(jump_q, &ones, None)?;
         }

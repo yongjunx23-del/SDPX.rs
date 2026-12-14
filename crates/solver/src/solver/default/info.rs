@@ -64,6 +64,18 @@ pub struct DefaultInfo<T> {
 
     /// Objective constant of presolve-fixed variables (original units).
     pub(crate) objective_offset: T,
+    /// Original-coordinate primal infeasibility margin `-b^T z`.
+    pub(crate) pinf_margin: T,
+    /// Original-coordinate primal infeasibility margin scale `||z|| * ||b||`.
+    pub(crate) pinf_margin_scale: T,
+    /// Scale-invariant primal infeasibility certificate ratio `||A^T z|| / (-b^T z)`.
+    pub(crate) pinf_cert_ratio: T,
+    /// Original-coordinate dual infeasibility margin `-q^T x`.
+    pub(crate) dinf_margin: T,
+    /// Original-coordinate dual infeasibility margin scale `||x|| * ||q||`.
+    pub(crate) dinf_margin_scale: T,
+    /// Scale-invariant dual infeasibility certificate ratio `max(||Px||, ||Ax+s||) / (-q^T x)`.
+    pub(crate) dinf_cert_ratio: T,
 }
 
 impl<T> DefaultInfo<T>
@@ -151,12 +163,36 @@ where
         // by τ yet because the infeasibility residuals are ratios of
         // terms that have no affine parts anyway
 
-        // primal and dual infeasibility residuals.
-        self.res_primal_inf = (rx_inf_ns * cinv) / T::max(T::one(), normz);
+        let rx_inf_orig = rx_inf_ns * cinv;
+        let px_orig = px_ns * cinv;
+        let rz_inf_orig = rz_inf_ns;
+        let bz_orig = summary.products.bz * cinv;
+        let qx_orig = summary.products.qx * cinv;
+
+        // primal and dual infeasibility residuals (original coordinates).
+        self.res_primal_inf = rx_inf_orig / T::max(T::one(), normz);
         self.res_dual_inf = T::max(
-            px_ns / T::max(T::one(), normx),
-            rz_inf_ns / T::max(T::one(), normx + norms),
+            px_orig / T::max(T::one(), normx),
+            rz_inf_orig / T::max(T::one(), normx + norms),
         );
+
+        // Scale-invariant infeasibility certificate ratios and margins in
+        // original coordinates (invariant to positive rescaling of the ray
+        // and to Ruiz/objective equilibration).
+        self.pinf_margin = -bz_orig;
+        self.pinf_margin_scale = normz * normb;
+        self.pinf_cert_ratio = if self.pinf_margin > T::zero() {
+            rx_inf_orig / self.pinf_margin
+        } else {
+            T::infinity()
+        };
+        self.dinf_margin = -qx_orig;
+        self.dinf_margin_scale = normx * normq;
+        self.dinf_cert_ratio = if self.dinf_margin > T::zero() {
+            T::max(px_orig, rz_inf_orig) / self.dinf_margin
+        } else {
+            T::infinity()
+        };
 
         // now back out the τ scaling so we can normalize the unscaled primal / dual errors
         normx *= τinv;
@@ -432,7 +468,7 @@ where
         if self.ktratio <= T::one() && self.is_solved(tol_gap_abs, tol_gap_rel, tol_feas) {
             self.status = solved_status;
         // hardcoded factor 1000 here should be fixed
-        } else if self.ktratio > tol_ktratio.recip() * (1000.0).as_T() {
+        } else if self.ktratio.is_finite() && self.ktratio > tol_ktratio.recip() * (1000.0).as_T() {
             if self.is_primal_infeasible(residuals, tol_infeas_abs, tol_infeas_rel) {
                 self.status = pinf_status;
             } else if self.is_dual_infeasible(residuals, tol_infeas_abs, tol_infeas_rel) {
@@ -449,22 +485,30 @@ where
 
     fn is_primal_infeasible(
         &self,
-        residuals: &DefaultResiduals<T>,
+        _residuals: &DefaultResiduals<T>,
         tol_infeas_abs: T,
         tol_infeas_rel: T,
     ) -> bool {
-        (residuals.products.bz < -tol_infeas_abs)
-            && (self.res_primal_inf < -tol_infeas_rel * residuals.products.bz)
+        self.pinf_margin.is_finite()
+            && self.pinf_margin > T::zero()
+            && self.pinf_margin_scale.is_finite()
+            && self.pinf_margin > tol_infeas_abs * self.pinf_margin_scale
+            && self.pinf_cert_ratio.is_finite()
+            && self.pinf_cert_ratio < tol_infeas_rel
     }
 
     fn is_dual_infeasible(
         &self,
-        residuals: &DefaultResiduals<T>,
+        _residuals: &DefaultResiduals<T>,
         tol_infeas_abs: T,
         tol_infeas_rel: T,
     ) -> bool {
-        (residuals.products.qx < -tol_infeas_abs)
-            && (self.res_dual_inf < -tol_infeas_rel * residuals.products.qx)
+        self.dinf_margin.is_finite()
+            && self.dinf_margin > T::zero()
+            && self.dinf_margin_scale.is_finite()
+            && self.dinf_margin > tol_infeas_abs * self.dinf_margin_scale
+            && self.dinf_cert_ratio.is_finite()
+            && self.dinf_cert_ratio < tol_infeas_rel
     }
 }
 
