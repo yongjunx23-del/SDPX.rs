@@ -88,6 +88,72 @@ impl PanelResidues {
         })
     }
 
+    /// Symmetric specialization of [`Self::new`] for an `m × m` symmetric
+    /// matrix `a` (leading dimension `lda`, upper triangle read): encodes only
+    /// the `m * (m + 1) / 2` upper-triangle entries into RNS residues and
+    /// mirrors the compact prime residues into the full `m × m` store, halving
+    /// chunk extraction and prime-projection work.
+    pub(crate) fn new_symmetric<const N: usize>(
+        a: &[F<N>],
+        m: usize,
+        lda: usize,
+        db_budget: i64,
+    ) -> Option<Self> {
+        if m == 0 {
+            return None;
+        }
+        debug_assert!(lda >= m);
+        let tri = m * (m + 1) / 2;
+        let mut store_tri = Vec::with_capacity(tri);
+        for j in 0..m {
+            store_tri.extend_from_slice(&a[j * lda..j * lda + j + 1]);
+        }
+        let av_tri = View {
+            data: &store_tri,
+            rows: tri,
+            cols: 1,
+            ld: tri,
+        };
+        let (lo_a, hi_a) = av_tri.exponent_range()?;
+        if lo_a == i64::MAX {
+            return None;
+        }
+        let da = hi_a - lo_a;
+        if da > MAX_SPREAD {
+            return None;
+        }
+        let p_bits = F::<N>::PRECISION_BITS as f64;
+        let needed = 2.0 * p_bits + (da + db_budget) as f64 + (m.max(1) as f64).log2() + 3.0;
+        let plan = Plan::new(m, needed)?;
+        if plan.bits > CACHE_MAX_BITS {
+            return None;
+        }
+        let count = plan.count();
+        let tri_residues = CachedResidues::from_view(
+            av_tri,
+            &lo_a.into(),
+            da,
+            &plan,
+            0..count,
+            &Split::Serial,
+            None,
+        );
+        let residues = tri_residues.expand_symmetric_upper(m, count);
+        Some(Self {
+            rows: m,
+            cols: m,
+            ld: m,
+            prime_stride: m * m,
+            lo_a,
+            db_budget,
+            plan,
+            residues,
+            v_res: Vec::new(),
+            y_acc: Vec::new(),
+            prod: Vec::new(),
+        })
+    }
+
     /// Encode `v` into `self.v_res` (`count × v.len()`).
     /// Returns `Ok(None)` if `v` is identically zero, `Ok(Some(lo_v))` on
     /// success, or `Err(())` if `v` is non-finite or its exponent spread

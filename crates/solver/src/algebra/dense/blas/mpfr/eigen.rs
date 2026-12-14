@@ -41,9 +41,8 @@ pub(super) fn tridiagonalize<const N: usize>(
             let db_budget = ((F::<N>::PRECISION_BITS as i64) / 4).clamp(64, 192);
             let rns_min_m = if N <= 4 { 112 } else { 96 };
             let mut panel_rns = if m >= rns_min_m {
-                super::super::rns_blas::PanelResidues::new(
+                super::super::rns_blas::PanelResidues::new_symmetric(
                     &b[(k0 + 1) + (k0 + 1) * n..],
-                    m - 1,
                     m - 1,
                     n,
                     db_budget,

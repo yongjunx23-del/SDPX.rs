@@ -1072,6 +1072,61 @@ impl CachedResidues {
     /// operand is written, read back and unmapped (BFSS L13 t5: 4 GB per
     /// leaf Y). Each residue is its entry's exact chunk sum reduced once,
     /// so blocks and ways do not change the store.
+    /// Expand prime-major packed upper-triangle residues (`count × m*(m+1)/2`,
+    /// column-major `i <= j`) into full symmetric column-major `count × m²`.
+    pub(super) fn expand_symmetric_upper(&self, m: usize, count: usize) -> Self {
+        let tri = m * (m + 1) / 2;
+        let sq = m * m;
+        let bits = match self {
+            Self::Narrow(_, _) => 24,
+            Self::Wide(_) => 25,
+        };
+        Self::filled(bits, count * sq, None, |store| match (self, store) {
+            (Self::Narrow(src_lo, src_hi), Store::Narrow(dst_lo, dst_hi)) => {
+                debug_assert_eq!(src_lo.len(), count * tri);
+                debug_assert_eq!(src_hi.len(), count * tri);
+                for q in 0..count {
+                    // SAFETY: `q < count`, `src` has `count * tri`, `dst` has `count * sq`.
+                    unsafe {
+                        let s_lo = src_lo.as_ptr().add(q * tri);
+                        let s_hi = src_hi.as_ptr().add(q * tri);
+                        let d_lo = dst_lo.add(q * sq);
+                        let d_hi = dst_hi.add(q * sq);
+                        let mut idx = 0usize;
+                        for j in 0..m {
+                            std::ptr::copy_nonoverlapping(s_lo.add(idx), d_lo.add(j * m), j + 1);
+                            std::ptr::copy_nonoverlapping(s_hi.add(idx), d_hi.add(j * m), j + 1);
+                            for i in 0..j {
+                                *d_lo.add(j + i * m) = *s_lo.add(idx + i);
+                                *d_hi.add(j + i * m) = *s_hi.add(idx + i);
+                            }
+                            idx += j + 1;
+                        }
+                    }
+                }
+            }
+            (Self::Wide(src_w), Store::Wide(dst_w)) => {
+                debug_assert_eq!(src_w.len(), count * tri);
+                for q in 0..count {
+                    // SAFETY: `q < count`, `src` has `count * tri`, `dst` has `count * sq`.
+                    unsafe {
+                        let s_w = src_w.as_ptr().add(q * tri);
+                        let d_w = dst_w.add(q * sq);
+                        let mut idx = 0usize;
+                        for j in 0..m {
+                            std::ptr::copy_nonoverlapping(s_w.add(idx), d_w.add(j * m), j + 1);
+                            for i in 0..j {
+                                *d_w.add(j + i * m) = *s_w.add(idx + i);
+                            }
+                            idx += j + 1;
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+
     pub(super) fn from_view<const N: usize>(
         x: View<'_, N>,
         lo: &Windows,
