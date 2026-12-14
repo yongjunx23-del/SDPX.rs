@@ -527,7 +527,7 @@ pub(super) fn useful_width<T: FloatT>(
         return usize::MAX;
     }
     units += other.div_ceil(unit);
-    if let (None, Some(terms)) = (lone, assembly) {
+    if let Some(terms) = assembly {
         units = units.max(terms.div_ceil(64 * 64 * 64));
     }
     let width = (units as f64 * width_factor()).ceil();

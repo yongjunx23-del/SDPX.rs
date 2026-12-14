@@ -4,6 +4,35 @@ All notable changes to SDPX are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/). Measurements identify full solves,
 iteration-limited runs and diagnostics.
 
+## [1.0.0] - 2026-12-15
+
+### Release highlights
+
+- **Unified HSD interior-point architecture**: Removed the experimental
+  `first_order` (`PDHG`/`SSNAL`/`Dual-BM`) solver module (−5,658 lines),
+  leaving one lean, rigorously certified homogeneous self-dual interior-point
+  engine across all cone families (`Zero`, `Nonnegative`, `SOC`, `PSD`,
+  sampled `PMP`, `ORE`/`ORL`, and opt-in `extra-cones`).
+- **Automatic 2-row $\mathcal{Q}_3$ compression (`Soc3Rank2`)**: Detects
+  constant-$s_0$ unitarity-disc constraints inside standard 3D second-order
+  cones, replacing each 3-row block with a closed-form $2\times 2$ Hessian
+  kernel (`1.8×–8.0×` faster than `scone` and up to `20.5×` faster than `SDPB`
+  on 512-bit 4D primal $S$-matrix bootstrap SOCPs).
+- **Few-cone MPFR PSD parallelization & convergence polish**:
+  - Guarded `tau_chase` against firing once the duality gap is already below
+    `1e-6`, eliminating late-stage iteration stalls on ill-conditioned
+    512-bit matrix bootstrap SDPs.
+  - Extended `psd_assembly_work` in `CompositeCone` and `useful_width` to
+    account for dense-column MPFR congruence transforms ($d^3/2$) with a
+    single-NUMA 16-core cap for few-cone problems (`psd <= 4`), plus
+    cross-block `outer_dense_cols` CRT prime-splitting coordination (`5.6×–20.2×`
+    faster than `SDPA-OMP` at matched 16 cores on 512-bit quartic matrix QM).
+- **Binary `.sdpxb` I/O, incremental warm-starting, and benchmark suite**:
+  - Packaged all six physics bootstrap benchmark suites under `benchmarks/`
+    (`lp_eft`, `socp_smatrix4d`, `sdp_matrix_quartic`, `sdp_su2_lym`,
+    `pmp_ising3d`, `ore_thermal_mqm`) and refreshed `README.md` with the
+    conic optimization hierarchy diagram (`docs/conic_hierarchy.png`).
+
 ## [0.9.5] - 2026-11-05
 
 ### Release highlights

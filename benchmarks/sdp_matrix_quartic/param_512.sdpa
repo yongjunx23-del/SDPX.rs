@@ -1,0 +1,15 @@
+250     unsigned int maxIteration;
+1.0E-12 double 0.0 < epsilonStar;
+1.0E4   double 0.0 < lambdaStar;
+2.0     double 1.0 < omegaStar;
+-1.0E8  double lowerBound;
+1.0E8   double upperBound;
+0.1     double 0.0 <= betaStar <  1.0;
+0.3     double 0.0 <= betaBar  <  1.0, betaStar <= betaBar;
+0.9     double 0.0 < gammaStar  <  1.0;
+1.0E-12 double 0.0 < epsilonDash;
+512     precision
+NOPRINT char*  xPrint
+NOPRINT char*  XPrint
+NOPRINT char*  YPrint
+NOPRINT char*  infPrint

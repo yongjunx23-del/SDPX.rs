@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "sdpx-arithmetic"
-version = "0.9.5"
+version = "1.0.0"
 dependencies = [
  "gmp-mpfr-sys",
  "num-traits",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "sdpx-ffi"
-version = "0.9.5"
+version = "1.0.0"
 dependencies = [
  "sdpx-arithmetic",
  "sdpx-solver",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "sdpx-pmp"
-version = "0.9.5"
+version = "1.0.0"
 dependencies = [
  "quick-xml",
  "sdpx-arithmetic",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "sdpx-solver"
-version = "0.9.5"
+version = "1.0.0"
 dependencies = [
  "amd",
  "blas",

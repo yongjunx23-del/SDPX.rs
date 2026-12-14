@@ -761,7 +761,7 @@ where
             && crate::solver::core::worker_budget(threads)
                 > cone_parallel::useful_width(&self.cones, Some(a.n), None);
         let assembly = needs_assembly_cost
-            .then(|| self.psd_left_dot_terms(a))
+            .then(|| self.psd_assembly_work(a))
             .flatten();
         self.threading = ConeThreading::new(&self.cones, threads, Some((p, a)), assembly)?;
         Ok(())
@@ -770,6 +770,7 @@ where
     /// Exact products of a condensed PSD Schur's left dots, Σ_b Σ_{a≤b}
     /// nnz_a over each PSD cone's touching columns in order. Retained
     /// equalities and orthant rows contribute no PSD terms.
+    #[cfg(test)]
     fn psd_left_dot_terms(&self, a: &CscMatrix<T>) -> Option<u128> {
         let mut owner = vec![usize::MAX; a.m];
         let mut psd = 0;
@@ -805,6 +806,72 @@ where
             }
         }
         Some(terms)
+    }
+
+    /// Condensed PSD Schur assembly work in scalar `T` operations: exact
+    /// left-dot terms plus `2·d³` per dense column touching a PSD cone of
+    /// order `d` (congruence `G⁻¹·A_j·G⁻¹`). Sparse single-PSD instances
+    /// return `None` so `useful_width` preserves `lone_units`.
+    fn psd_assembly_work(&self, a: &CscMatrix<T>) -> Option<u128> {
+        let mut owner = vec![usize::MAX; a.m];
+        let mut orders = Vec::new();
+        for (cone, rows) in self.cones.iter().zip(&self.rng_cones) {
+            match cone {
+                SupportedCone::PSDTriangleCone(c) => {
+                    let id = orders.len();
+                    owner[rows.clone()].fill(id);
+                    orders.push(c.n as u128);
+                }
+                SupportedCone::ZeroCone(_)
+                | SupportedCone::NonnegativeCone(_)
+                | SupportedCone::SecondOrderCone(_) => {}
+                _ => return None,
+            }
+        }
+        let psd = orders.len();
+        if psd == 0 {
+            return None;
+        }
+        let (mut running, mut count) = (vec![0u128; psd], vec![0u128; psd]);
+        let (mut touched, mut terms, mut congruence_ops) = (Vec::new(), 0u128, 0u128);
+        for j in 0..a.n {
+            for &row in &a.rowval[a.colptr[j]..a.colptr[j + 1]] {
+                let k = owner[row];
+                if k != usize::MAX {
+                    if count[k] == 0 {
+                        touched.push(k);
+                    }
+                    count[k] += 1;
+                }
+            }
+            for k in touched.drain(..) {
+                let c = count[k];
+                let d = orders[k];
+                running[k] += c;
+                terms = terms.saturating_add(running[k]);
+                if d >= 16 && c >= d {
+                    // Dense column congruence `G⁻¹·A_j·G⁻¹` uses RNS-BLAS AVX2
+                    // arithmetic; pricing at d³/2 matches measured crossover.
+                    congruence_ops = congruence_ops.saturating_add((d * d * d) / 2);
+                }
+                count[k] = 0;
+            }
+        }
+        // For few-cone problems (`psd <= 4`), cap congruence-only widening to 16
+        // workers (12 units * 1.25 = 15..16) to stay within one NUMA locality
+        // and bound per-thread MPFR/RNS scratch RAM.
+        let capped_cong = if psd <= 4 {
+            congruence_ops.min(13u128 * 64 * 64 * 64)
+        } else {
+            congruence_ops
+        };
+        if psd >= 2 {
+            Some(terms.saturating_add(capped_cong))
+        } else if capped_cong > 0 {
+            Some(capped_cong)
+        } else {
+            None
+        }
     }
 
     /// Drop a pool whose binary64 cone phases are light when the KKT factor

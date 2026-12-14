@@ -1450,10 +1450,10 @@ impl<T: FloatT> PsdBlock<T> {
                 crate::receipt::finish("schur.sparse", timer);
             }
         } else if self.use_batched_mpfr() {
-            self.compute_schur_dense_mpfr(values, false, |_, _, k, v| schur[k] += v, pool);
+            self.compute_schur_dense_mpfr(values, false, |_, _, k, v| schur[k] += v, pool, 0);
         } else if let Some(pool) = self.tile_pool(pool, false) {
             let target = PackedSchur::new(schur);
-            self.parallel_schur_tiles(values, false, pool, |_, _, k, v| target.add(k, v));
+            self.parallel_schur_tiles(values, false, pool, 0, |_, _, k, v| target.add(k, v));
         } else {
             self.compute_schur(values, |_, _, k, v| schur[k] += v);
         }
@@ -1501,6 +1501,7 @@ impl<T: FloatT> PsdBlock<T> {
         skip_sparse: bool,
         mut store: impl FnMut(usize, usize, usize, T),
         pool: Option<&rayon::ThreadPool>,
+        outer_dense_cols: usize,
     ) {
         let svec_n = self.svec_len();
         let width = self.dense_indices.len();
@@ -1524,7 +1525,7 @@ impl<T: FloatT> PsdBlock<T> {
         v_blk.resize(svec_n * width, T::zero());
         let ways = pool
             .map_or(1, |p| p.current_num_threads())
-            .checked_div(width.max(1))
+            .checked_div(outer_dense_cols.max(width).max(1))
             .unwrap_or(1)
             .max(1);
         let transform_col = |(d, dst): (usize, &mut [T])| {
@@ -1656,10 +1657,13 @@ impl<T: FloatT> PsdBlock<T> {
         values: &[T],
         skip_sparse: bool,
         pool: &rayon::ThreadPool,
+        outer_dense_cols: usize,
         store: impl Fn(usize, usize, usize, T) + Sync,
     ) {
         let n = self.Ginv.nrows();
-        let ways = (pool.current_num_threads() / self.dense_indices.len().max(1)).max(1);
+        let ways = (pool.current_num_threads()
+            / outer_dense_cols.max(self.dense_indices.len()).max(1))
+        .max(1);
         pool.install(|| {
             self.tiles(skip_sparse).for_each(|tile| {
                 with_block_work(n, |w: &mut BlockWork<T>| {
@@ -1821,7 +1825,7 @@ impl<T: FloatT> PsdBlock<T> {
             return;
         }
         if self.use_batched_mpfr() {
-            self.compute_schur_dense_mpfr(values, skip_sparse, store, pool);
+            self.compute_schur_dense_mpfr(values, skip_sparse, store, pool, 0);
             return;
         }
         let (n, columns) = (self.Ginv.nrows(), self.columns.len());
@@ -2126,6 +2130,7 @@ impl<T: FloatT> PsdBlock<T> {
         skip_sparse: bool,
         out: &mut [T],
         pool: Option<&rayon::ThreadPool>,
+        outer_dense_cols: usize,
     ) {
         self.prepare_coefficients(values);
         if self.use_batched_columns() {
@@ -2141,13 +2146,14 @@ impl<T: FloatT> PsdBlock<T> {
                 skip_sparse,
                 |b, a, _, v| packed.write(b, a, v),
                 pool,
+                outer_dense_cols,
             );
             return;
         }
         // Sampled and wide-precision blocks keep the closure path.
         let packed = PackedSchur::new(out);
         if let Some(pool) = self.tile_pool(pool, skip_sparse) {
-            self.parallel_schur_tiles(values, skip_sparse, pool, |b, a, _, v| {
+            self.parallel_schur_tiles(values, skip_sparse, pool, outer_dense_cols, |b, a, _, v| {
                 packed.write(b, a, v)
             });
             return;

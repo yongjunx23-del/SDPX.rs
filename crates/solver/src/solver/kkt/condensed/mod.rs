@@ -913,6 +913,24 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let inner_schur = self.inner_schur;
             let inner_sampled = self.inner_sampled;
             let matrix_values = &self.A.nzval;
+            // When outer blocks run concurrently on the shared pool, divide
+            // CRT prime-splitting ways across all active blocks' dense columns
+            // so few-cone problems fill all cores without oversubscribing.
+            let outer_dense_cols = if inner_schur || inner_sampled.is_some() {
+                0
+            } else {
+                self.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| source(i) == i)
+                    .map(|(_, b)| match &b.scaling {
+                        Scaling::Psd(psd) if psd.sampled.is_none() => {
+                            psd.columns.iter().filter(|c| !c.sparse).count()
+                        }
+                        _ => 0,
+                    })
+                    .sum()
+            };
             // Cone-local dense transforms split their chunks across the same
             // pool; chunk windows are disjoint, so the published values are
             // bitwise identical to the serial assembly.
@@ -964,6 +982,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                             split_columns,
                             &mut output,
                             assembly_pool,
+                            outer_dense_cols,
                         );
                         psd.schur_values = output;
                     }
@@ -1083,7 +1102,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let timer = crate::receipt::start();
         // Orthant and eliminated SOC rows form one Gram BᵀB.
         let elim = self.eliminated.get_or_insert_with(|| {
-            EliminatedRows::new(&self.blocks, |i, j| position(schur, i, j), pool.as_deref())
+            EliminatedRows::new(
+                &self.blocks,
+                &self.A.nzval,
+                |i, j| position(schur, i, j),
+                pool.as_deref(),
+            )
         });
         elim.accumulate(
             &mut schur.nzval,

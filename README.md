@@ -1,190 +1,144 @@
-# SDPX
+# SDPX.rs
 
-SDPX v0.9.5 is a Rust conic solver derived from Clarabel.rs, with one homogeneous
-self-dual interior-point engine for Float64 and fixed-precision MPFR arithmetic.
-It solves
+**A unified, arbitrary-precision conic interior-point solver in pure Rust for the numerical bootstrap.**
+
+SDPX.rs v1.0.0 solves general conic optimization problems in standard primal–dual form
 
 $$
-\min_x \; \tfrac12 x^\top P x + q^\top x
-\quad\text{subject to}\quad Ax+s=b,\;s\in\mathcal K.
+\min_{x} \; \tfrac{1}{2} x^\top P x + q^\top x
+\qquad\text{subject to}\qquad
+A x + s = b, \qquad s \in \mathcal{K},
 $$
 
-Supported cones are zero, nonnegative, second-order, PSD triangle, operator
-relative entropy and its limit cone (plus exponential, power and generalized
-power cones via the opt-in `extra-cones` feature).
-Sampled bootstrap SDPs retain their PSD coefficients as bases and sample
-weights through presolve; these factors remain the operator used by the solver.
+within a single homogeneous self-dual (HSD) interior-point engine supporting native IEEE-754 `Float64` (`53`-bit) and fixed-precision `MPFR` arithmetic (`128`, `256`, `512`, `1024`-bit by default; up to `2048`-bit via `all-precisions`).
 
-Use the native Rust API, the `sdpx` CLI or the C ABI in
-[`include/sdpx.h`](include/sdpx.h). The separate `sdpx-pmp2sdp` converter
-turns polynomial matrix programs into sampled SDP inputs. Julia scripts in
-this repository generate inputs or audit results; they do not drive the solver.
+<p align="center">
+  <img src="docs/conic_hierarchy.png" alt="Conic Optimization Hierarchy for the Numerical Bootstrap" width="92%">
+</p>
+
+## Conic Hierarchy & Bootstrap Domains
+
+Modeled on the geometric hierarchy above, one solver covers the full spectrum of modern physics bootstrap programs:
+
+| Conic Family | Cone $\mathcal{K}$ | Physics Bootstrap Applications | Precision Regime |
+| :--- | :--- | :--- | :--- |
+| **LP** | $\mathcal{K}_0 \times \mathbb{R}_+^m$ | 4D EFT dispersive positivity bounds, null constraints | `f64`, 128–256-bit |
+| **SOCP** | $\prod_k \mathcal{Q}_{d_k}$ (auto 2-row $\mathcal{Q}_3$ compression) | Primal $S$-matrix bootstrap ($\|S_\ell(s)\|^2 \le 1$) | `f64`, 256–512-bit |
+| **SDP** | $\prod_b \mathbb{S}_+^{n_b}$ (`svec` upper-triangular) | Matrix QM, quantum mechanics, $\mathrm{SU}(2)$ lattice Yang–Mills | `f64` & 128–512-bit |
+| **PMP** | Continuous $M_j(\Delta) \succeq 0 \xrightarrow{\text{SOS}}$ sampled $\mathbb{S}_+^{n_b}$ | Conformal bootstrap (`sdpx-pmp2sdp` + factor-authoritative solve) | 512–1024-bit (+ MPI) |
+| **ORE / ORL** | $\mathcal{K}_{\mathrm{ORE}}(r)$, $\mathcal{K}_{\mathrm{ORL}}(r)$ (nonsymmetric) | Finite-temperature KMS thermal bootstrap ($T \succeq D_{\mathrm{op}}(A\|\tilde{B})$) | `f64`, 128–256-bit |
+
+Opt-in `extra-cones` additionally exposes exponential, 3D power, and generalized power cones.
+
+## Key Capabilities
+
+- **Exact high-precision linear algebra (`RNS-BLAS`):** Converts arbitrary-precision MPFR matrix multiplications, bilinear congruences, and SYRK updates into exact CRT-modulated `f64` DGEMM kernels with exact reconstruction.
+- **Factor-authoritative sampled PMPs:** `sdpx-pmp2sdp` converts SDPB XML/JSON polynomial matrix programs into sampled SDP directories whose polynomial factors stay intact through equilibration, Schur assembly, and `find_dual_feasible` early exit.
+- **Hybrid MPI + Rayon parallelism:** Shared-memory Rayon pools on single nodes and hybrid 1-rank-per-node MPI + Rayon across multi-node InfiniBand clusters.
+- **Fast binary I/O, warm starts, and zero-copy FFI:** Native `.sdpxb` binary format, `--checkpoint` / `--restart` warm-starting (including incremental cone additions for active-set / cutting-plane loops), C ABI (`include/sdpx.h`), and zero-copy Python bindings (`python/sdpx.py`).
 
 ## Build
 
-Requires Rust 1.85 or newer, a native build toolchain for the GMP/MPFR dependency,
-and BLAS/LAPACK. Choose one provider; BLAS/LAPACK are linked for every solver
-build. After dependencies are cached, build the required crate:
+Requires **Rust 1.85+**, a C toolchain for GMP/MPFR, and BLAS/LAPACK (`Accelerate` on macOS, `OpenBLAS` on Linux):
 
 ```sh
-# macOS: Accelerate; use sdp-openblas instead on Linux.
-F=sdp-accelerate
-cargo build --locked --offline --profile fast -p sdpx-solver --bin sdpx --features "$F"
-cargo build --locked --offline --profile fast -p sdpx-pmp
+# Solver CLI (`sdpx`), PMP converter (`sdpx-pmp2sdp`), and post-processor (`sdpx-bootstrap`)
+cargo build --release -p sdpx-solver --bin sdpx
+cargo build --release -p sdpx-pmp
 
-# Optional C ABI library.
-cargo build --locked --offline --profile fast -p sdpx-ffi --features "$F"
+# Optional C ABI shared library (`libsdpx.so` / `libsdpx.dylib`) for C++ and Python FFI
+cargo build --release -p sdpx-ffi
 ```
 
-The executables are in `target/fast/`. Use `release` for measured performance.
-The BLAS provider must support concurrent calls from solver workers;
-`.cargo/config.toml` enables locking for source-built OpenBLAS.
-[Architecture](docs/ARCHITECTURE.md#build-features) describes provider features
-and direct linking.
+Add `--features all-precisions` to expose every MPFR width from `128` to `2048` bits in steps of `64`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for BLAS provider features (`sdp-accelerate`, `sdp-openblas`, or `SDPX_BLAS_LINK=none`).
 
-The solver CLI and C ABI support 53-bit Float64 and MPFR at 128, 256, 512
-and 1024 bits by default. The converter supports those MPFR widths and defaults
-to 512 bits. Add `all-precisions` to the relevant crate's feature list to expose
-every MPFR width from 128 through 2048 in steps of 64. Native Rust
-`MpFloat<N>` types do not depend on that dispatch feature. A solve keeps its
-requested precision throughout factorization and refinement.
+## Quickstart
 
-## CLI usage
+### 1. CLI (Conic JSON / Binary `.sdpxb`)
 
 ```sh
-# Conic JSON: Float64 by default, or explicitly selected MPFR precision.
-target/fast/sdpx problem.json --output solution.json
-target/fast/sdpx problem.json --precision 256 --threads 8 --output solution.json
+# Float64 (default) or arbitrary-precision MPFR
+sdpx problem.json --output solution.json
+sdpx problem.sdpxb --precision 512 --threads 16 --settings settings.json --output solution.json
 
-# Convert SDPB JSON/XML PMP input, then solve the sampled SDP directory.
-target/fast/sdpx-pmp2sdp --input problem.xml --output problem-sdp --precision 512 --threads 8
-target/fast/sdpx problem-sdp --precision 512 --threads 8 --output solution.json
+# Warm-start a nearby problem along a 2D boundary scan
+sdpx step_0.json --precision 512 --checkpoint ckpt.sdpxc --output sol_0.json
+sdpx step_1.json --precision 512 --restart ckpt.sdpxc --output sol_1.json
 ```
 
-`sdpx INPUT` accepts conic JSON, a sampled SDP directory, or `-` for JSON
-stdin. `--settings FILE` replaces input settings; unspecified fields use
-core defaults. Progress goes to stderr and the result goes to stdout unless
-`--output` is supplied. The converter refuses existing output paths.
-It resamples when a validated prefactor is available and otherwise retains
-valid supplied samples; `--keep-samples` preserves them explicitly. Automatic
-converter workers respect the effective memory allocation. See the
-[converter guide](crates/pmp/README.md).
-
-`--checkpoint FILE [--checkpoint-every N]` saves the accepted iterate
-(default interval: 10 iterations). `--restart FILE` continues the same input
-or starts a nearby input with matching structure and precision; loading rejects
-nonfinite values and nonpositive homogenization or scaling factors.
-`SDPX_PROFILE=1` prints per-phase wall timings and peak RSS to stderr. Under MPI
-(`mpirun -np R sdpx INPUT --threads T`), all ranks execute the unified hybrid
-MPI+Rayon solver path. Run each executable with `--help` for its full argument
-list.
-
-## Bootstrap workflow
-
-For feasibility scans over sampled inputs, `"find_dual_feasible": true` in
-the settings stops an excluded point as soon as the dual iterate passes an
-SDPB-style jump test (status `DualFeasible`): y is kept, the Gram matrices
-get the smallest correction that satisfies the sampled equalities exactly,
-and the corrected matrices must factor by Cholesky. Allowed points end with
-the HSD dual-infeasibility certificate; set `tol_infeas_abs`,
-`tol_infeas_rel` and `tol_ktratio` to the scan threshold (e.g. `1e-30`).
-
-`sdpx-bootstrap` (built with `-p sdpx-pmp`) post-processes a solution of a
-sampled directory without the original PMP:
+### 2. Conformal Bootstrap PMP Workflow (Single-Node & Multi-Node MPI)
 
 ```sh
-target/fast/sdpx-bootstrap certify  --sdp problem-sdp --solution solution.json
-target/fast/sdpx-bootstrap spectrum --sdp problem-sdp --solution solution.json
-target/fast/sdpx-bootstrap sdpb-out --sdp problem-sdp --solution solution.json --out sdpb-out
-target/fast/sdpx-bootstrap approx-objective --sdp nearby-sdp --base problem-sdp --solution solution.json
+# Convert SDPB XML/JSON PMP into a sampled SDP directory
+sdpx-pmp2sdp --input ising_pmp.xml --output ising_sdp --precision 1024 --threads 64
+
+# Solve on one 64-core node (Rayon) or across N nodes (hybrid MPI + Rayon)
+sdpx ising_sdp --precision 1024 --threads 64 --settings settings.json --output sol.json
+mpirun -np 4 --map-by ppr:1:node:PE=64 sdpx ising_sdp --precision 1024 --threads 64 --output sol.json
+
+# Certify solution, extract extremal spectrum, or export SDPB format
+sdpx-bootstrap certify  --sdp ising_sdp --solution sol.json
+sdpx-bootstrap spectrum --sdp ising_sdp --solution sol.json
+sdpx-bootstrap sdpb-out --sdp ising_sdp --solution sol.json --out sdpb_out
 ```
 
-`spectrum` reports the zeros of the extremal functional on [0, last sample
-point] and weights solving the primal equations at them; `sdpb-out` writes
-SDPB's output layout.
+### 3. Zero-Copy Python & Rust APIs
 
-## Reducing explicit SDP inputs
+```python
+import numpy as np
+from scipy.sparse import csc_matrix
+from python.sdpx import Solver, Cone, Settings
 
-For Float64 equality/PSD models such as SU(2), reduce the input before
-constructing the solver, then recover the original point:
-
-```sh
-python3 tools/preprocess_sdp.py reduce original.json reduced.json recovery.json
-target/fast/sdpx reduced.json --precision 53 --output reduced-point.json
-python3 tools/preprocess_sdp.py lift original.json recovery.json reduced-point.json solution.json
+A = csc_matrix(np.array([[-1.0], [1.0]]))
+b = np.array([0.0, 1.0])
+q = np.array([1.0])
+sol = Solver(q=q, A=A, b=b, cones=[Cone.nonnegative(2)], settings=Settings(precision=53)).solve()
+print(sol.status, sol.objective, sol.x)
 ```
-
-The tool verifies shared PSD kernels and removes objective-free empty or
-equality-only variables. It preserves PSD coefficient supports and records
-how to lift `x`, `s` and `z`. Audit `solution.json` against `original.json`
-at the original tolerance. NumPy and SciPy are required; sampled and MPFR
-inputs are rejected. Preprocessing and lifting times are reported separately
-from the reduced solve.
-
-## Rust API
 
 ```rust
 use sdpx_solver::algebra::CscMatrix;
 use sdpx_solver::solver::*;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Minimize x subject to 0 <= x <= 1.
-    let p = CscMatrix::<f64>::zeros((1, 1));
-    let q = vec![1.0];
-    let a = CscMatrix::from(&[[-1.0], [1.0]]);
-    let b = vec![0.0, 1.0];
-    let cones = [NonnegativeConeT(2)];
-    let mut solver = DefaultSolver::new(
-        &p, &q, &a, &b, &cones, DefaultSettings::default(),
-    )?;
-    solver.solve();
-    println!("{:?}: {:?}", solver.solution.status, solver.solution.x);
-    Ok(())
-}
+let p = CscMatrix::<f64>::zeros((1, 1));
+let q = vec![1.0];
+let a = CscMatrix::from(&[[-1.0], [1.0]]);
+let b = vec![0.0, 1.0];
+let cones = [NonnegativeConeT(2)];
+let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, DefaultSettings::default())?;
+solver.solve();
 ```
 
-Use `sdpx_arithmetic::Bits256` or another `MpFloat<N>` type in place of
-`f64` for MPFR. PSD cones use upper-triangular column order with
-off-diagonals scaled by $\sqrt2$ (`svec`). For sampled SDP loading and
-objective recovery, see the
-[bootstrap example](crates/solver/examples/rust/example_bootstrap.rs).
-Other [Rust examples](crates/solver/examples/rust/) cover ordinary SDP,
-SOC, updates and callbacks.
+Use `sdpx_arithmetic::Bits256` / `Bits512` / `MpFloat<N>` in place of `f64` for native high-precision Rust solves. See [`crates/solver/examples/rust/`](crates/solver/examples/rust/) for full examples.
 
-## Documentation and development
+## Physics Benchmarks
 
-- [Architecture](docs/ARCHITECTURE.md): modules, arithmetic, KKT selection and build features.
-- [Working rules](AGENTS.md): numerical contracts and verification workflow.
-- [Changelog](CHANGELOG.md): release notes.
+All six physics benchmark suites from the accompanying JHEP paper are packaged in [`benchmarks/`](benchmarks/):
 
-For a solver edit, build the affected crate and run one matching end-to-end
-case with its original-coordinate audit. The maintainer's local
-`benchmark/e2e` directory contains the pinned inputs and audit harness;
-cluster validation packets include these separately from the Git archive:
+- [`benchmarks/lp_eft/`](benchmarks/lp_eft/) — 4D EFT dispersive positivity LP (`f64`, 128, 256-bit vs. MOSEK 11)
+- [`benchmarks/socp_smatrix4d/`](benchmarks/socp_smatrix4d/) — 512-bit 4D primal $S$-matrix SOCP & 2D warm-start scan (vs. `scone`, `SDPB`)
+- [`benchmarks/sdp_matrix_quartic/`](benchmarks/sdp_matrix_quartic/) — 512-bit quartic single-matrix oscillator SDP (vs. `SDPA-OMP`)
+- [`benchmarks/sdp_su2_lym/`](benchmarks/sdp_su2_lym/) — 3D $\mathrm{SU}(2)$ lattice Yang–Mills Wilson-loop SDP by cutoff $L$ (vs. MOSEK 11)
+- [`benchmarks/pmp_ising3d/`](benchmarks/pmp_ising3d/) — 1024-bit 3D Ising $(\sigma,\epsilon)$ conformal bootstrap PMP (end-to-end vs. `SDPB`)
+- [`benchmarks/ore_thermal_mqm/`](benchmarks/ore_thermal_mqm/) — Finite-temperature matrix QM operator relative entropy bootstrap (vs. `QICS`)
 
-```sh
-python3 benchmark/e2e/e2e.py build --arm NAME
-python3 benchmark/e2e/e2e.py run ising11 --arm NAME
-```
+## Documentation
 
-Pinned cases are `medium` (Float64), `ising11` (MPFR/SDP) and `csdr3` (SOC).
-Documentation edits need only `git diff --check`. Detailed toolchain and
-input instructions are in the
-[development skill](.agents/skills/sdpx-development/SKILL.md).
+- [Architecture & Build Features](docs/ARCHITECTURE.md)
+- [PMP Converter Guide](crates/pmp/README.md)
+- [Benchmark Suite Index](benchmarks/README.md)
+- [Changelog](CHANGELOG.md)
 
-## Citation and attribution
+## Citation & Attribution
 
 ```bibtex
 @software{sdpx_rs,
-  author = {Yongjun Xu},
-  title  = {{SDPX.rs}: High-Precision Conic Solver in Pure Rust for the Numerical Bootstrap},
-  url    = {https://github.com/yongjunx23-del/SDPX.rs},
-  year   = {2026}
+  author  = {Yongjun Xu},
+  title   = {{SDPX.rs}: A Unified Arbitrary-Precision Conic Solver in Rust for the Numerical Bootstrap},
+  version = {1.0.0},
+  url     = {https://github.com/yongjunx23-del/SDPX.rs},
+  year    = {2026}
 }
 ```
 
-The solver core and HSD embedding are adapted from
-[Clarabel.rs](https://github.com/oxfordcontrol/Clarabel.rs); sampled SDP and
-PMP conversion algorithms are adapted from [SDPB](https://github.com/davidsd/sdpb).
-Solver, arithmetic and FFI crates use Apache-2.0; the PMP crate uses MIT.
-Upstream attribution and licenses are retained in [provenance/](provenance/).
+The HSD interior-point core is derived from [Clarabel.rs](https://github.com/oxfordcontrol/Clarabel.rs); sampled PMP reduction is adapted from [SDPB](https://github.com/davidsd/sdpb). Solver, arithmetic, and FFI crates are licensed under **Apache-2.0**; `sdpx-pmp` is licensed under **MIT** (see [NOTICE](NOTICE) and [provenance/](provenance/)).

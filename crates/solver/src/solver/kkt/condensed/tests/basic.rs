@@ -121,7 +121,7 @@ fn dense_dot_tiles_match_the_serial_store_loop() {
         .unwrap();
     let lanes_before = parallel_dot_lanes();
     let mut packed = vec![f64::NAN; triangular_number(count)];
-    block.compute_schur_packed(&a.nzval, false, &mut packed, Some(&pool));
+    block.compute_schur_packed(&a.nzval, false, &mut packed, Some(&pool), 0);
     assert_eq!(serial, packed);
     assert!(parallel_dot_lanes() > lanes_before);
 
@@ -1247,6 +1247,7 @@ fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
         false,
         |_b, _a, pos, v| serial_batched[pos] = v,
         None,
+        0,
     );
     assert!(
         blk.mpfr_a_ready,
@@ -1258,6 +1259,7 @@ fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
         false,
         |_b, _a, pos, v| pooled_batched[pos] = v,
         Some(&pool),
+        0,
     );
     assert_eq!(serial_batched, pooled_batched);
     let schur_tol = T::epsilon() * T::from_f64(256.0).unwrap() * (T::one() + ref_schur.norm_inf());

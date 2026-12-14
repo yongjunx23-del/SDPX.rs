@@ -371,11 +371,12 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 }
                 _ => None,
             };
-            if let (Some(reference), true, true, false) = (
+            if let (Some(reference), true, true, false, true) = (
                 reference,
                 self.settings.auto_start_scale,
                 !self.has_restart(),
                 self.variables.fixed_tau,
+                best_gap > (1e-6).as_T(),
             ) {
                 let (tau, gap) = (self.variables.τ, self.info.gap_rel);
                 let sides = || self.variables.slack_dual_norms();

@@ -1,6 +1,6 @@
 [package]
 name = "sdpx-solver"
-version = "0.9.5"
+version = "1.0.0"
 authors = ["SDPX contributors", "Paul Goulart <paul.goulart@eng.ox.ac.uk> (Clarabel.rs)"]
 edition = "2021"
 rust-version = "1.85.0"
@@ -123,10 +123,6 @@ path = "examples/rust/example_sdp.rs"
 [[example]]
 name = "bootstrap"
 path = "examples/rust/example_bootstrap.rs"
-
-[[example]]
-name = "su2_lym"
-path = "examples/rust/example_su2_lym.rs"
 
 [[example]]
 name = "json"
