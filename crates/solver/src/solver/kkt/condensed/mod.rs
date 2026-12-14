@@ -963,9 +963,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                                 }
                             }
                         }
-                        let split_columns = inner_schur
-                            && psd.sampled.is_none()
-                            && psd.sparse_column_lanes.len() > 1;
+                        let split_columns =
+                            psd.sampled.is_none() && psd.sparse_column_lanes.len() > 1;
                         if split_columns {
                             split_sparse_columns(
                                 &psd.columns,

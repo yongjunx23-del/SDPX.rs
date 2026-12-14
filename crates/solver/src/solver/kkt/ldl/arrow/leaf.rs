@@ -224,7 +224,7 @@ impl<T: FloatT> Leaf<T> {
             && width >= 32
             && self.coupled.len() >= 8;
         let factor = &self.factor;
-        const F64_TRSM_BLOCK: usize = 32;
+        const F64_TRSM_BLOCK: usize = 16;
         let block = if rows {
             Y_BLOCK
         } else if f64_trsm {

@@ -1008,6 +1008,7 @@ impl<T: FloatT> Solver<T> {
         self.write_checkpoint_final(self.info.iterations);
         self.solution
             .post_process(&self.data, &mut self.variables, &self.info);
+        crate::algebra::scratch::trim_all_caches(self.cones.thread_pool().as_deref());
     }
 
     /// Find an initial condition.

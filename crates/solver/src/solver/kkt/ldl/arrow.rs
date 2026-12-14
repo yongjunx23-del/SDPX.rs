@@ -180,6 +180,9 @@ pub struct ArrowLDLSolver<T: FloatT> {
     border_signs: Vec<i8>,
     cone_panels: Option<local_cones::ConePanels<T>>,
     ranks: Option<LeafRanks>,
+    /// Reusable upper-triangle buffers for MPI border reduction (zero per-iter alloc).
+    border_send: Vec<T>,
+    border_recv: Vec<T>,
     /// One plan per index map so large `update_values` calls route leaf
     /// entries in parallel without rebuilding the column map every iteration.
     value_plans: Vec<ValuePlan>,
@@ -669,6 +672,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             classes,
             cone_panels,
             ranks: None,
+            border_send: Vec::new(),
+            border_recv: Vec::new(),
             value_plans: Vec::new(),
         };
         if local_cones {
@@ -1073,18 +1078,48 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         if let Some(ranks) = &self.ranks {
             let timer = crate::receipt::start();
             let s = &mut self.tf.l;
-            let mut upper: Vec<T> = (0..t)
-                .flat_map(|j| (0..=j).map(move |i| (i, j)))
-                .map(|(i, j)| s[i + j * t])
-                .collect();
-            let local = upper.clone();
-            ranks.sum(&local, &mut upper, self.pool.as_deref());
-            let mut p = 0;
-            for j in 0..t {
-                for i in 0..=j {
-                    s[i + j * t] = upper[p];
-                    s[j + i * t] = upper[p];
-                    p += 1;
+            let tri_len = t * (t + 1) / 2;
+            self.border_send.resize(tri_len, T::zero());
+            self.border_recv.resize(tri_len, T::zero());
+            if let Some(pool) = self.pool.as_deref().filter(|_| t >= 128) {
+                let send_ptr = Base(self.border_send.as_mut_ptr());
+                let send_ref = &send_ptr;
+                let s_ro: &[T] = s;
+                pool.install(|| {
+                    s_ro.par_chunks(t).enumerate().for_each(|(j, s_col)| {
+                        let off = j * (j + 1) / 2;
+                        // SAFETY: disjoint `[off, off + j + 1)` slices per column `j`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(send_ref.0.add(off), j + 1)
+                        };
+                        dst.copy_from_slice(&s_col[..=j]);
+                    });
+                });
+            } else {
+                for (j, s_col) in s.chunks(t).enumerate() {
+                    let off = j * (j + 1) / 2;
+                    self.border_send[off..off + j + 1].copy_from_slice(&s_col[..=j]);
+                }
+            }
+            ranks.sum(&self.border_send, &mut self.border_recv, self.pool.as_deref());
+            let recv: &[T] = &self.border_recv;
+            if let Some(pool) = self.pool.as_deref().filter(|_| t >= 128) {
+                pool.install(|| {
+                    s.par_chunks_mut(t).enumerate().for_each(|(j, s_col)| {
+                        let off = j * (j + 1) / 2;
+                        s_col[..=j].copy_from_slice(&recv[off..off + j + 1]);
+                    });
+                    mirror_upper(s, t, true);
+                });
+            } else {
+                let mut p = 0;
+                for j in 0..t {
+                    for i in 0..=j {
+                        let v = recv[p];
+                        s[i + j * t] = v;
+                        s[j + i * t] = v;
+                        p += 1;
+                    }
                 }
             }
             crate::receipt::finish("arrow.border_sum", timer);
@@ -1348,14 +1383,30 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 *v = copy;
             }
         };
+        // Factor buffers (`factor.l`, `tf.l`) are unpopulated zeros at `set_pool`
+        // time: drop the single-node buffer BEFORE allocating the NUMA-spread
+        // replacement so huge leaves (e.g. 3.5 GiB) never double peak RSS.
+        let spread_zero = |v: &mut Vec<T>| {
+            let len = v.len();
+            if pool.current_num_threads() > 1
+                && len * std::mem::size_of::<T>() >= (32 << 20)
+            {
+                *v = Vec::new();
+                if let Some(copy) = crate::algebra::scratch::spread_vec(len, |_| T::zero(), pool) {
+                    *v = copy;
+                } else {
+                    *v = vec![T::zero(); len];
+                }
+            }
+        };
         for leaf in &mut self.leaves {
-            for v in [&mut leaf.h, &mut leaf.b, &mut leaf.y, &mut leaf.factor.l] {
+            for v in [&mut leaf.h, &mut leaf.b, &mut leaf.y] {
                 spread(v);
             }
+            spread_zero(&mut leaf.factor.l);
         }
-        for v in [&mut self.c, &mut self.tf.l] {
-            spread(v);
-        }
+        spread(&mut self.c);
+        spread_zero(&mut self.tf.l);
     }
 }
 

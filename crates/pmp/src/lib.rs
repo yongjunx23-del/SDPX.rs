@@ -249,19 +249,16 @@ fn write_block<T: Scalar + FromStr>(
     Ok((index, info))
 }
 
-fn write_output<T: Scalar + FromStr>(
+pub(crate) fn init_output<T: Scalar + FromStr>(
     objective: &[String],
     normalization: Option<&[String]>,
-    count: usize,
     destination: &Path,
     resample: bool,
-    blocks: impl FnOnce(&Prepared<T>) -> Result<Vec<serde_json::Value>>,
-) -> Result<()> {
+) -> Result<Prepared<T>> {
     require(
         T::precision_bits() >= 128,
         "PMP conversion requires MPFR precision of at least 128 bits",
     )?;
-    require(count > 0, "PMP must contain at least one matrix")?;
     let objective = numbers::<T>(objective)?;
     require(
         !objective.is_empty(),
@@ -299,36 +296,61 @@ fn write_output<T: Scalar + FromStr>(
     )?;
     require(!destination.exists(), "output path already exists")?;
     fs::create_dir(destination)?;
-    let result = (|| {
+    if let Err(err) = write_json(
+        destination,
+        "objectives.json",
+        &serde_json::json!({"constant":constant.decimal_string(),"b":strings(&b)}),
+    ) {
+        let _ = fs::remove_dir_all(destination);
+        return Err(err);
+    }
+    Ok(Prepared {
+        norm,
+        pivot,
+        resample,
+    })
+}
+
+pub(crate) fn finish_output<T: Scalar + FromStr>(
+    prepared: &Prepared<T>,
+    has_normalization: bool,
+    metadata: &[serde_json::Value],
+    destination: &Path,
+) -> Result<()> {
+    require(!metadata.is_empty(), "PMP must contain at least one matrix")?;
+    if has_normalization {
         write_json(
             destination,
-            "objectives.json",
-            &serde_json::json!({"constant":constant.decimal_string(),"b":strings(&b)}),
+            "normalization.json",
+            &serde_json::json!({"normalization":strings(&prepared.norm)}),
         )?;
-        let prepared = Prepared {
-            norm,
-            pivot,
-            resample,
-        };
+    }
+    write_json(destination, "pmp_info.json", metadata)?;
+    // Publish control last, only after all workers and input validation finish.
+    write_json(
+        destination,
+        "control.json",
+        &serde_json::json!({"num_blocks":metadata.len(),"command":format!("sdpx-pmp2sdp --precision {}", T::precision_bits())}),
+    )
+}
+
+fn write_output<T: Scalar + FromStr>(
+    objective: &[String],
+    normalization: Option<&[String]>,
+    count: usize,
+    destination: &Path,
+    resample: bool,
+    blocks: impl FnOnce(&Prepared<T>) -> Result<Vec<serde_json::Value>>,
+) -> Result<()> {
+    require(count > 0, "PMP must contain at least one matrix")?;
+    let prepared = init_output::<T>(objective, normalization, destination, resample)?;
+    let result = (|| {
         let metadata = blocks(&prepared)?;
         require(
             metadata.len() == count,
             "matrix count changed while reading input",
         )?;
-        if normalization.is_some() {
-            write_json(
-                destination,
-                "normalization.json",
-                &serde_json::json!({"normalization":strings(&prepared.norm)}),
-            )?;
-        }
-        write_json(destination, "pmp_info.json", &metadata)?;
-        // Publish control last, only after all workers and input validation finish.
-        write_json(
-            destination,
-            "control.json",
-            &serde_json::json!({"num_blocks":count,"command":format!("sdpx-pmp2sdp --precision {}", T::precision_bits())}),
-        )
+        finish_output::<T>(&prepared, normalization.is_some(), &metadata, destination)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(destination);
@@ -336,7 +358,7 @@ fn write_output<T: Scalar + FromStr>(
     result
 }
 
-fn write_json(path: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+fn write_json(path: &Path, name: &str, value: &(impl Serialize + ?Sized)) -> Result<()> {
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

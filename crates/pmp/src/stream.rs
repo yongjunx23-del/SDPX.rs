@@ -139,6 +139,129 @@ fn scan(path: &Path, emit: Emit<'_>) -> Result<Header> {
 /// allocation (physical RAM capped by cgroups and PBS). With `resample`, blocks given as
 /// explicit sample points and scalings (PyCFTBoot/SDPB.m XML) take the SDPB
 /// 3.1 points and bases of their recovered prefactor instead.
+/// Single-pass parallel XML conversion when `threads > 0` and `<objective>`
+/// precedes `<polynomialVectorMatrices>` (standard SDPB XML layout). The reader
+/// thread frames raw `<polynomialVectorMatrix>` byte blocks at multi-GB/s so
+/// all worker threads run XML parsing + decimal conversion in parallel.
+/// Returns `Ok(None)` if the XML uses an unusual layout so the caller falls
+/// back transparently to the two-pass path.
+fn convert_xml_single_pass<T: Scalar + FromStr>(
+    input: &Path,
+    destination: &Path,
+    threads: usize,
+    resample: bool,
+) -> Result<Option<(usize, usize)>> {
+    let file = File::open(input)?;
+    let prepared_cell: std::sync::OnceLock<Arc<crate::Prepared<T>>> = std::sync::OnceLock::new();
+    let failed = AtomicBool::new(false);
+    let (sender, receiver) = sync_channel::<(usize, Vec<u8>)>(threads.min(24).max(4));
+    let receiver = Arc::new(Mutex::new(receiver));
+    let created_dir = AtomicBool::new(false);
+
+    let res = std::thread::scope(|scope| -> Result<Option<(usize, usize)>> {
+        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, Result<Vec<(usize, serde_json::Value)>>>> =
+            Vec::new();
+        let mut sender_opt = Some(sender);
+        let mut index = 0usize;
+
+        let mut on_objective = |objective: &[String]| -> Result<()> {
+            let prep = Arc::new(crate::init_output::<T>(objective, None, destination, resample)?);
+            created_dir.store(true, Ordering::Relaxed);
+            if threads > 1 {
+                handles.reserve(threads);
+                for _ in 0..threads {
+                    let rx = Arc::clone(&receiver);
+                    let prep = Arc::clone(&prep);
+                    let failed = &failed;
+                    let handle = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<Vec<_>> {
+                        let mut completed = Vec::new();
+                        loop {
+                            let next = rx.lock().map_err(|_| "input queue poisoned")?.recv();
+                            let Ok((idx, raw)) = next else {
+                                return Ok(completed);
+                            };
+                            let matrix = match crate::xml::parse_matrix_bytes(&raw) {
+                                Ok(m) => m,
+                                Err(error) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    return Err(error);
+                                }
+                            };
+                            drop(raw);
+                            match write_block(&matrix, &prep, idx, destination) {
+                                Ok(info) => completed.push(info),
+                                Err(error) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    return Err(error);
+                                }
+                            }
+                        }
+                    })?;
+                    handles.push(handle);
+                }
+            }
+            let _ = prepared_cell.set(prep);
+            Ok(())
+        };
+
+        let mut serial_completed: Vec<(usize, serde_json::Value)> = Vec::new();
+        let mut emit_raw = |raw: Vec<u8>| -> Result<()> {
+            if threads == 1 {
+                let prep = prepared_cell.get().expect("objective initialized");
+                let matrix = crate::xml::parse_matrix_bytes(&raw)?;
+                drop(raw);
+                serial_completed.push(write_block(&matrix, prep, index, destination)?);
+                index += 1;
+                return Ok(());
+            }
+            require(!failed.load(Ordering::Relaxed), "conversion worker failed")?;
+            sender_opt
+                .as_ref()
+                .expect("sender open")
+                .send((index, raw))
+                .map_err(|_| "conversion workers stopped")?;
+            index += 1;
+            Ok(())
+        };
+
+        let parsed = crate::xml::frame_blocks_single_pass(file, &mut on_objective, &mut emit_raw);
+        drop(sender_opt.take());
+        // Drop the local Arc<Mutex<Receiver>> reference before joining workers.
+        drop(receiver);
+        let worker_results: Vec<_> = handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("conversion worker panicked".into()))
+            })
+            .collect();
+        let Some(count) = parsed? else {
+            return Ok(None);
+        };
+        let mut completed = if threads == 1 {
+            serial_completed
+        } else {
+            worker_results
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        require(completed.len() == count, "matrix count changed while reading input")?;
+        completed.sort_unstable_by_key(|(idx, _)| *idx);
+        let metadata: Vec<_> = completed.into_iter().map(|(_, info)| info).collect();
+        let prep = prepared_cell.get().expect("objective initialized");
+        crate::finish_output::<T>(prep, false, &metadata, destination)?;
+        Ok(Some((count, threads.min(count.max(1)))))
+    });
+
+    if res.is_err() && created_dir.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(destination);
+    }
+    res
+}
+
 pub fn convert_file<T: Scalar + FromStr>(
     input: impl AsRef<Path>,
     destination: impl AsRef<Path>,
@@ -146,6 +269,11 @@ pub fn convert_file<T: Scalar + FromStr>(
     resample: bool,
 ) -> Result<(usize, usize)> {
     let (input, destination) = (input.as_ref(), destination.as_ref());
+    if threads > 0 && input.extension().and_then(|v| v.to_str()) == Some("xml") {
+        if let Some(done) = convert_xml_single_pass::<T>(input, destination, threads, resample)? {
+            return Ok(done);
+        }
+    }
     let mut largest = 1;
     let mut estimate = |matrix| {
         largest = largest.max(workspace_bytes::<T>(&matrix, resample));
@@ -163,7 +291,7 @@ pub fn convert_file<T: Scalar + FromStr>(
         threads
     } else {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        // Account for up to workers.min(4) matrices queued in the bounded channel
+        // Account for up to workers.min(16) matrices queued in the bounded channel
         // alongside the in-flight worker workspaces.
         let slots = (effective_memory() / 2 / largest)
             .max(1)
@@ -198,10 +326,10 @@ pub fn convert_file<T: Scalar + FromStr>(
             }
             let failed = AtomicBool::new(false);
             std::thread::scope(|scope| -> Result<_> {
-                // Small bounded buffer overlaps parsing of the next matrix with
-                // conversion workers while keeping peak memory strictly bounded.
+                // Bounded buffer overlaps parsing of subsequent matrices with
+                // conversion workers while keeping peak memory bounded.
                 let (sender, receiver) =
-                    sync_channel::<(usize, PolynomialMatrix)>(workers.min(4).max(1));
+                    sync_channel::<(usize, PolynomialMatrix)>(workers.min(16).max(4));
                 let receiver = Arc::new(Mutex::new(receiver));
                 let mut handles = Vec::with_capacity(workers);
                 let mut spawn_error = None;

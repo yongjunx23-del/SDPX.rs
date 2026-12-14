@@ -77,18 +77,128 @@ fn acos<T: Scalar>(x: T) -> T {
     let x = x.max(-T::one()).min(T::one());
     ((T::one() - x) * (T::one() + x)).sqrt().atan2(x)
 }
+// Bisect a tight verified bracket `[lo, hi]` around a Newton iterate down to
+// neighboring representable values (at most ~24 steps for a `<= 65536ε` span).
+fn polish_bracket<T: Scalar>(
+    mut lo: T,
+    mut hi: T,
+    mut x: T,
+    val: T,
+    f: &impl Fn(T) -> (T, T),
+) -> Result<T> {
+    let two = number::<T>(2);
+    let mut radius = number::<T>(8) * T::epsilon() * x.abs().max(T::one());
+    let mut bracketed = false;
+    for _ in 0..5 {
+        if val < T::zero() {
+            let b = hi.min(x + radius);
+            let fb = f(b).0;
+            if fb.is_finite() && fb >= T::zero() {
+                lo = x;
+                hi = b;
+                bracketed = true;
+                break;
+            }
+            if fb.is_finite() && fb < T::zero() {
+                lo = b;
+                x = b;
+            }
+        } else {
+            let a = lo.max(x - radius);
+            let fa = f(a).0;
+            if fa.is_finite() && fa <= T::zero() {
+                lo = a;
+                hi = x;
+                bracketed = true;
+                break;
+            }
+            if fa.is_finite() && fa > T::zero() {
+                hi = a;
+                x = a;
+            }
+        }
+        radius = radius * number::<T>(8);
+    }
+    if !bracketed {
+        return Ok(x);
+    }
+    for _ in 0..64 {
+        let mid = (lo + hi) / two;
+        if mid == lo || mid == hi {
+            return Ok(mid);
+        }
+        let v = f(mid).0;
+        require(v.is_finite(), "non-finite sampling density")?;
+        if v == T::zero() {
+            return Ok(mid);
+        }
+        if v < T::zero() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((lo + hi) / two)
+}
+
 // Safeguarded Newton iteration followed by representable-neighbor bisection.
 // No relative-tolerance exit: keep the original full-precision stopping rule.
-fn root<T: Scalar>(mut lo: T, mut hi: T, f: impl Fn(T) -> (T, T)) -> Result<T> {
+fn root<T: Scalar>(lo: T, hi: T, f: impl Fn(T) -> (T, T)) -> Result<T> {
+    root_with_seed(lo, hi, None, f)
+}
+
+fn root_with_seed<T: Scalar>(
+    mut lo: T,
+    mut hi: T,
+    seed: Option<T>,
+    f: impl Fn(T) -> (T, T),
+) -> Result<T> {
+    let two = number::<T>(2);
+    // Fast path: start directly from an f64 seed without paying 2 extra
+    // full-precision endpoint evaluations unless Newton steps outside `(lo, hi)`.
+    if let Some(mut x) = seed.filter(|&s| s.is_finite() && s > lo && s < hi) {
+        let mut prev_step = hi - lo;
+        for _ in 0..24 {
+            let (value, derivative) = f(x);
+            if !value.is_finite() {
+                break;
+            }
+            if value == T::zero() {
+                return Ok(x);
+            }
+            if value < T::zero() {
+                lo = x;
+            } else {
+                hi = x;
+            }
+            if !(derivative.is_finite() && derivative > T::zero()) {
+                break;
+            }
+            let step = value / derivative;
+            let next = x - step;
+            let radius = number::<T>(8) * T::epsilon() * x.abs().max(T::one());
+            if next == x || step.abs() <= radius {
+                return polish_bracket(lo, hi, x, value, &f);
+            }
+            if next.is_finite()
+                && next > lo
+                && next < hi
+                && step.abs() < prev_step * number::<T>(3) / number::<T>(4)
+            {
+                prev_step = step.abs();
+                x = next;
+                continue;
+            }
+            break;
+        }
+    }
     let (left, right) = (f(lo).0, f(hi).0);
     require(
         left.is_finite() && right.is_finite() && left <= T::zero() && right >= T::zero(),
         "sampling root is not bracketed",
     )?;
-    let two = number::<T>(2);
     let mut x = (lo + hi) / two;
     let mut previous_step = hi - lo;
-    let mut polish = false;
     for _ in 0..(T::precision_bits() * 4 + 64) {
         if x == lo || x == hi {
             return Ok(x);
@@ -103,23 +213,14 @@ fn root<T: Scalar>(mut lo: T, mut hi: T, f: impl Fn(T) -> (T, T)) -> Result<T> {
         } else {
             hi = x;
         }
-        if !polish && derivative.is_finite() && derivative > T::zero() {
+        if derivative.is_finite() && derivative > T::zero() {
             let step = value / derivative;
             let next = x - step;
-            // Once Newton reaches rounding noise, certify a small sign bracket
-            // and bisect it to neighboring representable values. If this local
-            // bracket fails, retain the original bracket and bisect that instead.
-            let radius = number::<T>(8) * T::epsilon() * x.abs();
+            let radius = number::<T>(8) * T::epsilon() * x.abs().max(T::one());
             if next == x || step.abs() <= radius {
-                let a = lo.max(x - radius);
-                let b = hi.min(x + radius);
-                let (fa, fb) = (f(a).0, f(b).0);
-                if fa.is_finite() && fb.is_finite() && fa <= T::zero() && fb >= T::zero() {
-                    lo = a;
-                    hi = b;
-                }
-                polish = true;
-            } else if next.is_finite()
+                return polish_bracket(lo, hi, x, value, &f);
+            }
+            if next.is_finite()
                 && next > lo
                 && next < hi
                 && step.abs() < previous_step * number::<T>(3) / number::<T>(4)
@@ -133,6 +234,68 @@ fn root<T: Scalar>(mut lo: T, mut hi: T, f: impl Fn(T) -> (T, T)) -> Result<T> {
         x = (lo + hi) / two;
     }
     Err("sampling root did not converge at the requested precision".into())
+}
+
+// Compute 52-bit f64 initial seeds for `points()` in microseconds so high-precision
+// Newton converges in ~5 iterations instead of 20-1000+.
+fn points_seeds_f64(
+    n: usize,
+    small: usize,
+    threshold: f64,
+    b: f64,
+    log: f64,
+    pole_terms: &[(f64, f64, f64)],
+) -> Option<Vec<f64>> {
+    if !(b.is_finite() && b > threshold && log.is_finite() && log < 0.0) {
+        return None;
+    }
+    let pi = std::f64::consts::PI;
+    let density_scale = -log / pi;
+    let half_b = 0.5 * b;
+    let mut seeds = vec![0.0; n];
+    let mut lower = threshold;
+    for (i, slot) in seeds.iter_mut().enumerate().skip(small) {
+        let target = i as f64 + 0.5;
+        let eval = |z: f64| -> (f64, f64) {
+            let angle = (1.0 - 2.0 * z / b).clamp(-1.0, 1.0).acos();
+            let mut density = density_scale * (((b - z) * z).max(0.0).sqrt() + half_b * angle);
+            let mut slope = -log;
+            for &(pole, distance, ratio) in pole_terms {
+                let arg = (1.0 - 2.0 * z * distance / (b * (z - pole))).clamp(-1.0, 1.0);
+                density += (arg.acos() - ratio * angle) / pi;
+                slope += ratio / (z - pole);
+            }
+            let deriv = ((b - z) / z).max(0.0).sqrt() / pi * slope;
+            (density - target, deriv)
+        };
+        let (mut lo, mut hi) = (lower, b);
+        let mut x = 0.5 * (lo + hi);
+        for _ in 0..80 {
+            let (v, dv) = eval(x);
+            if !v.is_finite() {
+                return None;
+            }
+            if v == 0.0 || (hi - lo) <= 1e-13 * (x.abs() + 1.0) {
+                break;
+            }
+            if v < 0.0 {
+                lo = x;
+            } else {
+                hi = x;
+            }
+            if dv.is_finite() && dv > 0.0 {
+                let next = x - v / dv;
+                if next > lo && next < hi {
+                    x = next;
+                    continue;
+                }
+            }
+            x = 0.5 * (lo + hi);
+        }
+        *slot = x;
+        lower = x;
+    }
+    Some(seeds)
 }
 pub(crate) fn points<T: Scalar + FromStr>(n: usize, p: &Damped<T>) -> Result<Vec<T>> {
     require(n > 0, "sample count must be positive")?;
@@ -180,9 +343,23 @@ pub(crate) fn points<T: Scalar + FromStr>(n: usize, p: &Damped<T>) -> Result<Vec
         .iter()
         .map(|&pole| (pole, b - pole, (-pole / (b - pole)).sqrt()))
         .collect();
+    let seeds_f64 = (|| -> Option<Vec<f64>> {
+        let poles_f: Vec<(f64, f64, f64)> = pole_terms
+            .iter()
+            .map(|&(p, d, r)| Some((p.to_f64()?, d.to_f64()?, r.to_f64()?)))
+            .collect::<Option<Vec<_>>>()?;
+        if !poles_f
+            .iter()
+            .all(|&(p, d, r)| p.is_finite() && d.is_finite() && d > 0.0 && r.is_finite())
+        {
+            return None;
+        }
+        points_seeds_f64(n, small, 1e-10, b.to_f64()?, log.to_f64()?, &poles_f)
+    })();
     for (i, slot) in out.iter_mut().enumerate().skip(small) {
         let index = number::<T>(i);
-        *slot = root(lower, b, |z| {
+        let seed = seeds_f64.as_ref().and_then(|s| T::from_f64(s[i]));
+        *slot = root_with_seed(lower, b, seed, |z| {
             let angle = acos(T::one() - two * z / b);
             let mut density = density_scale * (((b - z) * z).sqrt() + half_b * angle);
             let mut slope = -log;

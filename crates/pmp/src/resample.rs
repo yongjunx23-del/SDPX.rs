@@ -149,7 +149,10 @@ fn grid_poles<W: Scalar>(dd: &[W], x: &[W]) -> Option<Vec<W>> {
             poles.push(hi);
         } else if (flo < W::zero()) != (fhi < W::zero()) && flo != W::zero() {
             let (mut a, mut b, fb) = (lo, hi, fhi);
-            for _ in 0..64 {
+            // 12 bisections narrow the 1/8 bracket to width 2^-15, well inside
+            // Newton's quadratic basin; safeguarded Newton then hits 2048 bits
+            // in ~8 steps instead of paying 64 full 2048-bit bisections.
+            for _ in 0..12 {
                 let c = (a + b) / number(2.0);
                 if (value(c).0 < W::zero()) == (fb < W::zero()) {
                     b = c;
@@ -158,9 +161,27 @@ fn grid_poles<W: Scalar>(dd: &[W], x: &[W]) -> Option<Vec<W>> {
                 }
             }
             let mut q = (a + b) / number(2.0);
-            for _ in 0..8 {
+            let eps = W::epsilon();
+            for _ in 0..16 {
                 let (p, dp) = value(q);
-                q -= p / dp;
+                if p == W::zero() {
+                    break;
+                }
+                if (p < W::zero()) == (fb < W::zero()) {
+                    b = q;
+                } else {
+                    a = q;
+                }
+                let step = p / dp;
+                let next = q - step;
+                if next.is_finite() && next > a && next < b {
+                    q = next;
+                    if step.abs() <= number(4.0) * eps * (q.abs() + W::one()) {
+                        break;
+                    }
+                } else {
+                    q = (a + b) / number(2.0);
+                }
             }
             poles.push(q);
         }

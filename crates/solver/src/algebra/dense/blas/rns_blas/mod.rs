@@ -487,6 +487,16 @@ const POOLED_ENTRIES: usize = 4 << 20;
 const POOLED_MAX_ENTRIES: usize = 2 << 20;
 struct BufferPool(Vec<Vec<f64>>);
 
+/// Release all thread-local RNS buffers on the calling thread.
+pub(crate) fn trim_buffers() {
+    BUFFERS.with(|b| {
+        if let Ok(mut pool) = b.try_borrow_mut() {
+            pool.0.clear();
+            pool.0.shrink_to_fit();
+        }
+    });
+}
+
 /// Ensure `v` has length `len`, pulling a pooled buffer on growth instead of
 /// hitting the system allocator with a cold `Vec::new().resize(...)`.
 #[inline]

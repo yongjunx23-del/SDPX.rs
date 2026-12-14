@@ -1,13 +1,14 @@
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Per-thread reusable scratch, keyed by type: taken out for one call and put
 /// back, so repeated calls of one shape make no Rust allocations (the
 /// caller-owned-workspace contract) and reentrant calls stay safe: a nested
 /// call, e.g. from a task stolen during `rayon::join`, gets its own value.
 pub fn with_scratch<V: Default + 'static, R>(f: impl FnOnce(&mut V) -> R) -> R {
-    use std::any::{Any, TypeId};
-    use std::cell::RefCell;
-    thread_local! {
-        static SCRATCH: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
-    }
+    use std::any::TypeId;
     let taken = SCRATCH.with(|slot| {
         let mut slot = slot.borrow_mut();
         slot.iter()
@@ -21,6 +22,29 @@ pub fn with_scratch<V: Default + 'static, R>(f: impl FnOnce(&mut V) -> R) -> R {
     let result = f(&mut boxed);
     SCRATCH.with(|slot| slot.borrow_mut().push(boxed));
     result
+}
+
+/// Release all idle thread-local scratch buffers on the calling thread.
+pub(crate) fn trim_scratch() {
+    SCRATCH.with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            s.clear();
+            s.shrink_to_fit();
+        }
+    });
+}
+
+/// Release idle thread-local scratch and RNS buffer pools across the calling
+/// thread and every worker in `pool` (if present).
+pub(crate) fn trim_all_caches(pool: Option<&rayon::ThreadPool>) {
+    let trim_one = || {
+        trim_scratch();
+        crate::algebra::trim_rns_buffers();
+    };
+    trim_one();
+    if let Some(pool) = pool {
+        pool.broadcast(|_| trim_one());
+    }
 }
 
 /// Allocations from this size up are fresh mappings (the CLI's
