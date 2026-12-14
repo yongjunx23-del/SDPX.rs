@@ -569,6 +569,77 @@ fn div_3by2(n2: u64, n1: u64, n0: u64, d1: u64, d0: u64, dinv: u64) -> (u64, u64
     (q, (r >> 64) as u64, r as u64)
 }
 
+/// Register-resident 2-limb quotient and remainder of `(r1, r0, 0, 0) / (d1, d0)`
+/// given `r1:r0 < d1:d0` and normalized `d1 >= 2^63`. Zero stack buffer traffic.
+#[inline(always)]
+fn div_qr_2(mut r1: u64, mut r0: u64, d: &[u64]) -> ([u64; 2], [u64; 2]) {
+    let (d1, d0) = (d[1], d[0]);
+    let dinv = inverse_3by2(d1, d0);
+    let (q1, t1, t0) = div_3by2(r1, r0, 0, d1, d0, dinv);
+    r1 = t1;
+    r0 = t0;
+    let (q0, t1, t0) = div_3by2(r1, r0, 0, d1, d0, dinv);
+    ([q0, q1], [t0, t1])
+}
+
+/// Register-resident 4-limb quotient and remainder of `(r3, r2, r1, r0, 0, 0, 0, 0) / d[0..4]`
+/// given `r < d` and normalized `d[3] >= 2^63`. Keeps the entire active window in GPRs.
+#[inline(always)]
+fn div_qr_4(mut r3: u64, mut r2: u64, mut r1: u64, mut r0: u64, d: &[u64]) -> ([u64; 4], [u64; 4]) {
+    let (d3, d2, d1, d0) = (d[3], d[2], d[1], d[0]);
+    let dinv = inverse_3by2(d3, d2);
+    let mut q = [0u64; 4];
+    for k in (0..4).rev() {
+        let qq = if r3 == d3 && r2 == d2 {
+            // (r3, r2, r1, r0, 0) - (2^64 - 1) * (d3, d2, d1, d0)
+            // = (0, 0, r1, r0, 0) - (0, 0, d1, d0, 0) + (0, d3, d2, d1, d0)
+            let (nr0, c0) = (d0, false);
+            let (t1, b0) = r0.overflowing_sub(d0);
+            let (nr1, c1a) = t1.overflowing_add(d1);
+            let (nr1, c1b) = nr1.overflowing_add(c0 as u64);
+            let c1 = c1a | c1b;
+            let (t2, b1a) = r1.overflowing_sub(d1);
+            let (t2, b1b) = t2.overflowing_sub(b0 as u64);
+            let b1 = b1a | b1b;
+            let (nr2, c2a) = t2.overflowing_add(d2);
+            let (nr2, c2b) = nr2.overflowing_add(c1 as u64);
+            let c2 = c2a | c2b;
+            let nr3 = d3.wrapping_add(c2 as u64).wrapping_sub(b1 as u64);
+            (r3, r2, r1, r0) = (nr3, nr2, nr1, nr0);
+            u64::MAX
+        } else {
+            let (mut qq, t1, t0) = div_3by2(r3, r2, r1, d3, d2, dinv);
+            let p0 = d0 as u128 * qq as u128;
+            let (p0_lo, p0_hi) = (p0 as u64, (p0 >> 64) as u64);
+            let nr0 = p0_lo.wrapping_neg();
+            let b0 = (p0_lo != 0) as u64;
+            let p1 = d1 as u128 * qq as u128 + (p0_hi + b0) as u128;
+            let (p1_lo, p1_hi) = (p1 as u64, (p1 >> 64) as u64);
+            let (nr1, b1) = r0.overflowing_sub(p1_lo);
+            let cy = p1_hi + b1 as u64;
+            let (nr2, b2) = t0.overflowing_sub(cy);
+            let (mut nr3, borrow) = t1.overflowing_sub(b2 as u64);
+            let (mut nr2, mut nr1, mut nr0) = (nr2, nr1, nr0);
+            if borrow {
+                let (v0, c0) = nr0.overflowing_add(d0);
+                let (v1, c1a) = nr1.overflowing_add(d1);
+                let (v1, c1b) = v1.overflowing_add(c0 as u64);
+                let (v2, c2a) = nr2.overflowing_add(d2);
+                let (v2, c2b) = v2.overflowing_add((c1a | c1b) as u64);
+                nr0 = v0;
+                nr1 = v1;
+                nr2 = v2;
+                nr3 = nr3.wrapping_add(d3).wrapping_add((c2a | c2b) as u64);
+                qq = qq.wrapping_sub(1);
+            }
+            (r3, r2, r1, r0) = (nr3, nr2, nr1, nr0);
+            qq
+        };
+        q[k] = qq;
+    }
+    (q, [r0, r1, r2, r3])
+}
+
 #[inline(always)]
 fn cmp_limbs_rev(a: &[u64], b: &[u64]) -> Ordering {
     for i in (0..a.len()).rev() {
@@ -2551,6 +2622,75 @@ impl<const N: usize> MpFloat<N> {
                 ..*self
             });
         }
+        if N == 2 || N == 4 {
+            let qh = self.limbs.iter().rev().cmp(d.iter().rev()) != Ordering::Less;
+            let mut a = self.limbs;
+            if qh {
+                let mut borrow = false;
+                for (n, &v) in a.iter_mut().zip(d) {
+                    let (x, b1) = n.overflowing_sub(v);
+                    let (x, b2) = x.overflowing_sub(borrow as u64);
+                    *n = x;
+                    borrow = b1 | b2;
+                }
+            }
+            let mut q = [0u64; N];
+            let mut r = [0u64; N];
+            if N == 2 {
+                let (q2, r2) = div_qr_2(a[1], a[0], d);
+                q[..2].copy_from_slice(&q2);
+                r[..2].copy_from_slice(&r2);
+            } else {
+                let (q4, r4) = div_qr_4(a[3], a[2], a[1], a[0], d);
+                q[..4].copy_from_slice(&q4);
+                r[..4].copy_from_slice(&r4);
+            }
+            let mut limbs = [0u64; N];
+            let (round, sticky) = if qh {
+                for (i, limb) in limbs.iter_mut().enumerate() {
+                    let hi = if i + 1 < N { q[i + 1] << 63 } else { 1u64 << 63 };
+                    *limb = (q[i] >> 1) | hi;
+                }
+                (q[0] & 1 == 1, r.iter().any(|&l| l != 0))
+            } else {
+                limbs = q;
+                if r[N - 1] >> 63 == 1 {
+                    (true, true)
+                } else {
+                    let twice = |i: usize| (r[i] << 1) | if i > 0 { r[i - 1] >> 63 } else { 0 };
+                    match (0..N).rev().map(|i| twice(i).cmp(&d[i])).find(|o| o.is_ne()) {
+                        Some(Ordering::Greater) => (true, true),
+                        None => (true, false),
+                        _ => (false, true),
+                    }
+                }
+            };
+            let mut exponent = self.exponent as i64 - b.exponent as i64 + qh as i64;
+            if round && (sticky || limbs[0] & 1 == 1) {
+                let mut carry = true;
+                for limb in limbs.iter_mut() {
+                    let (v, o) = limb.overflowing_add(1);
+                    *limb = v;
+                    carry = o;
+                    if !carry {
+                        break;
+                    }
+                }
+                if carry {
+                    limbs[N - 1] = 1u64 << 63;
+                    exponent += 1;
+                }
+            }
+            if !Self::exponent_in_range(exponent) {
+                return None;
+            }
+            let kind = if (self.kind < 0) != (b.kind < 0) {
+                -mpfr::REGULAR_KIND
+            } else {
+                mpfr::REGULAR_KIND
+            };
+            return Some(Self::exact_decode(kind, exponent, limbs));
+        }
         exactdot::with_limbs::<N, _>(|np| {
             let np = &mut np[..2 * N];
             np[N..].copy_from_slice(&self.limbs);
@@ -2755,6 +2895,49 @@ impl<const N: usize> MpFloat<N> {
                 exponent: exponent as i32,
                 limbs: self.limbs,
             });
+        }
+        if N == 2 || N == 4 {
+            let mut limbs = [0u64; N];
+            let mut r = [0u64; N];
+            if N == 2 {
+                let (q2, r2) = div_qr_2(1u64 << 63, 0, d);
+                limbs[..2].copy_from_slice(&q2);
+                r[..2].copy_from_slice(&r2);
+            } else {
+                let (q4, r4) = div_qr_4(1u64 << 63, 0, 0, 0, d);
+                limbs[..4].copy_from_slice(&q4);
+                r[..4].copy_from_slice(&r4);
+            }
+            let (round, sticky) = if r[N - 1] >> 63 == 1 {
+                (true, true)
+            } else {
+                let twice = |i: usize| (r[i] << 1) | if i > 0 { r[i - 1] >> 63 } else { 0 };
+                match (0..N).rev().map(|i| twice(i).cmp(&d[i])).find(|o| o.is_ne()) {
+                    Some(Ordering::Greater) => (true, true),
+                    None => (true, false),
+                    _ => (false, true),
+                }
+            };
+            let mut exponent = 1i64 - self.exponent as i64;
+            if round && (sticky || limbs[0] & 1 == 1) {
+                let mut carry = true;
+                for limb in limbs.iter_mut() {
+                    let (v, o) = limb.overflowing_add(1);
+                    *limb = v;
+                    carry = o;
+                    if !carry {
+                        break;
+                    }
+                }
+                if carry {
+                    limbs[N - 1] = 1u64 << 63;
+                    exponent += 1;
+                }
+            }
+            if !Self::exponent_in_range(exponent) {
+                return None;
+            }
+            return Some(Self::exact_decode(self.kind, exponent, limbs));
         }
         exactdot::with_limbs::<N, _>(|np| {
             let np = &mut np[..2 * N];

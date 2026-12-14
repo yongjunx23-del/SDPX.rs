@@ -889,15 +889,29 @@ fn warm_start_mp<const M: usize, const H: usize>(
     let four = two + two;
     let half = two.recip();
     for _ in 0..iters {
-        for j in 0..r {
-            let d = delta[j] - tau;
-            if d == F::zero() || !d.is_finite() {
+        if M <= 16 {
+            for j in 0..r {
+                let d = delta[j] - tau;
+                if d == F::zero() || !d.is_finite() {
+                    return None;
+                }
+                let inv = d.recip();
+                if !inv.is_finite() {
+                    return None;
+                }
+                invs[j] = inv;
+            }
+        } else {
+            for j in 0..r {
+                let d = delta[j] - tau;
+                if d == F::zero() || !d.is_finite() {
+                    return None;
+                }
+                denoms[j] = d;
+            }
+            if !batch_recip(denoms, prefix, invs) {
                 return None;
             }
-            denoms[j] = d;
-        }
-        if !batch_recip(denoms, prefix, invs) {
-            return None;
         }
         if k + 1 == r {
             let psi = rho * F::dot_slices(z2, invs);
@@ -1265,17 +1279,27 @@ fn solve_secular_root<const N: usize>(
         }
 
         for iter in 0..max_iter {
-            for j in 0..r {
-                let denom = sc.delta[j] - tau;
-                if denom == F::zero() {
-                    return Err(());
-                }
-                sc.denoms[j] = denom;
-            }
-            let ok_batch = batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs);
-            if !ok_batch {
+            if N <= 16 {
                 for j in 0..r {
-                    sc.invs[j] = sc.denoms[j].recip();
+                    let denom = sc.delta[j] - tau;
+                    if denom == F::zero() {
+                        return Err(());
+                    }
+                    sc.invs[j] = denom.recip();
+                }
+            } else {
+                for j in 0..r {
+                    let denom = sc.delta[j] - tau;
+                    if denom == F::zero() {
+                        return Err(());
+                    }
+                    sc.denoms[j] = denom;
+                }
+                let ok_batch = batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs);
+                if !ok_batch {
+                    for j in 0..r {
+                        sc.invs[j] = sc.denoms[j].recip();
+                    }
                 }
             }
             let psi = rho * F::dot_slices(z2, &sc.invs);
@@ -1494,17 +1518,27 @@ fn solve_secular_root<const N: usize>(
     }
 
     for iter in 0..max_iter {
-        for j in 0..r {
-            let denom = sc.delta[j] - tau;
-            if denom == F::zero() {
-                return Err(());
-            }
-            sc.denoms[j] = denom;
-        }
-        let ok_batch = batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs);
-        if !ok_batch {
+        if N <= 16 {
             for j in 0..r {
-                sc.invs[j] = sc.denoms[j].recip();
+                let denom = sc.delta[j] - tau;
+                if denom == F::zero() {
+                    return Err(());
+                }
+                sc.invs[j] = denom.recip();
+            }
+        } else {
+            for j in 0..r {
+                let denom = sc.delta[j] - tau;
+                if denom == F::zero() {
+                    return Err(());
+                }
+                sc.denoms[j] = denom;
+            }
+            let ok_batch = batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs);
+            if !ok_batch {
+                for j in 0..r {
+                    sc.invs[j] = sc.denoms[j].recip();
+                }
             }
         }
         let psi = rho * F::dot_slices(&z2[..=k], &sc.invs[..=k]);
