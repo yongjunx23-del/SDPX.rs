@@ -573,16 +573,18 @@ Problem qr_precondition(const Problem &src) {
         }
     }
     std::vector<Mp> R(static_cast<size_t>(n) * n, Mp(prec));
-    mpfr_t dot, norm, inv_n;
-    mpfr_inits2(prec, dot, norm, inv_n, (mpfr_ptr)0);
+    mpfr_t dot, norm, inv_n, tmp_s;
+    mpfr_inits2(prec, dot, norm, inv_n, tmp_s, (mpfr_ptr)0);
 
     // Right-looking 2-pass Modified Gram-Schmidt parallelized across remaining
-    // columns k = j+1..n (only 2*n OpenMP barriers instead of 2*n^2, near-linear 64c scaling).
+    // columns k = j+1..n. Uses mpfr_mul + mpfr_add instead of mpfr_fma to avoid
+    // MPFR's exact-product temporary heap allocations (~10x faster at 512-1024b).
     for (int j = 0; j < n; ++j) {
         size_t col_j = static_cast<size_t>(j) * rows;
         mpfr_set_ui(norm, 0, MPFR_RNDN);
         for (int r = 0; r < rows; ++r) {
-            mpfr_fma(norm, Q[col_j + r].v, Q[col_j + r].v, norm, MPFR_RNDN);
+            mpfr_mul(tmp_s, Q[col_j + r].v, Q[col_j + r].v, MPFR_RNDN);
+            mpfr_add(norm, norm, tmp_s, MPFR_RNDN);
         }
         mpfr_sqrt(norm, norm, MPFR_RNDN);
         mpfr_set(R[static_cast<size_t>(j) * n + j].v, norm, MPFR_RNDN);
@@ -594,21 +596,23 @@ Problem qr_precondition(const Problem &src) {
         if (j + 1 < n) {
             #pragma omp parallel for schedule(static)
             for (int k = j + 1; k < n; ++k) {
-                mpfr_t d_loc, neg_d;
-                mpfr_inits2(prec, d_loc, neg_d, (mpfr_ptr)0);
+                mpfr_t d_loc, neg_d, tmp_loc;
+                mpfr_inits2(prec, d_loc, neg_d, tmp_loc, (mpfr_ptr)0);
                 size_t col_k = static_cast<size_t>(k) * rows;
                 for (int pass = 0; pass < 2; ++pass) {
                     mpfr_set_ui(d_loc, 0, MPFR_RNDN);
                     for (int r = 0; r < rows; ++r) {
-                        mpfr_fma(d_loc, Q[col_j + r].v, Q[col_k + r].v, d_loc, MPFR_RNDN);
+                        mpfr_mul(tmp_loc, Q[col_j + r].v, Q[col_k + r].v, MPFR_RNDN);
+                        mpfr_add(d_loc, d_loc, tmp_loc, MPFR_RNDN);
                     }
                     mpfr_add(R[static_cast<size_t>(j) * n + k].v, R[static_cast<size_t>(j) * n + k].v, d_loc, MPFR_RNDN);
                     mpfr_neg(neg_d, d_loc, MPFR_RNDN);
                     for (int r = 0; r < rows; ++r) {
-                        mpfr_fma(Q[col_k + r].v, neg_d, Q[col_j + r].v, Q[col_k + r].v, MPFR_RNDN);
+                        mpfr_mul(tmp_loc, neg_d, Q[col_j + r].v, MPFR_RNDN);
+                        mpfr_add(Q[col_k + r].v, Q[col_k + r].v, tmp_loc, MPFR_RNDN);
                     }
                 }
-                mpfr_clears(d_loc, neg_d, (mpfr_ptr)0);
+                mpfr_clears(d_loc, neg_d, tmp_loc, (mpfr_ptr)0);
             }
         }
     }
@@ -640,7 +644,7 @@ Problem qr_precondition(const Problem &src) {
             mpfr_set(dst.lin_row[static_cast<size_t>(r) * n + j].v, Q[static_cast<size_t>(j) * rows + 2 * md + r].v, MPFR_RNDN);
         }
     }
-    mpfr_clears(dot, norm, inv_n, (mpfr_ptr)0);
+    mpfr_clears(dot, norm, inv_n, tmp_s, (mpfr_ptr)0);
     return dst;
 }
 
@@ -922,7 +926,7 @@ int solve_sdpx(const Problem &prob, int prec_bits, int threads, int use_boost,
 
 int main(int argc, char **argv) {
     int Nmax = 14, Lmax = 18, Ngrid = 300, Nq = 96;
-    int prec = 512, threads = 16, use_qr = 0, use_boost = 1, max_iter = 250;
+    int prec = 512, guard_prec = 768, threads = 16, use_qr = 0, use_boost = 1, max_iter = 250;
     double gap_tol = 1e-12, feas_tol = -1.0;
     std::string tag = "run", dump_scone = "", dump_raw = "", dump_qr = "", precs_csv = "";
     for (int i = 1; i < argc; ++i) {
@@ -932,6 +936,7 @@ int main(int argc, char **argv) {
         else if (a == "--ngrid" && i + 1 < argc) Ngrid = std::atoi(argv[++i]);
         else if (a == "--nq" && i + 1 < argc) Nq = std::atoi(argv[++i]);
         else if (a == "--prec" && i + 1 < argc) prec = std::atoi(argv[++i]);
+        else if (a == "--guard-prec" && i + 1 < argc) guard_prec = std::atoi(argv[++i]);
         else if (a == "--precs" && i + 1 < argc) precs_csv = argv[++i];
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
         else if (a == "--qr" && i + 1 < argc) use_qr = std::atoi(argv[++i]);
@@ -966,7 +971,7 @@ int main(int argc, char **argv) {
 
     omp_set_num_threads(threads);
     auto tg0 = Clock::now();
-    Problem prob = build_2605_problem(Nmax, Lmax, Ngrid, Nq, 1024);
+    Problem prob = build_2605_problem(Nmax, Lmax, Ngrid, Nq, guard_prec);
     auto tg1 = Clock::now();
     std::printf("GEN_2605 tag=%s Nmax=%d Lmax=%d Ngrid=%d Nq=%d n_var=%d n_disc=%d n_lin=%d gen_s=%.3f\n",
                 tag.c_str(), Nmax, Lmax, Ngrid, Nq, prob.n_var, prob.n_disc, prob.n_lin, elapsed_sec(tg0, tg1));
