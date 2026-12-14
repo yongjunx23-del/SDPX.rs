@@ -1191,11 +1191,40 @@ pub(super) fn crt_tiled_raw(
     let mut y = take_scratch(CRT_TILE * chunks);
     let mut frac = take_scratch(CRT_TILE);
     let mut mag = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    let mut batch_buf: Vec<u64> = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    let use_batch8 = (20..=25).contains(&crt.width)
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && std::is_x86_feature_detected!("bmi2");
     let mut ok = true;
     'tiles: for t0 in outputs.clone().step_by(CRT_TILE) {
         let t = (outputs.end - t0).min(CRT_TILE);
         eval_crt_tile(plan, &crt, prod, stride, read, t0, t, &mut local, &mut frac, &mut y);
-        for i in 0..t {
+        let mut i = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_batch8 {
+            while i + 8 <= t {
+                // SAFETY: AVX-512F/DQ/BMI2 verified above; `i + 8 <= t` guarantees `y[(i + 8) * chunks]` in bounds.
+                let batch_ok = unsafe {
+                    pack_8_and_emit_avx512dq(
+                        &y[i * chunks..(i + 8) * chunks],
+                        chunks,
+                        crt.width,
+                        &mut batch_buf,
+                        t0 + i,
+                        emit,
+                    )
+                };
+                if !batch_ok {
+                    ok = false;
+                    break 'tiles;
+                }
+                i += 8;
+            }
+        }
+        while i < t {
             match pack_slice(&y[i * chunks..(i + 1) * chunks], crt.width, &mut mag) {
                 Some(negative) => emit(t0 + i, negative, &mag),
                 None => {
@@ -1203,6 +1232,7 @@ pub(super) fn crt_tiled_raw(
                     break 'tiles;
                 }
             }
+            i += 1;
         }
     }
     for v in [local, y, frac] {
@@ -1592,6 +1622,382 @@ unsafe fn pack_loop_scalar(digits: &[f64], width: u32, ptr: *mut u64) -> (usize,
 /// Pack signed base-`2^width` digit sums into a sign and magnitude limbs.
 /// Returns `None` if the value does not fit the digit range (never for a
 /// correctly sized plan).
+/// Cross-output 8-wide AVX-512DQ carry propagation and SIMD bit-packing for
+/// 8 consecutive CRT outputs (`y_base[lane * chunks .. (lane + 1) * chunks]`).
+///
+/// Processes 8×8 blocks (8 outputs × 8 chunks): converts `f64 -> i64` via
+/// `_mm512_cvttpd_epi64`, transposes 8×8 in registers so each ZMM lane holds
+/// one output, propagates carries across all 8 outputs in parallel (`vpaddq` +
+/// `vpsraq`, 0.25 cyc/chunk/output vs 2.0 cyc/chunk scalar), and packs the
+/// resulting 8 `W`-bit digits directly in SIMD into 3 (`W <= 24`) or 4
+/// (`W == 25`) `u64` words per output without a second 8×8 transpose.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,bmi2")]
+unsafe fn pack_8_outputs_avx512dq_const<const W: u32>(
+    y_base: *const f64,
+    chunks: usize,
+    out_len: usize,
+    batch_buf: *mut u64,
+) -> ([usize; 8], [u64; 8], [i64; 8]) {
+    use std::arch::x86_64::{
+        _mm512_add_epi64, _mm512_and_si512, _mm512_cvttpd_epi64, _mm512_loadu_pd,
+        _mm512_or_si512, _mm512_set1_epi64, _mm512_setzero_si512, _mm512_shuffle_i64x2,
+        _mm512_slli_epi64, _mm512_srai_epi64, _mm512_srli_epi64, _mm512_storeu_si512,
+        _mm512_ternarylogic_epi64, _mm512_unpackhi_epi64, _mm512_unpacklo_epi64,
+    };
+    let mask_i64 = (1i64 << W) - 1;
+    let mask_v = _mm512_set1_epi64(mask_i64);
+    let mut carry = _mm512_setzero_si512();
+    let mut byte_ptrs = [std::ptr::null_mut::<u8>(); 8];
+    for lane in 0..8 {
+        // SAFETY: `batch_buf` has capacity >= `8 * out_len`.
+        byte_ptrs[lane] = unsafe { batch_buf.add(lane * out_len) as *mut u8 };
+    }
+    let mut k = 0usize;
+    while k + 8 <= chunks {
+        // SAFETY: `y_base` has `8 * chunks` valid `f64`s and `k + 8 <= chunks`.
+        let (c0, c1, c2, c3, c4, c5, c6, c7) = unsafe {
+            let r0 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(k)));
+            let r1 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(chunks + k)));
+            let r2 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(2 * chunks + k)));
+            let r3 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(3 * chunks + k)));
+            let r4 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(4 * chunks + k)));
+            let r5 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(5 * chunks + k)));
+            let r6 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(6 * chunks + k)));
+            let r7 = _mm512_cvttpd_epi64(_mm512_loadu_pd(y_base.add(7 * chunks + k)));
+
+            // Stage 1: interleave pairs of rows at 64-bit granularity.
+            let t0 = _mm512_unpacklo_epi64(r0, r1);
+            let t1 = _mm512_unpackhi_epi64(r0, r1);
+            let t2 = _mm512_unpacklo_epi64(r2, r3);
+            let t3 = _mm512_unpackhi_epi64(r2, r3);
+            let t4 = _mm512_unpacklo_epi64(r4, r5);
+            let t5 = _mm512_unpackhi_epi64(r4, r5);
+            let t6 = _mm512_unpacklo_epi64(r6, r7);
+            let t7 = _mm512_unpackhi_epi64(r6, r7);
+
+            // Stage 2: 128-bit lane shuffles.
+            let u0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+            let u2 = _mm512_shuffle_i64x2::<0xDD>(t0, t2);
+            let u1 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+            let u3 = _mm512_shuffle_i64x2::<0xDD>(t1, t3);
+            let u4 = _mm512_shuffle_i64x2::<0x88>(t4, t6);
+            let u6 = _mm512_shuffle_i64x2::<0xDD>(t4, t6);
+            let u5 = _mm512_shuffle_i64x2::<0x88>(t5, t7);
+            let u7 = _mm512_shuffle_i64x2::<0xDD>(t5, t7);
+
+            // Stage 3: complete 8×8 transpose; `c_t[lane]` = chunk `k + t` of output `lane`.
+            (
+                _mm512_shuffle_i64x2::<0x88>(u0, u4),
+                _mm512_shuffle_i64x2::<0x88>(u1, u5),
+                _mm512_shuffle_i64x2::<0x88>(u2, u6),
+                _mm512_shuffle_i64x2::<0x88>(u3, u7),
+                _mm512_shuffle_i64x2::<0xDD>(u0, u4),
+                _mm512_shuffle_i64x2::<0xDD>(u1, u5),
+                _mm512_shuffle_i64x2::<0xDD>(u2, u6),
+                _mm512_shuffle_i64x2::<0xDD>(u3, u7),
+            )
+        };
+
+        // 8-output-parallel carry propagation.
+        let s0 = _mm512_add_epi64(c0, carry);
+        let d0 = _mm512_and_si512(s0, mask_v);
+        carry = _mm512_srai_epi64(s0, W);
+
+        let s1 = _mm512_add_epi64(c1, carry);
+        let d1 = _mm512_and_si512(s1, mask_v);
+        carry = _mm512_srai_epi64(s1, W);
+
+        let s2 = _mm512_add_epi64(c2, carry);
+        let d2 = _mm512_and_si512(s2, mask_v);
+        carry = _mm512_srai_epi64(s2, W);
+
+        let s3 = _mm512_add_epi64(c3, carry);
+        let d3 = _mm512_and_si512(s3, mask_v);
+        carry = _mm512_srai_epi64(s3, W);
+
+        let s4 = _mm512_add_epi64(c4, carry);
+        let d4 = _mm512_and_si512(s4, mask_v);
+        carry = _mm512_srai_epi64(s4, W);
+
+        let s5 = _mm512_add_epi64(c5, carry);
+        let d5 = _mm512_and_si512(s5, mask_v);
+        carry = _mm512_srai_epi64(s5, W);
+
+        let s6 = _mm512_add_epi64(c6, carry);
+        let d6 = _mm512_and_si512(s6, mask_v);
+        carry = _mm512_srai_epi64(s6, W);
+
+        let s7 = _mm512_add_epi64(c7, carry);
+        let d7 = _mm512_and_si512(s7, mask_v);
+        carry = _mm512_srai_epi64(s7, W);
+
+        // SIMD 8-chunk bit-packing across all 8 outputs simultaneously.
+        let (w0, w1, w2, w3) = match W {
+            20 => (
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        d0,
+                        _mm512_slli_epi64(d1, 20),
+                        _mm512_slli_epi64(d2, 40),
+                    ),
+                    _mm512_slli_epi64(d3, 60),
+                ),
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        _mm512_srli_epi64(d3, 4),
+                        _mm512_slli_epi64(d4, 16),
+                        _mm512_slli_epi64(d5, 36),
+                    ),
+                    _mm512_slli_epi64(d6, 56),
+                ),
+                _mm512_or_si512(_mm512_srli_epi64(d6, 8), _mm512_slli_epi64(d7, 12)),
+                _mm512_setzero_si512(),
+            ),
+            21 => (
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        d0,
+                        _mm512_slli_epi64(d1, 21),
+                        _mm512_slli_epi64(d2, 42),
+                    ),
+                    _mm512_slli_epi64(d3, 63),
+                ),
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        _mm512_srli_epi64(d3, 1),
+                        _mm512_slli_epi64(d4, 20),
+                        _mm512_slli_epi64(d5, 41),
+                    ),
+                    _mm512_slli_epi64(d6, 62),
+                ),
+                _mm512_or_si512(_mm512_srli_epi64(d6, 2), _mm512_slli_epi64(d7, 19)),
+                _mm512_setzero_si512(),
+            ),
+            22 => (
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    d0,
+                    _mm512_slli_epi64(d1, 22),
+                    _mm512_slli_epi64(d2, 44),
+                ),
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        _mm512_srli_epi64(d2, 20),
+                        _mm512_slli_epi64(d3, 2),
+                        _mm512_slli_epi64(d4, 24),
+                    ),
+                    _mm512_slli_epi64(d5, 46),
+                ),
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    _mm512_srli_epi64(d5, 18),
+                    _mm512_slli_epi64(d6, 4),
+                    _mm512_slli_epi64(d7, 26),
+                ),
+                _mm512_setzero_si512(),
+            ),
+            23 => (
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    d0,
+                    _mm512_slli_epi64(d1, 23),
+                    _mm512_slli_epi64(d2, 46),
+                ),
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        _mm512_srli_epi64(d2, 18),
+                        _mm512_slli_epi64(d3, 5),
+                        _mm512_slli_epi64(d4, 28),
+                    ),
+                    _mm512_slli_epi64(d5, 51),
+                ),
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    _mm512_srli_epi64(d5, 13),
+                    _mm512_slli_epi64(d6, 10),
+                    _mm512_slli_epi64(d7, 33),
+                ),
+                _mm512_setzero_si512(),
+            ),
+            24 => (
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    d0,
+                    _mm512_slli_epi64(d1, 24),
+                    _mm512_slli_epi64(d2, 48),
+                ),
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        _mm512_srli_epi64(d2, 16),
+                        _mm512_slli_epi64(d3, 8),
+                        _mm512_slli_epi64(d4, 32),
+                    ),
+                    _mm512_slli_epi64(d5, 56),
+                ),
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    _mm512_srli_epi64(d5, 8),
+                    _mm512_slli_epi64(d6, 16),
+                    _mm512_slli_epi64(d7, 40),
+                ),
+                _mm512_setzero_si512(),
+            ),
+            25 => (
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    d0,
+                    _mm512_slli_epi64(d1, 25),
+                    _mm512_slli_epi64(d2, 50),
+                ),
+                _mm512_or_si512(
+                    _mm512_ternarylogic_epi64::<0xFE>(
+                        _mm512_srli_epi64(d2, 14),
+                        _mm512_slli_epi64(d3, 11),
+                        _mm512_slli_epi64(d4, 36),
+                    ),
+                    _mm512_slli_epi64(d5, 61),
+                ),
+                _mm512_ternarylogic_epi64::<0xFE>(
+                    _mm512_srli_epi64(d5, 3),
+                    _mm512_slli_epi64(d6, 22),
+                    _mm512_slli_epi64(d7, 47),
+                ),
+                _mm512_srli_epi64(d7, 17),
+            ),
+            _ => unreachable!(),
+        };
+
+        let mut w0a = [0u64; 8];
+        let mut w1a = [0u64; 8];
+        let mut w2a = [0u64; 8];
+        let mut w3a = [0u64; 8];
+        // SAFETY: stack arrays have 8 u64 elements; `byte_ptrs[lane]` has >= 24 (or 32 for W==25) bytes remaining.
+        unsafe {
+            _mm512_storeu_si512(w0a.as_mut_ptr().cast(), w0);
+            _mm512_storeu_si512(w1a.as_mut_ptr().cast(), w1);
+            _mm512_storeu_si512(w2a.as_mut_ptr().cast(), w2);
+            if W == 25 {
+                _mm512_storeu_si512(w3a.as_mut_ptr().cast(), w3);
+            }
+            for lane in 0..8 {
+                let bp = byte_ptrs[lane];
+                (bp as *mut u64).write_unaligned(w0a[lane]);
+                (bp.add(8) as *mut u64).write_unaligned(w1a[lane]);
+                (bp.add(16) as *mut u64).write_unaligned(w2a[lane]);
+                if W == 25 {
+                    (bp.add(24) as *mut u64).write_unaligned(w3a[lane]);
+                }
+                byte_ptrs[lane] = bp.add(W as usize);
+            }
+        }
+        k += 8;
+    }
+
+    let mut carries = [0i64; 8];
+    // SAFETY: `carries` has 8 i64 elements.
+    unsafe { _mm512_storeu_si512(carries.as_mut_ptr().cast(), carry) };
+
+    let byte_off = (k / 8) * (W as usize);
+    let init_written = byte_off / 8;
+    let rem_bytes = byte_off % 8;
+    let init_filled = (rem_bytes * 8) as u32;
+    let mut written_arr = [init_written; 8];
+    let mut acc_arr = [0u64; 8];
+    for lane in 0..8 {
+        let out_ptr = unsafe { batch_buf.add(lane * out_len) };
+        let mut written = init_written;
+        let mut filled = init_filled;
+        let mut acc = 0u64;
+        if rem_bytes > 0 {
+            let mut tmp = [0u8; 8];
+            // SAFETY: all bytes in `0..byte_off` were written above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (out_ptr as *const u8).add(written * 8),
+                    tmp.as_mut_ptr(),
+                    rem_bytes,
+                );
+            }
+            acc = u64::from_le_bytes(tmp);
+        }
+        let mut carry_l = carries[lane];
+        let mut rk = k;
+        while rk < chunks {
+            // SAFETY: `rk < chunks`; CRT digit sums are finite exact integers bounded by |y| < 2^53.
+            unsafe {
+                let v = (*y_base.add(lane * chunks + rk)).to_int_unchecked::<i64>();
+                pack_step(v, W, mask_i64, out_ptr, &mut written, &mut carry_l, &mut acc, &mut filled);
+            }
+            rk += 1;
+        }
+        written_arr[lane] = written;
+        acc_arr[lane] = acc;
+        carries[lane] = carry_l;
+    }
+    (written_arr, acc_arr, carries)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,bmi2")]
+unsafe fn pack_8_and_emit_avx512dq(
+    digits8: &[f64],
+    chunks: usize,
+    width: u32,
+    batch_buf: &mut Vec<u64>,
+    base_out: usize,
+    emit: &(dyn Fn(usize, bool, &[u64]) + Sync),
+) -> bool {
+    debug_assert_eq!(digits8.len(), 8 * chunks);
+    let nbits = width as usize * chunks;
+    let out_len = nbits.div_ceil(64) + 1;
+    let total_words = 8 * out_len;
+    if batch_buf.len() < total_words {
+        batch_buf.resize(total_words, 0);
+    }
+    let buf_ptr = batch_buf.as_mut_ptr();
+    let y_base = digits8.as_ptr();
+    let (written_arr, acc_arr, carry_arr) = match width {
+        20 => unsafe { pack_8_outputs_avx512dq_const::<20>(y_base, chunks, out_len, buf_ptr) },
+        21 => unsafe { pack_8_outputs_avx512dq_const::<21>(y_base, chunks, out_len, buf_ptr) },
+        22 => unsafe { pack_8_outputs_avx512dq_const::<22>(y_base, chunks, out_len, buf_ptr) },
+        23 => unsafe { pack_8_outputs_avx512dq_const::<23>(y_base, chunks, out_len, buf_ptr) },
+        24 => unsafe { pack_8_outputs_avx512dq_const::<24>(y_base, chunks, out_len, buf_ptr) },
+        25 => unsafe { pack_8_outputs_avx512dq_const::<25>(y_base, chunks, out_len, buf_ptr) },
+        _ => unreachable!(),
+    };
+    let top = nbits / 64;
+    let used = nbits % 64;
+    for lane in 0..8 {
+        // SAFETY: `lane * out_len + out_len <= batch_buf.len()`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr.add(lane * out_len), out_len) };
+        let mut w = written_arr[lane];
+        slice[w] = acc_arr[lane];
+        w += 1;
+        while w < out_len {
+            slice[w] = 0;
+            w += 1;
+        }
+        let mut len = out_len;
+        match carry_arr[lane] {
+            0 => {}
+            -1 => {
+                let mut c = 1u64;
+                for limb in &mut slice[..=top] {
+                    let (v, o) = (!*limb).overflowing_add(c);
+                    *limb = v;
+                    c = u64::from(o);
+                }
+                if used != 0 {
+                    slice[top] &= (1u64 << used) - 1;
+                    len = top + 1;
+                } else {
+                    len = top;
+                }
+            }
+            _ => return false,
+        }
+        while len > 0 && slice[len - 1] == 0 {
+            len -= 1;
+        }
+        emit(base_out + lane, carry_arr[lane] == -1, &slice[..len]);
+    }
+    true
+}
+
 pub(super) fn pack_slice(digits: &[f64], width: u32, mag: &mut Vec<u64>) -> Option<bool> {
     debug_assert!(width > 0 && width < 64);
     let chunks = digits.len();
