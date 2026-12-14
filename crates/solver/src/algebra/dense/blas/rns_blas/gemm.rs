@@ -214,8 +214,11 @@ pub(crate) fn gemm<const N: usize>(
         return ok;
     }
     // Every prime's products, then one output-tiled reconstruction.
-    // `prime_columns` writes every output of every prime.
-    let mut prod = take_zeroed(count * outputs, &split, true);
+    // Reduced residues lie inside ±2^25 (primes below 2^26): i32 holds them
+    // at half the bytes of f64 with zero upfront memset.
+    let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(count * outputs);
+    // SAFETY: `prime_columns_i32` writes every output of every prime.
+    unsafe { prod.set_len(count * outputs) };
     {
         // A chunk-matrix operand computes each group's residues once for all
         // its column panels.
@@ -227,8 +230,8 @@ pub(crate) fn gemm<const N: usize>(
                 cb.residues_split(&plan, q0, q1, &mut s.b, &split);
             }
             let (sa, sb) = (&s.a, &s.b);
-            let product = |qi, prod: &mut [f64], t: &mut Vec<f64>| {
-                shape.prime_columns(
+            let product = |qi: usize, prod: &mut [MaybeUninit<i32>], t: &mut Vec<f64>| {
+                shape.prime_columns_i32(
                     &plan,
                     q0 + qi,
                     &sa[qi * len_a..(qi + 1) * len_a],
@@ -273,7 +276,7 @@ pub(crate) fn gemm<const N: usize>(
                     );
                     let mut t = take_buffer(0);
                     let reach = reach.as_deref();
-                    shape.prime_columns(
+                    shape.prime_columns_i32(
                         &plan,
                         q0 + qi,
                         aq,
@@ -291,10 +294,305 @@ pub(crate) fn gemm<const N: usize>(
             prime_products(&split, outputs, group, &mut s.t, product);
         }
     }
-    let ok = crt_tiled_split(&plan, &prod, outputs, &[], outputs, scale, &split, &write);
-    release_buffer(prod);
+    // SAFETY: every prime's `prime_columns_i32` wrote every entry of `prod`.
+    let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
+    let ok = crt_tiled_split(&plan, prod, outputs, &[], outputs, scale, &split, &write);
     crate::receipt::finish("rns.gemm.shared_crt", timer);
     ok
+}
+
+/// Fused exact RNS symmetric rank-2k upper triangle:
+/// `out[j*(j+1)/2 + i] = round(op(A)[i,:]·op(B)[j,:]ᵀ + op(B)[i,:]·op(A)[j,:]ᵀ)`
+/// for `0 <= i <= j < n`, rounded once per entry.
+///
+/// Computes `P_q = op(A_q)·op(B_q)ᵀ` in the residue domain, folds the symmetric
+/// sum `(P_q[i,j] + P_q[j,i]) mod p_q` directly into the packed upper triangle
+/// (`n*(n+1)/2` entries), and runs CRT on half as many outputs as a full GEMM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn syr2k_upper<const N: usize>(
+    t: u8,
+    n: usize,
+    k: usize,
+    a: &[F<N>],
+    lda: usize,
+    b: &[F<N>],
+    ldb: usize,
+    pool: Option<&rayon::ThreadPool>,
+    out: &mut [F<N>],
+) -> bool {
+    let tri_len = n * (n + 1) / 2;
+    debug_assert_eq!(out.len(), tri_len);
+    if n == 0 {
+        return true;
+    }
+    if k == 0 {
+        out.fill(F::zero());
+        return true;
+    }
+    let ta_n = t.to_ascii_uppercase() == b'N';
+    let ta = if ta_n { b'N' } else { b'T' };
+    let tb = if ta_n { b'T' } else { b'N' };
+    let av = View {
+        data: a,
+        rows: if ta_n { n } else { k },
+        cols: if ta_n { k } else { n },
+        ld: lda,
+    };
+    let bv = View {
+        data: b,
+        rows: if ta_n { n } else { k },
+        cols: if ta_n { k } else { n },
+        ld: ldb,
+    };
+    let scan = split_plan(pool, (n * n * k) as u128 * STREAM_GROUP as u128);
+    let (mut store_a, mut store_b) = (Vec::new(), Vec::new());
+    let av = av.compact(&mut store_a, &scan);
+    let bv = bv.compact(&mut store_b, &scan);
+    let (Some((lo_a, hi_a)), Some((lo_b, hi_b))) = (
+        av.exponent_range_split(&scan),
+        bv.exponent_range_split(&scan),
+    ) else {
+        return false;
+    };
+    if lo_a == i64::MAX || lo_b == i64::MAX {
+        out.fill(F::zero());
+        return true;
+    }
+    let (da, db) = (hi_a - lo_a, hi_b - lo_b);
+    if da > MAX_SPREAD || db > MAX_SPREAD {
+        return false;
+    }
+    // |P_ij + P_ji| <= 2 * k * 2^(2P + da + db): +4.0 bits keeps 4|S| < M.
+    let p_bits = F::<N>::PRECISION_BITS as f64;
+    let needed = 2.0 * p_bits + (da + db) as f64 + (k.max(1) as f64).log2() + 4.0;
+    let Some(plan) = Plan::new(k, needed) else {
+        return false;
+    };
+    if k > plan.k_chunk {
+        return false;
+    }
+    let pre_reduce = k.saturating_mul(2) > plan.k_chunk;
+    let count = plan.count();
+    let split = split_plan(pool, (n * n * k) as u128 * count as u128);
+    let ca = packed_operand(av, lo_a.into(), da, &plan, &split);
+    let cb = packed_operand(bv, lo_b.into(), db, &plan, &split);
+    let (len_a, len_b) = (av.len(), bv.len());
+    // Reduced residues lie inside ±2^25 (primes below 2^26): i32 holds them
+    // at half the bytes of f64 with zero upfront memset.
+    let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(count * tri_len);
+    // SAFETY: `prime_products` overwrites every entry of `0..count * tri_len`.
+    unsafe { prod.set_len(count * tri_len) };
+    {
+        let mut s = Scratch::default();
+        for q0 in (0..count).step_by(STREAM_GROUP) {
+            let q1 = (q0 + STREAM_GROUP).min(count);
+            ca.residues_split(&plan, q0, q1, &mut s.a, &split);
+            cb.residues_split(&plan, q0, q1, &mut s.b, &split);
+            let (sa, sb) = (&s.a, &s.b);
+            let group = &mut prod[q0 * tri_len..q1 * tri_len];
+            let product = |qi: usize, dst: &mut [MaybeUninit<i32>], tbuf: &mut Vec<f64>| {
+                let q = q0 + qi;
+                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                ensure_scratch(tbuf, n * n);
+                let aq = &sa[qi * len_a..(qi + 1) * len_a];
+                let bq = &sb[qi * len_b..(qi + 1) * len_b];
+                int_gemm(ta, tb, n, n, k, aq, av.ld, bq, bv.ld, &mut tbuf[..n * n], n);
+                if pre_reduce {
+                    reduce_slice(&mut tbuf[..n * n], p, pinv);
+                }
+                fold_sym_upper_to_i32(&tbuf[..n * n], n, dst, p, pinv, pre_reduce);
+            };
+            prime_products(&split, tri_len, group, &mut s.t, product);
+        }
+    }
+    // SAFETY: every prime's `fold_sym_upper_to_i32` wrote every entry of `prod`.
+    let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
+    let optr = SendValues(out.as_mut_ptr());
+    let write = |i: usize, v: F<N>| {
+        // SAFETY: every packed upper-triangle index is written by exactly one tile.
+        unsafe { *optr.get().add(i) = v };
+    };
+    crt_tiled_split(&plan, prod, tri_len, &[], tri_len, lo_a + lo_b, &split, &write)
+}
+
+/// Fused symmetric fold `(P[i,j] + P[j,i]) mod p` directly into packed upper-triangle
+/// `i32` storage. When `pre_reduced` is false (`2*k <= plan.k_chunk`), `P[i,j] + P[j,i]`
+/// is exact in `f64` (< 2^53), avoiding a full `n × n` `reduce_slice` pass.
+fn fold_sym_upper_to_i32(
+    tbuf: &[f64],
+    n: usize,
+    dst: &mut [MaybeUninit<i32>],
+    p: f64,
+    pinv: f64,
+    pre_reduced: bool,
+) {
+    #[inline(always)]
+    fn reduce_sum<const FMA: bool>(sum: f64, p: f64, pinv: f64, half: f64, pre_reduced: bool) -> i32 {
+        if pre_reduced {
+            let s = if sum > half {
+                sum - p
+            } else if sum < -half {
+                sum + p
+            } else {
+                sum
+            };
+            s as i32
+        } else {
+            reduce_with_fma::<FMA>(sum, p, pinv) as i32
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() && n >= 16 {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn wide512(
+            tbuf: &[f64],
+            n: usize,
+            dst: &mut [MaybeUninit<i32>],
+            p: f64,
+            pinv: f64,
+            pre_reduced: bool,
+        ) {
+            use std::arch::x86_64::{
+                _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, __m256i,
+                __m512d, _mm256_storeu_si256, _mm512_add_pd, _mm512_cmp_pd_mask,
+                _mm512_cvttpd_epi32, _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_mask_add_pd,
+                _mm512_mask_sub_pd, _mm512_mul_pd, _mm512_roundscale_pd, _mm512_set1_pd,
+                _mm512_shuffle_f64x2, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+            };
+
+            let vp = _mm512_set1_pd(p);
+            let vpinv = _mm512_set1_pd(pinv);
+            let vhalf = _mm512_set1_pd(0.5 * p);
+            let vnhalf = _mm512_set1_pd(-0.5 * p);
+            let half = 0.5 * p;
+            let tp = tbuf.as_ptr();
+            let dp = dst.as_mut_ptr().cast::<i32>();
+
+            #[inline(always)]
+            unsafe fn store_reduced(
+                sum: __m512d,
+                vp: __m512d,
+                vpinv: __m512d,
+                vhalf: __m512d,
+                vnhalf: __m512d,
+                pre_reduced: bool,
+                out: *mut i32,
+            ) {
+                let r = if pre_reduced {
+                    let gt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(sum, vhalf);
+                    let r = _mm512_mask_sub_pd(sum, gt, sum, vp);
+                    let lt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(r, vnhalf);
+                    _mm512_mask_add_pd(r, lt, r, vp)
+                } else {
+                    let q = _mm512_roundscale_pd::<
+                        { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                    >(_mm512_mul_pd(sum, vpinv));
+                    let r = _mm512_fnmadd_pd(q, vp, sum);
+                    let gt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(r, vhalf);
+                    let r = _mm512_mask_sub_pd(r, gt, r, vp);
+                    let lt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(r, vnhalf);
+                    _mm512_mask_add_pd(r, lt, r, vp)
+                };
+                let iv = _mm512_cvttpd_epi32(r);
+                _mm256_storeu_si256(out as *mut __m256i, iv);
+            }
+
+            let mut j0 = 0usize;
+            while j0 + 8 <= n {
+                let dst_cols = [
+                    dp.add(j0 * (j0 + 1) / 2),
+                    dp.add((j0 + 1) * (j0 + 2) / 2),
+                    dp.add((j0 + 2) * (j0 + 3) / 2),
+                    dp.add((j0 + 3) * (j0 + 4) / 2),
+                    dp.add((j0 + 4) * (j0 + 5) / 2),
+                    dp.add((j0 + 5) * (j0 + 6) / 2),
+                    dp.add((j0 + 6) * (j0 + 7) / 2),
+                    dp.add((j0 + 7) * (j0 + 8) / 2),
+                ];
+                let mut i0 = 0usize;
+                while i0 < j0 {
+                    // Load 8×8 lower-triangle block B = tbuf[j0..j0+8, i0..i0+8] contiguously
+                    // and transpose in ZMM registers to match A = tbuf[i0..i0+8, j0..j0+8].
+                    let r0 = _mm512_loadu_pd(tp.add(j0 + i0 * n));
+                    let r1 = _mm512_loadu_pd(tp.add(j0 + (i0 + 1) * n));
+                    let r2 = _mm512_loadu_pd(tp.add(j0 + (i0 + 2) * n));
+                    let r3 = _mm512_loadu_pd(tp.add(j0 + (i0 + 3) * n));
+                    let r4 = _mm512_loadu_pd(tp.add(j0 + (i0 + 4) * n));
+                    let r5 = _mm512_loadu_pd(tp.add(j0 + (i0 + 5) * n));
+                    let r6 = _mm512_loadu_pd(tp.add(j0 + (i0 + 6) * n));
+                    let r7 = _mm512_loadu_pd(tp.add(j0 + (i0 + 7) * n));
+
+                    let t0 = _mm512_unpacklo_pd(r0, r1);
+                    let t1 = _mm512_unpackhi_pd(r0, r1);
+                    let t2 = _mm512_unpacklo_pd(r2, r3);
+                    let t3 = _mm512_unpackhi_pd(r2, r3);
+                    let t4 = _mm512_unpacklo_pd(r4, r5);
+                    let t5 = _mm512_unpackhi_pd(r4, r5);
+                    let t6 = _mm512_unpacklo_pd(r6, r7);
+                    let t7 = _mm512_unpackhi_pd(r6, r7);
+
+                    let u0 = _mm512_shuffle_f64x2::<0x88>(t0, t2);
+                    let u1 = _mm512_shuffle_f64x2::<0xDD>(t0, t2);
+                    let u2 = _mm512_shuffle_f64x2::<0x88>(t1, t3);
+                    let u3 = _mm512_shuffle_f64x2::<0xDD>(t1, t3);
+                    let u4 = _mm512_shuffle_f64x2::<0x88>(t4, t6);
+                    let u5 = _mm512_shuffle_f64x2::<0xDD>(t4, t6);
+                    let u6 = _mm512_shuffle_f64x2::<0x88>(t5, t7);
+                    let u7 = _mm512_shuffle_f64x2::<0xDD>(t5, t7);
+
+                    let bt = [
+                        _mm512_shuffle_f64x2::<0x88>(u0, u4),
+                        _mm512_shuffle_f64x2::<0x88>(u2, u6),
+                        _mm512_shuffle_f64x2::<0x88>(u1, u5),
+                        _mm512_shuffle_f64x2::<0x88>(u3, u7),
+                        _mm512_shuffle_f64x2::<0xDD>(u0, u4),
+                        _mm512_shuffle_f64x2::<0xDD>(u2, u6),
+                        _mm512_shuffle_f64x2::<0xDD>(u1, u5),
+                        _mm512_shuffle_f64x2::<0xDD>(u3, u7),
+                    ];
+                    for c in 0..8 {
+                        let a_col = _mm512_loadu_pd(tp.add(i0 + (j0 + c) * n));
+                        let sum = _mm512_add_pd(a_col, bt[c]);
+                        store_reduced(sum, vp, vpinv, vhalf, vnhalf, pre_reduced, dst_cols[c].add(i0));
+                    }
+                    i0 += 8;
+                }
+                // Diagonal 8×8 upper triangle.
+                for c in 0..8 {
+                    let j = j0 + c;
+                    let col_j = j * n;
+                    for r in 0..=c {
+                        let i = j0 + r;
+                        let sum = *tp.add(i + col_j) + *tp.add(j + i * n);
+                        *dst_cols[c].add(i) = reduce_sum::<true>(sum, p, pinv, half, pre_reduced);
+                    }
+                }
+                j0 += 8;
+            }
+            for j in j0..n {
+                let col_j = j * n;
+                let dst_col = dp.add(j * (j + 1) / 2);
+                for i in 0..=j {
+                    let sum = *tp.add(i + col_j) + *tp.add(j + i * n);
+                    *dst_col.add(i) = reduce_sum::<true>(sum, p, pinv, half, pre_reduced);
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX-512F and all indices are bounded by `n * n` and `n * (n + 1) / 2`.
+        return unsafe { wide512(tbuf, n, dst, p, pinv, pre_reduced) };
+    }
+
+    let half = 0.5 * p;
+    let mut idx = 0usize;
+    for j in 0..n {
+        let col_j = j * n;
+        for i in 0..=j {
+            let sum = tbuf[i + col_j] + tbuf[j + i * n];
+            dst[idx].write(reduce_sum::<NATIVE_FMA>(sum, p, pinv, half, pre_reduced));
+            idx += 1;
+        }
+    }
 }
 
 /// Smallest product dimension whose operands [`balance`] scans.
@@ -1316,6 +1614,144 @@ impl GemmShape {
         }
     }
 
+    /// Like [`Self::prime_columns`], writing reduced `i32` residues directly
+    /// into uninitialized `cq` via [`reduce_to_i32_raw`]. Every element of `cq`
+    /// is initialized before return, avoiding upfront zeroing and halving
+    /// residue-product bandwidth into CRT.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prime_columns_i32(
+        &self,
+        plan: &Plan,
+        q: usize,
+        aq: &[f64],
+        bq: &[f64],
+        cq: &mut [MaybeUninit<i32>],
+        part: &mut Vec<f64>,
+        upper_only: bool,
+        columns: std::ops::Range<usize>,
+        reach: Option<&[(usize, usize)]>,
+    ) {
+        const TILE: usize = 32;
+        let (ta_n, tb_n) = (
+            self.ta.to_ascii_uppercase() == b'N',
+            self.tb.to_ascii_uppercase() == b'N',
+        );
+        let (m, k) = (self.m, self.k);
+        let (first, n) = (columns.start, columns.len());
+        let (p, pinv) = (plan.p[q], plan.pinv[q]);
+        let tile_reach = |j0: usize, cols: usize| match reach {
+            None => (0, k),
+            Some(r) => tile_reach(&r[j0..j0 + cols]),
+        };
+        let tile = match reach {
+            None => (m / (TILE * TILE)).clamp(1, 8) * TILE,
+            Some(_) => TILE,
+        };
+        let block = TILE_BLOCK / tile;
+        let base = self.column_offset(first, upper_only);
+        ensure_scratch(part, block.min(m) * tile.min(n));
+        for j0 in (first..columns.end).step_by(tile) {
+            let cols = tile.min(columns.end - j0);
+            let height = if upper_only { m.min(j0 + cols) } else { m };
+            let (k_lo, k_hi) = tile_reach(j0, cols);
+            if k_lo == k_hi {
+                let (start, end) = (
+                    self.column_offset(j0, upper_only) - base,
+                    self.column_offset(j0 + cols, upper_only) - base,
+                );
+                cq[start..end].fill(MaybeUninit::new(0));
+                continue;
+            }
+            for i0 in (0..height).step_by(block) {
+                let rows = block.min(height - i0);
+                for k0 in (k_lo..k_hi).step_by(plan.k_chunk) {
+                    let kc = plan.k_chunk.min(k_hi - k0);
+                    let a_off = if ta_n {
+                        i0 + k0 * self.lda
+                    } else {
+                        k0 + i0 * self.lda
+                    };
+                    let b_off = if tb_n {
+                        k0 + j0 * self.ldb
+                    } else {
+                        j0 + k0 * self.ldb
+                    };
+                    int_gemm(
+                        self.ta,
+                        self.tb,
+                        rows,
+                        cols,
+                        kc,
+                        &aq[a_off..],
+                        self.lda,
+                        &bq[b_off..],
+                        self.ldb,
+                        &mut part[..rows * cols],
+                        rows,
+                    );
+                    let overwrite = k0 == k_lo;
+                    if !upper_only && rows == m {
+                        // Full columns fit in one contiguous slice: reduce the entire tile in one pass.
+                        let offset = self.column_offset(j0, false) - base;
+                        let dst = &mut cq[offset..offset + rows * cols];
+                        // SAFETY: `dst` has `rows * cols` elements; when `!overwrite`, `k0 == k_lo`
+                        // already initialized them.
+                        unsafe {
+                            reduce_to_i32_raw(
+                                dst.as_mut_ptr().cast::<i32>(),
+                                &part[..rows * cols],
+                                p,
+                                pinv,
+                                overwrite,
+                            );
+                        }
+                    } else if !upper_only || i0 + rows <= j0 + 1 {
+                        for j in 0..cols {
+                            let column = j0 + j;
+                            let offset = self.column_offset(column, upper_only) - base;
+                            let src = &part[j * rows..(j + 1) * rows];
+                            let dst = &mut cq[offset + i0..offset + i0 + rows];
+                            // SAFETY: `dst` has `rows` elements; when `!overwrite`, `k0 == k_lo`
+                            // already initialized them.
+                            unsafe {
+                                reduce_to_i32_raw(
+                                    dst.as_mut_ptr().cast::<i32>(),
+                                    src,
+                                    p,
+                                    pinv,
+                                    overwrite,
+                                );
+                            }
+                        }
+                    } else {
+                        for j in 0..cols {
+                            let column = j0 + j;
+                            let offset = self.column_offset(column, upper_only) - base;
+                            let end = (i0 + rows).min(column + 1);
+                            if end <= i0 {
+                                continue;
+                            }
+                            let len = end - i0;
+                            let src = &part[j * rows..j * rows + len];
+                            let dst = &mut cq[offset + i0..offset + end];
+                            // SAFETY: `dst` has `len` elements; when `!overwrite`, `k0 == k_lo`
+                            // already initialized them.
+                            unsafe {
+                                reduce_to_i32_raw(
+                                    dst.as_mut_ptr().cast::<i32>(),
+                                    src,
+                                    p,
+                                    pinv,
+                                    overwrite,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Column bounds of blocks of whole tile columns holding at most
     /// [`STORED_BLOCK`] residue products of `primes` primes (one tile column
     /// at least).
@@ -1378,10 +1814,16 @@ impl GemmShape {
         let tasks = count * tiles.len();
         let (next, base) = (AtomicUsize::new(0), SendValues(prod.as_mut_ptr().cast::<i32>()));
         let (rows_max, cols_max, depth_max) = (TILE_ROWS.min(m), TILE_COLS.min(n), TILE_DEPTH.min(k));
+        #[cfg(target_arch = "x86_64")]
+        let use_fused_cached = crate::algebra::has_avx512f()
+            && avx2()
+            && use_rust_int_gemm(rows_max, cols_max, depth_max);
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_fused_cached = false;
         run_ways(split, split_threads(split).min(tasks), |_| {
             let mut part = take_scratch(rows_max * cols_max);
-            let mut a = take_scratch(rows_max * depth_max);
-            let mut b = take_scratch(cols_max * depth_max);
+            let mut a = if use_fused_cached { Vec::new() } else { take_scratch(rows_max * depth_max) };
+            let mut b = if use_fused_cached { Vec::new() } else { take_scratch(cols_max * depth_max) };
             loop {
                 let task = next.fetch_add(1, Relaxed);
                 if task >= tasks {
@@ -1412,30 +1854,62 @@ impl GemmShape {
                 let part = &mut part[..rows * cols];
                 for k0 in (k_lo..k_hi).step_by(plan.k_chunk) {
                     let kc = plan.k_chunk.min(k_hi - k0);
-                    for d0 in (k0..k0 + kc).step_by(TILE_DEPTH) {
-                        let d = TILE_DEPTH.min(k0 + kc - d0);
-                        let (a, b) = (&mut a[..rows * d], &mut b[..cols * d]);
-                        if ta_n {
-                            for (t, a) in a.chunks_mut(rows).enumerate() {
-                                ra.decode_to(qi * len_a + i0 + (d0 + t) * self.lda, a);
-                            }
-                        } else {
-                            for (i, a) in a.chunks_mut(d).enumerate() {
-                                ra.decode_to(qi * len_a + d0 + (i0 + i) * self.lda, a);
-                            }
+                    if use_fused_cached {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            let a_off = if ta_n {
+                                qi * len_a + i0 + k0 * self.lda
+                            } else {
+                                qi * len_a + k0 + i0 * self.lda
+                            };
+                            let b_off = if tb_n {
+                                qi * len_b + k0 + j0 * self.ldb
+                            } else {
+                                qi * len_b + j0 + k0 * self.ldb
+                            };
+                            microgemm::gemm_cached_avx512f(
+                                self.ta,
+                                self.tb,
+                                rows,
+                                cols,
+                                kc,
+                                ra,
+                                a_off,
+                                self.lda,
+                                rb,
+                                b_off,
+                                self.ldb,
+                                part,
+                                rows,
+                                false,
+                            );
                         }
-                        if tb_n {
-                            for (j, b) in b.chunks_mut(d).enumerate() {
-                                rb.decode_to(qi * len_b + d0 + (j0 + j) * self.ldb, b);
+                    } else {
+                        for d0 in (k0..k0 + kc).step_by(TILE_DEPTH) {
+                            let d = TILE_DEPTH.min(k0 + kc - d0);
+                            let (a, b) = (&mut a[..rows * d], &mut b[..cols * d]);
+                            if ta_n {
+                                for (t, a) in a.chunks_mut(rows).enumerate() {
+                                    ra.decode_to(qi * len_a + i0 + (d0 + t) * self.lda, a);
+                                }
+                            } else {
+                                for (i, a) in a.chunks_mut(d).enumerate() {
+                                    ra.decode_to(qi * len_a + d0 + (i0 + i) * self.lda, a);
+                                }
                             }
-                        } else {
-                            for (t, b) in b.chunks_mut(cols).enumerate() {
-                                rb.decode_to(qi * len_b + j0 + (d0 + t) * self.ldb, b);
+                            if tb_n {
+                                for (j, b) in b.chunks_mut(d).enumerate() {
+                                    rb.decode_to(qi * len_b + d0 + (j0 + j) * self.ldb, b);
+                                }
+                            } else {
+                                for (t, b) in b.chunks_mut(cols).enumerate() {
+                                    rb.decode_to(qi * len_b + j0 + (d0 + t) * self.ldb, b);
+                                }
                             }
+                            let (lda, ldb) = (if ta_n { rows } else { d }, if tb_n { d } else { cols });
+                            let kernel = if d0 == k0 { int_gemm } else { int_gemm_acc };
+                            kernel(self.ta, self.tb, rows, cols, d, a, lda, b, ldb, part, rows);
                         }
-                        let (lda, ldb) = (if ta_n { rows } else { d }, if tb_n { d } else { cols });
-                        let kernel = if d0 == k0 { int_gemm } else { int_gemm_acc };
-                        kernel(self.ta, self.tb, rows, cols, d, a, lda, b, ldb, part, rows);
                     }
                     let overwrite = k0 == k_lo;
                     for j in 0..cols {
@@ -1450,8 +1924,10 @@ impl GemmShape {
                 }
             }
             release_buffer(part);
-            release_buffer(a);
-            release_buffer(b);
+            if !use_fused_cached {
+                release_buffer(a);
+                release_buffer(b);
+            }
         });
     }
 }

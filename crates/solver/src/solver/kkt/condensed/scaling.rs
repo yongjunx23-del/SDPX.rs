@@ -686,7 +686,11 @@ pub(super) fn scaling_jobs<'a, T: FloatT>(
                 unreachable!()
             };
             let inverse = !matches!(action, ScalingAction::Apply(false));
-            for ((y, x), w) in rows.chunks_mut(chunk).zip(xs.chunks(chunk)).zip(w.chunks(chunk)) {
+            for ((y, x), w) in rows
+                .chunks_mut(chunk)
+                .zip(xs.chunks(chunk))
+                .zip(w.chunks(chunk))
+            {
                 let len = y.len();
                 let job = move || orthant_rows(y, x, w, inverse);
                 jobs.push((0.0, len, Box::new(job) as Box<dyn FnOnce() + Send + 'a>));

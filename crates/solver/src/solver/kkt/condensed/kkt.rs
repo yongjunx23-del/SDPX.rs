@@ -256,9 +256,10 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         // of its right-hand side, about tenfold over the refinement tolerance
         // in 69 of 372 iterations); its residual and corrections cost about
         // 0.08 s of a 1.95 s iteration.
-        let unrefined = self.unrefined.take().filter(|_| {
-            T::IS_MPFR && self.fused_sampled() && settings.iterative_refinement_enable
-        });
+        let unrefined = self
+            .unrefined
+            .take()
+            .filter(|_| T::IS_MPFR && self.fused_sampled() && settings.iterative_refinement_enable);
         self.counters.batches += 1;
         self.counters.rhs_applied += cols as u64;
         let reduced_width = n + self.retained_rows.len();
@@ -400,10 +401,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     /// single process) when the accepted z is that recovery's: refinement
     /// made no correction since `corrections`.
     fn keep_preimage(&mut self, column: usize, corrections: u64) {
-        if !T::IS_MPFR
-            || !self.fused_sampled()
-            || self.counters.outer_refinements != corrections
-        {
+        if !T::IS_MPFR || !self.fused_sampled() || self.counters.outer_refinements != corrections {
             return;
         }
         let m = self.A.m;

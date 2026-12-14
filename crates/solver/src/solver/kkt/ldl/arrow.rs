@@ -638,8 +638,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 classes[class].leaves.push(l);
             }
         }
-        let cone_panels = (local_cones && !T::IS_MPFR)
-            .then(|| local_cones::ConePanels::new(&classes, &leaves));
+        let cone_panels =
+            (local_cones && !T::IS_MPFR).then(|| local_cones::ConePanels::new(&classes, &leaves));
         let mut solver = Self {
             colptr: k.colptr.clone(),
             rowval: k.rowval.clone(),

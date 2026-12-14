@@ -119,7 +119,9 @@ fn step_bounds<T: FloatT>(
         .map(|(((dz, ds), z), s)| scan(dz, ds, z, s))
         .collect::<Vec<_>>()
         .into_iter()
-        .fold((αmax, αmax), |(az, as_), (bz, bs)| (T::min(az, bz), T::min(as_, bs)))
+        .fold((αmax, αmax), |(az, as_), (bz, bs)| {
+            (T::min(az, bz), T::min(as_, bs))
+        })
 }
 
 impl<T> Cone<T> for NonnegativeCone<T>

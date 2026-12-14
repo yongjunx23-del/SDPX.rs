@@ -932,9 +932,219 @@ unsafe fn par_row_gemm(
         ldc: usize,
         c_off_r0: usize,
     ) {
-        skinny_tile::<true>(
-            transa, rb, nrhs, k, alpha, a, lda, b_base, ldb, b_off, beta, c_base, ldc, c_off_r0,
-        );
+        use std::arch::x86_64::*;
+        #[inline(always)]
+        unsafe fn hsum256(v: __m256d) -> f64 {
+            let hi = _mm256_extractf128_pd(v, 1);
+            let lo = _mm256_castpd256_pd128(v);
+            let s = _mm_add_pd(lo, hi);
+            let shuf = _mm_unpackhi_pd(s, s);
+            _mm_cvtsd_f64(_mm_add_sd(s, shuf))
+        }
+
+        if transa == b'T' {
+            let mut c0 = 0;
+            while c0 + 4 <= nrhs {
+                let b0 = b_base.add(c0 * ldb + b_off);
+                let b1 = b_base.add((c0 + 1) * ldb + b_off);
+                let b2 = b_base.add((c0 + 2) * ldb + b_off);
+                let b3 = b_base.add((c0 + 3) * ldb + b_off);
+                for r in 0..rb {
+                    let ap = a.as_ptr().add(r * lda);
+                    let mut v0 = _mm256_setzero_pd();
+                    let mut v1 = _mm256_setzero_pd();
+                    let mut v2 = _mm256_setzero_pd();
+                    let mut v3 = _mm256_setzero_pd();
+                    let mut p = 0;
+                    while p + 4 <= k {
+                        let av = _mm256_loadu_pd(ap.add(p));
+                        v0 = _mm256_fmadd_pd(av, _mm256_loadu_pd(b0.add(p)), v0);
+                        v1 = _mm256_fmadd_pd(av, _mm256_loadu_pd(b1.add(p)), v1);
+                        v2 = _mm256_fmadd_pd(av, _mm256_loadu_pd(b2.add(p)), v2);
+                        v3 = _mm256_fmadd_pd(av, _mm256_loadu_pd(b3.add(p)), v3);
+                        p += 4;
+                    }
+                    let mut s0 = hsum256(v0);
+                    let mut s1 = hsum256(v1);
+                    let mut s2 = hsum256(v2);
+                    let mut s3 = hsum256(v3);
+                    while p < k {
+                        let av = *ap.add(p);
+                        s0 = av.mul_add(*b0.add(p), s0);
+                        s1 = av.mul_add(*b1.add(p), s1);
+                        s2 = av.mul_add(*b2.add(p), s2);
+                        s3 = av.mul_add(*b3.add(p), s3);
+                        p += 1;
+                    }
+                    for (j, sum) in [(0, s0), (1, s1), (2, s2), (3, s3)] {
+                        let dst = c_base.add((c0 + j) * ldc + c_off_r0 + r);
+                        *dst = if beta == 0.0 {
+                            alpha * sum
+                        } else {
+                            alpha.mul_add(sum, beta * *dst)
+                        };
+                    }
+                }
+                c0 += 4;
+            }
+            while c0 + 2 <= nrhs {
+                let b0 = b_base.add(c0 * ldb + b_off);
+                let b1 = b_base.add((c0 + 1) * ldb + b_off);
+                for r in 0..rb {
+                    let ap = a.as_ptr().add(r * lda);
+                    let mut v0 = _mm256_setzero_pd();
+                    let mut v1 = _mm256_setzero_pd();
+                    let mut p = 0;
+                    while p + 4 <= k {
+                        let av = _mm256_loadu_pd(ap.add(p));
+                        v0 = _mm256_fmadd_pd(av, _mm256_loadu_pd(b0.add(p)), v0);
+                        v1 = _mm256_fmadd_pd(av, _mm256_loadu_pd(b1.add(p)), v1);
+                        p += 4;
+                    }
+                    let mut s0 = hsum256(v0);
+                    let mut s1 = hsum256(v1);
+                    while p < k {
+                        let av = *ap.add(p);
+                        s0 = av.mul_add(*b0.add(p), s0);
+                        s1 = av.mul_add(*b1.add(p), s1);
+                        p += 1;
+                    }
+                    for (j, sum) in [(0, s0), (1, s1)] {
+                        let dst = c_base.add((c0 + j) * ldc + c_off_r0 + r);
+                        *dst = if beta == 0.0 {
+                            alpha * sum
+                        } else {
+                            alpha.mul_add(sum, beta * *dst)
+                        };
+                    }
+                }
+                c0 += 2;
+            }
+            if c0 < nrhs {
+                skinny_tile::<true>(
+                    transa,
+                    rb,
+                    nrhs - c0,
+                    k,
+                    alpha,
+                    a,
+                    lda,
+                    b_base.add(c0 * ldb),
+                    ldb,
+                    b_off,
+                    beta,
+                    c_base.add(c0 * ldc),
+                    ldc,
+                    c_off_r0,
+                );
+            }
+        } else {
+            let betav = _mm256_set1_pd(beta);
+            let mut c0 = 0;
+            while c0 + 4 <= nrhs {
+                let mut r = 0;
+                while r + 8 <= rb {
+                    let d0 = c_base.add(c0 * ldc + c_off_r0 + r);
+                    let d1 = c_base.add((c0 + 1) * ldc + c_off_r0 + r);
+                    let d2 = c_base.add((c0 + 2) * ldc + c_off_r0 + r);
+                    let d3 = c_base.add((c0 + 3) * ldc + c_off_r0 + r);
+                    let (mut c00, mut c10, mut c01, mut c11, mut c02, mut c12, mut c03, mut c13) =
+                        if beta == 0.0 {
+                            let z = _mm256_setzero_pd();
+                            (z, z, z, z, z, z, z, z)
+                        } else if beta == 1.0 {
+                            (
+                                _mm256_loadu_pd(d0),
+                                _mm256_loadu_pd(d0.add(4)),
+                                _mm256_loadu_pd(d1),
+                                _mm256_loadu_pd(d1.add(4)),
+                                _mm256_loadu_pd(d2),
+                                _mm256_loadu_pd(d2.add(4)),
+                                _mm256_loadu_pd(d3),
+                                _mm256_loadu_pd(d3.add(4)),
+                            )
+                        } else {
+                            (
+                                _mm256_mul_pd(_mm256_loadu_pd(d0), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d0.add(4)), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d1), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d1.add(4)), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d2), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d2.add(4)), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d3), betav),
+                                _mm256_mul_pd(_mm256_loadu_pd(d3.add(4)), betav),
+                            )
+                        };
+                    let b0 = b_base.add(c0 * ldb + b_off);
+                    let b1 = b_base.add((c0 + 1) * ldb + b_off);
+                    let b2 = b_base.add((c0 + 2) * ldb + b_off);
+                    let b3 = b_base.add((c0 + 3) * ldb + b_off);
+                    for p in 0..k {
+                        let ap = a.as_ptr().add(p * lda + r);
+                        let a0 = _mm256_loadu_pd(ap);
+                        let a1 = _mm256_loadu_pd(ap.add(4));
+                        let s0 = _mm256_set1_pd(alpha * *b0.add(p));
+                        let s1 = _mm256_set1_pd(alpha * *b1.add(p));
+                        let s2 = _mm256_set1_pd(alpha * *b2.add(p));
+                        let s3 = _mm256_set1_pd(alpha * *b3.add(p));
+                        c00 = _mm256_fmadd_pd(a0, s0, c00);
+                        c10 = _mm256_fmadd_pd(a1, s0, c10);
+                        c01 = _mm256_fmadd_pd(a0, s1, c01);
+                        c11 = _mm256_fmadd_pd(a1, s1, c11);
+                        c02 = _mm256_fmadd_pd(a0, s2, c02);
+                        c12 = _mm256_fmadd_pd(a1, s2, c12);
+                        c03 = _mm256_fmadd_pd(a0, s3, c03);
+                        c13 = _mm256_fmadd_pd(a1, s3, c13);
+                    }
+                    _mm256_storeu_pd(d0, c00);
+                    _mm256_storeu_pd(d0.add(4), c10);
+                    _mm256_storeu_pd(d1, c01);
+                    _mm256_storeu_pd(d1.add(4), c11);
+                    _mm256_storeu_pd(d2, c02);
+                    _mm256_storeu_pd(d2.add(4), c12);
+                    _mm256_storeu_pd(d3, c03);
+                    _mm256_storeu_pd(d3.add(4), c13);
+                    r += 8;
+                }
+                if r < rb {
+                    skinny_tile::<true>(
+                        transa,
+                        rb - r,
+                        4,
+                        k,
+                        alpha,
+                        &a[r..],
+                        lda,
+                        b_base.add(c0 * ldb),
+                        ldb,
+                        b_off,
+                        beta,
+                        c_base.add(c0 * ldc),
+                        ldc,
+                        c_off_r0 + r,
+                    );
+                }
+                c0 += 4;
+            }
+            if c0 < nrhs {
+                skinny_tile::<true>(
+                    transa,
+                    rb,
+                    nrhs - c0,
+                    k,
+                    alpha,
+                    a,
+                    lda,
+                    b_base.add(c0 * ldb),
+                    ldb,
+                    b_off,
+                    beta,
+                    c_base.add(c0 * ldc),
+                    ldc,
+                    c_off_r0,
+                );
+            }
+        }
     }
 
     if nrhs <= 8 {

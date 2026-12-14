@@ -3,6 +3,7 @@
 pub(crate) mod cones;
 pub(crate) mod core;
 pub mod default;
+pub mod first_order;
 #[cfg(not(test))]
 mod frontend;
 pub(crate) mod kkt;
@@ -19,4 +20,5 @@ pub use crate::solver::frontend::PrecompiledSolver;
 pub use crate::solver::kkt::LinearSolverInfo;
 
 pub use crate::solver::default::*;
+pub use crate::solver::first_order::*;
 pub use crate::solver::sampled::*;

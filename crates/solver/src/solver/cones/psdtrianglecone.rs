@@ -790,11 +790,7 @@ where
             // Callers use min(αz, αs): binary64 caps the second component at
             // the first. (The MPFR certificate depends on the cap.)
             let αz = self.step_component(dz, false, αmax);
-            let cap = if !T::IS_MPFR {
-                αz
-            } else {
-                αmax
-            };
+            let cap = if !T::IS_MPFR { αz } else { αmax };
             let αs = self.step_component(ds, true, cap);
             (αz, αs)
         }
@@ -2065,40 +2061,319 @@ where
 /// most 1e-10 relative, as on the a priori path. `buf` is its scratch.
 fn eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
     let n = delta.nrows();
-    let amax = αmax.to_f64()?;
+    // Rescale `delta` by its max-abs entry in working precision before `f64`
+    // conversion so high-precision iterates with exponents outside `[1e-150, 1e150]`
+    // still use the fast `f64` path instead of bailing out to full MPFR `xsyev`.
+    let mut max_abs = T::zero();
+    for &src in delta.data() {
+        if !src.is_finite() {
+            return None;
+        }
+        let ab = src.abs();
+        if ab > max_abs {
+            max_abs = ab;
+        }
+    }
+    if max_abs == T::zero() {
+        return Some(T::zero());
+    }
+    let inv_scale = max_abs.recip();
+    let use_recip = inv_scale.is_finite() && !inv_scale.is_zero();
     let mut a = Vec::with_capacity(n * n);
     let mut sumsq = 0f64;
-    for src in delta.data() {
-        let v = src.to_f64()?;
-        if !v.is_finite() || v.abs() > 1e150 {
+    for &src in delta.data() {
+        let scaled = if use_recip {
+            src * inv_scale
+        } else {
+            src / max_abs
+        };
+        let v = scaled.to_f64()?;
+        if !v.is_finite() {
             return None;
         }
         sumsq += v * v;
         a.push(v);
     }
-    let gamma = min_eigenvalue_f64(&mut a, n)?;
-    let bound = 2.0 * ((n + 1) as f64).powi(2) * f64::EPSILON * sumsq.sqrt();
-    let floor = if amax > 0.0 && amax.is_finite() {
-        1.0 / amax
+    let gamma_s = min_eigenvalue_f64(&mut a, n)?;
+    let bound_s = 2.0 * ((n + 1) as f64).powi(2) * f64::EPSILON * sumsq.sqrt();
+    let floor_s = if αmax > T::zero() && αmax.is_finite() {
+        let denom = αmax * max_abs;
+        if denom > T::zero() && denom.is_finite() {
+            denom.recip().to_f64().unwrap_or(0.0)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
-    if bound <= 1e-10 * gamma.abs().max(floor) {
-        return T::from_f64(gamma);
+    let gamma = T::from_f64(gamma_s)? * max_abs;
+    if bound_s <= 1e-10 * gamma_s.abs().max(floor_s) {
+        return Some(gamma);
     }
     let __ts = std::time::Instant::now();
-    let αc = if gamma < 0.0 && -1.0 / gamma < amax {
-        T::from_f64(-(1.0 - 1e-10) / gamma)?
+    let one_m_tol = T::from_f64(1.0 - 1e-10)?;
+    let one_p_tol = T::from_f64(1.0 + 1e-10)?;
+    let binds = gamma < T::zero() && (-one_m_tol / gamma) < αmax;
+    let αc = if binds { -one_m_tol / gamma } else { αmax };
+    let certified = if admits(delta, αc, buf) {
+        if binds {
+            // Two-sided check: also ensure `gamma` is not spuriously too negative
+            // from `f64` roundoff (which would shrink the step length).
+            let α_hi = (-one_p_tol / gamma).min(αmax);
+            !admits(delta, α_hi, buf)
+        } else {
+            true
+        }
     } else {
-        αmax
+        false
     };
-    let certified = admits(delta, αc, buf);
     crate::receipt::phase("cone_eigmin_certify", __ts.elapsed());
     if certified {
-        T::from_f64(gamma)
-    } else {
-        None
+        return Some(gamma);
     }
+    // When `f64` loses `lambda_min` to much larger positive eigenvalues (common
+    // in high-precision bootstrap SDPs), deflate eigenvalues > 2^-20 ||A||_F via
+    // Ostrowski congruence `W = V^T A V` + Schur complement (RNS-BLAS Level-3)
+    // and certify the refined bound on the original `delta` with `admits`.
+    if n >= 24 {
+        if let Some(refined) = refine_min_eig_deflate(delta, αmax, buf) {
+            return Some(refined);
+        }
+    }
+    None
+}
+
+/// Multiprecision spectral deflation for `lambda_min(delta)` when large positive
+/// eigenvalues obscure the smallest eigenvalue in `f64`.
+fn refine_min_eig_deflate<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
+    const DEFLATE_RATIO: f64 = 1.0 / ((1u64 << 20) as f64); // 2^-20
+    const MAX_LEVELS: usize = 6;
+    let mut cur_n = delta.nrows();
+    let mut cur: Vec<T> = delta.data().to_vec();
+    let one_m_tol = T::from_f64(1.0 - 1e-10)?;
+
+    for _ in 0..MAX_LEVELS {
+        let mut max_abs = T::zero();
+        for &src in &cur {
+            if !src.is_finite() {
+                return None;
+            }
+            let ab = src.abs();
+            if ab > max_abs {
+                max_abs = ab;
+            }
+        }
+        if max_abs == T::zero() {
+            return Some(T::zero());
+        }
+        let inv_scale = max_abs.recip();
+        let use_recip = inv_scale.is_finite() && !inv_scale.is_zero();
+        let mut af = vec![0.0f64; cur_n * cur_n];
+        let mut sumsq = 0.0f64;
+        for j in 0..cur_n {
+            for i in 0..cur_n {
+                let s1 = cur[i + j * cur_n];
+                let s2 = cur[j + i * cur_n];
+                let sym = (s1 + s2) * T::from_f64(0.5)?;
+                let sc = if use_recip {
+                    sym * inv_scale
+                } else {
+                    sym / max_abs
+                };
+                let v = sc.to_f64()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                af[i + j * cur_n] = v;
+                sumsq += v * v;
+            }
+        }
+        let frob = sumsq.sqrt();
+        let mut w_f64 = vec![0.0f64; cur_n];
+        let mut z_f64 = vec![0.0f64; cur_n * cur_n];
+        let mut isuppz = vec![0i32; 2 * cur_n];
+        let mut m_found = 0i32;
+        let mut work_q = [0.0f64; 1];
+        let mut iwork_q = [0i32; 1];
+        let mut info = 0i32;
+        f64::xsyevr(
+            b'V',
+            b'A',
+            b'U',
+            cur_n as i32,
+            &mut af,
+            cur_n as i32,
+            0.0,
+            0.0,
+            0,
+            0,
+            0.0,
+            &mut m_found,
+            &mut w_f64,
+            &mut z_f64,
+            cur_n as i32,
+            &mut isuppz,
+            &mut work_q,
+            -1,
+            &mut iwork_q,
+            -1,
+            &mut info,
+        );
+        if info != 0 {
+            return None;
+        }
+        let lwork = (work_q[0] as i32).max(1);
+        let liwork = iwork_q[0].max(1);
+        let mut work = vec![0.0f64; lwork as usize];
+        let mut iwork = vec![0i32; liwork as usize];
+        f64::xsyevr(
+            b'V',
+            b'A',
+            b'U',
+            cur_n as i32,
+            &mut af,
+            cur_n as i32,
+            0.0,
+            0.0,
+            0,
+            0,
+            0.0,
+            &mut m_found,
+            &mut w_f64,
+            &mut z_f64,
+            cur_n as i32,
+            &mut isuppz,
+            &mut work,
+            lwork,
+            &mut iwork,
+            liwork,
+            &mut info,
+        );
+        if info != 0 || m_found as usize != cur_n {
+            return None;
+        }
+        let gamma_s = w_f64[0];
+        let bound_s = 2.0 * ((cur_n + 1) as f64).powi(2) * f64::EPSILON * frob;
+        let floor_s = if αmax > T::zero() && αmax.is_finite() {
+            let denom = αmax * max_abs;
+            if denom > T::zero() && denom.is_finite() {
+                denom.recip().to_f64().unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if bound_s <= 1e-10 * gamma_s.abs().max(floor_s) {
+            let gamma = T::from_f64(gamma_s)? * max_abs;
+            let αc = if gamma < T::zero() {
+                let cand = -one_m_tol / gamma;
+                if cand < αmax {
+                    cand
+                } else {
+                    αmax
+                }
+            } else {
+                αmax
+            };
+            if admits(delta, αc, buf) {
+                return Some(gamma);
+            }
+            return None;
+        }
+        let thresh = DEFLATE_RATIO * frob;
+        let big_idx: Vec<usize> = (0..cur_n).filter(|&i| w_f64[i] > thresh).collect();
+        let small_idx: Vec<usize> = (0..cur_n).filter(|&i| w_f64[i] <= thresh).collect();
+        if big_idx.is_empty() || small_idx.is_empty() {
+            return None;
+        }
+        let (nb, ns) = (big_idx.len(), small_idx.len());
+        // Lift f64 eigenvectors into working precision: V = [V_big, V_small]
+        let mut vm = vec![T::zero(); cur_n * cur_n];
+        for (col_new, &col_old) in big_idx.iter().chain(small_idx.iter()).enumerate() {
+            for r in 0..cur_n {
+                vm[r + col_new * cur_n] = T::from_f64(z_f64[r + col_old * cur_n])?;
+            }
+        }
+        let mut av = vec![T::zero(); cur_n * cur_n];
+        T::xgemm(
+            b'N',
+            b'N',
+            cur_n as i32,
+            cur_n as i32,
+            cur_n as i32,
+            T::one(),
+            &cur,
+            cur_n as i32,
+            &vm,
+            cur_n as i32,
+            T::zero(),
+            &mut av,
+            cur_n as i32,
+        );
+        let mut w = vec![T::zero(); cur_n * cur_n];
+        T::xgemm(
+            b'T',
+            b'N',
+            cur_n as i32,
+            cur_n as i32,
+            cur_n as i32,
+            T::one(),
+            &vm,
+            cur_n as i32,
+            &av,
+            cur_n as i32,
+            T::zero(),
+            &mut w,
+            cur_n as i32,
+        );
+        let half = T::from_f64(0.5)?;
+        let mut w_bb = vec![T::zero(); nb * nb];
+        for j in 0..nb {
+            for i in j..nb {
+                let v = (w[i + j * cur_n] + w[j + i * cur_n]) * half;
+                w_bb[i + j * nb] = v;
+                w_bb[j + i * nb] = v;
+            }
+        }
+        let mut chol_info = 0i32;
+        T::xpotrf(b'L', nb as i32, &mut w_bb, nb as i32, &mut chol_info);
+        if chol_info != 0 {
+            return None;
+        }
+        let mut w_bs = vec![T::zero(); nb * ns];
+        for j in 0..ns {
+            for i in 0..nb {
+                w_bs[i + j * nb] = (w[i + (nb + j) * cur_n] + w[(nb + j) + i * cur_n]) * half;
+            }
+        }
+        T::xtrsm_lower(nb, &w_bb, &mut w_bs, false);
+        let mut schur = vec![T::zero(); ns * ns];
+        for j in 0..ns {
+            for i in 0..ns {
+                schur[i + j * ns] =
+                    (w[(nb + i) + (nb + j) * cur_n] + w[(nb + j) + (nb + i) * cur_n]) * half;
+            }
+        }
+        T::xgemm(
+            b'T',
+            b'N',
+            ns as i32,
+            ns as i32,
+            nb as i32,
+            -T::one(),
+            &w_bs,
+            nb as i32,
+            &w_bs,
+            nb as i32,
+            T::one(),
+            &mut schur,
+            ns as i32,
+        );
+        cur = schur;
+        cur_n = ns;
+    }
+    None
 }
 
 /// Smallest eigenvalue of a symmetric matrix (`a` column-major, both
@@ -2419,5 +2694,81 @@ mod f64_eigmin_tests {
     #[test]
     fn f64_min_eigenvalue_matches_mpfr() {
         check::<MpFloat<8>>();
+    }
+
+    #[test]
+    fn eigval_min_f64_extreme_scale_and_deflation() {
+        use num_traits::{FromPrimitive, One, ToPrimitive, Zero};
+        use sdpx_arithmetic::{Bits256, Scalar};
+        // 1. Extreme scale (1e200 and 1e-200) must still resolve via rescaled f64 fast path.
+        let n_small = 12usize;
+        for pow2 in [700i64, -700i64] {
+            let mut m = Matrix::<Bits256>::zeros((n_small, n_small));
+            for i in 0..n_small {
+                let ev = if i == 0 { -2.5 } else { (i + 1) as f64 };
+                m[(i, i)] = Bits256::from_f64(ev).unwrap().scale_pow2(pow2);
+            }
+            let mut buf = Vec::new();
+            let got = eigval_min_f64(&m, Bits256::from_f64(1e300).unwrap(), &mut buf)
+                .expect("rescaled f64 fast path should resolve extreme exponents");
+            let expected = Bits256::from_f64(-2.5).unwrap().scale_pow2(pow2);
+            let rel = ((got - expected) / expected).abs().to_f64().unwrap();
+            assert!(rel < 1e-10, "pow2={pow2} rel={rel:e}");
+        }
+
+        // 2. Ill-conditioned matrix (n=40): large positive eigenvalues ~ 1e25 alongside
+        //    smallest eigenvalue -0.37, rotated by an orthogonal matrix so f64 loses -0.37.
+        let n = 40usize;
+        let mut h = vec![Bits256::zero(); n * n];
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut rng = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5
+        };
+        // Build orthogonal Q via Householder reflections on a dense random vector
+        let mut q = vec![Bits256::zero(); n * n];
+        for i in 0..n {
+            q[i + i * n] = Bits256::one();
+        }
+        for _ in 0..4 {
+            let v: Vec<Bits256> = (0..n).map(|_| Bits256::from_f64(rng()).unwrap()).collect();
+            let norm2 = Bits256::dot_slices(&v, &v);
+            let two_inv = (Bits256::one() + Bits256::one()) / norm2;
+            for j in 0..n {
+                let dot = Bits256::dot_slices(&v, &q[j * n..(j + 1) * n]) * two_inv;
+                for i in 0..n {
+                    q[i + j * n] -= dot * v[i];
+                }
+            }
+        }
+        let mut eigs = vec![Bits256::zero(); n];
+        eigs[0] = Bits256::from_f64(-0.37).unwrap();
+        for i in 1..20 {
+            eigs[i] = Bits256::from_f64(1.0 + i as f64).unwrap();
+        }
+        for i in 20..n {
+            eigs[i] = Bits256::from_f64(1.0 + (i - 20) as f64)
+                .unwrap()
+                .scale_pow2(83); // ~1e25
+        }
+        // A = Q * diag(eigs) * Q^T
+        for j in 0..n {
+            for i in 0..=j {
+                let mut acc = Bits256::zero();
+                for k in 0..n {
+                    acc += q[i + k * n] * eigs[k] * q[j + k * n];
+                }
+                h[i + j * n] = acc;
+                h[j + i * n] = acc;
+            }
+        }
+        let m = Matrix::new((n, n), h);
+        let mut buf = Vec::new();
+        let got = eigval_min_f64(&m, Bits256::from_f64(10.0).unwrap(), &mut buf)
+            .expect("deflation should resolve -0.37 despite 1e25 eigenvalues");
+        let rel = ((got - eigs[0]) / eigs[0]).abs().to_f64().unwrap();
+        assert!(rel < 1e-10, "deflated lambda_min rel={rel:e}");
     }
 }

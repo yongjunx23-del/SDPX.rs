@@ -91,24 +91,37 @@ fn clustered<T: FloatT>(lo: T, hi: T) -> bool {
     (hi - lo) * (8.0).as_T() <= hi + lo
 }
 
-/// Taylor weights 1/(r+j), 1/((r+j)(r+j−1)), 1/((r+j)(r+j−1)(r+j−2)) of
-/// the divided differences of order r (`taylor`).
+/// Taylor weights 1/q, 1/(q(q−1)), 1/(q(q−1)(q−2)) for q = r + j (`taylor`),
+/// cached once per scalar type `T` across all oracles.
 #[derive(Clone)]
-struct Weights<T>(Vec<Vec<[T; 3]>>);
+struct Weights<T>(std::sync::Arc<Vec<[T; 3]>>);
 
 impl<T: FloatT> Weights<T> {
     fn new() -> Self {
-        // |v| ≤ 1/8: about three bits a term
-        let len = T::precision_bits() as usize / 2 + 64;
-        Self(
-            (0..5)
-                .map(|r| (0..len).map(|j| Self::at(r, j)).collect())
-                .collect(),
-        )
+        use std::any::{Any, TypeId};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        static CACHE: OnceLock<Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>> =
+            OnceLock::new();
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = TypeId::of::<T>();
+        if let Some(entry) = map.lock().unwrap().get(&key) {
+            if let Some(table) = entry.downcast_ref::<Arc<Vec<[T; 3]>>>() {
+                return Self(Arc::clone(table));
+            }
+        }
+        // |v| ≤ 1/8: about three bits a term; q = r + j with r <= 4.
+        let len = T::precision_bits() as usize / 2 + 68;
+        let table = Arc::new((0..len).map(Self::at_q).collect::<Vec<[T; 3]>>());
+        map.lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(Arc::clone(&table)));
+        Self(table)
     }
 
-    fn at(r: usize, j: usize) -> [T; 3] {
-        let q = r + j;
+    fn at_q(q: usize) -> [T; 3] {
         let w0 = if q > 0 {
             T::one() / q.as_T()
         } else {
@@ -127,8 +140,10 @@ impl<T: FloatT> Weights<T> {
         [w0, w1, w2]
     }
 
+    #[inline(always)]
     fn get(&self, r: usize, j: usize) -> [T; 3] {
-        self.0[r].get(j).copied().unwrap_or_else(|| Self::at(r, j))
+        let q = r + j;
+        self.0.get(q).copied().unwrap_or_else(|| Self::at_q(q))
     }
 }
 
@@ -144,17 +159,27 @@ fn taylor<T: FloatT>(x: &[T], want: usize, w: &Weights<T>) -> [T; 3] {
     debug_assert!(r >= 1 && (want < 2 || r >= 2) && (want < 3 || r >= 3));
     let (lo, hi) = (x[0], x[r]);
     let two = T::one() + T::one();
-    let c = (lo + hi) / two;
+    let c = (lo + hi) * (0.5).as_T();
+    let inv_c = c.recip();
     let mut v = [T::zero(); 5];
     for (v, &x) in v.iter_mut().zip(x) {
-        *v = (x - c) / c;
+        *v = (x - c) * inv_c;
     }
     let vmax = (hi - lo) / (hi + lo);
     let mut e = [T::one(); 5];
     let mut sum = [T::zero(); 3];
-    // bound on |hⱼ(v)|: C(j+r, r)·vmaxʲ
-    let mut bound = T::one();
+    // bound on |hⱼ(v)|: C(j+r, r)·vmaxʲ. Track in f64 whenever eps is normal in
+    // f64 (up through Bits1024), avoiding an MPFR division every term.
     let eps = T::epsilon();
+    let eps_f64 = eps.to_f64().unwrap_or(0.0);
+    let use_f64_bound = eps_f64 > 1e-300;
+    let vmax_f64 = if use_f64_bound {
+        vmax.to_f64().unwrap_or(0.25) * (1.0 + 1e-12)
+    } else {
+        0.0
+    };
+    let mut bound_f64 = 1.0f64;
+    let mut bound = T::one();
     let mut j = 0usize;
     loop {
         if j > 0 {
@@ -162,7 +187,11 @@ fn taylor<T: FloatT>(x: &[T], want: usize, w: &Weights<T>) -> [T; 3] {
             for i in 1..=r {
                 e[i] = v[i] * e[i] + e[i - 1];
             }
-            bound *= vmax * (j + r).as_T() / j.as_T();
+            if use_f64_bound {
+                bound_f64 *= vmax_f64 * ((j + r) as f64 / j as f64) * (1.0 + 1e-12);
+            } else {
+                bound *= vmax * (j + r).as_T() / j.as_T();
+            }
         }
         let wj = w.get(r, j);
         for f in 0..want {
@@ -173,7 +202,13 @@ fn taylor<T: FloatT>(x: &[T], want: usize, w: &Weights<T>) -> [T; 3] {
                 sum[f] += t;
             }
         }
-        if bound * wj[0] <= eps * sum[0].abs() || j > 4096 {
+        let done = if use_f64_bound {
+            let sum0 = sum[0].abs().to_f64().unwrap_or(0.0);
+            sum0 > 0.0 && bound_f64 <= eps_f64 * sum0 * (r + j) as f64
+        } else {
+            bound * wj[0] <= eps * sum[0].abs()
+        };
+        if done || j > 4096 {
             break;
         }
         j += 1;
@@ -183,11 +218,118 @@ fn taylor<T: FloatT>(x: &[T], want: usize, w: &Weights<T>) -> [T; 3] {
         cr *= c;
     }
     let sgn = if r % 2 == 1 { -T::one() } else { T::one() };
+    let inv_cr = sgn / cr;
+    let s1 = sum[1] * c;
     [
-        sgn * sum[0] / cr,
-        sgn * sum[1] * c / cr,
-        -two * sgn * sum[2] * (c * c) / cr,
+        sum[0] * inv_cr,
+        s1 * inv_cr,
+        -two * sum[2] * (c * c) * inv_cr,
     ]
+}
+
+/// Fused Taylor evaluation of divided differences on `[x_lo..., k_val]` (order
+/// `r = x_lo.len()`, `want_hi` outputs) and `[x_lo...]` (order `r - 1`,
+/// `want_lo` outputs) when `clustered(lo, hi)` holds. Because `k_val` already
+/// appears in `x_lo`, both node sets share `[lo, hi]`, `c`, `vmax`, and the
+/// homogeneous polynomial recurrence `e[0..=r]` (`e[r - 1]` is `h_j(x_lo)` and
+/// `e[r]` is `h_j(x_lo, k_val)`), halving Taylor work in `ensure_k3` and `Oracle::new`.
+fn taylor_pair<T: FloatT>(
+    x_lo: &[T],
+    k_val: T,
+    lo: T,
+    hi: T,
+    want_hi: usize,
+    want_lo: usize,
+    w: &Weights<T>,
+) -> ([T; 3], [T; 3]) {
+    let r = x_lo.len();
+    debug_assert!(r >= 2 && r <= 4);
+    let two = T::one() + T::one();
+    let c = (lo + hi) * (0.5).as_T();
+    let inv_c = c.recip();
+    let mut v = [T::zero(); 5];
+    for i in 0..r {
+        v[i] = (x_lo[i] - c) * inv_c;
+    }
+    v[r] = (k_val - c) * inv_c;
+    let vmax = (hi - lo) / (hi + lo);
+    let mut e = [T::one(); 5];
+    let mut sum_hi = [T::zero(); 3];
+    let mut sum_lo = [T::zero(); 3];
+    let eps = T::epsilon();
+    let eps_f64 = eps.to_f64().unwrap_or(0.0);
+    let use_f64_bound = eps_f64 > 1e-300;
+    let vmax_f64 = if use_f64_bound {
+        vmax.to_f64().unwrap_or(0.25) * (1.0 + 1e-12)
+    } else {
+        0.0
+    };
+    let mut bound_f64 = 1.0f64;
+    let mut bound = T::one();
+    let mut j = 0usize;
+    loop {
+        if j > 0 {
+            e[0] *= v[0];
+            for i in 1..=r {
+                e[i] = v[i] * e[i] + e[i - 1];
+            }
+            if use_f64_bound {
+                bound_f64 *= vmax_f64 * ((j + r) as f64 / j as f64) * (1.0 + 1e-12);
+            } else {
+                bound *= vmax * (j + r).as_T() / j.as_T();
+            }
+        }
+        let wj_hi = w.get(r, j);
+        let wj_lo = w.get(r - 1, j);
+        if j % 2 == 1 {
+            for f in 0..want_hi {
+                sum_hi[f] -= e[r] * wj_hi[f];
+            }
+            for f in 0..want_lo {
+                sum_lo[f] -= e[r - 1] * wj_lo[f];
+            }
+        } else {
+            for f in 0..want_hi {
+                sum_hi[f] += e[r] * wj_hi[f];
+            }
+            for f in 0..want_lo {
+                sum_lo[f] += e[r - 1] * wj_lo[f];
+            }
+        }
+        let done = if use_f64_bound {
+            let s0 = sum_hi[0]
+                .abs()
+                .to_f64()
+                .unwrap_or(0.0)
+                .min(sum_lo[0].abs().to_f64().unwrap_or(0.0));
+            s0 > 0.0 && bound_f64 <= eps_f64 * s0 * (r - 1 + j) as f64
+        } else {
+            bound * wj_lo[0] <= eps * sum_hi[0].abs().min(sum_lo[0].abs())
+        };
+        if done || j > 4096 {
+            break;
+        }
+        j += 1;
+    }
+    let mut cr = T::one();
+    for _ in 0..r {
+        cr *= c;
+    }
+    let sgn_hi = if r % 2 == 1 { -T::one() } else { T::one() };
+    let inv_cr_hi = sgn_hi / cr;
+    let inv_cr_lo = -c * inv_cr_hi;
+    let c2 = c * c;
+    let out_hi = [
+        sum_hi[0] * inv_cr_hi,
+        sum_hi[1] * c * inv_cr_hi,
+        -two * sum_hi[2] * c2 * inv_cr_hi,
+    ];
+    let out_lo = [
+        sum_lo[0] * inv_cr_lo,
+        sum_lo[1] * c * inv_cr_lo,
+        -two * sum_lo[2] * c2 * inv_cr_lo,
+    ];
+    (out_hi, out_lo)
 }
 
 /// The nodes λ₀, …, λ_{k−1} and 1 (index k) of the border kernels, with
@@ -270,6 +412,73 @@ impl<T: FloatT> Nodes<T> {
             }
         }
         out
+    }
+
+    /// Fused evaluation of `divided(&[base..., k, k], want_hi)` and
+    /// `divided(&[base..., k], want_lo)` sharing the Taylor recurrence when
+    /// clustered and reusing `memo` when `1` lies at either endpoint.
+    fn divided_with_k(&self, base: &[usize], want_hi: usize, want_lo: usize) -> ([T; 3], [T; 3]) {
+        let k = self.lam.len();
+        let r = base.len() + 1;
+        let len = r + 1;
+        let mut id = [0usize; 5];
+        id[..base.len()].copy_from_slice(base);
+        id[base.len()] = k;
+        id[r] = k;
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && self.ell(id[j - 1]) > self.ell(id[j]) {
+                id.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut x = [T::zero(); 5];
+        for i in 0..len {
+            x[i] = self.ell(id[i]);
+        }
+        if clustered(x[0], x[r]) {
+            let mut x_lo = [T::zero(); 4];
+            for (i, &b) in base.iter().enumerate() {
+                x_lo[i] = self.ell(b);
+            }
+            x_lo[base.len()] = T::one();
+            return taylor_pair(&x_lo[..r], T::one(), x[0], x[r], want_hi, want_lo, &self.w);
+        }
+        let (x, id) = (&x[..len], &id[..len]);
+        let mut memo = [[None; 5]; 5];
+        let g0 = self.entry(x, id, (0, r), &mut memo);
+        let mut out_hi = [g0, T::zero(), T::zero()];
+        if want_hi > 1 {
+            let g1 = self.entry(x, id, (1, r), &mut memo);
+            out_hi[1] = -x[0] * g0 - g1;
+            if want_hi > 2 {
+                let g2 = self.entry(x, id, (2, r), &mut memo);
+                out_hi[2] = x[0] * out_hi[1] - x[1] * g1 - g2;
+            }
+        }
+        let out_lo = if id[0] == k {
+            let gl0 = self.entry(x, id, (1, r), &mut memo);
+            let mut o = [gl0, T::zero(), T::zero()];
+            if want_lo > 1 {
+                let gl1 = self.entry(x, id, (2, r), &mut memo);
+                o[1] = -x[1] * gl0 - gl1;
+            }
+            o
+        } else if id[r] == k {
+            let gl0 = self.entry(x, id, (0, r - 1), &mut memo);
+            let mut o = [gl0, T::zero(), T::zero()];
+            if want_lo > 1 {
+                let gl1 = self.entry(x, id, (1, r - 1), &mut memo);
+                o[1] = -x[0] * gl0 - gl1;
+            }
+            o
+        } else {
+            let mut lo_ids = [0usize; 4];
+            lo_ids[..base.len()].copy_from_slice(base);
+            lo_ids[base.len()] = k;
+            self.divided(&lo_ids[..r], want_lo)
+        };
+        (out_hi, out_lo)
     }
 
     /// g[xᵢ..xⱼ] at the sorted nodes x (indices `id`): the Taylor series
@@ -804,8 +1013,7 @@ impl<T: FloatT> Oracle<T> {
                 let lam = &vv.lam;
                 for j in 0..k {
                     for i in 0..=j {
-                        let [a4, c4, _] = nodes.divided(&[i, j, k, k], 2);
-                        let g3 = nodes.divided(&[i, j, k], 1)[0];
+                        let ([a4, c4, _], [g3, _, _]) = nodes.divided_with_k(&[i, j], 2, 1);
                         for (ij, lj) in [(i + j * k, lam[j]), (j + i * k, lam[i])] {
                             rows.at[ij] = a4;
                             rows.ct[ij] = c4;
@@ -846,8 +1054,7 @@ impl<T: FloatT> Oracle<T> {
         let nodes = &self.nodes;
         pieces::<T>(&mut x, 5 * k, 1024 * ids.len(), |piece, out| {
             for (o, t) in out.chunks_exact_mut(5).zip(&ids[piece * k..]) {
-                let [g5, p5, c5] = nodes.divided(&[t[0], t[1], t[2], k, k], 3);
-                let [g4, p4, _] = nodes.divided(&[t[0], t[1], t[2], k], 2);
+                let ([g5, p5, c5], [g4, p4, _]) = nodes.divided_with_k(&t[..], 3, 2);
                 o.copy_from_slice(&[-c5, p5, g5, -g4, -p4]);
             }
         });
@@ -975,7 +1182,7 @@ impl<T: FloatT> Oracle<T> {
             }
             let d = cx - lam[y] * ax;
             for zz in 0..k {
-                let kv = &self.k3[5 * (x + k * (y + k * zz))..][..5];
+                let kv = &self.k3[5 * (zz + k * (x + k * y))..][..5];
                 // ½⟨Ω, D²N⟩
                 let (ua, uc) = (kv[0] * ax + kv[1] * cx, kv[1] * ax + kv[2] * cx);
                 let (oy, ox) = (om[y + zz * k], om[zz + x * k]);
@@ -1082,24 +1289,27 @@ impl<T: FloatT> Oracle<T> {
         );
         let two = T::one() + T::one();
         let inv_sqrt2 = T::FRAC_1_SQRT_2();
-        let add_svec = |column: &mut [T], part_offset: usize, r: usize, c: usize, val: T| {
+        let add_svec_lower = |column: &mut [T], part_offset: usize, r: usize, c: usize, val: T| {
             let (i, j) = if r <= c { (r, c) } else { (c, r) };
-            column[part_offset + tri(i, j)] += if i == j { val } else { val * inv_sqrt2 };
+            let row = part_offset + tri(i, j);
+            if row >= col {
+                column[row] += if i == j { val } else { val * inv_sqrt2 };
+            }
         };
         if col < mk {
             let (b, l) = (col % m, col / m);
             let f = two * nt[l];
-            for i in 0..m {
+            for i in b..m {
                 column[i + l * m] += f * wuu[i + b * m];
             }
             for qq in 0..k {
                 let xw = wb[b + qq * m];
                 let x4 = wuv[b + qq * m];
                 let (lq, ql) = (l + qq * k, qq + l * k);
-                add_svec(column, mk, l, qq, ct[lq] * xw + two * ea[lq] * x4);
-                add_svec(column, mk, qq, l, ct[ql] * xw);
-                add_svec(column, mk + tk, l, qq, at[lq] * xw + two * ec[lq] * x4);
-                add_svec(column, mk + tk, qq, l, at[ql] * xw);
+                add_svec_lower(column, mk, l, qq, ct[lq] * xw + two * ea[lq] * x4);
+                add_svec_lower(column, mk, qq, l, ct[ql] * xw);
+                add_svec_lower(column, mk + tk, l, qq, at[lq] * xw + two * ec[lq] * x4);
+                add_svec_lower(column, mk + tk, qq, l, at[ql] * xw);
             }
         } else {
             let e = col - mk;
@@ -1113,22 +1323,38 @@ impl<T: FloatT> Oracle<T> {
                 &pair_buf[..2]
             };
             for &(x, y) in pairs {
-                let (ax, cx) = if is_a { (u, T::zero()) } else { (T::zero(), u) };
-                let d = cx - lam[y] * ax;
-                for zz in 0..k {
-                    let kv = &self.k3[5 * (x + k * (y + k * zz))..][..5];
-                    let (ua, uc) = (kv[0] * ax + kv[1] * cx, kv[1] * ax + kv[2] * cx);
-                    let (oy, ox) = (om[y + zz * k], om[zz + x * k]);
-                    add_svec(column, mk, x, zz, ua * oy);
-                    add_svec(column, mk + tk, x, zz, uc * oy);
-                    add_svec(column, mk, zz, y, ua * ox);
-                    add_svec(column, mk + tk, zz, y, uc * ox);
-                    let f = two * z[zz + y * k] * d;
-                    add_svec(column, mk + tk, zz, x, kv[3] * f);
-                    add_svec(column, mk, zz, x, kv[4] * f);
-                    let s = two * z[x + zz * k] * (kv[3] * cx + kv[4] * ax);
-                    add_svec(column, mk + tk, y, zz, s);
-                    add_svec(column, mk, y, zz, -lam[zz] * s);
+                let k3_xy = &self.k3[5 * k * (x + k * y)..];
+                if is_a {
+                    let d = -lam[y] * u;
+                    for zz in 0..k {
+                        let kv = &k3_xy[5 * zz..5 * zz + 5];
+                        let (ua, uc) = (kv[0] * u, kv[1] * u);
+                        let (oy, ox) = (om[y + zz * k], om[zz + x * k]);
+                        add_svec_lower(column, mk, x, zz, ua * oy);
+                        add_svec_lower(column, mk + tk, x, zz, uc * oy);
+                        add_svec_lower(column, mk, zz, y, ua * ox);
+                        add_svec_lower(column, mk + tk, zz, y, uc * ox);
+                        let f = two * z[zz + y * k] * d;
+                        add_svec_lower(column, mk + tk, zz, x, kv[3] * f);
+                        add_svec_lower(column, mk, zz, x, kv[4] * f);
+                        let s = two * z[x + zz * k] * (kv[4] * u);
+                        add_svec_lower(column, mk + tk, y, zz, s);
+                        add_svec_lower(column, mk, y, zz, -lam[zz] * s);
+                    }
+                } else {
+                    // C column: all A rows (< mk + tk <= col) are strictly above diagonal.
+                    let two_u = two * u;
+                    for zz in 0..k {
+                        let kv = &k3_xy[5 * zz..5 * zz + 5];
+                        let uc = kv[2] * u;
+                        let (oy, ox) = (om[y + zz * k], om[zz + x * k]);
+                        add_svec_lower(column, mk + tk, x, zz, uc * oy);
+                        add_svec_lower(column, mk + tk, zz, y, uc * ox);
+                        let f = two_u * z[zz + y * k];
+                        add_svec_lower(column, mk + tk, zz, x, kv[3] * f);
+                        let s = two_u * z[x + zz * k] * kv[3];
+                        add_svec_lower(column, mk + tk, y, zz, s);
+                    }
                 }
             }
         }
@@ -1179,6 +1405,7 @@ impl<T: FloatT> Oracle<T> {
     }
 
     /// S₀⁻¹ (column-major) in eigen coordinates.
+    #[cfg(test)]
     pub(crate) fn schur_inverse(&mut self) -> Option<Vec<T>> {
         let ny = self.ny();
         let l = self.schur_factor()?;
@@ -1262,11 +1489,12 @@ pub struct OpRelEntropyLimitConeData<T> {
     μ: T,
     s: Vec<T>,
     z: Vec<T>,
-    /// Hs = N·D·Nᵀ (`OpRelEntropyLimitRows`): N's parts, P, Ŝ and S₀⁻¹
+    /// Hs = N·D·Nᵀ (`OpRelEntropyLimitRows`): N's parts, P, Ŝ, L₀ (Cholesky of S₀), and lazy S₀⁻¹
     rows: OpRelEntropyLimitRows<T>,
     p: Vec<T>,
     sh: Vec<T>,
-    s0i: Vec<T>,
+    s0l: Vec<T>,
+    s0i: LazyInverse<T>,
     work: Vec<T>,
     /// The scaling's oracle at s (kernels built), for the corrector's ∇²F(s).
     at_s: Option<Oracle<T>>,
@@ -1292,7 +1520,8 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
                 rows: OpRelEntropyLimitRows::default(),
                 p: Vec::new(),
                 sh: Vec::new(),
-                s0i: Vec::new(),
+                s0l: Vec::new(),
+                s0i: LazyInverse::default(),
                 work: vec![T::zero(); d],
                 at_s: None,
             }),
@@ -1375,7 +1604,7 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
             svec(k, &c, &mut sc.v[mk + tk..ny]);
             let inv = data.μ.recip();
             sc.u.resize(ny, T::zero());
-            sym_matvec(ny, n, &data.s0i, &sc.v[..ny], &mut sc.u[..ny]);
+            cholesky_solve(ny, &data.s0l, &sc.v[..ny], &mut sc.u[..ny]);
             sc.u[..ny].iter_mut().for_each(|u| *u *= inv);
             sc.tmp.resize(nn, T::zero());
             sc.b.resize(nn, T::zero());
@@ -1483,13 +1712,14 @@ where
         μ: T,
         _scaling_strategy: ScalingStrategy,
     ) -> bool {
-        // As for the ORE cone: the previous S₀⁻¹ and oracle are dead here.
-        self.data.s0i = Vec::new();
+        // As for the ORE cone: the previous factor, inverse, and oracle are dead here.
+        self.data.s0l = Vec::new();
+        self.data.s0i = LazyInverse::default();
         self.data.at_s = None;
         let Some(mut oracle) = Oracle::new(self.n, self.m, s) else {
             return false;
         };
-        let Some(s0i) = oracle.schur_inverse() else {
+        let Some(s0l) = oracle.schur_factor() else {
             return false;
         };
         let data = &mut self.data;
@@ -1497,7 +1727,7 @@ where
         data.p.clone_from(&oracle.p);
         data.sh.clone_from(&oracle.sh);
         data.at_s = Some(oracle);
-        data.s0i = s0i;
+        data.s0l = s0l;
         data.μ = μ;
         data.s.copy_from(s);
         data.z.copy_from(z);
@@ -1510,14 +1740,13 @@ where
 
     fn get_Hs(&self, Hsblock: &mut [T]) {
         let ny = self.numel() - triangular_number(self.n);
-        pack_ore_hs(
-            self.n,
-            ny,
-            self.data.μ.recip(),
-            &self.data.sh,
-            &self.data.s0i,
-            Hsblock,
-        );
+        let s0i = self.data.s0i.0.get_or_init(|| {
+            let timer = crate::receipt::start();
+            let inv = spd_inverse(ny, self.data.s0l.clone()).unwrap_or_default();
+            crate::receipt::finish("ore.schur_inverse", timer);
+            inv
+        });
+        pack_ore_hs(self.n, ny, self.data.μ.recip(), &self.data.sh, s0i, Hsblock);
     }
 
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], _work: &mut [T]) {

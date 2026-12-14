@@ -194,6 +194,46 @@ fn reduce_slice(values: &mut [f64], p: f64, pinv: f64) {
         }
     }
     #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn wide512(values: &mut [f64], p: f64, pinv: f64) {
+            use std::arch::x86_64::{
+                _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+                _mm512_cmp_pd_mask, _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_mask_add_pd,
+                _mm512_mask_sub_pd, _mm512_mul_pd, _mm512_roundscale_pd, _mm512_set1_pd,
+                _mm512_storeu_pd,
+            };
+            let vp = _mm512_set1_pd(p);
+            let vpinv = _mm512_set1_pd(pinv);
+            let vhalf = _mm512_set1_pd(0.5 * p);
+            let vnhalf = _mm512_set1_pd(-0.5 * p);
+            let mut ptr = values.as_mut_ptr();
+            let mut rem = values.len();
+            while rem >= 8 {
+                let v = unsafe { _mm512_loadu_pd(ptr) };
+                let q = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                    _mm512_mul_pd(v, vpinv),
+                );
+                let r = _mm512_fnmadd_pd(q, vp, v);
+                let gt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(r, vhalf);
+                let r = _mm512_mask_sub_pd(r, gt, r, vp);
+                let lt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(r, vnhalf);
+                let r = _mm512_mask_add_pd(r, lt, r, vp);
+                unsafe { _mm512_storeu_pd(ptr, r) };
+                ptr = unsafe { ptr.add(8) };
+                rem -= 8;
+            }
+            for i in 0..rem {
+                unsafe {
+                    let v = ptr.add(i);
+                    *v = reduce_with_fma::<true>(*v, p, pinv);
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX-512F.
+        return unsafe { wide512(values, p, pinv) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn wide(values: &mut [f64], p: f64, pinv: f64) {
@@ -214,6 +254,44 @@ fn residue_product_slice(dst: &mut [f64], a: &[f64], b: &[f64], p: f64, pinv: f6
         }
     }
     #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn wide512(dst: &mut [f64], a: &[f64], b: &[f64], p: f64, pinv: f64) {
+            use std::arch::x86_64::{
+                _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, _mm512_fnmadd_pd, _mm512_loadu_pd,
+                _mm512_mul_pd, _mm512_roundscale_pd, _mm512_set1_pd, _mm512_storeu_pd,
+            };
+            let n = dst.len().min(a.len()).min(b.len());
+            let vp = _mm512_set1_pd(p);
+            let vpinv = _mm512_set1_pd(pinv);
+            let mut dp = dst.as_mut_ptr();
+            let mut ap = a.as_ptr();
+            let mut bp = b.as_ptr();
+            let mut rem = n;
+            while rem >= 8 {
+                let vx = unsafe { _mm512_loadu_pd(ap) };
+                let vy = unsafe { _mm512_loadu_pd(bp) };
+                let v = _mm512_mul_pd(vx, vy);
+                let q = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                    _mm512_mul_pd(v, vpinv),
+                );
+                let r = _mm512_fnmadd_pd(q, vp, v);
+                unsafe { _mm512_storeu_pd(dp, r) };
+                dp = unsafe { dp.add(8) };
+                ap = unsafe { ap.add(8) };
+                bp = unsafe { bp.add(8) };
+                rem -= 8;
+            }
+            for i in 0..rem {
+                unsafe {
+                    *dp.add(i) = residue_product_with_fma::<true>(*ap.add(i), *bp.add(i), p, pinv);
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX-512F.
+        return unsafe { wide512(dst, a, b, p, pinv) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn wide(dst: &mut [f64], a: &[f64], b: &[f64], p: f64, pinv: f64) {
@@ -227,34 +305,125 @@ fn residue_product_slice(dst: &mut [f64], a: &[f64], b: &[f64], p: f64, pinv: f6
 
 /// Vectorized reduction of `src[..len]` into `dst[..len]` (`overwrite` or accumulate mod `p`).
 fn reduce_to_i32(dst: &mut [i32], src: &[f64], p: f64, pinv: f64, overwrite: bool) {
+    let n = dst.len().min(src.len());
+    // SAFETY: `dst` has at least `n` initialized `i32` elements.
+    unsafe { reduce_to_i32_raw(dst.as_mut_ptr(), &src[..n], p, pinv, overwrite) };
+}
+
+/// Raw-pointer vectorized reduction of `src` into `dst` (`overwrite` or accumulate mod `p`).
+///
+/// # Safety
+/// `dst` must be valid for writes of `src.len()` `i32` elements; if `!overwrite`,
+/// those elements must already be initialized.
+unsafe fn reduce_to_i32_raw(dst: *mut i32, src: &[f64], p: f64, pinv: f64, overwrite: bool) {
     #[inline(always)]
-    fn body<const FMA: bool>(dst: &mut [i32], src: &[f64], p: f64, pinv: f64, overwrite: bool) {
+    unsafe fn body<const FMA: bool>(dst: *mut i32, src: &[f64], p: f64, pinv: f64, overwrite: bool) {
         if overwrite {
-            for (d, &v) in dst.iter_mut().zip(src) {
-                *d = reduce_with_fma::<FMA>(v, p, pinv) as i32;
+            for (i, &v) in src.iter().enumerate() {
+                unsafe { *dst.add(i) = reduce_with_fma::<FMA>(v, p, pinv) as i32 };
             }
         } else {
             let half = 0.5 * p;
-            for (d, &v) in dst.iter_mut().zip(src) {
+            for (i, &v) in src.iter().enumerate() {
                 let rv = reduce_with_fma::<FMA>(v, p, pinv);
-                // Both `*d` and `rv` lie in `[-p/2, p/2]`, so their sum lies in `[-p, p]`.
-                let s = *d as f64 + rv;
-                let s = if s > half { s - p } else { s };
-                let s = if s < -half { s + p } else { s };
-                *d = s as i32;
+                // Both `*dst.add(i)` and `rv` lie in `[-p/2, p/2]`, so their sum lies in `[-p, p]`.
+                unsafe {
+                    let s = *dst.add(i) as f64 + rv;
+                    let s = if s > half { s - p } else { s };
+                    let s = if s < -half { s + p } else { s };
+                    *dst.add(i) = s as i32;
+                }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn wide512(dst: *mut i32, src: &[f64], p: f64, pinv: f64, overwrite: bool) {
+            use std::arch::x86_64::{
+                _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, __m256i,
+                _mm256_loadu_si256, _mm256_storeu_si256, _mm512_add_pd, _mm512_cmp_pd_mask,
+                _mm512_cvtepi32_pd, _mm512_cvttpd_epi32, _mm512_fnmadd_pd, _mm512_loadu_pd,
+                _mm512_mask_add_pd, _mm512_mask_sub_pd, _mm512_mul_pd, _mm512_roundscale_pd,
+                _mm512_set1_pd,
+            };
+            let vp = _mm512_set1_pd(p);
+            let vpinv = _mm512_set1_pd(pinv);
+            let vhalf = _mm512_set1_pd(0.5 * p);
+            let vnhalf = _mm512_set1_pd(-0.5 * p);
+            let mut dp = dst;
+            let mut sp = src.as_ptr();
+            let mut rem = src.len();
+            if overwrite {
+                while rem >= 8 {
+                    let v = unsafe { _mm512_loadu_pd(sp) };
+                    let q = _mm512_roundscale_pd::<
+                        { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                    >(_mm512_mul_pd(v, vpinv));
+                    let r = _mm512_fnmadd_pd(q, vp, v);
+                    let gt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(r, vhalf);
+                    let r = _mm512_mask_sub_pd(r, gt, r, vp);
+                    let lt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(r, vnhalf);
+                    let r = _mm512_mask_add_pd(r, lt, r, vp);
+                    let iv = _mm512_cvttpd_epi32(r);
+                    unsafe { _mm256_storeu_si256(dp as *mut __m256i, iv) };
+                    sp = unsafe { sp.add(8) };
+                    dp = unsafe { dp.add(8) };
+                    rem -= 8;
+                }
+                for i in 0..rem {
+                    unsafe {
+                        *dp.add(i) = reduce_with_fma::<true>(*sp.add(i), p, pinv) as i32;
+                    }
+                }
+            } else {
+                let half = 0.5 * p;
+                while rem >= 8 {
+                    let v = unsafe { _mm512_loadu_pd(sp) };
+                    let q = _mm512_roundscale_pd::<
+                        { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                    >(_mm512_mul_pd(v, vpinv));
+                    let r = _mm512_fnmadd_pd(q, vp, v);
+                    let gt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(r, vhalf);
+                    let r = _mm512_mask_sub_pd(r, gt, r, vp);
+                    let lt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(r, vnhalf);
+                    let r = _mm512_mask_add_pd(r, lt, r, vp);
+                    let cur = _mm512_cvtepi32_pd(unsafe { _mm256_loadu_si256(dp as *const __m256i) });
+                    let s = _mm512_add_pd(cur, r);
+                    let sgt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(s, vhalf);
+                    let s = _mm512_mask_sub_pd(s, sgt, s, vp);
+                    let slt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(s, vnhalf);
+                    let s = _mm512_mask_add_pd(s, slt, s, vp);
+                    let iv = _mm512_cvttpd_epi32(s);
+                    unsafe { _mm256_storeu_si256(dp as *mut __m256i, iv) };
+                    sp = unsafe { sp.add(8) };
+                    dp = unsafe { dp.add(8) };
+                    rem -= 8;
+                }
+                for i in 0..rem {
+                    unsafe {
+                        let rv = reduce_with_fma::<true>(*sp.add(i), p, pinv);
+                        let s = *dp.add(i) as f64 + rv;
+                        let s = if s > half { s - p } else { s };
+                        let s = if s < -half { s + p } else { s };
+                        *dp.add(i) = s as i32;
+                    }
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX-512F and caller guarantees `dst` validity.
+        return unsafe { wide512(dst, src, p, pinv, overwrite) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
-        unsafe fn wide(dst: &mut [i32], src: &[f64], p: f64, pinv: f64, overwrite: bool) {
-            body::<true>(dst, src, p, pinv, overwrite);
+        unsafe fn wide(dst: *mut i32, src: &[f64], p: f64, pinv: f64, overwrite: bool) {
+            unsafe { body::<true>(dst, src, p, pinv, overwrite) };
         }
-        // SAFETY: CPU supports AVX2 and FMA.
+        // SAFETY: CPU supports AVX2 and FMA and caller guarantees `dst` validity.
         return unsafe { wide(dst, src, p, pinv, overwrite) };
     }
-    body::<NATIVE_FMA>(dst, src, p, pinv, overwrite);
+    unsafe { body::<NATIVE_FMA>(dst, src, p, pinv, overwrite) };
 }
 
 /// Bits `[start, start + width)` of the little-endian integer `limbs`;
@@ -824,10 +993,12 @@ mod crt;
 mod encode;
 mod gemm;
 pub(super) mod microgemm;
+mod panel;
 
 pub use encode::ResidueCache;
 pub(super) use congruence::{congruence, diag_congruence, svec_quadratic, symmetric_bilinear};
-pub(super) use gemm::{gemm, gemm_blocks_upper, syrk_rows_upper};
+pub(super) use gemm::{gemm, gemm_blocks_upper, syr2k_upper, syrk_rows_upper};
+pub(super) use panel::PanelResidues;
 
 #[allow(unused_imports)]
 use congruence::*;

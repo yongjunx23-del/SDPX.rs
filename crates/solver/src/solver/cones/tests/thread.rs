@@ -433,11 +433,7 @@ fn psd_steps<T: FloatT>() {
     let half = T::one() / num(2);
     // Binary64 PSD cones under 2·F64_LANE_WORK (n³ units) stay serial, so the
     // f64 case needs cones large enough to keep the pooled step path.
-    let (n1, n2) = if !T::IS_MPFR {
-        (96, 112)
-    } else {
-        (16, 32)
-    };
+    let (n1, n2) = if !T::IS_MPFR { (96, 112) } else { (16, 32) };
     // Nonsymmetric descriptors occur before, between and after symmetric
     // cones; their original second-pass order must remain authoritative.
     #[cfg(feature = "extra-cones")]

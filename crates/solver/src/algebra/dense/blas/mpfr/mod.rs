@@ -301,41 +301,102 @@ fn gemm<const N: usize>(
                 return;
             }
         } else {
-            let mut product = vec![F::<N>::zero(); mu * nu];
-            if exact_product(&mut product) {
-                for j in 0..nu {
-                    for i in 0..mu {
-                        let dst = &mut c[i + j * ldc as usize];
-                        *dst = axpby(alpha, product[i + j * mu], beta, *dst);
-                    }
+            struct GemmProductBuf<const M: usize>(Vec<F<M>>);
+            impl<const M: usize> Default for GemmProductBuf<M> {
+                fn default() -> Self {
+                    Self(Vec::new())
                 }
+            }
+            let done = crate::algebra::scratch::with_scratch(|buf: &mut GemmProductBuf<N>| {
+                if buf.0.len() < mu * nu {
+                    buf.0.resize(mu * nu, F::<N>::zero());
+                }
+                let product = &mut buf.0[..mu * nu];
+                if exact_product(product) {
+                    for j in 0..nu {
+                        for i in 0..mu {
+                            let dst = &mut c[i + j * ldc as usize];
+                            *dst = axpby(alpha, product[i + j * mu], beta, *dst);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if done {
                 return;
             }
         }
     }
-    let column = |j: usize, column: &mut [F<N>]| {
-        for i in 0..m as usize {
-            let mut v = F::<N>::zero();
-            if alpha != F::<N>::zero() {
-                // Fused accumulation at every precision; the descriptor form is
-                // not specific to any limb count.
-                let (a0, da) = if upper(ta) == b'N' {
-                    (i, lda as usize)
-                } else {
-                    (i * lda as usize, 1)
-                };
-                let (b0, db) = if upper(tb) == b'N' {
-                    (j * ldb as usize, 1)
-                } else {
-                    (j, ldb as usize)
-                };
-                // Exact accumulation, rounded once at the destination.
-                v = F::dot_fma((0..k as usize).map(|p| (&a[a0 + p * da], &b[b0 + p * db])));
+    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let (lda_u, ldb_u) = (lda as usize, ldb as usize);
+    let ta_n = upper(ta) == b'N';
+    let tb_n = upper(tb) == b'N';
+    let nonzero_alpha = alpha != F::<N>::zero() && ku > 0;
+    // Transpose strided operands once into contiguous k-length rows so every
+    // inner dot hits the 8-wide AVX-512 IFMA batched `exactdot` path.
+    let a_t: Vec<F<N>> = if nonzero_alpha && ta_n && ku >= 8 && nu >= 2 {
+        let mut buf = vec![F::<N>::zero(); mu * ku];
+        for p in 0..ku {
+            let col = &a[p * lda_u..p * lda_u + mu];
+            for i in 0..mu {
+                buf[i * ku + p] = col[i];
             }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+    let b_t: Vec<F<N>> = if nonzero_alpha && !tb_n && ku >= 8 && mu >= 2 {
+        let mut buf = vec![F::<N>::zero(); nu * ku];
+        for p in 0..ku {
+            let col = &b[p * ldb_u..p * ldb_u + nu];
+            for j in 0..nu {
+                buf[j * ku + p] = col[j];
+            }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+    let column = |j: usize, column: &mut [F<N>]| {
+        if !nonzero_alpha {
+            for ci in column.iter_mut() {
+                *ci = axpby(alpha, F::<N>::zero(), beta, *ci);
+            }
+            return;
+        }
+        let b_slice: Option<&[F<N>]> = if tb_n {
+            Some(&b[j * ldb_u..j * ldb_u + ku])
+        } else if !b_t.is_empty() {
+            Some(&b_t[j * ku..(j + 1) * ku])
+        } else {
+            None
+        };
+        if let Some(bs) = b_slice {
+            if !ta_n {
+                for i in 0..mu {
+                    let v = F::dot_slices(&a[i * lda_u..i * lda_u + ku], bs);
+                    column[i] = axpby(alpha, v, beta, column[i]);
+                }
+                return;
+            } else if !a_t.is_empty() {
+                for i in 0..mu {
+                    let v = F::dot_slices(&a_t[i * ku..(i + 1) * ku], bs);
+                    column[i] = axpby(alpha, v, beta, column[i]);
+                }
+                return;
+            }
+        }
+        for i in 0..mu {
+            let (a0, da) = if ta_n { (i, lda_u) } else { (i * lda_u, 1) };
+            let (b0, db) = if tb_n { (j * ldb_u, 1) } else { (j, ldb_u) };
+            let v = F::dot_fma((0..ku).map(|p| (&a[a0 + p * da], &b[b0 + p * db])));
             column[i] = axpby(alpha, v, beta, column[i]);
         }
     };
-    output_columns(c, m as usize, n as usize, ldc as usize, k as usize, parallel, column);
+    output_columns(c, mu, nu, ldc as usize, ku, parallel, column);
 }
 /// Structural gate for the exact residue-BLAS product: enough multiply work
 /// per output to amortize encode and CRT reconstruction. Both paths return the
@@ -552,12 +613,27 @@ impl<const N: usize> XsymvScalar for F<N> {
         assert!(tri(u) && valid(a.len(), n, n, lda) && incx != 0 && incy != 0);
         let n = n as usize;
         let ld = lda as usize;
+        let is_upper = upper(u) == b'U';
+        let gather_dot = |i: usize, row_buf: &mut [Self]| -> Self {
+            if is_upper {
+                row_buf[..=i].copy_from_slice(&a[i * ld..i * ld + i + 1]);
+                for p in (i + 1)..n {
+                    row_buf[p] = a[i + p * ld];
+                }
+            } else {
+                for p in 0..i {
+                    row_buf[p] = a[i + p * ld];
+                }
+                row_buf[i..n].copy_from_slice(&a[i * ld + i..i * ld + n]);
+            }
+            Self::dot_slices(&row_buf[..n], &x[..n])
+        };
         let row_val = |i: usize| -> Self {
             if alpha == Self::zero() {
                 return Self::zero();
             }
             if incx == 1 {
-                if upper(u) == b'U' {
+                if is_upper {
                     let head = a[i * ld..i * ld + i + 1].iter().zip(&x[..=i]);
                     let tail = (i + 1..n).map(|p| (&a[i + p * ld], &x[p]));
                     Self::dot_fma(head.chain(tail))
@@ -571,7 +647,28 @@ impl<const N: usize> XsymvScalar for F<N> {
             }
         };
         let tasks = inner_tasks::<N>(n * n, n);
-        if tasks > 1 && incy == 1 {
+        if alpha != Self::zero() && incx == 1 && n >= 16 {
+            if tasks > 1 && incy == 1 {
+                y[..n]
+                    .par_iter_mut()
+                    .with_min_len(n.div_ceil(tasks))
+                    .enumerate()
+                    .for_each_init(
+                        || vec![Self::zero(); n],
+                        |row_buf, (i, yi)| {
+                            *yi = axpby(alpha, gather_dot(i, row_buf), beta, *yi);
+                        },
+                    );
+            } else {
+                crate::algebra::scratch::with_scratch(|row_buf: &mut Vec<Self>| {
+                    row_buf.resize(n, Self::zero());
+                    for i in 0..n {
+                        let q = vi(i, n, incy);
+                        y[q] = axpby(alpha, gather_dot(i, &mut row_buf[..n]), beta, y[q]);
+                    }
+                });
+            }
+        } else if tasks > 1 && incy == 1 {
             y[..n]
                 .par_iter_mut()
                 .with_min_len(n.div_ceil(tasks))
@@ -638,27 +735,33 @@ fn syrk<const N: usize>(
     {
         return;
     }
+    let (nu, ku, lda_u) = (n as usize, k as usize, lda as usize);
+    let t_n = upper(t) == b'N';
+    let a_t: Vec<F<N>> = if alpha != F::<N>::zero() && t_n && ku >= 8 && nu >= 4 {
+        let mut buf = vec![F::<N>::zero(); nu * ku];
+        for p in 0..ku {
+            let col = &a[p * lda_u..p * lda_u + nu];
+            for i in 0..nu {
+                buf[i * ku + p] = col[i];
+            }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
     let column = |j: usize, column: &mut [F<N>]| {
-        for i in 0..n as usize {
+        for i in 0..nu {
             if (upper(u) == b'U' && i > j) || (upper(u) == b'L' && i < j) {
                 continue;
             }
             let mut v = F::<N>::zero();
-            if alpha != F::<N>::zero() && k > 0 {
-                let (a0, da) = if upper(t) == b'N' {
-                    (i, lda as usize)
+            if alpha != F::<N>::zero() && ku > 0 {
+                v = if !t_n {
+                    F::dot_slices(&a[i * lda_u..i * lda_u + ku], &a[j * lda_u..j * lda_u + ku])
+                } else if !a_t.is_empty() {
+                    F::dot_slices(&a_t[i * ku..(i + 1) * ku], &a_t[j * ku..(j + 1) * ku])
                 } else {
-                    (i * lda as usize, 1)
-                };
-                let (b0, db) = if upper(t) == b'N' {
-                    (j, lda as usize)
-                } else {
-                    (j * lda as usize, 1)
-                };
-                v = if da == 1 {
-                    F::dot_slices(&a[a0..a0 + k as usize], &a[b0..b0 + k as usize])
-                } else {
-                    F::dot_fma((0..k as usize).map(|p| (&a[a0 + p * da], &a[b0 + p * db])))
+                    F::dot_fma((0..ku).map(|p| (&a[i + p * lda_u], &a[j + p * lda_u])))
                 };
             }
             column[i] = axpby(alpha, v, beta, column[i]);
@@ -741,60 +844,106 @@ impl<const N: usize> Xsyr2kScalar for F<N> {
         if n == 0 {
             return;
         }
-        // When profitable, compute P = op(A) * op(B)^T once via exact RNS-BLAS
-        // GEMM and form C_ij = alpha * (P_ij + P_ji) + beta * C_ij.
+        // When profitable, compute the fused symmetric rank-2k upper triangle
+        // S_ij = round(op(A)_i·op(B)_j^T + op(B)_i·op(A)_j^T) in the residue domain
+        // (half the CRT outputs and exact single-rounding per entry).
         let is_upper = upper(u) == b'U';
         if alpha != Self::zero() && k > 0 && residue_product_profitable::<N>(n, n, k) {
-            let tb = if upper(t) == b'N' { b'T' } else { b'N' };
-            let mut prod = vec![Self::zero(); n * n];
-            if super::rns_blas::gemm(t, tb, n, n, k, a, lda, b, ldb, false, None, &mut prod, None) {
+            let tri_len = n * (n + 1) / 2;
+            let ok = crate::algebra::scratch::with_scratch(|tri: &mut Vec<Self>| {
+                tri.resize(tri_len, Self::zero());
+                if !super::rns_blas::syr2k_upper(t, n, k, a, lda, b, ldb, None, &mut tri[..tri_len]) {
+                    return false;
+                }
+                let tri_slice: &[Self] = &tri[..tri_len];
                 syrk_output_columns(c, n, ldc, is_upper, 1, None, |j, cj| {
-                    let (lo, hi) = if is_upper { (0, j + 1) } else { (j, n) };
-                    for i in lo..hi {
-                        let v = prod[i + j * n] + prod[j + i * n];
-                        cj[i] = axpby(alpha, v, beta, cj[i]);
+                    if is_upper {
+                        let base = j * (j + 1) / 2;
+                        for i in 0..=j {
+                            cj[i] = axpby(alpha, tri_slice[base + i], beta, cj[i]);
+                        }
+                    } else {
+                        for i in j..n {
+                            cj[i] = axpby(alpha, tri_slice[i * (i + 1) / 2 + j], beta, cj[i]);
+                        }
                     }
                 });
+                true
+            });
+            if ok {
                 return;
             }
         }
+        // Pack 2k-length contiguous rows [op(A)_i, op(B)_i] and [op(B)_j, op(A)_j]
+        // so every triangular entry hits 8-wide AVX-512 IFMA `dot_slices` with exact single rounding.
+        let t_n = upper(t) == b'N';
+        let (ab_rows, ba_rows) = if alpha != Self::zero() && k >= 8 && n >= 4 {
+            let k2 = 2 * k;
+            let mut ab = vec![Self::zero(); n * k2];
+            let mut ba = vec![Self::zero(); n * k2];
+            if t_n {
+                for p in 0..k {
+                    let acol = &a[p * lda..p * lda + n];
+                    let bcol = &b[p * ldb..p * ldb + n];
+                    for i in 0..n {
+                        ab[i * k2 + p] = acol[i];
+                        ab[i * k2 + k + p] = bcol[i];
+                        ba[i * k2 + p] = bcol[i];
+                        ba[i * k2 + k + p] = acol[i];
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let ai = &a[i * lda..i * lda + k];
+                    let bi = &b[i * ldb..i * ldb + k];
+                    ab[i * k2..i * k2 + k].copy_from_slice(ai);
+                    ab[i * k2 + k..i * k2 + k2].copy_from_slice(bi);
+                    ba[i * k2..i * k2 + k].copy_from_slice(bi);
+                    ba[i * k2 + k..i * k2 + k2].copy_from_slice(ai);
+                }
+            }
+            (ab, ba)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         // Output columns are disjoint and read only a/b, so they can join
         // the ambient pool while the solver's inner-parallel gate is active.
         syrk_output_columns(c, n, ldc, is_upper, 2 * k.max(1), None, |j, cj| {
             let (lo, hi) = if is_upper { (0, j + 1) } else { (j, n) };
+            let k2 = 2 * k;
             for i in lo..hi {
                 let mut v = Self::zero();
                 if alpha != Self::zero() && k > 0 {
-                    let (a_i, da) = if upper(t) == b'N' {
-                        (i, lda)
+                    if !ab_rows.is_empty() {
+                        v = Self::dot_slices(
+                            &ab_rows[i * k2..(i + 1) * k2],
+                            &ba_rows[j * k2..(j + 1) * k2],
+                        );
                     } else {
-                        (i * lda, 1)
-                    };
-                    let (a_j, _) = if upper(t) == b'N' {
-                        (j, lda)
-                    } else {
-                        (j * lda, 1)
-                    };
-                    let (b_i, db) = if upper(t) == b'N' {
-                        (i, ldb)
-                    } else {
-                        (i * ldb, 1)
-                    };
-                    let (b_j, _) = if upper(t) == b'N' {
-                        (j, ldb)
-                    } else {
-                        (j * ldb, 1)
-                    };
-                    let t1 = (0..k).map(|p| (&a[a_i + p * da], &b[b_j + p * db]));
-                    let t2 = (0..k).map(|p| (&b[b_i + p * db], &a[a_j + p * da]));
-                    v = Self::dot_fma(t1.chain(t2));
+                        let (a_i, da) = if t_n { (i, lda) } else { (i * lda, 1) };
+                        let (a_j, _) = if t_n { (j, lda) } else { (j * lda, 1) };
+                        let (b_i, db) = if t_n { (i, ldb) } else { (i * ldb, 1) };
+                        let (b_j, _) = if t_n { (j, ldb) } else { (j * ldb, 1) };
+                        let t1 = (0..k).map(|p| (&a[a_i + p * da], &b[b_j + p * db]));
+                        let t2 = (0..k).map(|p| (&b[b_i + p * db], &a[a_j + p * da]));
+                        v = Self::dot_fma(t1.chain(t2));
+                    }
                 }
                 cj[i] = axpby(alpha, v, beta, cj[i]);
             }
         });
     }
 }
-const POTRF_REC_BASE: usize = 192;
+#[inline(always)]
+const fn potrf_rec_base<const N: usize>() -> usize {
+    if N <= 2 {
+        192
+    } else if N <= 4 {
+        128
+    } else {
+        96
+    }
+}
 
 /// Unblocked lower Cholesky on `n × n` block with leading dimension `ld`,
 /// staging completed lower rows in packed row-major order for unit-stride `dot_slices`.
@@ -867,38 +1016,58 @@ fn trsm_right_lower_t<const N: usize>(
     b: &mut [F<N>],
     ldb: usize,
 ) {
-    if n <= POTRF_REC_BASE {
-        let mut lr = vec![F::zero(); n * n];
-        for j in 0..n {
-            for i in j..n {
-                lr[j + i * n] = l[i + j * ldl];
-            }
-        }
-        let mut rows = vec![F::zero(); m * n];
-        for j in 0..n {
-            for i in 0..m {
-                rows[j + i * n] = b[i + j * ldb];
-            }
-        }
-        let tasks = inner_tasks::<N>(m * n * n / 2, m);
-        let solve_row = |x: &mut [F<N>]| {
-            for j in 0..n {
-                let v = x[j] - F::dot_slices(&x[..j], &lr[j * n..j * n + j]);
-                x[j] = v / lr[j + j * n];
-            }
-        };
-        if tasks > 1 {
-            rows.par_chunks_mut(n)
-                .with_min_len(m.div_ceil(tasks))
-                .for_each(solve_row);
-        } else {
-            rows.chunks_mut(n).for_each(solve_row);
-        }
-        for j in 0..n {
-            for i in 0..m {
-                b[i + j * ldb] = rows[j + i * n];
-            }
-        }
+    if n <= potrf_rec_base::<N>() {
+        crate::algebra::scratch::with_scratch(
+            |(lr, rows, inv_diag): &mut (Vec<F<N>>, Vec<F<N>>, Vec<F<N>>)| {
+                lr.resize(n * n, F::zero());
+                inv_diag.clear();
+                inv_diag.reserve(n);
+                for j in 0..n {
+                    for i in j..n {
+                        lr[j + i * n] = l[i + j * ldl];
+                    }
+                    let inv = l[j + j * ldl].recip();
+                    inv_diag.push(if inv.is_finite() && !inv.is_zero() {
+                        inv
+                    } else {
+                        F::zero()
+                    });
+                }
+                rows.resize(m * n, F::zero());
+                for j in 0..n {
+                    for i in 0..m {
+                        rows[j + i * n] = b[i + j * ldb];
+                    }
+                }
+                let lr_slice: &[F<N>] = &lr[..n * n];
+                let inv_slice: &[F<N>] = inv_diag;
+                let tasks = inner_tasks::<N>(m * n * n / 2, m);
+                let solve_row = |x: &mut [F<N>]| {
+                    for j in 0..n {
+                        let v = x[j] - F::dot_slices(&x[..j], &lr_slice[j * n..j * n + j]);
+                        let inv = inv_slice[j];
+                        x[j] = if !inv.is_zero() {
+                            v * inv
+                        } else {
+                            v / lr_slice[j + j * n]
+                        };
+                    }
+                };
+                if tasks > 1 {
+                    rows[..m * n]
+                        .par_chunks_mut(n)
+                        .with_min_len(m.div_ceil(tasks))
+                        .for_each(solve_row);
+                } else {
+                    rows[..m * n].chunks_mut(n).for_each(solve_row);
+                }
+                for j in 0..n {
+                    for i in 0..m {
+                        b[i + j * ldb] = rows[j + i * n];
+                    }
+                }
+            },
+        );
         return;
     }
     let (n1, n2) = (n / 2, n - n / 2);
@@ -1041,8 +1210,9 @@ impl<const N: usize> XpotrfScalar for F<N> {
         }
         let n = n as usize;
         let ld = lda as usize;
+        let base = potrf_rec_base::<N>();
         if upper(u) == b'L' {
-            if n > POTRF_REC_BASE {
+            if n > base {
                 // Save lower triangle before recursive Level-3 attempt so any
                 // borderline pivot failure falls back cleanly to exact dots.
                 let mut backup = vec![Self::zero(); n * (n + 1) / 2];
@@ -1052,7 +1222,7 @@ impl<const N: usize> XpotrfScalar for F<N> {
                     backup[k..k + len].copy_from_slice(&a[j * ld + j..j * ld + n]);
                     k += len;
                 }
-                let rc = potrf_lower_rec(n, a, ld, POTRF_REC_BASE);
+                let rc = potrf_lower_rec(n, a, ld, base);
                 if rc == 0 {
                     return;
                 }
@@ -1065,11 +1235,31 @@ impl<const N: usize> XpotrfScalar for F<N> {
             }
             *info = potrf_lower_dots(n, a, ld);
         } else {
+            if n > base {
+                // Transpose upper triangle into lower layout, factorize via
+                // recursive Level-3 `potrf_lower_rec`, then transpose back.
+                let mut lower = vec![Self::zero(); n * n];
+                for j in 0..n {
+                    for i in 0..=j {
+                        lower[j + i * n] = a[i + j * ld];
+                    }
+                }
+                let rc = potrf_lower_rec(n, &mut lower, n, base);
+                if rc == 0 {
+                    for j in 0..n {
+                        for i in 0..=j {
+                            a[i + j * ld] = lower[j + i * n];
+                        }
+                    }
+                    return;
+                }
+            }
             *info = potrf_upper_dots(n, a, ld);
         }
     }
 }
 
+mod dc;
 mod eigen;
 mod dqds;
 mod svd;
@@ -1304,4 +1494,244 @@ mod xsyr2k_ldc_tests {
         assert!(max_orth < 1e-65, "Fast Givens orth error = {max_orth:e}");
         assert!(max_rec < 1e-65, "Fast Givens reconstruction error = {max_rec:e}");
     }
+
+    #[test]
+    fn mpfr_blocked_level3_xsyevr_accuracy() {
+        use sdpx_arithmetic::Bits256;
+
+        let n = 112usize; // >= 96 exercises blocked Level-3 tridiagonalize + WY form_q + Fast Givens FMA
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let v = ((s >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5;
+            Bits256::from_f64(v).unwrap()
+        };
+        let mut a_orig = vec![Bits256::zero(); n * n];
+        for j in 0..n {
+            for i in 0..=j {
+                let v = next();
+                a_orig[i + j * n] = v;
+                a_orig[j + i * n] = v;
+            }
+        }
+        let mut a = a_orig.clone();
+        let mut w = vec![Bits256::zero(); n];
+        let mut z = vec![Bits256::zero(); n * n];
+        let mut isuppz = vec![0i32; 2 * n];
+        let mut work_q = [Bits256::zero(); 1];
+        let mut iwork_q = [0i32; 1];
+        let mut m = 0i32;
+        let mut info = -1i32;
+        Bits256::xsyevr(
+            b'V', b'A', b'U', n as i32, &mut a, n as i32,
+            Bits256::zero(), Bits256::zero(), 0, 0, Bits256::zero(),
+            &mut m, &mut w, &mut z, n as i32, &mut isuppz,
+            &mut work_q, -1, &mut iwork_q, -1, &mut info,
+        );
+        assert_eq!(info, 0);
+        let lwork = work_q[0].to_f64().unwrap() as i32;
+        let liwork = iwork_q[0].max(1);
+        let mut work = vec![Bits256::zero(); lwork as usize];
+        let mut iwork = vec![0i32; liwork as usize];
+        Bits256::xsyevr(
+            b'V', b'A', b'U', n as i32, &mut a, n as i32,
+            Bits256::zero(), Bits256::zero(), 0, 0, Bits256::zero(),
+            &mut m, &mut w, &mut z, n as i32, &mut isuppz,
+            &mut work, lwork, &mut iwork, liwork, &mut info,
+        );
+        assert_eq!(info, 0);
+        assert_eq!(m as usize, n);
+
+        // Verify orthogonality ||Z^T Z - I||_inf < 1e-65
+        let mut max_orth = 0.0f64;
+        for j in 0..n {
+            for i in 0..=j {
+                let d = Bits256::dot_slices(&z[i * n..(i + 1) * n], &z[j * n..(j + 1) * n]);
+                let target = if i == j { Bits256::one() } else { Bits256::zero() };
+                let err = (d - target).abs().to_f64().unwrap();
+                if err > max_orth {
+                    max_orth = err;
+                }
+            }
+        }
+        assert!(max_orth < 1e-65, "blocked xsyevr max_orth = {max_orth:e}");
+
+        // Verify spectral residual ||A * z_j - w_j * z_j||_inf < 1e-65
+        let mut max_res = 0.0f64;
+        for j in 0..n {
+            let zj = &z[j * n..(j + 1) * n];
+            let wj = w[j];
+            for i in 0..n {
+                let mut acc = Bits256::zero();
+                for k in 0..n {
+                    acc += a_orig[i + k * n] * zj[k];
+                }
+                let err = (acc - wj * zj[i]).abs().to_f64().unwrap();
+                if err > max_res {
+                    max_res = err;
+                }
+            }
+        }
+        assert!(max_res < 1e-65, "blocked xsyevr max_res = {max_res:e}");
+    }
+
+
+
+    #[test]
+    #[ignore]
+    fn bench_mpfr_syevr_phases() {
+        fn run<const N: usize>(label: &str, n: usize) {
+            let mut a = vec![F::<N>::zero(); n * n];
+            let mut st: u64 = 0x9e3779b97f4a7c15 ^ (n as u64);
+            let mut next = || {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                ((st as i64) as f64) * 1e-19
+            };
+            for j in 0..n {
+                for i in 0..=j {
+                    let v = F::<N>::from_f64(next()).unwrap();
+                    a[i + j * n] = v;
+                    a[j + i * n] = v;
+                }
+                a[j + j * n] += F::<N>::from_f64(2.0).unwrap();
+            }
+            let mut b = a.clone();
+            let mut d = vec![F::<N>::zero(); n];
+            let mut e = vec![F::<N>::zero(); n];
+            let mut taus = vec![F::<N>::zero(); n];
+            let mut scratch = vec![F::<N>::zero(); 2 * n];
+            let mut q = vec![F::<N>::zero(); n * n];
+
+            let t0 = std::time::Instant::now();
+            eigen::tridiagonalize(&mut b, n, &mut d, &mut e, &mut taus, &mut scratch);
+            let t_tri = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = std::time::Instant::now();
+            eigen::form_q(&b, n, &taus, &mut q);
+            let t_fq = t1.elapsed().as_secs_f64() * 1e3;
+
+            let mut d_dc = d.clone();
+            let mut e_dc = e.clone();
+            let mut q_dc = q.clone();
+
+            let t2 = std::time::Instant::now();
+            dc::tridiagonal_dc(&mut d_dc, &mut e_dc, &mut q_dc, n).unwrap();
+            let t_dc_old = t2.elapsed().as_secs_f64() * 1e3;
+
+            let mut d_new = d.clone();
+            let mut e_new = e.clone();
+            let mut z_new = vec![F::<N>::zero(); n * n];
+            let t2b = std::time::Instant::now();
+            dc::tridiagonal_dc_eig(&mut d_new, &mut e_new, &mut z_new, n).unwrap();
+            let t_dc_eig = t2b.elapsed().as_secs_f64() * 1e3;
+            let t2c = std::time::Instant::now();
+            eigen::apply_q_left(&b, n, &taus, &mut z_new);
+            let t_apply_q = t2c.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = std::time::Instant::now();
+            eigen::tridiagonal_ql(&mut d, &mut e, &mut q, n).unwrap();
+            let t_ql = t3.elapsed().as_secs_f64() * 1e3;
+
+            let old_tot = t_tri + t_fq + t_dc_old;
+            let new_tot = t_tri + t_dc_eig + t_apply_q;
+            println!(
+                "syevr phases {label} (n={n}): tridiag={t_tri:.2} ms | OLD form_q={t_fq:.2}+dc={t_dc_old:.2} (tot={old_tot:.2} ms) | NEW dc_eig={t_dc_eig:.2}+apply_q={t_apply_q:.2} (tot={new_tot:.2} ms, {:.2}x vs old, {:.2}x vs ql_tot={:.2} ms)",
+                old_tot / new_tot,
+                (t_tri + t_fq + t_ql) / new_tot,
+                t_tri + t_fq + t_ql
+            );
+        }
+        run::<4>("Bits256", 128);
+        run::<4>("Bits256", 256);
+        run::<8>("Bits512", 128);
+    }
+
+    #[test]
+    fn mpfr_cuppen_dc_tridiagonal_accuracy() {
+        fn check<const N: usize>(n: usize, clustered: bool) {
+            let mut d = vec![F::<N>::zero(); n];
+            let mut e = vec![F::<N>::zero(); n];
+            let mut st: u64 = 0x517cc1b727220a95 ^ (n as u64);
+            let mut next = || {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                ((st as i64) as f64) * 1e-19
+            };
+            for i in 0..n {
+                d[i] = if clustered && i % 4 == 1 {
+                    d[i - 1]
+                } else {
+                    F::<N>::from_f64(next() * 2.0).unwrap()
+                };
+                if i + 1 < n {
+                    e[i] = if clustered && i == n / 3 {
+                        F::<N>::zero()
+                    } else {
+                        F::<N>::from_f64(next()).unwrap()
+                    };
+                }
+            }
+            let d0 = d.clone();
+            let e0 = e.clone();
+            let mut q = vec![F::<N>::zero(); n * n];
+            identity(&mut q, n);
+            dc::tridiagonal_dc(&mut d, &mut e, &mut q, n).expect("DC should succeed");
+
+            // Check ||T Q - Q diag(d)||_max / ||T||_max and ||Q^T Q - I||_max.
+            let mut t_norm = F::<N>::zero();
+            for i in 0..n {
+                t_norm = t_norm.max(d0[i].abs());
+                if i + 1 < n {
+                    t_norm = t_norm.max(e0[i].abs());
+                }
+            }
+            let mut max_res = F::<N>::zero();
+            for j in 0..n {
+                let lam = d[j];
+                for i in 0..n {
+                    let mut tv = d0[i] * q[i + j * n];
+                    if i > 0 {
+                        tv += e0[i - 1] * q[(i - 1) + j * n];
+                    }
+                    if i + 1 < n {
+                        tv += e0[i] * q[(i + 1) + j * n];
+                    }
+                    let err = (tv - lam * q[i + j * n]).abs();
+                    if err > max_res {
+                        max_res = err;
+                    }
+                }
+            }
+            let mut max_orth = F::<N>::zero();
+            for j in 0..n {
+                for i in 0..=j {
+                    let dot = F::<N>::dot_slices(&q[i * n..(i + 1) * n], &q[j * n..(j + 1) * n]);
+                    let target = if i == j { F::<N>::one() } else { F::<N>::zero() };
+                    let err = (dot - target).abs();
+                    if err > max_orth {
+                        max_orth = err;
+                    }
+                }
+            }
+            let tol = F::<N>::epsilon() * F::<N>::from_f64(512.0).unwrap();
+            assert!(
+                max_res <= tol * t_norm,
+                "N={N} n={n} clustered={clustered}: residual {max_res:?} > tol"
+            );
+            assert!(
+                max_orth <= tol,
+                "N={N} n={n} clustered={clustered}: orth {max_orth:?} > tol"
+            );
+        }
+        check::<4>(96, false);
+        check::<4>(96, true);
+        check::<8>(96, false);
+        check::<8>(96, true);
+    }
+
 }

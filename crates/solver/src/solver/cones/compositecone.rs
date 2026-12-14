@@ -932,12 +932,9 @@ where
 
         let ok = if let Some(ok) = queued {
             ok
-        } else if let Some(ok) = self.dispatch_parallel(
-            (),
-            |cone, rows, ()| {
-                skip(&rows) || cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
-            },
-        ) {
+        } else if let Some(ok) = self.dispatch_parallel((), |cone, rows, ()| {
+            skip(&rows) || cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
+        }) {
             ok
         } else {
             self.cones.iter_mut().zip(&self.rng_cones).all(|(c, rows)| {
@@ -1105,13 +1102,10 @@ where
             return self.mul_Hs_sharded(world, y, x);
         }
         if self
-            .dispatch_parallel(
-                (&mut *y, &mut *work),
-                |cone, rows, (y, work)| {
-                    cone.mul_Hs(y, &x[rows], work);
-                    true
-                },
-            )
+            .dispatch_parallel((&mut *y, &mut *work), |cone, rows, (y, work)| {
+                cone.mul_Hs(y, &x[rows], work);
+                true
+            })
             .is_some()
         {
             return;
@@ -1138,13 +1132,10 @@ where
             return self.Δs_sharded(world, out, ds, z);
         }
         if self
-            .dispatch_parallel(
-                (&mut *out, &mut *work),
-                |cone, rows, (out, work)| {
-                    cone.Δs_from_Δz_offset(out, &ds[rows.clone()], work, &z[rows]);
-                    true
-                },
-            )
+            .dispatch_parallel((&mut *out, &mut *work), |cone, rows, (out, work)| {
+                cone.Δs_from_Δz_offset(out, &ds[rows.clone()], work, &z[rows]);
+                true
+            })
             .is_some()
         {
             return;
@@ -1172,10 +1163,7 @@ where
             self.mpi_step_bounds(world, dz, ds, z, s, settings, αmax, false);
             true
         } else if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-            if αmax.is_finite()
-                && αmax > T::zero()
-                && !threading.sym_step_lanes.is_empty()
-            {
+            if αmax.is_finite() && αmax > T::zero() && !threading.sym_step_lanes.is_empty() {
                 self.sym_step_bounds.resize(self.cones.len(), (αmax, αmax));
                 threading.pool.install(|| {
                     cone_parallel::queued_sym_step_bounds(

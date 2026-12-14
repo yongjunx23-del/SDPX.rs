@@ -1144,7 +1144,7 @@ fn crt_tiled_timing() {
         for _ in 0..reps {
             for d in &digits {
                 let t = std::time::Instant::now();
-                let neg = pack(d.iter().copied(), crt.width, chunks, &mut mag).unwrap();
+                let neg = pack_slice(d, crt.width, &mut mag).unwrap();
                 packs += t.elapsed().as_secs_f64();
                 let t = std::time::Instant::now();
                 let v = F::<16>::from_scaled_integer(neg, &mag, 0);
@@ -1450,5 +1450,302 @@ fn svec_quadratic_zeroes_dirty_scratch_for_small_h() {
             got[col],
             want
         );
+    }
+}
+
+#[test]
+fn syr2k_upper_matches_exact_dots_bitwise() {
+    fn check_syr2k<const N: usize>(n: usize, k: usize, spread: i64, seed: u64) {
+        let mut rng = Lcg(seed);
+        for t in [b'N', b'T'] {
+            let (rows, cols) = if t == b'N' { (n, k) } else { (k, n) };
+            let lda = rows + 3;
+            let ldb = rows + 5;
+            let mut a = vec![F::<N>::zero(); lda * cols];
+            let mut b = vec![F::<N>::zero(); ldb * cols];
+            let ra = random::<N>(&mut rng, rows * cols, spread);
+            let rb = random::<N>(&mut rng, rows * cols, spread);
+            for c in 0..cols {
+                for r in 0..rows {
+                    a[r + c * lda] = ra[r + c * rows].clone();
+                    b[r + c * ldb] = rb[r + c * rows].clone();
+                }
+            }
+            let at = |i: usize, p: usize| -> &F<N> {
+                if t == b'N' { &a[i + p * lda] } else { &a[p + i * lda] }
+            };
+            let bt = |i: usize, p: usize| -> &F<N> {
+                if t == b'N' { &b[i + p * ldb] } else { &b[p + i * ldb] }
+            };
+            let tri_len = n * (n + 1) / 2;
+            let mut got = vec![F::<N>::zero(); tri_len];
+            assert!(syr2k_upper(t, n, k, &a, lda, &b, ldb, None, &mut got));
+            for j in 0..n {
+                for i in 0..=j {
+                    let expect = F::dot_fma(
+                        (0..k)
+                            .map(|p| (at(i, p), bt(j, p)))
+                            .chain((0..k).map(|p| (bt(i, p), at(j, p)))),
+                    );
+                    let idx = j * (j + 1) / 2 + i;
+                    assert!(
+                        got[idx] == expect || (got[idx].is_zero() && expect.is_zero()),
+                        "syr2k_upper t={} n={n} k={k} ({i},{j}): {:?} != {:?}",
+                        t as char,
+                        got[idx],
+                        expect
+                    );
+                }
+            }
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let mut got_pool = vec![F::<N>::zero(); tri_len];
+            assert!(syr2k_upper(t, n, k, &a, lda, &b, ldb, Some(&pool), &mut got_pool));
+            assert!(got_pool
+                .iter()
+                .zip(&got)
+                .all(|(x, y)| x == y || (x.is_zero() && y.is_zero())));
+        }
+    }
+    check_syr2k::<4>(7, 5, 40, 101);
+    check_syr2k::<4>(35, 32, 60, 102);
+    check_syr2k::<8>(19, 17, 50, 103);
+    check_syr2k::<12>(13, 21, 70, 104);
+}
+
+#[test]
+#[ignore]
+fn bench_rns_syr2k_and_mpfr_syevr() {
+    use crate::algebra::dense::blas::traits::XsyevrScalar;
+    use std::time::Instant;
+
+    fn bench_syr2k<const N: usize>(label: &str, n: usize, k: usize, iters: usize) {
+        let mut rng = Lcg(0x5a2b_c3d4);
+        let a = random::<N>(&mut rng, n * k, 40);
+        let b = random::<N>(&mut rng, n * k, 40);
+        let mut tri = vec![F::<N>::zero(); n * (n + 1) / 2];
+        let mut full = vec![F::<N>::zero(); n * n];
+        // Warmup
+        assert!(syr2k_upper(b'N', n, k, &a, n, &b, n, None, &mut tri));
+        assert!(gemm(b'N', b'T', n, n, k, &a, n, &b, n, false, None, &mut full, None));
+
+        let mut best_old = f64::INFINITY;
+        let mut best_new = f64::INFINITY;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            assert!(gemm(b'N', b'T', n, n, k, &a, n, &b, n, false, None, &mut full, None));
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            best_old = best_old.min(dt);
+
+            let t1 = Instant::now();
+            assert!(syr2k_upper(b'N', n, k, &a, n, &b, n, None, &mut tri));
+            let dt2 = t1.elapsed().as_secs_f64() * 1e3;
+            best_new = best_new.min(dt2);
+        }
+        eprintln!(
+            "syr2k {label} (n={n}, k={k}): old_gemm={best_old:.2} ms, new_syr2k_upper={best_new:.2} ms, speedup={:.2}x",
+            best_old / best_new
+        );
+    }
+
+    fn bench_syevr<const N: usize>(label: &str, n: usize, iters: usize) {
+        let mut rng = Lcg(0x1234_5678);
+        let mut a0 = vec![F::<N>::zero(); n * n];
+        for j in 0..n {
+            for i in 0..=j {
+                let v = F::<N>::from_f64(rng.next() * 2.0 - 1.0).unwrap();
+                a0[i + j * n] = v;
+                a0[j + i * n] = v;
+            }
+            a0[j + j * n] = a0[j + j * n] + F::<N>::from_f64(n as f64).unwrap();
+        }
+        let mut best = f64::INFINITY;
+        let mut w = vec![F::<N>::zero(); n];
+        let mut z = vec![F::<N>::zero(); n * n];
+        let mut isuppz = vec![0i32; 2 * n];
+        let lwork = (2 * n * n + 5 * n) as i32;
+        let liwork = (10 * n) as i32;
+        let mut work = vec![F::<N>::zero(); lwork as usize];
+        let mut iwork = vec![0i32; liwork as usize];
+        let mut info = 0i32;
+        for _ in 0..iters {
+            let mut a = a0.clone();
+            let t0 = Instant::now();
+            F::<N>::xsyevr(
+                b'V', b'A', b'U', n as i32, &mut a, n as i32,
+                F::zero(), F::zero(), 0, 0, F::zero(),
+                &mut 0, &mut w, &mut z, n as i32, &mut isuppz,
+                &mut work, lwork, &mut iwork, liwork, &mut info,
+            );
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(info, 0);
+            best = best.min(dt);
+        }
+        eprintln!("xsyevr('V') {label} (n={n}): {best:.2} ms");
+    }
+
+    bench_syr2k::<4>("Bits256", 128, 32, 5);
+    bench_syr2k::<8>("Bits512", 128, 32, 3);
+    bench_syevr::<4>("Bits256", 128, 3);
+    bench_syevr::<4>("Bits256", 256, 2);
+    bench_syevr::<8>("Bits512", 128, 2);
+}
+
+#[test]
+fn panel_residues_matvec_exact_bit_for_bit() {
+    fn check<const N: usize>(rows: usize, cols: usize, lda: usize, r0: usize, c0: usize) {
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15 ^ (rows as u64) ^ ((N as u64) << 32));
+        let mut a = vec![F::<N>::zero(); lda * cols];
+        for c in 0..cols {
+            for r in 0..rows {
+                let v = F::<N>::from_f64(rng.next() * 2.0 - 1.0).unwrap()
+                    + F::<N>::from_f64(rng.next() * 1e-18).unwrap();
+                a[r + c * lda] = v;
+            }
+        }
+        let m_sub = rows - r0;
+        let n_sub = cols - c0;
+        let v_n: Vec<F<N>> = (0..n_sub)
+            .map(|_| F::<N>::from_f64(rng.next() * 2.0 - 1.0).unwrap())
+            .collect();
+        let v_t: Vec<F<N>> = (0..m_sub)
+            .map(|_| F::<N>::from_f64(rng.next() * 2.0 - 1.0).unwrap())
+            .collect();
+
+        let mut panel = PanelResidues::new(&a, rows, cols, lda, 96).expect("panel plan");
+
+        // 1. A_sub * v_n
+        let mut out_n = vec![F::<N>::zero(); m_sub];
+        assert!(panel.matvec_sub(r0, rows, c0, cols, &v_n, &mut out_n));
+        for i in 0..m_sub {
+            let row_i: Vec<F<N>> = (0..n_sub).map(|j| a[(r0 + i) + (c0 + j) * lda]).collect();
+            let exact = F::<N>::dot_slices(&row_i, &v_n);
+            assert_eq!(out_n[i], exact, "matvec_sub mismatch at N={N} row={i}");
+        }
+
+        // 2. A_sub^T * v_t
+        let mut out_t = vec![F::<N>::zero(); n_sub];
+        assert!(panel.matvec_t_sub(r0, rows, c0, cols, &v_t, &mut out_t));
+        for j in 0..n_sub {
+            let col_j = &a[(r0 + (c0 + j) * lda)..(rows + (c0 + j) * lda)];
+            let exact = F::<N>::dot_slices(col_j, &v_t);
+            assert_eq!(out_t[j], exact, "matvec_t_sub mismatch at N={N} col={j}");
+        }
+
+        // 3. Wide-spread vector cleanly returns false (fallback to exactdot)
+        let mut wide_v = v_n.clone();
+        wide_v[0] = F::<N>::from_f64(1.0).unwrap();
+        wide_v[1] = F::<N>::from_f64(1.0).unwrap().scale_pow2(-200);
+        let mut out_wide = vec![F::<N>::zero(); m_sub];
+        assert!(!panel.matvec_sub(r0, rows, c0, cols, &wide_v, &mut out_wide));
+    }
+
+    // Odd sizes exercise 32-row, 8-row, and scalar tails, plus lda > rows.
+    check::<4>(73, 69, 85, 7, 5);
+    check::<8>(67, 61, 79, 3, 9);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn gemm_cached_avx512f_matches_decoded_int_gemm_bit_for_bit() {
+    if !(crate::algebra::has_avx512f() && avx2()) {
+        return;
+    }
+    let mut rng = Lcg(0x517c_c1b7_2722_0a95);
+    let cases = [
+        (1, 1, 1),
+        (7, 8, 3),
+        (8, 9, 4),
+        (16, 17, 7),
+        (23, 8, 13),
+        (24, 16, 19),
+        (25, 19, 31),
+        (49, 25, 65),
+        (150, 130, 260),
+    ];
+    for narrow in [true, false] {
+        for &(m, n, k) in &cases {
+            for &ta in &[b'N', b'T'] {
+                for &tb in &[b'N', b'T'] {
+                    let (a_rows, a_cols) = if ta == b'N' { (m, k) } else { (k, m) };
+                    let (b_rows, b_cols) = if tb == b'N' { (k, n) } else { (n, k) };
+                    let lda = a_rows + 3;
+                    let ldb = b_rows + 5;
+                    let a_off = 11;
+                    let b_off = 17;
+                    let a_total = a_off + lda * a_cols + 7;
+                    let b_total = b_off + ldb * b_cols + 7;
+
+                    let make_store = |len: usize, rng: &mut Lcg| -> (CachedResidues, Vec<f64>) {
+                        if narrow {
+                            let mut lo = vec![0u16; len];
+                            let mut hi = vec![0i8; len];
+                            let mut f = vec![0.0f64; len];
+                            for i in 0..len {
+                                // Balanced signed 23-bit integer in (-2^22, 2^22).
+                                let v = ((rng.next() * 2.0 - 1.0) * 4_000_000.0) as i32;
+                                lo[i] = (v & 0xffff) as u16;
+                                hi[i] = (v >> 16) as i8;
+                                f[i] = v as f64;
+                            }
+                            (CachedResidues::Narrow(lo, hi), f)
+                        } else {
+                            let mut w = vec![0.0f32; len];
+                            let mut f = vec![0.0f64; len];
+                            for i in 0..len {
+                                let v = ((rng.next() * 2.0 - 1.0) * 4_000_000.0) as i32;
+                                w[i] = v as f32;
+                                f[i] = (v as f32) as f64;
+                            }
+                            (CachedResidues::Wide(w), f)
+                        }
+                    };
+
+                    let (ra, fa) = make_store(a_total, &mut rng);
+                    let (rb, fb) = make_store(b_total, &mut rng);
+
+                    let ldc = m + 2;
+                    for &acc in &[false, true] {
+                        let init: Vec<f64> = (0..ldc * n)
+                            .map(|i| if acc { ((i as i32 % 17) - 8) as f64 } else { -999.0 })
+                            .collect();
+                        let mut got = init.clone();
+                        let mut want = init;
+                        microgemm::gemm_cached_avx512f(
+                            ta, tb, m, n, k, &ra, a_off, lda, &rb, b_off, ldb, &mut got, ldc, acc,
+                        );
+                        microgemm::gemm_f64(
+                            ta,
+                            tb,
+                            m,
+                            n,
+                            k,
+                            &fa[a_off..],
+                            lda,
+                            &fb[b_off..],
+                            ldb,
+                            &mut want,
+                            ldc,
+                            acc,
+                        );
+                        for j in 0..n {
+                            for i in 0..m {
+                                assert_eq!(
+                                    got[i + j * ldc].to_bits(),
+                                    want[i + j * ldc].to_bits(),
+                                    "mismatch narrow={narrow} ta={} tb={} m={m} n={n} k={k} acc={acc} ({i},{j}): {} vs {}",
+                                    ta as char,
+                                    tb as char,
+                                    got[i + j * ldc],
+                                    want[i + j * ldc],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

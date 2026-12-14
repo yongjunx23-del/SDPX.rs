@@ -731,7 +731,12 @@ pub(super) fn subtract_contributions<T: FloatT>(
     // Scalar leaves over a densely coupled border (the singleton subtrees of
     // an elimination-tree arrow): one exact Gram `Yᵀdiag(d⁻¹)Y`, each entry
     // rounded once, replaces a rounded term per leaf and entry.
-    if T::IS_MPFR && leaves.len() > 1 && leaves.iter().all(|l| l.ids.len() == 1 && l.product.is_empty()) {
+    if T::IS_MPFR
+        && leaves.len() > 1
+        && leaves
+            .iter()
+            .all(|l| l.ids.len() == 1 && l.product.is_empty())
+    {
         let coupled: usize = leaves.iter().map(|l| l.coupled.len()).sum();
         if 2 * coupled >= leaves.len() * t {
             return subtract_scalar_leaves(leaves, s, t, pool);
@@ -796,7 +801,16 @@ fn subtract_scalar_leaves<T: FloatT>(
     }
     let dinv: Vec<T> = leaves.iter().map(|l| l.factor.dinv[0]).collect();
     let mut gram = vec![T::zero(); t * t];
-    exact_gram_upper(t, k, &y, GramLayout::Columns, Some(&dinv[..]), &mut gram, pool, None);
+    exact_gram_upper(
+        t,
+        k,
+        &y,
+        GramLayout::Columns,
+        Some(&dinv[..]),
+        &mut gram,
+        pool,
+        None,
+    );
     for j in 0..t {
         for i in 0..=j {
             s[i + j * t] -= gram[i + j * t];

@@ -140,6 +140,31 @@ impl<const N: usize> MpFloat<N> {
             }
         }
     }
+
+    /// Convert to another inline MPFR limb width `M` (exact zero-extension when
+    /// `M >= N`, truncation toward zero to the top `M * 64` bits when `M < N`).
+    #[inline]
+    pub fn to_precision<const M: usize>(&self) -> MpFloat<M> {
+        let mut limbs = [0u64; M];
+        if self.kind.abs() == mpfr::REGULAR_KIND {
+            if M >= N {
+                limbs[M - N..M].copy_from_slice(&self.limbs);
+            } else {
+                limbs.copy_from_slice(&self.limbs[N - M..N]);
+            }
+            MpFloat {
+                limbs,
+                kind: self.kind,
+                exponent: self.exponent,
+            }
+        } else {
+            MpFloat {
+                limbs,
+                kind: self.kind,
+                exponent: 0,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

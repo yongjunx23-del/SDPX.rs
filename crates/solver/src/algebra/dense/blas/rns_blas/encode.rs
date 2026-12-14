@@ -322,24 +322,50 @@ pub(super) fn fill_chunk<const N: usize>(value: &F<N>, row: &mut [f64], chunks: 
     if j0 >= j1 {
         return;
     }
-    let sign = if negative { -1.0 } else { 1.0 };
     let mut j = j0;
     // Only the first chunk can start below bit 0.
     if width as i64 * (j as i64) < delta {
-        row[j * PANEL] = sign * bits_at(limbs, width as i64 * j as i64 - delta, width) as f64;
+        let v = bits_at(limbs, width as i64 * j as i64 - delta, width) as f64;
+        row[j * PANEL] = if negative { -v } else { v };
         j += 1;
     }
-    // Later chunks start at bit s < P, so limb s/64 exists.
+    if j >= j1 {
+        return;
+    }
+    // Pad with one zero limb so every chunk extraction is branchless (shrd).
+    let mut ext = [0u64; 33];
+    debug_assert!(N <= 32);
+    ext[..N].copy_from_slice(limbs);
     let mask = (1u64 << width) - 1;
     let mut s = width as usize * j - delta as usize;
-    for j in j..j1 {
-        let (li, off) = (s / 64, s % 64);
-        let mut x = limbs[li] >> off;
-        if off != 0 && li + 1 < N {
-            x |= limbs[li + 1] << (64 - off);
+    let step = width as usize;
+    assert!((j1 - 1) * PANEL < row.len());
+    let row_ptr = row.as_mut_ptr();
+    if negative {
+        for j in j..j1 {
+            let li = s >> 6;
+            let off = (s & 63) as u32;
+            // SAFETY: s < P = 64*N <= 64*32, so li + 1 <= N < 33; j < j1 bounds row_ptr.
+            let x = unsafe {
+                let lo = *ext.get_unchecked(li) as u128;
+                let hi = *ext.get_unchecked(li + 1) as u128;
+                (((lo | (hi << 64)) >> off) as u64) & mask
+            };
+            unsafe { *row_ptr.add(j * PANEL) = -(x as f64) };
+            s += step;
         }
-        row[j * PANEL] = sign * (x & mask) as f64;
-        s += width as usize;
+    } else {
+        for j in j..j1 {
+            let li = s >> 6;
+            let off = (s & 63) as u32;
+            let x = unsafe {
+                let lo = *ext.get_unchecked(li) as u128;
+                let hi = *ext.get_unchecked(li + 1) as u128;
+                (((lo | (hi << 64)) >> off) as u64) & mask
+            };
+            unsafe { *row_ptr.add(j * PANEL) = x as f64 };
+            s += step;
+        }
     }
 }
 
@@ -453,6 +479,44 @@ pub(super) fn group_residues_with_weights(
     // No clearing: the kernel writes every entry.
     ensure_scratch(out, m.len * (q1 - q0));
     let len = m.len;
+    #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn wide512_out(
+            m: ChunkView<'_>,
+            plan: &Plan,
+            w: &[f64],
+            q0: usize,
+            q1: usize,
+            out: &mut [f64],
+            len: usize,
+        ) {
+            use std::arch::x86_64::_mm512_storeu_pd;
+            let base = out.as_mut_ptr();
+            unsafe {
+                panel_residues_wide512(m, plan, w, q0, q1, |qi, r0, take, v| {
+                    let dst = base.add(qi * len + r0);
+                    if take == PANEL {
+                        _mm512_storeu_pd(dst, v[0]);
+                        _mm512_storeu_pd(dst.add(8), v[1]);
+                        _mm512_storeu_pd(dst.add(16), v[2]);
+                        _mm512_storeu_pd(dst.add(24), v[3]);
+                    } else {
+                        let mut tmp = [0.0f64; PANEL];
+                        let tp = tmp.as_mut_ptr();
+                        _mm512_storeu_pd(tp, v[0]);
+                        _mm512_storeu_pd(tp.add(8), v[1]);
+                        _mm512_storeu_pd(tp.add(16), v[2]);
+                        _mm512_storeu_pd(tp.add(24), v[3]);
+                        std::ptr::copy_nonoverlapping(tp, dst, take);
+                    }
+                });
+            }
+        }
+        // SAFETY: CPU supports AVX-512F and `out` has length `len * (q1 - q0)`.
+        unsafe { wide512_out(m, plan, w, q0, q1, out, len) };
+        return;
+    }
     panel_residues_with_weights(m, plan, w, q0, q1, |qi, r0, res| {
         out[qi * len + r0..][..res.len()].copy_from_slice(res)
     });
@@ -566,6 +630,147 @@ pub(super) fn panel_residues(
     panel_residues_with_weights(m, plan, &w, q0, q1, sink);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn panel_residues_wide512(
+    m: ChunkView<'_>,
+    plan: &Plan,
+    w: &[f64],
+    q0: usize,
+    q1: usize,
+    mut emit: impl FnMut(usize, usize, usize, [std::arch::x86_64::__m512d; 4]),
+) {
+    use std::arch::x86_64::{
+        __m512d, _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+        _mm512_cmp_pd_mask, _mm512_fmadd_pd, _mm512_fnmadd_pd, _mm512_loadu_pd,
+        _mm512_mask_add_pd, _mm512_mask_sub_pd, _mm512_mul_pd, _mm512_roundscale_pd,
+        _mm512_set1_pd, _mm512_setzero_pd,
+    };
+    #[inline(always)]
+    unsafe fn reduce_zmm(
+        v: __m512d,
+        vp: __m512d,
+        vpinv: __m512d,
+        vhalf: __m512d,
+        vnhalf: __m512d,
+    ) -> __m512d {
+        let q = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_pd(v, vpinv),
+        );
+        let r = _mm512_fnmadd_pd(q, vp, v);
+        let gt = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(r, vhalf);
+        let r = _mm512_mask_sub_pd(r, gt, r, vp);
+        let lt = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(r, vnhalf);
+        _mm512_mask_add_pd(r, lt, r, vp)
+    }
+    let chunks = m.chunks;
+    for (i, panel) in m.e.chunks_exact(PANEL * chunks).enumerate() {
+        let r0 = i * PANEL;
+        if r0 >= m.len {
+            break;
+        }
+        let take = PANEL.min(m.len - r0);
+        let (columns, _) = panel.as_chunks::<PANEL>();
+        let mut q = q0;
+        // Process 4 primes per column stream (16 ZMM accumulators, 4x fewer L1 loads).
+        while q + 4 <= q1 {
+            let mut a0 = [_mm512_setzero_pd(); 4];
+            let mut a1 = [_mm512_setzero_pd(); 4];
+            let mut a2 = [_mm512_setzero_pd(); 4];
+            let mut a3 = [_mm512_setzero_pd(); 4];
+            let w0 = &w[q * chunks..(q + 1) * chunks];
+            let w1 = &w[(q + 1) * chunks..(q + 2) * chunks];
+            let w2 = &w[(q + 2) * chunks..(q + 3) * chunks];
+            let w3 = &w[(q + 3) * chunks..(q + 4) * chunks];
+            for (j, column) in columns.iter().enumerate() {
+                let ptr = column.as_ptr();
+                // SAFETY: `column` has length `PANEL == 32 == 4 * 8`.
+                let (c0, c1, c2, c3) = unsafe {
+                    (
+                        _mm512_loadu_pd(ptr),
+                        _mm512_loadu_pd(ptr.add(8)),
+                        _mm512_loadu_pd(ptr.add(16)),
+                        _mm512_loadu_pd(ptr.add(24)),
+                    )
+                };
+                let k0 = _mm512_set1_pd(w0[j]);
+                a0[0] = _mm512_fmadd_pd(c0, k0, a0[0]);
+                a0[1] = _mm512_fmadd_pd(c1, k0, a0[1]);
+                a0[2] = _mm512_fmadd_pd(c2, k0, a0[2]);
+                a0[3] = _mm512_fmadd_pd(c3, k0, a0[3]);
+                let k1 = _mm512_set1_pd(w1[j]);
+                a1[0] = _mm512_fmadd_pd(c0, k1, a1[0]);
+                a1[1] = _mm512_fmadd_pd(c1, k1, a1[1]);
+                a1[2] = _mm512_fmadd_pd(c2, k1, a1[2]);
+                a1[3] = _mm512_fmadd_pd(c3, k1, a1[3]);
+                let k2 = _mm512_set1_pd(w2[j]);
+                a2[0] = _mm512_fmadd_pd(c0, k2, a2[0]);
+                a2[1] = _mm512_fmadd_pd(c1, k2, a2[1]);
+                a2[2] = _mm512_fmadd_pd(c2, k2, a2[2]);
+                a2[3] = _mm512_fmadd_pd(c3, k2, a2[3]);
+                let k3 = _mm512_set1_pd(w3[j]);
+                a3[0] = _mm512_fmadd_pd(c0, k3, a3[0]);
+                a3[1] = _mm512_fmadd_pd(c1, k3, a3[1]);
+                a3[2] = _mm512_fmadd_pd(c2, k3, a3[2]);
+                a3[3] = _mm512_fmadd_pd(c3, k3, a3[3]);
+            }
+            for (off, acc) in [a0, a1, a2, a3].iter().enumerate() {
+                let qq = q + off;
+                let p = plan.p[qq];
+                let vp = _mm512_set1_pd(p);
+                let vpinv = _mm512_set1_pd(plan.pinv[qq]);
+                let vhalf = _mm512_set1_pd(0.5 * p);
+                let vnhalf = _mm512_set1_pd(-0.5 * p);
+                let reduced = unsafe {
+                    [
+                        reduce_zmm(acc[0], vp, vpinv, vhalf, vnhalf),
+                        reduce_zmm(acc[1], vp, vpinv, vhalf, vnhalf),
+                        reduce_zmm(acc[2], vp, vpinv, vhalf, vnhalf),
+                        reduce_zmm(acc[3], vp, vpinv, vhalf, vnhalf),
+                    ]
+                };
+                emit(qq - q0, r0, take, reduced);
+            }
+            q += 4;
+        }
+        while q < q1 {
+            let mut a0 = [_mm512_setzero_pd(); 4];
+            let w0 = &w[q * chunks..(q + 1) * chunks];
+            for (j, column) in columns.iter().enumerate() {
+                let ptr = column.as_ptr();
+                let (c0, c1, c2, c3) = unsafe {
+                    (
+                        _mm512_loadu_pd(ptr),
+                        _mm512_loadu_pd(ptr.add(8)),
+                        _mm512_loadu_pd(ptr.add(16)),
+                        _mm512_loadu_pd(ptr.add(24)),
+                    )
+                };
+                let k0 = _mm512_set1_pd(w0[j]);
+                a0[0] = _mm512_fmadd_pd(c0, k0, a0[0]);
+                a0[1] = _mm512_fmadd_pd(c1, k0, a0[1]);
+                a0[2] = _mm512_fmadd_pd(c2, k0, a0[2]);
+                a0[3] = _mm512_fmadd_pd(c3, k0, a0[3]);
+            }
+            let p = plan.p[q];
+            let vp = _mm512_set1_pd(p);
+            let vpinv = _mm512_set1_pd(plan.pinv[q]);
+            let vhalf = _mm512_set1_pd(0.5 * p);
+            let vnhalf = _mm512_set1_pd(-0.5 * p);
+            let reduced = unsafe {
+                [
+                    reduce_zmm(a0[0], vp, vpinv, vhalf, vnhalf),
+                    reduce_zmm(a0[1], vp, vpinv, vhalf, vnhalf),
+                    reduce_zmm(a0[2], vp, vpinv, vhalf, vnhalf),
+                    reduce_zmm(a0[3], vp, vpinv, vhalf, vnhalf),
+                ]
+            };
+            emit(q - q0, r0, take, reduced);
+            q += 1;
+        }
+    }
+}
+
 pub(super) fn panel_residues_with_weights(
     m: ChunkView<'_>,
     plan: &Plan,
@@ -611,6 +816,33 @@ pub(super) fn panel_residues_with_weights(
                 sink(q - q0, r0, &res[..take]);
             }
         }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn wide512(
+            m: ChunkView<'_>,
+            plan: &Plan,
+            w: &[f64],
+            q0: usize,
+            q1: usize,
+            mut sink: impl FnMut(usize, usize, &[f64]),
+        ) {
+            use std::arch::x86_64::_mm512_storeu_pd;
+            let mut res = [0.0f64; PANEL];
+            unsafe {
+                panel_residues_wide512(m, plan, w, q0, q1, |qi, r0, take, v| {
+                    let rptr = res.as_mut_ptr();
+                    _mm512_storeu_pd(rptr, v[0]);
+                    _mm512_storeu_pd(rptr.add(8), v[1]);
+                    _mm512_storeu_pd(rptr.add(16), v[2]);
+                    _mm512_storeu_pd(rptr.add(24), v[3]);
+                    sink(qi, r0, &res[..take]);
+                });
+            }
+        }
+        // SAFETY: the CPU supports AVX-512F.
+        return unsafe { wide512(m, plan, w, q0, q1, sink) };
     }
     #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
@@ -680,6 +912,17 @@ impl Store {
     /// SAFETY: the entries are allocated and written by this caller alone.
     #[inline(always)]
     unsafe fn put(self, at: usize, values: &[f64]) {
+        #[cfg(target_arch = "x86_64")]
+        if values.len() >= 8 && crate::algebra::has_avx512f() {
+            // SAFETY: CPU supports AVX-512F and caller guarantees `at..at + n` is writable.
+            unsafe { self.put_avx512(at, values) };
+            return;
+        }
+        unsafe { self.put_scalar(at, values) };
+    }
+
+    #[inline(always)]
+    unsafe fn put_scalar(self, at: usize, values: &[f64]) {
         let n = values.len();
         match self {
             Store::Narrow(lo, hi) => {
@@ -701,6 +944,88 @@ impl Store {
                 };
                 for (w, &v) in w.iter_mut().zip(values) {
                     w.write(v as f32);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn put_avx512(self, at: usize, values: &[f64]) {
+        use std::arch::x86_64::{
+            __m128i, __m256i, _mm_storel_epi64, _mm_storeu_si128, _mm256_castsi256_si128,
+            _mm256_storeu_ps, _mm256_storeu_si256, _mm512_castsi256_si512, _mm512_cvtepi32_epi16,
+            _mm512_cvtepi32_epi8, _mm512_cvtpd_ps, _mm512_cvttpd_epi32, _mm512_inserti64x4,
+            _mm512_loadu_pd, _mm512_srai_epi32,
+        };
+        let mut rem = values.len();
+        let mut vp = values.as_ptr();
+        match self {
+            Store::Narrow(lo, hi) => {
+                let mut lp = unsafe { lo.add(at) };
+                let mut hp = unsafe { hi.add(at) };
+                while rem >= 16 {
+                    let v0 = unsafe { _mm512_loadu_pd(vp) };
+                    let v1 = unsafe { _mm512_loadu_pd(vp.add(8)) };
+                    let i0 = _mm512_cvttpd_epi32(v0);
+                    let i1 = _mm512_cvttpd_epi32(v1);
+                    let iv = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(i0), i1);
+                    let vlo = _mm512_cvtepi32_epi16(iv);
+                    let vhi = _mm512_cvtepi32_epi8(_mm512_srai_epi32::<16>(iv));
+                    unsafe {
+                        _mm256_storeu_si256(lp as *mut __m256i, vlo);
+                        _mm_storeu_si128(hp as *mut __m128i, vhi);
+                        vp = vp.add(16);
+                        lp = lp.add(16);
+                        hp = hp.add(16);
+                    }
+                    rem -= 16;
+                }
+                if rem >= 8 {
+                    let v0 = unsafe { _mm512_loadu_pd(vp) };
+                    let i0 = _mm512_cvttpd_epi32(v0);
+                    let iv = _mm512_castsi256_si512(i0);
+                    let vlo = _mm512_cvtepi32_epi16(iv);
+                    let vhi = _mm512_cvtepi32_epi8(_mm512_srai_epi32::<16>(iv));
+                    unsafe {
+                        _mm_storeu_si128(lp as *mut __m128i, _mm256_castsi256_si128(vlo));
+                        _mm_storel_epi64(hp as *mut __m128i, vhi);
+                        vp = vp.add(8);
+                        lp = lp.add(8);
+                        hp = hp.add(8);
+                    }
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    unsafe {
+                        let v = *vp as i32;
+                        lp.write(v as u16);
+                        hp.write((v >> 16) as i8);
+                        vp = vp.add(1);
+                        lp = lp.add(1);
+                        hp = hp.add(1);
+                    }
+                    rem -= 1;
+                }
+            }
+            Store::Wide(w) => {
+                let mut wp = unsafe { w.add(at) };
+                while rem >= 8 {
+                    let v0 = unsafe { _mm512_loadu_pd(vp) };
+                    unsafe {
+                        _mm256_storeu_ps(wp, _mm512_cvtpd_ps(v0));
+                        vp = vp.add(8);
+                        wp = wp.add(8);
+                    }
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    unsafe {
+                        wp.write(*vp as f32);
+                        vp = vp.add(1);
+                        wp = wp.add(1);
+                    }
+                    rem -= 1;
                 }
             }
         }
@@ -787,20 +1112,166 @@ impl CachedResidues {
                             }
                         }
                     }
-                    for q0 in (primes.start..primes.end).step_by(16) {
-                        let q1 = (q0 + 16).min(primes.end);
-                        let q_base = q0 - primes.start;
-                        panel_residues_with_weights(
-                            m.rows(0, rows),
-                            plan,
-                            &w_table,
-                            q0,
-                            q1,
-                            |qi, r, res| {
-                                // SAFETY: way w alone writes entries r0..r1 of every prime.
-                                unsafe { store.put((q_base + qi) * len + b0 + r, res) }
-                            },
-                        );
+                    #[cfg(target_arch = "x86_64")]
+                    let used_avx512 = if crate::algebra::has_avx512f() {
+                        #[target_feature(enable = "avx512f")]
+                        unsafe fn wide512_store(
+                            m: ChunkView<'_>,
+                            plan: &Plan,
+                            w_table: &[f64],
+                            primes: std::ops::Range<usize>,
+                            store: Store,
+                            len: usize,
+                            b0: usize,
+                        ) {
+                            use std::arch::x86_64::{
+                                __m128i, __m256i, _mm_storeu_si128, _mm256_storeu_ps,
+                                _mm256_storeu_si256, _mm512_castsi256_si512,
+                                _mm512_cvtepi32_epi16, _mm512_cvtepi32_epi8, _mm512_cvtpd_ps,
+                                _mm512_cvttpd_epi32, _mm512_inserti64x4, _mm512_srai_epi32,
+                                _mm512_storeu_pd,
+                            };
+                            match store {
+                                Store::Narrow(lo, hi) => {
+                                    for q0 in (primes.start..primes.end).step_by(16) {
+                                        let q1 = (q0 + 16).min(primes.end);
+                                        let q_base = q0 - primes.start;
+                                        unsafe {
+                                            panel_residues_wide512(
+                                                m,
+                                                plan,
+                                                w_table,
+                                                q0,
+                                                q1,
+                                                |qi, r, take, v| {
+                                                    let at = (q_base + qi) * len + b0 + r;
+                                                    if take == PANEL {
+                                                        let i0 = _mm512_cvttpd_epi32(v[0]);
+                                                        let i1 = _mm512_cvttpd_epi32(v[1]);
+                                                        let iv01 = _mm512_inserti64x4::<1>(
+                                                            _mm512_castsi256_si512(i0),
+                                                            i1,
+                                                        );
+                                                        let lp = lo.add(at);
+                                                        let hp = hi.add(at);
+                                                        _mm256_storeu_si256(
+                                                            lp as *mut __m256i,
+                                                            _mm512_cvtepi32_epi16(iv01),
+                                                        );
+                                                        _mm_storeu_si128(
+                                                            hp as *mut __m128i,
+                                                            _mm512_cvtepi32_epi8(
+                                                                _mm512_srai_epi32::<16>(iv01),
+                                                            ),
+                                                        );
+                                                        let i2 = _mm512_cvttpd_epi32(v[2]);
+                                                        let i3 = _mm512_cvttpd_epi32(v[3]);
+                                                        let iv23 = _mm512_inserti64x4::<1>(
+                                                            _mm512_castsi256_si512(i2),
+                                                            i3,
+                                                        );
+                                                        _mm256_storeu_si256(
+                                                            lp.add(16) as *mut __m256i,
+                                                            _mm512_cvtepi32_epi16(iv23),
+                                                        );
+                                                        _mm_storeu_si128(
+                                                            hp.add(16) as *mut __m128i,
+                                                            _mm512_cvtepi32_epi8(
+                                                                _mm512_srai_epi32::<16>(iv23),
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        let mut tmp = [0.0f64; PANEL];
+                                                        let tp = tmp.as_mut_ptr();
+                                                        _mm512_storeu_pd(tp, v[0]);
+                                                        _mm512_storeu_pd(tp.add(8), v[1]);
+                                                        _mm512_storeu_pd(tp.add(16), v[2]);
+                                                        _mm512_storeu_pd(tp.add(24), v[3]);
+                                                        store.put_avx512(at, &tmp[..take]);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                Store::Wide(wptr) => {
+                                    for q0 in (primes.start..primes.end).step_by(16) {
+                                        let q1 = (q0 + 16).min(primes.end);
+                                        let q_base = q0 - primes.start;
+                                        unsafe {
+                                            panel_residues_wide512(
+                                                m,
+                                                plan,
+                                                w_table,
+                                                q0,
+                                                q1,
+                                                |qi, r, take, v| {
+                                                    let at = (q_base + qi) * len + b0 + r;
+                                                    if take == PANEL {
+                                                        let wp = wptr.add(at);
+                                                        _mm256_storeu_ps(wp, _mm512_cvtpd_ps(v[0]));
+                                                        _mm256_storeu_ps(
+                                                            wp.add(8),
+                                                            _mm512_cvtpd_ps(v[1]),
+                                                        );
+                                                        _mm256_storeu_ps(
+                                                            wp.add(16),
+                                                            _mm512_cvtpd_ps(v[2]),
+                                                        );
+                                                        _mm256_storeu_ps(
+                                                            wp.add(24),
+                                                            _mm512_cvtpd_ps(v[3]),
+                                                        );
+                                                    } else {
+                                                        let mut tmp = [0.0f64; PANEL];
+                                                        let tp = tmp.as_mut_ptr();
+                                                        _mm512_storeu_pd(tp, v[0]);
+                                                        _mm512_storeu_pd(tp.add(8), v[1]);
+                                                        _mm512_storeu_pd(tp.add(16), v[2]);
+                                                        _mm512_storeu_pd(tp.add(24), v[3]);
+                                                        store.put_avx512(at, &tmp[..take]);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // SAFETY: CPU supports AVX-512F and way w alone writes entries r0..r1 of every prime.
+                        unsafe {
+                            wide512_store(
+                                m.rows(0, rows),
+                                plan,
+                                &w_table,
+                                primes.clone(),
+                                store,
+                                len,
+                                b0,
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let used_avx512 = false;
+                    if !used_avx512 {
+                        for q0 in (primes.start..primes.end).step_by(16) {
+                            let q1 = (q0 + 16).min(primes.end);
+                            let q_base = q0 - primes.start;
+                            panel_residues_with_weights(
+                                m.rows(0, rows),
+                                plan,
+                                &w_table,
+                                q0,
+                                q1,
+                                |qi, r, res| {
+                                    // SAFETY: way w alone writes entries r0..r1 of every prime.
+                                    unsafe { store.put((q_base + qi) * len + b0 + r, res) }
+                                },
+                            );
+                        }
                     }
                 }
             });
@@ -861,6 +1332,65 @@ impl CachedResidues {
                     }
                 }
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::algebra::has_avx512f() && avx2() {
+            #[target_feature(enable = "avx512f,avx2")]
+            unsafe fn wide512(res: &CachedResidues, start: usize, out: &mut [MaybeUninit<f64>]) {
+                use std::arch::x86_64::{
+                    __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm256_cvtepi8_epi32,
+                    _mm256_cvtepu16_epi32, _mm256_loadu_ps, _mm256_or_si256, _mm256_slli_epi32,
+                    _mm512_cvtepi32_pd, _mm512_cvtps_pd, _mm512_storeu_pd,
+                };
+                let len = out.len();
+                let mut op = out.as_mut_ptr().cast::<f64>();
+                let mut rem = len;
+                match res {
+                    CachedResidues::Narrow(lo, hi) => {
+                        let lo_s = &lo[start..start + len];
+                        let hi_s = &hi[start..start + len];
+                        let mut lp = lo_s.as_ptr();
+                        let mut hp = hi_s.as_ptr();
+                        while rem >= 8 {
+                            let vlo =
+                                _mm256_cvtepu16_epi32(unsafe { _mm_loadu_si128(lp as *const __m128i) });
+                            let vhi = _mm256_slli_epi32::<16>(_mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(hp as *const __m128i)
+                            }));
+                            let iv = _mm256_or_si256(vlo, vhi);
+                            let fv = _mm512_cvtepi32_pd(iv);
+                            unsafe { _mm512_storeu_pd(op, fv) };
+                            lp = unsafe { lp.add(8) };
+                            hp = unsafe { hp.add(8) };
+                            op = unsafe { op.add(8) };
+                            rem -= 8;
+                        }
+                        for i in 0..rem {
+                            unsafe {
+                                op.add(i).write((((*hp.add(i) as i32) << 16) | *lp.add(i) as i32) as f64);
+                            }
+                        }
+                    }
+                    CachedResidues::Wide(w) => {
+                        let ws = &w[start..start + len];
+                        let mut wp = ws.as_ptr();
+                        while rem >= 8 {
+                            let fv = _mm512_cvtps_pd(unsafe { _mm256_loadu_ps(wp) });
+                            unsafe { _mm512_storeu_pd(op, fv) };
+                            wp = unsafe { wp.add(8) };
+                            op = unsafe { op.add(8) };
+                            rem -= 8;
+                        }
+                        for i in 0..rem {
+                            unsafe {
+                                op.add(i).write(*wp.add(i) as f64);
+                            }
+                        }
+                    }
+                }
+            }
+            // SAFETY: the CPU supports AVX-512F and AVX2.
+            return unsafe { wide512(self, start, out) };
         }
         #[cfg(target_arch = "x86_64")]
         if avx2() {

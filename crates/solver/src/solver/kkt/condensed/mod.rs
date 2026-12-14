@@ -1399,7 +1399,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let sub = |(v, b): (&mut [T], &[T])| v.iter_mut().zip(b).for_each(|(v, &b)| *v -= b);
             match self.pool.as_deref() {
                 Some(pool) => pool.install(|| match crate::algebra::row_chunk::<T>(bz.len()) {
-                    Some(c) => self.workz.par_chunks_mut(c).zip(bz.par_chunks(c)).for_each(sub),
+                    Some(c) => self
+                        .workz
+                        .par_chunks_mut(c)
+                        .zip(bz.par_chunks(c))
+                        .for_each(sub),
                     None => sub((&mut self.workz, bz)),
                 }),
                 None => sub((&mut self.workz, bz)),

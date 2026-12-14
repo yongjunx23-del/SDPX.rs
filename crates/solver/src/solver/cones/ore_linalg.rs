@@ -244,13 +244,19 @@ pub(super) fn cholesky<T: FloatT>(n: usize, a: &mut [T]) -> bool {
         }
         return true;
     }
-    cholesky_dots(n, a)
+    if !cholesky_dots(n, a, n) {
+        return false;
+    }
+    for j in 1..n {
+        a[j * n..j * n + j].fill(T::zero());
+    }
+    true
 }
 
-/// Wide [`cholesky`] of order `n`, left-looking on rows: each entry one
-/// exact dot product rounded once (3× faster than potrf's FMA chains at
-/// order 72).
-fn cholesky_dots<T: FloatT>(n: usize, a: &mut [T]) -> bool {
+/// Wide [`cholesky`] of the order-`n` block at `a` (leading dimension `ld`),
+/// left-looking on rows, writing only the lower triangle (upper untouched):
+/// each entry one exact dot product rounded once.
+fn cholesky_dots<T: FloatT>(n: usize, a: &mut [T], ld: usize) -> bool {
     use sdpx_arithmetic::inner_parallel as ip;
     crate::algebra::scratch::with_scratch(|(r, col): &mut (Vec<T>, Vec<T>)| {
         r.resize(n * n, T::zero());
@@ -258,15 +264,17 @@ fn cholesky_dots<T: FloatT>(n: usize, a: &mut [T]) -> bool {
         let grain = (ip::grain() / 4 / ip::weight(T::precision_bits() as usize)).max(1);
         for j in 0..n {
             let rj = j * n;
-            let d = a[j + j * n] - T::dot_slices(&r[rj..rj + j], &r[rj..rj + j]);
+            let aj = j * ld;
+            let d = a[j + aj] - T::dot_slices(&r[rj..rj + j], &r[rj..rj + j]);
             if !(d.is_finite() && d > T::zero()) {
                 return false;
             }
             let d = d.sqrt();
+            let inv_d = d.recip();
             r[rj + j] = d;
             let rr: &[T] = r;
             let entry = |i: usize| {
-                (a[i + j * n] - T::dot_slices(&rr[i * n..i * n + j], &rr[rj..rj + j])) / d
+                (a[i + aj] - T::dot_slices(&rr[i * n..i * n + j], &rr[rj..rj + j])) * inv_d
             };
             let rows = n - j - 1;
             let tile = (grain / j.max(1) as u128).max(1) as usize;
@@ -281,8 +289,9 @@ fn cholesky_dots<T: FloatT>(n: usize, a: &mut [T]) -> bool {
             }
         }
         for j in 0..n {
-            for i in 0..n {
-                a[i + j * n] = if i < j { T::zero() } else { r[j + i * n] };
+            let aj = j * ld;
+            for i in j..n {
+                a[i + aj] = r[j + i * n];
             }
         }
         true
@@ -296,17 +305,7 @@ fn cholesky_dots<T: FloatT>(n: usize, a: &mut [T]) -> bool {
 /// once per large product; blocks up to [`BASE`] take [`cholesky_dots`].
 fn cholesky_rec<T: FloatT>(n: usize, a: &mut [T], ld: usize) -> bool {
     if n <= BASE {
-        let mut b = vec![T::zero(); n * n];
-        for j in 0..n {
-            b[j + j * n..(j + 1) * n].copy_from_slice(&a[j + j * ld..n + j * ld]);
-        }
-        if !cholesky_dots(n, &mut b) {
-            return false;
-        }
-        for j in 0..n {
-            a[j + j * ld..n + j * ld].copy_from_slice(&b[j + j * n..(j + 1) * n]);
-        }
-        return true;
+        return cholesky_dots(n, a, ld);
     }
     let (n1, n2) = (n / 2, n - n / 2);
     if !cholesky_rec(n1, a, ld) {
@@ -359,17 +358,39 @@ fn cholesky_rec<T: FloatT>(n: usize, a: &mut [T], ld: usize) -> bool {
 /// independently by exact dots.
 fn solve_lower_t<T: FloatT>(m: usize, n: usize, l: &[T], ldl: usize, b: &mut [T], ldb: usize) {
     if n <= BASE {
-        let lr: Vec<T> = (0..n * n).map(|e| l[e / n + e % n * ldl]).collect();
-        let mut rows: Vec<T> = (0..m * n).map(|e| b[e / n + e % n * ldb]).collect();
-        pieces::<T>(&mut rows, n, m * n * n / 2, |_, x| {
-            for j in 0..n {
-                let v = x[j] - T::dot_slices(&x[..j], &lr[j * n..j * n + j]);
-                x[j] = v / lr[j + j * n];
-            }
-        });
-        for (e, v) in rows.into_iter().enumerate() {
-            b[e / n + e % n * ldb] = v;
-        }
+        crate::algebra::scratch::with_scratch(
+            |(lr, inv_diag, rows): &mut (Vec<T>, Vec<T>, Vec<T>)| {
+                lr.resize(n * n, T::zero());
+                inv_diag.resize(n, T::zero());
+                for c in 0..n {
+                    let lc = &l[c * ldl..];
+                    inv_diag[c] = lc[c].recip();
+                    for r in c..n {
+                        lr[r * n + c] = lc[r];
+                    }
+                }
+                rows.resize(m * n, T::zero());
+                for c in 0..n {
+                    let bc = &b[c * ldb..c * ldb + m];
+                    for r in 0..m {
+                        rows[r * n + c] = bc[r];
+                    }
+                }
+                let (lr_ref, inv_ref): (&[T], &[T]) = (lr, inv_diag);
+                pieces::<T>(&mut rows[..m * n], n, m * n * n / 2, |_, x| {
+                    for j in 0..n {
+                        let v = x[j] - T::dot_slices(&x[..j], &lr_ref[j * n..j * n + j]);
+                        x[j] = v * inv_ref[j];
+                    }
+                });
+                for c in 0..n {
+                    let bc = &mut b[c * ldb..c * ldb + m];
+                    for r in 0..m {
+                        bc[r] = rows[r * n + c];
+                    }
+                }
+            },
+        );
         return;
     }
     let (n1, n2) = (n / 2, n - n / 2);
@@ -404,24 +425,27 @@ pub(super) fn lower_inverse<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
     if n > BASE {
         return lower_inverse_rec(n, l, n, li, n);
     }
-    lower_inverse_dots(n, l, li);
+    lower_inverse_dots(n, l, n, li, n);
 }
 
-fn lower_inverse_dots<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
-    crate::algebra::scratch::with_scratch(|rows: &mut Vec<T>| {
+fn lower_inverse_dots<T: FloatT>(n: usize, l: &[T], ldl: usize, li: &mut [T], ldli: usize) {
+    crate::algebra::scratch::with_scratch(|(rows, inv_diag): &mut (Vec<T>, Vec<T>)| {
         rows.resize(n * n, T::zero());
+        inv_diag.resize(n, T::zero());
         for j in 0..n {
+            let lj = &l[j * ldl..];
+            inv_diag[j] = lj[j].recip();
             for i in j..n {
-                rows[j + i * n] = l[i + j * n];
+                rows[j + i * n] = lj[i];
             }
         }
-        let rows_ref: &[T] = rows;
+        let (rows_ref, inv_ref): (&[T], &[T]) = (rows, inv_diag);
         // columns are independent
-        pieces::<T>(li, n, n * n * n / 6, |col, lc| {
-            lc[col] = T::one() / l[col + col * n];
+        columns(li, (n, n, ldli), |col, lc| {
+            lc[col] = inv_ref[col];
             for i in col + 1..n {
                 let v = T::dot_slices(&rows_ref[i * n + col..i * n + i], &lc[col..i]);
-                lc[i] = -v / l[i + i * n];
+                lc[i] = -v * inv_ref[i];
             }
         });
     });
@@ -435,13 +459,7 @@ fn lower_inverse_dots<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
 /// product skips their zero inner terms.
 fn lower_inverse_rec<T: FloatT>(n: usize, l: &[T], ldl: usize, x: &mut [T], ldx: usize) {
     if n <= BASE {
-        let lb: Vec<T> = (0..n * n).map(|e| l[e % n + e / n * ldl]).collect();
-        let mut xb = vec![T::zero(); n * n];
-        lower_inverse_dots(n, &lb, &mut xb);
-        for j in 0..n {
-            x[j + j * ldx..n + j * ldx].copy_from_slice(&xb[j + j * n..(j + 1) * n]);
-        }
-        return;
+        return lower_inverse_dots(n, l, ldl, x, ldx);
     }
     let (n1, n2) = (n / 2, n - n / 2);
     let (x1, x2) = x.split_at_mut(n1 * ldx);
@@ -775,24 +793,28 @@ pub(super) fn cholesky_solve<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
         }
         return;
     }
-    // Forward solve: L y = v (row-wise exact dot when dim >= 16, else column AXPY).
-    for j in 0..dim {
-        let lj = &l[j * dim..];
-        let yj = out[j] / lj[j];
-        out[j] = yj;
-        for i in j + 1..dim {
-            out[i] -= lj[i] * yj;
+    crate::algebra::scratch::with_scratch(|inv_diag: &mut Vec<T>| {
+        inv_diag.resize(dim, T::zero());
+        for j in 0..dim {
+            let lj = &l[j * dim..];
+            let inv_d = lj[j].recip();
+            inv_diag[j] = inv_d;
+            let yj = out[j] * inv_d;
+            out[j] = yj;
+            for i in j + 1..dim {
+                out[i] -= lj[i] * yj;
+            }
         }
-    }
-    // Backward solve: Lᵀ x = y (contiguous column `j` of L read by `dot_slices`).
-    for j in (0..dim).rev() {
-        let lj = &l[j * dim..];
-        let mut s = out[j];
-        if j + 1 < dim {
-            s -= T::dot_slices(&lj[j + 1..dim], &out[j + 1..dim]);
+        // Backward solve: Lᵀ x = y (contiguous column `j` of L read by `dot_slices`).
+        for j in (0..dim).rev() {
+            let lj = &l[j * dim..];
+            let mut s = out[j];
+            if j + 1 < dim {
+                s -= T::dot_slices(&lj[j + 1..dim], &out[j + 1..dim]);
+            }
+            out[j] = s * inv_diag[j];
         }
-        out[j] = s / lj[j];
-    }
+    });
 }
 
 /// Compute `wᵀ (L Lᵀ)⁻¹ w = ‖L⁻¹ w‖²` given lower Cholesky factor `l`
@@ -862,35 +884,24 @@ pub(super) fn cholesky_apply<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
     });
 }
 
-/// Symmetric matrix-vector product `out = s * v` for a symmetric column-major
-/// `dim × dim` matrix `s` (`chunk` rows per parallel piece). Uses `blas::dsymv`
-/// on single-threaded `f64` and contiguous row-wise `T::dot_slices` otherwise
-/// (since `s` is symmetric, row `i` equals column `i`).
-pub(super) fn sym_matvec<T: FloatT>(dim: usize, chunk: usize, s: &[T], v: &[T], out: &mut [T]) {
-    if dim == 0 {
-        return;
+/// Lazy cached inverse `S₀⁻¹` computed on demand only when augmented KKT
+/// requests `get_Hs` (eliminated/condensed ORE cones never form `S₀⁻¹`).
+pub(super) struct LazyInverse<T>(pub(super) std::sync::OnceLock<Vec<T>>);
+
+impl<T> Default for LazyInverse<T> {
+    fn default() -> Self {
+        Self(std::sync::OnceLock::new())
     }
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
-        && tasks::<T>(dim * dim, dim.div_ceil(chunk.max(1))) <= 1
-    {
-        // SAFETY: `T` is `f64`, checked by `TypeId`.
-        unsafe {
-            let sf = std::slice::from_raw_parts(s.as_ptr() as *const f64, s.len());
-            let vf = std::slice::from_raw_parts(v.as_ptr() as *const f64, v.len());
-            let of = std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut f64, out.len());
-            let d = dim as i32;
-            blas::dsymv(b'L', d, 1.0, sf, d, vf, 1, 0.0, of, 1);
+}
+
+impl<T: Clone> Clone for LazyInverse<T> {
+    fn clone(&self) -> Self {
+        let lock = std::sync::OnceLock::new();
+        if let Some(v) = self.0.get() {
+            let _ = lock.set(v.clone());
         }
-        return;
+        Self(lock)
     }
-    let piece_len = chunk.max(1);
-    pieces::<T>(out, piece_len, dim * dim, |piece, rows| {
-        let i0 = piece * piece_len;
-        for (k, y) in rows.iter_mut().enumerate() {
-            let i = i0 + k;
-            *y = T::dot_slices(&s[i * dim..(i + 1) * dim], v);
-        }
-    });
 }
 
 /// Common barrier-oracle interface shared by `OpRelEntropyCone` and

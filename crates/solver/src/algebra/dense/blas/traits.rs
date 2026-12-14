@@ -92,117 +92,118 @@ pub trait XpotrfScalar: Sized {
             }
             return;
         }
+        // Basecase multi-RHS operating directly on strided `(a, lda)` and `(b, ldb)`:
+        // caches safe diagonal reciprocals and, for `L*X=B`, stages L's strict lower
+        // triangle in packed row-major order so every inner dot is unit-stride `dot_slices`.
+        fn solve_base<T: crate::algebra::FloatT>(
+            n: usize, rhs: usize, a: &[T], lda: usize, b: &mut [T], ldb: usize, transpose: bool,
+        ) {
+            let b_used = (rhs - 1) * ldb + n;
+            let b = &mut b[..b_used];
+            crate::algebra::scratch::with_scratch(|(inv_diag, l_rows): &mut (Vec<T>, Vec<T>)| {
+                inv_diag.clear();
+                inv_diag.reserve(n);
+                for i in 0..n {
+                    let inv = a[i + i * lda].recip();
+                    inv_diag.push(if inv.is_finite() && !inv.is_zero() { inv } else { T::zero() });
+                }
+                if !transpose {
+                    l_rows.clear();
+                    l_rows.reserve(n * (n - 1) / 2);
+                    for i in 0..n {
+                        for k in 0..i {
+                            l_rows.push(a[i + k * lda]);
+                        }
+                    }
+                }
+                let inv_slice: &[T] = inv_diag;
+                let l_slice: &[T] = l_rows;
+                let solve = |column: &mut [T]| {
+                    if transpose {
+                        for i in (0..n).rev() {
+                            let solved = T::dot_slices(&a[i * lda + i + 1..i * lda + n], &column[i + 1..n]);
+                            let inv = inv_slice[i];
+                            column[i] = if !inv.is_zero() {
+                                (column[i] - solved) * inv
+                            } else {
+                                (column[i] - solved) / a[i + i * lda]
+                            };
+                        }
+                    } else {
+                        for i in 0..n {
+                            let row_off = i * i.saturating_sub(1) / 2;
+                            let solved = T::dot_slices(&l_slice[row_off..row_off + i], &column[..i]);
+                            let inv = inv_slice[i];
+                            column[i] = if !inv.is_zero() {
+                                (column[i] - solved) * inv
+                            } else {
+                                (column[i] - solved) / a[i + i * lda]
+                            };
+                        }
+                    }
+                };
+                let tasks = sdpx_arithmetic::inner_parallel::tasks(
+                    (n * n * rhs) as u128 / 2 * sdpx_arithmetic::inner_parallel::weight(T::precision_bits()),
+                    rhs,
+                );
+                if tasks > 1 {
+                    b.par_chunks_mut(ldb).with_min_len(rhs.div_ceil(tasks)).for_each(solve);
+                } else {
+                    b.chunks_mut(ldb).for_each(solve);
+                }
+            });
+        }
         // Recursive Level-3 halving for large wide-precision multi-RHS solves:
-        // moves >75% of flops into RNS-BLAS `xgemm` with fixed block boundaries.
+        // moves >75% of flops into RNS-BLAS `xgemm` with a single reused scratch buffer.
         const TRSM_BASE: usize = 128;
         if Self::IS_MPFR && n > TRSM_BASE && rhs >= 16 {
             fn solve_rec<T: crate::algebra::FloatT>(
                 n: usize, rhs: usize, a: &[T], lda: usize, b: &mut [T], ldb: usize, transpose: bool,
+                prod: &mut [T],
             ) {
                 if n <= TRSM_BASE {
-                    let mut a_sub = vec![T::zero(); n * n];
-                    for j in 0..n {
-                        a_sub[j * n + j..(j + 1) * n].copy_from_slice(&a[j * lda + j..j * lda + n]);
-                    }
-                    let mut b_sub = vec![T::zero(); n * rhs];
-                    for c in 0..rhs {
-                        b_sub[c * n..(c + 1) * n].copy_from_slice(&b[c * ldb..c * ldb + n]);
-                    }
-                    T::xtrsm_lower(n, &a_sub, &mut b_sub, transpose);
-                    for c in 0..rhs {
-                        b[c * ldb..c * ldb + n].copy_from_slice(&b_sub[c * n..(c + 1) * n]);
-                    }
+                    solve_base(n, rhs, a, lda, b, ldb, transpose);
                     return;
                 }
                 let (n1, n2) = (n / 2, n - n / 2);
                 if !transpose {
-                    solve_rec(n1, rhs, a, lda, b, ldb, false);
-                    let mut prod = vec![T::zero(); n2 * rhs];
+                    solve_rec(n1, rhs, a, lda, b, ldb, false, prod);
+                    let p = &mut prod[..n2 * rhs];
                     T::xgemm(
                         b'N', b'N', n2 as i32, rhs as i32, n1 as i32,
                         T::one(), &a[n1..], lda as i32, b, ldb as i32,
-                        T::zero(), &mut prod, n2 as i32,
+                        T::zero(), p, n2 as i32,
                     );
                     for c in 0..rhs {
                         let dst = &mut b[c * ldb + n1..c * ldb + n];
-                        let src = &prod[c * n2..(c + 1) * n2];
+                        let src = &p[c * n2..(c + 1) * n2];
                         for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
                     }
-                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false);
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false, prod);
                 } else {
-                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true);
-                    let mut prod = vec![T::zero(); n1 * rhs];
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true, prod);
+                    let p = &mut prod[..n1 * rhs];
                     T::xgemm(
                         b'T', b'N', n1 as i32, rhs as i32, n2 as i32,
                         T::one(), &a[n1..], lda as i32, &b[n1..], ldb as i32,
-                        T::zero(), &mut prod, n1 as i32,
+                        T::zero(), p, n1 as i32,
                     );
                     for c in 0..rhs {
                         let dst = &mut b[c * ldb..c * ldb + n1];
-                        let src = &prod[c * n1..(c + 1) * n1];
+                        let src = &p[c * n1..(c + 1) * n1];
                         for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
                     }
-                    solve_rec(n1, rhs, a, lda, b, ldb, true);
+                    solve_rec(n1, rhs, a, lda, b, ldb, true, prod);
                 }
             }
-            solve_rec(n, rhs, a, n, b, n, transpose);
+            let max_prod = (n - n / 2) * rhs;
+            crate::algebra::scratch::with_scratch(|prod: &mut Vec<Self>| {
+                prod.resize(max_prod, Self::zero());
+                solve_rec(n, rhs, a, n, b, n, transpose, &mut prod[..max_prod]);
+            });
             return;
         }
-        // Basecase multi-RHS: cache safe diagonal reciprocals and, for `L*X=B`,
-        // stage L's strict lower triangle in packed row-major order so every
-        // inner dot is unit-stride `dot_slices` instead of strided `dot_fma`.
-        crate::algebra::scratch::with_scratch(|(inv_diag, l_rows): &mut (Vec<Self>, Vec<Self>)| {
-            inv_diag.clear();
-            inv_diag.reserve(n);
-            for i in 0..n {
-                let inv = a[i + i * n].recip();
-                inv_diag.push(if inv.is_finite() && !inv.is_zero() { inv } else { Self::zero() });
-            }
-            if !transpose {
-                l_rows.clear();
-                l_rows.reserve(n * (n - 1) / 2);
-                for i in 0..n {
-                    for k in 0..i {
-                        l_rows.push(a[i + k * n]);
-                    }
-                }
-            }
-            let inv_slice: &[Self] = inv_diag;
-            let l_slice: &[Self] = l_rows;
-            let solve = |column: &mut [Self]| {
-                if transpose {
-                    for i in (0..n).rev() {
-                        let solved = Self::dot_slices(&a[i * n + i + 1..(i + 1) * n], &column[i + 1..n]);
-                        let inv = inv_slice[i];
-                        column[i] = if !inv.is_zero() {
-                            (column[i] - solved) * inv
-                        } else {
-                            (column[i] - solved) / a[i + i * n]
-                        };
-                    }
-                } else {
-                    for i in 0..n {
-                        let row_off = i * i.saturating_sub(1) / 2;
-                        let solved = Self::dot_slices(&l_slice[row_off..row_off + i], &column[..i]);
-                        let inv = inv_slice[i];
-                        column[i] = if !inv.is_zero() {
-                            (column[i] - solved) * inv
-                        } else {
-                            (column[i] - solved) / a[i + i * n]
-                        };
-                    }
-                }
-            };
-            let tasks = sdpx_arithmetic::inner_parallel::tasks(
-                (n * n * rhs) as u128 / 2 * sdpx_arithmetic::inner_parallel::weight(Self::precision_bits()),
-                rhs,
-            );
-            if tasks > 1 {
-                b.par_chunks_mut(n).with_min_len(rhs.div_ceil(tasks)).for_each(solve);
-            } else {
-                b.chunks_mut(n).for_each(solve);
-            }
-        });
+        solve_base(n, rhs, a, n, b, n, transpose);
     }
 }
 

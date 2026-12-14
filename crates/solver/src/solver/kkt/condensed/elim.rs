@@ -760,7 +760,10 @@ impl<T: FloatT> EliminatedRows<T> {
             .as_mut()
             .filter(|f| !f.filled)
             .map(|f| Base(f.a.as_mut_ptr()));
-        let fixed_rows = self.fixed.as_ref().map(|f| (&f.member[..], &f.owned_member[..]));
+        let fixed_rows = self
+            .fixed
+            .as_ref()
+            .map(|f| (&f.member[..], &f.owned_member[..]));
         let (rows, cell_of, panel_only) = (&self.rows, &self.cell_of, &self.panel_only);
         let fill = |source: &Source| match source {
             Source::Orthant {
@@ -1042,7 +1045,16 @@ impl<T: FloatT> EliminatedRows<T> {
                 soc.gram.data_mut().fill(T::zero());
             } else if T::IS_MPFR {
                 let gram = soc.gram.data_mut();
-                exact_gram_upper(d, soc.k, &soc.b_rows, GramLayout::Rows, None, gram, pool, None);
+                exact_gram_upper(
+                    d,
+                    soc.k,
+                    &soc.b_rows,
+                    GramLayout::Rows,
+                    None,
+                    gram,
+                    pool,
+                    None,
+                );
             } else if d > 0 {
                 // `soc.b_rows` is row-major `k × d`, which is column-major `d × k` (`Bᵀ`),
                 // so `BᵀB = M·Mᵀ` via `xsyrk('U', 'N', d, k, ...)` with zero copy/transpose.
@@ -1081,7 +1093,16 @@ impl<T: FloatT> EliminatedRows<T> {
             let k = self.panel.nrows();
             if T::IS_MPFR {
                 let gram = self.gram.data_mut();
-                exact_gram_upper(d, k, self.panel.data(), GramLayout::Columns, None, gram, pool, None);
+                exact_gram_upper(
+                    d,
+                    k,
+                    self.panel.data(),
+                    GramLayout::Columns,
+                    None,
+                    gram,
+                    pool,
+                    None,
+                );
             } else if d > 0 {
                 let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
                 super::ore::syrk_upper_dispatch(

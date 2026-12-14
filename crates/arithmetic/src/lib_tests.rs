@@ -398,7 +398,7 @@ fn inline_mul_matches_mpfr<const N: usize>() {
         if let Some(bits) = bits {
             // Few leading bits: products then land on exact ties often.
             limbs = [0; N];
-            limbs[N - 1] = (next() | 1 << 63) & !(u64::MAX >> bits);
+            limbs[N - 1] = (next() | 1 << 63) & !u64::MAX.checked_shr(bits).unwrap_or(0);
         }
         limbs[N - 1] |= 1 << 63;
         let e = (next() % 400) as i64 - 200;
@@ -420,11 +420,13 @@ fn inline_mul_matches_mpfr<const N: usize>() {
     };
     let mut cases = vec![(top, top)];
     for i in 0..20_000 {
-        let bits = match i % 4 {
+        let bits = match i % 6 {
             0 => None,
             1 => Some(2),
             2 => Some(5),
-            _ => Some(17),
+            3 => Some(17),
+            4 => Some(53),
+            _ => Some(64),
         };
         let a = random(&mut next, None);
         let b = random(&mut next, bits);
@@ -559,6 +561,8 @@ fn inline_add_sub_matches_mpfr() {
     inline_add_matches_mpfr::<3>();
     inline_add_matches_mpfr::<4>();
     inline_add_matches_mpfr::<8>();
+    inline_add_matches_mpfr::<12>();
+    inline_add_matches_mpfr::<16>();
 }
 
 // Timing only (cargo test --release -- --ignored --nocapture): inline vs
@@ -606,11 +610,42 @@ fn time_ops<const N: usize>() {
             acc,
         )
     };
+    let scalars: Vec<MpFloat<N>> = vals
+        .iter()
+        .map(|v| {
+            let mut limbs = [0u64; N];
+            limbs[N - 1] = v.limbs[N - 1] | 1; // non-power-of-2 single-limb (like f64/u64)
+            MpFloat::<N> {
+                limbs,
+                kind: v.kind,
+                exponent: v.exponent,
+            }
+        })
+        .collect();
+    let time_s1 = |f: &dyn Fn(&MpFloat<N>, &MpFloat<N>) -> MpFloat<N>| {
+        let t = std::time::Instant::now();
+        let mut acc = 0i64;
+        for _ in 0..reps {
+            for (a, b) in vals.iter().zip(scalars.iter()) {
+                let r = std::hint::black_box(f(std::hint::black_box(a), std::hint::black_box(b)));
+                acc = acc.wrapping_add(r.exponent as i64 ^ r.limbs[0] as i64);
+            }
+        }
+        (
+            t.elapsed().as_nanos() as f64 / (reps * vals.len()) as f64,
+            acc,
+        )
+    };
     let (mi, _) = time(&|a, b| a.mul_regular(b).unwrap_or(*a));
+    let (m1, _) = time_s1(&|a, b| a.mul_regular(b).unwrap_or(*a));
     let (mm, _) = time(&|a, b| a.binary(*b, mpfr::mul));
     let (ai, _) = time(&|a, b| a.add_regular(b, false).unwrap_or(*a));
     let (am, _) = time(&|a, b| a.binary(*b, mpfr::add));
-    println!("N={N:2}: mul inline {mi:5.1} mpfr {mm:5.1} | add inline {ai:5.1} mpfr {am:5.1} ns");
+    let (di, _) = time(&|a, b| a.div_regular(b).unwrap_or(*a));
+    let (dm, _) = time(&|a, b| a.binary(*b, mpfr::div));
+    let (si, _) = time(&|a, _| a.abs().sqrt_regular().unwrap_or(*a));
+    let (sm, _) = time(&|a, _| a.abs().unary(mpfr::sqrt));
+    println!("N={N:2}: mul {mi:5.1}/{mm:5.1} (nx1 {m1:4.1}) | add {ai:5.1}/{am:5.1} | div {di:5.1}/{dm:5.1} | sqrt {si:5.1}/{sm:5.1} ns");
 }
 
 #[test]
@@ -1146,4 +1181,460 @@ fn external_exponents_do_not_wrap() {
     assert_eq!(unsafe { mpfr::custom_get_exp(&value.0) } as i64, exponent);
     assert!(imported.is_none());
     assert!(parsed.is_err());
+}
+
+#[test]
+fn exact_sqrt_matches_mpfr_bitwise() {
+    fn check_n<const N: usize>() {
+        let mut s = 0x736f_6d65_7073_6575u64 ^ (N as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let check = |x: MpFloat<N>| {
+            let got = if N <= 8 || N == 12 || N == 16 {
+                x.sqrt_regular().expect("regular positive sqrt")
+            } else {
+                x.sqrt()
+            };
+            let want = x.unary(mpfr::sqrt);
+            assert_eq!(got.exact_encode(), want.exact_encode(), "N={N} x={x:?}");
+        };
+        // Edge mantissas: min (1<<63), max (all u64::MAX), near powers of 2, even/odd exponents.
+        for exp in [-601i32, -600, -3, -2, -1, 0, 1, 2, 3, 600, 601] {
+            let mut lo = [0u64; N];
+            lo[N - 1] = 1 << 63;
+            check(MpFloat {
+                limbs: lo,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp,
+            });
+            let mut lo1 = lo;
+            lo1[0] |= 1;
+            check(MpFloat {
+                limbs: lo1,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp,
+            });
+            let hi = [u64::MAX; N];
+            check(MpFloat {
+                limbs: hi,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp,
+            });
+            let mut hi1 = hi;
+            hi1[0] -= 1;
+            check(MpFloat {
+                limbs: hi1,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp,
+            });
+        }
+        // Random values + exact squares (y * y) + adjacent ULPs.
+        for _ in 0..400 {
+            let mut limbs = [0u64; N];
+            for l in &mut limbs {
+                *l = next();
+            }
+            limbs[N - 1] |= 1 << 63;
+            let exp = ((next() % 1201) as i32) - 600;
+            let x = MpFloat {
+                limbs,
+                kind: mpfr::REGULAR_KIND,
+                exponent: exp,
+            };
+            check(x);
+            // Exact square and ±1 ULP neighbors (stresses exact boundary R = 0 and R = 2S).
+            let sq = x * x;
+            if sq.kind == mpfr::REGULAR_KIND {
+                check(sq);
+                let mut up = sq;
+                let (v, c) = up.limbs[0].overflowing_add(1);
+                if !c {
+                    up.limbs[0] = v;
+                    check(up);
+                }
+                let mut dn = sq;
+                let (v, b) = dn.limbs[0].overflowing_sub(1);
+                if !b {
+                    dn.limbs[0] = v;
+                    check(dn);
+                }
+            }
+        }
+        // Non-positive / special values delegate cleanly to MPFR.
+        assert!(MpFloat::<N>::zero().sqrt().is_zero());
+        assert!((-MpFloat::<N>::one()).sqrt().is_nan());
+        assert!(MpFloat::<N>::infinity().sqrt().is_infinite());
+    }
+    check_n::<1>();
+    check_n::<2>();
+    check_n::<3>();
+    check_n::<4>();
+    check_n::<8>();
+    check_n::<12>();
+    check_n::<16>();
+    check_n::<32>();
+}
+
+#[test]
+fn exact_fma_edge_cases_match_mpfr_bitwise() {
+    fn check_n<const N: usize>() {
+        let p = (64 * N) as i32;
+        let mpfr_fma = |a: &MpFloat<N>, b: &MpFloat<N>, c: &MpFloat<N>| {
+            let (x, y, z) = (a.descriptor(), b.descriptor(), c.descriptor());
+            MpFloat::<N>::output(|r| unsafe {
+                mpfr::fma(r, &x, &y, &z, ROUND);
+            })
+        };
+        let check = |a: &MpFloat<N>, b: &MpFloat<N>, c: &MpFloat<N>| {
+            let got = a.mul_add(*b, *c);
+            let want = mpfr_fma(a, b, c);
+            assert_eq!(got.kind, want.kind, "N={N} kind mismatch");
+            if got.kind.abs() == mpfr::REGULAR_KIND {
+                assert_eq!(
+                    (got.exponent, got.limbs),
+                    (want.exponent, want.limbs),
+                    "N={N} value mismatch"
+                );
+            }
+        };
+        let mut pow2 = MpFloat::<N> {
+            limbs: [0; N],
+            kind: mpfr::REGULAR_KIND,
+            exponent: 0,
+        };
+        pow2.limbs[N - 1] = 1 << 63;
+        let ones = MpFloat::<N> {
+            limbs: [u64::MAX; N],
+            kind: mpfr::REGULAR_KIND,
+            exponent: 0,
+        };
+        let mut half_ulp = MpFloat::<N> {
+            limbs: [0; N],
+            kind: mpfr::REGULAR_KIND,
+            exponent: 0,
+        };
+        half_ulp.limbs[N - 1] = (1 << 63) | (1 << 62);
+        let pzero = MpFloat::<N>::zero();
+        let nzero = -pzero;
+        let special = [pzero, nzero, pow2, -pow2, ones, -ones, half_ulp, -half_ulp];
+        // Exhaustive zero/sign combinations.
+        for a in &special {
+            for b in &special {
+                for c in &[pzero, nzero, pow2, -pow2] {
+                    check(a, b, c);
+                }
+            }
+        }
+        // Boundary exponent gaps d = ep - c.exp across all regimes.
+        let mut d_list = vec![
+            -(p + 3),
+            -(p + 2),
+            -(p + 1),
+            -p,
+            -(p - 1),
+            -129,
+            -128,
+            -127,
+            -65,
+            -64,
+            -63,
+            -2,
+            -1,
+            0,
+            1,
+            63,
+            64,
+            p - 1,
+            p,
+            p + 1,
+            p + 2,
+            p + 64,
+            p + 127,
+            p + 128,
+            2 * p - 1,
+            2 * p,
+            2 * p + 1,
+            2 * p + 64,
+        ];
+        d_list.sort_unstable();
+        d_list.dedup();
+        let mantissas = [pow2, -pow2, ones, -ones, half_ulp, -half_ulp];
+        for &d in &d_list {
+            for a in &mantissas {
+                for b in &mantissas {
+                    for base_c in &mantissas {
+                        let mut c = *base_c;
+                        c.exponent = a.exponent + b.exponent - d;
+                        check(a, b, &c);
+                    }
+                }
+            }
+        }
+    }
+    check_n::<1>();
+    check_n::<2>();
+    check_n::<3>();
+    check_n::<4>();
+    check_n::<8>();
+    check_n::<12>();
+    check_n::<16>();
+}
+
+#[test]
+#[ignore]
+fn bench_fma_regimes() {
+    fn run<const N: usize>() {
+        let p = (64 * N) as i32;
+        let mut s = 0x123456789abcdef0u64 ^ (N as u64 * 1009);
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let make = |next: &mut dyn FnMut() -> u64, exp: i32| {
+            let mut limbs = [0u64; N];
+            for l in &mut limbs {
+                *l = next();
+            }
+            limbs[N - 1] |= 1 << 63;
+            MpFloat::<N> {
+                limbs,
+                kind: if next() & 1 == 0 {
+                    mpfr::REGULAR_KIND
+                } else {
+                    -mpfr::REGULAR_KIND
+                },
+                exponent: exp,
+            }
+        };
+        let n = 1024;
+        let xs: Vec<MpFloat<N>> = (0..n).map(|_| make(&mut next, 0)).collect();
+        let ys: Vec<MpFloat<N>> = (0..n).map(|_| make(&mut next, 0)).collect();
+        let reps = 200;
+        let bench = |zs: &[MpFloat<N>]| -> f64 {
+            let t = std::time::Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..reps {
+                for i in 0..n {
+                    let r = std::hint::black_box(xs[i].mul_add(ys[i], zs[i]));
+                    acc ^= r.limbs[0];
+                }
+            }
+            std::hint::black_box(acc);
+            t.elapsed().as_nanos() as f64 / (reps * n) as f64
+        };
+        let z_zero = vec![MpFloat::<N>::zero(); n];
+        let z_bdom: Vec<_> = (0..n).map(|_| make(&mut next, 200)).collect(); // d = -200
+        let z_bdom96: Vec<_> = (0..n).map(|_| make(&mut next, 96)).collect(); // d = -96
+        let z_mid: Vec<_> = (0..n).map(|_| make(&mut next, 0)).collect(); // d = 0
+        let z_pdom1: Vec<_> = (0..n).map(|_| make(&mut next, -(p + 64))).collect(); // d = p + 64
+        let z_pdom2: Vec<_> = (0..n).map(|_| make(&mut next, -(2 * p + 64))).collect(); // d = 2p + 64
+        println!(
+            "N={N:2}: b=0 {:5.1} | d=-200 {:5.1} | d=-96 {:5.1} | d=0 {:5.1} | d=p+64 {:5.1} | d=2p+64 {:5.1} ns",
+            bench(&z_zero),
+            bench(&z_bdom),
+            bench(&z_bdom96),
+            bench(&z_mid),
+            bench(&z_pdom1),
+            bench(&z_pdom2),
+        );
+    }
+    run::<4>();
+    run::<8>();
+    run::<12>();
+    run::<16>();
+}
+
+#[test]
+fn exact_zero_ops_match_mpfr_bitwise() {
+    fn check_n<const N: usize>() {
+        let pzero = MpFloat::<N>::zero();
+        let nzero = -pzero;
+        let pos = MpFloat::<N>::from_f64(3.25).unwrap();
+        let neg = -pos;
+        let pinf = MpFloat::<N>::infinity();
+        let ninf = -pinf;
+        let nan = MpFloat::<N>::nan();
+        let vals = [pzero, nzero, pos, neg, pinf, ninf, nan];
+        let cmp = |got: MpFloat<N>, want: MpFloat<N>, op: &str| {
+            assert_eq!(got.kind, want.kind, "N={N} op={op} kind mismatch");
+            if got.kind.abs() == mpfr::REGULAR_KIND {
+                assert_eq!(
+                    (got.exponent, got.limbs),
+                    (want.exponent, want.limbs),
+                    "N={N} op={op} value mismatch"
+                );
+            }
+        };
+        for a in &vals {
+            for b in &vals {
+                let (x, y) = (a.descriptor(), b.descriptor());
+                let w_add = MpFloat::<N>::output(|r| unsafe {
+                    mpfr::add(r, &x, &y, ROUND);
+                });
+                let w_sub = MpFloat::<N>::output(|r| unsafe {
+                    mpfr::sub(r, &x, &y, ROUND);
+                });
+                let w_mul = MpFloat::<N>::output(|r| unsafe {
+                    mpfr::mul(r, &x, &y, ROUND);
+                });
+                let w_div = MpFloat::<N>::output(|r| unsafe {
+                    mpfr::div(r, &x, &y, ROUND);
+                });
+                cmp(*a + *b, w_add, "add");
+                cmp(*a - *b, w_sub, "sub");
+                cmp(*a * *b, w_mul, "mul");
+                cmp(*a / *b, w_div, "div");
+            }
+        }
+    }
+    check_n::<1>();
+    check_n::<2>();
+    check_n::<4>();
+    check_n::<8>();
+    check_n::<16>();
+    check_n::<32>();
+}
+
+#[test]
+#[ignore]
+fn bench_zero_ops() {
+    fn run<const N: usize>() {
+        let n = 1024;
+        let reps = 200;
+        let z = vec![MpFloat::<N>::zero(); n];
+        let x: Vec<MpFloat<N>> = (0..n)
+            .map(|i| MpFloat::<N>::from_f64((i as f64 + 1.5) * 0.37).unwrap())
+            .collect();
+        let bench = |f: &dyn Fn(usize) -> MpFloat<N>| -> f64 {
+            let t = std::time::Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..reps {
+                for i in 0..n {
+                    let r = std::hint::black_box(f(i));
+                    acc ^= r.limbs[0];
+                }
+            }
+            std::hint::black_box(acc);
+            t.elapsed().as_nanos() as f64 / (reps * n) as f64
+        };
+        let add0 = bench(&|i| std::hint::black_box(x[i]) + std::hint::black_box(z[i]));
+        let sub0 = bench(&|i| std::hint::black_box(z[i]) - std::hint::black_box(x[i]));
+        let mul0 = bench(&|i| std::hint::black_box(x[i]) * std::hint::black_box(z[i]));
+        let div0 = bench(&|i| std::hint::black_box(z[i]) / std::hint::black_box(x[i]));
+        println!("N={N:2}: x+0 {add0:5.1} | 0-x {sub0:5.1} | x*0 {mul0:5.1} | 0/x {div0:5.1} ns");
+    }
+    run::<4>();
+    run::<8>();
+    run::<16>();
+    run::<32>();
+}
+
+#[test]
+fn sqr_and_karatsuba_mul8_edge_cases_match_mpfr_bitwise() {
+    fn check_n<const N: usize>() {
+        let mut s = 0x9e3779b97f4a7c15u64 ^ N as u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut patterns: Vec<[u64; N]> = vec![
+            [u64::MAX; N],
+            {
+                let mut a = [0u64; N];
+                a[N - 1] = 1 << 63;
+                a
+            },
+            {
+                let mut a = [u64::MAX; N];
+                a[0] = u64::MAX - 1;
+                a
+            },
+            {
+                let mut a = [0u64; N];
+                for i in 0..N {
+                    a[i] = if i % 2 == 0 { u64::MAX } else { 0 };
+                }
+                a[N - 1] |= 1 << 63;
+                a
+            },
+            {
+                let mut a = [0u64; N];
+                for i in 0..N {
+                    a[i] = if i < N / 2 { u64::MAX } else { 0 };
+                }
+                a[N - 1] |= 1 << 63;
+                a
+            },
+            {
+                let mut a = [0u64; N];
+                for i in 0..N {
+                    a[i] = if i >= N / 2 { u64::MAX } else { 0 };
+                }
+                a
+            },
+        ];
+        for _ in 0..2000 {
+            let mut a = [0u64; N];
+            for l in &mut a {
+                *l = next();
+            }
+            a[N - 1] |= 1 << 63;
+            patterns.push(a);
+        }
+
+        // Verify exact limb-level squaring against schoolbook/mul_limbs.
+        for a in &patterns {
+            let mut sq = vec![0u64; 2 * N];
+            let mut mul = vec![0u64; 2 * N];
+            exactdot::sqr_limbs::<N>(a, &mut sq);
+            exactdot::mul_limbs::<N>(a, a, &mut mul);
+            assert_eq!(sq, mul, "sqr_limbs mismatch for N={N}");
+        }
+
+        // Verify &x * &x (ptr::eq fast path) and &x * &y against MPFR bitwise.
+        let to_mp = |limbs: [u64; N], neg: bool, exp: i32| MpFloat::<N> {
+            limbs,
+            kind: if neg {
+                -mpfr::REGULAR_KIND
+            } else {
+                mpfr::REGULAR_KIND
+            },
+            exponent: exp,
+        };
+        let mpfr_mul = |a: &MpFloat<N>, b: &MpFloat<N>| {
+            let (da, db) = (a.descriptor(), b.descriptor());
+            MpFloat::<N>::output(|r| unsafe {
+                mpfr::mul(r, &da, &db, ROUND);
+            })
+        };
+        for (i, &la) in patterns.iter().enumerate() {
+            let x = to_mp(la, i % 2 == 1, ((i as i32 % 41) - 20) * 7);
+            let got_sq = x.mul_regular(&x).unwrap();
+            let ref_sq = mpfr_mul(&x, &x);
+            assert_eq!(got_sq.limbs, ref_sq.limbs, "self-mul limbs mismatch N={N}");
+            assert_eq!(got_sq.kind, ref_sq.kind, "self-mul kind mismatch N={N}");
+            assert_eq!(
+                got_sq.exponent, ref_sq.exponent,
+                "self-mul exp mismatch N={N}"
+            );
+
+            let lb = patterns[(i * 7 + 3) % patterns.len()];
+            let y = to_mp(lb, (i / 2) % 2 == 1, ((i as i32 % 37) - 18) * 5);
+            let got_mul = x.mul_regular(&y).unwrap();
+            let ref_mul = mpfr_mul(&x, &y);
+            assert_eq!(got_mul.limbs, ref_mul.limbs, "mul limbs mismatch N={N}");
+            assert_eq!(got_mul.kind, ref_mul.kind, "mul kind mismatch N={N}");
+            assert_eq!(got_mul.exponent, ref_mul.exponent, "mul exp mismatch N={N}");
+        }
+    }
+    check_n::<4>();
+    check_n::<8>();
 }

@@ -230,6 +230,340 @@ pub(super) fn reflector<const N: usize>(x: &mut [F<N>]) -> (F<N>, F<N>) {
     x[0] = F::one();
     (beta, tau)
 }
+/// Exact column-major matrix-vector product `dst[r] = dot(A[row0 + r, col0..col0 + cols], u)`
+/// using an 8-row contiguous gather tile so `F::dot_slices` hits the 8-wide AVX-512 IFMA path
+/// while reading `A` sequentially along each column (bitwise identical to row `F::dot_fma`).
+fn matvec_colmajor_exact<const N: usize>(
+    a: &[F<N>],
+    ld: usize,
+    row0: usize,
+    rows: usize,
+    col0: usize,
+    u: &[F<N>],
+    dst: &mut [F<N>],
+    tile: &mut Vec<F<N>>,
+) {
+    const R_TILE: usize = 8;
+    let cols = u.len();
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        dst[..rows].fill(F::zero());
+        return;
+    }
+    let need = R_TILE * cols;
+    if tile.len() < need {
+        tile.resize(need, F::zero());
+    }
+    let mut r = 0usize;
+    while r + R_TILE <= rows {
+        let base_r = row0 + r;
+        for c in 0..cols {
+            let col = &a[base_r + (col0 + c) * ld..base_r + R_TILE + (col0 + c) * ld];
+            for t in 0..R_TILE {
+                tile[t * cols + c] = col[t];
+            }
+        }
+        for t in 0..R_TILE {
+            dst[r + t] = F::dot_slices(&tile[t * cols..(t + 1) * cols], u);
+        }
+        r += R_TILE;
+    }
+    let rem = rows - r;
+    if rem > 0 {
+        let base_r = row0 + r;
+        for c in 0..cols {
+            let col = &a[base_r + (col0 + c) * ld..base_r + rem + (col0 + c) * ld];
+            for t in 0..rem {
+                tile[t * cols + c] = col[t];
+            }
+        }
+        for t in 0..rem {
+            dst[r + t] = F::dot_slices(&tile[t * cols..(t + 1) * cols], u);
+        }
+    }
+}
+
+fn reduce_bidiagonal_panel<const N: usize>(
+    a: &mut [F<N>],
+    m: usize,
+    n: usize,
+    i: usize,
+    nb: usize,
+    d: &mut [F<N>],
+    e: &mut [F<N>],
+    left: &mut [F<N>],
+    right: &mut [F<N>],
+    x_mat: &mut [F<N>],
+    y_mat: &mut [F<N>],
+    vx_row: &mut [F<N>],
+    yu_row: &mut [F<N>],
+    c_pair: &mut [F<N>],
+    tmp: &mut [F<N>],
+    t1: &mut [F<N>],
+    t2: &mut [F<N>],
+    row_tile: &mut Vec<F<N>>,
+) {
+    let bm = m - i;
+    let bn = n - i;
+    let row_stride = 2 * nb;
+    let db_budget = ((F::<N>::PRECISION_BITS as i64) / 4).clamp(64, 192);
+    let rns_min = if N <= 4 { 80 } else { 64 };
+    let mut panel_rns = if bm >= rns_min && bn >= rns_min {
+        super::super::rns_blas::PanelResidues::new(
+            &a[i + i * m..],
+            bm,
+            bn,
+            m,
+            db_budget,
+        )
+    } else {
+        None
+    };
+    for j in 0..nb {
+        let k = i + j;
+        // 1. Update column k: A[k..m, k] -= A[k..m, i..k] * Y[j, 0..j]^T + X[j..bm, 0..j] * A[i..k, k]
+        // vx_row[r * row_stride + 2*p]     = A[i + r, i + p] (left reflector v_p)
+        // vx_row[r * row_stride + 2*p + 1] = X[r, p]
+        if j > 0 {
+            let len = 2 * j;
+            for p in 0..j {
+                c_pair[2 * p] = -y_mat[j + p * bn];
+                c_pair[2 * p + 1] = -a[(i + p) + k * m];
+            }
+            let c_slice = &c_pair[..len];
+            let col_k_base = k * m;
+            for r in j..bm {
+                let row_off = r * row_stride;
+                a[(i + r) + col_k_base] += F::dot_slices(&vx_row[row_off..row_off + len], c_slice);
+            }
+        }
+        // 2. Left Householder reflector on A[k..m, k]
+        let v_len = bm - j;
+        let v_buf = &mut tmp[..v_len];
+        v_buf.copy_from_slice(&a[k + k * m..m + k * m]);
+        let (beta, tau_q) = reflector(v_buf);
+        d[k] = beta;
+        left[k] = tau_q;
+        // Keep v[0] = 1 in A[k, k] until the trailing GEMM finishes.
+        a[k + k * m] = F::one();
+        a[k + 1 + k * m..m + k * m].copy_from_slice(&v_buf[1..]);
+        vx_row[j * row_stride + 2 * j] = F::one();
+        for t in 1..v_len {
+            vx_row[(j + t) * row_stride + 2 * j] = v_buf[t];
+        }
+
+        // 3. Y[j+1..bn, j] = tau_q * (A[k..m, k+1..n]^T * v - Y[j+1..bn, 0..j] * (A[k..m, i..k]^T * v)
+        //                            - A[i..k, k+1..n]^T * (X[j..bm, 0..j]^T * v))
+        // yu_row[c * row_stride + 2*p]     = Y[c, p]
+        // yu_row[c * row_stride + 2*p + 1] = A[i + p, i + c] (right reflector u_p)
+        let y_col_off = j * bn;
+        for r in 0..=j {
+            y_mat[r + y_col_off] = F::zero();
+        }
+        for p in 0..j {
+            t1[p] = F::dot_slices(v_buf, &a[k + (i + p) * m..m + (i + p) * m]);
+            t2[p] = F::dot_slices(v_buf, &x_mat[j + p * bm..bm + p * bm]);
+            c_pair[2 * p] = -t1[p];
+            c_pair[2 * p + 1] = -t2[p];
+        }
+        let cols_rem = bn - j - 1;
+        let parts = tasks((2 * cols_rem * v_len) as u128 * w::<N>(), cols_rem);
+        if parts > 1 {
+            let a_ro: &[F<N>] = a;
+            let v_ro: &[F<N>] = v_buf;
+            let yu_ro: &[F<N>] = yu_row;
+            let c_ro: &[F<N>] = &c_pair[..2 * j];
+            let (_, y_cur_all) = y_mat.split_at_mut(y_col_off);
+            let y_cur = &mut y_cur_all[j + 1..bn];
+            y_cur
+                .par_iter_mut()
+                .with_min_len(cols_rem.div_ceil(parts))
+                .enumerate()
+                .for_each(|(idx, dst)| {
+                    let c = j + 1 + idx;
+                    let col_base = (i + c) * m;
+                    let mut val = F::dot_slices(v_ro, &a_ro[k + col_base..m + col_base]);
+                    if !c_ro.is_empty() {
+                        let row_off = c * row_stride;
+                        val += F::dot_slices(&yu_ro[row_off..row_off + c_ro.len()], c_ro);
+                    }
+                    *dst = val * tau_q;
+                });
+            for c in j + 1..bn {
+                yu_row[c * row_stride + 2 * j] = y_mat[c + y_col_off];
+            }
+        } else {
+            let c_slice = &c_pair[..2 * j];
+            let used_rns = cols_rem >= 24
+                && v_len >= 24
+                && panel_rns.as_mut().is_some_and(|pr| {
+                    pr.matvec_t_sub(
+                        j,
+                        bm,
+                        j + 1,
+                        bn,
+                        v_buf,
+                        &mut y_mat[j + 1 + y_col_off..bn + y_col_off],
+                    )
+                });
+            if used_rns {
+                for c in j + 1..bn {
+                    let mut val = y_mat[c + y_col_off];
+                    if !c_slice.is_empty() {
+                        let row_off = c * row_stride;
+                        val += F::dot_slices(&yu_row[row_off..row_off + c_slice.len()], c_slice);
+                    }
+                    let y_val = val * tau_q;
+                    y_mat[c + y_col_off] = y_val;
+                    yu_row[c * row_stride + 2 * j] = y_val;
+                }
+            } else {
+                for c in j + 1..bn {
+                    let col_base = (i + c) * m;
+                    let mut val = F::dot_slices(v_buf, &a[k + col_base..m + col_base]);
+                    if !c_slice.is_empty() {
+                        let row_off = c * row_stride;
+                        val += F::dot_slices(&yu_row[row_off..row_off + c_slice.len()], c_slice);
+                    }
+                    let y_val = val * tau_q;
+                    y_mat[c + y_col_off] = y_val;
+                    yu_row[c * row_stride + 2 * j] = y_val;
+                }
+            }
+        }
+
+        // 4. Update row k: A[k, k+1..n] -= A[k, i..=k] * Y[j+1..bn, 0..=j]^T + X[j, 0..j] * A[i..k, k+1..n]
+        if j == 0 {
+            let neg_akk = -a[k + k * m];
+            for c in 1..bn {
+                let col_base = (i + c) * m;
+                a[k + col_base] = neg_akk.mul_add(y_mat[c + y_col_off], a[k + col_base]);
+            }
+        } else {
+            let len = 2 * j + 1;
+            for p in 0..j {
+                c_pair[2 * p] = -a[k + (i + p) * m];
+                c_pair[2 * p + 1] = -x_mat[j + p * bm];
+            }
+            c_pair[2 * j] = -a[k + k * m];
+            let c_slice = &c_pair[..len];
+            for c in j + 1..bn {
+                let row_off = c * row_stride;
+                a[k + (i + c) * m] += F::dot_slices(&yu_row[row_off..row_off + len], c_slice);
+            }
+        }
+
+        // 5. Right Householder reflector on A[k, k+1..n]
+        let u_len = bn - j - 1;
+        let u_buf = &mut tmp[..u_len];
+        for c in 0..u_len {
+            u_buf[c] = a[k + (k + 1 + c) * m];
+        }
+        let (beta_e, tau_p) = reflector(u_buf);
+        e[k] = beta_e;
+        right[k] = tau_p;
+        // Keep u[0] = 1 in A[k, k+1] until the trailing GEMM finishes.
+        a[k + (k + 1) * m] = F::one();
+        yu_row[(j + 1) * row_stride + 2 * j + 1] = F::one();
+        for c in 1..u_len {
+            a[k + (k + 1 + c) * m] = u_buf[c];
+            yu_row[(j + 1 + c) * row_stride + 2 * j + 1] = u_buf[c];
+        }
+
+        // 6. X[j+1..bm, j] = tau_p * (A[k+1..m, k+1..n] * u - A[k+1..m, i..=k] * (Y[j+1..bn, 0..=j]^T * u)
+        //                            - X[j+1..bm, 0..j] * (A[i..k, k+1..n] * u))
+        let x_col_off = j * bm;
+        for r in 0..=j {
+            x_mat[r + x_col_off] = F::zero();
+        }
+        for p in 0..=j {
+            t1[p] = F::dot_slices(u_buf, &y_mat[(j + 1) + p * bn..bn + p * bn]);
+        }
+        if j > 0 {
+            matvec_colmajor_exact(a, m, i, j, k + 1, u_buf, &mut t2[..j], row_tile);
+        }
+        for p in 0..j {
+            c_pair[2 * p] = -t1[p];
+            c_pair[2 * p + 1] = -t2[p];
+        }
+        c_pair[2 * j] = -t1[j];
+        let x_corr_len = 2 * j + 1;
+        let rows_rem = bm - j - 1;
+        let parts = tasks((2 * rows_rem * u_len) as u128 * w::<N>(), rows_rem);
+        if parts > 1 {
+            let a_ro: &[F<N>] = a;
+            let u_ro: &[F<N>] = u_buf;
+            let vx_ro: &[F<N>] = vx_row;
+            let c_ro: &[F<N>] = &c_pair[..x_corr_len];
+            let (_, x_cur_all) = x_mat.split_at_mut(x_col_off);
+            let x_cur = &mut x_cur_all[j + 1..bm];
+            let chunk = rows_rem.div_ceil(parts).max(8);
+            x_cur
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, dst_chunk)| {
+                    let r_off = ci * chunk;
+                    let mut local_tile = Vec::new();
+                    matvec_colmajor_exact(
+                        a_ro,
+                        m,
+                        i + j + 1 + r_off,
+                        dst_chunk.len(),
+                        k + 1,
+                        u_ro,
+                        dst_chunk,
+                        &mut local_tile,
+                    );
+                    for (idx, dst) in dst_chunk.iter_mut().enumerate() {
+                        let r = j + 1 + r_off + idx;
+                        let row_off = r * row_stride;
+                        let val = *dst + F::dot_slices(&vx_ro[row_off..row_off + x_corr_len], c_ro);
+                        *dst = val * tau_p;
+                    }
+                });
+            for r in j + 1..bm {
+                vx_row[r * row_stride + 2 * j + 1] = x_mat[r + x_col_off];
+            }
+        } else {
+            let used_rns = rows_rem >= 24
+                && u_len >= 24
+                && panel_rns.as_mut().is_some_and(|pr| {
+                    pr.matvec_sub(
+                        j + 1,
+                        bm,
+                        j + 1,
+                        bn,
+                        u_buf,
+                        &mut x_mat[j + 1 + x_col_off..bm + x_col_off],
+                    )
+                });
+            if !used_rns {
+                matvec_colmajor_exact(
+                    a,
+                    m,
+                    k + 1,
+                    rows_rem,
+                    k + 1,
+                    u_buf,
+                    &mut x_mat[j + 1 + x_col_off..bm + x_col_off],
+                    row_tile,
+                );
+            }
+            let c_slice = &c_pair[..x_corr_len];
+            for r in j + 1..bm {
+                let row_off = r * row_stride;
+                let val = x_mat[r + x_col_off]
+                    + F::dot_slices(&vx_row[row_off..row_off + x_corr_len], c_slice);
+                let x_val = val * tau_p;
+                x_mat[r + x_col_off] = x_val;
+                vx_row[r * row_stride + 2 * j + 1] = x_val;
+            }
+        }
+    }
+}
+
 pub(super) fn reduce_bidiagonal<const N: usize>(
     a: &mut [F<N>],
     m: usize,
@@ -240,7 +574,95 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
     right: &mut [F<N>],
     scratch: &mut [F<N>],
 ) {
-    for k in 0..n {
+    let mut start_k = 0usize;
+    let min_blocked_n = if N <= 4 { 112 } else if N <= 8 { 80 } else { 48 };
+    if n >= min_blocked_n {
+        let nb_max = if n >= 80 { 24 } else { 16 };
+        let mut x_mat = vec![F::zero(); m * nb_max];
+        let mut y_mat = vec![F::zero(); n * nb_max];
+        let mut vx_row = vec![F::zero(); m * (2 * nb_max)];
+        let mut yu_row = vec![F::zero(); n * (2 * nb_max)];
+        let mut c_pair = vec![F::zero(); 2 * nb_max];
+        let mut u_panel = vec![F::zero(); nb_max * n];
+        let mut t1 = vec![F::zero(); nb_max];
+        let mut t2 = vec![F::zero(); nb_max];
+        let mut row_tile = Vec::with_capacity(8 * n);
+        let mut i = 0usize;
+        while n - i > nb_max {
+            let nb = nb_max;
+            let bm = m - i;
+            let bn = n - i;
+            reduce_bidiagonal_panel(
+                a,
+                m,
+                n,
+                i,
+                nb,
+                d,
+                e,
+                left,
+                right,
+                &mut x_mat[..bm * nb],
+                &mut y_mat[..bn * nb],
+                &mut vx_row[..bm * (2 * nb)],
+                &mut yu_row[..bn * (2 * nb)],
+                &mut c_pair[..2 * nb],
+                scratch,
+                &mut t1,
+                &mut t2,
+                &mut row_tile,
+            );
+            let tm = bm - nb;
+            let tn = bn - nb;
+            // Pack A[i..i+nb, i+nb..n] into contiguous nb × tn buffer for GEMM 2.
+            for c in 0..tn {
+                let src_off = i + (i + nb + c) * m;
+                u_panel[c * nb..(c + 1) * nb].copy_from_slice(&a[src_off..src_off + nb]);
+            }
+            // Trailing update via two Level-3 RNS-BLAS GEMMs:
+            //   A22 -= A[i+nb..m, i..i+nb] * Y[nb..bn, 0..nb]^T
+            //   A22 -= X[nb..bm, 0..nb] * A[i..i+nb, i+nb..n]
+            let (a_left, a_right) = a.split_at_mut((i + nb) * m);
+            F::xgemm(
+                b'N',
+                b'T',
+                tm as i32,
+                tn as i32,
+                nb as i32,
+                -F::one(),
+                &a_left[(i + nb) + i * m..],
+                m as i32,
+                &y_mat[nb..bn * nb],
+                bn as i32,
+                F::one(),
+                &mut a_right[i + nb..],
+                m as i32,
+            );
+            F::xgemm(
+                b'N',
+                b'N',
+                tm as i32,
+                tn as i32,
+                nb as i32,
+                -F::one(),
+                &x_mat[nb..bm * nb],
+                bm as i32,
+                &u_panel[..nb * tn],
+                nb as i32,
+                F::one(),
+                &mut a_right[i + nb..],
+                m as i32,
+            );
+            // Restore diagonal and superdiagonal values overwritten by unit 1s during panel.
+            for j in 0..nb {
+                a[(i + j) + (i + j) * m] = d[i + j];
+                a[(i + j) + (i + j + 1) * m] = e[i + j];
+            }
+            i += nb;
+        }
+        start_k = i;
+    }
+    for k in start_k..n {
         let x = &mut scratch[..m - k];
         x.copy_from_slice(&a[k + k * m..(k + 1) * m]);
         let (beta, tau) = reflector(x);
@@ -316,9 +738,19 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
                     });
             } else {
                 let ndots = &mut ndots[..rows];
-                for (t, ndot) in ndots.iter_mut().enumerate() {
-                    let i = k + 1 + t;
-                    *ndot = -tau * F::dot_fma((k + 1..n).map(|j| (&a[i + j * m], &x[j - k - 1])));
+                if rows >= 8 && x.len() >= 16 {
+                    crate::algebra::scratch::with_scratch(|tile: &mut Vec<F<N>>| {
+                        matvec_colmajor_exact(a, m, k + 1, rows, k + 1, x, ndots, tile);
+                    });
+                    let ntau = -tau;
+                    for ndot in ndots.iter_mut() {
+                        *ndot *= ntau;
+                    }
+                } else {
+                    for (t, ndot) in ndots.iter_mut().enumerate() {
+                        let i = k + 1 + t;
+                        *ndot = -tau * F::dot_fma((k + 1..n).map(|j| (&a[i + j * m], &x[j - k - 1])));
+                    }
                 }
                 for j in k + 1..n {
                     let xj = x[j - k - 1];
@@ -823,7 +1255,7 @@ impl<const N: usize> Sweep<'_, N> {
                 x[i] = (x[i] - du[i] * x[i + 1] - du2[i] * x[i + 2]) / dd[i];
             }
             for y in window.chunks_exact(len) {
-                let ndot = -F::dot_fma(x.iter().zip(y));
+                let ndot = -F::dot_slices(x, y);
                 for (xi, &yi) in x.iter_mut().zip(y) {
                     *xi = yi.mul_add(ndot, *xi);
                 }
@@ -1186,6 +1618,63 @@ fn normal_vectors<const N: usize>(
     sweep.vectors(used, groups, seeds, order, xs, v, n, &finish, [block, gram, prod], redo, local)
 }
 
+/// Build upper-triangular `T` (`nb × nb`, column-major) for the forward WY
+/// representation `H_0 ... H_{nb-1} = I - V * T * V^T` from lower unit-trapezoidal
+/// `V` (`len × nb`, column-major) and reflector scalars `taus[..nb]`.
+fn build_wy_t<const N: usize>(v: &[F<N>], len: usize, nb: usize, taus: &[F<N>], t_mat: &mut [F<N>]) {
+    // Upper-triangular T (nb × nb) for H_0 ... H_{nb-1} = I - V * T * V^T built
+    // backward so column slices T[j+1..=r, r] are unit-stride for IFMA dot_slices,
+    // and V^T * V upper triangle is computed via Level-3 RNS-BLAS Gram when profitable.
+    t_mat[..nb * nb].fill(F::zero());
+    let tri = nb * (nb + 1) / 2;
+    crate::algebra::scratch::with_scratch(|(g_upper, z): &mut (Vec<F<N>>, Vec<F<N>>)| {
+        if g_upper.len() < tri {
+            g_upper.resize(tri, F::zero());
+        }
+        if z.len() < nb {
+            z.resize(nb, F::zero());
+        }
+        let used_rns = F::xgemm_upper_exact(
+            b'T',
+            b'N',
+            nb,
+            nb,
+            len,
+            &v[..len * nb],
+            len,
+            &v[..len * nb],
+            len,
+            &mut g_upper[..tri],
+            None,
+            None,
+        );
+        for j in (0..nb).rev() {
+            let tau = taus[j];
+            t_mat[j + j * nb] = tau;
+            if tau != F::zero() && j + 1 < nb {
+                if used_rns {
+                    for s in (j + 1)..nb {
+                        z[s] = -tau * g_upper[s * (s + 1) / 2 + j];
+                    }
+                } else {
+                    for s in (j + 1)..nb {
+                        let dot = v[j * len + s]
+                            + F::dot_slices(
+                                &v[j * len + s + 1..(j + 1) * len],
+                                &v[s * len + s + 1..(s + 1) * len],
+                            );
+                        z[s] = -tau * dot;
+                    }
+                }
+                for r in (j + 1)..nb {
+                    t_mat[j + r * nb] =
+                        F::dot_slices(&z[j + 1..=r], &t_mat[r * nb + j + 1..r * nb + r + 1]);
+                }
+            }
+        }
+    });
+}
+
 // Packed Householder reconstruction, applied backwards as in SDPX's upstream
 // reflector routines. Initial identity columns also supply all null vectors.
 pub(super) fn apply_reflectors<const N: usize>(
@@ -1198,7 +1687,126 @@ pub(super) fn apply_reflectors<const N: usize>(
     uc: usize,
     v: &mut [F<N>],
 ) {
-    for k in (0..n).rev() {
+    const WY_NB: usize = 64;
+    let wy_min_n = if N <= 4 { 80 } else { 48 };
+    let mut left_end = n;
+    if uc >= 24 && m >= wy_min_n && n > 16 {
+        let tail_start = n.saturating_sub(12);
+        for k in (tail_start..n).rev() {
+            let a_col = &a[k + 1 + k * m..m + k * m];
+            for j in 0..uc {
+                let col = &mut u[j * m..(j + 1) * m];
+                let mut dot = F::dot_slices(a_col, &col[k + 1..m]) + col[k];
+                dot *= left[k];
+                let ndot = -dot;
+                col[k] += ndot;
+                for (ci, &ai) in col[k + 1..m].iter_mut().zip(a_col) {
+                    *ci = ai.mul_add(ndot, *ci);
+                }
+            }
+        }
+        let mut v_blk = vec![F::zero(); m * WY_NB];
+        let mut t_mat = vec![F::zero(); WY_NB * WY_NB];
+        let mut w1 = vec![F::zero(); WY_NB * uc];
+        let mut w2 = vec![F::zero(); WY_NB * uc.max(m)];
+        let max_nb_u = WY_NB.min((m / 2).max(24));
+        let mut k_end = tail_start;
+        while k_end > 0 {
+            let blocks = k_end.div_ceil(max_nb_u);
+            let nb = k_end.div_ceil(blocks);
+            let k0 = k_end - nb;
+            let len = m - k0;
+            for j in 0..nb {
+                let k = k0 + j;
+                let dst = &mut v_blk[j * len..(j + 1) * len];
+                dst[..j].fill(F::zero());
+                dst[j] = F::one();
+                dst[j + 1..len].copy_from_slice(&a[k + 1 + k * m..m + k * m]);
+            }
+            build_wy_t(&v_blk[..len * nb], len, nb, &left[k0..k0 + nb], &mut t_mat);
+            F::xgemm(
+                b'T',
+                b'N',
+                nb as i32,
+                uc as i32,
+                len as i32,
+                F::one(),
+                &v_blk[..len * nb],
+                len as i32,
+                &u[k0..],
+                m as i32,
+                F::zero(),
+                &mut w1[..nb * uc],
+                nb as i32,
+            );
+            if len < uc {
+                F::xgemm(
+                    b'N',
+                    b'N',
+                    len as i32,
+                    nb as i32,
+                    nb as i32,
+                    F::one(),
+                    &v_blk[..len * nb],
+                    len as i32,
+                    &t_mat[..nb * nb],
+                    nb as i32,
+                    F::zero(),
+                    &mut w2[..len * nb],
+                    len as i32,
+                );
+                F::xgemm(
+                    b'N',
+                    b'N',
+                    len as i32,
+                    uc as i32,
+                    nb as i32,
+                    -F::one(),
+                    &w2[..len * nb],
+                    len as i32,
+                    &w1[..nb * uc],
+                    nb as i32,
+                    F::one(),
+                    &mut u[k0..],
+                    m as i32,
+                );
+            } else {
+                F::xgemm(
+                    b'N',
+                    b'N',
+                    nb as i32,
+                    uc as i32,
+                    nb as i32,
+                    F::one(),
+                    &t_mat[..nb * nb],
+                    nb as i32,
+                    &w1[..nb * uc],
+                    nb as i32,
+                    F::zero(),
+                    &mut w2[..nb * uc],
+                    nb as i32,
+                );
+                F::xgemm(
+                    b'N',
+                    b'N',
+                    len as i32,
+                    uc as i32,
+                    nb as i32,
+                    -F::one(),
+                    &v_blk[..len * nb],
+                    len as i32,
+                    &w2[..nb * uc],
+                    nb as i32,
+                    F::one(),
+                    &mut u[k0..],
+                    m as i32,
+                );
+            }
+            k_end = k0;
+        }
+        left_end = 0;
+    }
+    for k in (0..left_end).rev() {
         let a_col = &a[k + 1 + k * m..m + k * m];
         let update = |col: &mut [F<N>]| {
             let mut dot = F::dot_slices(a_col, &col[k + 1..m]) + col[k];
@@ -1219,8 +1827,100 @@ pub(super) fn apply_reflectors<const N: usize>(
         }
     }
     if !v.is_empty() {
+        let total_r = n.saturating_sub(1);
+        let mut right_end = total_r;
+        if n >= wy_min_n && total_r > 16 {
+            let tail_start = total_r.saturating_sub(12);
+            crate::algebra::scratch::with_scratch(|v_row: &mut Vec<F<N>>| {
+                for k in (tail_start..total_r).rev() {
+                    v_row.clear();
+                    v_row.extend((k + 2..n).map(|i| a[k + i * m]));
+                    let v_slice: &[F<N>] = v_row;
+                    for j in 0..n {
+                        let col = &mut v[j * n..(j + 1) * n];
+                        let mut dot = F::dot_slices(v_slice, &col[k + 2..n]) + col[k + 1];
+                        dot *= right[k];
+                        let ndot = -dot;
+                        col[k + 1] += ndot;
+                        for (ci, &ai) in col[k + 2..n].iter_mut().zip(v_slice) {
+                            *ci = ai.mul_add(ndot, *ci);
+                        }
+                    }
+                }
+            });
+            let mut v_blk = vec![F::zero(); n * WY_NB];
+            let mut t_mat = vec![F::zero(); WY_NB * WY_NB];
+            let mut w1 = vec![F::zero(); WY_NB * n];
+            let mut w2 = vec![F::zero(); WY_NB * n];
+            let max_nb_v = WY_NB.min((n / 2).max(24));
+            let mut k_end = tail_start;
+            while k_end > 0 {
+                let blocks = k_end.div_ceil(max_nb_v);
+                let nb = k_end.div_ceil(blocks);
+                let k0 = k_end - nb;
+                let r0 = k0 + 1;
+                let len = n - r0;
+                for j in 0..nb {
+                    let k = k0 + j;
+                    let dst = &mut v_blk[j * len..(j + 1) * len];
+                    dst[..j].fill(F::zero());
+                    dst[j] = F::one();
+                    for r in j + 1..len {
+                        dst[r] = a[k + (r0 + r) * m];
+                    }
+                }
+                build_wy_t(&v_blk[..len * nb], len, nb, &right[k0..k0 + nb], &mut t_mat);
+                F::xgemm(
+                    b'N',
+                    b'N',
+                    len as i32,
+                    nb as i32,
+                    nb as i32,
+                    F::one(),
+                    &v_blk[..len * nb],
+                    len as i32,
+                    &t_mat[..nb * nb],
+                    nb as i32,
+                    F::zero(),
+                    &mut w2[..len * nb],
+                    len as i32,
+                );
+                F::xgemm(
+                    b'T',
+                    b'N',
+                    nb as i32,
+                    n as i32,
+                    len as i32,
+                    F::one(),
+                    &v_blk[..len * nb],
+                    len as i32,
+                    &v[r0..],
+                    n as i32,
+                    F::zero(),
+                    &mut w1[..nb * n],
+                    nb as i32,
+                );
+                F::xgemm(
+                    b'N',
+                    b'N',
+                    len as i32,
+                    n as i32,
+                    nb as i32,
+                    -F::one(),
+                    &w2[..len * nb],
+                    len as i32,
+                    &w1[..nb * n],
+                    nb as i32,
+                    F::one(),
+                    &mut v[r0..],
+                    n as i32,
+                );
+                k_end = k0;
+            }
+            right_end = 0;
+        }
         crate::algebra::scratch::with_scratch(|v_row: &mut Vec<F<N>>| {
-            for k in (0..n.saturating_sub(1)).rev() {
+            for k in (0..right_end).rev() {
                 v_row.clear();
                 v_row.extend((k + 2..n).map(|i| a[k + i * m]));
                 let v_slice: &[F<N>] = v_row;
@@ -2114,5 +2814,242 @@ mod invit_tests {
     fn inverse_vectors_1024() {
         cases::<16>();
         normal_cases::<16>();
+    }
+
+    #[test]
+    fn mpfr_blocked_level3_xgesvd_accuracy() {
+        fn check_svd<const N: usize>(m: usize, n: usize, tol_exp: f64) {
+            let mut seed = 1234567u64 ^ (m as u64 * 31) ^ (n as u64 * 17);
+            let a_orig: Vec<F<N>> = (0..m * n).map(|_| f(lcg(&mut seed) - 0.5)).collect();
+            let a_norm = a_orig
+                .iter()
+                .map(|x| x.abs())
+                .fold(F::zero(), |a, b| if b > a { b } else { a });
+            let mut a = a_orig.clone();
+            let mut s = vec![F::zero(); n];
+            let mut u = vec![F::zero(); m * n];
+            let mut vt = vec![F::zero(); n * n];
+            let mut lwork_q = [F::zero(); 1];
+            let mut info = 0i32;
+            <F<N> as XgesvdScalar>::xgesvd(
+                b'S', b'S', m as i32, n as i32, &mut a, m as i32, &mut s, &mut u, m as i32,
+                &mut vt, n as i32, &mut lwork_q, -1, &mut info,
+            );
+            assert_eq!(info, 0);
+            let lwork = lwork_q[0].to_usize().unwrap();
+            let mut work = vec![F::zero(); lwork];
+            <F<N> as XgesvdScalar>::xgesvd(
+                b'S', b'S', m as i32, n as i32, &mut a, m as i32, &mut s, &mut u, m as i32,
+                &mut vt, n as i32, &mut work, lwork as i32, &mut info,
+            );
+            assert_eq!(info, 0);
+            // Check U^T U = I, V^T V = I, and A = U diag(S) V^T.
+            let mut u_err = F::zero();
+            let mut v_err = F::zero();
+            for j in 0..n {
+                for i in 0..n {
+                    let du = F::dot_slices(&u[i * m..(i + 1) * m], &u[j * m..(j + 1) * m]);
+                    let target = if i == j { F::one() } else { F::zero() };
+                    let eu = (du - target).abs();
+                    if eu > u_err {
+                        u_err = eu;
+                    }
+                    let dv = F::dot_fma((0..n).map(|k| (&vt[i + k * n], &vt[j + k * n])));
+                    let ev = (dv - target).abs();
+                    if ev > v_err {
+                        v_err = ev;
+                    }
+                }
+            }
+            let mut rec_err = F::zero();
+            for j in 0..n {
+                for i in 0..m {
+                    let mut acc = F::zero();
+                    for k in 0..n {
+                        acc = (u[i + k * m] * s[k]).mul_add(vt[k + j * n], acc);
+                    }
+                    let e = (acc - a_orig[i + j * m]).abs();
+                    if e > rec_err {
+                        rec_err = e;
+                    }
+                }
+            }
+            let tol = f::<N>(tol_exp);
+            assert!(
+                u_err < tol && v_err < tol && rec_err / a_norm < tol,
+                "m={m} n={n}: u_err={u_err:.2e} v_err={v_err:.2e} rec_err={:.2e}",
+                (rec_err / a_norm).to_f64().unwrap()
+            );
+            // Also verify NT-scaling mode ('N', 'S') matches singular values and V^T orthogonality.
+            let mut a2 = a_orig.clone();
+            let mut s2 = vec![F::zero(); n];
+            let mut u2 = [F::zero(); 1];
+            let mut vt2 = vec![F::zero(); n * n];
+            <F<N> as XgesvdScalar>::xgesvd(
+                b'N', b'S', m as i32, n as i32, &mut a2, m as i32, &mut s2, &mut u2, 1,
+                &mut vt2, n as i32, &mut lwork_q, -1, &mut info,
+            );
+            let lwork2 = lwork_q[0].to_usize().unwrap();
+            let mut work2 = vec![F::zero(); lwork2];
+            <F<N> as XgesvdScalar>::xgesvd(
+                b'N', b'S', m as i32, n as i32, &mut a2, m as i32, &mut s2, &mut u2, 1,
+                &mut vt2, n as i32, &mut work2, lwork2 as i32, &mut info,
+            );
+            assert_eq!(info, 0);
+            let mut s_diff = F::zero();
+            for k in 0..n {
+                let d = (s[k] - s2[k]).abs();
+                if d > s_diff {
+                    s_diff = d;
+                }
+            }
+            assert!(s_diff / a_norm < tol, "m={m} n={n} ('N','S') s_diff={:.2e}", (s_diff / a_norm).to_f64().unwrap());
+        }
+        check_svd::<4>(96, 96, 1e-70);
+        check_svd::<8>(64, 56, 1e-145);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_blocked_svd_vs_unblocked() {
+        fn unblocked_reduce<const N: usize>(
+            a: &mut [F<N>],
+            m: usize,
+            n: usize,
+            d: &mut [F<N>],
+            e: &mut [F<N>],
+            left: &mut [F<N>],
+            right: &mut [F<N>],
+            scratch: &mut [F<N>],
+        ) {
+            for k in 0..n {
+                let x = &mut scratch[..m - k];
+                x.copy_from_slice(&a[k + k * m..(k + 1) * m]);
+                let (beta, tau) = reflector(x);
+                d[k] = beta;
+                left[k] = tau;
+                for j in k + 1..n {
+                    let ndot = -(F::dot_slices(x, &a[k + j * m..m + j * m]) * tau);
+                    for i in k..m {
+                        a[i + j * m] = x[i - k].mul_add(ndot, a[i + j * m]);
+                    }
+                }
+                a[k + k * m] = beta;
+                for i in k + 1..m {
+                    a[i + k * m] = x[i - k];
+                }
+                if k + 1 < n {
+                    let (xs, ndots) = scratch.split_at_mut(m);
+                    let x = &mut xs[..n - k - 1];
+                    for j in k + 1..n {
+                        x[j - k - 1] = a[k + j * m];
+                    }
+                    let (beta, tau) = reflector(x);
+                    e[k] = beta;
+                    right[k] = tau;
+                    let rows = m - k - 1;
+                    let ndots = &mut ndots[..rows];
+                    for (t, ndot) in ndots.iter_mut().enumerate() {
+                        let i = k + 1 + t;
+                        *ndot = -tau * F::dot_fma((k + 1..n).map(|j| (&a[i + j * m], &x[j - k - 1])));
+                    }
+                    for j in k + 1..n {
+                        let xj = x[j - k - 1];
+                        let col = &mut a[j * m..(j + 1) * m];
+                        for (t, &ndot) in ndots.iter().enumerate() {
+                            col[k + 1 + t] = xj.mul_add(ndot, col[k + 1 + t]);
+                        }
+                    }
+                    a[k + (k + 1) * m] = beta;
+                    for j in k + 2..n {
+                        a[k + j * m] = x[j - k - 1];
+                    }
+                }
+            }
+        }
+        fn unblocked_apply<const N: usize>(
+            a: &[F<N>],
+            m: usize,
+            n: usize,
+            left: &[F<N>],
+            right: &[F<N>],
+            u: &mut [F<N>],
+            uc: usize,
+            v: &mut [F<N>],
+        ) {
+            for k in (0..n).rev() {
+                let a_col = &a[k + 1 + k * m..m + k * m];
+                for j in 0..uc {
+                    let col = &mut u[j * m..(j + 1) * m];
+                    let ndot = -((F::dot_slices(a_col, &col[k + 1..m]) + col[k]) * left[k]);
+                    col[k] += ndot;
+                    for (ci, &ai) in col[k + 1..m].iter_mut().zip(a_col) {
+                        *ci = ai.mul_add(ndot, *ci);
+                    }
+                }
+            }
+            if !v.is_empty() {
+                let mut v_row = Vec::with_capacity(n);
+                for k in (0..n.saturating_sub(1)).rev() {
+                    v_row.clear();
+                    v_row.extend((k + 2..n).map(|i| a[k + i * m]));
+                    for j in 0..n {
+                        let col = &mut v[j * n..(j + 1) * n];
+                        let ndot = -((F::dot_slices(&v_row, &col[k + 2..n]) + col[k + 1]) * right[k]);
+                        col[k + 1] += ndot;
+                        for (ci, &ai) in col[k + 2..n].iter_mut().zip(&v_row) {
+                            *ci = ai.mul_add(ndot, *ci);
+                        }
+                    }
+                }
+            }
+        }
+        fn run<const N: usize>(label: &str, n: usize) {
+            let mut seed = 42u64 + n as u64;
+            let a0: Vec<F<N>> = (0..n * n).map(|_| f(lcg(&mut seed) - 0.5)).collect();
+            let mut d = vec![F::zero(); n];
+            let mut e = vec![F::zero(); n - 1];
+            let mut left = vec![F::zero(); n];
+            let mut right = vec![F::zero(); n - 1];
+            let mut scratch = vec![F::zero(); 2 * n];
+
+            let mut a_old = a0.clone();
+            let t0 = std::time::Instant::now();
+            unblocked_reduce(&mut a_old, n, n, &mut d, &mut e, &mut left, &mut right, &mut scratch);
+            let t_red_old = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut a_new = a0.clone();
+            let t0 = std::time::Instant::now();
+            reduce_bidiagonal(&mut a_new, n, n, &mut d, &mut e, &mut left, &mut right, &mut scratch);
+            let t_red_new = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut u_old = vec![F::zero(); n * n];
+            let mut v_old = vec![F::zero(); n * n];
+            identity(&mut u_old, n);
+            identity(&mut v_old, n);
+            let t0 = std::time::Instant::now();
+            unblocked_apply(&a_new, n, n, &left, &right, &mut u_old, n, &mut v_old);
+            let t_app_old = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut u_new = vec![F::zero(); n * n];
+            let mut v_new = vec![F::zero(); n * n];
+            identity(&mut u_new, n);
+            identity(&mut v_new, n);
+            let t0 = std::time::Instant::now();
+            apply_reflectors(&a_new, n, n, &left, &right, &mut u_new, n, &mut v_new);
+            let t_app_new = t0.elapsed().as_secs_f64() * 1e3;
+
+            eprintln!(
+                "{label} n={n}: reduce {t_red_old:.2} -> {t_red_new:.2} ms ({:.2}x) | apply_UV {t_app_old:.2} -> {t_app_new:.2} ms ({:.2}x)",
+                t_red_old / t_red_new,
+                t_app_old / t_app_new,
+            );
+        }
+        run::<4>("Bits256", 64);
+        run::<4>("Bits256", 96);
+        run::<4>("Bits256", 128);
+        run::<8>("Bits512", 64);
+        run::<8>("Bits512", 96);
+        run::<8>("Bits512", 128);
     }
 }

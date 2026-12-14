@@ -32,6 +32,21 @@ pub(crate) fn has_avx2_fma() -> bool {
     }
 }
 
+/// Cached runtime check for AVX-512F on x86_64 (always `false` on other targets).
+#[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn has_avx512f() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn permute<T: Copy>(x: &mut [T], b: &[T], p: &[usize]) {
     debug_assert_eq!(x.len(), p.len());
     debug_assert!(p.is_empty() || *p.iter().max().unwrap() < b.len());

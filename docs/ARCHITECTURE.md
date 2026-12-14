@@ -189,7 +189,7 @@ reported as `linear_solver`.
 | 1 | `local_cone_arrow` | Zero, orthant and SOC cones. Each orthant row or SOC (with its sparse-expansion coordinates) is a unit; variables touching at most four units join them while the leaf stays ≤ 64 coordinates (≥ 8 leaves). Equality rows, other variables and oversized cones form the border, ordered by coupling degree within each sign; workspace ≤ 512 MiB and a dense border of at most 8 × the coupling entries. Float64 additionally requires estimated dense work ≤ twice the AMD sparse LDL work and uses BLAS coupling-class panels. MPFR forms the border with exact residue products and encodes Z = D⁻¹Y. |
 | 2 | `dense_block` | Float64: an eligible dense leading positive block, pooled tiled Cholesky. |
 | 3 | `arrow` | Disconnected positive dense leaves around a negative border, estimated workspace ≤ max(512 MiB, 8 × KKT storage) (Float64 and MPFR). Leaf contributions are recomputed in bounded batches. MPFR also forms the arrow of −K (retained cone Hessian rows such as ORE rows as leaves, primal variables as border) and takes the eligible arrow with less estimated dense work, or promotes a single dense leaf when serial QDLDL would cost more than pooled dense elimination. |
-| 4 | `faer` / `qdldl` | General sparse LDL. Float64 with `faer-sparse` uses faer when estimated flops ≥ 1e8 and flops per factor nonzero ≥ 40, else QDLDL. MPFR uses QDLDL. |
+| 4 | `qdldl` | General sparse LDL (QDLDL for both Float64 and MPFR). |
 
 Eligible MPFR local cone Schur products encode at most 256 coupling rows per
 group directly from leaf operands, without gathered MPFR panels. The full
@@ -208,7 +208,7 @@ hold one packed upper result per worker and scatter disjoint border columns.
 Each entry subtracts leaves in their original order.
 Short leaves and underfilled batches retain column-parallel exact dots.
 
-`qdldl` can be pinned for any scalar and `faer` for Float64. A failed arrow
+`qdldl` can be pinned for any scalar. A failed arrow
 factorization falls back to QDLDL and a failed dense block to its sparse
 backend; both keep the requested precision and refine against the original
 operator. Static shifts are applied to the factorization only; the residual
@@ -363,10 +363,9 @@ Accelerate on macOS and the system dynamic OpenBLAS on other Unix targets
 | Feature | Effect |
 |---|---|
 | `sdp-accelerate`, `sdp-openblas` | BLAS/LAPACK provider (solver and FFI crates). |
-| `faer-sparse` (default) | Float64 faer sparse LDL backend. |
 | `serde` (solver default) | JSON input, output and settings; required by `sdpx`. |
 | `dev-precisions` | Narrow frontend MPFR dispatch to 128 and 1024 bits (plus Float64) for faster development builds. |
-| `all-precisions` | Frontend MPFR dispatch for 128–2048 bits in steps of 64 (default: 128, 256, 512, 768, 1024). Native `MpFloat<N>` types are unaffected. |
+| `all-precisions` | Frontend MPFR dispatch for 128–2048 bits in steps of 64 (default: 128, 256, 512, 1024). Native `MpFloat<N>` types are unaffected. |
 
 The converter dispatches only MPFR widths. Build and verification commands
 are in [AGENTS.md](../AGENTS.md) and the

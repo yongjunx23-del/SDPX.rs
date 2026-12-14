@@ -872,10 +872,7 @@ fn duplicate_basis<T: FloatT>() {
     };
     let mut work = SampledSchurWorkspace::new(&b);
     assert_eq!(work.count, 4); // Four exact vectors, including a near duplicate.
-    assert_eq!(
-        work.gram.len(),
-        if T::IS_MPFR { 36 } else { 64 }
-    );
+    assert_eq!(work.gram.len(), if T::IS_MPFR { 36 } else { 64 });
     assert_eq!(work.pairs.len(), b.weights.len());
     let mut pooled = SampledSchurWorkspace::new(&b);
     let pool = rayon::ThreadPoolBuilder::new()

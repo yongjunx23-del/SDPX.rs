@@ -1244,14 +1244,7 @@ impl<T: FloatT> PsdBlock<T> {
         // more triangular dot products, reducing total dot work (MOSEK ISMP 2012).
         columns.sort_by_key(|c| c.entries.len());
         let mut prefix_entries = 0u128;
-        let mut read = vec![
-            false;
-            if !T::IS_MPFR {
-                0
-            } else {
-                rows_len
-            }
-        ];
+        let mut read = vec![false; if !T::IS_MPFR { 0 } else { rows_len }];
         let mut reads = 0u128;
         let mut wide_prefix_reads = Vec::new();
         for column in columns.iter_mut().filter(|_| generic) {

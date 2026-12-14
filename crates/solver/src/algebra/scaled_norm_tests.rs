@@ -65,11 +65,7 @@ fn check<T: FloatT>() {
     // products with opposing exponents and a shifted cancellation at one ulp.
     type H = MpFloat<32>;
     let htwo = H::one() + H::one();
-    let exponent = if !T::IS_MPFR {
-        500
-    } else {
-        100_000
-    };
+    let exponent = if !T::IS_MPFR { 500 } else { 100_000 };
     let p = T::precision_bits() as i32;
     let products = vec![
         two.powi(exponent) * two.powi(-exponent),

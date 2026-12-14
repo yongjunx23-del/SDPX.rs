@@ -2,6 +2,7 @@ use crate::{algebra::*, solver::kkt::HasLinearSolverInfo};
 
 mod datamaps;
 mod kkt_assembly;
+mod mixed_precond;
 mod refinement;
 mod solver;
 use datamaps::*;

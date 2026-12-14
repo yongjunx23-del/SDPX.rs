@@ -125,6 +125,10 @@ name = "bootstrap"
 path = "examples/rust/example_bootstrap.rs"
 
 [[example]]
+name = "su2_lym"
+path = "examples/rust/example_su2_lym.rs"
+
+[[example]]
 name = "json"
 path = "examples/rust/example_json.rs"
 required-features = ["serde"]

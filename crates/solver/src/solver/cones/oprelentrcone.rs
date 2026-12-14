@@ -126,7 +126,8 @@ fn divided2<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> T {
     // Taylor series at the mean m: Σⱼ (−1)ʲ hⱼ(u)/(j+2) / m², u = (v − m)/m,
     // hⱼ the complete homogeneous symmetric polynomial (|u| ≤ 1/8 here).
     let m = (v[0] + v[1] + v[2]) / (3.0).as_T();
-    let u = [(v[0] - m) / m, (v[1] - m) / m, (v[2] - m) / m];
+    let inv_m = m.recip();
+    let u = [(v[0] - m) * inv_m, (v[1] - m) * inv_m, (v[2] - m) * inv_m];
     let umax = u[0].abs().max(u[1].abs()).max(u[2].abs());
     let (mut e1, mut e2, mut e3) = (T::one(), T::one(), T::one());
     let mut sum: T = (0.5).as_T();
@@ -150,7 +151,7 @@ fn divided2<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> T {
         }
         j += 1;
     }
-    sum / (m * m)
+    sum * (inv_m * inv_m)
 }
 
 /// The first divided differences g⁽¹⁾ of g = −log at λ (logarithms `ln`,
@@ -161,15 +162,17 @@ fn first_kernels<T: FloatT>(lam: &[T], ln: &[T], g: &[T]) -> (Vec<T>, Vec<T>) {
     let mut d1 = vec![T::zero(); n * n];
     let mut c = vec![T::zero(); n * n];
     for j in 0..n {
-        for i in 0..n {
-            let v = if i == j {
-                -lam[i].recip()
-            } else {
-                divided1(lam[i], lam[j], ln[i], ln[j])
-            };
+        for i in 0..j {
+            let v = divided1(lam[i], lam[j], ln[i], ln[j]);
+            let cij = half * (g[i] + g[j]) - half * v * (lam[i] + lam[j]);
             d1[i + j * n] = v;
-            c[i + j * n] = half * (g[i] + g[j]) - half * v * (lam[i] + lam[j]);
+            d1[j + i * n] = v;
+            c[i + j * n] = cij;
+            c[j + i * n] = cij;
         }
+        let v = -lam[j].recip();
+        d1[j + j * n] = v;
+        c[j + j * n] = g[j] - v * lam[j];
     }
     (d1, c)
 }
@@ -779,20 +782,39 @@ impl<T: FloatT> Oracle<T> {
         };
 
         // Visit every distinct upper-triangle (i, j) with i <= j touching {p, q}.
-        for i in 0..=p {
-            eval(i, p);
-        }
-        for j in p + 1..n {
-            eval(p, j);
-        }
-        if p != q {
-            for i in 0..=q {
-                if i != p {
+        if lower_only && !is_h {
+            if p == q {
+                eval(p, p);
+                for j in p + 1..n {
+                    eval(p, j);
+                }
+            } else {
+                for j in q..n {
+                    eval(p, j);
+                }
+                for i in p + 1..=q {
                     eval(i, q);
                 }
+                for j in q + 1..n {
+                    eval(q, j);
+                }
             }
-            for j in q + 1..n {
-                eval(q, j);
+        } else {
+            for i in 0..=p {
+                eval(i, p);
+            }
+            for j in p + 1..n {
+                eval(p, j);
+            }
+            if p != q {
+                for i in 0..=q {
+                    if i != p {
+                        eval(i, q);
+                    }
+                }
+                for j in q + 1..n {
+                    eval(q, j);
+                }
             }
         }
     }
@@ -1618,26 +1640,6 @@ fn congruence_sparse<T: FloatT>(
             },
         );
     });
-}
-
-/// Lazy cached inverse `S₀⁻¹` computed on demand only when augmented KKT
-/// requests `get_Hs` (eliminated/condensed ORE cones never form `S₀⁻¹`).
-struct LazyInverse<T>(std::sync::OnceLock<Vec<T>>);
-
-impl<T> Default for LazyInverse<T> {
-    fn default() -> Self {
-        Self(std::sync::OnceLock::new())
-    }
-}
-
-impl<T: Clone> Clone for LazyInverse<T> {
-    fn clone(&self) -> Self {
-        let lock = std::sync::OnceLock::new();
-        if let Some(v) = self.0.get() {
-            let _ = lock.set(v.clone());
-        }
-        Self(lock)
-    }
 }
 
 #[derive(Clone)]

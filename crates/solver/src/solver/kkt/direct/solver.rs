@@ -183,6 +183,14 @@ pub struct DirectLDLKKTSolver<T> {
     /// does not depend on the split).
     pub(super) residual_world: Option<crate::mpi::World>,
     ore: Vec<OreRows<T>>,
+    /// Certified mixed-precision `f64` block-Cholesky preconditioner for high-precision dense KKT.
+    pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond<T>>,
+    /// True while `mixed_precond` holds the active factor and full-precision `ldlsolver.refactor` is deferred.
+    mixed_active: bool,
+    /// Skip retrying `mixed_precond` for a few refactors after a fallback to full precision.
+    mixed_cooldown: usize,
+    /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
+    deferred_shift: Option<T>,
 }
 
 impl<T> DirectLDLKKTSolver<T>
@@ -351,6 +359,10 @@ where
             residual_world: None,
             residual_pool: None,
             ore,
+            mixed_precond: None,
+            mixed_active: false,
+            mixed_cooldown: 0,
+            deferred_shift: None,
         }
     }
 }
@@ -412,16 +424,48 @@ where
     ) -> bool {
         self.counters.rhs_applied += 1;
         self.counters.linear_solves += 1;
-        let timer = crate::receipt::start();
-        self.ldlsolver.solve(&self.KKT, &mut self.x, &mut self.b);
-        crate::receipt::finish("trsv", timer);
-        let is_success = if settings.iterative_refinement_enable {
-            let timer = crate::receipt::start();
-            let r = self.iterative_refinement(settings);
-            crate::receipt::finish("ir", timer);
-            r
+        let is_success = if self.mixed_active {
+            let mixed_ok = if settings.iterative_refinement_enable {
+                let timer = crate::receipt::start();
+                let (mut x, b) = (std::mem::take(&mut self.x), std::mem::take(&mut self.b));
+                let res = self.solve_mixed_certified(&mut x, &b, 1, settings);
+                (self.x, self.b) = (x, b);
+                crate::receipt::finish("ir", timer);
+                res.map(|f| f[0])
+            } else {
+                None
+            };
+            if let Some(ok) = mixed_ok {
+                ok
+            } else {
+                if !self.promote_to_full_precision() {
+                    false
+                } else {
+                    let timer = crate::receipt::start();
+                    self.ldlsolver.solve(&self.KKT, &mut self.x, &mut self.b);
+                    crate::receipt::finish("trsv", timer);
+                    if settings.iterative_refinement_enable {
+                        let timer = crate::receipt::start();
+                        let r = self.iterative_refinement(settings);
+                        crate::receipt::finish("ir", timer);
+                        r
+                    } else {
+                        self.x.is_finite()
+                    }
+                }
+            }
         } else {
-            self.x.is_finite()
+            let timer = crate::receipt::start();
+            self.ldlsolver.solve(&self.KKT, &mut self.x, &mut self.b);
+            crate::receipt::finish("trsv", timer);
+            if settings.iterative_refinement_enable {
+                let timer = crate::receipt::start();
+                let r = self.iterative_refinement(settings);
+                crate::receipt::finish("ir", timer);
+                r
+            } else {
+                self.x.is_finite()
+            }
         };
 
         if is_success {
@@ -474,20 +518,51 @@ where
                 b.chunks_exact_mut(full).enumerate().for_each(fill_col);
             }
         }
-        let timer = crate::receipt::start();
-        self.ldlsolver.solve_many(&self.KKT, &mut x, &mut b, cols);
-        crate::receipt::finish("trsv", timer);
         self.counters.rhs_applied += cols as u64;
         self.counters.linear_solves += cols as u64;
-        let timer = crate::receipt::start();
-        let flags = if settings.iterative_refinement_enable {
-            self.refine(&mut x, &b, cols, settings)
+        let flags = if self.mixed_active {
+            let mixed_ok = if settings.iterative_refinement_enable {
+                let timer = crate::receipt::start();
+                let res = self.solve_mixed_certified(&mut x, &b, cols, settings);
+                crate::receipt::finish("ir", timer);
+                res
+            } else {
+                None
+            };
+            if let Some(f) = mixed_ok {
+                f
+            } else if !self.promote_to_full_precision() {
+                vec![false; cols]
+            } else {
+                let timer = crate::receipt::start();
+                self.ldlsolver.solve_many(&self.KKT, &mut x, &mut b, cols);
+                crate::receipt::finish("trsv", timer);
+                let timer = crate::receipt::start();
+                let f = if settings.iterative_refinement_enable {
+                    self.refine(&mut x, &b, cols, settings)
+                } else {
+                    (0..cols)
+                        .map(|c| x[c * full..(c + 1) * full].is_finite())
+                        .collect()
+                };
+                crate::receipt::finish("ir", timer);
+                f
+            }
         } else {
-            (0..cols)
-                .map(|c| x[c * full..(c + 1) * full].is_finite())
-                .collect()
+            let timer = crate::receipt::start();
+            self.ldlsolver.solve_many(&self.KKT, &mut x, &mut b, cols);
+            crate::receipt::finish("trsv", timer);
+            let timer = crate::receipt::start();
+            let f = if settings.iterative_refinement_enable {
+                self.refine(&mut x, &b, cols, settings)
+            } else {
+                (0..cols)
+                    .map(|c| x[c * full..(c + 1) * full].is_finite())
+                    .collect()
+            };
+            crate::receipt::finish("ir", timer);
+            f
         };
-        crate::receipt::finish("ir", timer);
         {
             use rayon::prelude::*;
             let ore = &self.ore;
@@ -798,17 +873,43 @@ where
             false
         };
 
-        // Refactor with the (possibly) shifted values.
-        let timer = crate::receipt::start();
-        self.counters.factor_attempts += 1;
-        let is_success = self.ldlsolver.refactor(KKT);
-        self.counters.factorizations += u64::from(is_success);
-        crate::receipt::finish("refactor", timer);
-        if applied_shift {
-            // The factor backend intentionally retains the shifted values,
-            // while the authoritative sparse operator must remain unshifted.
-            _update_values_KKT(KKT, &map.diag_full, diag_kkt);
+        // For high-precision dense KKT systems with IR enabled, attempt the
+        // equilibrated `f64` block-Cholesky preconditioner first and defer the
+        // expensive O(n³) full-precision refactor until/unless certification fails.
+        self.mixed_active = false;
+        self.deferred_shift = None;
+        let try_mixed = T::precision_bits() >= 128
+            && settings.iterative_refinement_enable
+            && self.residual_world.is_none()
+            && self.mixed_cooldown == 0;
+        if self.mixed_cooldown > 0 {
+            self.mixed_cooldown -= 1;
         }
+        let is_success = if try_mixed
+            && self
+                .mixed_precond
+                .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
+                .try_factor(KKT, dsigns)
+        {
+            self.mixed_active = true;
+            self.deferred_shift = applied_shift.then_some(self.diagonal_regularizer);
+            if applied_shift {
+                _update_values_KKT(KKT, &map.diag_full, diag_kkt);
+            }
+            true
+        } else {
+            let timer = crate::receipt::start();
+            self.counters.factor_attempts += 1;
+            let ok = self.ldlsolver.refactor(KKT);
+            self.counters.factorizations += u64::from(ok);
+            crate::receipt::finish("refactor", timer);
+            if applied_shift {
+                // The factor backend intentionally retains the shifted values,
+                // while the authoritative sparse operator must remain unshifted.
+                _update_values_KKT(KKT, &map.diag_full, diag_kkt);
+            }
+            ok
+        };
 
         // Dense binary64 systems spend more time traversing CSC during IR
         // than multiplying. Cache the authoritative, unshifted triangle once
@@ -834,6 +935,33 @@ where
         }
 
         is_success
+    }
+
+    /// Materialize the deferred full-precision factorization when mixed-precision
+    /// certification does not converge to working precision.
+    fn promote_to_full_precision(&mut self) -> bool {
+        self.mixed_active = false;
+        self.mixed_cooldown = 3;
+        let eps_opt = self.deferred_shift.take();
+        let diag_len = self.map.diag_full.len();
+        let mut diag_saved = Vec::new();
+        if let Some(eps) = eps_opt {
+            diag_saved.reserve(diag_len);
+            for (&idx, &sign) in zip(&self.map.diag_full, &self.dsigns) {
+                let orig = self.KKT.nzval[idx];
+                diag_saved.push(orig);
+                self.KKT.nzval[idx] = if sign == 1 { orig + eps } else { orig - eps };
+            }
+        }
+        let timer = crate::receipt::start();
+        self.counters.factor_attempts += 1;
+        let ok = self.ldlsolver.refactor(&self.KKT);
+        self.counters.factorizations += u64::from(ok);
+        crate::receipt::finish("refactor", timer);
+        if eps_opt.is_some() {
+            _update_values_KKT(&mut self.KKT, &self.map.diag_full, &diag_saved);
+        }
+        ok
     }
 
     /// Recover original dual coordinates from the retained factor coordinates.
@@ -1331,5 +1459,570 @@ mod parallel_residual_tests {
     #[test]
     fn activation_mpfr512() {
         activation::<sdpx_arithmetic::Bits512>();
+    }
+
+    #[test]
+    fn mixed_precision_precond_certifies_and_falls_back_mpfr256() {
+        use num_traits::{FromPrimitive, ToPrimitive, Zero};
+        use sdpx_arithmetic::{Bits256, Scalar};
+        // Build a dense 160x160 SPD KKT system (pure primal P, m = 0).
+        fn make_dense_spd(
+            n: usize,
+            diag_boost: f64,
+            scale_pow2: i64,
+            ill_cond: bool,
+        ) -> CscMatrix<Bits256> {
+            let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+            };
+            // M = G^T G + diag_boost * I
+            let mut g = vec![0.0f64; n * n];
+            for v in &mut g {
+                *v = next();
+            }
+            let mut colptr = Vec::with_capacity(n + 1);
+            let mut rowval = Vec::with_capacity(n * (n + 1) / 2);
+            let mut nzval = Vec::with_capacity(n * (n + 1) / 2);
+            colptr.push(0);
+            for j in 0..n {
+                for i in 0..=j {
+                    let mut sum = 0.0f64;
+                    for k in 0..n {
+                        sum += g[k + i * n] * g[k + j * n];
+                    }
+                    if i == j {
+                        sum += diag_boost;
+                    }
+                    let mut val = Bits256::from_f64(sum).unwrap();
+                    if ill_cond && i == j && j == n - 1 {
+                        // Create a 1e-22 pivot on the last column after Gram cancellation
+                        // by scaling column n-1 tiny relative to column 0.
+                        val = Bits256::from_f64(1e-22).unwrap();
+                    } else if ill_cond && (i == n - 1 || j == n - 1) {
+                        val = Bits256::zero();
+                    }
+                    if scale_pow2 != 0 {
+                        val = val.scale_pow2(scale_pow2);
+                    }
+                    rowval.push(i);
+                    nzval.push(val);
+                }
+                colptr.push(rowval.len());
+            }
+            CscMatrix::new(n, n, colptr, rowval, nzval)
+        }
+
+        let n = 160usize;
+        let a = CscMatrix::<Bits256>::zeros((0, n));
+        let cones = CompositeCone::<Bits256>::new(&[]);
+        let mut settings = CoreSettings::<Bits256>::default();
+        settings.static_regularization_enable = false;
+        settings.iterative_refinement_enable = true;
+        settings.iterative_refinement_abstol = Bits256::zero();
+        settings.iterative_refinement_reltol =
+            Bits256::epsilon() * Bits256::from_f64(100.0).unwrap();
+
+        // Case 1: Well-conditioned dense SPD (normal + extreme 2^+600 scale).
+        for shift in [0i64, 600i64, -600i64] {
+            let p = make_dense_spd(n, 20.0, shift, false);
+            let mut solver = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &settings);
+            assert!(solver.factor_with_shift(&settings, None));
+            assert!(
+                solver.mixed_active,
+                "expected mixed_active for shift={shift}"
+            );
+            assert_eq!(
+                solver.counters.factorizations, 0,
+                "full-precision refactor should be skipped"
+            );
+
+            let rhsx: Vec<Bits256> = (0..n)
+                .map(|i| {
+                    Bits256::from_f64(((i % 11) as f64) - 5.0)
+                        .unwrap()
+                        .scale_pow2(shift)
+                })
+                .collect();
+            let mut lhsx = vec![Bits256::zero(); n];
+            solver.setrhs(&rhsx, &[]);
+            assert!(solver.solve(Some(&mut lhsx), None, &settings));
+            assert!(
+                solver.mixed_active,
+                "should remain certified without fallback"
+            );
+            assert_eq!(solver.counters.factorizations, 0);
+
+            // Verify true 256-bit residual ||b - P x||_inf / ||b||_inf < 1e-70.
+            let mut err = vec![Bits256::zero(); n];
+            let ksym = solver.KKT.sym(solver.KKTuplo);
+            let res_norm =
+                _get_refine_error(&mut err, &rhsx, &ksym, &mut lhsx, None, &Default::default());
+            let rel = (res_norm / rhsx.norm_inf()).to_f64().unwrap();
+            assert!(
+                rel < 1e-70,
+                "shift={shift}: rel residual {rel:e} not at 256-bit accuracy"
+            );
+        }
+
+        // Case 1b: Quasidefinite K = [H B; B^T -C] (n_pos = 128, n_neg = 32, full 256-bit accuracy).
+        {
+            let (np, nn) = (128usize, 32usize);
+            let p_qd = make_dense_spd(np, 20.0, 0, false);
+            let mut rng = 0x55aa_1234_9876_fedcu64;
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+            };
+            let mut acolptr = Vec::with_capacity(np + 1);
+            let mut arowval = Vec::with_capacity(np * nn);
+            let mut anzval = Vec::with_capacity(np * nn);
+            acolptr.push(0);
+            for _ in 0..np {
+                for r in 0..nn {
+                    arowval.push(r);
+                    anzval.push(Bits256::from_f64(next()).unwrap());
+                }
+                acolptr.push(arowval.len());
+            }
+            let a_qd = CscMatrix::new(nn, np, acolptr, arowval, anzval);
+            let cones_qd = CompositeCone::<Bits256>::new(&[SupportedConeT::NonnegativeConeT(nn)]);
+            let mut solver = DirectLDLKKTSolver::new(&p_qd, &a_qd, &cones_qd, nn, np, &settings);
+            // Set Hs = I (so -C = -I on the negative-sign block).
+            let mut hs_cones =
+                CompositeCone::<Bits256>::new(&[SupportedConeT::NonnegativeConeT(nn)]);
+            let s_init = vec![Bits256::from_f64(1.0).unwrap(); nn];
+            let z_init = vec![Bits256::from_f64(1.0).unwrap(); nn];
+            hs_cones.update_scaling(
+                &s_init,
+                &z_init,
+                Bits256::from_f64(1.0).unwrap(),
+                ScalingStrategy::PrimalDual,
+            );
+            assert!(solver.update(&hs_cones, &settings));
+            assert!(
+                solver.mixed_active,
+                "expected mixed_active for quasidefinite KKT"
+            );
+            assert_eq!(solver.counters.factorizations, 0);
+            let rhsx: Vec<Bits256> = (0..np)
+                .map(|i| Bits256::from_f64((i % 7) as f64 - 3.0).unwrap())
+                .collect();
+            let rhsz: Vec<Bits256> = (0..nn)
+                .map(|i| Bits256::from_f64((i % 5) as f64 - 2.0).unwrap())
+                .collect();
+            let mut lhsx = vec![Bits256::zero(); np];
+            let mut lhsz = vec![Bits256::zero(); nn];
+            solver.setrhs(&rhsx, &rhsz);
+            assert!(solver.solve(Some(&mut lhsx), Some(&mut lhsz), &settings));
+            assert!(solver.mixed_active);
+            let mut full_x = Vec::with_capacity(np + nn);
+            full_x.extend_from_slice(&lhsx);
+            full_x.extend_from_slice(&lhsz);
+            let mut full_b = Vec::with_capacity(np + nn);
+            full_b.extend_from_slice(&rhsx);
+            full_b.extend_from_slice(&rhsz);
+            let mut err = vec![Bits256::zero(); np + nn];
+            let ksym = solver.KKT.sym(solver.KKTuplo);
+            let res_norm = _get_refine_error(
+                &mut err,
+                &full_b,
+                &ksym,
+                &mut full_x,
+                None,
+                &Default::default(),
+            );
+            let rel = (res_norm / full_b.norm_inf()).to_f64().unwrap();
+            assert!(
+                rel < 1e-70,
+                "quasidefinite rel residual {rel:e} not at 256-bit accuracy"
+            );
+        }
+
+        // Case 2: Ill-conditioned SPD where f64 Cholesky fails pivot-ratio check -> full precision.
+        let p_ill = make_dense_spd(n, 0.0, 0, true);
+        let mut solver = DirectLDLKKTSolver::new(&p_ill, &a, &cones, 0, n, &settings);
+        assert!(solver.factor_with_shift(&settings, None));
+        let rhsx: Vec<Bits256> = (0..n)
+            .map(|i| Bits256::from_f64((i + 1) as f64).unwrap())
+            .collect();
+        let mut lhsx = vec![Bits256::zero(); n];
+        solver.setrhs(&rhsx, &[]);
+        assert!(solver.solve(Some(&mut lhsx), None, &settings));
+        let mut err = vec![Bits256::zero(); n];
+        let ksym = solver.KKT.sym(solver.KKTuplo);
+        let res_norm =
+            _get_refine_error(&mut err, &rhsx, &ksym, &mut lhsx, None, &Default::default());
+        let rel = (res_norm / rhsx.norm_inf()).to_f64().unwrap();
+        assert!(rel < 1e-55, "ill-conditioned fallback rel residual {rel:e}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mixed_kkt_mpfr() {
+        use sdpx_arithmetic::{Bits256, Bits512};
+        use std::time::Instant;
+
+        fn run_bench<T: FloatT>(label: &str, n: usize, iters: usize) {
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+            };
+            let mut g = vec![0.0f64; n * n];
+            for v in &mut g {
+                *v = next();
+            }
+            let mut colptr = Vec::with_capacity(n + 1);
+            let mut rowval = Vec::with_capacity(n * (n + 1) / 2);
+            let mut nzval = Vec::with_capacity(n * (n + 1) / 2);
+            colptr.push(0);
+            for j in 0..n {
+                for i in 0..=j {
+                    let mut sum = 0.0f64;
+                    for k in 0..n {
+                        sum += g[k + i * n] * g[k + j * n];
+                    }
+                    if i == j {
+                        sum += 10.0;
+                    }
+                    rowval.push(i);
+                    nzval.push(T::from_f64(sum).unwrap());
+                }
+                colptr.push(rowval.len());
+            }
+            let p = CscMatrix::new(n, n, colptr, rowval, nzval);
+            let a = CscMatrix::<T>::zeros((0, n));
+            let cones = CompositeCone::<T>::new(&[]);
+            let mut settings = CoreSettings::<T>::default();
+            settings.static_regularization_enable = false;
+            settings.iterative_refinement_enable = true;
+
+            let rhs: Vec<T> = (0..2 * n)
+                .map(|i| T::from_f64(((i % 17) as f64) - 8.0).unwrap())
+                .collect();
+            let mut out = vec![T::zero(); 2 * n];
+
+            let mut solver_full = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &settings);
+            let mut solver_mixed = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &settings);
+
+            let mut best_full = f64::INFINITY;
+            let mut best_mixed = f64::INFINITY;
+            for _ in 0..iters {
+                // Full-precision baseline (force cooldown high so mixed_precond is bypassed)
+                solver_full.mixed_cooldown = 1000;
+                let t0 = Instant::now();
+                assert!(solver_full.factor_with_shift(&settings, None));
+                let flags = solver_full.solve_many(n, &rhs, &mut out, 2, &settings);
+                assert!(flags.iter().all(|&f| f));
+                best_full = best_full.min(t0.elapsed().as_secs_f64() * 1e3);
+
+                // Certified mixed-precision preconditioned IR
+                solver_mixed.mixed_cooldown = 0;
+                let t1 = Instant::now();
+                assert!(solver_mixed.factor_with_shift(&settings, None));
+                assert!(solver_mixed.mixed_active);
+                let flags = solver_mixed.solve_many(n, &rhs, &mut out, 2, &settings);
+                assert!(flags.iter().all(|&f| f));
+                assert!(solver_mixed.mixed_active);
+                best_mixed = best_mixed.min(t1.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!(
+                "KKT refactor+2xsolve {label} (n={n}): full={best_full:.2} ms, mixed_certified={best_mixed:.2} ms, speedup={:.2}x",
+                best_full / best_mixed
+            );
+        }
+
+        run_bench::<Bits256>("Bits256", 192, 3);
+        run_bench::<Bits256>("Bits256", 320, 2);
+        run_bench::<Bits512>("Bits512", 192, 2);
+        run_bench::<Bits512>("Bits512", 320, 2);
+    }
+
+    #[test]
+    fn mixed_precision_precond_arrow_multileaf_mpfr256() {
+        use crate::solver::cones::{CompositeCone, SupportedConeT};
+        use crate::solver::core::ScalingStrategy;
+        use num_traits::{FromPrimitive, ToPrimitive, Zero};
+        use sdpx_arithmetic::{Bits256, Scalar};
+
+        // 1. Multi-leaf block-diagonal SPD P + dense border A (<25% density -> SparseQdldl backend).
+        let (n_leaves, leaf, nn) = (10usize, 32usize, 24usize);
+        let np = n_leaves * leaf;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        };
+
+        let mut p_colptr = vec![0usize];
+        let mut p_rowval = Vec::new();
+        let mut p_nzval = Vec::new();
+        for blk in 0..n_leaves {
+            let base = blk * leaf;
+            let mut g = vec![0.0f64; leaf * leaf];
+            for v in &mut g {
+                *v = next();
+            }
+            for j in 0..leaf {
+                for i in 0..=j {
+                    let mut sum = 0.0f64;
+                    for k in 0..leaf {
+                        sum += g[k + i * leaf] * g[k + j * leaf];
+                    }
+                    if i == j {
+                        sum += 12.0;
+                    }
+                    p_rowval.push(base + i);
+                    p_nzval.push(Bits256::from_f64(sum).unwrap());
+                }
+                p_colptr.push(p_rowval.len());
+            }
+        }
+        let p = CscMatrix::new(np, np, p_colptr, p_rowval, p_nzval);
+
+        let mut a_colptr = vec![0usize];
+        let mut a_rowval = Vec::new();
+        let mut a_nzval = Vec::new();
+        for _ in 0..np {
+            for r in 0..nn {
+                a_rowval.push(r);
+                a_nzval.push(Bits256::from_f64(next() * 0.5).unwrap());
+            }
+            a_colptr.push(a_rowval.len());
+        }
+        let a = CscMatrix::new(nn, np, a_colptr, a_rowval, a_nzval);
+
+        let mut settings = CoreSettings::<Bits256>::default();
+        settings.static_regularization_enable = false;
+        settings.iterative_refinement_enable = true;
+        settings.iterative_refinement_abstol = Bits256::zero();
+        settings.iterative_refinement_reltol =
+            Bits256::epsilon() * Bits256::from_f64(100.0).unwrap();
+
+        let cones = CompositeCone::<Bits256>::new(&[SupportedConeT::NonnegativeConeT(nn)]);
+        let mut solver = DirectLDLKKTSolver::new(&p, &a, &cones, nn, np, &settings);
+        let mut hs_cones = CompositeCone::<Bits256>::new(&[SupportedConeT::NonnegativeConeT(nn)]);
+        let ones = vec![Bits256::from_f64(1.0).unwrap(); nn];
+        hs_cones.update_scaling(
+            &ones,
+            &ones,
+            Bits256::from_f64(1.0).unwrap(),
+            ScalingStrategy::PrimalDual,
+        );
+        // Exercise both initial symbolic factor and cached-pattern refactor.
+        for _ in 0..2 {
+            assert!(solver.update(&hs_cones, &settings));
+            assert!(
+                solver.mixed_active,
+                "expected mixed_active for multi-leaf Arrow KKT"
+            );
+            assert_eq!(solver.counters.factorizations, 0);
+        }
+
+        let rhsx: Vec<Bits256> = (0..np)
+            .map(|i| Bits256::from_f64(((i % 13) as f64) - 6.0).unwrap())
+            .collect();
+        let rhsz: Vec<Bits256> = (0..nn)
+            .map(|i| Bits256::from_f64(((i % 7) as f64) - 3.0).unwrap())
+            .collect();
+        let mut lhsx = vec![Bits256::zero(); np];
+        let mut lhsz = vec![Bits256::zero(); nn];
+        solver.setrhs(&rhsx, &rhsz);
+        assert!(solver.solve(Some(&mut lhsx), Some(&mut lhsz), &settings));
+        assert!(solver.mixed_active);
+        assert_eq!(solver.counters.factorizations, 0);
+
+        let mut full_x = Vec::with_capacity(np + nn);
+        full_x.extend_from_slice(&lhsx);
+        full_x.extend_from_slice(&lhsz);
+        let mut full_b = Vec::with_capacity(np + nn);
+        full_b.extend_from_slice(&rhsx);
+        full_b.extend_from_slice(&rhsz);
+        let mut err = vec![Bits256::zero(); np + nn];
+        let ksym = solver.KKT.sym(solver.KKTuplo);
+        let res_norm = _get_refine_error(
+            &mut err,
+            &full_b,
+            &ksym,
+            &mut full_x,
+            None,
+            &Default::default(),
+        );
+        let rel = (res_norm / full_b.norm_inf()).to_f64().unwrap();
+        assert!(
+            rel < 1e-70,
+            "multi-leaf Arrow rel residual {rel:e} not at 256-bit accuracy"
+        );
+
+        // 2. Interleaved-sign dense KKT directly through MixedF64Precond (DenseBlock perm path).
+        let dim = 144usize;
+        let dsigns: Vec<i8> = (0..dim).map(|i| if i % 3 == 0 { -1 } else { 1 }).collect();
+        let mut colptr = vec![0usize];
+        let mut rowval = Vec::new();
+        let mut nzval = Vec::new();
+        for j in 0..dim {
+            for i in 0..=j {
+                let v = if i == j {
+                    if dsigns[j] == 1 {
+                        25.0
+                    } else {
+                        -25.0
+                    }
+                } else {
+                    next() * 0.25
+                };
+                rowval.push(i);
+                nzval.push(Bits256::from_f64(v).unwrap());
+            }
+            colptr.push(rowval.len());
+        }
+        let k_inter = CscMatrix::new(dim, dim, colptr, rowval, nzval);
+        let mut precond = super::mixed_precond::MixedF64Precond::<Bits256>::new();
+        assert!(precond.try_factor(&k_inter, &dsigns));
+        let b_inter: Vec<Bits256> = (0..dim)
+            .map(|i| Bits256::from_f64(((i % 9) as f64) - 4.0).unwrap())
+            .collect();
+        let mut x_inter = vec![Bits256::zero(); dim];
+        assert!(precond.solve_many(&mut x_inter, &b_inter, 1));
+        let mut err_i = vec![Bits256::zero(); dim];
+        let res_i = _get_refine_error(
+            &mut err_i,
+            &b_inter,
+            &k_inter.sym(MatrixTriangle::Triu),
+            &mut x_inter,
+            None,
+            &Default::default(),
+        );
+        let rel_i = (res_i / b_inter.norm_inf()).to_f64().unwrap();
+        assert!(
+            rel_i < 1e-12,
+            "interleaved-sign f64 preconditioner residual {rel_i:e} too large"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mixed_arrow_kkt_mpfr() {
+        use crate::solver::cones::{CompositeCone, SupportedConeT};
+        use crate::solver::core::ScalingStrategy;
+        use sdpx_arithmetic::{Bits256, Bits512};
+        use std::time::Instant;
+
+        fn run_arrow<T: FloatT>(
+            label: &str,
+            n_leaves: usize,
+            leaf: usize,
+            nn: usize,
+            iters: usize,
+        ) {
+            let np = n_leaves * leaf;
+            let dim = np + nn;
+            let mut rng = 0x243f_6a88_85a3_08d3u64;
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+            };
+            let mut p_colptr = vec![0usize];
+            let mut p_rowval = Vec::new();
+            let mut p_nzval = Vec::new();
+            for blk in 0..n_leaves {
+                let base = blk * leaf;
+                let mut g = vec![0.0f64; leaf * leaf];
+                for v in &mut g {
+                    *v = next();
+                }
+                for j in 0..leaf {
+                    for i in 0..=j {
+                        let mut sum = 0.0f64;
+                        for k in 0..leaf {
+                            sum += g[k + i * leaf] * g[k + j * leaf];
+                        }
+                        if i == j {
+                            sum += 12.0;
+                        }
+                        p_rowval.push(base + i);
+                        p_nzval.push(T::from_f64(sum).unwrap());
+                    }
+                    p_colptr.push(p_rowval.len());
+                }
+            }
+            let p = CscMatrix::new(np, np, p_colptr, p_rowval, p_nzval);
+
+            let mut a_colptr = vec![0usize];
+            let mut a_rowval = Vec::new();
+            let mut a_nzval = Vec::new();
+            for _ in 0..np {
+                for r in 0..nn {
+                    a_rowval.push(r);
+                    a_nzval.push(T::from_f64(next() * 0.5).unwrap());
+                }
+                a_colptr.push(a_rowval.len());
+            }
+            let a = CscMatrix::new(nn, np, a_colptr, a_rowval, a_nzval);
+
+            let mut settings = CoreSettings::<T>::default();
+            settings.static_regularization_enable = false;
+            settings.iterative_refinement_enable = true;
+
+            let cones = CompositeCone::<T>::new(&[SupportedConeT::NonnegativeConeT(nn)]);
+            let mut hs_cones = CompositeCone::<T>::new(&[SupportedConeT::NonnegativeConeT(nn)]);
+            let ones = vec![T::from_f64(1.0).unwrap(); nn];
+            hs_cones.update_scaling(
+                &ones,
+                &ones,
+                T::from_f64(1.0).unwrap(),
+                ScalingStrategy::PrimalDual,
+            );
+
+            let rhs: Vec<T> = (0..2 * dim)
+                .map(|i| T::from_f64(((i % 17) as f64) - 8.0).unwrap())
+                .collect();
+            let mut out = vec![T::zero(); 2 * dim];
+
+            let mut solver_full = DirectLDLKKTSolver::new(&p, &a, &cones, nn, np, &settings);
+            let mut solver_mixed = DirectLDLKKTSolver::new(&p, &a, &cones, nn, np, &settings);
+            // Warm up symbolic QDLDL once for mixed so steady-state IPM refactor is timed.
+            assert!(solver_mixed.update(&hs_cones, &settings));
+            assert!(solver_mixed.mixed_active);
+
+            let mut best_full = f64::INFINITY;
+            let mut best_mixed = f64::INFINITY;
+            for _ in 0..iters {
+                solver_full.mixed_cooldown = 1000;
+                let t0 = Instant::now();
+                assert!(solver_full.update(&hs_cones, &settings));
+                let flags = solver_full.solve_many(np, &rhs, &mut out, 2, &settings);
+                assert!(flags.iter().all(|&f| f));
+                best_full = best_full.min(t0.elapsed().as_secs_f64() * 1e3);
+
+                solver_mixed.mixed_cooldown = 0;
+                let t1 = Instant::now();
+                assert!(solver_mixed.update(&hs_cones, &settings));
+                assert!(solver_mixed.mixed_active);
+                let flags = solver_mixed.solve_many(np, &rhs, &mut out, 2, &settings);
+                assert!(flags.iter().all(|&f| f));
+                assert!(solver_mixed.mixed_active);
+                best_mixed = best_mixed.min(t1.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!(
+                "Arrow KKT refactor+2xsolve {label} ({n_leaves}x{leaf}+{nn}, dim={dim}): full={best_full:.2} ms, mixed_certified={best_mixed:.2} ms, speedup={:.2}x",
+                best_full / best_mixed
+            );
+        }
+
+        run_arrow::<Bits256>("Bits256", 8, 64, 32, 3);
+        run_arrow::<Bits512>("Bits512", 8, 64, 32, 2);
     }
 }

@@ -69,6 +69,29 @@ where
     dot_with(pairs, chain, N <= INLINE_N)
 }
 
+type Triple<'a, const N: usize> = (&'a MpFloat<N>, &'a MpFloat<N>, &'a MpFloat<N>);
+
+/// Two exact dot products sharing the left factor `a`: `(Σ a_i * b0_i, Σ a_i * b1_i)`.
+/// Bitwise identical to calling [`dot`] twice while reading each `a_i` once.
+pub(crate) fn dot_pair<'a, const N: usize, I>(
+    triples: I,
+    chain: impl Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
+) -> (MpFloat<N>, MpFloat<N>)
+where
+    I: IntoIterator<Item = Triple<'a, N>>,
+    I::IntoIter: Clone,
+{
+    let triples = triples.into_iter();
+    if window_first::<N>() {
+        if let Some(v) = window_dot_pair(triples.clone()) {
+            return v;
+        }
+    }
+    let r0 = dot(triples.clone().map(|(a, b0, _)| (a, b0)), &chain);
+    let r1 = dot(triples.map(|(a, _, b1)| (a, b1)), &chain);
+    (r0, r1)
+}
+
 /// Whether [`window_dot`] is tried before the scanned slot kernel: at every
 /// width with the BMI2/ADX terms, else up to 8 limbs, where one carry chain
 /// per term still beats the slots' independent adds (Apple M4, ns per term,
@@ -296,6 +319,177 @@ const FINITE: i32 = (mpfr::ZERO_KIND * mpfr::ZERO_KIND).pow(2);
 /// A term more than `WINDOW` limbs from e0 hands the partial sums and the
 /// terms left to [`widen`]. `None` when a term is non-finite or the terms
 /// span more than the accumulator bound.
+struct IfmaBatch {
+    #[cfg(target_arch = "x86_64")]
+    a: [*const u64; 8],
+    #[cfg(target_arch = "x86_64")]
+    b: [*const u64; 8],
+    #[cfg(target_arch = "x86_64")]
+    dst: [*mut u64; 8],
+    #[cfg(target_arch = "x86_64")]
+    shift: [u64; 8],
+    #[cfg(target_arch = "x86_64")]
+    len: usize,
+}
+
+impl IfmaBatch {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            a: [std::ptr::null(); 8],
+            #[cfg(target_arch = "x86_64")]
+            b: [std::ptr::null(); 8],
+            #[cfg(target_arch = "x86_64")]
+            dst: [std::ptr::null_mut(); 8],
+            #[cfg(target_arch = "x86_64")]
+            shift: [0u64; 8],
+            #[cfg(target_arch = "x86_64")]
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn push<const N: usize>(
+        &mut self,
+        _a: *const u64,
+        _b: *const u64,
+        _dst: *mut u64,
+        _shift: u32,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.a[self.len] = _a;
+            self.b[self.len] = _b;
+            self.dst[self.len] = _dst;
+            self.shift[self.len] = _shift as u64;
+            self.len += 1;
+            if self.len == 8 {
+                x86::add_terms_ifma::<N>(&self.a, &self.b, &self.dst, &self.shift);
+                self.len = 0;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn flush<const N: usize>(&mut self, _fast: bool) {
+        #[cfg(target_arch = "x86_64")]
+        if self.len > 0 {
+            x86::flush_terms::<N>(&self.a, &self.b, &self.dst, &self.shift, self.len, _fast);
+            self.len = 0;
+        }
+    }
+}
+
+struct WindowLane {
+    accs: [*mut u64; 2],
+    base: i64,
+    init: bool,
+    low: u64,
+    high: u64,
+    signs: u8,
+}
+
+impl WindowLane {
+    #[inline(always)]
+    fn new(pos: *mut u64, neg: *mut u64, init: bool, base: i64) -> Self {
+        Self {
+            accs: [pos, neg],
+            base,
+            init,
+            low: 64 * WINDOW as u64,
+            high: 64 * WINDOW as u64,
+            signs: 0,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn push_regular<const N: usize, const CHECK_INIT: bool>(
+        &mut self,
+        a: &MpFloat<N>,
+        a_single: Option<bool>,
+        y: &MpFloat<N>,
+        batch: &mut IfmaBatch,
+        fast: bool,
+        use_ifma: bool,
+    ) -> bool {
+        let Some(e_sum) = (a.exponent as i64).checked_add(y.exponent as i64) else {
+            return false;
+        };
+        if CHECK_INIT && !self.init {
+            let Some(b0) = e_sum.checked_sub(64 * WINDOW as i64) else {
+                return false;
+            };
+            self.base = b0;
+            self.init = true;
+        }
+        let Some(diff) = e_sum.checked_sub(self.base) else {
+            return false;
+        };
+        if !(0..=128 * WINDOW as i64).contains(&diff) {
+            return false;
+        }
+        let offset = diff as u64;
+        self.low = self.low.min(offset);
+        self.high = self.high.max(offset);
+        let neg_sign = ((a.kind ^ y.kind) < 0) as usize;
+        self.signs |= 1u8 << neg_sign;
+        let dst = self.accs[neg_sign].add((offset / 64) as usize);
+        let shift = (offset % 64) as u32;
+        if N >= 4 && is_single_limb(&y.limbs) {
+            add_term_nx1::<N>(dst, &a.limbs, y.limbs[N - 1], shift, fast);
+        } else if a_single.unwrap_or_else(|| N >= 4 && is_single_limb(&a.limbs)) {
+            add_term_nx1::<N>(dst, &y.limbs, a.limbs[N - 1], shift, fast);
+        } else if use_ifma {
+            batch.push::<N>(a.limbs.as_ptr(), y.limbs.as_ptr(), dst, shift);
+        } else if fast {
+            #[cfg(target_arch = "x86_64")]
+            x86::add_term::<N>(dst, &a.limbs, &y.limbs, shift);
+        } else {
+            let mut prod = [0u64; 2 * MAX_N];
+            let prod = &mut prod[..2 * N];
+            mul_limbs::<N>(&a.limbs, &y.limbs, prod);
+            add_chain(dst, prod, shift);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn dirty_range<const N: usize>(&self, len: usize) -> (usize, usize) {
+        (
+            (self.low / 64) as usize,
+            ((self.high / 64) as usize + 2 * N + 3).min(len),
+        )
+    }
+
+    #[inline(always)]
+    fn finish<const N: usize>(
+        &self,
+        pos: &mut [u64],
+        neg: &mut [u64],
+        len: usize,
+    ) -> Option<MpFloat<N>> {
+        if !self.init {
+            return Some(MpFloat::<N>::default());
+        }
+        let (l0, l1) = self.dirty_range::<N>(len);
+        let emin = self.base + 64 * l0 as i64;
+        if self.signs == 1 {
+            let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
+            return Some(MpFloat::<N>::from_scaled_integer(
+                false,
+                &pos[l0..l1],
+                scale,
+            ));
+        }
+        if self.signs == 2 {
+            let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
+            return Some(MpFloat::<N>::from_scaled_integer(true, &neg[l0..l1], scale));
+        }
+        round_acc(&mut pos[l0..l1], &mut neg[l0..l1], l1 - l0, emin)
+    }
+}
+
 #[inline(always)]
 fn window_dot<'a, const N: usize>(
     mut pairs: impl Iterator<Item = Pair<'a, N>> + Clone,
@@ -323,43 +517,26 @@ fn window_dot<'a, const N: usize>(
     let fast = x86::fast();
     #[cfg(not(target_arch = "x86_64"))]
     let fast = false;
+    #[cfg(target_arch = "x86_64")]
+    let use_ifma = matches!(N, 4 | 8 | 12 | 16) && x86::has_ifma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_ifma = false;
     with_window_dirty::<N, _>(len, |pos, neg| {
-        let accs = [pos.as_mut_ptr(), neg.as_mut_ptr()];
-        // Offsets of the terms added: rounding reads only their limbs.
-        let (mut low, mut high) = (64 * WINDOW as u64, 64 * WINDOW as u64);
-        let mut signs = 0u8;
+        let mut lane = WindowLane::new(pos.as_mut_ptr(), neg.as_mut_ptr(), true, base);
+        let mut batch = IfmaBatch::new();
         let mut term = (x, y);
-        let mut prod = [0u64; 2 * MAX_N];
-        let prod = &mut prod[..2 * N];
         let result = loop {
             let (x, y) = term;
             let kind = x.kind * y.kind;
             if kind * kind == BOTH {
-                let Some(e_sum) = (x.exponent as i64).checked_add(y.exponent as i64) else {
-                    break None;
-                };
-                let Some(diff) = e_sum.checked_sub(base) else {
-                    break widen(pos, neg, base, term, pairs);
-                };
-                if !(0..=128 * WINDOW as i64).contains(&diff) {
-                    break widen(pos, neg, base, term, pairs);
-                }
-                let offset = diff as u64;
-                low = low.min(offset);
-                high = high.max(offset);
-                let neg_sign = (kind < 0) as usize;
-                signs |= 1u8 << neg_sign;
-                // SAFETY: the term ends at limb offset/64 + 2N + 1 < len - 1.
-                unsafe {
-                    let dst = accs[neg_sign].add((offset / 64) as usize);
-                    let shift = (offset % 64) as u32;
-                    if fast {
-                        #[cfg(target_arch = "x86_64")]
-                        x86::add_term::<N>(dst, &x.limbs, &y.limbs, shift);
-                    } else {
-                        mul_limbs::<N>(&x.limbs, &y.limbs, prod);
-                        add_chain(dst, prod, shift);
+                // SAFETY: lane checks that offset/64 + 2N + 1 < len - 1.
+                if !unsafe { lane.push_regular::<N, false>(x, None, y, &mut batch, fast, use_ifma) }
+                {
+                    unsafe { batch.flush::<N>(fast) };
+                    if (x.exponent as i64).checked_add(y.exponent as i64).is_none() {
+                        break None;
                     }
+                    break widen(pos, neg, base, term, pairs);
                 }
             } else if kind * kind < FINITE {
                 break None;
@@ -367,29 +544,13 @@ fn window_dot<'a, const N: usize>(
             match pairs.next() {
                 Some(next) => term = next,
                 None => {
-                    let (l0, l1) = ((low / 64) as usize, (high / 64) as usize + 2 * N + 3);
-                    let emin = base + 64 * l0 as i64;
-                    if signs == 1 {
-                        let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
-                        break Some(MpFloat::<N>::from_scaled_integer(
-                            false,
-                            &pos[l0..l1],
-                            scale,
-                        ));
-                    }
-                    if signs == 2 {
-                        let scale = emin - 2 * MpFloat::<N>::PRECISION_BITS as i64;
-                        break Some(MpFloat::<N>::from_scaled_integer(true, &neg[l0..l1], scale));
-                    }
-                    break round_acc(&mut pos[l0..l1], &mut neg[l0..l1], l1 - l0, emin);
+                    unsafe { batch.flush::<N>(fast) };
+                    break lane.finish::<N>(pos, neg, len);
                 }
             }
         };
-        let (l0, l1) = (
-            (low / 64) as usize,
-            ((high / 64) as usize + 2 * N + 3).min(len),
-        );
-        (result, signs, l0, l1)
+        let (l0, l1) = lane.dirty_range::<N>(len);
+        (result, lane.signs, l0, l1)
     })
 }
 
@@ -461,8 +622,11 @@ fn widen<'a, const N: usize>(
 const MAX_WINDOW_LEN: usize = 2 * WINDOW + 2 * MAX_N + 3;
 
 thread_local! {
-    static WINDOW_ACC: RefCell<([u64; MAX_WINDOW_LEN], [u64; MAX_WINDOW_LEN])> =
-        const { RefCell::new(([0u64; MAX_WINDOW_LEN], [0u64; MAX_WINDOW_LEN])) };
+    /// Four reusable exact-dot window accumulators: slots `[0, 1]` serve
+    /// single-column `window_dot`, and all four slots `[0..4]` serve dual-RHS
+    /// `window_dot_pair`.
+    static WINDOW_ACC: RefCell<[[u64; MAX_WINDOW_LEN]; 4]> =
+        const { RefCell::new([[0u64; MAX_WINDOW_LEN]; 4]) };
 }
 
 #[inline(always)]
@@ -486,7 +650,7 @@ fn with_window_dirty<const N: usize, R>(
     let mut f = Some(f);
     let tls = WINDOW_ACC.try_with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
-        let (pos, neg) = &mut *guard;
+        let [pos, neg, ..] = &mut *guard;
         let mut clear = PanicClear {
             pos: &mut pos[..len],
             neg: &mut neg[..len],
@@ -508,6 +672,203 @@ fn with_window_dirty<const N: usize, R>(
     let mut pos = [0u64; MAX_WINDOW_LEN];
     let mut neg = [0u64; MAX_WINDOW_LEN];
     (f.unwrap())(&mut pos[..len], &mut neg[..len]).0
+}
+
+#[inline(always)]
+fn with_window_pair_dirty<const N: usize, R>(
+    len: usize,
+    f: impl FnOnce(
+        &mut [u64],
+        &mut [u64],
+        &mut [u64],
+        &mut [u64],
+    ) -> (R, u8, usize, usize, u8, usize, usize),
+) -> R {
+    struct PanicClearPair<'a> {
+        p0: &'a mut [u64],
+        n0: &'a mut [u64],
+        p1: &'a mut [u64],
+        n1: &'a mut [u64],
+        armed: bool,
+    }
+    impl Drop for PanicClearPair<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.p0.fill(0);
+                self.n0.fill(0);
+                self.p1.fill(0);
+                self.n1.fill(0);
+            }
+        }
+    }
+    let mut f = Some(f);
+    let tls = WINDOW_ACC.try_with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let [p0, n0, p1, n1] = &mut *guard;
+        let mut clear = PanicClearPair {
+            p0: &mut p0[..len],
+            n0: &mut n0[..len],
+            p1: &mut p1[..len],
+            n1: &mut n1[..len],
+            armed: true,
+        };
+        let (res, s0, l0_0, l1_0, s1, l0_1, l1_1) =
+            (f.take().unwrap())(clear.p0, clear.n0, clear.p1, clear.n1);
+        clear.armed = false;
+        if s0 & 1 != 0 {
+            clear.p0[l0_0..l1_0].fill(0);
+        }
+        if s0 & 2 != 0 {
+            clear.n0[l0_0..l1_0].fill(0);
+        }
+        if s1 & 1 != 0 {
+            clear.p1[l0_1..l1_1].fill(0);
+        }
+        if s1 & 2 != 0 {
+            clear.n1[l0_1..l1_1].fill(0);
+        }
+        Some(res)
+    });
+    if let Ok(Some(res)) = tls {
+        return res;
+    }
+    let mut p0 = [0u64; MAX_WINDOW_LEN];
+    let mut n0 = [0u64; MAX_WINDOW_LEN];
+    let mut p1 = [0u64; MAX_WINDOW_LEN];
+    let mut n1 = [0u64; MAX_WINDOW_LEN];
+    (f.unwrap())(
+        &mut p0[..len],
+        &mut n0[..len],
+        &mut p1[..len],
+        &mut n1[..len],
+    )
+    .0
+}
+
+#[inline(always)]
+fn window_dot_pair<'a, const N: usize>(
+    triples: impl Iterator<Item = Triple<'a, N>>,
+) -> Option<(MpFloat<N>, MpFloat<N>)> {
+    let len = 2 * WINDOW + 2 * N + 3;
+    #[cfg(target_arch = "x86_64")]
+    let fast = x86::fast();
+    #[cfg(not(target_arch = "x86_64"))]
+    let fast = false;
+    #[cfg(target_arch = "x86_64")]
+    let use_ifma = matches!(N, 4 | 8 | 12 | 16) && x86::has_ifma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_ifma = false;
+
+    with_window_pair_dirty::<N, _>(len, |pos0, neg0, pos1, neg1| {
+        let mut lane0 = WindowLane::new(pos0.as_mut_ptr(), neg0.as_mut_ptr(), false, 0);
+        let mut lane1 = WindowLane::new(pos1.as_mut_ptr(), neg1.as_mut_ptr(), false, 0);
+        let mut batch = IfmaBatch::new();
+        let mut ok = true;
+
+        for (a, y0, y1) in triples {
+            let ak = a.kind.abs();
+            if ak == mpfr::ZERO_KIND {
+                if y0.kind.abs() < mpfr::ZERO_KIND || y1.kind.abs() < mpfr::ZERO_KIND {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            if ak != mpfr::REGULAR_KIND {
+                ok = false;
+                break;
+            }
+            let a_single = N >= 4 && is_single_limb(&a.limbs);
+
+            let y0k = y0.kind.abs();
+            if y0k == mpfr::REGULAR_KIND {
+                if !unsafe {
+                    lane0.push_regular::<N, true>(a, Some(a_single), y0, &mut batch, fast, use_ifma)
+                } {
+                    ok = false;
+                    break;
+                }
+            } else if y0k < mpfr::ZERO_KIND {
+                ok = false;
+                break;
+            }
+
+            let y1k = y1.kind.abs();
+            if y1k == mpfr::REGULAR_KIND {
+                if !unsafe {
+                    lane1.push_regular::<N, true>(a, Some(a_single), y1, &mut batch, fast, use_ifma)
+                } {
+                    ok = false;
+                    break;
+                }
+            } else if y1k < mpfr::ZERO_KIND {
+                ok = false;
+                break;
+            }
+        }
+
+        let (l0_0, l1_0) = lane0.dirty_range::<N>(len);
+        let (l0_1, l1_1) = lane1.dirty_range::<N>(len);
+        let result = if !ok {
+            None
+        } else {
+            unsafe { batch.flush::<N>(fast) };
+            lane0
+                .finish::<N>(pos0, neg0, len)
+                .zip(lane1.finish::<N>(pos1, neg1, len))
+        };
+        (result, lane0.signs, l0_0, l1_0, lane1.signs, l0_1, l1_1)
+    })
+}
+
+/// True when all lower `N - 1` limbs are zero (e.g. any `f64`-originated
+/// value, power of two, or small integer), so `a * b` reduces from `N × N`
+/// to `N × 1` limbs placed at `dst[N - 1..]`.
+#[inline(always)]
+fn is_single_limb<const N: usize>(limbs: &[u64; N]) -> bool {
+    if limbs[0] != 0 {
+        return false;
+    }
+    let mut i = 1;
+    while i + 1 < N {
+        if limbs[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `dst[0..] += (a * (b_top * 2^(64*(N-1)))) << shift` for `shift < 64`.
+///
+/// # Safety
+/// `dst` addresses at least `2N + 2` limbs holding the carried sum.
+#[inline(always)]
+unsafe fn add_term_nx1<const N: usize>(
+    dst: *mut u64,
+    a: &[u64; N],
+    b_top: u64,
+    shift: u32,
+    fast: bool,
+) {
+    let dst_hi = dst.add(N - 1);
+    #[cfg(target_arch = "x86_64")]
+    if fast && shift != 0 {
+        x86::add_term_nx1_fused::<N>(dst_hi, a.as_ptr(), b_top, shift);
+        return;
+    }
+    let mut prod = MaybeUninit::<[u64; MAX_N + 1]>::uninit();
+    let ptr = prod.as_mut_ptr().cast::<u64>();
+    let mut carry = 0u64;
+    for i in 0..N {
+        let t = a[i] as u128 * b_top as u128 + carry as u128;
+        *ptr.add(i) = t as u64;
+        carry = (t >> 64) as u64;
+    }
+    *ptr.add(N) = carry;
+    let p = std::slice::from_raw_parts(ptr, N + 1);
+    let _ = fast;
+    add_chain(dst_hi, p, shift);
 }
 
 /// `dst[0..] += limbs << shift` for `shift < 64`: one carry chain over
@@ -692,6 +1053,691 @@ mod x86 {
         r
     }
 
+    /// `a^2` for 4-limb `a`: 6 off-diagonal `mulx` doubled + 4 diagonal `mulx`
+    /// (10 `mulx` total vs 16 in `mul4`), 100% in-register.
+    #[inline(always)]
+    pub(super) unsafe fn sqr4(a: *const u64) -> [u64; 8] {
+        let mut r = [0u64; 8];
+        asm!(
+            // Off-diagonal row a0 * (a1, a2, a3) -> r1..r4
+            "mov rdx, [{a}]",
+            "mulx {r2}, {r1}, [{a} + 8]",
+            "mulx {r3}, {l}, [{a} + 16]",
+            "add {r2}, {l}",
+            "mulx {r4}, {l}, [{a} + 24]",
+            "adc {r3}, {l}",
+            "adc {r4}, 0",
+            // Off-diagonal row a1 * (a2, a3) -> add into r3..r5
+            "mov rdx, [{a} + 8]",
+            "xor {r5:e}, {r5:e}",
+            "mulx {h}, {l}, [{a} + 16]",
+            "adcx {r3}, {l}",
+            "adox {r4}, {h}",
+            "mulx {h}, {l}, [{a} + 24]",
+            "adcx {r4}, {l}",
+            "adox {r5}, {h}",
+            "mov {r6:e}, 0",
+            "adcx {r5}, {r6}",
+            "adox {r5}, {r6}",
+            // Off-diagonal a2 * a3 -> add into r5..r6
+            "mov rdx, [{a} + 16]",
+            "mulx {r6}, {l}, [{a} + 24]",
+            "add {r5}, {l}",
+            "adc {r6}, 0",
+            // Double off-diagonal sum r1..r6 -> r1..r7
+            "xor {r7:e}, {r7:e}",
+            "add {r1}, {r1}",
+            "adc {r2}, {r2}",
+            "adc {r3}, {r3}",
+            "adc {r4}, {r4}",
+            "adc {r5}, {r5}",
+            "adc {r6}, {r6}",
+            "adc {r7}, {r7}",
+            // Add diagonal squares a0^2, a1^2, a2^2, a3^2
+            "mov rdx, [{a}]",
+            "mulx {h}, {r0}, rdx",
+            "add {r1}, {h}",
+            "mov rdx, [{a} + 8]",
+            "mulx {h}, {l}, rdx",
+            "adc {r2}, {l}",
+            "adc {r3}, {h}",
+            "mov rdx, [{a} + 16]",
+            "mulx {h}, {l}, rdx",
+            "adc {r4}, {l}",
+            "adc {r5}, {h}",
+            "mov rdx, [{a} + 24]",
+            "mulx {h}, {l}, rdx",
+            "adc {r6}, {l}",
+            "adc {r7}, {h}",
+            a = in(reg) a,
+            r0 = out(reg) r[0], r1 = out(reg) r[1], r2 = out(reg) r[2], r3 = out(reg) r[3],
+            r4 = out(reg) r[4], r5 = out(reg) r[5], r6 = out(reg) r[6], r7 = out(reg) r[7],
+            l = out(reg) _,
+            h = out(reg) _,
+            out("rdx") _,
+            options(pure, readonly, nostack),
+        );
+        r
+    }
+
+    /// `a^2` for 8-limb `a`: `a0^2 + 2*(a0*a1)*2^256 + a1^2*2^512` using
+    /// `2*sqr4 + mul4` (36 `mulx` total vs 64 in 2×2 `mul4`).
+    #[inline(always)]
+    pub(super) unsafe fn sqr8(a: *const u64) -> [u64; 16] {
+        let p0 = sqr4(a);
+        let p1 = sqr4(a.add(4));
+        let pm = mul4(a, a.add(4));
+        let mut r = [0u64; 16];
+        r[0] = p0[0];
+        r[1] = p0[1];
+        r[2] = p0[2];
+        r[3] = p0[3];
+        let mut c = 0u128;
+        for i in 0..4 {
+            let s = p0[4 + i] as u128 + ((pm[i] as u128) << 1) + c;
+            r[4 + i] = s as u64;
+            c = s >> 64;
+        }
+        for i in 0..4 {
+            let s = p1[i] as u128 + ((pm[4 + i] as u128) << 1) + c;
+            r[8 + i] = s as u64;
+            c = s >> 64;
+        }
+        for i in 0..4 {
+            let s = p1[4 + i] as u128 + c;
+            r[12 + i] = s as u64;
+            c = s >> 64;
+        }
+        r
+    }
+
+    /// `a * b` for 8-limb `a` and `b` via unsigned Karatsuba (`3*mul4` = 48 `mulx`
+    /// vs 64 in 2×2 schoolbook).
+    #[inline(always)]
+    pub(super) unsafe fn mul8(a: *const u64, b: *const u64) -> [u64; 16] {
+        let p0 = mul4(a, b);
+        let p1 = mul4(a.add(4), b.add(4));
+
+        // sa = a0 + a1 (4 limbs + 1-bit carry ca), sb = b0 + b1 (4 limbs + 1-bit carry cb).
+        let mut sa = [0u64; 4];
+        let mut ca = false;
+        for i in 0..4 {
+            let (v, c1) = (*a.add(i)).overflowing_add(*a.add(4 + i));
+            let (v, c2) = v.overflowing_add(ca as u64);
+            sa[i] = v;
+            ca = c1 | c2;
+        }
+        let mut sb = [0u64; 4];
+        let mut cb = false;
+        for i in 0..4 {
+            let (v, c1) = (*b.add(i)).overflowing_add(*b.add(4 + i));
+            let (v, c2) = v.overflowing_add(cb as u64);
+            sb[i] = v;
+            cb = c1 | c2;
+        }
+
+        let mut pm = mul4(sa.as_ptr(), sb.as_ptr());
+        let mut pm_hi = (ca && cb) as u64;
+        if ca {
+            let mut c = false;
+            for i in 0..4 {
+                let (v, c1) = pm[4 + i].overflowing_add(sb[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                pm[4 + i] = v;
+                c = c1 | c2;
+            }
+            pm_hi += c as u64;
+        }
+        if cb {
+            let mut c = false;
+            for i in 0..4 {
+                let (v, c1) = pm[4 + i].overflowing_add(sa[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                pm[4 + i] = v;
+                c = c1 | c2;
+            }
+            pm_hi += c as u64;
+        }
+
+        // mid = (a0+a1)(b0+b1) - p0 - p1 >= 0 (guaranteed non-negative).
+        let mut b0 = false;
+        for i in 0..8 {
+            let (v, br1) = pm[i].overflowing_sub(p0[i]);
+            let (v, br2) = v.overflowing_sub(b0 as u64);
+            pm[i] = v;
+            b0 = br1 | br2;
+        }
+        pm_hi -= b0 as u64;
+        let mut b1 = false;
+        for i in 0..8 {
+            let (v, br1) = pm[i].overflowing_sub(p1[i]);
+            let (v, br2) = v.overflowing_sub(b1 as u64);
+            pm[i] = v;
+            b1 = br1 | br2;
+        }
+        pm_hi -= b1 as u64;
+
+        let mut r = [0u64; 16];
+        r[0] = p0[0];
+        r[1] = p0[1];
+        r[2] = p0[2];
+        r[3] = p0[3];
+        let mut c = false;
+        for i in 0..4 {
+            let (v, c1) = p0[4 + i].overflowing_add(pm[i]);
+            let (v, c2) = v.overflowing_add(c as u64);
+            r[4 + i] = v;
+            c = c1 | c2;
+        }
+        for i in 0..4 {
+            let (v, c1) = p1[i].overflowing_add(pm[4 + i]);
+            let (v, c2) = v.overflowing_add(c as u64);
+            r[8 + i] = v;
+            c = c1 | c2;
+        }
+        let mut carry = pm_hi + c as u64;
+        for i in 0..4 {
+            let (v, ov) = p1[4 + i].overflowing_add(carry);
+            r[12 + i] = v;
+            carry = ov as u64;
+        }
+        r
+    }
+
+    /// Unsigned Karatsuba cross-term `x0*y1 + x1*y0 = (x0+x1)(y0+y1) - px0 - px1 >= 0`
+    /// for 4-limb blocks, returning `(lo[8], hi)` with `hi <= 1`.
+    #[inline(always)]
+    unsafe fn karatsuba_mid4(
+        x0: *const u64,
+        x1: *const u64,
+        y0: *const u64,
+        y1: *const u64,
+        px0: &[u64; 8],
+        px1: &[u64; 8],
+    ) -> ([u64; 8], u64) {
+        let mut sx = [0u64; 4];
+        let mut cx = false;
+        for i in 0..4 {
+            let (v, c1) = (*x0.add(i)).overflowing_add(*x1.add(i));
+            let (v, c2) = v.overflowing_add(cx as u64);
+            sx[i] = v;
+            cx = c1 | c2;
+        }
+        let mut sy = [0u64; 4];
+        let mut cy = false;
+        for i in 0..4 {
+            let (v, c1) = (*y0.add(i)).overflowing_add(*y1.add(i));
+            let (v, c2) = v.overflowing_add(cy as u64);
+            sy[i] = v;
+            cy = c1 | c2;
+        }
+        let mut pm = mul4(sx.as_ptr(), sy.as_ptr());
+        let mut pm_hi = (cx && cy) as u64;
+        if cx {
+            let mut c = false;
+            for i in 0..4 {
+                let (v, c1) = pm[4 + i].overflowing_add(sy[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                pm[4 + i] = v;
+                c = c1 | c2;
+            }
+            pm_hi += c as u64;
+        }
+        if cy {
+            let mut c = false;
+            for i in 0..4 {
+                let (v, c1) = pm[4 + i].overflowing_add(sx[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                pm[4 + i] = v;
+                c = c1 | c2;
+            }
+            pm_hi += c as u64;
+        }
+        let mut b0 = false;
+        for i in 0..8 {
+            let (v, br1) = pm[i].overflowing_sub(px0[i]);
+            let (v, br2) = v.overflowing_sub(b0 as u64);
+            pm[i] = v;
+            b0 = br1 | br2;
+        }
+        pm_hi -= b0 as u64;
+        let mut b1 = false;
+        for i in 0..8 {
+            let (v, br1) = pm[i].overflowing_sub(px1[i]);
+            let (v, br2) = v.overflowing_sub(b1 as u64);
+            pm[i] = v;
+            b1 = br1 | br2;
+        }
+        pm_hi -= b1 as u64;
+        (pm, pm_hi)
+    }
+
+    /// `a * b` for 12-limb `a` and `b` via 3-block unsigned Karatsuba
+    /// (`6*mul4` = 96 `mulx` vs 144 in schoolbook).
+    #[inline]
+    pub(super) unsafe fn mul12(a: *const u64, b: *const u64) -> [u64; 24] {
+        let p0 = mul4(a, b);
+        let p1 = mul4(a.add(4), b.add(4));
+        let p2 = mul4(a.add(8), b.add(8));
+        let (m01, h01) = karatsuba_mid4(a, a.add(4), b, b.add(4), &p0, &p1);
+        let (m02, h02) = karatsuba_mid4(a, a.add(8), b, b.add(8), &p0, &p2);
+        let (m12, h12) = karatsuba_mid4(a.add(4), a.add(8), b.add(4), b.add(8), &p1, &p2);
+
+        let mut r = [0u64; 24];
+        r[0..8].copy_from_slice(&p0);
+        r[8..16].copy_from_slice(&p1);
+        r[16..24].copy_from_slice(&p2);
+
+        #[inline(always)]
+        fn add_at(r: &mut [u64; 24], off: usize, m: &[u64; 8], hi: u64) {
+            let mut c = false;
+            for i in 0..8 {
+                let (v, c1) = r[off + i].overflowing_add(m[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                r[off + i] = v;
+                c = c1 | c2;
+            }
+            let mut carry = hi + c as u64;
+            let mut idx = off + 8;
+            while carry != 0 && idx < 24 {
+                let (v, ov) = r[idx].overflowing_add(carry);
+                r[idx] = v;
+                carry = ov as u64;
+                idx += 1;
+            }
+        }
+        add_at(&mut r, 4, &m01, h01);
+        add_at(&mut r, 8, &m02, h02);
+        add_at(&mut r, 12, &m12, h12);
+        r
+    }
+
+    /// `a^2` for 12-limb `a`: `a0^2 + a1^2*B^2 + a2^2*B^4 + 2*(a0*a1*B + a0*a2*B^2 + a1*a2*B^3)`
+    /// using `3*sqr4 + 3*mul4` (78 `mulx` total, branchless).
+    #[inline]
+    pub(super) unsafe fn sqr12(a: *const u64) -> [u64; 24] {
+        let p0 = sqr4(a);
+        let p1 = sqr4(a.add(4));
+        let p2 = sqr4(a.add(8));
+        let m01 = mul4(a, a.add(4));
+        let m02 = mul4(a, a.add(8));
+        let m12 = mul4(a.add(4), a.add(8));
+
+        let mut r = [0u64; 24];
+        r[0..8].copy_from_slice(&p0);
+        r[8..16].copy_from_slice(&p1);
+        r[16..24].copy_from_slice(&p2);
+
+        #[inline(always)]
+        fn add_twice_at(r: &mut [u64; 24], off: usize, m: &[u64; 8]) {
+            let mut c = 0u128;
+            for i in 0..8 {
+                let s = r[off + i] as u128 + ((m[i] as u128) << 1) + c;
+                r[off + i] = s as u64;
+                c = s >> 64;
+            }
+            let mut idx = off + 8;
+            while c != 0 && idx < 24 {
+                let s = r[idx] as u128 + c;
+                r[idx] = s as u64;
+                c = s >> 64;
+                idx += 1;
+            }
+        }
+        add_twice_at(&mut r, 4, &m01);
+        add_twice_at(&mut r, 8, &m02);
+        add_twice_at(&mut r, 12, &m12);
+        r
+    }
+
+    /// `a * b` for 16-limb `a` and `b` via 2-level unsigned Karatsuba
+    /// (`3*mul8` = 144 `mulx` vs 256 in schoolbook).
+    #[inline]
+    pub(super) unsafe fn mul16(a: *const u64, b: *const u64) -> [u64; 32] {
+        let p0 = mul8(a, b);
+        let p1 = mul8(a.add(8), b.add(8));
+
+        let mut sa = [0u64; 8];
+        let mut ca = false;
+        for i in 0..8 {
+            let (v, c1) = (*a.add(i)).overflowing_add(*a.add(8 + i));
+            let (v, c2) = v.overflowing_add(ca as u64);
+            sa[i] = v;
+            ca = c1 | c2;
+        }
+        let mut sb = [0u64; 8];
+        let mut cb = false;
+        for i in 0..8 {
+            let (v, c1) = (*b.add(i)).overflowing_add(*b.add(8 + i));
+            let (v, c2) = v.overflowing_add(cb as u64);
+            sb[i] = v;
+            cb = c1 | c2;
+        }
+
+        let mut pm = mul8(sa.as_ptr(), sb.as_ptr());
+        let mut pm_hi = (ca && cb) as u64;
+        if ca {
+            let mut c = false;
+            for i in 0..8 {
+                let (v, c1) = pm[8 + i].overflowing_add(sb[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                pm[8 + i] = v;
+                c = c1 | c2;
+            }
+            pm_hi += c as u64;
+        }
+        if cb {
+            let mut c = false;
+            for i in 0..8 {
+                let (v, c1) = pm[8 + i].overflowing_add(sa[i]);
+                let (v, c2) = v.overflowing_add(c as u64);
+                pm[8 + i] = v;
+                c = c1 | c2;
+            }
+            pm_hi += c as u64;
+        }
+
+        let mut b0 = false;
+        for i in 0..16 {
+            let (v, br1) = pm[i].overflowing_sub(p0[i]);
+            let (v, br2) = v.overflowing_sub(b0 as u64);
+            pm[i] = v;
+            b0 = br1 | br2;
+        }
+        pm_hi -= b0 as u64;
+        let mut b1 = false;
+        for i in 0..16 {
+            let (v, br1) = pm[i].overflowing_sub(p1[i]);
+            let (v, br2) = v.overflowing_sub(b1 as u64);
+            pm[i] = v;
+            b1 = br1 | br2;
+        }
+        pm_hi -= b1 as u64;
+
+        let mut r = [0u64; 32];
+        r[0..8].copy_from_slice(&p0[0..8]);
+        let mut c = false;
+        for i in 0..8 {
+            let (v, c1) = p0[8 + i].overflowing_add(pm[i]);
+            let (v, c2) = v.overflowing_add(c as u64);
+            r[8 + i] = v;
+            c = c1 | c2;
+        }
+        for i in 0..8 {
+            let (v, c1) = p1[i].overflowing_add(pm[8 + i]);
+            let (v, c2) = v.overflowing_add(c as u64);
+            r[16 + i] = v;
+            c = c1 | c2;
+        }
+        let mut carry = pm_hi + c as u64;
+        for i in 0..8 {
+            let (v, ov) = p1[8 + i].overflowing_add(carry);
+            r[24 + i] = v;
+            carry = ov as u64;
+        }
+        r
+    }
+
+    /// `a^2` for 16-limb `a`: `a0^2 + 2*(a0*a1)*2^512 + a1^2*2^1024` using
+    /// `2*sqr8 + mul8` (120 `mulx` total, branchless).
+    #[inline]
+    pub(super) unsafe fn sqr16(a: *const u64) -> [u64; 32] {
+        let p0 = sqr8(a);
+        let p1 = sqr8(a.add(8));
+        let pm = mul8(a, a.add(8));
+        let mut r = [0u64; 32];
+        r[0..8].copy_from_slice(&p0[0..8]);
+        let mut c = 0u128;
+        for i in 0..8 {
+            let s = p0[8 + i] as u128 + ((pm[i] as u128) << 1) + c;
+            r[8 + i] = s as u64;
+            c = s >> 64;
+        }
+        for i in 0..8 {
+            let s = p1[i] as u128 + ((pm[8 + i] as u128) << 1) + c;
+            r[16 + i] = s as u64;
+            c = s >> 64;
+        }
+        for i in 0..8 {
+            let s = p1[8 + i] as u128 + c;
+            r[24 + i] = s as u64;
+            c = s >> 64;
+        }
+        r
+    }
+
+    /// Unrolled 6-limb `np[0..6] -= d[0..6] * q`, returning borrow-out.
+    /// Uses `A - P = ~(~A + P) mod B` so `mulx` + `not` + `adcx` + `adox`
+    /// run two independent carry chains with zero branches.
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    unsafe fn submul_1_adx_6(np: *mut u64, d: *const u64, q: u64) -> u64 {
+        let borrow: u64;
+        asm!(
+            "xor {carry:e}, {carry:e}",
+            "mulx {hi}, {lo}, [{d}]",
+            "mov {t}, [{np}]",
+            "not {t}",
+            "adcx {t}, {lo}",
+            "adox {t}, {carry}",
+            "not {t}",
+            "mov [{np}], {t}",
+            "mulx {carry}, {lo}, [{d} + 8]",
+            "mov {t}, [{np} + 8]",
+            "not {t}",
+            "adcx {t}, {lo}",
+            "adox {t}, {hi}",
+            "not {t}",
+            "mov [{np} + 8], {t}",
+            "mulx {hi}, {lo}, [{d} + 16]",
+            "mov {t}, [{np} + 16]",
+            "not {t}",
+            "adcx {t}, {lo}",
+            "adox {t}, {carry}",
+            "not {t}",
+            "mov [{np} + 16], {t}",
+            "mulx {carry}, {lo}, [{d} + 24]",
+            "mov {t}, [{np} + 24]",
+            "not {t}",
+            "adcx {t}, {lo}",
+            "adox {t}, {hi}",
+            "not {t}",
+            "mov [{np} + 24], {t}",
+            "mulx {hi}, {lo}, [{d} + 32]",
+            "mov {t}, [{np} + 32]",
+            "not {t}",
+            "adcx {t}, {lo}",
+            "adox {t}, {carry}",
+            "not {t}",
+            "mov [{np} + 32], {t}",
+            "mulx {carry}, {lo}, [{d} + 40]",
+            "mov {t}, [{np} + 40]",
+            "not {t}",
+            "adcx {t}, {lo}",
+            "adox {t}, {hi}",
+            "not {t}",
+            "mov [{np} + 40], {t}",
+            "mov {t:e}, 0",
+            "adcx {carry}, {t}",
+            "adox {carry}, {t}",
+            np = in(reg) np,
+            d = in(reg) d,
+            in("rdx") q,
+            carry = out(reg) borrow,
+            hi = out(reg) _,
+            lo = out(reg) _,
+            t = out(reg) _,
+            options(nostack),
+        );
+        borrow
+    }
+
+    /// 2×-unrolled general-length `np[0..len] -= d[0..len] * q`, returning borrow-out.
+    /// Uses `lea rcx, [rcx - 1]` + `jrcxz` so neither CF nor OF is clobbered.
+    #[target_feature(enable = "bmi2,adx")]
+    #[inline]
+    unsafe fn submul_1_adx_loop(np: *mut u64, d: *const u64, len: usize, q: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let pairs = len / 2;
+        let odd = len & 1;
+        let borrow: u64;
+        if pairs == 0 {
+            asm!(
+                "xor {carry:e}, {carry:e}",
+                "mulx {hi}, {lo}, [{d}]",
+                "mov {t}, [{np}]",
+                "not {t}",
+                "adcx {t}, {lo}",
+                "not {t}",
+                "mov [{np}], {t}",
+                "adcx {hi}, {carry}",
+                np = in(reg) np,
+                d = in(reg) d,
+                in("rdx") q,
+                carry = out(reg) _,
+                hi = out(reg) borrow,
+                lo = out(reg) _,
+                t = out(reg) _,
+                options(nostack),
+            );
+            return borrow;
+        }
+        if odd == 0 {
+            asm!(
+                "xor {carry:e}, {carry:e}",
+                "2:",
+                "mulx {hi}, {lo}, [{d}]",
+                "mov {t}, [{np}]",
+                "not {t}",
+                "adcx {t}, {lo}",
+                "adox {t}, {carry}",
+                "not {t}",
+                "mov [{np}], {t}",
+                "mulx {carry}, {lo}, [{d} + 8]",
+                "mov {t}, [{np} + 8]",
+                "not {t}",
+                "adcx {t}, {lo}",
+                "adox {t}, {hi}",
+                "not {t}",
+                "mov [{np} + 8], {t}",
+                "lea {d}, [{d} + 16]",
+                "lea {np}, [{np} + 16]",
+                "lea rcx, [rcx - 1]",
+                "jrcxz 3f",
+                "jmp 2b",
+                "3:",
+                "mov {t:e}, 0",
+                "adcx {carry}, {t}",
+                "adox {carry}, {t}",
+                np = inout(reg) np => _,
+                d = inout(reg) d => _,
+                inout("rcx") pairs => _,
+                in("rdx") q,
+                carry = out(reg) borrow,
+                hi = out(reg) _,
+                lo = out(reg) _,
+                t = out(reg) _,
+                options(nostack),
+            );
+        } else {
+            asm!(
+                "xor {carry:e}, {carry:e}",
+                "2:",
+                "mulx {hi}, {lo}, [{d}]",
+                "mov {t}, [{np}]",
+                "not {t}",
+                "adcx {t}, {lo}",
+                "adox {t}, {carry}",
+                "not {t}",
+                "mov [{np}], {t}",
+                "mulx {carry}, {lo}, [{d} + 8]",
+                "mov {t}, [{np} + 8]",
+                "not {t}",
+                "adcx {t}, {lo}",
+                "adox {t}, {hi}",
+                "not {t}",
+                "mov [{np} + 8], {t}",
+                "lea {d}, [{d} + 16]",
+                "lea {np}, [{np} + 16]",
+                "lea rcx, [rcx - 1]",
+                "jrcxz 3f",
+                "jmp 2b",
+                "3:",
+                "mulx {hi}, {lo}, [{d}]",
+                "mov {t}, [{np}]",
+                "not {t}",
+                "adcx {t}, {lo}",
+                "adox {t}, {carry}",
+                "not {t}",
+                "mov [{np}], {t}",
+                "mov {carry}, {hi}",
+                "mov {t:e}, 0",
+                "adcx {carry}, {t}",
+                "adox {carry}, {t}",
+                np = inout(reg) np => _,
+                d = inout(reg) d => _,
+                inout("rcx") pairs => _,
+                in("rdx") q,
+                carry = out(reg) borrow,
+                hi = out(reg) _,
+                lo = out(reg) _,
+                t = out(reg) _,
+                options(nostack),
+            );
+        }
+        borrow
+    }
+
+    /// BMI2+ADX schoolbook `mpn_sbpi1_div_qr` for `N > 4` over a `2N`-limb
+    /// numerator `np` and normalized `N`-limb divisor `d`, writing `N`-limb
+    /// quotient `q` and `N`-limb remainder into `np[..N]`.
+    #[target_feature(enable = "bmi2,adx")]
+    pub(super) unsafe fn div_qr_bmi2<const N: usize>(
+        np: &mut [u64],
+        d: &[u64; N],
+        q: &mut [u64; N],
+    ) {
+        let (d1, d0) = (d[N - 1], d[N - 2]);
+        let dinv = crate::inverse_3by2(d1, d0);
+        let mut n1 = np[2 * N - 1];
+        for k in 0..N {
+            let j = 2 * N - 3 - k;
+            let lo = j + 2 - N;
+            let qq = if n1 == d1 && np[j + 1] == d0 {
+                submul_1_adx_loop(np[lo..].as_mut_ptr(), d.as_ptr(), N, u64::MAX);
+                n1 = np[j + 1];
+                u64::MAX
+            } else {
+                let (mut qq, r1, r0) = crate::div_3by2(n1, np[j + 1], np[j], d1, d0, dinv);
+                let cy = if N == 8 {
+                    submul_1_adx_6(np[lo..].as_mut_ptr(), d.as_ptr(), qq)
+                } else {
+                    submul_1_adx_loop(np[lo..].as_mut_ptr(), d.as_ptr(), N - 2, qq)
+                };
+                let cy1 = (r0 < cy) as u64;
+                np[j] = r0.wrapping_sub(cy);
+                let borrow = r1 < cy1;
+                n1 = r1.wrapping_sub(cy1);
+                if borrow {
+                    let mut carry = false;
+                    for i in 0..N - 1 {
+                        let (v, c1) = np[lo + i].overflowing_add(d[i]);
+                        let (v, c2) = v.overflowing_add(carry as u64);
+                        np[lo + i] = v;
+                        carry = c1 | c2;
+                    }
+                    n1 = n1.wrapping_add(d1).wrapping_add(carry as u64);
+                    qq = qq.wrapping_sub(1);
+                }
+                qq
+            };
+            q[N - 1 - k] = qq;
+        }
+        np[N - 1] = n1;
+    }
+
     /// `dst[0..] += p << shift` for a 4- or 8-limb product held in
     /// registers: flagless shifts (`lea` joins the pieces) feed one `adc`
     /// chain over `M + 2` limbs, then the rare carry onward. A zero shift
@@ -794,7 +1840,7 @@ mod x86 {
     /// `dst[0..] += p << shift` for any length: per limb one flagless shift
     /// pair and one `adc` to memory (`lea` and `dec` keep the carry).
     #[inline(always)]
-    unsafe fn chain_limbs(dst: *mut u64, p: &[u64], shift: u32) {
+    pub(super) unsafe fn chain_limbs(dst: *mut u64, p: &[u64], shift: u32) {
         if shift == 0 {
             return super::add_chain(dst, p, 0);
         }
@@ -827,6 +1873,664 @@ mod x86 {
             below = out(reg) _,
             options(nostack),
         );
+    }
+
+    /// Single-pass fused `dst[0..] += (a[0..N] * b_top) << shift` (`shift != 0`)
+    /// using BMI2+ADX: `adcx` (CF) carries the `a * b_top` product while `adox` (OF)
+    /// carries the shifted accumulation into `dst`, with zero stack spill.
+    /// Straight-line for `N == 4` and 4× unrolled for `N % 4 == 0`.
+    #[inline(always)]
+    pub(super) unsafe fn add_term_nx1_fused<const N: usize>(
+        dst: *mut u64,
+        a: *const u64,
+        b_top: u64,
+        shift: u32,
+    ) {
+        let (s, r) = (shift as u64, 64 - shift as u64);
+        if N == 4 {
+            asm!(
+                "xor {prev_hi:e}, {prev_hi:e}", // clears CF and OF
+                "xor {below:e}, {below:e}",
+                // Limb 0
+                "mulx {hi}, {lo}, [{a}]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d}]",
+                "mov [{d}], {lo}",
+                // Limb 1
+                "mulx {hi}, {lo}, [{a} + 8]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d} + 8]",
+                "mov [{d} + 8], {lo}",
+                // Limb 2
+                "mulx {hi}, {lo}, [{a} + 16]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d} + 16]",
+                "mov [{d} + 16], {lo}",
+                // Limb 3
+                "mulx {hi}, {lo}, [{a} + 24]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d} + 24]",
+                "mov [{d} + 24], {lo}",
+                // Final product limb = prev_hi + CF
+                "mov {lo:e}, 0",
+                "adcx {prev_hi}, {lo}",
+                "shrx {hi}, {prev_hi}, {r}",
+                "shlx {prev_hi}, {prev_hi}, {s}",
+                "lea {prev_hi}, [{prev_hi} + {below}]",
+                "adox {prev_hi}, [{d} + 32]",
+                "mov [{d} + 32], {prev_hi}",
+                "adox {hi}, [{d} + 40]",
+                "mov [{d} + 40], {hi}",
+                "jno 4f",
+                "lea {d}, [{d} + 40]",
+                "3:",
+                "lea {d}, [{d} + 8]",
+                "add qword ptr [{d}], 1",
+                "jc 3b",
+                "4:",
+                d = inout(reg) dst => _,
+                a = in(reg) a,
+                in("rdx") b_top,
+                s = in(reg) s,
+                r = in(reg) r,
+                lo = out(reg) _,
+                hi = out(reg) _,
+                prev_hi = out(reg) _,
+                below = out(reg) _,
+                options(nostack),
+            );
+        } else if N % 4 == 0 {
+            asm!(
+                "xor {prev_hi:e}, {prev_hi:e}", // clears CF and OF
+                "xor {below:e}, {below:e}",
+                "2:",
+                // Limb 0
+                "mulx {hi}, {lo}, [{a}]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d}]",
+                "mov [{d}], {lo}",
+                // Limb 1
+                "mulx {hi}, {lo}, [{a} + 8]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d} + 8]",
+                "mov [{d} + 8], {lo}",
+                // Limb 2
+                "mulx {hi}, {lo}, [{a} + 16]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d} + 16]",
+                "mov [{d} + 16], {lo}",
+                // Limb 3
+                "mulx {hi}, {lo}, [{a} + 24]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d} + 24]",
+                "mov [{d} + 24], {lo}",
+                "lea {a}, [{a} + 32]",
+                "lea {d}, [{d} + 32]",
+                "lea rcx, [rcx - 1]",
+                "jrcxz 5f",
+                "jmp 2b",
+                "5:",
+                // Final product limb = prev_hi + CF
+                "mov {lo:e}, 0",
+                "adcx {prev_hi}, {lo}",
+                "shrx {hi}, {prev_hi}, {r}",
+                "shlx {prev_hi}, {prev_hi}, {s}",
+                "lea {prev_hi}, [{prev_hi} + {below}]",
+                "adox {prev_hi}, [{d}]",
+                "mov [{d}], {prev_hi}",
+                "adox {hi}, [{d} + 8]",
+                "mov [{d} + 8], {hi}",
+                "jno 4f",
+                "3:",
+                "lea {d}, [{d} + 8]",
+                "add qword ptr [{d} + 8], 1",
+                "jc 3b",
+                "4:",
+                d = inout(reg) dst => _,
+                a = inout(reg) a => _,
+                inout("rcx") N / 4 => _,
+                in("rdx") b_top,
+                s = in(reg) s,
+                r = in(reg) r,
+                lo = out(reg) _,
+                hi = out(reg) _,
+                prev_hi = out(reg) _,
+                below = out(reg) _,
+                options(nostack),
+            );
+        } else {
+            asm!(
+                "xor {prev_hi:e}, {prev_hi:e}", // clears CF and OF
+                "xor {below:e}, {below:e}",
+                "2:",
+                "mulx {hi}, {lo}, [{a}]",
+                "adcx {lo}, {prev_hi}",
+                "mov {prev_hi}, {hi}",
+                "shrx {hi}, {lo}, {r}",
+                "shlx {lo}, {lo}, {s}",
+                "lea {lo}, [{lo} + {below}]",
+                "mov {below}, {hi}",
+                "adox {lo}, [{d}]",
+                "mov [{d}], {lo}",
+                "lea {a}, [{a} + 8]",
+                "lea {d}, [{d} + 8]",
+                "lea rcx, [rcx - 1]",
+                "jrcxz 5f",
+                "jmp 2b",
+                "5:",
+                "mov {lo:e}, 0",
+                "adcx {prev_hi}, {lo}",
+                "shrx {hi}, {prev_hi}, {r}",
+                "shlx {prev_hi}, {prev_hi}, {s}",
+                "lea {prev_hi}, [{prev_hi} + {below}]",
+                "adox {prev_hi}, [{d}]",
+                "mov [{d}], {prev_hi}",
+                "adox {hi}, [{d} + 8]",
+                "mov [{d} + 8], {hi}",
+                "jno 4f",
+                "3:",
+                "lea {d}, [{d} + 8]",
+                "add qword ptr [{d} + 8], 1",
+                "jc 3b",
+                "4:",
+                d = inout(reg) dst => _,
+                a = inout(reg) a => _,
+                inout("rcx") N => _,
+                in("rdx") b_top,
+                s = in(reg) s,
+                r = in(reg) r,
+                lo = out(reg) _,
+                hi = out(reg) _,
+                prev_hi = out(reg) _,
+                below = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_ifma() -> bool {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static IFMA: AtomicU8 = AtomicU8::new(0);
+        match IFMA.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = std::is_x86_feature_detected!("avx512f")
+                    && std::is_x86_feature_detected!("avx512ifma");
+                IFMA.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn flush_terms<const N: usize>(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+        len: usize,
+        fast: bool,
+    ) {
+        for i in 0..len {
+            let ap = &*(a[i] as *const [u64; N]);
+            let bp = &*(b[i] as *const [u64; N]);
+            if fast {
+                add_term::<N>(dst[i], ap, bp, shift[i] as u32);
+            } else {
+                let mut prod = [0u64; 2 * super::MAX_N];
+                let prod = &mut prod[..2 * N];
+                super::mul_limbs::<N>(ap, bp, prod);
+                super::add_chain(dst[i], prod, shift[i] as u32);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn add_terms_ifma<const N: usize>(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        match N {
+            4 => add_terms_ifma_4(a, b, dst, shift),
+            8 => add_terms_ifma_8(a, b, dst, shift),
+            12 => add_terms_ifma_12(a, b, dst, shift),
+            16 => add_terms_ifma_16(a, b, dst, shift),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `dst[0..] += p[0..8*CHUNKS]` + `top` at `dst[8*CHUNKS]`, with carry
+    /// propagation onward. Uses a single hardware `adc` chain unrolled by 8
+    /// limbs (no shifts, no `setc`, no zero-shift branch).
+    #[inline(always)]
+    unsafe fn add_preshifted_8x<const CHUNKS: usize>(dst: *mut u64, p: *const u64, top: u64) {
+        asm!(
+            "clc",
+            "2:",
+            "mov {t0}, [{p}]",
+            "mov {t1}, [{p} + 8]",
+            "mov {t2}, [{p} + 16]",
+            "mov {t3}, [{p} + 24]",
+            "adc [{d}], {t0}",
+            "adc [{d} + 8], {t1}",
+            "adc [{d} + 16], {t2}",
+            "adc [{d} + 24], {t3}",
+            "mov {t0}, [{p} + 32]",
+            "mov {t1}, [{p} + 40]",
+            "mov {t2}, [{p} + 48]",
+            "mov {t3}, [{p} + 56]",
+            "adc [{d} + 32], {t0}",
+            "adc [{d} + 40], {t1}",
+            "adc [{d} + 48], {t2}",
+            "adc [{d} + 56], {t3}",
+            "lea {p}, [{p} + 64]",
+            "lea {d}, [{d} + 64]",
+            "dec {n}",
+            "jnz 2b",
+            "adc [{d}], {top}",
+            "jnc 4f",
+            "3:",
+            "lea {d}, [{d} + 8]",
+            "adc qword ptr [{d}], 0",
+            "jc 3b",
+            "4:",
+            d = inout(reg) dst => _,
+            p = inout(reg) p => _,
+            n = inout(reg) CHUNKS => _,
+            top = in(reg) top,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(nostack),
+        );
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn transpose_8x8(r: [std::arch::x86_64::__m512i; 8]) -> [std::arch::x86_64::__m512i; 8] {
+        use std::arch::x86_64::*;
+        let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+        let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+        let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+        let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+        let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+        let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+        let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+        let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+        let s0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+        let s1 = _mm512_shuffle_i64x2::<0xDD>(t0, t2);
+        let s2 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+        let s3 = _mm512_shuffle_i64x2::<0xDD>(t1, t3);
+        let s4 = _mm512_shuffle_i64x2::<0x88>(t4, t6);
+        let s5 = _mm512_shuffle_i64x2::<0xDD>(t4, t6);
+        let s6 = _mm512_shuffle_i64x2::<0x88>(t5, t7);
+        let s7 = _mm512_shuffle_i64x2::<0xDD>(t5, t7);
+
+        [
+            _mm512_shuffle_i64x2::<0x88>(s0, s4),
+            _mm512_shuffle_i64x2::<0x88>(s2, s6),
+            _mm512_shuffle_i64x2::<0x88>(s1, s5),
+            _mm512_shuffle_i64x2::<0x88>(s3, s7),
+            _mm512_shuffle_i64x2::<0xDD>(s0, s4),
+            _mm512_shuffle_i64x2::<0xDD>(s2, s6),
+            _mm512_shuffle_i64x2::<0xDD>(s1, s5),
+            _mm512_shuffle_i64x2::<0xDD>(s3, s7),
+        ]
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn load_transpose_8x4(
+        p: &[*const u64; 8],
+        offset: usize,
+    ) -> [std::arch::x86_64::__m512i; 4] {
+        use std::arch::x86_64::*;
+        let pair = |i: usize, j: usize| {
+            let lo = _mm256_loadu_si256(p[i].add(offset).cast());
+            let hi = _mm256_loadu_si256(p[j].add(offset).cast());
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        };
+        let r0 = pair(0, 2);
+        let r1 = pair(1, 3);
+        let r2 = pair(4, 6);
+        let r3 = pair(5, 7);
+
+        let t0 = _mm512_unpacklo_epi64(r0, r1);
+        let t1 = _mm512_unpackhi_epi64(r0, r1);
+        let t2 = _mm512_unpacklo_epi64(r2, r3);
+        let t3 = _mm512_unpackhi_epi64(r2, r3);
+
+        [
+            _mm512_shuffle_i64x2::<0x88>(t0, t2),
+            _mm512_shuffle_i64x2::<0x88>(t1, t3),
+            _mm512_shuffle_i64x2::<0xDD>(t0, t2),
+            _mm512_shuffle_i64x2::<0xDD>(t1, t3),
+        ]
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn load_transpose_8x8(
+        p: &[*const u64; 8],
+        offset: usize,
+    ) -> [std::arch::x86_64::__m512i; 8] {
+        use std::arch::x86_64::*;
+        let r = [
+            _mm512_loadu_si512(p[0].add(offset).cast()),
+            _mm512_loadu_si512(p[1].add(offset).cast()),
+            _mm512_loadu_si512(p[2].add(offset).cast()),
+            _mm512_loadu_si512(p[3].add(offset).cast()),
+            _mm512_loadu_si512(p[4].add(offset).cast()),
+            _mm512_loadu_si512(p[5].add(offset).cast()),
+            _mm512_loadu_si512(p[6].add(offset).cast()),
+            _mm512_loadu_si512(p[7].add(offset).cast()),
+        ];
+        transpose_8x8(r)
+    }
+
+    /// Immediate right shift for compile-time constant shift counts in `{4, 8, ..., 60}`
+    /// (every shift occurring in 64 <-> 52 bit packing is a multiple of 4).
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn srli4(v: std::arch::x86_64::__m512i, s: u32) -> std::arch::x86_64::__m512i {
+        use std::arch::x86_64::_mm512_srli_epi64;
+        match s {
+            4 => _mm512_srli_epi64::<4>(v),
+            8 => _mm512_srli_epi64::<8>(v),
+            12 => _mm512_srli_epi64::<12>(v),
+            16 => _mm512_srli_epi64::<16>(v),
+            20 => _mm512_srli_epi64::<20>(v),
+            24 => _mm512_srli_epi64::<24>(v),
+            28 => _mm512_srli_epi64::<28>(v),
+            32 => _mm512_srli_epi64::<32>(v),
+            36 => _mm512_srli_epi64::<36>(v),
+            40 => _mm512_srli_epi64::<40>(v),
+            44 => _mm512_srli_epi64::<44>(v),
+            48 => _mm512_srli_epi64::<48>(v),
+            52 => _mm512_srli_epi64::<52>(v),
+            56 => _mm512_srli_epi64::<56>(v),
+            60 => _mm512_srli_epi64::<60>(v),
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn slli4(v: std::arch::x86_64::__m512i, s: u32) -> std::arch::x86_64::__m512i {
+        use std::arch::x86_64::_mm512_slli_epi64;
+        match s {
+            4 => _mm512_slli_epi64::<4>(v),
+            8 => _mm512_slli_epi64::<8>(v),
+            12 => _mm512_slli_epi64::<12>(v),
+            16 => _mm512_slli_epi64::<16>(v),
+            20 => _mm512_slli_epi64::<20>(v),
+            24 => _mm512_slli_epi64::<24>(v),
+            28 => _mm512_slli_epi64::<28>(v),
+            32 => _mm512_slli_epi64::<32>(v),
+            36 => _mm512_slli_epi64::<36>(v),
+            40 => _mm512_slli_epi64::<40>(v),
+            44 => _mm512_slli_epi64::<44>(v),
+            48 => _mm512_slli_epi64::<48>(v),
+            52 => _mm512_slli_epi64::<52>(v),
+            56 => _mm512_slli_epi64::<56>(v),
+            60 => _mm512_slli_epi64::<60>(v),
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn unpack_64_to_52<const N: usize, const L: usize>(
+        w: &[std::arch::x86_64::__m512i; N],
+    ) -> [std::arch::x86_64::__m512i; L] {
+        use std::arch::x86_64::*;
+        let m52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let mut u = [_mm512_setzero_si512(); L];
+        for k in 0..L {
+            let bit = k * 52;
+            let wi = bit / 64;
+            let bo = (bit % 64) as u32;
+            if bo == 0 {
+                u[k] = _mm512_and_si512(w[wi], m52);
+            } else if bo <= 12 {
+                u[k] = _mm512_and_si512(srli4(w[wi], bo), m52);
+            } else {
+                let lo = srli4(w[wi], bo);
+                if wi + 1 < N {
+                    let hi = slli4(w[wi + 1], 64 - bo);
+                    u[k] = _mm512_and_si512(_mm512_or_si512(lo, hi), m52);
+                } else {
+                    u[k] = lo;
+                }
+            }
+        }
+        u
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn pack_52_to_64<const R: usize, const M: usize>(
+        r: &[std::arch::x86_64::__m512i; R],
+    ) -> [std::arch::x86_64::__m512i; M] {
+        use std::arch::x86_64::*;
+        let mut out = [_mm512_setzero_si512(); M];
+        for j in 0..M {
+            let bit = j * 64;
+            let ki = bit / 52;
+            let ko = (bit % 52) as u32;
+            let mut v = if ko == 0 { r[ki] } else { srli4(r[ki], ko) };
+            let take = 52 - ko;
+            if ki + 1 < R {
+                v = _mm512_or_si512(v, slli4(r[ki + 1], take));
+            }
+            if take < 12 && ki + 2 < R {
+                v = _mm512_or_si512(v, slli4(r[ki + 2], take + 52));
+            }
+            out[j] = v;
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    #[inline]
+    unsafe fn mul_52_schoolbook<const L: usize, const R: usize>(
+        a: &[std::arch::x86_64::__m512i; L],
+        b: &[std::arch::x86_64::__m512i; L],
+    ) -> [std::arch::x86_64::__m512i; R] {
+        use std::arch::x86_64::*;
+        let mut acc = [_mm512_setzero_si512(); R];
+        for i in 0..L {
+            let ai = a[i];
+            for j in 0..L {
+                let k = i + j;
+                acc[k] = _mm512_madd52lo_epu64(acc[k], ai, b[j]);
+                if k + 1 < R {
+                    acc[k + 1] = _mm512_madd52hi_epu64(acc[k + 1], ai, b[j]);
+                }
+            }
+        }
+        let m52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        for k in 0..(R - 1) {
+            let carry = _mm512_srli_epi64::<52>(acc[k]);
+            acc[k] = _mm512_and_si512(acc[k], m52);
+            acc[k + 1] = _mm512_add_epi64(acc[k + 1], carry);
+        }
+        acc
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn shift_and_accumulate_8x<const M: usize, const CHUNKS: usize>(
+        p: [std::arch::x86_64::__m512i; M],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        use std::arch::x86_64::*;
+        let vs = _mm512_loadu_si512(shift.as_ptr().cast());
+        let vr = _mm512_sub_epi64(_mm512_set1_epi64(64), vs);
+        let mut s = [_mm512_setzero_si512(); M];
+        let mut prev = _mm512_setzero_si512();
+        for j in 0..M {
+            let lo = _mm512_sllv_epi64(p[j], vs);
+            let hi = _mm512_srlv_epi64(p[j], vr);
+            s[j] = _mm512_or_si512(lo, prev);
+            prev = hi;
+        }
+        let mut out = std::mem::MaybeUninit::<[[u64; M]; 8]>::uninit();
+        let mut top = std::mem::MaybeUninit::<[u64; 8]>::uninit();
+        let out_ptr = out.as_mut_ptr().cast::<[u64; M]>();
+        let top_ptr = top.as_mut_ptr().cast::<u64>();
+        _mm512_storeu_si512(top_ptr.cast(), prev);
+        let mut blk = 0;
+        while blk < M {
+            let t = transpose_8x8([
+                s[blk],
+                s[blk + 1],
+                s[blk + 2],
+                s[blk + 3],
+                s[blk + 4],
+                s[blk + 5],
+                s[blk + 6],
+                s[blk + 7],
+            ]);
+            for lane in 0..8 {
+                _mm512_storeu_si512((*out_ptr.add(lane)).as_mut_ptr().add(blk).cast(), t[lane]);
+            }
+            blk += 8;
+        }
+        for i in 0..8 {
+            add_preshifted_8x::<CHUNKS>(dst[i], (*out_ptr.add(i)).as_ptr(), *top_ptr.add(i));
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add_terms_ifma_4(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        let wa = load_transpose_8x4(a, 0);
+        let wb = load_transpose_8x4(b, 0);
+        let ua = unpack_64_to_52::<4, 5>(&wa);
+        let ub = unpack_64_to_52::<4, 5>(&wb);
+        let acc = mul_52_schoolbook::<5, 10>(&ua, &ub);
+        let p = pack_52_to_64::<10, 8>(&acc);
+        shift_and_accumulate_8x::<8, 1>(p, dst, shift);
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add_terms_ifma_8(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        let wa = load_transpose_8x8(a, 0);
+        let wb = load_transpose_8x8(b, 0);
+        let ua = unpack_64_to_52::<8, 10>(&wa);
+        let ub = unpack_64_to_52::<8, 10>(&wb);
+        let acc = mul_52_schoolbook::<10, 20>(&ua, &ub);
+        let p = pack_52_to_64::<20, 16>(&acc);
+        shift_and_accumulate_8x::<16, 2>(p, dst, shift);
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add_terms_ifma_12(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        let wa0 = load_transpose_8x8(a, 0);
+        let wa1 = load_transpose_8x4(a, 8);
+        let wb0 = load_transpose_8x8(b, 0);
+        let wb1 = load_transpose_8x4(b, 8);
+        let wa = [
+            wa0[0], wa0[1], wa0[2], wa0[3], wa0[4], wa0[5], wa0[6], wa0[7], wa1[0], wa1[1], wa1[2],
+            wa1[3],
+        ];
+        let wb = [
+            wb0[0], wb0[1], wb0[2], wb0[3], wb0[4], wb0[5], wb0[6], wb0[7], wb1[0], wb1[1], wb1[2],
+            wb1[3],
+        ];
+        let ua = unpack_64_to_52::<12, 15>(&wa);
+        let ub = unpack_64_to_52::<12, 15>(&wb);
+        let acc = mul_52_schoolbook::<15, 30>(&ua, &ub);
+        let p = pack_52_to_64::<30, 24>(&acc);
+        shift_and_accumulate_8x::<24, 3>(p, dst, shift);
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add_terms_ifma_16(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        let wa0 = load_transpose_8x8(a, 0);
+        let wa1 = load_transpose_8x8(a, 8);
+        let wb0 = load_transpose_8x8(b, 0);
+        let wb1 = load_transpose_8x8(b, 8);
+        let wa = [
+            wa0[0], wa0[1], wa0[2], wa0[3], wa0[4], wa0[5], wa0[6], wa0[7], wa1[0], wa1[1], wa1[2],
+            wa1[3], wa1[4], wa1[5], wa1[6], wa1[7],
+        ];
+        let wb = [
+            wb0[0], wb0[1], wb0[2], wb0[3], wb0[4], wb0[5], wb0[6], wb0[7], wb1[0], wb1[1], wb1[2],
+            wb1[3], wb1[4], wb1[5], wb1[6], wb1[7],
+        ];
+        let ua = unpack_64_to_52::<16, 20>(&wa);
+        let ub = unpack_64_to_52::<16, 20>(&wb);
+        let acc = mul_52_schoolbook::<20, 40>(&ua, &ub);
+        let p = pack_52_to_64::<40, 32>(&acc);
+        shift_and_accumulate_8x::<32, 4>(p, dst, shift);
     }
 }
 
@@ -1473,11 +3177,103 @@ unsafe fn mul_rows<const N: usize>(rp: *mut u64, up: *const u64, vp: *const u64)
 /// `out[..2N] = a * b` for `N`-limb little-endian mantissas: an inlined
 /// schoolbook up to `SCHOOLBOOK_N` limbs (row 0 writes, later rows
 /// accumulate, so `out` needs no zeroing), GMP's assembly `mpn_mul_n` above.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn x86_fast() -> bool {
+    x86::fast()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_mul4(a: *const u64, b: *const u64) -> [u64; 8] {
+    x86::mul4(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_mul8(a: *const u64, b: *const u64) -> [u64; 16] {
+    x86::mul8(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_sqr4(a: *const u64) -> [u64; 8] {
+    x86::sqr4(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_sqr8(a: *const u64) -> [u64; 16] {
+    x86::sqr8(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_mul12(a: *const u64, b: *const u64) -> [u64; 24] {
+    x86::mul12(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_sqr12(a: *const u64) -> [u64; 24] {
+    x86::sqr12(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_mul16(a: *const u64, b: *const u64) -> [u64; 32] {
+    x86::mul16(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_sqr16(a: *const u64) -> [u64; 32] {
+    x86::sqr16(a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn x86_div_qr<const N: usize>(np: &mut [u64], d: &[u64; N], q: &mut [u64; N]) {
+    x86::div_qr_bmi2::<N>(np, d, q);
+}
+
+/// `out[..2N] = a * a` using dedicated BMI2+ADX squaring for `N == 4` and `N == 8`,
+/// falling back to `mul_limbs` for other sizes.
+#[inline(always)]
+pub(crate) fn sqr_limbs<const N: usize>(a: &[u64; N], out: &mut [u64]) {
+    debug_assert!(out.len() >= 2 * N);
+    #[cfg(target_arch = "x86_64")]
+    if (N == 4 || N == 8 || N == 12 || N == 16) && x86::fast() {
+        // SAFETY: `x86::fast()` verified BMI2+ADX; `out` has at least `2*N` limbs.
+        unsafe {
+            if N == 4 {
+                let p = x86::sqr4(a.as_ptr());
+                out[..8].copy_from_slice(&p);
+                return;
+            }
+            if N == 8 {
+                let p = x86::sqr8(a.as_ptr());
+                out[..16].copy_from_slice(&p);
+                return;
+            }
+            if N == 12 {
+                let p = x86::sqr12(a.as_ptr());
+                out[..24].copy_from_slice(&p);
+                return;
+            }
+            let p = x86::sqr16(a.as_ptr());
+            out[..32].copy_from_slice(&p);
+            return;
+        }
+    }
+    mul_limbs::<N>(a, a, out);
+}
+
 #[inline(always)]
 pub(crate) fn mul_limbs<const N: usize>(a: &[u64; N], b: &[u64; N], out: &mut [u64]) {
     debug_assert!(out.len() >= 2 * N);
     #[cfg(target_arch = "x86_64")]
-    if (N == 2 || N == 4) && x86::fast() {
+    if (N == 2 || N == 4 || N == 8 || N == 12 || N == 16) && x86::fast() {
         // SAFETY: `x86::fast()` verified BMI2+ADX; `out` has at least `2*N` limbs.
         unsafe {
             if N == 2 {
@@ -1485,8 +3281,23 @@ pub(crate) fn mul_limbs<const N: usize>(a: &[u64; N], b: &[u64; N], out: &mut [u
                 out[..4].copy_from_slice(&p);
                 return;
             }
-            let p = x86::mul4(a.as_ptr(), b.as_ptr());
-            out[..8].copy_from_slice(&p);
+            if N == 4 {
+                let p = x86::mul4(a.as_ptr(), b.as_ptr());
+                out[..8].copy_from_slice(&p);
+                return;
+            }
+            if N == 8 {
+                let p = x86::mul8(a.as_ptr(), b.as_ptr());
+                out[..16].copy_from_slice(&p);
+                return;
+            }
+            if N == 12 {
+                let p = x86::mul12(a.as_ptr(), b.as_ptr());
+                out[..24].copy_from_slice(&p);
+                return;
+            }
+            let p = x86::mul16(a.as_ptr(), b.as_ptr());
+            out[..32].copy_from_slice(&p);
             return;
         }
     }
@@ -1920,5 +3731,152 @@ mod tests {
         check::<12>();
         check::<16>();
         check::<32>();
+    }
+    #[test]
+    #[ignore]
+    fn bench_exactdot_kernels() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn run<const N: usize>(label: &str, k: usize, iters: usize) {
+            let a = values::<N>(42, k, 200);
+            let b = values::<N>(99, k, 200);
+            // Warmup
+            for _ in 0..10 {
+                black_box(super::dot_slices(black_box(&a), black_box(&b), |t| {
+                    MpFloat::<N>::dot_fma_chain(t)
+                }));
+            }
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                black_box(super::dot_slices(black_box(&a), black_box(&b), |t| {
+                    MpFloat::<N>::dot_fma_chain(t)
+                }));
+            }
+            let dt = t0.elapsed();
+            let ns_per_term = dt.as_nanos() as f64 / (k * iters) as f64;
+            println!(
+                "exactdot {label} (N={N}, k={k}, iters={iters}): {:.2} ms total, {:.2} ns/term",
+                dt.as_secs_f64() * 1e3,
+                ns_per_term
+            );
+        }
+
+        run::<4>("Bits256", 256, 20_000);
+        run::<8>("Bits512", 256, 10_000);
+        run::<12>("Bits768", 256, 5_000);
+        run::<16>("Bits1024", 256, 4_000);
+
+        fn run_1limb<const N: usize>(label: &str, k: usize, iters: usize) {
+            let a = values::<N>(42, k, 200);
+            let b: Vec<MpFloat<N>> = (0..k)
+                .map(|i| {
+                    let v = ((i as f64 + 1.0) * 0.6180339887498949).sin();
+                    MpFloat::<N>::from_f64(v)
+                        .unwrap()
+                        .scale_pow2((i % 13) as i64 - 6)
+                })
+                .collect();
+            for _ in 0..10 {
+                black_box(super::dot_slices(black_box(&a), black_box(&b), |t| {
+                    MpFloat::<N>::dot_fma_chain(t)
+                }));
+            }
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                black_box(super::dot_slices(black_box(&a), black_box(&b), |t| {
+                    MpFloat::<N>::dot_fma_chain(t)
+                }));
+            }
+            let dt = t0.elapsed();
+            let ns_per_term = dt.as_nanos() as f64 / (k * iters) as f64;
+            println!(
+                "exactdot 1-limb {label} (N={N}, k={k}, iters={iters}): {:.2} ms total, {:.2} ns/term",
+                dt.as_secs_f64() * 1e3,
+                ns_per_term
+            );
+        }
+
+        run_1limb::<4>("Bits256", 256, 20_000);
+        run_1limb::<8>("Bits512", 256, 20_000);
+        run_1limb::<12>("Bits768", 256, 20_000);
+        run_1limb::<16>("Bits1024", 256, 20_000);
+    }
+
+    #[test]
+    fn single_limb_dot_matches_integer_oracle() {
+        fn check_1limb<const N: usize>() {
+            let a = values::<N>(123, 97, 250);
+            let b: Vec<MpFloat<N>> = (0..97)
+                .map(|i| {
+                    let v = if i % 7 == 0 {
+                        1.0
+                    } else {
+                        ((i as f64 + 1.0) * 1.4142135623730951).cos()
+                    };
+                    MpFloat::<N>::from_f64(v)
+                        .unwrap()
+                        .scale_pow2((i % 25) as i64 - 12)
+                })
+                .collect();
+            let want = exact_product(&a, &b).unwrap().to_mpfloat::<N>();
+            assert_eq!(MpFloat::<N>::dot_fma(a.iter().zip(&b)), want, "N={N} a*b");
+            assert_eq!(MpFloat::<N>::dot_fma(b.iter().zip(&a)), want, "N={N} b*a");
+            assert_eq!(
+                super::dot_slices(&a, &b, |t| MpFloat::<N>::dot_fma_chain(t)),
+                want,
+                "N={N} slices"
+            );
+        }
+        check_1limb::<4>();
+        check_1limb::<8>();
+        check_1limb::<12>();
+        check_1limb::<16>();
+    }
+
+    #[test]
+    fn dot_pair_matches_single_dot_bitwise() {
+        fn check_pair<const N: usize>() {
+            let a = values::<N>(17, 113, 250);
+            let b0 = values::<N>(29, 113, 250);
+            let b1: Vec<MpFloat<N>> = (0..113)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        MpFloat::<N>::default()
+                    } else {
+                        let v = ((i as f64 + 1.0) * 0.7320508075688772).sin();
+                        MpFloat::<N>::from_f64(v)
+                            .unwrap()
+                            .scale_pow2((i % 21) as i64 - 10)
+                    }
+                })
+                .collect();
+            let w0 = MpFloat::<N>::dot_fma(a.iter().zip(&b0));
+            let w1 = MpFloat::<N>::dot_fma(a.iter().zip(&b1));
+            let (p0, p1) = MpFloat::<N>::dot_fma_pair(
+                a.iter().zip(&b0).zip(&b1).map(|((x, y0), y1)| (x, y0, y1)),
+            );
+            assert_eq!(p0, w0, "N={N} col0");
+            assert_eq!(p1, w1, "N={N} col1");
+
+            // Also test wide exponent spread (triggers fallback)
+            let mut a_wide = a.clone();
+            a_wide[50] = a_wide[50].scale_pow2(2000);
+            let w0w = MpFloat::<N>::dot_fma(a_wide.iter().zip(&b0));
+            let w1w = MpFloat::<N>::dot_fma(a_wide.iter().zip(&b1));
+            let (p0w, p1w) = MpFloat::<N>::dot_fma_pair(
+                a_wide
+                    .iter()
+                    .zip(&b0)
+                    .zip(&b1)
+                    .map(|((x, y0), y1)| (x, y0, y1)),
+            );
+            assert_eq!(p0w, w0w, "N={N} wide col0");
+            assert_eq!(p1w, w1w, "N={N} wide col1");
+        }
+        check_pair::<4>();
+        check_pair::<8>();
+        check_pair::<12>();
+        check_pair::<16>();
     }
 }

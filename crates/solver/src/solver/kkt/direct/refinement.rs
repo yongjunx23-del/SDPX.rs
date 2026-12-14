@@ -98,12 +98,12 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                         active[c] = false;
                         error_valid[c] = true;
                         let r = column(c);
-                        x[r.clone()].copy_from_slice(&dx[r]);
+                        x[r.clone()].copy_from_slice(&dx[r.clone()]);
                     }
                     StepOutcome::AcceptContinue => {
                         error_valid[c] = true;
                         let r = column(c);
-                        x[r.clone()].copy_from_slice(&dx[r]);
+                        x[r.clone()].copy_from_slice(&dx[r.clone()]);
                     }
                 }
             }
@@ -132,6 +132,238 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             }
         }
         ok
+    }
+
+    /// Solve and certify `cols` right-hand sides using the equilibrated `f64`
+    /// preconditioner with exact working-precision residuals (stationary IR +
+    /// short right-preconditioned GMRES-IR fallback). Returns `Some(flags)` only
+    /// when every column reaches working-precision tolerance; returns `None` if
+    /// any column fails certification so the caller transparently promotes to
+    /// full-precision factorization.
+    pub(super) fn solve_mixed_certified(
+        &mut self,
+        x: &mut [T],
+        b: &[T],
+        cols: usize,
+        settings: &CoreSettings<T>,
+    ) -> Option<Vec<bool>> {
+        let mut precond = self.mixed_precond.take()?;
+        let res = self.solve_mixed_certified_inner(&mut precond, x, b, cols, settings);
+        self.mixed_precond = Some(precond);
+        res
+    }
+
+    fn solve_mixed_certified_inner(
+        &mut self,
+        precond: &mut super::mixed_precond::MixedF64Precond<T>,
+        x: &mut [T],
+        b: &[T],
+        cols: usize,
+        settings: &CoreSettings<T>,
+    ) -> Option<Vec<bool>> {
+        let full = self.KKT.n;
+        let column = |c: usize| c * full..(c + 1) * full;
+        if !precond.solve_many(x, b, cols) {
+            return None;
+        }
+        let reltol = settings.iterative_refinement_reltol;
+        let abstol = settings.iterative_refinement_abstol;
+        let four = T::from_f64(4.0).unwrap();
+        let (mut e, mut dx) = (
+            std::mem::take(&mut self.work1),
+            std::mem::take(&mut self.work2),
+        );
+        e.resize(cols * full, T::zero());
+        dx.resize(cols * full, T::zero());
+
+        let normb: Vec<T> = (0..cols).map(|c| b[column(c)].norm_inf()).collect();
+        let tol: Vec<T> = normb.iter().map(|&nb| abstol + reltol * nb).collect();
+        let all: Vec<usize> = (0..cols).collect();
+        let mut norme = self.refine_residual(&mut e, Some(b), x, &all, cols);
+        if norme.iter().any(|n| !n.is_finite()) {
+            (self.work1, self.work2) = (e, dx);
+            return None;
+        }
+        let mut target: Vec<T> = (0..cols)
+            .map(|c| T::max(tol[c], self.rounding_floor(&x[column(c)]) * four))
+            .collect();
+
+        // Phase 1: Stationary IR with 1-limb incremental residuals (`e_next = e - K*dx`).
+        // Because `precond.solve_many` emits 1-limb `dx` (`limbs[0..N-1] == 0`), each
+        // intermediate `K * dx` uses the `N×1` sparse-limb fast path in `exactdot`
+        // (4×–16× fewer multiplies). Every converged column is strictly certified
+        // against the fresh full-precision residual `b - K * x` in Phase 3 below.
+        let max_steps = (T::precision_bits() as usize / 16).clamp(12, 48);
+        let mut active: Vec<bool> = (0..cols).map(|c| norme[c] > target[c]).collect();
+        let mut used_incremental = vec![false; cols];
+        let mut e_next = if active.iter().any(|&a| a) {
+            vec![T::zero(); cols * full]
+        } else {
+            Vec::new()
+        };
+        let mut step = 0usize;
+        while step < max_steps && active.iter().any(|&a| a) {
+            let act: Vec<usize> = (0..cols).filter(|&c| active[c]).collect();
+            step += 1;
+            self.counters.linear_solves += act.len() as u64;
+            self.counters.refinements += act.len() as u64;
+            if act.len() == cols {
+                if !precond.solve_many(&mut dx, &e, cols) {
+                    (self.work1, self.work2) = (e, dx);
+                    return None;
+                }
+            } else {
+                for &c in &act {
+                    let r = column(c);
+                    if !precond.solve_many(&mut dx[r.clone()], &e[r], 1) {
+                        (self.work1, self.work2) = (e, dx);
+                        return None;
+                    }
+                }
+            }
+            let trial = self.refine_residual(&mut e_next, Some(&e), &mut dx, &act, cols);
+            for &c in &act {
+                let tnorm = trial[c];
+                if !tnorm.is_finite() || tnorm >= norme[c] {
+                    active[c] = false;
+                    continue;
+                }
+                let prev = norme[c];
+                let r = column(c);
+                x[r.clone()].axpby(T::one(), &dx[r.clone()], T::one());
+                e[r.clone()].copy_from_slice(&e_next[r.clone()]);
+                norme[c] = tnorm;
+                used_incremental[c] = true;
+                if norme[c] <= target[c] {
+                    active[c] = false;
+                } else if tnorm * four > prev {
+                    // Contraction slower than 4x/step: hand off to short GMRES cycle.
+                    active[c] = false;
+                }
+            }
+        }
+
+        // Phase 2: Short right-preconditioned GMRES-IR cycle if any column stalled
+        // above target (e.g. a few outlier eigenvalues in the equilibrated spectrum).
+        let need_gmres: Vec<usize> = (0..cols).filter(|&c| norme[c] > target[c]).collect();
+        if !need_gmres.is_empty() {
+            // Recompute exact `b - K*x` from scratch before GMRES so Krylov starts
+            // from an un-drifted working-precision residual.
+            let fresh = self.refine_residual(&mut e, Some(b), x, &need_gmres, cols);
+            for &c in &need_gmres {
+                norme[c] = fresh[c];
+                used_incremental[c] = false;
+            }
+            const GMRES_STEPS: usize = 8;
+            for &c in &need_gmres {
+                if !norme[c].is_finite() || norme[c] <= target[c] {
+                    continue;
+                }
+                let r_slice = &e[column(c)];
+                let beta = r_slice.norm();
+                if !(beta.is_finite() && beta > T::zero()) {
+                    continue;
+                }
+                let mut v_basis: Vec<Vec<T>> = Vec::with_capacity(GMRES_STEPS + 1);
+                let mut z_dirs: Vec<Vec<T>> = Vec::with_capacity(GMRES_STEPS);
+                let mut v0 = r_slice.to_vec();
+                v0.scale(T::recip(beta));
+                v_basis.push(v0);
+                let mut hess = Hessenberg::new(beta);
+                let mut z_buf = vec![T::zero(); full];
+                let mut w_buf = vec![T::zero(); full];
+                for _ in 0..GMRES_STEPS {
+                    self.counters.linear_solves += 1;
+                    self.counters.refinements += 1;
+                    let v_last = v_basis.last().unwrap();
+                    if !precond.solve_many(&mut z_buf, v_last, 1) {
+                        break;
+                    }
+                    // w = K * z_buf via exact residual with rhs = None (returns -K*z).
+                    let mut z_neg = z_buf.clone();
+                    let wnorm = self.refine_residual(&mut w_buf, None, &mut z_neg, &[0], 1)[0];
+                    if !wnorm.is_finite() {
+                        break;
+                    }
+                    w_buf.negate();
+                    z_dirs.push(z_buf.clone());
+                    let (h_next, est) = arnoldi_mgs2_step(&mut w_buf, &v_basis, &mut hess);
+                    if h_next == T::zero() || !h_next.is_finite() || est <= target[c] {
+                        break;
+                    }
+                    w_buf.scale(T::recip(h_next));
+                    v_basis.push(w_buf.clone());
+                }
+                if !z_dirs.is_empty() {
+                    let y = hess.solve();
+                    let r = column(c);
+                    dx[r.clone()].copy_from_slice(&x[r.clone()]);
+                    for (yi, zi) in y.iter().zip(&z_dirs) {
+                        if yi.is_finite() {
+                            dx[r.clone()].axpby(*yi, zi, T::one());
+                        }
+                    }
+                    let trial = self.refine_residual(&mut e, Some(b), &mut dx, &[c], cols)[c];
+                    if trial.is_finite() && trial < norme[c] {
+                        x[r.clone()].copy_from_slice(&dx[r.clone()]);
+                        norme[c] = trial;
+                        target[c] = T::max(tol[c], self.rounding_floor(&x[r]) * four);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Strict full-residual certification gate for every column that
+        // converged via incremental residual updates (`e = b - K * x` from scratch).
+        let need_cert: Vec<usize> = (0..cols)
+            .filter(|&c| used_incremental[c] && norme[c].is_finite() && norme[c] <= target[c])
+            .collect();
+        if !need_cert.is_empty() {
+            let cert = self.refine_residual(&mut e, Some(b), x, &need_cert, cols);
+            let mut polish = Vec::new();
+            for &c in &need_cert {
+                norme[c] = cert[c];
+                target[c] = T::max(tol[c], self.rounding_floor(&x[column(c)]) * four);
+                if norme[c].is_finite() && norme[c] > target[c] {
+                    polish.push(c);
+                }
+            }
+            // Rare 1-ulp drift across many incremental updates: one fresh 1-limb
+            // correction from the exact residual `e = b - K*x`, then re-certify.
+            if !polish.is_empty() {
+                for &c in &polish {
+                    let r = column(c);
+                    if precond.solve_many(&mut dx[r.clone()], &e[r.clone()], 1) {
+                        dx[r.clone()].axpby(T::one(), &x[r], T::one());
+                    } else {
+                        norme[c] = T::infinity();
+                    }
+                }
+                let ok_polish: Vec<usize> = polish
+                    .into_iter()
+                    .filter(|&c| norme[c].is_finite())
+                    .collect();
+                if !ok_polish.is_empty() {
+                    let recert = self.refine_residual(&mut e, Some(b), &mut dx, &ok_polish, cols);
+                    for &c in &ok_polish {
+                        if recert[c].is_finite() && recert[c] < norme[c] {
+                            let r = column(c);
+                            x[r.clone()].copy_from_slice(&dx[r.clone()]);
+                            norme[c] = recert[c];
+                            target[c] = T::max(tol[c], self.rounding_floor(&x[r]) * four);
+                        }
+                    }
+                }
+            }
+        }
+
+        (self.work1, self.work2) = (e, dx);
+        let certified = (0..cols).all(|c| norme[c].is_finite() && norme[c] <= target[c]);
+        if certified {
+            Some(vec![true; cols])
+        } else {
+            None
+        }
     }
 
     fn refine_gmres(
@@ -279,19 +511,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 for &c in &act {
                     let a = arn[c].as_mut().unwrap();
                     let mut w: Vec<T> = e[column(c)].iter().map(|&v| -v).collect();
-                    // Modified Gram–Schmidt, applied twice for orthogonality.
-                    let j = a.v.len() - 1;
-                    let mut h = vec![T::zero(); j + 2];
-                    for _ in 0..2 {
-                        for (i, vi) in a.v.iter().enumerate() {
-                            let hij = w.dot(vi);
-                            h[i] += hij;
-                            w.axpby(-hij, vi, T::one());
-                        }
-                    }
-                    let hnext = w.norm();
-                    h[j + 1] = hnext;
-                    let estimate = a.hess.push_column(h);
+                    let (hnext, estimate) = arnoldi_mgs2_step(&mut w, &a.v, &mut a.hess);
                     // The 2-norm estimate bounds the infinity norm the
                     // stationary test uses.
                     if !estimate.is_finite()
@@ -509,6 +729,29 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
 /// an error of eps·Σ|K_ij x_j|, which for badly scaled bootstrap systems
 /// (|x| up to 1e80+) exceeds the residual itself and stalls refinement; the
 /// exact residual keeps the error at eps·|e_i|.
+/// Twice-applied Modified Gram–Schmidt orthogonalization of `w` against
+/// `v_basis`, appending the resulting Arnoldi column to `hess` and returning
+/// `(h_next, residual_estimate)`.
+fn arnoldi_mgs2_step<T: FloatT>(
+    w: &mut [T],
+    v_basis: &[Vec<T>],
+    hess: &mut Hessenberg<T>,
+) -> (T, T) {
+    let j = hess.len();
+    let mut h = vec![T::zero(); j + 2];
+    for _ in 0..2 {
+        for (i, vi) in v_basis.iter().enumerate() {
+            let hij = w.dot(vi);
+            h[i] += hij;
+            w.axpby(-hij, vi, T::one());
+        }
+    }
+    let hnext = w.norm();
+    h[j + 1] = hnext;
+    let estimate = hess.push_column(h);
+    (hnext, estimate)
+}
+
 pub(super) struct ExactRows {
     packed: usize,
     ptr: Vec<usize>,
@@ -600,6 +843,69 @@ impl ExactRows {
             match b_i {
                 Some(bi) => T::dot_fma(std::iter::once((bi, &one)).chain(terms)),
                 None => T::dot_fma(terms),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn row_dot_pair<T: FloatT>(
+        &self,
+        k: &CscMatrix<T>,
+        i: usize,
+        neg0: &[T],
+        neg1: &[T],
+        b0_i: Option<&T>,
+        b1_i: Option<&T>,
+    ) -> (T, T) {
+        let one = T::one();
+        let incoming = &self.entries[self.ptr[i]..self.ptr[i + 1]];
+        if i < self.packed {
+            let own_vals = &k.nzval[k.colptr[i]..k.colptr[i + 1]];
+            let upper =
+                (i + 1..self.packed).map(|j| (&k.nzval[k.colptr[j] + i], &neg0[j], &neg1[j]));
+            let own = own_vals
+                .iter()
+                .enumerate()
+                .map(|(j, a)| (a, &neg0[j], &neg1[j]));
+            if incoming.is_empty() {
+                let terms = own.chain(upper);
+                match (b0_i, b1_i) {
+                    (Some(b0), Some(b1)) => {
+                        T::dot_fma_pair(std::iter::once((&one, b0, b1)).chain(terms))
+                    }
+                    _ => T::dot_fma_pair(terms),
+                }
+            } else {
+                let tail = &k.nzval[k.colptr[self.packed]..];
+                let terms = own.chain(upper).chain(
+                    incoming
+                        .iter()
+                        .map(|&(p, j)| (&tail[p as usize], &neg0[j as usize], &neg1[j as usize])),
+                );
+                match (b0_i, b1_i) {
+                    (Some(b0), Some(b1)) => {
+                        T::dot_fma_pair(std::iter::once((&one, b0, b1)).chain(terms))
+                    }
+                    _ => T::dot_fma_pair(terms),
+                }
+            }
+        } else {
+            let tail = &k.nzval[k.colptr[self.packed]..];
+            let terms = (k.colptr[i]..k.colptr[i + 1])
+                .map(|p| {
+                    let r = k.rowval[p];
+                    (&k.nzval[p], &neg0[r], &neg1[r])
+                })
+                .chain(
+                    incoming
+                        .iter()
+                        .map(|&(p, j)| (&tail[p as usize], &neg0[j as usize], &neg1[j as usize])),
+                );
+            match (b0_i, b1_i) {
+                (Some(b0), Some(b1)) => {
+                    T::dot_fma_pair(std::iter::once((&one, b0, b1)).chain(terms))
+                }
+                _ => T::dot_fma_pair(terms),
             }
         }
     }
@@ -712,12 +1018,51 @@ impl ExactRows {
         let e_base = Base(e.as_mut_ptr());
         self.for_each_work_chunk(lo, hi, pool, |range| {
             let e_base = &e_base;
-            for i in range {
-                for &c in cols {
-                    let off = c * full;
-                    let val = self.row_dot(k, i, &neg[off..off + full], b.map(|b| &b[off + i]));
-                    // SAFETY: `off + i` is in bounds and owned by row `i`.
-                    unsafe { *e_base.0.add(off + i) = val };
+            if let [c0, c1] = *cols {
+                let (off0, off1) = (c0 * full, c1 * full);
+                let (neg0, neg1) = (&neg[off0..off0 + full], &neg[off1..off1 + full]);
+                for i in range {
+                    let (v0, v1) = self.row_dot_pair(
+                        k,
+                        i,
+                        neg0,
+                        neg1,
+                        b.map(|b| &b[off0 + i]),
+                        b.map(|b| &b[off1 + i]),
+                    );
+                    // SAFETY: `off0 + i` and `off1 + i` are in bounds and owned by row `i`.
+                    unsafe {
+                        *e_base.0.add(off0 + i) = v0;
+                        *e_base.0.add(off1 + i) = v1;
+                    }
+                }
+            } else {
+                for i in range {
+                    let mut idx = 0;
+                    while idx + 1 < cols.len() {
+                        let (c0, c1) = (cols[idx], cols[idx + 1]);
+                        let (off0, off1) = (c0 * full, c1 * full);
+                        let (v0, v1) = self.row_dot_pair(
+                            k,
+                            i,
+                            &neg[off0..off0 + full],
+                            &neg[off1..off1 + full],
+                            b.map(|b| &b[off0 + i]),
+                            b.map(|b| &b[off1 + i]),
+                        );
+                        unsafe {
+                            *e_base.0.add(off0 + i) = v0;
+                            *e_base.0.add(off1 + i) = v1;
+                        }
+                        idx += 2;
+                    }
+                    if idx < cols.len() {
+                        let c = cols[idx];
+                        let off = c * full;
+                        let val = self.row_dot(k, i, &neg[off..off + full], b.map(|b| &b[off + i]));
+                        // SAFETY: `off + i` is in bounds and owned by row `i`.
+                        unsafe { *e_base.0.add(off + i) = val };
+                    }
                 }
             }
         });

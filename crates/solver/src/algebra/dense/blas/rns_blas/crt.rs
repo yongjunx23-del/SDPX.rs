@@ -61,7 +61,60 @@ impl<'a> CrtAccumulator<'a> {
         }
         if self.selected.is_empty() && n == outputs {
             #[cfg(target_arch = "x86_64")]
-            if avx2_fma() {
+            if crate::algebra::has_avx512f() {
+                #[target_feature(enable = "avx512f")]
+                unsafe fn wide512(
+                    plan: &Plan,
+                    crt: &Crt,
+                    q0: usize,
+                    q1: usize,
+                    n: usize,
+                    prod: &mut [f64],
+                    frac: &mut [f64],
+                ) {
+                    use std::arch::x86_64::{
+                        _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, _mm512_fmadd_pd,
+                        _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_mul_pd, _mm512_roundscale_pd,
+                        _mm512_set1_pd, _mm512_storeu_pd,
+                    };
+                    let m = n.min(frac.len());
+                    let fp_base = frac.as_mut_ptr();
+                    for q in q0..q1 {
+                        let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                        let slice = &mut prod[(q - q0) * n..(q - q0 + 1) * n];
+                        let vp = _mm512_set1_pd(p);
+                        let vpinv = _mm512_set1_pd(pinv);
+                        let vu = _mm512_set1_pd(u);
+                        let mut pp = slice.as_mut_ptr();
+                        let mut fp = fp_base;
+                        let mut rem = m;
+                        while rem >= 8 {
+                            let x = unsafe { _mm512_loadu_pd(pp) };
+                            let v = _mm512_mul_pd(x, vu);
+                            let qv = _mm512_roundscale_pd::<
+                                { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                            >(_mm512_mul_pd(v, vpinv));
+                            let r = _mm512_fnmadd_pd(qv, vp, v);
+                            unsafe { _mm512_storeu_pd(pp, r) };
+                            let f = unsafe { _mm512_loadu_pd(fp) };
+                            let f = _mm512_fmadd_pd(r, vpinv, f);
+                            unsafe { _mm512_storeu_pd(fp, f) };
+                            pp = unsafe { pp.add(8) };
+                            fp = unsafe { fp.add(8) };
+                            rem -= 8;
+                        }
+                        for i in 0..rem {
+                            unsafe {
+                                let v = residue_product_with_fma::<true>(*pp.add(i), u, p, pinv);
+                                *pp.add(i) = v;
+                                *fp.add(i) = v.mul_add(pinv, *fp.add(i));
+                            }
+                        }
+                    }
+                }
+                // SAFETY: CPU supports AVX-512F.
+                unsafe { wide512(plan, &self.crt, q0, q1, n, prod, &mut self.frac) };
+            } else if avx2_fma() {
                 #[target_feature(enable = "avx2,fma")]
                 unsafe fn wide(
                     plan: &Plan,
@@ -114,7 +167,37 @@ impl<'a> CrtAccumulator<'a> {
                 }
             }
             #[cfg(target_arch = "x86_64")]
-            if avx2_fma() {
+            if crate::algebra::has_avx512f() {
+                #[target_feature(enable = "avx512f")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn wide512(
+                    plan: &Plan,
+                    crt: &Crt,
+                    q0: usize,
+                    q1: usize,
+                    n: usize,
+                    outputs: usize,
+                    selected: &[usize],
+                    prod: &mut [f64],
+                    frac: &mut [f64],
+                ) {
+                    scale_other_body::<true>(plan, crt, q0, q1, n, outputs, selected, prod, frac);
+                }
+                // SAFETY: CPU supports AVX-512F.
+                unsafe {
+                    wide512(
+                        plan,
+                        &self.crt,
+                        q0,
+                        q1,
+                        n,
+                        outputs,
+                        self.selected,
+                        prod,
+                        &mut self.frac,
+                    )
+                };
+            } else if avx2_fma() {
                 #[target_feature(enable = "avx2,fma")]
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn wide(
@@ -212,18 +295,22 @@ impl<'a> CrtAccumulator<'a> {
         let (crt, frac, selected) = (&self.crt, &self.frac, &self.selected);
         let range = |w: usize| {
             let mut mag = Vec::new();
+            let mut digits = vec![0.0f64; crt.chunks];
             for i in w * n / ways..(w + 1) * n / ways {
                 let o = if selected.is_empty() { i } else { selected[i] };
                 // SAFETY: output i owns y[i + l·n] for every l.
-                let y = |l: usize| unsafe { yptr.get().add(i + l * n) };
+                let y = |l: usize| unsafe { *yptr.get().add(i + l * n) };
                 let kk = fast_round_int(frac[i]);
                 if kk != 0.0 {
-                    for l in 0..crt.chunks {
-                        unsafe { *y(l) -= kk * crt.table[kp + l * rows] };
+                    for (l, d) in digits.iter_mut().enumerate() {
+                        *d = y(l) - kk * crt.table[kp + l * rows];
+                    }
+                } else {
+                    for (l, d) in digits.iter_mut().enumerate() {
+                        *d = y(l);
                     }
                 }
-                let digits = (0..crt.chunks).map(|l| unsafe { *y(l) });
-                match pack(digits, crt.width, crt.chunks, &mut mag) {
+                match pack_slice(&digits, crt.width, &mut mag) {
                     Some(negative) => emit(o, negative, &mag),
                     None => {
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -443,12 +530,12 @@ pub(super) fn stream_products<'a>(
 }
 
 /// Prime products own disjoint output slices and short pooled scratch.
-pub(super) fn prime_products(
+pub(super) fn prime_products<P: Send>(
     split: &Split<'_>,
     outputs: usize,
-    prod: &mut [f64],
+    prod: &mut [P],
     t: &mut Vec<f64>,
-    product: impl Fn(usize, &mut [f64], &mut Vec<f64>) + Sync + Send,
+    product: impl Fn(usize, &mut [P], &mut Vec<f64>) + Sync + Send,
 ) {
     if split_ways(split) == 1 {
         for (qi, prod) in prod.chunks_mut(outputs).enumerate() {
@@ -538,15 +625,19 @@ fn scaled_float<const N: usize>(negative: bool, mag: &[u64], scale: i64) -> F<N>
 }
 
 trait ProdElem: Copy {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    const IS_I32: bool;
     fn to_f64(self) -> f64;
 }
 impl ProdElem for f64 {
+    const IS_I32: bool = false;
     #[inline(always)]
     fn to_f64(self) -> f64 {
         self
     }
 }
 impl ProdElem for i32 {
+    const IS_I32: bool = true;
     #[inline(always)]
     fn to_f64(self) -> f64 {
         self as f64
@@ -602,6 +693,105 @@ fn fill_crt_tile<E: ProdElem>(
         }
     }
     #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn wide512<E: ProdElem>(
+            plan: &Plan,
+            crt: &Crt,
+            prod: &[E],
+            stride: usize,
+            read: &[usize],
+            t0: usize,
+            t: usize,
+            local: &mut [f64],
+            frac: &mut [f64],
+        ) {
+            use std::arch::x86_64::{
+                _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, __m256i, _mm256_loadu_si256,
+                _mm512_cvtepi32_pd, _mm512_fmadd_pd, _mm512_fnmadd_pd, _mm512_loadu_pd,
+                _mm512_mul_pd, _mm512_roundscale_pd, _mm512_set1_pd, _mm512_storeu_pd,
+            };
+            let kp = plan.count();
+            assert!(frac.len() >= t);
+            assert!(local.len() >= kp * t);
+            let fp_base = frac.as_mut_ptr();
+            for q in 0..kp {
+                let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                let vp = _mm512_set1_pd(p);
+                let vpinv = _mm512_set1_pd(pinv);
+                let vu = _mm512_set1_pd(u);
+                let row = &prod[q * stride..(q + 1) * stride];
+                let dst = &mut local[q * t..(q + 1) * t];
+                if read.is_empty() {
+                    let src = &row[t0..t0 + t];
+                    let mut sp = src.as_ptr();
+                    let mut dp = dst.as_mut_ptr();
+                    let mut fp = fp_base;
+                    let mut rem = t;
+                    while rem >= 8 {
+                        let x = if E::IS_I32 {
+                            _mm512_cvtepi32_pd(unsafe { _mm256_loadu_si256(sp as *const __m256i) })
+                        } else {
+                            unsafe { _mm512_loadu_pd(sp as *const f64) }
+                        };
+                        let v = _mm512_mul_pd(x, vu);
+                        let qv = _mm512_roundscale_pd::<
+                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                        >(_mm512_mul_pd(v, vpinv));
+                        let r = _mm512_fnmadd_pd(qv, vp, v);
+                        unsafe { _mm512_storeu_pd(dp, r) };
+                        let f = unsafe { _mm512_loadu_pd(fp) };
+                        let f = _mm512_fmadd_pd(r, vpinv, f);
+                        unsafe { _mm512_storeu_pd(fp, f) };
+                        sp = unsafe { sp.add(8) };
+                        dp = unsafe { dp.add(8) };
+                        fp = unsafe { fp.add(8) };
+                        rem -= 8;
+                    }
+                    for i in 0..rem {
+                        unsafe {
+                            let v = residue_product_with_fma::<true>((*sp.add(i)).to_f64(), u, p, pinv);
+                            *dp.add(i) = v;
+                            *fp.add(i) = v.mul_add(pinv, *fp.add(i));
+                        }
+                    }
+                } else {
+                    for (d, &r) in dst.iter_mut().zip(&read[t0..t0 + t]) {
+                        *d = row[r].to_f64();
+                    }
+                    let mut dp = dst.as_mut_ptr();
+                    let mut fp = fp_base;
+                    let mut rem = t;
+                    while rem >= 8 {
+                        let x = unsafe { _mm512_loadu_pd(dp) };
+                        let v = _mm512_mul_pd(x, vu);
+                        let qv = _mm512_roundscale_pd::<
+                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                        >(_mm512_mul_pd(v, vpinv));
+                        let r = _mm512_fnmadd_pd(qv, vp, v);
+                        unsafe { _mm512_storeu_pd(dp, r) };
+                        let f = unsafe { _mm512_loadu_pd(fp) };
+                        let f = _mm512_fmadd_pd(r, vpinv, f);
+                        unsafe { _mm512_storeu_pd(fp, f) };
+                        dp = unsafe { dp.add(8) };
+                        fp = unsafe { fp.add(8) };
+                        rem -= 8;
+                    }
+                    for i in 0..rem {
+                        unsafe {
+                            let v = residue_product_with_fma::<true>(*dp.add(i), u, p, pinv);
+                            *dp.add(i) = v;
+                            *fp.add(i) = v.mul_add(pinv, *fp.add(i));
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX-512F.
+        return unsafe { wide512(plan, crt, prod, stride, read, t0, t, local, frac) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         #[allow(clippy::too_many_arguments)]
@@ -641,7 +831,7 @@ fn fill_crt_tile_packed<E: ProdElem>(
 ) {
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn body<E: ProdElem, const FMA: bool>(
+    fn body<E: ProdElem, const FMA: bool, const NR: usize>(
         plan: &Plan,
         crt: &Crt,
         prod: &[E],
@@ -652,7 +842,6 @@ fn fill_crt_tile_packed<E: ProdElem>(
         local: &mut [f64],
         frac: &mut [f64],
     ) {
-        const NR: usize = microgemm::CRT_NR;
         let kp = plan.count();
         let rows = kp + 1;
         let panel_stride = rows * NR;
@@ -772,6 +961,163 @@ fn fill_crt_tile_packed<E: ProdElem>(
         }
     }
     #[cfg(target_arch = "x86_64")]
+    if crate::algebra::has_avx512f() {
+        #[target_feature(enable = "avx512f")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn wide512<E: ProdElem>(
+            plan: &Plan,
+            crt: &Crt,
+            prod: &[E],
+            stride: usize,
+            read: &[usize],
+            t0: usize,
+            t: usize,
+            local: &mut [f64],
+            frac: &mut [f64],
+        ) {
+            use std::arch::x86_64::{
+                _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, __m256i, _mm256_loadu_si256,
+                _mm512_cvtepi32_pd, _mm512_fmadd_pd, _mm512_fnmadd_pd, _mm512_loadu_pd,
+                _mm512_mul_pd, _mm512_roundscale_pd, _mm512_set1_pd, _mm512_set_pd,
+                _mm512_storeu_pd, _mm512_xor_pd,
+            };
+            const NR: usize = 8;
+            let kp = plan.count();
+            let rows = kp + 1;
+            let panel_stride = rows * NR;
+            let n_panels = t.div_ceil(NR);
+            assert!(frac.len() >= t);
+            assert!(local.len() >= n_panels * panel_stride);
+            let local_ptr = local.as_mut_ptr();
+            let frac_ptr = frac.as_mut_ptr();
+
+            if read.is_empty() {
+                for q in 0..kp {
+                    let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                    let vp = _mm512_set1_pd(p);
+                    let vpinv = _mm512_set1_pd(pinv);
+                    let vu = _mm512_set1_pd(u);
+                    let row = &prod[q * stride + t0..q * stride + t0 + t];
+                    let row_ptr = row.as_ptr();
+                    let mut jr = 0usize;
+                    let mut off = q * NR;
+                    while jr + NR <= t {
+                        let x = if E::IS_I32 {
+                            _mm512_cvtepi32_pd(unsafe {
+                                _mm256_loadu_si256(row_ptr.add(jr) as *const __m256i)
+                            })
+                        } else {
+                            unsafe { _mm512_loadu_pd(row_ptr.add(jr) as *const f64) }
+                        };
+                        let v = _mm512_mul_pd(x, vu);
+                        let qv = _mm512_roundscale_pd::<
+                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                        >(_mm512_mul_pd(v, vpinv));
+                        let r = _mm512_fnmadd_pd(qv, vp, v);
+                        unsafe { _mm512_storeu_pd(local_ptr.add(off), r) };
+                        let f = unsafe { _mm512_loadu_pd(frac_ptr.add(jr)) };
+                        let f = _mm512_fmadd_pd(r, vpinv, f);
+                        unsafe { _mm512_storeu_pd(frac_ptr.add(jr), f) };
+                        jr += NR;
+                        off += panel_stride;
+                    }
+                    let rn = t - jr;
+                    if rn > 0 {
+                        let dst = &mut local[off..off + NR];
+                        let fslice = &mut frac[jr..jr + rn];
+                        for j in 0..rn {
+                            let v =
+                                residue_product_with_fma::<true>(row[jr + j].to_f64(), u, p, pinv);
+                            dst[j] = v;
+                            fslice[j] = v.mul_add(pinv, fslice[j]);
+                        }
+                        for d in &mut dst[rn..NR] {
+                            *d = 0.0;
+                        }
+                    }
+                }
+            } else {
+                let rslice = &read[t0..t0 + t];
+                for q in 0..kp {
+                    let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                    let vp = _mm512_set1_pd(p);
+                    let vpinv = _mm512_set1_pd(pinv);
+                    let vu = _mm512_set1_pd(u);
+                    let row = &prod[q * stride..(q + 1) * stride];
+                    let mut jr = 0usize;
+                    let mut off = q * NR;
+                    while jr + NR <= t {
+                        let x = _mm512_set_pd(
+                            row[rslice[jr + 7]].to_f64(),
+                            row[rslice[jr + 6]].to_f64(),
+                            row[rslice[jr + 5]].to_f64(),
+                            row[rslice[jr + 4]].to_f64(),
+                            row[rslice[jr + 3]].to_f64(),
+                            row[rslice[jr + 2]].to_f64(),
+                            row[rslice[jr + 1]].to_f64(),
+                            row[rslice[jr]].to_f64(),
+                        );
+                        let v = _mm512_mul_pd(x, vu);
+                        let qv = _mm512_roundscale_pd::<
+                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                        >(_mm512_mul_pd(v, vpinv));
+                        let r = _mm512_fnmadd_pd(qv, vp, v);
+                        unsafe { _mm512_storeu_pd(local_ptr.add(off), r) };
+                        let f = unsafe { _mm512_loadu_pd(frac_ptr.add(jr)) };
+                        let f = _mm512_fmadd_pd(r, vpinv, f);
+                        unsafe { _mm512_storeu_pd(frac_ptr.add(jr), f) };
+                        jr += NR;
+                        off += panel_stride;
+                    }
+                    let rn = t - jr;
+                    if rn > 0 {
+                        let dst = &mut local[off..off + NR];
+                        let fslice = &mut frac[jr..jr + rn];
+                        for j in 0..rn {
+                            let v = residue_product_with_fma::<true>(
+                                row[rslice[jr + j]].to_f64(),
+                                u,
+                                p,
+                                pinv,
+                            );
+                            dst[j] = v;
+                            fslice[j] = v.mul_add(pinv, fslice[j]);
+                        }
+                        for d in &mut dst[rn..NR] {
+                            *d = 0.0;
+                        }
+                    }
+                }
+            }
+
+            let vneg = _mm512_set1_pd(-0.0);
+            let mut jr = 0usize;
+            let mut off = kp * NR;
+            while jr + NR <= t {
+                let f = unsafe { _mm512_loadu_pd(frac_ptr.add(jr)) };
+                let rounded =
+                    _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(f);
+                let neg = _mm512_xor_pd(rounded, vneg);
+                unsafe { _mm512_storeu_pd(local_ptr.add(off), neg) };
+                jr += NR;
+                off += panel_stride;
+            }
+            let rn = t - jr;
+            if rn > 0 {
+                let dst = &mut local[off..off + NR];
+                let fslice = &frac[jr..jr + rn];
+                for j in 0..rn {
+                    dst[j] = -fslice[j].round_ties_even();
+                }
+                for d in &mut dst[rn..NR] {
+                    *d = 0.0;
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX-512F.
+        return unsafe { wide512(plan, crt, prod, stride, read, t0, t, local, frac) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         #[allow(clippy::too_many_arguments)]
@@ -786,12 +1132,12 @@ fn fill_crt_tile_packed<E: ProdElem>(
             local: &mut [f64],
             frac: &mut [f64],
         ) {
-            body::<E, true>(plan, crt, prod, stride, read, t0, t, local, frac);
+            body::<E, true, 4>(plan, crt, prod, stride, read, t0, t, local, frac);
         }
         // SAFETY: CPU supports AVX2 and FMA.
         return unsafe { wide(plan, crt, prod, stride, read, t0, t, local, frac) };
     }
-    body::<E, NATIVE_FMA>(plan, crt, prod, stride, read, t0, t, local, frac);
+    body::<E, NATIVE_FMA, 4>(plan, crt, prod, stride, read, t0, t, local, frac);
 }
 
 /// Evaluate `y = table_t * local^T` for one CRT output tile (`t <= CRT_TILE`),
@@ -840,7 +1186,8 @@ pub(super) fn crt_tiled_raw(
 ) -> bool {
     let crt = crt_constants(plan);
     let (rows, chunks) = (plan.count() + 1, crt.chunks);
-    let mut local = take_scratch(CRT_TILE.div_ceil(microgemm::CRT_NR) * microgemm::CRT_NR * rows);
+    let nr = microgemm::crt_nr();
+    let mut local = take_scratch(CRT_TILE.div_ceil(nr) * nr * rows);
     let mut y = take_scratch(CRT_TILE * chunks);
     let mut frac = take_scratch(CRT_TILE);
     let mut mag = Vec::new();
@@ -849,8 +1196,7 @@ pub(super) fn crt_tiled_raw(
         let t = (outputs.end - t0).min(CRT_TILE);
         eval_crt_tile(plan, &crt, prod, stride, read, t0, t, &mut local, &mut frac, &mut y);
         for i in 0..t {
-            let digits = y[i * chunks..(i + 1) * chunks].iter().copied();
-            match pack(digits, crt.width, chunks, &mut mag) {
+            match pack_slice(&y[i * chunks..(i + 1) * chunks], crt.width, &mut mag) {
                 Some(negative) => emit(t0 + i, negative, &mag),
                 None => {
                     ok = false;
@@ -1014,57 +1360,163 @@ pub(super) fn rem_word(x: &[u64], d: u64) -> u64 {
     rem as u64
 }
 
+#[inline(always)]
+unsafe fn pack_step(
+    v: i64,
+    width: u32,
+    mask: i64,
+    ptr: *mut u64,
+    written: &mut usize,
+    carry: &mut i64,
+    acc: &mut u64,
+    filled: &mut u32,
+) {
+    // |v| < 2^53 and |carry| < 2^(53-width+1): i64 never overflows.
+    let t = v + *carry;
+    *carry = t >> width;
+    let d = (t & mask) as u64;
+    let f = *filled;
+    let cur = *acc | (d << f);
+    let next = f + width;
+    if next >= 64 {
+        // SAFETY: at most `nbits / 64` full limbs are emitted, strictly below `out_len`.
+        unsafe { *ptr.add(*written) = cur };
+        *written += 1;
+        // Since `width < 64` and `f + width >= 64`, `f >= 1`, so `64 - f` is in `1..=63`.
+        *acc = d >> (64 - f);
+        *filled = next - 64;
+    } else {
+        *acc = cur;
+        *filled = next;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,bmi2")]
+unsafe fn pack_loop_avx512dq_bmi2(digits: &[f64], width: u32, ptr: *mut u64) -> (usize, u64, i64) {
+    use std::arch::x86_64::{_mm512_cvttpd_epi64, _mm512_loadu_pd, _mm512_storeu_si512};
+    let chunks = digits.len();
+    let mask = (1i64 << width) - 1;
+    let mut written = 0usize;
+    let mut carry = 0i64;
+    let mut acc = 0u64;
+    let mut filled = 0u32;
+    let mut k = 0usize;
+    while k + 8 <= chunks {
+        let mut vals = [0i64; 8];
+        // SAFETY: `k + 8 <= chunks`; CRT digit sums are finite exact integers bounded by |y| < 2^53.
+        unsafe {
+            let vd = _mm512_loadu_pd(digits.as_ptr().add(k));
+            let vi = _mm512_cvttpd_epi64(vd);
+            _mm512_storeu_si512(vals.as_mut_ptr().cast(), vi);
+            for &v in &vals {
+                pack_step(v, width, mask, ptr, &mut written, &mut carry, &mut acc, &mut filled);
+            }
+        }
+        k += 8;
+    }
+    while k < chunks {
+        // SAFETY: `k < chunks`; CRT digit sums are finite exact integers bounded by |y| < 2^53.
+        unsafe {
+            let v = digits.get_unchecked(k).to_int_unchecked::<i64>();
+            pack_step(v, width, mask, ptr, &mut written, &mut carry, &mut acc, &mut filled);
+        }
+        k += 1;
+    }
+    (written, acc, carry)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn pack_loop_bmi2(digits: &[f64], width: u32, ptr: *mut u64) -> (usize, u64, i64) {
+    let mask = (1i64 << width) - 1;
+    let mut written = 0usize;
+    let mut carry = 0i64;
+    let mut acc = 0u64;
+    let mut filled = 0u32;
+    for &y in digits {
+        debug_assert!(y.is_finite() && y.abs() < 9007199254740992.0);
+        // SAFETY: CRT digit sums are finite exact integers bounded by |y| < 2^53.
+        unsafe {
+            let v = y.to_int_unchecked::<i64>();
+            pack_step(v, width, mask, ptr, &mut written, &mut carry, &mut acc, &mut filled);
+        }
+    }
+    (written, acc, carry)
+}
+
+#[inline(always)]
+unsafe fn pack_loop_scalar(digits: &[f64], width: u32, ptr: *mut u64) -> (usize, u64, i64) {
+    let mask = (1i64 << width) - 1;
+    let mut written = 0usize;
+    let mut carry = 0i64;
+    let mut acc = 0u64;
+    let mut filled = 0u32;
+    for &y in digits {
+        debug_assert!(y.is_finite() && y.abs() < 9007199254740992.0);
+        // SAFETY: CRT digit sums are finite exact integers bounded by |y| < 2^53.
+        unsafe {
+            let v = y.to_int_unchecked::<i64>();
+            pack_step(v, width, mask, ptr, &mut written, &mut carry, &mut acc, &mut filled);
+        }
+    }
+    (written, acc, carry)
+}
+
 /// Pack signed base-`2^width` digit sums into a sign and magnitude limbs.
 /// Returns `None` if the value does not fit the digit range (never for a
 /// correctly sized plan).
-pub(super) fn pack(
-    digits: impl Iterator<Item = f64>,
-    width: u32,
-    chunks: usize,
-    mag: &mut Vec<u64>,
-) -> Option<bool> {
+pub(super) fn pack_slice(digits: &[f64], width: u32, mag: &mut Vec<u64>) -> Option<bool> {
+    debug_assert!(width > 0 && width < 64);
+    let chunks = digits.len();
     let nbits = width as usize * chunks;
+    let out_len = nbits.div_ceil(64) + 1;
     mag.clear();
-    // |y| < 2^53 and |carry| < 2^(53-width+1): i64 never overflows.
-    let mut carry = 0i64;
-    let mask = (1i64 << width) - 1;
-    // Digit `l` fills bits `[l·width, (l+1)·width)`; whole limbs leave `bits`.
-    let (mut bits, mut filled) = (0u128, 0);
-    for y in digits {
-        let t = y as i64 + carry;
-        carry = t >> width;
-        bits |= ((t & mask) as u128) << filled;
-        filled += width;
-        if filled >= 64 {
-            mag.push(bits as u64);
-            bits >>= 64;
-            filled -= 64;
+    mag.reserve(out_len);
+    let ptr = mag.as_mut_ptr();
+    #[cfg(target_arch = "x86_64")]
+    let (mut written, acc, carry) = if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && std::is_x86_feature_detected!("bmi2")
+    {
+        // SAFETY: CPU supports AVX-512F, AVX-512DQ, and BMI2; `mag` has capacity >= `out_len`.
+        unsafe { pack_loop_avx512dq_bmi2(digits, width, ptr) }
+    } else if std::is_x86_feature_detected!("bmi2") {
+        // SAFETY: CPU supports BMI2; `mag` has capacity >= `out_len`.
+        unsafe { pack_loop_bmi2(digits, width, ptr) }
+    } else {
+        // SAFETY: `mag` has capacity >= `out_len`.
+        unsafe { pack_loop_scalar(digits, width, ptr) }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut written, acc, carry) = unsafe { pack_loop_scalar(digits, width, ptr) };
+    // SAFETY: `written <= nbits / 64 < out_len`, and `mag` has capacity >= `out_len`.
+    unsafe {
+        *ptr.add(written) = acc;
+        written += 1;
+        while written < out_len {
+            *ptr.add(written) = 0;
+            written += 1;
         }
+        mag.set_len(out_len);
     }
-    mag.push(bits as u64);
-    mag.resize(nbits.div_ceil(64) + 1, 0);
     match carry {
         0 => {}
         -1 => {
             // Two's complement over `nbits` bits gives |X| = 2^nbits - D.
-            let mut borrow_one = true;
-            for limb in mag.iter_mut() {
-                *limb = !*limb;
-                if borrow_one {
-                    let (v, o) = limb.overflowing_add(1);
-                    *limb = v;
-                    borrow_one = o;
-                }
-            }
-            let used = nbits % 64;
             let top = nbits / 64;
+            let used = nbits % 64;
+            let mut c = 1u64;
+            for limb in &mut mag[..=top] {
+                let (v, o) = (!*limb).overflowing_add(c);
+                *limb = v;
+                c = u64::from(o);
+            }
             if used != 0 {
                 mag[top] &= (1u64 << used) - 1;
+                mag.truncate(top + 1);
             } else {
-                mag[top] = 0;
-            }
-            for limb in mag.iter_mut().skip(top + 1) {
-                *limb = 0;
+                mag.truncate(top);
             }
         }
         _ => return None,
