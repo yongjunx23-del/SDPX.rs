@@ -82,7 +82,7 @@ where
             && !matches!(self.a_panel, Some(Some(_)))
             && (pool.as_ref().is_some_and(|p| p.current_num_threads() > 1)
                 || crate::mpi::World::get().is_some()
-                || T::precision_bits() > 64)
+                || T::IS_MPFR)
             && sparse_parallel::worthwhile(&data.A)
         {
             self.sparse_parallel = Some(sparse_parallel::SparseParallel::new(&data.A));
@@ -364,7 +364,7 @@ mod tests {
         );
         let mut local = DefaultResiduals::new(n, m);
         local.prepare_sparse(&data, Some(Arc::clone(&pool)));
-        if T::precision_bits() <= 53 {
+        if !T::IS_MPFR {
             // Binary64 dense columns use the panel at every thread count.
             assert!(matches!(local.a_panel, Some(Some(_))));
             assert!(local.sparse_parallel.is_none());

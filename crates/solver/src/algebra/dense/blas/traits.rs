@@ -95,7 +95,7 @@ pub trait XpotrfScalar: Sized {
         // Recursive Level-3 halving for large wide-precision multi-RHS solves:
         // moves >75% of flops into RNS-BLAS `xgemm` with fixed block boundaries.
         const TRSM_BASE: usize = 128;
-        if Self::precision_bits() > 64 && n > TRSM_BASE && rhs >= 16 {
+        if Self::IS_MPFR && n > TRSM_BASE && rhs >= 16 {
             fn solve_rec<T: crate::algebra::FloatT>(
                 n: usize, rhs: usize, a: &[T], lda: usize, b: &mut [T], ldb: usize, transpose: bool,
             ) {
@@ -329,6 +329,11 @@ pub trait XgemmScalar: Sized {
     // Whether the exact residue-BLAS kernel applies to this shape at four
     // limbs and above (the gate of the quadratic forms).
     fn residue_blas_applies(_m: usize, _n: usize, _k: usize) -> bool { false }
+    // Whether residue kernels amortize their encoding for an exact `d × d`
+    // Gram of `k` terms per entry (`exact_gram_upper`, the rows SYRK and the
+    // blocked upper products); contiguous exact dots below it. A `cached`
+    // constant operand re-encodes only its weights.
+    fn residue_gram_applies(_d: usize, _k: usize, _cached: bool) -> bool { false }
     // Whether `xgemm_upper_exact` (and the matching `xgemm` path) uses the
     // exact residue-BLAS kernel for this shape.
     fn residue_product_applies(_m: usize, _n: usize, _k: usize) -> bool { false }

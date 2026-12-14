@@ -316,7 +316,7 @@ where
         let packed_residual = ldlsolver.linear_solver_info().name == "dense_block"
             && KKT.colptr[n] <= i32::MAX as usize
             && KKT.colptr[n] == triangular_number(n);
-        let residual_runs = if T::precision_bits() <= 64 {
+        let residual_runs = if !T::IS_MPFR {
             crate::algebra::SymvRuns::new(&KKT)
         } else {
             Default::default()
@@ -382,7 +382,7 @@ where
         // Wide types refine through exact rows, which `residual_full` also
         // prefers, so a residual plan would never be read (Hubbard all3 at
         // 128 bits: 2.2 GB). Built here instead of on the first refinement.
-        if T::precision_bits() > 64 && self.exact_rows.is_none() {
+        if T::IS_MPFR && self.exact_rows.is_none() {
             self.exact_rows = Some(ExactRows::new(&self.KKT, self.packed_primal));
         }
         self.set_residual_pool(pool.clone());
@@ -667,10 +667,9 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 }
             }
             let timer = crate::receipt::start();
-            struct Base<T>(*mut T);
             // SAFETY: every (cone, column, row) position in `o.pos` is a
             // distinct in-bounds entry of `self.KKT.nzval`.
-            unsafe impl<T: Send> Sync for Base<T> {}
+            use crate::algebra::Base;
             let nz_len = self.KKT.nzval.len();
             let base = Base(self.KKT.nzval.as_mut_ptr());
             let scatter_col = |o: &OreRows<T>, c: usize| {
@@ -818,7 +817,7 @@ where
             let dim = KKT.n;
             let dense_entries = (dim as u128) * (dim as u128);
             if !self.packed_residual
-                && T::precision_bits() <= 53
+                && !T::IS_MPFR
                 && dim >= 512
                 && dense_entries * std::mem::size_of::<T>() as u128 <= (512u128 << 20)
                 && (KKT.nzval.len() as u128) * 5 >= dense_entries
@@ -988,9 +987,8 @@ fn scatter_distinct<T: FloatT>(
     pool: &rayon::ThreadPool,
 ) {
     use rayon::prelude::*;
-    struct Base<T>(*mut T);
     // SAFETY: the positions are distinct, so chunks write disjoint entries.
-    unsafe impl<T: Send> Sync for Base<T> {}
+    use crate::algebra::Base;
     debug_assert!(index.iter().all(|&p| p < nzval.len()));
     let base = Base(nzval.as_mut_ptr());
     pool.install(|| {
@@ -1316,7 +1314,7 @@ mod parallel_residual_tests {
                     storage = Some(address);
                 }
             } else {
-                assert!(T::precision_bits() > 64 || workers == 1);
+                assert!(T::IS_MPFR || workers == 1);
             }
             assert_eq!(solver.work1, expected);
             assert_eq!(solver.work1.norm_inf(), en);

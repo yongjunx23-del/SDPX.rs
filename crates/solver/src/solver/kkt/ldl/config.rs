@@ -158,10 +158,17 @@ impl<const N: usize> LDLConfiguration for MpFloat<N> {
             }
         }
         // No arrow structure: promote to one pooled dense leaf when serial
-        // QDLDL would cost more, otherwise fall back to QDLDL.
+        // QDLDL would cost more, then to an elimination-tree arrow (its trunk
+        // as border), otherwise fall back to QDLDL.
         let mut amd = Some(ordering);
         if let Some(solver) =
             super::arrow::ArrowLDLSolver::try_dense(matrix, signs, settings, &mut amd)
+        {
+            return Box::new(solver);
+        }
+        if let Some(solver) = amd
+            .as_ref()
+            .and_then(|o| super::arrow::ArrowLDLSolver::try_etree(matrix, signs, settings, o))
         {
             return Box::new(solver);
         }

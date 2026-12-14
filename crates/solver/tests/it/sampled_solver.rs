@@ -26,7 +26,7 @@ fn compare<T: FloatT>() {
     settings.verbose = false;
     settings.direct_solve_method = "qdldl".into();
     settings.kkt_form = "condensed".into();
-    let tol = number::<T>(if T::precision_bits() > 53 {
+    let tol = number::<T>(if T::IS_MPFR {
         1e-28
     } else {
         1e-9
@@ -177,7 +177,7 @@ fn sampled_presolve<T: FloatT>() {
     settings.verbose = false;
     settings.kkt_form = "condensed".into();
     settings.direct_solve_method = "qdldl".into();
-    let tol = number::<T>(if T::precision_bits() > 53 {
+    let tol = number::<T>(if T::IS_MPFR {
         1e-28
     } else {
         1e-8

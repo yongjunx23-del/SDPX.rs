@@ -14,7 +14,7 @@ fn coefficient_product_inner<T: FloatT, const HW_FMA: bool>(
     plan: &[(u32, u32, u32)],
     values: &[T],
 ) {
-    let inv_sqrt2 = if T::precision_bits() <= 53
+    let inv_sqrt2 = if !T::IS_MPFR
         || plan.iter().any(|&(_, _, eidx)| {
             let e = &column.entries[eidx as usize];
             e.i != e.j
@@ -150,6 +150,13 @@ fn apply_blocks<T: FloatT>(
     }
 }
 
+/// Orthant rows of [`apply_block`]: `W²x`, or `W⁻²x` when `inverse`.
+fn orthant_rows<T: FloatT>(y: &mut [T], x: &[T], w: &[T], inverse: bool) {
+    for ((y, &x), &w) in y.iter_mut().zip(x).zip(w) {
+        *y = if inverse { (x / w) / w } else { w * (w * x) };
+    }
+}
+
 /// One block of [`apply_blocks`]; `y` (the block's rows) must start zeroed.
 pub(super) fn apply_block<T: FloatT>(
     block: &mut Block<T>,
@@ -175,11 +182,7 @@ pub(super) fn apply_block<T: FloatT>(
                 // using its wall time would oscillate the next allocation.
                 block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;
             }
-            Scaling::Orthant { w, .. } => {
-                for ((y, &x), &w) in y.iter_mut().zip(x).zip(w.iter()) {
-                    *y = if inverse { (x / w) / w } else { w * (w * x) };
-                }
-            }
+            Scaling::Orthant { w, .. } => orthant_rows(y, x, w, inverse),
             Scaling::Zero => {}
             Scaling::SocElim { w, eta, .. } => apply_soc(w, *eta, y, x, inverse),
             Scaling::Psd2Elim { r, rinv, .. } => apply_psd2(r, rinv, y, x, inverse),
@@ -671,6 +674,25 @@ pub(super) fn scaling_jobs<'a, T: FloatT>(
         rest = tail;
         at = block.rows.end;
         let xs = &x[block.rows.start - offset..block.rows.end - offset];
+        // A long orthant splits into row pieces (`row_chunk`), queued apart.
+        let pieces = match &block.scaling {
+            Scaling::Orthant { .. } => crate::algebra::row_chunk::<T>(rows.len()),
+            _ => None,
+        };
+        if let Some(chunk) = pieces {
+            flush(&mut group, &mut jobs);
+            let block: &'a Block<T> = block;
+            let Scaling::Orthant { w, .. } = &block.scaling else {
+                unreachable!()
+            };
+            let inverse = !matches!(action, ScalingAction::Apply(false));
+            for ((y, x), w) in rows.chunks_mut(chunk).zip(xs.chunks(chunk)).zip(w.chunks(chunk)) {
+                let len = y.len();
+                let job = move || orthant_rows(y, x, w, inverse);
+                jobs.push((0.0, len, Box::new(job) as Box<dyn FnOnce() + Send + 'a>));
+            }
+            continue;
+        }
         let alone = matches!(
             block.scaling,
             Scaling::Psd(_) | Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_)

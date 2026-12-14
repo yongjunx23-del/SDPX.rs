@@ -104,7 +104,7 @@ const LEAF_SPLIT_MIN: usize = 4 * LEAF_BLOCK;
 /// times the order: 16 for sweeps, 8 for factor panels. theta1's single
 /// 104-row leaf swept 6x and factored 2x slower split at 8 threads.
 fn f64_scaled<T: FloatT>(order: usize, scale: usize) -> usize {
-    if T::precision_bits() <= 64 {
+    if !T::IS_MPFR {
         order * scale
     } else {
         order
@@ -365,7 +365,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // QDLDL ran one thread). The returned estimate, which orients the
         // arrow, keeps the full form.
         let mut coupled_work = 0u128;
-        if T::precision_bits() > 64
+        if T::IS_MPFR
             && leaves_ok
             && (t as u128).pow(3) <= 24 * leaf_work.max(1)
             && (!work_ok || !storage_ok)
@@ -484,6 +484,53 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         Some(solver)
     }
 
+    /// The trunk of the elimination tree in QDLDL's ordering `amd` as border
+    /// and the subtrees beneath it as leaves. Serial QDLDL replays every leaf
+    /// update of a trunk row, so a short trunk over many small subtrees keeps
+    /// it on one thread: a condensed SOC/orthant Schur with a few dense
+    /// coefficient columns (fixed-a exchange at 128 bits: 22 trunk columns over
+    /// 7682 singleton leaves). Admitted when the dense work estimate spread
+    /// over the workers is at most half the sparse factor's; a failed factor
+    /// falls back to QDLDL in the same ordering.
+    pub fn try_etree(
+        k: &CscMatrix<T>,
+        signs: &[i8],
+        settings: &CoreSettings<T>,
+        amd: &super::AmdOrdering,
+    ) -> Option<Self> {
+        let (perm, iperm, info) = amd;
+        let workers = crate::solver::core::worker_budget(settings.max_threads as usize);
+        if workers < 2 {
+            return None;
+        }
+        let (p, _) = crate::qdldl::permute_symmetric(k, iperm);
+        let in_trunk = crate::qdldl::etree_trunk(&crate::qdldl::etree(k.n, &p.colptr, &p.rowval));
+        if !in_trunk.contains(&true) {
+            return None;
+        }
+        let mut pseudo = signs.to_vec();
+        for (j, _) in in_trunk.iter().enumerate().filter(|(_, &t)| t) {
+            pseudo[perm[j]] = -1;
+        }
+        let (groups, trunk, work) = Self::plan(k, &pseudo, info.lnz)?;
+        let sparse = (info.n_div + info.n_mult_subs_ldl) as f64;
+        let admitted = 2. * work as f64 <= sparse * workers as f64;
+        if crate::receipt::profile_requested() {
+            eprintln!(
+                "ETREE_ARROW n={} trunk={} leaves={} work={work} sparse_flops={sparse:.3e} workers={workers} admitted={admitted}",
+                k.n,
+                trunk.len(),
+                groups.len()
+            );
+        }
+        if !admitted {
+            return None;
+        }
+        let mut solver = Self::from_groups(k, signs, settings, groups, trunk, false);
+        solver.fallback_perm = Some(perm.clone());
+        Some(solver)
+    }
+
     fn from_groups(
         k: &CscMatrix<T>,
         signs: &[i8],
@@ -591,7 +638,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 classes[class].leaves.push(l);
             }
         }
-        let cone_panels = (local_cones && T::precision_bits() <= 64)
+        let cone_panels = (local_cones && !T::IS_MPFR)
             .then(|| local_cones::ConePanels::new(&classes, &leaves));
         let mut solver = Self {
             colptr: k.colptr.clone(),
@@ -705,6 +752,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             leaves,
             rest,
         })
+    }
+
+    /// Generic MPFR arrows whose owned leaves are all scalar: each coupling
+    /// sum is one exact dot over the leaves (one rounding per border entry
+    /// instead of one per leaf).
+    fn scalar_leaves(&self, owned: std::ops::Range<usize>) -> bool {
+        T::IS_MPFR && !self.local_cones && self.leaves[owned].iter().all(|l| l.ids.len() == 1)
     }
 
     fn reg(&self) -> Option<(T, T)> {
@@ -1048,7 +1102,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // products from `REC_FACTOR_MIN` (BFSS L13 t5: 13156 border columns).
         let signs = &self.border_signs;
         let factor = |tf: &mut DenseLeaf<T>, count: &mut usize, split: bool| {
-            if T::precision_bits() > 64 {
+            if T::IS_MPFR {
                 tf.factor_loaded(None, signs, reg, count, split)
             } else {
                 tf.factor_signed_loaded(signs, reg, count, split)
@@ -1131,12 +1185,20 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // Local constraint coupling uses one exact MPFR accumulation per output,
         // avoiding thousands of rounded two-term dots. Each output retains
         // the same leaf order at every thread count.
+        let scalar = self.scalar_leaves(owned.clone());
         let leaves = &self.leaves;
         let partial = self.ranks.as_ref().is_some_and(|r| !r.is_root());
         let couple = |(j, v): (usize, &mut T)| {
             *v = if partial { T::zero() } else { b[self.trunk[j]] };
             if self.local_cones {
                 *v -= T::dot_fma(class_terms(&self.classes, leaves, j, |leaf, i| &leaf.v[i]));
+            } else if scalar {
+                *v -= T::dot_fma(
+                    leaves[owned.clone()]
+                        .iter()
+                        .filter(|l| l.couples[j])
+                        .map(|l| (&l.y[l.column(j)], &l.v[0])),
+                );
             } else {
                 for leaf in leaves[owned.clone()].iter().filter(|l| l.couples[j]) {
                     let (g, p) = (leaf.ids.len(), leaf.column(j));
@@ -1444,6 +1506,7 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         crate::receipt::finish("many.first", prof);
         let prof = crate::receipt::start();
         // Use the same coupling accumulation as the single-RHS solve.
+        let scalar = self.scalar_leaves(owned.clone());
         let tx = &mut self.batch_tx;
         let (leaves, trunk) = (&self.leaves, &self.trunk);
         let rhs: &[T] = b;
@@ -1461,6 +1524,15 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                     *v -= T::dot_fma(class_terms(&self.classes, leaves, j, |leaf, i| {
                         &leaf.batch_v[i * cols + c]
                     }));
+                }
+            } else if scalar {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v -= T::dot_fma(
+                        leaves[owned.clone()]
+                            .iter()
+                            .filter(|l| l.couples[j])
+                            .map(|l| (&l.y[l.column(j)], &l.batch_v[c])),
+                    );
                 }
             } else {
                 for leaf in leaves[owned.clone()].iter().filter(|l| l.couples[j]) {

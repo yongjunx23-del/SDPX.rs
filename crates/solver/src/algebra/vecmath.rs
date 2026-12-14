@@ -122,7 +122,7 @@ fn f64_norm_inf(v: &[f64]) -> f64 {
 }
 
 fn vector_pool<T: FloatT>(len: usize) -> Option<Arc<rayon::ThreadPool>> {
-    let min = if T::precision_bits() > 64 {
+    let min = if T::IS_MPFR {
         VECTOR_MIN_LEN
     } else {
         VECTOR_MIN_LEN_NATIVE
@@ -165,7 +165,7 @@ fn par_update_with<T: FloatT>(v: &mut [T], x: &[T], f: impl Fn(&mut T, T) + Sync
 /// need ordinary working-precision multiply-add (exact dots use `dot_fma`).
 #[inline(always)]
 pub(crate) fn fast_fma<T: FloatT>(a: T, b: T, c: T) -> T {
-    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) && T::precision_bits() <= 64 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) && !T::IS_MPFR {
         a.mul_add(b, c)
     } else {
         a * b + c
@@ -368,7 +368,7 @@ impl<T: FloatT> VectorMath<T> for [T] {
                 return T::from_f64(d).unwrap();
             }
         }
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             if let Some(pool) = vector_pool::<T>(self.len()) {
                 let chunks =
                     (pool.current_num_threads() * 2).min(self.len().div_ceil(VECTOR_CHUNK));
@@ -422,7 +422,7 @@ impl<T: FloatT> VectorMath<T> for [T] {
             }
             return stable_norm(self.iter());
         }
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             let sumsq = self.dot(self);
             if sumsq.is_finite() {
                 if sumsq > T::zero() {

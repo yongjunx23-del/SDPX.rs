@@ -363,6 +363,11 @@ impl<const N: usize> XgemmScalar for F<N> {
     fn residue_product_applies(m: usize, n: usize, k: usize) -> bool {
         residue_product_profitable::<N>(m, n, k)
     }
+    fn residue_gram_applies(d: usize, k: usize, cached: bool) -> bool {
+        // A cached constant operand keeps narrow Grams on residues: fixed-a's
+        // 22-row fixed block took 104 ms per assembly as exact dots (128 bits).
+        N >= 2 && k >= 24 && (cached || d * d >= 576)
+    }
     fn xsvec_quadratic_exact(
         h: usize,
         kmax: usize,
@@ -468,8 +473,7 @@ impl<const N: usize> XgemmScalar for F<N> {
         let rows: usize = blocks.iter().map(|b| b.1.len()).sum();
         // Every block row is one rank-one term of many outputs, so exact dots
         // cost far more per term than residue products already at 128 bits.
-        N >= 2 && rows >= 24 && m * m >= 576
-            && super::rns_blas::gemm_blocks_upper(m, blocks, c, pool)
+        Self::residue_gram_applies(m, rows, false) && super::rns_blas::gemm_blocks_upper(m, blocks, c, pool)
     }
     fn xsyrk_rows_upper_exact(
         m: usize,
@@ -478,8 +482,7 @@ impl<const N: usize> XgemmScalar for F<N> {
         c: &mut [Self],
         pool: Option<&rayon::ThreadPool>,
     ) -> bool {
-        N >= 2 && k >= 24 && m * m >= 576
-            && super::rns_blas::syrk_rows_upper(m, k, b, c, pool)
+        Self::residue_gram_applies(m, k, false) && super::rns_blas::syrk_rows_upper(m, k, b, c, pool)
     }
     fn xgemm(
         ta: u8,

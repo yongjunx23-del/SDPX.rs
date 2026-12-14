@@ -346,7 +346,7 @@ pub(crate) fn gemm_sym_upper_pool<T: FloatT, MATA, MATB>(
     MATB: DenseMatrix<T>,
 {
     let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
-    debug_assert!(m == n && T::precision_bits() <= 64);
+    debug_assert!(m == n && !T::IS_MPFR);
     if n == 0 {
         // No entries; BLAS rejects the leading dimensions 0 an empty panel
         // would pass (Accelerate exits the process).
@@ -414,7 +414,7 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
     let lda = if a.shape() == MatrixShape::N { m } else { k };
     let ldb = if b.shape() == MatrixShape::N { k } else { n };
     let (adata, bdata) = (a.data(), b.data());
-    if T::precision_bits() <= 64 {
+    if !T::IS_MPFR {
         // Primitive floats: mirror the upper triangle so the result is
         // exactly symmetric.
         gemm_sym_upper_pool(c, a, b, gemm.map(|(p, _)| p));

@@ -357,10 +357,10 @@ where
         let hs1 = self
             .kktsolver
             .scaled_solution(column)
-            .filter(|_| T::precision_bits() > 53)
+            .filter(|_| T::IS_MPFR)
             .unwrap_or(&[]);
         let has_ore = cones.iter().any(|c| c.is_ore());
-        let f64_condensed_retained = if T::precision_bits() <= 53 && data.sampled.is_none() {
+        let f64_condensed_retained = if !T::IS_MPFR && data.sampled.is_none() {
             self.kktsolver.retained_rows()
         } else {
             None
@@ -606,7 +606,7 @@ pub(crate) fn hsd_tau<T: FloatT>(v: HsdTerms<T>, rt: T, rk: T, tau: T, kappa: T)
 /// precision it is negligible, and the reuse saves a full-precision product
 /// per block; in binary64 `mul_Hs` is cheap.
 fn take_scaled<T: FloatT>(solver: &mut dyn KKTSolver<T>, column: usize, out: &mut Vec<T>) {
-    if T::precision_bits() > 53 {
+    if T::IS_MPFR {
         solver.take_scaled_solution(column, out);
     } else {
         out.clear();

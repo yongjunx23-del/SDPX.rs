@@ -104,6 +104,34 @@ std::thread_local! {
     static QUEUE_ITEM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Shared base of a buffer whose parallel writers touch disjoint entries.
+pub(crate) struct Base<T>(pub(crate) *mut T);
+// SAFETY: every user writes disjoint entries (see each use).
+unsafe impl<T: Send> Sync for Base<T> {}
+
+impl<T> Base<T> {
+    /// SAFETY: `i` is in bounds and no other writer touches it meanwhile.
+    pub(crate) unsafe fn put(&self, i: usize, v: T) {
+        *self.0.add(i) = v;
+    }
+}
+
+/// Rows per task when an elementwise pass over `n` independent rows splits
+/// over the current pool, or `None` to keep it one task: off a pool, on one
+/// thread, or too short to pay for the tasks (an MPFR row costs tens of
+/// nanoseconds, a binary64 row about one). The one splitting rule for
+/// row-separable work: orthant cones, orthant scalings, eliminated orthant
+/// rows. Splitting rows never changes a value.
+pub(crate) fn row_chunk<T: crate::algebra::FloatT>(n: usize) -> Option<usize> {
+    let min = if T::IS_MPFR { 1024 } else { 16384 };
+    // Off a worker, `current_num_threads` would start rayon's global pool.
+    if n < 2 * min || rayon::current_thread_index().is_none() {
+        return None;
+    }
+    let threads = rayon::current_num_threads();
+    (threads > 1).then(|| n.div_ceil(threads).max(min))
+}
+
 /// A queued job: estimated seconds, size (tie break) and the work.
 pub(crate) type Job<'a> = (f64, usize, Box<dyn FnOnce() + Send + 'a>);
 

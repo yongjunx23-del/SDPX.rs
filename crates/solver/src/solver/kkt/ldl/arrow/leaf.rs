@@ -215,7 +215,7 @@ impl<T: FloatT> Leaf<T> {
         // or one rounding per level of a wide leaf's panel solve. Binary64
         // large leaves use fixed 32-column BLAS-3 `dtrsm` panels (identical
         // panel boundaries serially and in parallel -> bitwise invariant).
-        let rows = T::precision_bits() > 64;
+        let rows = T::IS_MPFR;
         if rows {
             self.factor.stage_rows(start);
         }
@@ -728,6 +728,15 @@ pub(super) fn subtract_contributions<T: FloatT>(
             return;
         }
     }
+    // Scalar leaves over a densely coupled border (the singleton subtrees of
+    // an elimination-tree arrow): one exact Gram `Yᵀdiag(d⁻¹)Y`, each entry
+    // rounded once, replaces a rounded term per leaf and entry.
+    if T::IS_MPFR && leaves.len() > 1 && leaves.iter().all(|l| l.ids.len() == 1 && l.product.is_empty()) {
+        let coupled: usize = leaves.iter().map(|l| l.coupled.len()).sum();
+        if 2 * coupled >= leaves.len() * t {
+            return subtract_scalar_leaves(leaves, s, t, pool);
+        }
+    }
     // Wide-precision residue products: each entry rounds its exact sum once.
     if leaves.iter().any(residue_contribution) {
         subtract_batched(
@@ -768,6 +777,31 @@ pub(super) fn subtract_contributions<T: FloatT>(
         return;
     }
     subtract_contributions_columns(leaves, s, t, pool);
+}
+
+/// `s -= YᵀD⁻¹Y` over scalar leaves through [`exact_gram_upper`]: column `j`
+/// of the `k × t` operand holds each leaf's coupling to border column `j`.
+fn subtract_scalar_leaves<T: FloatT>(
+    leaves: &[Leaf<T>],
+    s: &mut [T],
+    t: usize,
+    pool: Option<&rayon::ThreadPool>,
+) {
+    let k = leaves.len();
+    let mut y = vec![T::zero(); k * t];
+    for (r, leaf) in leaves.iter().enumerate() {
+        for (c, &j) in leaf.coupled.iter().enumerate() {
+            y[r + j * k] = leaf.y[c];
+        }
+    }
+    let dinv: Vec<T> = leaves.iter().map(|l| l.factor.dinv[0]).collect();
+    let mut gram = vec![T::zero(); t * t];
+    exact_gram_upper(t, k, &y, GramLayout::Columns, Some(&dinv[..]), &mut gram, pool, None);
+    for j in 0..t {
+        for i in 0..=j {
+            s[i + j * t] -= gram[i + j * t];
+        }
+    }
 }
 
 /// Column-parallel `s -= Σ YᵀD⁻¹Y`, one exact dot per entry.

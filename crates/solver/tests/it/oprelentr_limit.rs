@@ -119,7 +119,7 @@ fn solve_ore_n4<T: FloatT>(tol: T, agree: T) {
         solver.solve();
         assert_eq!(solver.solution.status, SolverStatus::Solved, "{form}");
         if form == "auto" {
-            if T::PRECISION_BITS <= 53 {
+            if !T::IS_MPFR {
                 assert!(
                     solver.info.linsolver.name.starts_with("condensed_"),
                     "auto should select condensed ORE for binary64, got {}",

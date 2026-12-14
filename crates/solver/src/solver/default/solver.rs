@@ -201,7 +201,7 @@ impl<T: FloatT> PreparedProblem<T> {
         crate::receipt::memory_mark("problem data");
         let mut cones = CompositeCone::<T>::new(&data.cones);
         // Materialized sampled columns do not describe the condensed work.
-        let condensed = T::precision_bits() > 53
+        let condensed = T::IS_MPFR
             && sampled.is_none()
             && data.P.nnz() == 0
             && DefaultKKTSystem::uses_condensed(&data, &cones, &settings);

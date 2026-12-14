@@ -874,7 +874,7 @@ fn duplicate_basis<T: FloatT>() {
     assert_eq!(work.count, 4); // Four exact vectors, including a near duplicate.
     assert_eq!(
         work.gram.len(),
-        if T::precision_bits() > 64 { 36 } else { 64 }
+        if T::IS_MPFR { 36 } else { 64 }
     );
     assert_eq!(work.pairs.len(), b.weights.len());
     let mut pooled = SampledSchurWorkspace::new(&b);
@@ -941,7 +941,7 @@ fn structured_v_parity<T: FloatT>() {
         // MPFR uses the ordered dot_fma kernel, so the structured product is
         // bitwise identical. f64 routes to BLAS whose accumulation order is
         // shape-dependent — compare within rounding there.
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             assert_eq!(work.v.data(), vref.data(), "dim={dim}");
         } else {
             for (&a, &b) in work.v.data().iter().zip(vref.data()) {
@@ -950,7 +950,7 @@ fn structured_v_parity<T: FloatT>() {
         }
         let mut gref = Matrix::zeros((rank, rank));
         gref.syrk(&vref.t(), T::one(), T::zero(), MatrixTriangle::Triu);
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             let packed: Vec<T> = (0..rank)
                 .flat_map(|j| gref.data()[j * rank..j * rank + j + 1].iter().copied())
                 .collect();

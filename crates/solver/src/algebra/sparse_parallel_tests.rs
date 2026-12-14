@@ -173,7 +173,7 @@ fn long_row_parity<T: FloatT>() {
     let a = CscMatrix::new(m, n, colptr, rowval, nzval);
     let mut plan = SparseParallel::new(&a);
     let mut cones = CompositeCone::<T>::new(&[NonnegativeConeT(32768)]);
-    let wide = T::precision_bits() > 64;
+    let wide = T::IS_MPFR;
     let scales = [T::one(), -T::one(), num::<T>(3) / num::<T>(7), T::zero()];
     let betas = [T::one(), T::zero(), -T::one(), num::<T>(3) / num::<T>(4)];
     for threads in [1, 2, 4] {
@@ -666,7 +666,7 @@ fn symv_beta_zero_overwrites_nonfinite<T: FloatT>() {
     // Upper-triangular symmetric matrix sized above 2 * inner_parallel::grain()
     // so `row_lanes.len() > 1` exercises both serial and pooled paths.
     // Small integer entries keep column-major and row-major sums bitwise identical.
-    let n = if T::precision_bits() <= 64 { 260 } else { 64 };
+    let n = if !T::IS_MPFR { 260 } else { 64 };
     let (mut colptr, mut rowval, mut nzval) = (vec![0usize], Vec::new(), Vec::new());
     for col in 0..n {
         for row in 0..=col {

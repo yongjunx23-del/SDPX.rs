@@ -183,7 +183,7 @@ pub(crate) fn svd_2x2<T: FloatT>(
         let r = hypot2(a00, a10);
         let c1 = a00 / r;
         let s1 = a10 / r;
-        let (g, h) = if T::precision_bits() > 64 {
+        let (g, h) = if T::IS_MPFR {
             (
                 T::dot_slices(&[c1, s1], &[a01, a11]),
                 T::dot_slices(&[-s1, c1], &[a01, a11]),
@@ -238,7 +238,7 @@ pub(crate) fn svd_2x2<T: FloatT>(
         // cot(2*phi) = ((fn - hn)*(fn + hn) - gn^2) / (2 * fn * gn).
         let dm = fn_ - hn_;
         let sm = fn_ + hn_;
-        let a_tau = if T::precision_bits() > 64 {
+        let a_tau = if T::IS_MPFR {
             T::dot_slices(&[dm, -gn_], &[sm, gn_])
         } else {
             let w = gn_ * gn_;
@@ -298,7 +298,7 @@ pub(crate) fn svd_2x2<T: FloatT>(
 
     let u_out = if compute_u {
         // U = Q1 * U_B where Q1 = [[c1, -s1], [s1, c1]].
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             [
                 T::dot_slices(&[c1, -s1], &[ub00, ub10]),
                 T::dot_slices(&[s1, c1], &[ub00, ub10]),

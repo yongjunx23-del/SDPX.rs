@@ -369,30 +369,15 @@ where
         changed
     }
 
-    /// Runs a per-cone operation across the cone worker pool (with single-orthant
-    /// chunk fast path when applicable). Returns `None` if no worker pool is
-    /// active so the caller falls through to the serial loop.
-    fn dispatch_parallel<B, FO, FC>(
-        &mut self,
-        buffers: B,
-        orthant_fn: FO,
-        cone_fn: FC,
-    ) -> Option<bool>
+    /// Runs a per-cone operation across the cone worker pool (a long orthant
+    /// splits its own rows there, `row_chunk`). Returns `None` if no worker
+    /// pool is active so the caller falls through to the serial loop.
+    fn dispatch_parallel<B, FC>(&mut self, buffers: B, cone_fn: FC) -> Option<bool>
     where
         B: cone_parallel::RowBuffers,
-        FO: Fn(&mut NonnegativeCone<T>, Range<usize>, B, usize) + Sync,
         FC: Fn(&mut SupportedCone<T>, Range<usize>, B) -> bool + Sync,
     {
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1)?;
-        if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-            (threading.orthant_chunk, self.cones.as_mut_slice())
-        {
-            let full = 0..self.numel;
-            threading
-                .pool
-                .install(|| orthant_fn(cone, full, buffers, chunk));
-            return Some(true);
-        }
         Some(threading.pool.install(|| {
             cone_parallel::apply(
                 &mut self.cones,
@@ -401,16 +386,7 @@ where
                 threading.paired,
                 &threading.lane_ways,
                 buffers,
-                &|cone, rows, buf| {
-                    if let (Some(chunk), SupportedCone::NonnegativeCone(c)) =
-                        (threading.orthant_chunk, &mut *cone)
-                    {
-                        orthant_fn(c, rows, buf, chunk);
-                        true
-                    } else {
-                        cone_fn(cone, rows, buf)
-                    }
-                },
+                &cone_fn,
             )
         }))
     }
@@ -429,7 +405,6 @@ where
         if self
             .dispatch_parallel(
                 (&mut *shift, &mut *step_z, &mut *step_s),
-                |c, _, (sh, sz, ss), chunk| c.combined_ds_shift_parallel(sh, sz, ss, σμ, chunk),
                 |cone, _, (sh, sz, ss)| {
                     Self::shift_one(cone, sh, sz, ss, σμ, prepared);
                     true
@@ -595,7 +570,7 @@ where
         settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T) {
-        let on = T::precision_bits() > 53 && self.mpi_world().is_none();
+        let on = T::IS_MPFR && self.mpi_world().is_none();
         self.use_offsets(on);
         self.free_ore_kkt(Some(settings.max_step_fraction));
         let out = self.step_length(dz, ds, z, s, settings, αmax);
@@ -860,7 +835,7 @@ where
             matches!(
                 c,
                 SupportedCone::NonnegativeCone(_) | SupportedCone::SecondOrderCone(_)
-            ) || (matches!(c, SupportedCone::PSDTriangleCone(_)) && T::precision_bits() <= 53)
+            ) || (matches!(c, SupportedCone::PSDTriangleCone(_)) && !T::IS_MPFR)
         })
     }
 
@@ -959,7 +934,6 @@ where
             ok
         } else if let Some(ok) = self.dispatch_parallel(
             (),
-            |c, rows, (), chunk| c.update_scaling_parallel(&s[rows.clone()], &z[rows], chunk),
             |cone, rows, ()| {
                 skip(&rows) || cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
             },
@@ -1133,7 +1107,6 @@ where
         if self
             .dispatch_parallel(
                 (&mut *y, &mut *work),
-                |c, rows, (y, _), chunk| c.mul_Hs_parallel(y, &x[rows], chunk),
                 |cone, rows, (y, work)| {
                     cone.mul_Hs(y, &x[rows], work);
                     true
@@ -1167,9 +1140,6 @@ where
         if self
             .dispatch_parallel(
                 (&mut *out, &mut *work),
-                |c, rows, (out, _), chunk| {
-                    c.offset_parallel(out, &ds[rows.clone()], &z[rows], chunk)
-                },
                 |cone, rows, (out, work)| {
                     cone.Δs_from_Δz_offset(out, &ds[rows.clone()], work, &z[rows]);
                     true
@@ -1202,15 +1172,7 @@ where
             self.mpi_step_bounds(world, dz, ds, z, s, settings, αmax, false);
             true
         } else if let Some(threading) = self.threading.as_ref().filter(|t| t.cone_workers > 1) {
-            if let (Some(chunk), [SupportedCone::NonnegativeCone(cone)]) =
-                (threading.orthant_chunk, self.cones.as_mut_slice())
-            {
-                return threading
-                    .pool
-                    .install(|| cone.step_length_parallel(dz, ds, z, s, chunk, αmax));
-            }
-            if threading.orthant_chunk.is_none()
-                && αmax.is_finite()
+            if αmax.is_finite()
                 && αmax > T::zero()
                 && !threading.sym_step_lanes.is_empty()
             {
@@ -1245,15 +1207,6 @@ where
             .mpi_world()
             .is_none()
             .then_some((dz, ds, z, s, settings));
-        let orthant = self
-            .threading
-            .as_ref()
-            .filter(|_| !cached_sym)
-            .and_then(|threading| {
-                threading
-                    .orthant_chunk
-                    .map(|chunk| (std::sync::Arc::clone(&threading.pool), chunk))
-            });
         // The serial fold blocks the caller: a nonsymmetric cone's search
         // runs on the idle pool, where its dense kernels may split.
         let idle = self
@@ -1262,19 +1215,6 @@ where
             .filter(|t| t.pool.current_num_threads() > 1)
             .map(|t| std::sync::Arc::clone(&t.pool));
         self.fold_step_bounds(αmax, cached_sym, nonsym, |cone, rows, cap| {
-            if let (Some((pool, chunk)), SupportedCone::NonnegativeCone(c)) = (&orthant, &mut *cone)
-            {
-                return pool.install(|| {
-                    c.step_length_parallel(
-                        &dz[rows.clone()],
-                        &ds[rows.clone()],
-                        &z[rows.clone()],
-                        &s[rows],
-                        *chunk,
-                        cap,
-                    )
-                });
-            }
             if let (Some(pool), true) = (&idle, cone.is_ore()) {
                 return pool.install(|| {
                     let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();

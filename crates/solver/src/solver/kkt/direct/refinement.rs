@@ -112,7 +112,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         // Binary64: columns whose stationary refinement stalled above their
         // tolerance continue together in one batched GMRES-IR pass, reusing
         // already-valid residual vectors.
-        if T::precision_bits() <= 64 && settings.iterative_refinement_gmres_fallback {
+        if !T::IS_MPFR && settings.iterative_refinement_gmres_fallback {
             let stalled: Vec<bool> = (0..cols)
                 .map(|c| ok[c] && norme[c] > abstol + reltol * normb[c])
                 .collect();
@@ -405,7 +405,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let full = self.KKT.n;
         let mut norms = vec![T::zero(); count];
         let column = |c: usize| c * full..(c + 1) * full;
-        if T::precision_bits() > 64 && self.exact_rows.is_none() {
+        if T::IS_MPFR && self.exact_rows.is_none() {
             self.exact_rows = Some(ExactRows::new(&self.KKT, self.packed_primal));
         }
         let (kkt, pool, world) = (&self.KKT, &self.residual_pool, self.residual_world);
@@ -706,10 +706,9 @@ impl ExactRows {
     ) {
         let n = full;
         let (lo, hi, ranges) = self.mpi_row_range(n, world);
-        struct Base<T>(*mut T);
         // SAFETY: row chunks partition `lo..hi` into disjoint indices, so
         // `c * full + i` is unique to one chunk.
-        unsafe impl<T: Send> Sync for Base<T> {}
+        use crate::algebra::Base;
         let e_base = Base(e.as_mut_ptr());
         self.for_each_work_chunk(lo, hi, pool, |range| {
             let e_base = &e_base;

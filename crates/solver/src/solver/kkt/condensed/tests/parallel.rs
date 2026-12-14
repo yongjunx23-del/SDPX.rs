@@ -1006,7 +1006,7 @@ fn sampled_preimage_matches_wz<T: FloatT>() {
     assert_eq!(KKTSolver::counters(&solver).outer_refinements, 0);
     for c in 0..2 {
         let preimage = solver.scaled_preimage(c);
-        if T::precision_bits() <= 53 {
+        if !T::IS_MPFR {
             assert!(preimage.is_none());
             continue;
         }
@@ -1146,7 +1146,7 @@ fn cached_orthant_division<T: FloatT>() {
         let expected: Vec<T> = terms
             .iter()
             .map(|t| {
-                if T::precision_bits() <= 53 {
+                if !T::IS_MPFR {
                     t.iter().fold(T::zero(), |v, &(a, b)| a.mul_add(b, v))
                 } else {
                     T::dot_fma(t.iter().map(|(a, b)| (a, b)))

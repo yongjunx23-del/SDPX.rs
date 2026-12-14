@@ -92,7 +92,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
             v: Matrix::zeros((b.side(), 0)),
             gram: vec![
                 T::zero();
-                if T::precision_bits() > 64 {
+                if T::IS_MPFR {
                     triangular_number(rank)
                 } else {
                     rank * rank
@@ -119,7 +119,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
     }
     /// Append the upper Gram triangle, column by column.
     pub(crate) fn pack_gram(&self, out: &mut Vec<T>) {
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             out.extend_from_slice(&self.gram);
             return;
         }
@@ -130,7 +130,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
     }
     /// Republish a gathered upper triangle (`pack_gram` layout).
     pub(crate) fn set_gram(&mut self, data: &[T]) {
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             self.gram.copy_from_slice(data);
             return;
         }
@@ -168,7 +168,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
         gemm + syrk
     }
     pub(crate) fn has_parallel_columns(&self) -> bool {
-        T::precision_bits() > 64 && (self.gemm_tile > 0 || self.syrk_tile > 0)
+        T::IS_MPFR && (self.gemm_tile > 0 || self.syrk_tile > 0)
     }
     /// Update the NT Gram from the inverse scaling factor for this block.
     pub(crate) fn update_with_pool(
@@ -381,7 +381,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
         let (d, e) = self.pairs[q];
         let k = |i: usize, j: usize| {
             let col = j.max(i);
-            let offset = if T::precision_bits() > 64 {
+            let offset = if T::IS_MPFR {
                 triangular_number(col)
             } else {
                 col * self.dim * self.count

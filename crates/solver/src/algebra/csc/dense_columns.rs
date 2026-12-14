@@ -11,7 +11,7 @@ pub(crate) struct DenseColumns<T> {
 
 impl<T: FloatT> DenseColumns<T> {
     pub(crate) fn new(a: &CscMatrix<T>) -> Option<Self> {
-        if T::precision_bits() > 53 || a.m == 0 {
+        if T::IS_MPFR || a.m == 0 {
             return None;
         }
         let dense = |j: usize| 4 * (a.colptr[j + 1] - a.colptr[j]) >= a.m;
@@ -39,7 +39,7 @@ impl<T: FloatT> DenseColumns<T> {
 
     /// `y = α·op(A)·x + β·y`.
     pub(crate) fn gemv(&self, transpose: bool, y: &mut [T], x: &[T], alpha: T, beta: T) {
-        if T::PRECISION_BITS > 53 {
+        if T::IS_MPFR {
             unreachable!("DenseColumns is binary64-only");
         }
         let (m, d) = (self.rest.m, self.cols.len());

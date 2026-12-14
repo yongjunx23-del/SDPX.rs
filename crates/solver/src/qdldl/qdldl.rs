@@ -535,6 +535,36 @@ fn _etree(
     Ok(0)
 }
 
+/// Elimination tree of an upper-triangular pattern, `usize::MAX` at roots.
+pub(crate) fn etree(n: usize, ap: &[usize], ai: &[usize]) -> Vec<usize> {
+    let (mut work, mut lnz, mut etree) = (vec![0; n], vec![0; n], vec![0; n]);
+    let _ = _etree(n, ap, ai, &mut work, &mut lnz, &mut etree);
+    etree
+}
+
+/// Trunk of an elimination tree: junction nodes (two or more children) and
+/// every ancestor of a junction. The subtrees beneath it are disconnected.
+pub(crate) fn etree_trunk(etree: &[usize]) -> Vec<bool> {
+    let n = etree.len();
+    let mut children = vec![0usize; n];
+    for &p in etree {
+        if p != QDLDL_UNKNOWN {
+            children[p] += 1;
+        }
+    }
+    let mut is_trunk = vec![false; n];
+    for k in 0..n {
+        if children[k] >= 2 {
+            let mut j = k;
+            while j != QDLDL_UNKNOWN && !is_trunk[j] {
+                is_trunk[j] = true;
+                j = etree[j];
+            }
+        }
+    }
+    is_trunk
+}
+
 //allow too_many_arguments since this follows the implementation
 //of the C version of QDLDL.
 #[allow(clippy::too_many_arguments)]

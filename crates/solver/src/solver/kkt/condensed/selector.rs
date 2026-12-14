@@ -257,7 +257,7 @@ pub(crate) fn prefer_condensed<T: FloatT>(
     // Wide-precision tall-dense SOCPs with P = 0 and no retained rows
     // condense directly to a small dense n × n Schur complement via cached
     // orthant congruences and row-major exact SYRK over the eliminated SOCs.
-    if T::precision_bits() > 64
+    if T::IS_MPFR
         && retained == 0
         && P.nnz() == 0
         && elim_soc > 0
@@ -281,7 +281,7 @@ pub(crate) fn prefer_condensed<T: FloatT>(
     // (dE3: shifted QDLDL, a 2e-5 first step). 256 bits, condensed against
     // augmented: dE3 first iteration 13 s / 134 s, truss5 0.94 / 1.34 s,
     // same iterations.
-    if T::precision_bits() > 53 && only_psd && P.nnz() == 0 {
+    if T::IS_MPFR && only_psd && P.nnz() == 0 {
         return true;
     }
 

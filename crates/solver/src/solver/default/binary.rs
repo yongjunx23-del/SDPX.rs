@@ -68,7 +68,7 @@ impl BinaryOptions {
     pub fn default_for<T: FloatT>() -> Self {
         Self {
             index_u32: true,
-            wire_scalars: T::precision_bits() > 53,
+            wire_scalars: T::IS_MPFR,
             include_settings: true,
         }
     }
@@ -192,7 +192,7 @@ fn read_scalars<T: FloatT>(
                     let v = T::from_f64(f).ok_or("f64 conversion failed")?;
                     check(v)
                 };
-                if in_pool && take >= PAR_THRESHOLD && T::precision_bits() > 53 {
+                if in_pool && take >= PAR_THRESHOLD && T::IS_MPFR {
                     let chunk_vals: Result<Vec<T>, _> =
                         buf.par_chunks_exact(8).map(decode).collect();
                     out.extend(chunk_vals.map_err(bad)?);

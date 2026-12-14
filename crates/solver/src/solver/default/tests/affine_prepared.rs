@@ -77,7 +77,7 @@ fn fixture<T: FloatT>(
 /// Bitwise at binary64; MPFR PSD bounds take W⁻ᵀΔs from the KKT row, which
 /// differs from the congruence of the rounded Δs only by rounding.
 fn close<T: FloatT>(a: &[T], b: &[T]) {
-    if T::precision_bits() <= 53 {
+    if !T::IS_MPFR {
         return equal(a, b);
     }
     assert_eq!(a.len(), b.len());

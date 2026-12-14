@@ -298,7 +298,7 @@ define_default_settings! {
 // `reduced_accuracy_default` and `reduced_margin_default`).
 #[inline(always)]
 fn is_primitive<T: FloatT>() -> bool {
-    T::PRECISION_BITS <= 53
+    !T::IS_MPFR
 }
 fn accuracy_default<T: FloatT>(primitive: f64) -> T {
     if is_primitive::<T>() {

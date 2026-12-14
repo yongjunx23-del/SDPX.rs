@@ -65,6 +65,10 @@ pub trait Scalar:
     }
     /// Compile-time precision in significant binary digits.
     const PRECISION_BITS: usize;
+    /// MPFR storage at any width (64 bits included); `f64` is the only
+    /// hardware type. Selects exact accumulation and MPFR kernels over
+    /// binary64 BLAS paths.
+    const IS_MPFR: bool = true;
     /// Number of significant binary digits in arithmetic.
     #[inline(always)]
     fn precision_bits() -> usize {
@@ -218,6 +222,7 @@ macro_rules! primitive_scalar {
                 Some(Self::from_bits(u64::from_le_bytes(word) as _))
             }
             const PRECISION_BITS: usize = Self::MANTISSA_DIGITS as usize;
+            const IS_MPFR: bool = false;
             #[inline]
             fn epsilon() -> Self {
                 Self::EPSILON

@@ -5,7 +5,7 @@ fn num<T: FloatT>(value: f64) -> T {
 }
 
 fn settings<T: FloatT>(form: &str) -> DefaultSettings<T> {
-    let tol = num(if T::precision_bits() > 53 {
+    let tol = num(if T::IS_MPFR {
         1e-28
     } else {
         1e-9

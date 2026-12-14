@@ -301,20 +301,18 @@ fn single_orthant_mpfr512_parallel_equivalence() {
 }
 
 #[test]
-fn single_orthant_pool_has_one_outer_lane_and_bounded_chunks() {
+fn single_orthant_pool_has_one_outer_lane() {
     let mut cones = CompositeCone::<f64>::new(&[SupportedConeT::NonnegativeConeT(16387)]);
     cones.configure_threads(4).unwrap();
     let threading = cones.threading.as_ref().unwrap();
     assert_eq!(threading.pool.current_num_threads(), 4);
     assert_eq!(threading.lanes.len(), 1);
-    assert_eq!(threading.orthant_chunk, Some(4097));
     cones.configure_threads(1).unwrap();
     assert!(cones.threading.is_none());
     cones.configure_threads(2).unwrap();
     let threading = cones.threading.as_ref().unwrap();
     assert_eq!(threading.pool.current_num_threads(), 2);
     assert_eq!(threading.lanes.len(), 1);
-    assert_eq!(threading.orthant_chunk, Some(8194));
     // Exercise the re-enabled instance against a fresh serial instance.
     let mut serial = CompositeCone::<f64>::new(&[SupportedConeT::NonnegativeConeT(16387)]);
     let s = vec![2.; 16387];
@@ -426,7 +424,6 @@ fn single_psd_shares_wider_pool_with_condensed_columns() {
         assert_eq!(cones.cone_threads(), workers);
         if let Some(threading) = &cones.threading {
             assert_eq!(threading.lanes.len(), 1);
-            assert!(threading.orthant_chunk.is_none());
         }
     }
 }
@@ -436,7 +433,7 @@ fn psd_steps<T: FloatT>() {
     let half = T::one() / num(2);
     // Binary64 PSD cones under 2·F64_LANE_WORK (n³ units) stay serial, so the
     // f64 case needs cones large enough to keep the pooled step path.
-    let (n1, n2) = if T::precision_bits() <= 64 {
+    let (n1, n2) = if !T::IS_MPFR {
         (96, 112)
     } else {
         (16, 32)

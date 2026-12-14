@@ -568,7 +568,7 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
     ) -> Result<(), &'static str> {
-        if T::PRECISION_BITS > 53 {
+        if T::IS_MPFR {
             unreachable!("factor_panels_f64 is binary64-only");
         }
         debug_assert!(std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>());
@@ -741,7 +741,7 @@ impl<T: FloatT> DenseLeaf<T> {
         split: bool,
     ) -> Result<(), &'static str> {
         self.envelope(split);
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             let n = self.n;
             if n >= rec_factor_min::<T>() {
                 // One rounding per level can cancel a pivot to an exact zero
@@ -1219,11 +1219,6 @@ impl<T: FloatT> DenseLeaf<T> {
         }
     }
 }
-
-/// Shared base of a buffer whose parallel writers touch disjoint entries.
-pub(super) struct Base<T>(pub(super) *mut T);
-// SAFETY: every user writes disjoint entries (see each use).
-unsafe impl<T: Send> Sync for Base<T> {}
 
 /// Copy the strict upper triangle of the order-`t` column-major `s` into its
 /// lower triangle, in blocks of 64 rows (over the ambient pool when

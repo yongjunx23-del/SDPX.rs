@@ -944,7 +944,7 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
         ..CoreSettings::<T>::default()
     };
     let mut kkt = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
-    if T::PRECISION_BITS <= 53 {
+    if !T::IS_MPFR {
         assert!(
             matches!(kkt.blocks[0].scaling, Scaling::OreElim(_)),
             "expected Scaling::OreElim for binary64 n={n_mat}"

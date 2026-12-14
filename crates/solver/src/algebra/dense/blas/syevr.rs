@@ -103,7 +103,7 @@ where
                 self.eigvals2(A)?;
                 return Ok(self.λ[0]);
             }
-            _ if T::precision_bits() > 53 => {
+            _ if T::IS_MPFR => {
                 self.syevr_range(A, b'I', 1, 1, work)?;
                 return Ok(self.λ[0]);
             }
@@ -161,7 +161,7 @@ where
             return Ok(());
         }
         let det2 = |x: T, y: T, z: T| -> T {
-            if T::precision_bits() > 64 {
+            if T::IS_MPFR {
                 T::dot_slices(&[x, -z], &[y, z])
             } else {
                 // Kahan's exact 2×2 determinant using FMA: z^2 = w + e, x*y - z^2 = fma(x, y, -w) - e.

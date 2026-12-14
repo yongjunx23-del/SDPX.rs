@@ -250,7 +250,7 @@ fn dual_ok_matches_factor_near_threshold() {
                             "n={n} margin={margin} probe={probe}"
                         );
                         // binary64 factors without CG
-                        if probe == 0 && sign > T::zero() && T::precision_bits() > 53 {
+                        if probe == 0 && sign > T::zero() && T::IS_MPFR {
                             assert!(
                                 !cg.d2.is_empty() && cg.s0l.is_none(),
                                 "CG must decide the eigenvector probe"

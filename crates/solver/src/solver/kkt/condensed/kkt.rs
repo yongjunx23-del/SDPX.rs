@@ -257,7 +257,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         // in 69 of 372 iterations); its residual and corrections cost about
         // 0.08 s of a 1.95 s iteration.
         let unrefined = self.unrefined.take().filter(|_| {
-            T::precision_bits() > 53 && self.fused_sampled() && settings.iterative_refinement_enable
+            T::IS_MPFR && self.fused_sampled() && settings.iterative_refinement_enable
         });
         self.counters.batches += 1;
         self.counters.rhs_applied += cols as u64;
@@ -391,7 +391,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
     }
 
     fn refine_further(&mut self) {
-        self.gmres_continuation = T::precision_bits() <= 53;
+        self.gmres_continuation = !T::IS_MPFR;
     }
 }
 
@@ -400,7 +400,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     /// single process) when the accepted z is that recovery's: refinement
     /// made no correction since `corrections`.
     fn keep_preimage(&mut self, column: usize, corrections: u64) {
-        if T::precision_bits() <= 53
+        if !T::IS_MPFR
             || !self.fused_sampled()
             || self.counters.outer_refinements != corrections
         {
@@ -747,7 +747,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
         // the solve the static shift and the Schur rounding leave a few slowly
         // contracting directions. Above binary64 only the reduced DirectLDL level
         // runs GMRES-IR.
-        if T::precision_bits() <= 53 && norme > tol && self.kernel.gmres_continuation {
+        if !T::IS_MPFR && norme > tol && self.kernel.gmres_continuation {
             self.continued = true;
             return self.refine_gmres(settings, error_valid.then_some(norme));
         }
@@ -860,7 +860,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
 
     fn at_floor(&mut self, candidate: bool, tol: T) -> bool {
         // Binary64 keeps the upstream rule; MPI ranks would need to agree.
-        if T::precision_bits() <= 53 || crate::mpi::World::get().is_some() {
+        if !T::IS_MPFR || crate::mpi::World::get().is_some() {
             return false;
         }
         let point: &[T] = if candidate { self.candidate } else { self.x };

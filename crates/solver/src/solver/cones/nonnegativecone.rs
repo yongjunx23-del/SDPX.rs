@@ -17,9 +17,17 @@ impl<T> NonnegativeCone<T>
 where
     T: FloatT,
 {
-    // Called only for a single large orthant inside the solver-owned pool.
-    // Each chunk owns its destinations and retains the serial scalar ordering.
-    pub(super) fn update_scaling_parallel(&mut self, s: &[T], z: &[T], chunk: usize) {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            w: vec![T::zero(); dim],
+            λ: vec![T::zero(); dim],
+        }
+    }
+
+    // Rows split over the pool by `row_chunk`; each chunk owns its
+    // destinations and keeps the serial scalar ordering.
+    fn update_scaling_parallel(&mut self, s: &[T], z: &[T], chunk: usize) {
         self.λ
             .par_chunks_mut(chunk)
             .zip(self.w.par_chunks_mut(chunk))
@@ -33,7 +41,7 @@ where
             });
     }
 
-    pub(super) fn mul_Hs_parallel(&self, y: &mut [T], x: &[T], chunk: usize) {
+    fn mul_Hs_parallel(&self, y: &mut [T], x: &[T], chunk: usize) {
         y.par_chunks_mut(chunk)
             .zip(self.w.par_chunks(chunk))
             .zip(x.par_chunks(chunk))
@@ -44,7 +52,7 @@ where
             });
     }
 
-    pub(super) fn combined_ds_shift_parallel(
+    fn combined_ds_shift_parallel(
         &self,
         shift: &mut [T],
         step_z: &mut [T],
@@ -66,7 +74,7 @@ where
             });
     }
 
-    pub(super) fn offset_parallel(&self, out: &mut [T], ds: &[T], z: &[T], chunk: usize) {
+    fn offset_parallel(&self, out: &mut [T], ds: &[T], z: &[T], chunk: usize) {
         out.par_chunks_mut(chunk)
             .zip(ds.par_chunks(chunk))
             .zip(z.par_chunks(chunk))
@@ -76,58 +84,42 @@ where
                 }
             });
     }
+}
 
-    // Chunked step-to-boundary for the single-large-orthant path. Each
-    // chunk returns its own (αz, αs) minimum; folding chunk partials in
-    // index order is bitwise identical to the serial scan because min is
-    // associative and commutative.
-    pub(super) fn step_length_parallel(
-        &self,
-        dz: &[T],
-        ds: &[T],
-        z: &[T],
-        s: &[T],
-        chunk: usize,
-        αmax: T,
-    ) -> (T, T) {
-        let bounds: Vec<(T, T)> = dz
-            .par_chunks(chunk)
-            .zip(ds.par_chunks(chunk))
-            .zip(z.par_chunks(chunk))
-            .zip(s.par_chunks(chunk))
-            .map(|(((dz, ds), z), s)| {
-                let mut αz = αmax;
-                let mut αs = αmax;
-                for (dz, ds, z, s) in izip!(dz, ds, z, s) {
-                    if *dz < T::zero() {
-                        αz = T::min(αz, -*z / *dz);
-                    }
-                    if *ds < T::zero() {
-                        αs = T::min(αs, -*s / *ds);
-                    }
-                }
-                (αz, αs)
-            })
-            .collect();
-        let mut αz = αmax;
-        let mut αs = αmax;
-        for (bz, bs) in bounds {
-            αz = T::min(αz, bz);
-            αs = T::min(αs, bs);
+/// Step-to-boundary bounds `(αz, αs)` from `αmax`, over `chunk`-row pieces
+/// on the pool when given. Chunk minima fold exactly (min is associative and
+/// commutative), so the bounds are those of the serial scan.
+fn step_bounds<T: FloatT>(
+    dz: &[T],
+    ds: &[T],
+    z: &[T],
+    s: &[T],
+    chunk: Option<usize>,
+    αmax: T,
+) -> (T, T) {
+    let scan = |dz: &[T], ds: &[T], z: &[T], s: &[T]| {
+        let (mut αz, mut αs) = (αmax, αmax);
+        for (dz, ds, z, s) in izip!(dz, ds, z, s) {
+            if *dz < T::zero() {
+                αz = T::min(αz, -*z / *dz);
+            }
+            if *ds < T::zero() {
+                αs = T::min(αs, -*s / *ds);
+            }
         }
-        // The caller's fold returns one shared α = min(αz, αs) for both
-        // components; match that contract exactly.
-        let α = T::min(αz, αs);
-        (α, α)
-    }
-
-    pub fn new(dim: usize) -> Self {
-        Self {
-            dim,
-            w: vec![T::zero(); dim],
-            λ: vec![T::zero(); dim],
-        }
-    }
+        (αz, αs)
+    };
+    let Some(chunk) = chunk else {
+        return scan(dz, ds, z, s);
+    };
+    dz.par_chunks(chunk)
+        .zip(ds.par_chunks(chunk))
+        .zip(z.par_chunks(chunk))
+        .zip(s.par_chunks(chunk))
+        .map(|(((dz, ds), z), s)| scan(dz, ds, z, s))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .fold((αmax, αmax), |(az, as_), (bz, bs)| (T::min(az, bz), T::min(as_, bs)))
 }
 
 impl<T> Cone<T> for NonnegativeCone<T>
@@ -185,6 +177,10 @@ where
         _μ: T,
         _scaling_strategy: ScalingStrategy,
     ) -> bool {
+        if let Some(chunk) = row_chunk::<T>(s.len()) {
+            self.update_scaling_parallel(s, z, chunk);
+            return true;
+        }
         for (λ, w, s, z) in izip!(&mut self.λ, &mut self.w, s, z) {
             *λ = T::sqrt((*s) * (*z));
             *w = T::sqrt((*s) / (*z));
@@ -205,6 +201,9 @@ where
     }
 
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], _work: &mut [T]) {
+        if let Some(chunk) = row_chunk::<T>(x.len()) {
+            return self.mul_Hs_parallel(y, x, chunk);
+        }
         //NB : seemingly sensitive to order of multiplication
         for (yi, (&wi, &xi)) in y.iter_mut().zip(self.w.iter().zip(x)) {
             *yi = wi * (wi * xi)
@@ -219,6 +218,9 @@ where
     }
 
     fn combined_ds_shift(&mut self, dz: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
+        if let Some(chunk) = row_chunk::<T>(dz.len()) {
+            return self.combined_ds_shift_parallel(dz, step_z, step_s, σμ, chunk);
+        }
         for (shift, sz, ss, &w) in izip!(dz, step_z, step_s, &self.w) {
             *sz *= w;
             *ss /= w;
@@ -227,6 +229,9 @@ where
     }
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], z: &[T]) {
+        if let Some(chunk) = row_chunk::<T>(out.len()) {
+            return self.offset_parallel(out, ds, z, chunk);
+        }
         for (outi, (&dsi, &zi)) in zip(out, zip(ds, z)) {
             *outi = dsi / zi;
         }
@@ -245,18 +250,7 @@ where
         assert_eq!(dz.len(), z.len());
         assert_eq!(ds.len(), s.len());
 
-        let mut αz = αmax;
-        let mut αs = αmax;
-
-        for i in 0..z.len() {
-            if dz[i] < T::zero() {
-                αz = T::min(αz, -z[i] / dz[i]);
-            }
-            if ds[i] < T::zero() {
-                αs = T::min(αs, -s[i] / ds[i]);
-            }
-        }
-        (αz, αs)
+        step_bounds(dz, ds, z, s, row_chunk::<T>(z.len()), αmax)
     }
 
     fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {

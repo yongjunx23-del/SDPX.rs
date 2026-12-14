@@ -169,7 +169,7 @@ pub(super) fn gemm_jobs<T: FloatT>(n: usize, jobs: &mut [(bool, bool, &[T], &[T]
         return;
     }
     let work = jobs.len() * n * n * n;
-    let ways = if T::precision_bits() <= 53 && n >= GEMM_TILE {
+    let ways = if !T::IS_MPFR && n >= GEMM_TILE {
         tasks::<T>(work, jobs.len() * n.div_ceil(GEMM_TILE)).min(2 * rayon::current_num_threads())
     } else {
         1
@@ -222,7 +222,7 @@ pub(super) fn gemm<T: FloatT>(ta: bool, tb: bool, n: usize, a: &[T], b: &[T], c:
 /// rounded once (3× faster than potrf's FMA chains at order 72); binary64
 /// keeps LAPACK.
 pub(super) fn cholesky<T: FloatT>(n: usize, a: &mut [T]) -> bool {
-    if T::precision_bits() <= 53 {
+    if !T::IS_MPFR {
         let mut info = 0;
         T::xpotrf(b'L', n as i32, a, n as i32, &mut info);
         if info != 0 {
@@ -396,7 +396,7 @@ fn solve_lower_t<T: FloatT>(m: usize, n: usize, l: &[T], ldl: usize, b: &mut [T]
 /// with TRSM.
 pub(super) fn lower_inverse<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
     li.fill(T::zero());
-    if T::precision_bits() <= 53 {
+    if !T::IS_MPFR {
         (0..n).for_each(|i| li[i + i * n] = T::one());
         T::xtrsm_lower(n, l, li, false);
         return;
@@ -513,7 +513,7 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
     let mut li = zeros::<T>(n * n);
     lower_inverse(n, &l, &mut li);
     drop(l);
-    if T::precision_bits() <= 53 {
+    if !T::IS_MPFR {
         let mut out = zeros::<T>(n * n);
         let ni = n as i32;
         T::xsyrk(
@@ -692,7 +692,7 @@ pub(super) fn congruences<T: FloatT>(
     out: &mut [T],
 ) {
     let nn = n * n;
-    if T::precision_bits() > 53 {
+    if T::IS_MPFR {
         for ((mi, ti), oi) in m
             .chunks_exact(nn)
             .zip(tmp.chunks_exact_mut(nn))
@@ -731,7 +731,7 @@ pub(super) fn congruence<T: FloatT>(
     tmp: &mut [T],
     out: &mut [T],
 ) {
-    if T::precision_bits() > 53 && n > 0 {
+    if T::IS_MPFR && n > 0 {
         let ta = if left_t { b'T' } else { b'N' };
         let ways = tasks::<T>(2 * n * n * n, usize::MAX);
         let exact = crate::algebra::with_split_hint(ways, || {

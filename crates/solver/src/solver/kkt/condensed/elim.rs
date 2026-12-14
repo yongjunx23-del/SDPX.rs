@@ -20,7 +20,7 @@ pub(super) fn eliminated_psd(n: usize) -> bool {
 /// matrix `A = [[a00, a01], [a10, a11]]` (column-major `[a00, a10, a01, a11]`).
 #[inline]
 pub(super) fn psd2_map<T: FloatT>(a00: T, a10: T, a01: T, a11: T, sqrt2: T) -> [[T; 3]; 3] {
-    let m11 = if T::precision_bits() > 64 {
+    let m11 = if T::IS_MPFR {
         T::dot_slices(&[a00, a01], &[a11, a10])
     } else {
         a00.mul_add(a11, a01 * a10)
@@ -577,7 +577,7 @@ impl<T: FloatT> EliminatedRows<T> {
         }
         let k_soc: usize = soc_blocks.iter().map(|b| b.dim).sum();
         let fixed_row: Vec<bool> = (0..rows.len())
-            .map(|i| T::precision_bits() > 64 && panel_only[i] && orthant_of[i].is_some())
+            .map(|i| T::IS_MPFR && panel_only[i] && orthant_of[i].is_some())
             .collect();
         let all_fixed_members: Vec<usize> = (0..rows.len()).filter(|&i| fixed_row[i]).collect();
         let fixed_sharded = world.is_some_and(|_| all_fixed_members.len() >= 256);
@@ -710,6 +710,15 @@ impl<T: FloatT> EliminatedRows<T> {
             .collect();
         let need_values = (0..rows.len())
             .any(|i| !fixed_row[i] && !soc_row[i] && !(panel_only[i] && orthant_of[i].is_some()));
+        if crate::receipt::profile_requested() {
+            eprintln!(
+                "ELIM_STATS rows={} sources={} dense={} panel_rows={k} fixed_rows={k_fixed} soc_rows={k_soc} wide={}",
+                rows.len(),
+                sources.len(),
+                dense.len(),
+                wide.is_some()
+            );
+        }
         Self {
             sources,
             values: if need_values {
@@ -740,107 +749,129 @@ impl<T: FloatT> EliminatedRows<T> {
         a: &[T],
         pool: Option<&rayon::ThreadPool>,
     ) {
-        for source in &self.sources {
-            match source {
-                Source::Orthant {
-                    block,
-                    first,
-                    positions,
-                } => {
-                    let Scaling::Orthant { w, .. } = &blocks[*block].scaling else {
-                        unreachable!()
-                    };
-                    let panel = self.panel.data_mut();
-                    for (r, row) in positions.iter().enumerate() {
-                        let start = self.rows[first + r].0;
-                        if let Some(fixed) = self.fixed.as_mut().filter(|f| f.member[first + r]) {
-                            if !fixed.filled && fixed.owned_member[first + r] {
-                                for (&cell, &q) in self.cell_of[start..].iter().zip(row) {
-                                    fixed.a[cell] = a[q];
-                                }
+        let timer = crate::receipt::start();
+        // Each row writes only its own values and panel cells (and, on the
+        // first assembly, its owned fixed copy of A): sources, and the rows
+        // of a long orthant (`row_chunk`), run in parallel.
+        let values = Base(self.values.as_mut_ptr());
+        let panel = Base(self.panel.data_mut().as_mut_ptr());
+        let fixed_a = self
+            .fixed
+            .as_mut()
+            .filter(|f| !f.filled)
+            .map(|f| Base(f.a.as_mut_ptr()));
+        let fixed_rows = self.fixed.as_ref().map(|f| (&f.member[..], &f.owned_member[..]));
+        let (rows, cell_of, panel_only) = (&self.rows, &self.cell_of, &self.panel_only);
+        let fill = |source: &Source| match source {
+            Source::Orthant {
+                block,
+                first,
+                positions,
+            } => {
+                let Scaling::Orthant { w, .. } = &blocks[*block].scaling else {
+                    unreachable!()
+                };
+                let row = |(r, row): (usize, &Vec<usize>)| {
+                    let start = rows[first + r].0;
+                    if let Some((_, owned)) = fixed_rows.filter(|(member, _)| member[first + r]) {
+                        if let Some(fixed_a) = fixed_a.as_ref().filter(|_| owned[first + r]) {
+                            for (&cell, &q) in cell_of[start..].iter().zip(row) {
+                                // SAFETY: an owned fixed row alone writes its cells.
+                                unsafe { fixed_a.put(cell, a[q]) };
                             }
-                            continue;
                         }
-                        let inv = w[r].recip();
-                        if self.panel_only[first + r] {
-                            for (&cell, &q) in self.cell_of[start..].iter().zip(row) {
-                                panel[cell] = a[q] * inv;
-                            }
-                        } else {
-                            for (v, &q) in self.values[start..].iter_mut().zip(row) {
-                                *v = a[q] * inv;
-                            }
+                        return;
+                    }
+                    let inv = w[r].recip();
+                    if panel_only[first + r] {
+                        for (&cell, &q) in cell_of[start..].iter().zip(row) {
+                            // SAFETY: a panel-only row alone writes its cells.
+                            unsafe { panel.put(cell, a[q] * inv) };
+                        }
+                    } else {
+                        for (e, &q) in (start..).zip(row) {
+                            // SAFETY: row `r` alone owns values `start..`.
+                            unsafe { values.put(e, a[q] * inv) };
                         }
                     }
+                };
+                match crate::algebra::row_chunk::<T>(positions.len()) {
+                    Some(chunk) => positions
+                        .par_iter()
+                        .enumerate()
+                        .with_min_len(chunk)
+                        .for_each(row),
+                    None => positions.iter().enumerate().for_each(row),
                 }
-                Source::Soc {
-                    block,
-                    first,
-                    width,
-                    positions,
-                } => {
-                    let Scaling::SocElim { w, eta, .. } = &blocks[*block].scaling else {
-                        unreachable!()
-                    };
-                    // W⁻¹ = η⁻¹[w0, -w1ᵀ; -w1, I + w1w1ᵀ/(1+w0)], column by column.
-                    let dim = w.len();
-                    let inv = eta.recip();
-                    let tail = (T::one() + w[0]).recip();
-                    let start = self.rows[*first].0;
-                    let entry = |r: usize, c: usize| match positions[r * width + c] {
-                        usize::MAX => T::zero(),
-                        q => a[q],
-                    };
-                    for c in 0..*width {
-                        let a0 = entry(0, c);
-                        let mut t = T::zero();
-                        for r in 1..dim {
-                            t = crate::algebra::fast_fma(w[r], entry(r, c), t);
-                        }
-                        self.values[start + c] = (w[0] * a0 - t) * inv;
-                        let shift = t * tail - a0;
-                        for r in 1..dim {
-                            self.values[start + r * width + c] =
-                                crate::algebra::fast_fma(w[r], shift, entry(r, c)) * inv;
-                        }
+            }
+            Source::Soc {
+                block,
+                first,
+                width,
+                positions,
+            } => {
+                let Scaling::SocElim { w, eta, .. } = &blocks[*block].scaling else {
+                    unreachable!()
+                };
+                // W⁻¹ = η⁻¹[w0, -w1ᵀ; -w1, I + w1w1ᵀ/(1+w0)], column by column.
+                let dim = w.len();
+                let inv = eta.recip();
+                let tail = (T::one() + w[0]).recip();
+                let start = rows[*first].0;
+                let entry = |r: usize, c: usize| match positions[r * width + c] {
+                    usize::MAX => T::zero(),
+                    q => a[q],
+                };
+                for c in 0..*width {
+                    let a0 = entry(0, c);
+                    let mut t = T::zero();
+                    for r in 1..dim {
+                        t = crate::algebra::fast_fma(w[r], entry(r, c), t);
                     }
-                }
-                Source::Psd2 {
-                    block,
-                    first,
-                    width,
-                    positions,
-                } => {
-                    let Scaling::Psd2Elim { rinv, .. } = &blocks[*block].scaling else {
-                        unreachable!()
-                    };
-                    let m = psd2_map(rinv[0], rinv[1], rinv[2], rinv[3], T::SQRT_2());
-                    let start = self.rows[*first].0;
-                    let entry = |r: usize, c: usize| match positions[r * width + c] {
-                        usize::MAX => T::zero(),
-                        q => a[q],
-                    };
-                    for c in 0..*width {
-                        let (v0, v1, v2) = (entry(0, c), entry(1, c), entry(2, c));
-                        self.values[start + c] = crate::algebra::fast_fma(
-                            m[0][2],
-                            v2,
-                            crate::algebra::fast_fma(m[0][1], v1, m[0][0] * v0),
-                        );
-                        self.values[start + width + c] = crate::algebra::fast_fma(
-                            m[1][2],
-                            v2,
-                            crate::algebra::fast_fma(m[1][1], v1, m[1][0] * v0),
-                        );
-                        self.values[start + 2 * width + c] = crate::algebra::fast_fma(
-                            m[2][2],
-                            v2,
-                            crate::algebra::fast_fma(m[2][1], v1, m[2][0] * v0),
-                        );
+                    // SAFETY: this cone alone owns its values (here and below).
+                    unsafe { values.put(start + c, (w[0] * a0 - t) * inv) };
+                    let shift = t * tail - a0;
+                    for r in 1..dim {
+                        let v = crate::algebra::fast_fma(w[r], shift, entry(r, c)) * inv;
+                        unsafe { values.put(start + r * width + c, v) };
                     }
                 }
             }
+            Source::Psd2 {
+                block,
+                first,
+                width,
+                positions,
+            } => {
+                let Scaling::Psd2Elim { rinv, .. } = &blocks[*block].scaling else {
+                    unreachable!()
+                };
+                let m = psd2_map(rinv[0], rinv[1], rinv[2], rinv[3], T::SQRT_2());
+                let start = rows[*first].0;
+                let entry = |r: usize, c: usize| match positions[r * width + c] {
+                    usize::MAX => T::zero(),
+                    q => a[q],
+                };
+                for c in 0..*width {
+                    let (v0, v1, v2) = (entry(0, c), entry(1, c), entry(2, c));
+                    for (r, m) in m.iter().enumerate() {
+                        let v = crate::algebra::fast_fma(
+                            m[2],
+                            v2,
+                            crate::algebra::fast_fma(m[1], v1, m[0] * v0),
+                        );
+                        // SAFETY: this cone alone owns its values.
+                        unsafe { values.put(start + r * width + c, v) };
+                    }
+                }
+            }
+        };
+        match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.sources.par_iter().with_min_len(16).for_each(fill)),
+            None => self.sources.iter().for_each(fill),
         }
+        crate::receipt::finish("elim.values", timer);
+        let timer = crate::receipt::start();
         if let Some(fixed) = self.fixed.as_mut() {
             fixed.filled = true;
             for (v, &(block, r)) in fixed.weights.iter_mut().zip(&fixed.w_index) {
@@ -854,16 +885,19 @@ impl<T: FloatT> EliminatedRows<T> {
             let k = fixed.weights.len();
             if k == 0 {
                 fixed.gram.data_mut().fill(T::zero());
-            } else if !T::diag_congruence_upper_exact(
-                d,
-                k,
-                &fixed.a,
-                &fixed.weights,
-                fixed.gram.data_mut(),
-                pool,
-                &mut fixed.cache,
-            ) {
-                // Declined: scale the rows into reusable scratch and use exact SYRK.
+            } else if T::IS_MPFR {
+                exact_gram_upper(
+                    d,
+                    k,
+                    &fixed.a,
+                    GramLayout::Columns,
+                    Some(&fixed.weights[..]),
+                    fixed.gram.data_mut(),
+                    pool,
+                    Some(&mut fixed.cache),
+                );
+            } else {
+                // Binary64: scale the rows into reusable scratch and use SYRK.
                 crate::algebra::scratch::with_scratch(|(b, inv): &mut (Vec<T>, Vec<T>)| {
                     inv.resize(k, T::zero());
                     for (dst, &(block, r)) in inv[..k].iter_mut().zip(&fixed.w_index) {
@@ -907,6 +941,8 @@ impl<T: FloatT> EliminatedRows<T> {
                     .then_some((&mut fixed.local_tri, &mut fixed.total_tri, pool)),
             );
         }
+        crate::receipt::finish("elim.fixed", timer);
+        let timer = crate::receipt::start();
         if let Some(soc) = self.soc_panel.as_mut() {
             let d = self.dense.len();
             if !soc.filled {
@@ -1004,9 +1040,10 @@ impl<T: FloatT> EliminatedRows<T> {
             crate::receipt::finish("elim.soc_scale", scale_timer);
             if soc.k == 0 {
                 soc.gram.data_mut().fill(T::zero());
-            } else if !T::xsyrk_rows_upper_exact(d, soc.k, &soc.b_rows, soc.gram.data_mut(), pool)
-                && d > 0
-            {
+            } else if T::IS_MPFR {
+                let gram = soc.gram.data_mut();
+                exact_gram_upper(d, soc.k, &soc.b_rows, GramLayout::Rows, None, gram, pool, None);
+            } else if d > 0 {
                 // `soc.b_rows` is row-major `k × d`, which is column-major `d × k` (`Bᵀ`),
                 // so `BᵀB = M·Mᵀ` via `xsyrk('U', 'N', d, k, ...)` with zero copy/transpose.
                 let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
@@ -1031,6 +1068,8 @@ impl<T: FloatT> EliminatedRows<T> {
                     .then_some((&mut soc.local_tri, &mut soc.total_tri, pool)),
             );
         }
+        crate::receipt::finish("elim.soc", timer);
+        let timer = crate::receipt::start();
         if self.panel.nrows() > 0 {
             let d = self.dense.len();
             // Written cells are structurally fixed and fully rewritten; all
@@ -1039,7 +1078,11 @@ impl<T: FloatT> EliminatedRows<T> {
             for &(cell, e) in &self.cells {
                 panel[cell] = self.values[e];
             }
-            if d > 0 {
+            let k = self.panel.nrows();
+            if T::IS_MPFR {
+                let gram = self.gram.data_mut();
+                exact_gram_upper(d, k, self.panel.data(), GramLayout::Columns, None, gram, pool, None);
+            } else if d > 0 {
                 let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
                 super::ore::syrk_upper_dispatch(
                     b'T',
@@ -1058,11 +1101,14 @@ impl<T: FloatT> EliminatedRows<T> {
         if let Some(wide) = self.wide.as_mut() {
             wide.accumulate(schur, &self.values);
         }
-        if T::precision_bits() <= 53 {
+        crate::receipt::finish("elim.panel", timer);
+        let timer = crate::receipt::start();
+        if !T::IS_MPFR {
             self.plan.accumulate_rounded(schur, &self.values, pool);
         } else {
             self.plan.accumulate(schur, &self.values, pool);
         }
+        crate::receipt::finish("elim.plan", timer);
     }
 
     /// Contiguous row-major MPFR `y = alpha·A·x + beta·y` reusing `soc_panel.a_rows`
@@ -1080,7 +1126,7 @@ impl<T: FloatT> EliminatedRows<T> {
         beta: T,
         pool: Option<&rayon::ThreadPool>,
     ) -> bool {
-        if T::precision_bits() <= 64 || a.nnz() < 4 * a.m {
+        if !T::IS_MPFR || a.nnz() < 4 * a.m {
             return false;
         }
         let Some(soc) = self.soc_panel.as_ref() else {
@@ -1209,7 +1255,7 @@ impl<T: FloatT> RowPanel<T> {
         n: usize,
         position: &impl Fn(usize, usize) -> usize,
     ) -> Option<Self> {
-        if T::precision_bits() > 53 {
+        if T::IS_MPFR {
             return None;
         }
         let member: Vec<bool> = rows.iter().map(|&(s, e)| e - s >= WIDE_ROW).collect();
@@ -1262,7 +1308,7 @@ impl<T: FloatT> RowPanel<T> {
 
     /// `schur += PᵀP` for the panel `P` of the current scaled `values`.
     pub(super) fn accumulate(&mut self, schur: &mut [T], values: &[T]) {
-        if T::PRECISION_BITS > 53 {
+        if T::IS_MPFR {
             unreachable!("RowPanel is binary64-only");
         }
         let panel = self.panel.data_mut();

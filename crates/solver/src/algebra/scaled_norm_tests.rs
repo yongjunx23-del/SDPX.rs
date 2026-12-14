@@ -65,7 +65,7 @@ fn check<T: FloatT>() {
     // products with opposing exponents and a shifted cancellation at one ulp.
     type H = MpFloat<32>;
     let htwo = H::one() + H::one();
-    let exponent = if T::precision_bits() == 53 {
+    let exponent = if !T::IS_MPFR {
         500
     } else {
         100_000

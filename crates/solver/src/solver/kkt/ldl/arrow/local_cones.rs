@@ -204,7 +204,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
         }
         // Binary64 adds the class panels' Y and Z copies (its leaves keep no Z).
-        let copies = if T::precision_bits() <= 64 { 4 } else { 3 };
+        let copies = if !T::IS_MPFR { 4 } else { 3 };
         let mut cells = 4 * (t as u128).pow(2) + 4 * k.n as u128;
         let mut schur = 0;
         for (g, link) in groups.iter().zip(&mut links) {
@@ -223,7 +223,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         {
             return None;
         }
-        if T::precision_bits() <= 64
+        if !T::IS_MPFR
             && !dense_border_pays(
                 k,
                 "LOCAL_CONES",
@@ -293,7 +293,7 @@ struct ConePanel<T> {
 
 impl<T: FloatT> ConePanels<T> {
     pub(super) fn new(classes: &[CouplingClass], leaves: &[Leaf<T>]) -> Self {
-        if T::PRECISION_BITS > 53 {
+        if T::IS_MPFR {
             return Self {
                 panels: Vec::new(),
                 slot: Vec::new(),
@@ -327,7 +327,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     /// `S -= Σ YᵀZ` per class panel, Z = D⁻¹Y rounded entrywise as the leaf
     /// path forms it; only the lower triangle is read, then mirrored.
     pub(super) fn assemble_cone_schur(&mut self) -> bool {
-        if T::PRECISION_BITS > 53 {
+        if T::IS_MPFR {
             return false;
         }
         let Some(cp) = self.cone_panels.as_mut() else {
@@ -454,7 +454,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     /// `cols` right-hand sides (column c of `b` and `x` at `c * n`) through
     /// the leaf sweeps, the class panels and the dense border.
     pub(super) fn solve_cones(&mut self, x: &mut [T], b: &[T], cols: usize) -> bool {
-        if T::PRECISION_BITS > 53 {
+        if T::IS_MPFR {
             return false;
         }
         let Some(cp) = self.cone_panels.as_mut() else {
@@ -589,7 +589,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         }
         let t = self.trunk.len();
         let leaves = &self.leaves;
-        debug_assert!(T::precision_bits() > 64 && self.ranks.is_none());
+        debug_assert!(T::IS_MPFR && self.ranks.is_none());
         let blocks: Vec<_> = leaves
             .iter()
             .filter(|leaf| !leaf.y.is_empty())

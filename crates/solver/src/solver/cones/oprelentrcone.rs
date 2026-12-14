@@ -39,7 +39,7 @@ use crate::algebra::*;
 /// by conjugate gradients on S₀ (`Oracle::dual_ok`) without a factor.
 pub(crate) fn matrix_free<T: FloatT>(n: usize) -> bool {
     let m2 = (n * (n + 1)) as u128;
-    (T::precision_bits() <= 53 && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 30
+    (!T::IS_MPFR && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 30
 }
 
 /// Conjugate-gradient step cap of a matrix-free cone's dual test.
@@ -990,7 +990,7 @@ impl<T: FloatT> Oracle<T> {
         // For binary64, LAPACK factors small S₀ (`n < 20`, `2m < 420`) faster
         // than CG, whereas at `n >= 20` (`2m >= 420`) a few preconditioned CG
         // steps (`dtrsv` + stacked `4n×n×n` GEMM) avoid the O(n⁶) factorization.
-        let budget = if T::precision_bits() <= 53 {
+        let budget = if !T::IS_MPFR {
             if n >= 20 && !s0l.is_empty() {
                 ((m2.pow(3) / 120) / (26 * n.pow(3) + m2 * m2))
                     .clamp(2, 8)
@@ -1372,7 +1372,7 @@ impl<T: FloatT> OpRelEntropyRows<T> {
     pub(crate) fn to_eigen_sparse(&self, v: &mut [T], nz: &[usize]) {
         let m = self.dc.len();
         let n = self.n;
-        if T::precision_bits() <= 53 {
+        if !T::IS_MPFR {
             let nn = n * n;
             crate::algebra::scratch::with_scratch(
                 |(x, tmp, out): &mut (Vec<T>, Vec<T>, Vec<T>)| {
@@ -1441,7 +1441,7 @@ impl<T: FloatT> OpRelEntropyRows<T> {
 fn congruence_parts<T: FloatT>(n: usize, b: &[T], v: &mut [T], left_t: bool) {
     let m = n * (n + 1) / 2;
     let nn = n * n;
-    if T::precision_bits() <= 53 && n >= 64 {
+    if !T::IS_MPFR && n >= 64 {
         let mut x = vec![T::zero(); 3 * nn];
         let mut tmp = vec![T::zero(); 3 * nn];
         let mut out = vec![T::zero(); 3 * nn];
@@ -1503,7 +1503,7 @@ fn congruence_sparse<T: FloatT>(
                 for a in 0..c {
                     let bpa = b[p + a * n];
                     let bqa = b[q + a * n];
-                    let sum = if T::precision_bits() > 64 {
+                    let sum = if T::IS_MPFR {
                         T::dot_slices(&[bpa, bqa], &[bqc, bpc])
                     } else {
                         bpa.mul_add(bqc, bqa * bpc)
@@ -1569,7 +1569,7 @@ fn congruence_sparse<T: FloatT>(
                     &br[..r * n]
                 };
                 out.resize(n * n, T::zero());
-                let exact = if T::precision_bits() > 53 && n > 0 && r > 0 {
+                let exact = if T::IS_MPFR && n > 0 && r > 0 {
                     let ways = tasks::<T>(n * r * (n + r), usize::MAX);
                     let mut cache = dense_b.then(|| b_cache.cloned()).flatten();
                     crate::algebra::with_split_hint(ways, || {

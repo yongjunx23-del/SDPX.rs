@@ -320,7 +320,7 @@ pub(crate) fn backtrack_search_screened<T>(
 where
     T: FloatT,
 {
-    if T::precision_bits() <= 64 {
+    if !T::IS_MPFR {
         return backtrack_search(dq, q, α_init, α_min, step, is_in_cone_fcn, work);
     }
     let Some(p64) = param.to_f64().filter(|p| p.is_finite()) else {

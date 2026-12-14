@@ -444,7 +444,7 @@ fn _csc_quad_form<T: FloatT>(M: &CscMatrix<T>, uplo: MatrixTriangle, y: &[T], x:
     if M.n == 0 {
         return T::zero();
     }
-    if T::precision_bits() > 53
+    if T::IS_MPFR
         && M.nzval.is_empty()
         && x.iter().all(|v| v.is_finite())
         && y.iter().all(|v| v.is_finite())
@@ -537,7 +537,7 @@ fn _csc_axpby_N<T: FloatT>(A: &CscMatrix<T>, y: &mut [T], x: &[T], a: T, b: T) {
 
     // Wide precision with dense enough rows: group the entries by row and
     // accumulate each output exactly, rounded once (see `_csc_axpby_T`).
-    if T::precision_bits() > 64 && A.nnz() >= 4 * A.m {
+    if T::IS_MPFR && A.nnz() >= 4 * A.m {
         let mut ptr = vec![0usize; A.m + 1];
         for &r in &A.rowval {
             ptr[r + 1] += 1;
@@ -610,7 +610,7 @@ fn _csc_axpby_T<T: FloatT>(A: &CscMatrix<T>, y: &mut [T], x: &[T], a: T, b: T) {
     // Wide precision: each output is one exact accumulation of y_j and its
     // column's products, rounded once (a general scale rounds a·dot once
     // more). Short columns keep the FMA chain below.
-    if T::precision_bits() > 64 {
+    if T::IS_MPFR {
         let one = T::one();
         for (j, yj) in y.iter_mut().enumerate().take(A.n) {
             let (s, e) = (A.colptr[j], A.colptr[j + 1]);

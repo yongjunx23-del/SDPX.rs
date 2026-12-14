@@ -141,7 +141,7 @@ impl<T: FloatT> TauChase<T> {
                 // infeasibility), check unscaled complementarity μ/τ² directly.
                 // Cancellation against dual residuals can mask a τ chase in
                 // `gap` while μ/τ² stalls.
-                if T::precision_bits() > 64
+                if T::IS_MPFR
                     && tau < tau0 * (1e-2).as_T()
                     && t0 >= tau * (2.0).as_T()
                     && fell >= (8.0).as_T()
@@ -180,7 +180,7 @@ impl<T: FloatT> TauChase<T> {
     /// for wide types so 128/256-bit restarts do not stall at shallow `eps^(1/8)`.
     pub(crate) fn restart_tau(tau: T) -> T {
         let base = T::epsilon().sqrt().sqrt().sqrt();
-        let target = if T::precision_bits() > 64 {
+        let target = if T::IS_MPFR {
             T::min(base, T::max(Self::deep_tau(), (1e-20).as_T()))
         } else {
             base

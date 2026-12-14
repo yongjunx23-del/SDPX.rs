@@ -109,7 +109,7 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
             Some(i) => sets[..=i].rotate_right(1),
             None => {
                 sets.insert(0, PsdWork::new(n));
-                let budget = if T::precision_bits() <= 64 {
+                let budget = if !T::IS_MPFR {
                     F64_WORK_BYTES / std::mem::size_of::<T>()
                 } else {
                     0
@@ -354,7 +354,7 @@ where
             // M = L2^T * L1, where L1, L2 are lower triangular.
             // M = [[l2_00*l1_00 + l2_10*l1_10, l2_10*l1_11],
             //      [l2_11*l1_10,               l2_11*l1_11]]
-            let m00 = if T::precision_bits() > 64 {
+            let m00 = if T::IS_MPFR {
                 T::dot_slices(&[l2_00, l2_10], &[l1_00, l1_10])
             } else {
                 l2_00.mul_add(l1_00, l2_10 * l1_10)
@@ -384,13 +384,13 @@ where
 
             // R = L1 * V * diag(irt0, irt1)
             let r00 = (l1_00 * v00) * irt0;
-            let r10 = (if T::precision_bits() > 64 {
+            let r10 = (if T::IS_MPFR {
                 T::dot_slices(&[l1_10, l1_11], &[v00, v10])
             } else {
                 l1_10.mul_add(v00, l1_11 * v10)
             }) * irt0;
             let r01 = (l1_00 * v01) * irt1;
-            let r11 = (if T::precision_bits() > 64 {
+            let r11 = (if T::IS_MPFR {
                 T::dot_slices(&[l1_10, l1_11], &[v01, v11])
             } else {
                 l1_10.mul_add(v01, l1_11 * v11)
@@ -414,7 +414,7 @@ where
             f.Rinv[(1, 1)] = x11 * rt1;
 
             // G = R * R^T (upper triangle authoritative).
-            let (g00, g01, g11) = if T::precision_bits() > 64 {
+            let (g00, g01, g11) = if T::IS_MPFR {
                 (
                     T::dot_slices(&[r00, r01], &[r00, r01]),
                     T::dot_slices(&[r00, r01], &[r10, r11]),
@@ -692,7 +692,7 @@ where
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], work: &mut [T], _z: &[T]) {
         self._Δs_from_Δz_offset_symmetric(out, ds, work);
-        if T::precision_bits() > 53 {
+        if T::IS_MPFR {
             // `work` holds λ \ ds = W⁻ᵀ·out.
             self.data.offset.resize(work.len(), T::zero());
             self.data.offset.copy_from_slice(work);
@@ -790,7 +790,7 @@ where
             // Callers use min(αz, αs): binary64 caps the second component at
             // the first. (The MPFR certificate depends on the cap.)
             let αz = self.step_component(dz, false, αmax);
-            let cap = if T::precision_bits() <= 53 {
+            let cap = if !T::IS_MPFR {
                 αz
             } else {
                 αmax
@@ -831,7 +831,7 @@ where
     }
 
     pub(crate) fn prepare_affine_bounds(&mut self, dz: &mut [T], ds: &mut [T], αmax: T) -> (T, T) {
-        if T::precision_bits() > 53 {
+        if T::IS_MPFR {
             let (f, scaled) = (&*self.data, self.scaled_dz());
             let out = with_work(self.n, |w: &mut PsdWork<T>| {
                 let out = kkt_bounds(f, dz, ds, None, scaled, αmax, w);
@@ -935,7 +935,7 @@ where
     }
 
     pub(super) fn combined_shift_prepared(&mut self, shift: &mut [T], dz: &[T], ds: &[T], σμ: T) {
-        if T::precision_bits() > 53 {
+        if T::IS_MPFR {
             // `kkt_bounds` left ds = −dz − λ, so ds ∘ dz = −dz·dz − λ ∘ dz:
             // one exact symmetric square instead of a termwise-rounded syr2k.
             let (n, λ) = (self.n, &self.data.λ);
@@ -1029,7 +1029,7 @@ impl<T: FloatT> PSDTriangleCone<T> {
         hi: T,
     ) -> bool {
         use crate::solver::default::band_correction;
-        if T::precision_bits() > 53 {
+        if T::IS_MPFR {
             return false;
         }
         let (n, len) = (self.n, ds.len());
@@ -1092,7 +1092,7 @@ where
         let x00 = x[0];
         let x01 = x[1] * T::FRAC_1_SQRT_2();
         let x11 = x[2];
-        let (y00, y01, y11) = if T::precision_bits() > 64 {
+        let (y00, y01, y11) = if T::IS_MPFR {
             let t00 = T::dot_slices(&[a00, a01], &[x00, x01]);
             let t01 = T::dot_slices(&[a00, a01], &[x01, x11]);
             let t10 = T::dot_slices(&[a10, a11], &[x00, x01]);
@@ -1157,7 +1157,7 @@ where
     svec_to_mat(X, x);
 
     let __ts = crate::receipt::start();
-    let upper_only = if T::precision_bits() <= 64 {
+    let upper_only = if !T::IS_MPFR {
         match is_transpose {
             MatrixShape::T => {
                 tmp.mul(X, &Rx.t(), T::one(), T::zero());
@@ -1990,7 +1990,7 @@ where
             if tr == T::zero() {
                 T::zero()
             } else {
-                let det = if T::precision_bits() > 64 {
+                let det = if T::IS_MPFR {
                     T::dot_slices(&[as_, -bs_], &[cs_, bs_])
                 } else {
                     as_.mul_add(cs_, -(bs_ * bs_))
@@ -2012,13 +2012,13 @@ where
         let __ts = crate::receipt::start();
         // In binary64 a Cholesky shows a cap that does not bind about
         // 20× cheaper than the eigensolve.
-        if T::precision_bits() <= 53 && workΔ.nrows() > 3 && admits(workΔ, αmax, work) {
+        if !T::IS_MPFR && workΔ.nrows() > 3 && admits(workΔ, αmax, work) {
             crate::receipt::finish("cone_eigmin_capped", __ts);
             return αmax;
         }
-        let fast = if T::precision_bits() > 64 && workΔ.nrows() > 3 {
+        let fast = if T::IS_MPFR && workΔ.nrows() > 3 {
             eigval_min_f64(workΔ, αmax, work)
-        } else if T::precision_bits() <= 53 && workΔ.nrows() >= 128 {
+        } else if !T::IS_MPFR && workΔ.nrows() >= 128 {
             lanczos_eigval_min_f64(workΔ, αmax, work)
         } else {
             None

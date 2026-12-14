@@ -205,7 +205,7 @@ impl SparseParallel {
         self.long_index = Vec::new();
         self.long_lanes = Vec::new();
         self.long_exponents = Vec::new();
-        let exact = T::precision_bits() > 64 && a.nnz() >= 4 * a.m;
+        let exact = T::IS_MPFR && a.nnz() >= 4 * a.m;
         if !exact || self.symmetric {
             return;
         }
@@ -727,7 +727,7 @@ impl SparseParallel {
         if lanes.len() <= 1 && !long {
             if transpose {
                 a.t().gemv(y, x, alpha, beta);
-            } else if T::precision_bits() > 64 && a.nnz() >= 4 * a.m {
+            } else if T::IS_MPFR && a.nnz() >= 4 * a.m {
                 // Reuse prebuilt `self.entries` instead of rebuilding a fresh
                 // CSR transpose inside `_csc_axpby_N` on every call.
                 for (r, yr) in y.iter_mut().enumerate() {
@@ -776,7 +776,7 @@ impl SparseParallel {
                 y[r] = value;
             }
         }
-        let exact = T::precision_bits() > 64 && a.nnz() >= 4 * a.m;
+        let exact = T::IS_MPFR && a.nnz() >= 4 * a.m;
         if !exact || alpha == T::zero() {
             return;
         }
@@ -837,7 +837,7 @@ impl SparseParallel {
         if alpha == T::zero() {
             return;
         }
-        let wide = T::precision_bits() > 64;
+        let wide = T::IS_MPFR;
         if transpose {
             let (s, e) = (a.colptr[output], a.colptr[output + 1]);
             let terms = (s..e).map(|p| (&a.nzval[p], &x[a.rowval[p]]));

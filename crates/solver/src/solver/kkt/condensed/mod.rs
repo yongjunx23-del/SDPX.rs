@@ -1313,6 +1313,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 self.pool.as_ref(),
             );
         } else {
+            let timer = crate::receipt::start();
             Self::sparse_gemv(
                 self.mpi_world(),
                 self.sparse_products.as_ref(),
@@ -1326,6 +1327,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 T::one(),
                 T::one(),
             );
+            crate::receipt::finish("prepare_rhs.gemv", timer);
         }
         for (v, &row) in self.retained_rhs.iter_mut().zip(&self.retained_rows) {
             *v = bz[row];
@@ -1377,6 +1379,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 );
             }
         } else {
+            let timer = crate::receipt::start();
             Self::sparse_gemv(
                 self.mpi_world(),
                 self.sparse_products.as_ref(),
@@ -1390,10 +1393,16 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 T::one(),
                 T::zero(),
             );
+            crate::receipt::finish("recover_rhs.gemv", timer);
         }
         if !fused {
-            for (v, &b) in self.workz.iter_mut().zip(bz) {
-                *v -= b;
+            let sub = |(v, b): (&mut [T], &[T])| v.iter_mut().zip(b).for_each(|(v, &b)| *v -= b);
+            match self.pool.as_deref() {
+                Some(pool) => pool.install(|| match crate::algebra::row_chunk::<T>(bz.len()) {
+                    Some(c) => self.workz.par_chunks_mut(c).zip(bz.par_chunks(c)).for_each(sub),
+                    None => sub((&mut self.workz, bz)),
+                }),
+                None => sub((&mut self.workz, bz)),
             }
         }
         let block_timer = crate::receipt::start();

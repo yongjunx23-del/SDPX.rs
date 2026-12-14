@@ -326,7 +326,7 @@ fn accumulate_tile<T: FloatT>(
     // Binary64 BLAS Level-3 fast path: when `dense_vectors` is a contiguous
     // `width × rows` matrix and the non-alias left columns in this tile are
     // moderately dense, compute `D[c_min..width, :] * A_panel` in one `dgemm`.
-    if T::precision_bits() <= 53
+    if !T::IS_MPFR
         && nlive >= 8
         && rows >= 64
         && width > 0
@@ -782,7 +782,7 @@ fn transform_chunk_body<T: FloatT>(
     // - the second product `(Ginv * A_j) * Ginv` evaluates ONLY the upper
     //   triangle via fixed 32-column BLAS-3 panels (half the flops, bitwise
     //   invariant across chunk widths and thread counts).
-    let upper_only = T::precision_bits() <= 53 && n >= 32;
+    let upper_only = !T::IS_MPFR && n >= 32;
     let ld = chunk.len() * n;
     panels.mat2c.resize((ld, n));
     panels.mat3c.resize((ld, n));
@@ -1246,7 +1246,7 @@ impl<T: FloatT> PsdBlock<T> {
         let mut prefix_entries = 0u128;
         let mut read = vec![
             false;
-            if T::precision_bits() <= 53 {
+            if !T::IS_MPFR {
                 0
             } else {
                 rows_len
@@ -1256,8 +1256,8 @@ impl<T: FloatT> PsdBlock<T> {
         let mut wide_prefix_reads = Vec::new();
         for column in columns.iter_mut().filter(|_| generic) {
             prefix_entries += column.entries.len() as u128;
-            let rate: u128 = if T::precision_bits() <= 53 { 64 } else { 1 };
-            let dense = if T::precision_bits() <= 53 {
+            let rate: u128 = if !T::IS_MPFR { 64 } else { 1 };
+            let dense = if !T::IS_MPFR {
                 // Preserve the qualified batched-BLAS crossover until its
                 // replacement also wins end-to-end measurements.
                 4 * (n as u128).pow(3) + prefix_entries
@@ -1287,7 +1287,7 @@ impl<T: FloatT> PsdBlock<T> {
         // A packed coordinate is read only by left columns containing it.
         // Cache its first local use, including stored zeros and sparse columns.
         let mut dense_row_first = Vec::new();
-        if generic && T::precision_bits() <= 53 {
+        if generic && !T::IS_MPFR {
             dense_row_first.resize(rows_len, columns.len());
             for (ci, column) in columns.iter().enumerate() {
                 for e in &column.entries {
@@ -1321,7 +1321,7 @@ impl<T: FloatT> PsdBlock<T> {
                 plan
             })
             .collect();
-        let coefficient_support = if generic && T::precision_bits() <= 53 {
+        let coefficient_support = if generic && !T::IS_MPFR {
             columns
                 .iter()
                 .map(|column| {
@@ -1336,7 +1336,7 @@ impl<T: FloatT> PsdBlock<T> {
             Vec::new()
         };
         // Binary64 applies H through R; wide arithmetic uses G.
-        let (r_size, g_size) = if T::precision_bits() <= 53 {
+        let (r_size, g_size) = if !T::IS_MPFR {
             ((n, n), (0, 0))
         } else {
             ((0, 0), (n, n))
@@ -1400,7 +1400,7 @@ impl<T: FloatT> PsdBlock<T> {
                         .iter()
                         .map(|e| if e.i == e.j { 1u128 } else { 2 })
                         .sum::<u128>();
-                    dense_work += if T::precision_bits() <= 53 {
+                    dense_work += if !T::IS_MPFR {
                         2 * (n as u128).pow(3) + 2 * n as u128 * expanded + prefix_entries
                     } else {
                         // A sampled block has no coefficient reads before its operator attaches.
@@ -1467,7 +1467,7 @@ impl<T: FloatT> PsdBlock<T> {
     }
 
     fn use_batched_columns(&self) -> bool {
-        self.sampled.is_none() && !self.dense_indices.is_empty() && T::precision_bits() <= 53
+        self.sampled.is_none() && !self.dense_indices.is_empty() && !T::IS_MPFR
     }
 
     /// High-precision dense PSD Schur batching: when a non-sampled MPFR PSD
@@ -1477,7 +1477,7 @@ impl<T: FloatT> PsdBlock<T> {
     /// dense pairs in one exact RNS-BLAS `Vᵀ·A_blk` product (caching `A_blk`'s
     /// residues across iterations).
     fn use_batched_mpfr(&self) -> bool {
-        if T::precision_bits() <= 64 || self.sampled.is_some() {
+        if !T::IS_MPFR || self.sampled.is_some() {
             return false;
         }
         let width = self.dense_indices.len();
@@ -1757,7 +1757,7 @@ impl<T: FloatT> PsdBlock<T> {
             .iter()
             .map(|&ci| self.columns[ci].entries.len())
             .sum();
-        let keep_full_f64_slab = T::precision_bits() <= 53
+        let keep_full_f64_slab = !T::IS_MPFR
             && svec_n >= 64
             && width >= 8
             && svec_n.saturating_mul(width) <= 8 * 1024 * 1024
@@ -1939,7 +1939,7 @@ impl<T: FloatT> PsdBlock<T> {
         let c = &mut slots[s];
         c.vector.resize(triangular_number(n), T::zero());
         c.lazy = false;
-        if T::precision_bits() <= 64 {
+        if !T::IS_MPFR {
             c.product.resize((n, n));
             coefficient_product(
                 c.product.data_mut(),
@@ -2047,7 +2047,7 @@ impl<T: FloatT> PsdBlock<T> {
 
     /// The Schur entry of `left` against the dense right column in `c`.
     fn left_dot(&self, values: &[T], left: &Column, c: &mut ColumnWork<T>, n: usize) -> T {
-        if T::precision_bits() <= 64 {
+        if !T::IS_MPFR {
             let mut v = T::zero();
             for e in &left.entries {
                 v = crate::algebra::fast_fma(
@@ -2494,7 +2494,7 @@ impl<T: FloatT> PsdBlock<T> {
                 &mut self.rinv_cache,
             );
             mat_to_svec(y, &w.mat3);
-            if T::precision_bits() > 53 {
+            if T::IS_MPFR {
                 self.preimage.resize(y.len(), T::zero());
                 mat_to_svec(&mut self.preimage, &w.mat1);
             }
@@ -2510,7 +2510,7 @@ impl<T: FloatT> PsdBlock<T> {
     ) {
         with_block_work(self.Rinv.nrows(), |w: &mut BlockWork<T>| {
             svec_to_mat(&mut w.mat1, x);
-            if T::precision_bits() <= 53 {
+            if !T::IS_MPFR {
                 // binary64: apply H = R·Rᵀ (H⁻¹ = Rinvᵀ·Rinv) through its factor
                 // in two congruences. The squared G/Ginv lose cond(R)² accuracy
                 // near convergence, so refinement would converge to a different

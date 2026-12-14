@@ -10,9 +10,6 @@ pub(super) struct ConeThreading {
     pub(super) cone_chunk: usize,
     pub(super) lanes: Vec<Lane>,
     pub(super) sym_step_lanes: Vec<Lane>,
-    // A single large orthant, optionally with equality rows, uses disjoint
-    // elementwise chunks on the same worker pool.
-    pub(super) orthant_chunk: Option<usize>,
     // Inner (within-cone) work re-offered to the ambient pool only pays
     // when the cone budget has spare workers beyond its lanes.
     pub(super) inner_parallel: bool,
@@ -106,7 +103,7 @@ impl ConeThreading {
         }
         let has_board = cones.iter().any(|c| match c {
             SupportedCone::OpRelEntropyCone(_) | SupportedCone::OpRelEntropyLimitCone(_) => true,
-            SupportedCone::PSDTriangleCone(k) => T::precision_bits() > 64 && k.n > 8,
+            SupportedCone::PSDTriangleCone(k) => T::IS_MPFR && k.n > 8,
             _ => false,
         });
         let mut row = 0;
@@ -286,7 +283,7 @@ impl ConeThreading {
                     == 1
             })
             .filter(|c| c.numel() > 0)
-            .filter(|_| single_orthant || T::precision_bits() > 53)
+            .filter(|_| single_orthant || T::IS_MPFR)
             .map(|c| c.numel());
         let has_psd = cones
             .iter()
@@ -359,20 +356,20 @@ impl ConeThreading {
         // cones overlap the largest). Otherwise (`light`) PSD phases stay
         // serial and the pool stays only if the KKT factor runs on it
         // (`CompositeCone::release_idle_pool`).
-        let lone_large_f64_psd = T::precision_bits() <= 64
+        let lone_large_f64_psd = !T::IS_MPFR
             && cones
                 .iter()
                 .any(|c| matches!(c, SupportedCone::PSDTriangleCone(k) if k.n >= 128));
         // Binary64 ORE / ORE-Limit cones of order >= 8 split their S₀ assembly,
         // divided differences, and speculative step trials across the pool, so
         // they must never be flagged `light` (which would drop the idle pool).
-        let has_large_f64_ore = T::precision_bits() <= 64
+        let has_large_f64_ore = !T::IS_MPFR
             && cones.iter().any(|c| match c {
                 SupportedCone::OpRelEntropyCone(k) => k.n >= 8,
                 SupportedCone::OpRelEntropyLimitCone(k) => k.n >= 8,
                 _ => false,
             });
-        let light = T::precision_bits() <= 64
+        let light = !T::IS_MPFR
             && orthant_size.is_none()
             && !single_zero
             && !lone_large_f64_psd
@@ -388,9 +385,6 @@ impl ConeThreading {
         }
         // Contiguous lanes preserve original cone/data ordering and permit
         // safe slice splitting, without raw pointers or per-call job vectors.
-        let orthant_chunk = orthant_size
-            .filter(|_| cone_workers > 1)
-            .map(|n| n.div_ceil(cone_workers));
         // Deliberate over-splitting: balanced lanes follow a structural cost
         // model, so spare tasks are what lets work stealing absorb model error.
         // Measured worse when reduced to one lane per worker (w8 13.35 -> 14.37,
@@ -472,7 +466,6 @@ impl ConeThreading {
             cone_chunk,
             lanes,
             sym_step_lanes,
-            orthant_chunk,
             inner_parallel,
             lane_ways,
             step_lane_ways,
@@ -506,7 +499,7 @@ pub(super) fn useful_width<T: FloatT>(
     columns: Option<usize>,
     assembly: Option<u128>,
 ) -> usize {
-    if T::precision_bits() <= 64 {
+    if !T::IS_MPFR {
         return usize::MAX;
     }
     let unit = psd_unit::<T>();

@@ -35,7 +35,7 @@ impl<'a, T: FloatT> NormView<'a, T> {
 
     fn scan(&self) -> ScaledNorm<T> {
         assert_eq!(self.values.len(), self.scales.len());
-        if T::precision_bits() > 64
+        if T::IS_MPFR
             && rayon::current_thread_index().is_some()
             && self.values.len() >= POOLED_SCAN_MIN
         {
@@ -58,7 +58,7 @@ impl<'a, T: FloatT> NormView<'a, T> {
             });
             return ScaledNorm::from_exact_sumsq(sumsq);
         }
-        if T::precision_bits() > 64 {
+        if T::IS_MPFR {
             return crate::algebra::scratch::with_scratch(|buf: &mut Vec<T>| {
                 buf.clear();
                 buf.extend(self.values.iter().zip(self.scales).map(|(&v, &d)| v * d));

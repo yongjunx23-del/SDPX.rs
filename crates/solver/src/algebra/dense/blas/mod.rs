@@ -11,6 +11,8 @@ mod svd;
 pub(crate) use svd::*;
 
 mod gemm;
+mod gram;
+pub(crate) use gram::{exact_gram_upper, GramLayout};
 mod symv;
 mod syr2k;
 mod syrk;

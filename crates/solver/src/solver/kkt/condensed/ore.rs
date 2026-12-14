@@ -15,7 +15,7 @@ use super::*;
 /// binary64 ORE cones (`n >= 4`, via factored `L₀ᵀ` + SYRK).
 pub(super) fn eliminated_ore<T: FloatT>(n: usize) -> bool {
     crate::solver::cones::matrix_free::<T>(n)
-        || (T::PRECISION_BITS <= 53 && n >= 4 && crate::mpi::World::get().is_none())
+        || (!T::IS_MPFR && n >= 4 && crate::mpi::World::get().is_none())
 }
 
 /// Dispatch upper-triangle `C = alpha * op(A) * op(A)ᵀ` (or `Aᵀ * A`) with optional pool.
