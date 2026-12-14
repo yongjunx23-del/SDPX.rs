@@ -23,7 +23,7 @@ extern "C" {
 #define SDPX_PREPROCESS_ALL 7u
 
 typedef struct sdpx_handle sdpx_handle;
-typedef struct { uint32_t kind; uint32_t reserved; uint64_t count; const double *f64; const char *const *decimal; } sdpx_scalars; /* kind 0=f64, 1=decimal */
+typedef struct { uint32_t kind; uint32_t reserved; uint64_t count; const double *f64; const char *const *decimal; } sdpx_scalars; /* kind 0=f64, 1=decimal, 2=canonical LE wire bytes in decimal (reserved=0 or wire_size) */
 typedef struct { uint64_t rows, cols, nnz; const uint64_t *colptr, *rowval; sdpx_scalars values; } sdpx_csc;
 /* kind 0 zero,1 nonnegative,2 SOC,3 PSD triangle,4 exponential,5 power,
  * 6 generalized power, 7 operator relative entropy, 8 its limit cone. dim is
@@ -90,6 +90,21 @@ int32_t sdpx_prepare(const sdpx_csc *P, const sdpx_scalars *q, const sdpx_csc *A
 /* Sampled input entrypoint, introduced in ABI 3; uses current settings layout.
  * Factor arrays and blocks are copied before return, as with CSC inputs. */
 int32_t sdpx_prepare_sampled(const sdpx_csc *P, const sdpx_scalars *q, const sdpx_csc *A_linear, const sdpx_scalars *b, const sdpx_cone *cones, uint64_t cone_count, const sdpx_settings *settings, const sdpx_sampled_block *blocks, uint64_t block_count, sdpx_handle **out);
+/* Load a compact binary (.sdpxb) conic problem file directly in Rust using the
+ * supplied settings. Avoids host-side parsing and copying. */
+int32_t sdpx_prepare_file(const char *path, const sdpx_settings *settings, sdpx_handle **out);
+/* Query canonical binary wire tag and per-scalar byte width for precision_bits
+ * (e.g., 53 -> 8 bytes, 128 -> 28 bytes, 256 -> 44 bytes). */
+int32_t sdpx_wire_info(uint32_t precision_bits, uint64_t *wire_tag, uint32_t *wire_size);
+/* Configure periodic (+ completion) checkpoint writing; path==NULL disables. */
+int32_t sdpx_set_checkpoint(sdpx_handle *handle, const char *path, uint32_t every);
+/* Configure and validate file-based restart (exact continuation, nearby hot
+ * start, or append-cone warm start). path==NULL clears any configured restart. */
+int32_t sdpx_set_restart(sdpx_handle *handle, const char *path);
+/* Zero-disk in-memory warm start from src's last solved iterate into dst.
+ * Supports dst==src (after sdpx_update for 2D angle scans) and dst!=src with
+ * identical structure or newly appended cones (cutting-plane / active-set). */
+int32_t sdpx_warm_start_from(sdpx_handle *dst, sdpx_handle *src);
 int32_t sdpx_solve(sdpx_handle *handle);
 /* Both q and b required; dimensions fixed. Successful update invalidates result.
  * prepare may change the internal structure when preprocessing is enabled.
@@ -110,6 +125,9 @@ int32_t sdpx_get_solver_name(sdpx_handle *handle, char *out, uint64_t capacity, 
  * required always receives number of doubles/bytes required. */
 int32_t sdpx_result_f64(sdpx_handle *handle, double *out, uint64_t capacity, uint64_t *required);
 int32_t sdpx_result_decimal(sdpx_handle *handle, char *out, uint64_t capacity, uint64_t *required);
+/* Lossless canonical LE binary wire output in the same order (n+2m+6 scalars).
+ * Query with NULL,0; required receives byte count. */
+int32_t sdpx_result_wire(sdpx_handle *handle, uint8_t *out, uint64_t capacity, uint64_t *required);
 /* Thread-local most recent error: copy NUL-terminated text; returns bytes
  * including NUL needed, truncates safely when capacity is smaller. */
 uint64_t sdpx_last_error(char *out, uint64_t capacity);

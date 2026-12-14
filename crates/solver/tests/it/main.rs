@@ -11,6 +11,7 @@ mod basic_qp;
 mod basic_sdp;
 mod basic_socp;
 mod basic_unconstrained;
+mod binary_format;
 mod callbacks;
 mod checkpoint;
 mod data_updating;

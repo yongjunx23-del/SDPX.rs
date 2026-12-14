@@ -8,8 +8,8 @@
 
 use crate::algebra::{CscMatrix, FloatT};
 use crate::solver::{
-    DataUpdateError, DefaultSettings, DefaultSolver, IPSolver, SampledBlock, SolverError,
-    SupportedConeT,
+    BinaryProblem, DataUpdateError, DefaultSettings, DefaultSolver, IPSolver, SampledBlock,
+    SolverError, SupportedConeT,
 };
 
 #[cfg(feature = "serde")]
@@ -48,6 +48,11 @@ pub trait PrecompiledSolver: FloatT {
         solver: &mut DefaultSolver<Self>,
         b: &[Self],
     ) -> Result<(), DataUpdateError>;
+
+    fn precompiled_binary_into_solver(
+        problem: BinaryProblem<Self>,
+        settings: DefaultSettings<Self>,
+    ) -> Result<DefaultSolver<Self>, SolverError>;
 
     #[cfg(feature = "serde")]
     fn precompiled_into_solver(
@@ -103,6 +108,14 @@ macro_rules! impl_precompiled_solver {
                     b: &[Self],
                 ) -> Result<(), DataUpdateError> {
                     solver.update_b(b)
+                }
+
+                #[inline(never)]
+                fn precompiled_binary_into_solver(
+                    problem: BinaryProblem<Self>,
+                    settings: DefaultSettings<Self>,
+                ) -> Result<DefaultSolver<Self>, SolverError> {
+                    problem.into_solver_with_settings(settings)
                 }
 
                 #[cfg(feature = "serde")]

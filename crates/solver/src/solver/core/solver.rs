@@ -146,6 +146,14 @@ pub struct Solver<T: FloatT> {
     /// The scaling of the current iterate, formed during its residual update
     /// (`evaluate`), with its success and strategy, for the next `scale`.
     pub(crate) prescaled: Option<(bool, ScalingStrategy)>,
+    /// Optional in-memory warm-start checkpoint (zero-disk warm start for FFI/Rust).
+    pub(crate) restart_checkpoint: Option<Box<crate::solver::core::Checkpoint<T>>>,
+    /// `(iter, values_hash)` of the pre-unscale internal iterate preserved in
+    /// `self.step_lhs` at the end of the last `solve()`.
+    pub(crate) last_iterate_meta: Option<(u32, u64)>,
+    /// Iteration number of the most recently written checkpoint file during the
+    /// current `solve()`, used to avoid duplicate writes at `finish()`.
+    pub(crate) last_checkpoint_iter: Option<u32>,
 }
 
 fn _print_banner(out: &mut dyn Write, is_verbose: bool) -> std::io::Result<()> {
@@ -192,9 +200,56 @@ impl<T: FloatT> Solver<T> {
         self.callbacks.checkpoint.every = every.max(1);
     }
 
-    /// Start the next `solve` from a checkpoint instead of the default start.
+    /// Disable periodic/completion checkpoint writing.
+    pub fn clear_checkpoint(&mut self) {
+        self.callbacks.checkpoint.path = None;
+    }
+
+    /// Start the next `solve` from a checkpoint file instead of the default start.
     pub fn set_restart(&mut self, path: impl Into<std::path::PathBuf>) {
         self.callbacks.checkpoint.restart = Some(path.into());
+        self.restart_checkpoint = None;
+    }
+
+    /// Start the next `solve` from an in-memory [`Checkpoint`] (exact
+    /// continuation, nearby hot start, or append-cone warm start).
+    pub fn set_restart_checkpoint(&mut self, checkpoint: crate::solver::core::Checkpoint<T>) {
+        self.restart_checkpoint = Some(Box::new(checkpoint));
+        self.callbacks.checkpoint.restart = None;
+    }
+
+    /// Clear any configured file or in-memory restart so the next `solve` uses
+    /// the default starting point.
+    pub fn clear_restart(&mut self) {
+        self.callbacks.checkpoint.restart = None;
+        self.restart_checkpoint = None;
+    }
+
+    /// Snapshot the last solved internal iterate as an in-memory [`Checkpoint`]
+    /// for zero-disk warm starting of another (or updated) solver instance.
+    pub fn snapshot_checkpoint(&self) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
+        let Some((iter, values_hash)) = self.last_iterate_meta else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "solver has no valid solved internal iterate to snapshot",
+            ));
+        };
+        self.step_lhs
+            .snapshot_checkpoint(&self.data, iter, values_hash)
+    }
+
+    /// Configure this solver to warm-start from `src`'s last solved iterate
+    /// (supports identical structure, nearby `q`/`b`, and appended cones),
+    /// validating compatibility before mutating `self`.
+    pub fn warm_start_from(&mut self, src: &Self) -> std::io::Result<()> {
+        let ckpt = src.snapshot_checkpoint()?;
+        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
+        self.set_restart_checkpoint(ckpt);
+        Ok(())
+    }
+
+    fn has_restart(&self) -> bool {
+        self.callbacks.checkpoint.restart.is_some() || self.restart_checkpoint.is_some()
     }
 
     pub fn settings(&self) -> &DefaultSettings<T> {
@@ -207,15 +262,20 @@ impl<T: FloatT> Solver<T> {
         Ok(())
     }
 
-    /// Check that the restart file (if any) matches this problem and precision.
+    /// Check that the restart source (file or in-memory checkpoint) matches
+    /// this problem (exact structure, nearby same-cone structure, or compatible
+    /// cone prefix) and precision.
     pub fn check_restart(&self) -> std::io::Result<()> {
+        if let Some(ckpt) = &self.restart_checkpoint {
+            return DefaultVariables::validate_checkpoint(&self.data, ckpt);
+        }
         match &self.callbacks.checkpoint.restart {
             None => Ok(()),
-            Some(path) => self
-                .variables
-                .new_like()
-                .read_checkpoint(&self.data, path)
-                .map(|_| ()),
+            Some(path) => {
+                let ckpt =
+                    crate::solver::core::checkpoint::read::<T>(path, self.data.n, self.data.m)?;
+                DefaultVariables::validate_checkpoint(&self.data, &ckpt)
+            }
         }
     }
 }
@@ -267,6 +327,8 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         timeit! {"solve"; {
         self.start_tau = None;
         self.chase_sides = None;
+        self.last_iterate_meta = None;
+        self.last_checkpoint_iter = None;
         timeit! {"default start"; {
             self.start_point();
         }}
@@ -312,7 +374,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             if let (Some(reference), true, true, false) = (
                 reference,
                 self.settings.auto_start_scale,
-                self.callbacks.checkpoint.restart.is_none(),
+                !self.has_restart(),
                 self.variables.fixed_tau,
             ) {
                 let (tau, gap) = (self.variables.τ, self.info.gap_rel);
@@ -340,7 +402,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             }
             if self.settings.fixed_tau_phase
                 && !self.variables.fixed_tau
-                && self.callbacks.checkpoint.restart.is_none()
+                && !self.has_restart()
                 && switch.observe(
                     gap,
                     tau,
@@ -408,7 +470,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 && tau < T::one()
                 && best_gap > (1e-6).as_T()
                 && state.iter < self.settings.max_iter
-                && self.callbacks.checkpoint.restart.is_none())
+                && !self.has_restart())
         {
             break 'attempts;
         }
@@ -498,15 +560,27 @@ impl Flow {
 }
 
 impl<T: FloatT> Solver<T> {
-    /// Initial point: the default start, or a checkpoint to restart from.
+    /// Initial point: a configured restart (in-memory or file) or the default start.
     fn start_point(&mut self) {
-        self.default_start();
+        if let Some(ckpt) = self.restart_checkpoint.as_deref() {
+            self.variables
+                .apply_checkpoint(&self.data, &mut self.cones, Some(&mut self.residuals), ckpt)
+                .unwrap_or_else(|e| panic!("in-memory warm start failed: {e}"));
+            return;
+        }
         if let Some(path) = self.callbacks.checkpoint.restart.clone() {
             // validated by `check_restart`; the same file is read on every rank
             self.variables
-                .read_checkpoint(&self.data, &path)
+                .read_checkpoint_with_cones(
+                    &self.data,
+                    &mut self.cones,
+                    Some(&mut self.residuals),
+                    &path,
+                )
                 .unwrap_or_else(|e| panic!("restart from {}: {e}", path.display()));
+            return;
         }
+        self.default_start();
     }
 
     /// Residuals, μ and convergence measures of the current iterate.
@@ -605,6 +679,36 @@ impl<T: FloatT> Solver<T> {
         if iter > 0 && iter % self.callbacks.checkpoint.every.max(1) == 0 && crate::mpi::is_root() {
             if let Err(e) = self.variables.write_checkpoint(&self.data, path, iter) {
                 eprintln!("checkpoint {}: {e}", path.display());
+            } else {
+                self.last_checkpoint_iter = Some(iter);
+            }
+        }
+    }
+
+    /// Write the final accepted iterate at the end of `solve()` (before unscaling)
+    /// when `--checkpoint` is set and this iteration was not already written.
+    fn write_checkpoint_final(&mut self, iter: u32) {
+        let Some(path) = self.callbacks.checkpoint.path.as_deref() else {
+            return;
+        };
+        if self.last_checkpoint_iter == Some(iter) || !crate::mpi::is_root() {
+            return;
+        }
+        if matches!(
+            self.info.status,
+            SolverStatus::NumericalError | SolverStatus::Unsolved
+        ) {
+            return;
+        }
+        if self.variables.τ > T::zero()
+            && self.variables.κ > T::zero()
+            && self.variables.τ.is_finite()
+            && self.variables.κ.is_finite()
+        {
+            if let Err(e) = self.variables.write_checkpoint(&self.data, path, iter) {
+                eprintln!("checkpoint {}: {e}", path.display());
+            } else {
+                self.last_checkpoint_iter = Some(iter);
             }
         }
     }
@@ -889,6 +993,18 @@ impl<T: FloatT> Solver<T> {
             );
         }
         self.info.post_process(&self.residuals, &self.settings);
+        // Preserve the pre-unscale internal iterate for zero-disk warm starts
+        // and write the final checkpoint if configured.
+        if self.variables.τ > T::zero()
+            && self.variables.κ > T::zero()
+            && self.variables.τ.is_finite()
+            && self.variables.κ.is_finite()
+        {
+            self.step_lhs.copy_from(&self.variables);
+            self.last_iterate_meta =
+                Some((self.info.iterations, self.data.checkpoint_identity().values));
+        }
+        self.write_checkpoint_final(self.info.iterations);
         self.solution
             .post_process(&self.data, &mut self.variables, &self.info);
     }
@@ -920,7 +1036,7 @@ impl<T: FloatT> Solver<T> {
                 && self.settings.auto_start_scale
                 && self.start_tau.is_none()
                 && self.settings.initial_tau == T::one()
-                && self.callbacks.checkpoint.restart.is_none()
+                && !self.has_restart()
                 && self.variables.slack_dual_scale() > (CHASE_START_SCALE).as_T()
             {
                 // Only the primal starts at this scale; the dual keeps
@@ -965,7 +1081,7 @@ impl<T: FloatT> Solver<T> {
                 dual_start = (!restart || chased_within)
                     && self.settings.initial_tau == T::one()
                     && self.start_tau.is_some_and(|t| t < T::one())
-                    && self.callbacks.checkpoint.restart.is_none()
+                    && !self.has_restart()
                     && self.variables.unit_primal_initialization(&self.cones);
                 if !dual_start {
                     self.variables.unit_initialization(&self.cones);

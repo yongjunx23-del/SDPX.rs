@@ -3,13 +3,15 @@ use sdpx_arithmetic::{with_frontend_precisions, MpFloat, FRONTEND_PRECISION_HELP
 use sdpx_solver::{
     algebra::CscMatrix,
     solver::{
-        DefaultSettings, DefaultSolver, PrecompiledSolver, SampledBlock as CoreSampledBlock,
-        SupportedConeT,
+        BinaryProblem, DefaultSettings, DefaultSolver, PrecompiledSolver,
+        SampledBlock as CoreSampledBlock, SupportedConeT,
     },
 };
 use std::{
     cell::RefCell,
     ffi::{c_char, CStr},
+    fs::File,
+    io::BufReader,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
     sync::{Mutex, TryLockError},
@@ -201,7 +203,7 @@ where
     }
 }
 unsafe fn scalars<T: Scalar>(a: &Scalars) -> Result<Vec<T>> {
-    if a.reserved != 0 {
+    if a.kind != 2 && a.reserved != 0 {
         return Err(invalid("nonzero scalar reserved field"));
     }
     let v: Vec<T> = match a.kind {
@@ -213,6 +215,27 @@ unsafe fn scalars<T: Scalar>(a: &Scalars) -> Result<Vec<T>> {
             .iter()
             .map(|p| T::decimal(string(*p)?))
             .collect::<Result<_>>()?,
+        2 => {
+            let size =
+                T::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
+            if a.reserved != 0 && a.reserved as usize != size {
+                return Err(invalid(format!(
+                    "wire scalar width {} does not match precision width {}",
+                    a.reserved, size
+                )));
+            }
+            let total_bytes = a
+                .count
+                .checked_mul(size as u64)
+                .ok_or_else(|| invalid("wire byte length overflow"))?;
+            let bytes = array(a.decimal.cast::<u8>(), total_bytes)?;
+            bytes
+                .chunks_exact(size)
+                .map(|chunk| {
+                    T::read_wire(chunk).ok_or_else(|| invalid("corrupt binary wire scalar"))
+                })
+                .collect::<Result<_>>()?
+        }
         _ => return Err(invalid("unknown scalar encoding")),
     };
     if v.iter().any(|v| !v.is_finite()) {
@@ -430,6 +453,76 @@ impl<T: Scalar> Typed<T> {
             solved: false,
         })
     }
+    unsafe fn prepare_file(path: &str, s: &Settings) -> Result<Self> {
+        let settings = settings(s)?;
+        let file = File::open(path).map_err(|e| invalid(format!("open {path}: {e}")))?;
+        let reader = BufReader::with_capacity(4 << 20, file);
+        let bin = BinaryProblem::<T>::read(reader).map_err(|e| invalid(e.to_string()))?;
+        let solver =
+            T::precompiled_binary_into_solver(bin, settings).map_err(|e| invalid(e.to_string()))?;
+        Ok(Self {
+            solver,
+            bits: s.precision_bits,
+            solved: false,
+        })
+    }
+    fn set_checkpoint(&mut self, path: Option<&str>, every: u32) -> Result<()> {
+        match path {
+            Some(p) => self.solver.set_checkpoint(p, every.max(1)),
+            None => self.solver.clear_checkpoint(),
+        }
+        Ok(())
+    }
+    fn set_restart(&mut self, path: Option<&str>) -> Result<()> {
+        match path {
+            Some(p) => {
+                self.solver.set_restart(p);
+                if let Err(e) = self.solver.check_restart() {
+                    self.solver.clear_restart();
+                    return Err(invalid(format!("restart {p}: {e}")));
+                }
+            }
+            None => self.solver.clear_restart(),
+        }
+        Ok(())
+    }
+    fn warm_start_from_self(&mut self) -> Result<()> {
+        let ckpt = self
+            .solver
+            .snapshot_checkpoint()
+            .map_err(|e| invalid(e.to_string()))?;
+        self.solver.set_restart_checkpoint(ckpt);
+        if let Err(e) = self.solver.check_restart() {
+            self.solver.clear_restart();
+            return Err(invalid(e.to_string()));
+        }
+        Ok(())
+    }
+    fn warm_start_from(&mut self, src: &Self) -> Result<()> {
+        self.solver
+            .warm_start_from(&src.solver)
+            .map_err(|e| invalid(e.to_string()))
+    }
+    fn wire_result(&self) -> Result<Vec<u8>> {
+        if !self.solved {
+            return Err((7, "solve required before reading result".into()));
+        }
+        let size = T::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
+        let s = &self.solver.solution;
+        let tail = self.scalars_tail();
+        let total = s.x.len() + s.z.len() + s.s.len() + tail.len();
+        let mut bytes = vec![0u8; total * size];
+        let mut offset = 0usize;
+        for slice in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
+            for &x in slice {
+                if !x.write_wire(&mut bytes[offset..offset + size]) {
+                    return Err(invalid("scalar has no binary wire encoding"));
+                }
+                offset += size;
+            }
+        }
+        Ok(bytes)
+    }
     fn solve(&mut self) -> Result<()> {
         self.solved = false;
         T::precompiled_solve(&mut self.solver);
@@ -609,6 +702,37 @@ macro_rules! prepare_engine {
         }
     };
 }
+macro_rules! prepare_file_engine {
+    ([($path:ident, $s:ident)]
+     $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
+        match $s.precision_bits {
+            $($bits => Engine::$variant(Typed::prepare_file($path, $s)?),)*
+            _ => return Err((2, format!("unsupported precision; use {FRONTEND_PRECISION_HELP}"))),
+        }
+    };
+}
+macro_rules! wire_info_engine {
+    ([($bits_in:ident)]
+     $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
+        match $bits_in {
+            $($bits => (
+                <$scalar as sdpx_arithmetic::Scalar>::wire_tag(),
+                <$scalar as sdpx_arithmetic::Scalar>::wire_size()
+                    .ok_or_else(|| invalid("scalar has no wire encoding"))? as u32,
+            ),)*
+            _ => return Err((2, format!("unsupported precision; use {FRONTEND_PRECISION_HELP}"))),
+        }
+    };
+}
+macro_rules! warm_start_pair {
+    ([($dst:ident, $src:ident)]
+     $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
+        match ($dst, $src) {
+            $((Engine::$variant(d), Engine::$variant(s)) => d.warm_start_from(s),)*
+            _ => Err(invalid("warm_start_from requires matching solver precisions")),
+        }
+    };
+}
 struct State {
     engine: Engine,
     poisoned: bool,
@@ -710,6 +834,111 @@ unsafe fn prepare_entry(
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn sdpx_prepare_file(
+    path: *const c_char,
+    s: *const Settings,
+    out: *mut *mut Handle,
+) -> i32 {
+    boundary(|| {
+        pointer(out)?;
+        ptr::write(out, ptr::null_mut());
+        let path = string(path)?;
+        let s = reference(s)?;
+        validate_settings_layout(s)?;
+        let engine = with_frontend_precisions!(prepare_file_engine, (path, s));
+        ptr::write(
+            out,
+            Box::into_raw(Box::new(Handle {
+                state: Mutex::new(State {
+                    engine,
+                    poisoned: false,
+                }),
+            })),
+        );
+        Ok(())
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_wire_info(
+    precision_bits: u32,
+    wire_tag: *mut u64,
+    wire_size: *mut u32,
+) -> i32 {
+    boundary(|| {
+        pointer(wire_tag)?;
+        pointer(wire_size)?;
+        let (tag, size) = with_frontend_precisions!(wire_info_engine, (precision_bits));
+        ptr::write(wire_tag, tag);
+        ptr::write(wire_size, size);
+        Ok(())
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_set_checkpoint(
+    h: *mut Handle,
+    path: *const c_char,
+    every: u32,
+) -> i32 {
+    boundary(|| {
+        let path = if path.is_null() {
+            None
+        } else {
+            Some(string(path)?)
+        };
+        operate(h, |e| dispatch!(e, s, s.set_checkpoint(path, every)))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_set_restart(h: *mut Handle, path: *const c_char) -> i32 {
+    boundary(|| {
+        let path = if path.is_null() {
+            None
+        } else {
+            Some(string(path)?)
+        };
+        operate(h, |e| dispatch!(e, s, s.set_restart(path)))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_warm_start_from(dst: *mut Handle, src: *mut Handle) -> i32 {
+    boundary(|| {
+        if dst == src {
+            return operate(dst, |e| dispatch!(e, s, s.warm_start_from_self()));
+        }
+        let src_ref = reference(src)?;
+        let dst_ref = reference(dst)?;
+        let src_state = match src_ref.state.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::WouldBlock) => return Err((3, "source handle is busy".into())),
+            Err(TryLockError::Poisoned(_)) => return Err((4, "source handle is poisoned".into())),
+        };
+        if src_state.poisoned {
+            return Err((4, "source handle is poisoned".into()));
+        }
+        let mut dst_state = match dst_ref.state.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::WouldBlock) => return Err((3, "destination handle is busy".into())),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err((4, "destination handle is poisoned".into()))
+            }
+        };
+        if dst_state.poisoned {
+            return Err((4, "destination handle is poisoned".into()));
+        }
+        let dst_eng = &mut dst_state.engine;
+        let src_eng = &src_state.engine;
+        match catch_unwind(AssertUnwindSafe(|| {
+            with_frontend_precisions!(warm_start_pair, (dst_eng, src_eng))
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                dst_state.poisoned = true;
+                Err((5, "solver panic; handle poisoned, destroy required".into()))
+            }
+        }
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn sdpx_solve(h: *mut Handle) -> i32 {
     boundary(|| operate(h, |e| dispatch!(e, s, s.solve())))
 }
@@ -808,6 +1037,19 @@ pub unsafe extern "C" fn sdpx_result_decimal(
                 capacity,
                 required,
             )
+        })
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_result_wire(
+    h: *mut Handle,
+    out: *mut u8,
+    capacity: u64,
+    required: *mut u64,
+) -> i32 {
+    boundary(|| {
+        operate(h, |e| {
+            output(&dispatch!(e, s, s.wire_result())?, out, capacity, required)
         })
     })
 }

@@ -479,13 +479,13 @@ mod tests {
     }
 }
 
-fn sanitize_settings<T: FloatT>(settings: &mut DefaultSettings<T>) {
+pub(super) fn sanitize_settings<T: FloatT>(settings: &mut DefaultSettings<T>) {
     if settings.time_limit == f64::INFINITY {
         settings.time_limit = f64::MAX;
     }
 }
 
-fn desanitize_settings<T: FloatT>(settings: &mut DefaultSettings<T>) {
+pub(super) fn desanitize_settings<T: FloatT>(settings: &mut DefaultSettings<T>) {
     if settings.time_limit == f64::MAX {
         settings.time_limit = f64::INFINITY;
     }

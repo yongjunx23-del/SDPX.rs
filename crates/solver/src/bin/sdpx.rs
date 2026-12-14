@@ -19,15 +19,18 @@ Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
                      [--threads N] [--quiet]\n\
                      [--checkpoint FILE [--checkpoint-every N]] [--restart FILE]\n\
 BITS defaults to 53 (Float64); see the compiled precision list below.\n\
-INPUT is conic JSON, an SDPB sampled JSON directory, or '-'\n\
-for stdin. MPFR coefficients use decimal strings, never fractional\n\
-JSON numbers. --settings replaces input settings; unspecified settings use core\n\
-defaults. Progress goes to stderr, one JSON result to stdout or --output.\n\
+INPUT is conic JSON, compact binary (.sdpxb), an SDPB sampled JSON directory,\n\
+or '-' for stdin (auto-detected). MPFR JSON coefficients use decimal strings,\n\
+never fractional JSON numbers. --settings replaces input settings; unspecified\n\
+settings use core defaults. Progress goes to stderr, one JSON result to stdout\n\
+or --output.\n\
 Under MPI (`mpirun -np R sdpx INPUT --threads T`), all ranks share the unified\n\
 hybrid MPI+Rayon solver path.\n\
---checkpoint writes the accepted iterate every N (default 10) iterations;\n\
+--checkpoint writes the accepted iterate every N (default 10) iterations and\n\
+on solve completion;\n\
 --restart starts from such a file: an exact continuation for the same input,\n\
-or a hot start for a nearby input with the same structure and precision.\n\
+a hot start for a nearby input (e.g. rotated q), or an append-cone warm start\n\
+when new cones/rows are appended (cutting-plane / active-set).\n\
 The iteration counter restarts from zero.\n\
 Exit: 0 fully solved/infeasible; 2 incomplete/reduced accuracy; 1 input/I/O error.";
 
@@ -231,12 +234,17 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                 if mpi.size() > 1 {
                     return Err("MPI stdin is not supported; use a shared input file".into());
                 }
-                within_threads(load_threads, || JsonProblem::<T>::read(io::stdin().lock()))??
+                within_threads(load_threads, || {
+                    JsonProblem::<T>::read_auto(BufReader::with_capacity(
+                        4 << 20,
+                        io::stdin().lock(),
+                    ))
+                })??
             } else {
                 // High-precision arrays decode on the pool after the read.
                 // A 4 MiB buffer avoids tens of thousands of 8 KiB reads on parallel filesystems.
                 let file = BufReader::with_capacity(4 << 20, File::open(path)?);
-                within_threads(load_threads, move || JsonProblem::<T>::read(file))??
+                within_threads(load_threads, move || JsonProblem::<T>::read_auto(file))??
             };
             if let Some(path) = &options.settings {
                 problem.settings = serde_json::from_reader(BufReader::new(File::open(path)?))?;

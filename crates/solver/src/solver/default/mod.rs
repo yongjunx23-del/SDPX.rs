@@ -3,6 +3,7 @@
 
 #![allow(non_snake_case)]
 
+mod binary;
 mod data_updating;
 mod equilibration;
 mod info;
@@ -21,6 +22,7 @@ mod variables;
 use crate::solver::sampled::*;
 
 // export flattened
+pub use binary::{BinaryOptions, BinaryProblem, SDPXB_MAGIC};
 pub use data_updating::*;
 pub use equilibration::*;
 pub use info::*;

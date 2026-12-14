@@ -6,5 +6,6 @@ pub(crate) mod checkpoint;
 mod homogenize;
 mod settings;
 mod solver;
+pub use checkpoint::Checkpoint;
 pub use settings::*;
 pub use solver::*;

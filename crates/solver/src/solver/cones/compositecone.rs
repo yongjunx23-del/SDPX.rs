@@ -115,6 +115,10 @@ where
             mpi_cost_step: 0,
         }
     }
+
+    pub(crate) fn cones_and_ranges_mut(&mut self) -> (&mut [SupportedCone<T>], &[Range<usize>]) {
+        (&mut self.cones, &self.rng_cones)
+    }
 }
 
 fn make_rng_cones<T>(cones: &[SupportedCone<T>]) -> Vec<Range<usize>>

@@ -1,0 +1,738 @@
+//! Compact binary conic problem format (`.sdpxb`).
+//!
+//! Layout (all multi-byte integers and scalars are little-endian):
+//! - Fixed 80-byte header:
+//!   - `[0..8]`   magic `b"SDPXB\0\x01\0"`
+//!   - `[8..12]`  flags:
+//!       - bit 0 (`1`): CSC `colptr`/`rowval` encoded as `u32` (else `u64`)
+//!       - bit 1 (`2`): scalars encoded in SDPX canonical wire format (else raw IEEE-754 `f64`)
+//!       - bit 2 (`4`): trailing UTF-8 JSON settings object present
+//!       - bit 3 (`8`): sampled PSD blocks section present
+//!   - `[12..16]` `scalar_bytes: u32` (`8` for raw `f64`, `T::wire_size()` for wire scalars)
+//!   - `[16..24]` `scalar_wire_tag: u64` (`0` for raw `f64`, `T::wire_tag()` for wire scalars)
+//!   - `[24..32]` `n: u64` (number of primal variables)
+//!   - `[32..40]` `m: u64` (number of constraint rows)
+//!   - `[40..48]` `nnz_p: u64`
+//!   - `[48..56]` `nnz_a: u64`
+//!   - `[56..64]` `cone_count: u64`
+//!   - `[64..72]` `sampled_count: u64`
+//!   - `[72..80]` `settings_len: u64`
+//! - Cones (`cone_count` records): `(kind: u32, aux: u32, dim: u64)` followed by
+//!   cone `alpha` scalars (`1` for PowerCone, `aux` for GenPowerCone, `0` otherwise).
+//! - CSC `P`: `colptr[n + 1]`, `rowval[nnz_p]`, `nzval[nnz_p]`
+//! - Vector `q`: `q[n]`
+//! - CSC `A`: `colptr[n + 1]`, `rowval[nnz_a]`, `nzval[nnz_a]`
+//! - Vector `b`: `b[m]`
+//! - Sampled blocks (`sampled_count` records):
+//!   `(row_start, column_start, dim, basis_rows, basis_cols)` as `u64`,
+//!   then `basis[basis_rows * basis_cols]` and `weights[dim*(dim+1)/2 * basis_cols]`.
+//! - Optional settings JSON blob (`settings_len` UTF-8 bytes).
+
+use crate::algebra::{CscMatrix, FloatT};
+use crate::solver::{DefaultSolver, SampledBlock, SolverError, SupportedConeT};
+use rayon::prelude::*;
+use std::io::{Error, ErrorKind, Read, Write};
+
+/// 8-byte file header magic for `.sdpxb` binary conic problem files (version 1).
+pub const SDPXB_MAGIC: &[u8; 8] = b"SDPXB\0\x01\0";
+
+const HEADER_BYTES: usize = 80;
+const FLAG_INDEX_U32: u32 = 1 << 0;
+const FLAG_SCALAR_WIRE: u32 = 1 << 1;
+const FLAG_HAS_SETTINGS: u32 = 1 << 2;
+const FLAG_HAS_SAMPLED: u32 = 1 << 3;
+const ALL_FLAGS: u32 = FLAG_INDEX_U32 | FLAG_SCALAR_WIRE | FLAG_HAS_SETTINGS | FLAG_HAS_SAMPLED;
+
+const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+/// Elements decoded per streaming chunk (bounds scratch memory & prevents corrupt-header OOM).
+const CHUNK_ELEMS: usize = 1 << 18;
+/// Parallel decode threshold within a chunk.
+const PAR_THRESHOLD: usize = 1 << 14;
+
+/// Encoding options for writing `.sdpxb` binary conic problem files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryOptions {
+    /// Use `u32` CSC indices when all dimensions and `nnz` fit in `u32` (halves index size).
+    pub index_u32: bool,
+    /// Encode scalars in SDPX's canonical wire format (`T::write_wire`) for exact
+    /// lossless MPFR representation; when `false`, encode raw IEEE-754 `f64` (8 bytes/scalar),
+    /// which can be loaded into any precision via `T::from_f64`.
+    pub wire_scalars: bool,
+    /// Include the serialized settings JSON blob in the file.
+    pub include_settings: bool,
+}
+
+impl BinaryOptions {
+    /// Default options for scalar type `T`: `u32` indices when possible, raw `f64`
+    /// for 53-bit `f64` and exact canonical wire format for MPFR precisions.
+    pub fn default_for<T: FloatT>() -> Self {
+        Self {
+            index_u32: true,
+            wire_scalars: T::precision_bits() > 53,
+            include_settings: true,
+        }
+    }
+}
+
+impl Default for BinaryOptions {
+    fn default() -> Self {
+        Self {
+            index_u32: true,
+            wire_scalars: false,
+            include_settings: true,
+        }
+    }
+}
+
+/// Serde-free binary conic problem representation (usable from both CLI and C-ABI).
+#[allow(non_snake_case)]
+pub struct BinaryProblem<T: FloatT> {
+    /// Upper-triangle quadratic objective matrix (`n x n`).
+    pub P: CscMatrix<T>,
+    /// Linear objective vector (`n`).
+    pub q: Vec<T>,
+    /// Constraint matrix (`m x n`; ordinary entries only when sampled blocks are present).
+    pub A: CscMatrix<T>,
+    /// Constraint right-hand side vector (`m`).
+    pub b: Vec<T>,
+    /// Ordered cone descriptors.
+    pub cones: Vec<SupportedConeT<T>>,
+    /// Factor-authoritative sampled PSD blocks.
+    pub sampled: Vec<SampledBlock<T>>,
+    /// Raw UTF-8 JSON bytes of optional embedded settings (empty if absent).
+    pub settings_json: Vec<u8>,
+}
+
+fn bad(msg: impl Into<String>) -> SolverError {
+    SolverError::IoError(Error::new(ErrorKind::InvalidData, msg.into()))
+}
+
+fn to_usize(v: u64, what: &str) -> Result<usize, SolverError> {
+    usize::try_from(v).map_err(|_| bad(format!("{what} overflows host usize")))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+#[derive(Clone, Copy)]
+enum ScalarFormat {
+    F64,
+    Wire { size: usize },
+}
+
+fn read_indices(
+    reader: &mut impl Read,
+    count: usize,
+    index_u32: bool,
+) -> Result<Vec<usize>, SolverError> {
+    let elem_bytes = if index_u32 { 4 } else { 8 };
+    let mut out = Vec::with_capacity(count.min(CHUNK_ELEMS));
+    let mut scratch = vec![0u8; count.min(CHUNK_ELEMS) * elem_bytes];
+    let mut remaining = count;
+    while remaining > 0 {
+        let take = remaining.min(CHUNK_ELEMS);
+        let buf = &mut scratch[..take * elem_bytes];
+        reader.read_exact(buf)?;
+        out.reserve(take);
+        if index_u32 {
+            for chunk in buf.chunks_exact(4) {
+                out.push(u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
+            }
+        } else {
+            for chunk in buf.chunks_exact(8) {
+                let v = u64::from_le_bytes(chunk.try_into().unwrap());
+                out.push(to_usize(v, "CSC index")?);
+            }
+        }
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+fn read_scalars<T: FloatT>(
+    reader: &mut impl Read,
+    count: usize,
+    fmt: ScalarFormat,
+    allow_pos_inf: bool,
+) -> Result<Vec<T>, SolverError> {
+    let elem_bytes = match fmt {
+        ScalarFormat::F64 => 8,
+        ScalarFormat::Wire { size } => size,
+    };
+    let in_pool = rayon::current_thread_index().is_some();
+    let mut out = Vec::with_capacity(count.min(CHUNK_ELEMS));
+    let mut scratch = vec![0u8; count.min(CHUNK_ELEMS) * elem_bytes];
+    let mut remaining = count;
+
+    let check = |v: T| -> Result<T, &'static str> {
+        if v.is_finite() || (allow_pos_inf && v == T::infinity()) {
+            Ok(v)
+        } else {
+            Err("nonfinite scalar in .sdpxb input")
+        }
+    };
+
+    while remaining > 0 {
+        let take = remaining.min(CHUNK_ELEMS);
+        let buf = &mut scratch[..take * elem_bytes];
+        reader.read_exact(buf)?;
+        out.reserve(take);
+        match fmt {
+            ScalarFormat::F64 => {
+                let decode = |chunk: &[u8]| -> Result<T, &'static str> {
+                    let f = f64::from_le_bytes(chunk.try_into().unwrap());
+                    if !(f.is_finite() || (allow_pos_inf && f == f64::INFINITY)) {
+                        return Err("nonfinite f64 scalar in .sdpxb input");
+                    }
+                    let v = T::from_f64(f).ok_or("f64 conversion failed")?;
+                    check(v)
+                };
+                if in_pool && take >= PAR_THRESHOLD && T::precision_bits() > 53 {
+                    let chunk_vals: Result<Vec<T>, _> =
+                        buf.par_chunks_exact(8).map(decode).collect();
+                    out.extend(chunk_vals.map_err(bad)?);
+                } else {
+                    for chunk in buf.chunks_exact(8) {
+                        out.push(decode(chunk).map_err(bad)?);
+                    }
+                }
+            }
+            ScalarFormat::Wire { size } => {
+                let decode = |chunk: &[u8]| -> Result<T, &'static str> {
+                    let v = T::read_wire(chunk).ok_or("corrupt wire scalar in .sdpxb input")?;
+                    check(v)
+                };
+                if in_pool && take >= PAR_THRESHOLD {
+                    let chunk_vals: Result<Vec<T>, _> =
+                        buf.par_chunks_exact(size).map(decode).collect();
+                    out.extend(chunk_vals.map_err(bad)?);
+                } else {
+                    for chunk in buf.chunks_exact(size) {
+                        out.push(decode(chunk).map_err(bad)?);
+                    }
+                }
+            }
+        }
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+fn write_indices(
+    writer: &mut impl Write,
+    values: &[usize],
+    index_u32: bool,
+) -> Result<(), SolverError> {
+    let elem_bytes = if index_u32 { 4 } else { 8 };
+    let mut scratch = Vec::with_capacity(values.len().min(CHUNK_ELEMS) * elem_bytes);
+    for chunk in values.chunks(CHUNK_ELEMS) {
+        scratch.clear();
+        if index_u32 {
+            for &v in chunk {
+                let u = u32::try_from(v).map_err(|_| bad("index exceeds u32 range"))?;
+                scratch.extend_from_slice(&u.to_le_bytes());
+            }
+        } else {
+            for &v in chunk {
+                scratch.extend_from_slice(&(v as u64).to_le_bytes());
+            }
+        }
+        writer.write_all(&scratch)?;
+    }
+    Ok(())
+}
+
+fn write_scalars<T: FloatT>(
+    writer: &mut impl Write,
+    values: &[T],
+    fmt: ScalarFormat,
+) -> Result<(), SolverError> {
+    let elem_bytes = match fmt {
+        ScalarFormat::F64 => 8,
+        ScalarFormat::Wire { size } => size,
+    };
+    let mut scratch = vec![0u8; values.len().min(CHUNK_ELEMS) * elem_bytes];
+    for chunk in values.chunks(CHUNK_ELEMS) {
+        let buf = &mut scratch[..chunk.len() * elem_bytes];
+        match fmt {
+            ScalarFormat::F64 => {
+                for (&v, dst) in chunk.iter().zip(buf.chunks_exact_mut(8)) {
+                    let f = v
+                        .to_f64()
+                        .ok_or_else(|| bad("scalar cannot be represented as f64"))?;
+                    dst.copy_from_slice(&f.to_le_bytes());
+                }
+            }
+            ScalarFormat::Wire { size } => {
+                for (&v, dst) in chunk.iter().zip(buf.chunks_exact_mut(size)) {
+                    if !v.write_wire(dst) {
+                        return Err(bad("scalar has no binary wire encoding"));
+                    }
+                }
+            }
+        }
+        writer.write_all(buf)?;
+    }
+    Ok(())
+}
+
+fn read_cones<T: FloatT>(
+    reader: &mut impl Read,
+    cone_count: usize,
+    fmt: ScalarFormat,
+) -> Result<Vec<SupportedConeT<T>>, SolverError> {
+    let mut cones = Vec::with_capacity(cone_count.min(4096));
+    let mut rec = [0u8; 16];
+    for _ in 0..cone_count {
+        reader.read_exact(&mut rec)?;
+        let kind = read_u32_le(&rec, 0);
+        let aux = read_u32_le(&rec, 4);
+        let dim = to_usize(read_u64_le(&rec, 8), "cone dimension")?;
+        if aux != 0 && kind != 6 && kind != 8 {
+            return Err(bad("nonzero aux field for cone record"));
+        }
+        let cone = match kind {
+            0 => SupportedConeT::ZeroConeT(dim),
+            1 => SupportedConeT::NonnegativeConeT(dim),
+            2 => SupportedConeT::SecondOrderConeT(dim),
+            3 => SupportedConeT::PSDTriangleConeT(dim),
+            4 => {
+                if dim != 3 {
+                    return Err(bad("exponential cone dimension must be 3"));
+                }
+                SupportedConeT::ExponentialConeT()
+            }
+            5 => {
+                if dim != 3 {
+                    return Err(bad("power cone dimension must be 3"));
+                }
+                let alpha = read_scalars::<T>(reader, 1, fmt, false)?;
+                SupportedConeT::PowerConeT(alpha[0])
+            }
+            6 => {
+                let alpha = read_scalars::<T>(reader, aux as usize, fmt, false)?;
+                SupportedConeT::GenPowerConeT(alpha, dim)
+            }
+            7 => SupportedConeT::OpRelEntropyConeT(dim),
+            8 => SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize),
+            _ => return Err(bad(format!("unknown cone kind {kind} in .sdpxb"))),
+        };
+        cones.push(cone);
+    }
+    Ok(cones)
+}
+
+fn write_cones<T: FloatT>(
+    writer: &mut impl Write,
+    cones: &[SupportedConeT<T>],
+    fmt: ScalarFormat,
+) -> Result<(), SolverError> {
+    let mut rec = [0u8; 16];
+    for cone in cones {
+        let (kind, aux, dim, alpha): (u32, u32, u64, &[T]) = match cone {
+            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64, &[]),
+            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64, &[]),
+            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64, &[]),
+            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64, &[]),
+            SupportedConeT::ExponentialConeT() => (4, 0, 3, &[]),
+            SupportedConeT::PowerConeT(a) => (5, 0, 3, std::slice::from_ref(a)),
+            SupportedConeT::GenPowerConeT(a, d) => {
+                let aux = u32::try_from(a.len())
+                    .map_err(|_| bad("generalized power cone alpha too long"))?;
+                (6, aux, *d as u64, a.as_slice())
+            }
+            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64, &[]),
+            SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
+                let aux = u32::try_from(*rank)
+                    .map_err(|_| bad("operator relative entropy limit rank exceeds u32"))?;
+                (8, aux, *d as u64, &[])
+            }
+        };
+        rec[0..4].copy_from_slice(&kind.to_le_bytes());
+        rec[4..8].copy_from_slice(&aux.to_le_bytes());
+        rec[8..16].copy_from_slice(&dim.to_le_bytes());
+        writer.write_all(&rec)?;
+        if !alpha.is_empty() {
+            write_scalars(writer, alpha, fmt)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_sampled<T: FloatT>(
+    reader: &mut impl Read,
+    sampled_count: usize,
+    fmt: ScalarFormat,
+) -> Result<Vec<SampledBlock<T>>, SolverError> {
+    let mut blocks = Vec::with_capacity(sampled_count.min(1024));
+    let mut hdr = [0u8; 40];
+    for _ in 0..sampled_count {
+        reader.read_exact(&mut hdr)?;
+        let row_start = to_usize(read_u64_le(&hdr, 0), "sampled row_start")?;
+        let column_start = to_usize(read_u64_le(&hdr, 8), "sampled column_start")?;
+        let dim = to_usize(read_u64_le(&hdr, 16), "sampled dim")?;
+        let basis_rows = to_usize(read_u64_le(&hdr, 24), "sampled basis_rows")?;
+        let basis_cols = to_usize(read_u64_le(&hdr, 32), "sampled basis_cols")?;
+        if dim == 0 || basis_rows == 0 {
+            return Err(bad("sampled dim and basis_rows must be positive"));
+        }
+        let basis_len = basis_rows
+            .checked_mul(basis_cols)
+            .ok_or_else(|| bad("sampled basis length overflow"))?;
+        let weights_len = dim
+            .checked_add(1)
+            .and_then(|d| dim.checked_mul(d))
+            .map(|d| d / 2)
+            .and_then(|d| d.checked_mul(basis_cols))
+            .ok_or_else(|| bad("sampled weights length overflow"))?;
+        let basis = read_scalars(reader, basis_len, fmt, false)?;
+        let weights = read_scalars(reader, weights_len, fmt, false)?;
+        blocks.push(SampledBlock {
+            row_start,
+            column_start,
+            dim,
+            basis_rows,
+            basis_cols,
+            basis,
+            weights,
+        });
+    }
+    Ok(blocks)
+}
+
+fn write_sampled<T: FloatT>(
+    writer: &mut impl Write,
+    blocks: &[SampledBlock<T>],
+    fmt: ScalarFormat,
+) -> Result<(), SolverError> {
+    let mut hdr = [0u8; 40];
+    for block in blocks {
+        hdr[0..8].copy_from_slice(&(block.row_start as u64).to_le_bytes());
+        hdr[8..16].copy_from_slice(&(block.column_start as u64).to_le_bytes());
+        hdr[16..24].copy_from_slice(&(block.dim as u64).to_le_bytes());
+        hdr[24..32].copy_from_slice(&(block.basis_rows as u64).to_le_bytes());
+        hdr[32..40].copy_from_slice(&(block.basis_cols as u64).to_le_bytes());
+        writer.write_all(&hdr)?;
+        write_scalars(writer, &block.basis, fmt)?;
+        write_scalars(writer, &block.weights, fmt)?;
+    }
+    Ok(())
+}
+
+impl<T: FloatT> BinaryProblem<T> {
+    /// Read a `.sdpxb` binary conic problem stream into precision `T`.
+    pub fn read(mut reader: impl Read) -> Result<Self, SolverError> {
+        let mut hdr = [0u8; HEADER_BYTES];
+        reader.read_exact(&mut hdr)?;
+        if &hdr[..8] != SDPXB_MAGIC {
+            return Err(bad("not an SDPX binary (.sdpxb) file"));
+        }
+        let flags = read_u32_le(&hdr, 8);
+        if flags & !ALL_FLAGS != 0 {
+            return Err(bad(format!("unsupported .sdpxb flags 0x{flags:x}")));
+        }
+        let scalar_bytes = read_u32_le(&hdr, 12) as usize;
+        let scalar_wire_tag = read_u64_le(&hdr, 16);
+        let n = to_usize(read_u64_le(&hdr, 24), "n")?;
+        let m = to_usize(read_u64_le(&hdr, 32), "m")?;
+        let nnz_p = to_usize(read_u64_le(&hdr, 40), "nnz_p")?;
+        let nnz_a = to_usize(read_u64_le(&hdr, 48), "nnz_a")?;
+        let cone_count = to_usize(read_u64_le(&hdr, 56), "cone_count")?;
+        let sampled_count = to_usize(read_u64_le(&hdr, 64), "sampled_count")?;
+        let settings_len = to_usize(read_u64_le(&hdr, 72), "settings_len")?;
+
+        if (flags & FLAG_HAS_SAMPLED) == 0 && sampled_count != 0 {
+            return Err(bad(
+                "sampled_count must be 0 when FLAG_HAS_SAMPLED is clear",
+            ));
+        }
+        if (flags & FLAG_HAS_SETTINGS) == 0 && settings_len != 0 {
+            return Err(bad(
+                "settings_len must be 0 when FLAG_HAS_SETTINGS is clear",
+            ));
+        }
+        if settings_len > MAX_SETTINGS_BYTES {
+            return Err(bad("embedded settings JSON exceeds 16 MiB limit"));
+        }
+
+        let fmt = if (flags & FLAG_SCALAR_WIRE) != 0 {
+            let expected_size =
+                T::wire_size().ok_or_else(|| bad("target scalar has no binary wire encoding"))?;
+            if scalar_wire_tag != T::wire_tag() || scalar_bytes != expected_size {
+                return Err(bad(format!(
+                    ".sdpxb wire scalar format (tag=0x{scalar_wire_tag:x}, bytes={scalar_bytes}) \
+                     does not match solver precision {} bits (tag=0x{:x}, bytes={expected_size})",
+                    T::precision_bits(),
+                    T::wire_tag()
+                )));
+            }
+            ScalarFormat::Wire {
+                size: expected_size,
+            }
+        } else {
+            if scalar_bytes != 8 || scalar_wire_tag != 0 {
+                return Err(bad("invalid raw f64 scalar header in .sdpxb"));
+            }
+            ScalarFormat::F64
+        };
+
+        let index_u32 = (flags & FLAG_INDEX_U32) != 0;
+        let colptr_len = n
+            .checked_add(1)
+            .ok_or_else(|| bad("colptr length overflow"))?;
+
+        let cones = read_cones(&mut reader, cone_count, fmt)?;
+
+        let p_colptr = read_indices(&mut reader, colptr_len, index_u32)?;
+        let p_rowval = read_indices(&mut reader, nnz_p, index_u32)?;
+        let p_nzval = read_scalars(&mut reader, nnz_p, fmt, false)?;
+        let P = CscMatrix::new(n, n, p_colptr, p_rowval, p_nzval);
+
+        let q = read_scalars(&mut reader, n, fmt, false)?;
+
+        let a_colptr = read_indices(&mut reader, colptr_len, index_u32)?;
+        let a_rowval = read_indices(&mut reader, nnz_a, index_u32)?;
+        let a_nzval = read_scalars(&mut reader, nnz_a, fmt, false)?;
+        let A = CscMatrix::new(m, n, a_colptr, a_rowval, a_nzval);
+
+        let b = read_scalars(&mut reader, m, fmt, true)?;
+        let sampled = if sampled_count > 0 {
+            read_sampled(&mut reader, sampled_count, fmt)?
+        } else {
+            Vec::new()
+        };
+
+        let mut settings_json = Vec::new();
+        if settings_len > 0 {
+            settings_json.resize(settings_len, 0);
+            reader.read_exact(&mut settings_json)?;
+        }
+
+        // Reject unexpected trailing bytes so truncated/misaligned files never pass silently.
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(bad("unexpected trailing bytes after .sdpxb payload"));
+        }
+
+        Ok(Self {
+            P,
+            q,
+            A,
+            b,
+            cones,
+            sampled,
+            settings_json,
+        })
+    }
+
+    /// Write a conic problem to `.sdpxb` binary format.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_parts(
+        mut writer: impl Write,
+        P: &CscMatrix<T>,
+        q: &[T],
+        A: &CscMatrix<T>,
+        b: &[T],
+        cones: &[SupportedConeT<T>],
+        sampled: &[SampledBlock<T>],
+        settings_json: &[u8],
+        opts: BinaryOptions,
+    ) -> Result<(), SolverError> {
+        let n = q.len();
+        let m = b.len();
+        if P.m != n || P.n != n || A.m != m || A.n != n {
+            return Err(SolverError::BadInputData(
+                "inconsistent matrix/vector dimensions for .sdpxb write",
+            ));
+        }
+        let nnz_p = P.nzval.len();
+        let nnz_a = A.nzval.len();
+        if P.colptr.len() != n + 1
+            || P.rowval.len() != nnz_p
+            || A.colptr.len() != n + 1
+            || A.rowval.len() != nnz_a
+        {
+            return Err(SolverError::BadInputData(
+                "inconsistent CSC array lengths for .sdpxb write",
+            ));
+        }
+
+        let fits_u32 = [n, m, nnz_p, nnz_a]
+            .into_iter()
+            .all(|v| u32::try_from(v).is_ok());
+        let index_u32 = opts.index_u32 && fits_u32;
+
+        let (fmt, scalar_bytes, scalar_wire_tag) = if opts.wire_scalars {
+            let size = T::wire_size().ok_or_else(|| bad("scalar has no binary wire encoding"))?;
+            (ScalarFormat::Wire { size }, size as u32, T::wire_tag())
+        } else {
+            (ScalarFormat::F64, 8u32, 0u64)
+        };
+
+        let settings_bytes = if opts.include_settings {
+            settings_json
+        } else {
+            &[]
+        };
+
+        let mut flags = 0u32;
+        if index_u32 {
+            flags |= FLAG_INDEX_U32;
+        }
+        if opts.wire_scalars {
+            flags |= FLAG_SCALAR_WIRE;
+        }
+        if !settings_bytes.is_empty() {
+            flags |= FLAG_HAS_SETTINGS;
+        }
+        if !sampled.is_empty() {
+            flags |= FLAG_HAS_SAMPLED;
+        }
+
+        let mut hdr = [0u8; HEADER_BYTES];
+        hdr[0..8].copy_from_slice(SDPXB_MAGIC);
+        hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+        hdr[12..16].copy_from_slice(&scalar_bytes.to_le_bytes());
+        hdr[16..24].copy_from_slice(&scalar_wire_tag.to_le_bytes());
+        hdr[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+        hdr[32..40].copy_from_slice(&(m as u64).to_le_bytes());
+        hdr[40..48].copy_from_slice(&(nnz_p as u64).to_le_bytes());
+        hdr[48..56].copy_from_slice(&(nnz_a as u64).to_le_bytes());
+        hdr[56..64].copy_from_slice(&(cones.len() as u64).to_le_bytes());
+        hdr[64..72].copy_from_slice(&(sampled.len() as u64).to_le_bytes());
+        hdr[72..80].copy_from_slice(&(settings_bytes.len() as u64).to_le_bytes());
+        writer.write_all(&hdr)?;
+
+        write_cones(&mut writer, cones, fmt)?;
+        write_indices(&mut writer, &P.colptr, index_u32)?;
+        write_indices(&mut writer, &P.rowval, index_u32)?;
+        write_scalars(&mut writer, &P.nzval, fmt)?;
+        write_scalars(&mut writer, q, fmt)?;
+        write_indices(&mut writer, &A.colptr, index_u32)?;
+        write_indices(&mut writer, &A.rowval, index_u32)?;
+        write_scalars(&mut writer, &A.nzval, fmt)?;
+        write_scalars(&mut writer, b, fmt)?;
+        if !sampled.is_empty() {
+            write_sampled(&mut writer, sampled, fmt)?;
+        }
+        if !settings_bytes.is_empty() {
+            writer.write_all(settings_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Build a solver directly from this binary problem using caller-supplied settings.
+    pub fn into_solver_with_settings(
+        self,
+        settings: super::DefaultSettings<T>,
+    ) -> Result<DefaultSolver<T>, SolverError> {
+        let prepared = if !self.sampled.is_empty() {
+            super::PreparedProblem::new_sampled_cow(
+                std::borrow::Cow::Owned(self.P),
+                std::borrow::Cow::Owned(self.q),
+                std::borrow::Cow::Owned(self.A),
+                std::borrow::Cow::Owned(self.b),
+                &self.cones,
+                self.sampled,
+                settings,
+            )?
+        } else {
+            super::PreparedProblem::new_cow(
+                std::borrow::Cow::Owned(self.P),
+                std::borrow::Cow::Owned(self.q),
+                std::borrow::Cow::Owned(self.A),
+                std::borrow::Cow::Owned(self.b),
+                &self.cones,
+                settings,
+            )?
+        };
+        DefaultSolver::from_prepared(prepared)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<T: FloatT + serde::Serialize + serde::de::DeserializeOwned> super::JsonProblem<T> {
+    /// Read a `.sdpxb` binary conic problem file into a `JsonProblem<T>`.
+    pub fn read_binary(reader: impl Read) -> Result<Self, SolverError> {
+        let bin = BinaryProblem::<T>::read(reader)?;
+        let mut settings = if bin.settings_json.is_empty() {
+            super::DefaultSettings::<T>::default()
+        } else {
+            serde_json::from_slice(&bin.settings_json)?
+        };
+        super::json::desanitize_settings(&mut settings);
+        Ok(Self {
+            P: bin.P,
+            q: bin.q,
+            A: bin.A,
+            b: bin.b,
+            cones: bin.cones,
+            settings,
+            sampled: bin.sampled,
+        })
+    }
+
+    /// Read either a `.sdpxb` binary problem or a conic JSON problem,
+    /// auto-detecting the format from the leading 8 magic bytes.
+    pub fn read_auto(mut reader: impl std::io::BufRead) -> Result<Self, SolverError> {
+        let peek = reader.fill_buf()?;
+        if peek.len() >= SDPXB_MAGIC.len() {
+            return if &peek[..SDPXB_MAGIC.len()] == SDPXB_MAGIC {
+                Self::read_binary(reader)
+            } else {
+                Self::read(reader)
+            };
+        }
+        let mut prefix = [0u8; 8];
+        let mut filled = 0usize;
+        while filled < prefix.len() {
+            let n = reader.read(&mut prefix[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let chained = std::io::Cursor::new(prefix[..filled].to_vec()).chain(reader);
+        if filled == SDPXB_MAGIC.len() && &prefix == SDPXB_MAGIC {
+            Self::read_binary(chained)
+        } else {
+            Self::read(std::io::BufReader::with_capacity(4 << 20, chained))
+        }
+    }
+
+    /// Write this problem in `.sdpxb` binary format using precision-appropriate defaults.
+    pub fn write_binary(&self, writer: impl Write) -> Result<(), SolverError> {
+        self.write_binary_with(writer, BinaryOptions::default_for::<T>())
+    }
+
+    /// Write this problem in `.sdpxb` binary format with explicit encoding options.
+    pub fn write_binary_with(
+        &self,
+        writer: impl Write,
+        opts: BinaryOptions,
+    ) -> Result<(), SolverError> {
+        let settings_json = if opts.include_settings {
+            let mut settings = self.settings.clone();
+            super::json::sanitize_settings(&mut settings);
+            serde_json::to_vec(&settings)?
+        } else {
+            Vec::new()
+        };
+        BinaryProblem::write_parts(
+            writer,
+            &self.P,
+            &self.q,
+            &self.A,
+            &self.b,
+            &self.cones,
+            &self.sampled,
+            &settings_json,
+            opts,
+        )
+    }
+}

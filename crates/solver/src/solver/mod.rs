@@ -12,7 +12,7 @@ pub use crate::solver::cones::{SupportedConeT, SupportedConeT::*};
 pub use crate::solver::core::CoreSettings;
 #[cfg(feature = "serde")]
 pub use crate::solver::core::SolverJSONReadWrite;
-pub use crate::solver::core::{IPSolver, SolverStatus};
+pub use crate::solver::core::{Checkpoint, IPSolver, SolverStatus};
 #[cfg(not(test))]
 #[doc(hidden)]
 pub use crate::solver::frontend::PrecompiledSolver;

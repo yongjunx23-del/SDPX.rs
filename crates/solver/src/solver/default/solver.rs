@@ -311,6 +311,9 @@ impl<T: FloatT> DefaultSolver<T> {
             start_tau: None,
             chase_sides: None,
             prescaled: None,
+            restart_checkpoint: None,
+            last_iterate_meta: None,
+            last_checkpoint_iter: None,
         };
         timers.stop_setup();
         output.timers.replace(timers);

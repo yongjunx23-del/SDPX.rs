@@ -581,3 +581,214 @@ fn limit_cone_kind_carries_rank_in_reserved() {
         assert_eq!(sdpx_mpi_finalize(), 0);
     }
 }
+
+#[test]
+fn ffi_wire_scalars_prepare_file_and_warm_start() {
+    use sdpx_arithmetic::Scalar as _;
+    use sdpx_solver::solver::{BinaryOptions, BinaryProblem};
+    use std::ffi::CString;
+
+    unsafe {
+        // 1) sdpx_wire_info
+        let (mut tag53, mut sz53) = (0u64, 0u32);
+        assert_eq!(sdpx_wire_info(53, &mut tag53, &mut sz53), 0);
+        assert_eq!(sz53, 8);
+        assert_eq!(tag53, f64::wire_tag());
+
+        let (mut tag128, mut sz128) = (0u64, 0u32);
+        assert_eq!(sdpx_wire_info(128, &mut tag128, &mut sz128), 0);
+        assert_eq!(sz128, 28);
+        assert_eq!(tag128, MpFloat::<2>::wire_tag());
+        assert_eq!(sdpx_wire_info(999, &mut tag128, &mut sz128), 2);
+
+        // 2) Binary wire scalar input (kind = 2) + sdpx_result_wire at 128 bits
+        let encode_mp128 = |vals: &[&str]| -> Vec<u8> {
+            let mut out = vec![0u8; vals.len() * 28];
+            for (k, s) in vals.iter().enumerate() {
+                let v: MpFloat<2> = s.parse().unwrap();
+                assert!(v.write_wire(&mut out[k * 28..(k + 1) * 28]));
+            }
+            out
+        };
+        let wire_scalars = |bytes: &[u8], count: u64| Scalars {
+            kind: 2,
+            reserved: 28,
+            count,
+            f64: ptr::null(),
+            decimal: bytes.as_ptr().cast(),
+        };
+
+        let a_vals = encode_mp128(&["-1", "1"]);
+        let q_vals = encode_mp128(&["1"]);
+        let b_vals = encode_mp128(&["-2", "5"]);
+        let p = Csc {
+            rows: 1,
+            cols: 1,
+            nnz: 0,
+            colptr: [0, 0].as_ptr(),
+            rowval: ptr::null(),
+            values: wire_scalars(&[], 0),
+        };
+        let a = Csc {
+            rows: 2,
+            cols: 1,
+            nnz: 2,
+            colptr: [0, 2].as_ptr(),
+            rowval: [0, 1].as_ptr(),
+            values: wire_scalars(&a_vals, 2),
+        };
+        let c = Cone {
+            kind: 1,
+            reserved: 0,
+            dim: 2,
+            alpha: arr(&[]),
+        };
+        let mut s128 = defaults();
+        s128.precision_bits = 128;
+        s128.preprocessing_flags = PREPROCESS_RUIZ; // presolve off for update + append warm start
+        let mut h1 = ptr::null_mut();
+        assert_eq!(
+            sdpx_prepare(
+                &p,
+                &wire_scalars(&q_vals, 1),
+                &a,
+                &wire_scalars(&b_vals, 2),
+                &c,
+                1,
+                &s128,
+                &mut h1
+            ),
+            0
+        );
+        assert_eq!(sdpx_solve(h1), 0);
+
+        let mut req_bytes = 0u64;
+        assert_eq!(sdpx_result_wire(h1, ptr::null_mut(), 0, &mut req_bytes), 0);
+        // n=1, m=2 => 1 + 4 + 6 = 11 scalars * 28 bytes = 308 bytes
+        assert_eq!(req_bytes, 11 * 28);
+        let mut out_wire = vec![0u8; req_bytes as usize];
+        assert_eq!(
+            sdpx_result_wire(h1, out_wire.as_mut_ptr(), req_bytes, &mut req_bytes),
+            0
+        );
+        let x0 = MpFloat::<2>::read_wire(&out_wire[0..28]).unwrap();
+        let obj = MpFloat::<2>::read_wire(&out_wire[5 * 28..6 * 28]).unwrap();
+        assert!((x0.to_string().parse::<f64>().unwrap() - 2.0).abs() <= 1e-12);
+        assert!((obj.to_string().parse::<f64>().unwrap() - 2.0).abs() <= 1e-12);
+
+        // 3) Same-handle warm start after sdpx_update (2D angle scan pattern)
+        let q_new = encode_mp128(&["-1"]);
+        assert_eq!(
+            sdpx_update(h1, &wire_scalars(&q_new, 1), &wire_scalars(&b_vals, 2)),
+            0
+        );
+        assert_eq!(sdpx_warm_start_from(h1, h1), 0);
+        assert_eq!(sdpx_solve(h1), 0);
+        let mut info = std::mem::MaybeUninit::<Info>::uninit();
+        assert_eq!(sdpx_get_info(h1, info.as_mut_ptr()), 0);
+        let info = info.assume_init();
+        assert_eq!(info.status, 1);
+        assert!((info.objective + 5.0).abs() <= 1e-8);
+
+        // 4) Cross-handle append-cone warm start (append x <= 3 cut to h1!)
+        let a2_vals = encode_mp128(&["-1", "1", "1"]);
+        let b2_vals = encode_mp128(&["-2", "5", "3"]);
+        let a2 = Csc {
+            rows: 3,
+            cols: 1,
+            nnz: 3,
+            colptr: [0, 3].as_ptr(),
+            rowval: [0, 1, 2].as_ptr(),
+            values: wire_scalars(&a2_vals, 3),
+        };
+        let c2 = [
+            Cone {
+                kind: 1,
+                reserved: 0,
+                dim: 2,
+                alpha: arr(&[]),
+            },
+            Cone {
+                kind: 1,
+                reserved: 0,
+                dim: 1,
+                alpha: arr(&[]),
+            },
+        ];
+        let mut h2 = ptr::null_mut();
+        assert_eq!(
+            sdpx_prepare(
+                &p,
+                &wire_scalars(&q_new, 1),
+                &a2,
+                &wire_scalars(&b2_vals, 3),
+                c2.as_ptr(),
+                2,
+                &s128,
+                &mut h2
+            ),
+            0
+        );
+        assert_eq!(sdpx_warm_start_from(h2, h1), 0);
+        assert_eq!(sdpx_solve(h2), 0);
+        let mut info2 = std::mem::MaybeUninit::<Info>::uninit();
+        assert_eq!(sdpx_get_info(h2, info2.as_mut_ptr()), 0);
+        let info2 = info2.assume_init();
+        assert_eq!(info2.status, 1);
+        assert!((info2.objective + 3.0).abs() <= 1e-8);
+
+        // 5) sdpx_prepare_file (.sdpxb) + sdpx_set_checkpoint / sdpx_set_restart
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sdpx_ffi_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sdpxb_path = tmp_dir.join("lp.sdpxb");
+        let ckpt_path = tmp_dir.join("lp.ckpt");
+        let mut bin_file = std::fs::File::create(&sdpxb_path).unwrap();
+        BinaryProblem::<f64>::write_parts(
+            &mut bin_file,
+            &CscMatrix::zeros((1, 1)),
+            &[1.0],
+            &CscMatrix::new(2, 1, vec![0, 2], vec![0, 1], vec![-1.0, 1.0]),
+            &[-2.0, 5.0],
+            &[SupportedConeT::NonnegativeConeT(2)],
+            &[],
+            &[],
+            BinaryOptions::default(),
+        )
+        .unwrap();
+        drop(bin_file);
+
+        let c_sdpxb = CString::new(sdpxb_path.to_str().unwrap()).unwrap();
+        let c_ckpt = CString::new(ckpt_path.to_str().unwrap()).unwrap();
+        let mut s53 = defaults();
+        s53.preprocessing_flags = PREPROCESS_RUIZ;
+        let mut hf = ptr::null_mut();
+        assert_eq!(sdpx_prepare_file(c_sdpxb.as_ptr(), &s53, &mut hf), 0);
+        assert_eq!(sdpx_set_checkpoint(hf, c_ckpt.as_ptr(), 100), 0);
+        assert_eq!(sdpx_solve(hf), 0);
+        assert!(ckpt_path.exists());
+
+        let mut hf2 = ptr::null_mut();
+        assert_eq!(sdpx_prepare_file(c_sdpxb.as_ptr(), &s53, &mut hf2), 0);
+        assert_eq!(sdpx_set_restart(hf2, c_ckpt.as_ptr()), 0);
+        assert_eq!(sdpx_solve(hf2), 0);
+        let mut infof = std::mem::MaybeUninit::<Info>::uninit();
+        assert_eq!(sdpx_get_info(hf2, infof.as_mut_ptr()), 0);
+        let infof = infof.assume_init();
+        assert_eq!(infof.status, 1);
+        assert_eq!(infof.iterations, 0);
+        assert!((infof.objective - 2.0).abs() <= 1e-8);
+
+        assert_eq!(sdpx_destroy(h1), 0);
+        assert_eq!(sdpx_destroy(h2), 0);
+        assert_eq!(sdpx_destroy(hf), 0);
+        assert_eq!(sdpx_destroy(hf2), 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
