@@ -640,6 +640,19 @@ fn div_qr_4(mut r3: u64, mut r2: u64, mut r1: u64, mut r0: u64, d: &[u64]) -> ([
     (q, [r0, r1, r2, r3])
 }
 
+/// Stack-resident `2*N`-limb zeroed scratch buffer for `div_regular` and
+/// `recip_regular` (`N <= 16`), avoiding TLS `RefCell` borrow/zero traffic.
+#[inline(always)]
+fn with_div_buf<const N: usize, R>(f: impl FnOnce(&mut [u64]) -> R) -> R {
+    if N <= 8 {
+        let mut buf = [0u64; 16];
+        f(&mut buf[..2 * N])
+    } else {
+        let mut buf = [0u64; 32];
+        f(&mut buf[..2 * N])
+    }
+}
+
 #[inline(always)]
 fn cmp_limbs_rev(a: &[u64], b: &[u64]) -> Ordering {
     for i in (0..a.len()).rev() {
@@ -2691,8 +2704,7 @@ impl<const N: usize> MpFloat<N> {
             };
             return Some(Self::exact_decode(kind, exponent, limbs));
         }
-        exactdot::with_limbs::<N, _>(|np| {
-            let np = &mut np[..2 * N];
+        with_div_buf::<N, _>(|np| {
             np[N..].copy_from_slice(&self.limbs);
             let mut q = [0u64; N];
             // Ma/Mb is in (1/2, 2): the top quotient bit qh is Ma >= Mb.
@@ -2939,8 +2951,7 @@ impl<const N: usize> MpFloat<N> {
             }
             return Some(Self::exact_decode(self.kind, exponent, limbs));
         }
-        exactdot::with_limbs::<N, _>(|np| {
-            let np = &mut np[..2 * N];
+        with_div_buf::<N, _>(|np| {
             np[2 * N - 1] = 1u64 << 63;
             let mut q = [0u64; N];
             #[cfg(target_arch = "x86_64")]
