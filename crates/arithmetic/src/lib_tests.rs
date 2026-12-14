@@ -1077,6 +1077,16 @@ fn check_exact_div<const N: usize>(spread: u64) {
             "N={N} spread={spread}"
         );
     };
+    let one = MpFloat::<N>::one();
+    for v in &vals {
+        let got = v.recip();
+        let want = mdiv(&one, v);
+        assert_eq!(
+            (got.kind, got.exponent, got.limbs),
+            (want.kind, want.exponent, want.limbs),
+            "recip N={N} spread={spread}"
+        );
+    }
     for w in vals.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         check(a, b);

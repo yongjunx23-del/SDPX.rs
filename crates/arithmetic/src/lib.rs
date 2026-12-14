@@ -504,8 +504,29 @@ const DIV_MIN_N: usize = 2;
 /// two-limb divisor (top bit of `d1` set).
 #[inline(always)]
 fn inverse_3by2(d1: u64, d0: u64) -> u64 {
-    let mut v = (u128::MAX / d1 as u128 - (1u128 << 64)) as u64;
-    let mut p = d1.wrapping_mul(v).wrapping_add(d0);
+    debug_assert!(d1 >= (1u64 << 63));
+    #[cfg(target_arch = "x86_64")]
+    let (mut v, mut p) = {
+        let (q, rem): (u64, u64);
+        // SAFETY: `d1 >= 2^63` implies `!d1 = 2^64 - 1 - d1 < d1`, so
+        // `(!d1 * 2^64 + u64::MAX) / d1` fits in `u64` with no `#DE` overflow.
+        // Moreover `rem = (2^128 - 1) - (2^64 + q) * d1`, so `d1 * q == !rem (mod 2^64)`.
+        unsafe {
+            core::arch::asm!(
+                "div {d1}",
+                d1 = in(reg) d1,
+                inout("rdx") !d1 => rem,
+                inout("rax") u64::MAX => q,
+                options(pure, nomem, nostack),
+            );
+        }
+        (q, (!rem).wrapping_add(d0))
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut v, mut p) = {
+        let v = (u128::MAX / d1 as u128 - (1u128 << 64)) as u64;
+        (v, d1.wrapping_mul(v).wrapping_add(d0))
+    };
     if p < d0 {
         v = v.wrapping_sub(1);
         let mask = if p >= d1 { u64::MAX } else { 0 };
@@ -2709,6 +2730,179 @@ impl<const N: usize> MpFloat<N> {
             Some(Self::exact_decode(kind, exponent, limbs))
         })
     }
+    /// Correctly rounded (nearest-even) reciprocal `1 / self`, bit-for-bit
+    /// identical to `mpfr_div(1, self)`. Avoids constructing `Self::one()`,
+    /// copying `N - 1` zero numerator limbs, and `qh` comparison/shift branches.
+    #[inline]
+    fn recip_regular(&self) -> Option<Self> {
+        const SAFE: i64 = 1 << 29;
+        if N < DIV_MIN_N
+            || N > 16
+            || self.kind.abs() != mpfr::REGULAR_KIND
+            || !(-SAFE..=SAFE).contains(&(self.exponent as i64))
+        {
+            return None;
+        }
+        let d = &self.limbs;
+        // Exact power-of-2 divisor: 1 / (±2^(e-1)) = ±2^(1-e), exponent = 2 - e.
+        if d[N - 1] == 1 << 63 && d[..N - 1].iter().all(|&l| l == 0) {
+            let exponent = 2i64 - self.exponent as i64;
+            if !Self::exponent_in_range(exponent) {
+                return None;
+            }
+            return Some(Self {
+                kind: self.kind,
+                exponent: exponent as i32,
+                limbs: self.limbs,
+            });
+        }
+        exactdot::with_limbs::<N, _>(|np| {
+            let np = &mut np[..2 * N];
+            np[2 * N - 1] = 1u64 << 63;
+            let mut q = [0u64; N];
+            #[cfg(target_arch = "x86_64")]
+            let used_x86 = if N > 4 && exactdot::x86_fast() {
+                // SAFETY: `x86_fast()` verified BMI2+ADX; `np` has length `2 * N`.
+                unsafe { exactdot::x86_div_qr::<N>(np, d, &mut q) };
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let used_x86 = false;
+            if !used_x86 {
+                if N == 2 {
+                    let (d1, d0) = (d[1], d[0]);
+                    let dinv = inverse_3by2(d1, d0);
+                    let (mut n2, mut n1) = (np[3], np[2]);
+                    for k in (0..2).rev() {
+                        let (qq, r1, r0) = div_3by2(n2, n1, np[k], d1, d0, dinv);
+                        q[k] = qq;
+                        (n2, n1) = (r1, r0);
+                    }
+                    (np[1], np[0]) = (n2, n1);
+                } else {
+                    let (d1, d0) = (d[N - 1], d[N - 2]);
+                    let dinv = inverse_3by2(d1, d0);
+                    let mut n1 = np[2 * N - 1];
+                    for k in 0..N {
+                        let j = 2 * N - 3 - k;
+                        let lo = j + 2 - N;
+                        let qq = if n1 == d1 && np[j + 1] == d0 {
+                            if N <= 4 {
+                                let mut borrow = 0u64;
+                                for i in 0..N {
+                                    let p = d[i] as u128 * u64::MAX as u128 + borrow as u128;
+                                    let (pl, ph) = (p as u64, (p >> 64) as u64);
+                                    let (v, o) = np[lo + i].overflowing_sub(pl);
+                                    np[lo + i] = v;
+                                    borrow = ph + o as u64;
+                                }
+                            } else {
+                                // SAFETY: np[lo..lo+N] and d are disjoint N-limb ranges.
+                                unsafe {
+                                    gmp::mpn_submul_1(
+                                        np[lo..].as_mut_ptr(),
+                                        d.as_ptr(),
+                                        N as _,
+                                        u64::MAX,
+                                    )
+                                };
+                            }
+                            n1 = np[j + 1];
+                            u64::MAX
+                        } else {
+                            let (mut qq, r1, r0) = div_3by2(n1, np[j + 1], np[j], d1, d0, dinv);
+                            let cy = if N <= 4 {
+                                let mut borrow = 0u64;
+                                for i in 0..N - 2 {
+                                    let p = d[i] as u128 * qq as u128 + borrow as u128;
+                                    let (pl, ph) = (p as u64, (p >> 64) as u64);
+                                    let (v, o) = np[lo + i].overflowing_sub(pl);
+                                    np[lo + i] = v;
+                                    borrow = ph + o as u64;
+                                }
+                                borrow
+                            } else {
+                                // SAFETY: np[lo..j] and d[..N-2] are disjoint.
+                                unsafe {
+                                    gmp::mpn_submul_1(
+                                        np[lo..].as_mut_ptr(),
+                                        d.as_ptr(),
+                                        (N - 2) as _,
+                                        qq,
+                                    )
+                                }
+                            };
+                            let cy1 = (r0 < cy) as u64;
+                            np[j] = r0.wrapping_sub(cy);
+                            let borrow = r1 < cy1;
+                            n1 = r1.wrapping_sub(cy1);
+                            if borrow {
+                                let c = if N <= 4 {
+                                    let mut carry = false;
+                                    for i in 0..N - 1 {
+                                        let (v, c1) = np[lo + i].overflowing_add(d[i]);
+                                        let (v, c2) = v.overflowing_add(carry as u64);
+                                        np[lo + i] = v;
+                                        carry = c1 | c2;
+                                    }
+                                    carry as u64
+                                } else {
+                                    // SAFETY: np[lo..=j] and d[..N-1] are disjoint.
+                                    unsafe {
+                                        let at = np[lo..].as_mut_ptr();
+                                        gmp::mpn_add_n(at, at, d.as_ptr(), (N - 1) as _)
+                                    }
+                                };
+                                n1 = n1.wrapping_add(d1).wrapping_add(c);
+                                qq = qq.wrapping_sub(1);
+                            }
+                            qq
+                        };
+                        q[N - 1 - k] = qq;
+                    }
+                    np[N - 1] = n1;
+                }
+            }
+            let r = &np[..N];
+            let mut limbs = q;
+            let (round, sticky) = if r[N - 1] >> 63 == 1 {
+                (true, true)
+            } else {
+                let twice = |i: usize| (r[i] << 1) | if i > 0 { r[i - 1] >> 63 } else { 0 };
+                match (0..N)
+                    .rev()
+                    .map(|i| twice(i).cmp(&d[i]))
+                    .find(|o| o.is_ne())
+                {
+                    Some(Ordering::Greater) => (true, true),
+                    None => (true, false),
+                    _ => (false, true),
+                }
+            };
+            let mut exponent = 1i64 - self.exponent as i64;
+            if round && (sticky || limbs[0] & 1 == 1) {
+                let mut carry = true;
+                for limb in limbs.iter_mut() {
+                    let (v, o) = limb.overflowing_add(1);
+                    *limb = v;
+                    carry = o;
+                    if !carry {
+                        break;
+                    }
+                }
+                if carry {
+                    limbs[N - 1] = 1u64 << 63;
+                    exponent += 1;
+                }
+            }
+            if !Self::exponent_in_range(exponent) {
+                return None;
+            }
+            Some(Self::exact_decode(self.kind, exponent, limbs))
+        })
+    }
     /// Correctly rounded (nearest-even) `sqrt(self)` for positive regular
     /// operands, bit-for-bit identical to `mpfr_sqrt`. Uses inline `f64` +
     /// Newton-Karp-Markstein + exact remainder certification for
@@ -4055,6 +4249,13 @@ impl<const N: usize> Scalar for MpFloat<N> {
     fn abs(mut self) -> Self {
         self.kind = self.kind.abs();
         self
+    }
+    #[inline]
+    fn recip(self) -> Self {
+        if let Some(value) = self.recip_regular() {
+            return value;
+        }
+        Self::one() / self
     }
     fn sqrt(self) -> Self {
         if let Some(value) = self.sqrt_regular() {

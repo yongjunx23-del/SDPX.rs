@@ -35,9 +35,8 @@ fn batch_recip<const N: usize>(
     // single-rounding (0.5 ULP) accuracy, and beats Montgomery's 3*n
     // multiplies across N = 2..=16 (where div <= 3*mul).
     if N <= 16 || n == 1 {
-        let one = F::one();
         for (o, &v) in out.iter_mut().zip(vals) {
-            let inv = one / v;
+            let inv = v.recip();
             if !inv.is_finite() {
                 return false;
             }
