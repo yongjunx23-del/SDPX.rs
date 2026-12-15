@@ -1371,6 +1371,12 @@ impl<T: FloatT> PsdBlock<T> {
             mpfr_a_ready: false,
             mpfr_v_blk: Vec::new(),
             mpfr_gram: Vec::new(),
+            #[cfg(feature = "cuda")]
+            gpu_schur: None,
+            #[cfg(feature = "cuda")]
+            gpu_schur_failed: false,
+            #[cfg(feature = "cuda")]
+            gpu_packed_buf: Vec::new(),
         }
     }
 
@@ -1784,6 +1790,11 @@ impl<T: FloatT> PsdBlock<T> {
             );
         }
         self.mpfr_a_ready = false;
+        #[cfg(feature = "cuda")]
+        {
+            self.gpu_schur = None;
+            self.gpu_schur_failed = false;
+        }
         self.coefficient_plan_valid = true;
     }
 
@@ -2166,6 +2177,136 @@ impl<T: FloatT> PsdBlock<T> {
         );
     }
 
+    #[cfg(feature = "cuda")]
+    fn try_gpu_psd_schur<F: FnMut(usize, usize, usize, T)>(
+        &mut self,
+        values: &[T],
+        sink: &mut SchurSink<'_, F, T>,
+    ) -> bool {
+        let n = self.Ginv.nrows();
+        let n_cols = self.columns.len();
+        let total_width = self.dense_indices.len();
+        if self.gpu_schur.is_none() {
+            let mut ap_ptr = Vec::with_capacity(total_width + 1);
+            let mut ap_q = Vec::new();
+            let mut ap_p = Vec::new();
+            let mut ap_val = Vec::new();
+            ap_ptr.push(0i32);
+            for &ci in &self.dense_indices {
+                let col = &self.columns[ci];
+                for &(q, p, eidx) in &self.axpy_plans[ci] {
+                    let e = &col.entries[eidx as usize];
+                    // SAFETY: caller verified `!T::IS_MPFR` (T == f64).
+                    let raw = unsafe { *(values.as_ptr().add(e.position).cast::<f64>()) };
+                    let v = if e.i == e.j {
+                        raw
+                    } else {
+                        raw * std::f64::consts::FRAC_1_SQRT_2
+                    };
+                    ap_q.push(q as u16);
+                    ap_p.push(p as u16);
+                    ap_val.push(v);
+                }
+                ap_ptr.push(ap_val.len() as i32);
+            }
+
+            let mut col_ptr = Vec::with_capacity(n_cols + 1);
+            let mut col_pos = Vec::new();
+            let mut col_val = Vec::new();
+            let mut col_map = Vec::with_capacity(n_cols);
+            col_ptr.push(0i32);
+            for (b, col) in self.columns.iter().enumerate() {
+                for e in &col.entries {
+                    col_pos.push((triangular_number(e.j) + e.i) as i32);
+                    let raw = unsafe { *(values.as_ptr().add(e.position).cast::<f64>()) };
+                    col_val.push(raw);
+                }
+                col_ptr.push(col_val.len() as i32);
+                col_map.push(if col.sparse {
+                    -1i32
+                } else {
+                    self.dense_column_map[b] as i32
+                });
+            }
+
+            let Some(gpu) = sdpx_cuda::GpuPsdSchur::new(
+                n,
+                n_cols,
+                total_width,
+                &ap_ptr,
+                &ap_q,
+                &ap_p,
+                &ap_val,
+                &col_ptr,
+                &col_pos,
+                &col_val,
+                &col_map,
+            ) else {
+                return false;
+            };
+            self.gpu_schur = Some(gpu);
+        }
+
+        let packed_len = n_cols * (n_cols + 1) / 2;
+        if self.gpu_packed_buf.len() < packed_len {
+            self.gpu_packed_buf.resize(packed_len, 0.0);
+        }
+        // SAFETY: caller verified `!T::IS_MPFR` (T == f64).
+        let ginv_f64 = unsafe {
+            std::slice::from_raw_parts(self.Ginv.data().as_ptr().cast::<f64>(), n * n)
+        };
+        let gpu_timer = crate::receipt::start();
+        let ok = self
+            .gpu_schur
+            .as_mut()
+            .unwrap()
+            .eval(ginv_f64, &mut self.gpu_packed_buf[..packed_len]);
+        crate::receipt::finish("schur.gpu_psd", gpu_timer);
+        if !ok {
+            return false;
+        }
+
+        let buf = &self.gpu_packed_buf[..packed_len];
+        match sink {
+            SchurSink::Packed(packed) => {
+                assert!(
+                    packed_len <= packed.len,
+                    "packed Schur buffer too small for GPU PSD block"
+                );
+                for (b, right) in self.columns.iter().enumerate() {
+                    if right.sparse {
+                        continue;
+                    }
+                    let base = triangular_number(b);
+                    // SAFETY: T == f64, non-sparse column `b` owns `base..base+b+1` exclusively.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buf.as_ptr().add(base).cast::<T>(),
+                            packed.out.add(base),
+                            b + 1,
+                        );
+                    }
+                }
+            }
+            SchurSink::Add(target) => {
+                for (b, right) in self.columns.iter().enumerate() {
+                    if right.sparse {
+                        continue;
+                    }
+                    let base = triangular_number(b);
+                    for (a, left) in self.columns[..=b].iter().enumerate() {
+                        let pos = right.schur_position(left, a);
+                        // SAFETY: T == f64.
+                        let v: T = unsafe { *(&buf[base + a] as *const f64 as *const T) };
+                        target.add(pos, v);
+                    }
+                }
+            }
+            SchurSink::Mapped(_, _) => return false,
+        }
+        true
+    }
+
     /// The one dense-tile implementation, parameterized by its publish target.
     #[inline(always)]
     pub(super) fn compute_schur_dense_sink<F: FnMut(usize, usize, usize, T)>(
@@ -2178,6 +2319,26 @@ impl<T: FloatT> PsdBlock<T> {
         const MAX_SLAB_ELEMS: usize = 1 << 26;
         let svec_n = self.svec_len();
         let total_width = self.dense_indices.len();
+        #[cfg(feature = "cuda")]
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() && !self.gpu_schur_failed {
+            let n = self.Ginv.nrows();
+            let n_cols = self.columns.len();
+            if n >= 16
+                && n <= 1024
+                && total_width >= 32
+                && n_cols <= 65_535
+                && (n as u64) * (n as u64) * (total_width as u64) >= 65_536
+                && (n_cols as u64) * (total_width as u64) >= 4_096
+                && matches!(sink, SchurSink::Packed(_) | SchurSink::Add(_))
+                && sdpx_cuda::available()
+            {
+                if self.try_gpu_psd_schur(values, sink) {
+                    self.publish_sparse(values, skip_sparse, sink);
+                    return;
+                }
+                self.gpu_schur_failed = true;
+            }
+        }
         let single_slab = self.dense_row_offsets[svec_n] <= MAX_SLAB_ELEMS;
         let slab_cap = if single_slab {
             total_width

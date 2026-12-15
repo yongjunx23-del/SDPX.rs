@@ -530,6 +530,8 @@ extern "C" __global__ void mpfr_scan_outer(
     i32 k,
     i32 ld,
     i32 k_contiguous,
+    const i32* __restrict__ k_shift,
+    i32 k_sign,
     i32* __restrict__ lo_out,
     i32* __restrict__ hi_out,
     i32* __restrict__ bad_flag
@@ -550,6 +552,7 @@ extern "C" __global__ void mpfr_scan_outer(
         i32 kind = *(const i32*)(ptr + (size_t)n_limbs * 8);
         if (kind == 3 || kind == -3) {
             i32 e = *(const i32*)(ptr + (size_t)n_limbs * 8 + 4) - pbits;
+            if (k_shift != nullptr) e += k_sign * k_shift[l];
             if (e < lo) lo = e;
             if (e > hi) hi = e;
         } else if (kind != 2 && kind != -2) {
@@ -572,10 +575,78 @@ extern "C" __global__ void mpfr_scan_outer(
     }
 }
 
+extern "C" __global__ void mpfr_scan_k_bounds(
+    const u8* __restrict__ raw,
+    i32 n_limbs,
+    i32 outer,
+    i32 k,
+    i32 ld,
+    i32 k_contiguous,
+    i32* __restrict__ k_lo_out,
+    i32* __restrict__ k_hi_out
+) {
+    __shared__ i32 slo[256];
+    __shared__ i32 shi[256];
+    i32 l = (i32)blockIdx.x;
+    if (l >= k) return;
+
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    i32 pbits = n_limbs * 64;
+    i32 lo = 0x7FFFFFFF;
+    i32 hi = -0x7FFFFFFF;
+
+    for (i32 o = (i32)threadIdx.x; o < outer; o += (i32)blockDim.x) {
+        size_t idx = k_contiguous ? ((size_t)o * ld + l) : ((size_t)l * ld + o);
+        const u8* ptr = raw + idx * elem_bytes;
+        i32 kind = *(const i32*)(ptr + (size_t)n_limbs * 8);
+        if (kind == 3 || kind == -3) {
+            i32 e = *(const i32*)(ptr + (size_t)n_limbs * 8 + 4) - pbits;
+            if (e < lo) lo = e;
+            if (e > hi) hi = e;
+        }
+    }
+    slo[threadIdx.x] = lo;
+    shi[threadIdx.x] = hi;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            slo[threadIdx.x] = min(slo[threadIdx.x], slo[threadIdx.x + s]);
+            shi[threadIdx.x] = max(shi[threadIdx.x], shi[threadIdx.x + s]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        k_lo_out[l] = slo[0];
+        k_hi_out[l] = shi[0];
+    }
+}
+
+extern "C" __global__ void mpfr_compute_k_shift(
+    const i32* __restrict__ k_lo_a,
+    const i32* __restrict__ k_hi_a,
+    const i32* __restrict__ k_lo_b,
+    const i32* __restrict__ k_hi_b,
+    i32 k,
+    i32* __restrict__ k_shift
+) {
+    i32 l = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (l >= k) return;
+    if (k_lo_a[l] == 0x7FFFFFFF || k_lo_b[l] == 0x7FFFFFFF) {
+        k_shift[l] = 0;
+        return;
+    }
+    i64 mid_a = ((i64)k_lo_a[l] + (i64)k_hi_a[l]) / 2;
+    i64 mid_b = ((i64)k_lo_b[l] + (i64)k_hi_b[l]) / 2;
+    i64 s = (mid_a - mid_b) / 2;
+    if (s > 1000000) s = 1000000;
+    if (s < -1000000) s = -1000000;
+    k_shift[l] = (i32)s;
+}
+
 __device__ __forceinline__ u32 pow2_mod_fast(
     i32 shift, u32 m, u64 barrett, const u16* __restrict__ pow2_tab, i32 pow2_stride, i32 q
 ) {
-    if (shift < pow2_stride) return (u32)pow2_tab[(size_t)q * pow2_stride + shift];
+    if (shift < pow2_stride) return (u32)__ldg(&pow2_tab[(size_t)q * pow2_stride + shift]);
     if (m == 256u) return (shift >= 8) ? 0u : (1u << shift);
     u64 res = 1ULL, base = 2ULL;
     u32 e = (u32)shift;
@@ -588,8 +659,8 @@ __device__ __forceinline__ u32 pow2_mod_fast(
 }
 
 // Coalesced MPFR -> int8 plane encoder (both k_contiguous=1 and k_contiguous=0!).
-// For k_contiguous=0 (ta='N', col-major m x k): threadIdx.x reads consecutive rows o along m (coalesced!)
-// and writes int8 residues through a 16x16 shared-memory transpose tile per plane so BOTH reads and writes coalesce!
+// Caches mods, barrett, and pow32_mod in __shared__ memory (when n_mod <= 128 & nw <= 32, i.e. up to 1024-bit!)
+// so every modulus reduction reads tables at 0-wait-state L1 shared-memory speed!
 extern "C" __global__ void mpfr_encode_planes(
     const u8* __restrict__ raw,
     i32 n_limbs,
@@ -600,6 +671,8 @@ extern "C" __global__ void mpfr_encode_planes(
     i32 k_pad,
     i32 k_contiguous,
     const i32* __restrict__ lo_outer,
+    const i32* __restrict__ k_shift,
+    i32 k_sign,
     i32 q_start,
     i32 q_end,
     i32 n1,
@@ -611,9 +684,27 @@ extern "C" __global__ void mpfr_encode_planes(
     i32 pow2_stride,
     i8* __restrict__ out_planes
 ) {
+    __shared__ u32 s_mods[128];
+    __shared__ u64 s_bar[128];
+    __shared__ u32 s_pow32[32 * 128];
+
     size_t plane_stride = (size_t)outer_pad * (size_t)k_pad;
     size_t elem_bytes = (size_t)n_limbs * 8 + 8;
     int nw = n_limbs * 2;
+    bool use_smem = (n_mod_total <= 128 && nw <= 32);
+    if (use_smem) {
+        i32 tid = (i32)(threadIdx.y * blockDim.x + threadIdx.x);
+        i32 nt = (i32)(blockDim.x * blockDim.y);
+        for (i32 q = tid; q < n_mod_total; q += nt) {
+            s_mods[q] = mods[q];
+            s_bar[q] = barrett[q];
+        }
+        i32 total_p32 = nw * n_mod_total;
+        for (i32 idx = tid; idx < total_p32; idx += nt) {
+            s_pow32[idx] = pow32_mod[idx];
+        }
+        __syncthreads();
+    }
 
     if (k_contiguous) {
         i32 l = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -628,23 +719,30 @@ extern "C" __global__ void mpfr_encode_planes(
             const u8* ptr = raw + ((size_t)o * ld + l) * elem_bytes;
             i32 kind = *(const i32*)(ptr + (size_t)n_limbs * 8);
             if (kind == 3 || kind == -3) {
-                shift = *(const i32*)(ptr + (size_t)n_limbs * 8 + 4) - n_limbs * 64 - lo_outer[o];
+                i32 ke = (k_shift != nullptr) ? (k_sign * k_shift[l]) : 0;
+                shift = *(const i32*)(ptr + (size_t)n_limbs * 8 + 4) - n_limbs * 64 + ke - lo_outer[o];
                 neg = (kind < 0) ? 1 : 0;
                 const u32* limbs32 = (const u32*)ptr;
                 for (int w = 0; w < nw; ++w) w32[w] = limbs32[w];
             }
         }
         for (i32 q = q_start; q < q_end; ++q) {
-            u32 m = mods[q];
+            u32 m = use_smem ? s_mods[q] : __ldg(&mods[q]);
             u32 r = 0u;
             if (shift >= 0) {
                 if (m == 256u) {
                     r = (shift >= 8) ? 0u : (((w32[0] & 255u) << shift) & 255u);
                 } else {
-                    u64 bar = barrett[q];
+                    u64 bar = use_smem ? s_bar[q] : __ldg(&barrett[q]);
                     u64 acc = 0ULL;
-                    for (int w = 0; w < nw; ++w) {
-                        acc += (u64)w32[w] * (u64)pow32_mod[(size_t)w * n_mod_total + q];
+                    if (use_smem) {
+                        for (int w = 0; w < nw; ++w) {
+                            acc += (u64)w32[w] * (u64)s_pow32[w * n_mod_total + q];
+                        }
+                    } else {
+                        for (int w = 0; w < nw; ++w) {
+                            acc += (u64)w32[w] * (u64)__ldg(&pow32_mod[(size_t)w * n_mod_total + q]);
+                        }
                     }
                     u32 mr = u64_mod_barrett(acc, m, bar);
                     if (shift > 0) {
@@ -689,7 +787,8 @@ extern "C" __global__ void mpfr_encode_planes(
             const u8* ptr = raw + ((size_t)l * ld + o) * elem_bytes;
             i32 kind = *(const i32*)(ptr + (size_t)n_limbs * 8);
             if (kind == 3 || kind == -3) {
-                shift = *(const i32*)(ptr + (size_t)n_limbs * 8 + 4) - n_limbs * 64 - lo_outer[o];
+                i32 ke = (k_shift != nullptr) ? (k_sign * k_shift[l]) : 0;
+                shift = *(const i32*)(ptr + (size_t)n_limbs * 8 + 4) - n_limbs * 64 + ke - lo_outer[o];
                 neg = (kind < 0) ? 1 : 0;
                 const u32* limbs32 = (const u32*)ptr;
                 for (int w = 0; w < nw; ++w) w32[w] = limbs32[w];
@@ -703,16 +802,22 @@ extern "C" __global__ void mpfr_encode_planes(
         size_t off_w = (size_t)ow * k_pad + lw;
 
         for (i32 q = q_start; q < q_end; ++q) {
-            u32 m = mods[q];
+            u32 m = use_smem ? s_mods[q] : __ldg(&mods[q]);
             u32 r = 0u;
             if (shift >= 0) {
                 if (m == 256u) {
                     r = (shift >= 8) ? 0u : (((w32[0] & 255u) << shift) & 255u);
                 } else {
-                    u64 bar = barrett[q];
+                    u64 bar = use_smem ? s_bar[q] : __ldg(&barrett[q]);
                     u64 acc = 0ULL;
-                    for (int w = 0; w < nw; ++w) {
-                        acc += (u64)w32[w] * (u64)pow32_mod[(size_t)w * n_mod_total + q];
+                    if (use_smem) {
+                        for (int w = 0; w < nw; ++w) {
+                            acc += (u64)w32[w] * (u64)s_pow32[w * n_mod_total + q];
+                        }
+                    } else {
+                        for (int w = 0; w < nw; ++w) {
+                            acc += (u64)w32[w] * (u64)__ldg(&pow32_mod[(size_t)w * n_mod_total + q]);
+                        }
                     }
                     u32 mr = u64_mod_barrett(acc, m, bar);
                     if (shift > 0) {
@@ -1500,6 +1605,577 @@ extern "C" __global__ void ldl_to_upper_chol_f64(
         L[(size_t)i * n + i] = s;
     } else {
         L[(size_t)j * n + i] = L[(size_t)i * n + j] * s;
+    }
+}
+
+// ============================================================================
+// PART D: Phase 1 High-Bandwidth All-SM Blocked TRSV, GEMV, & Symmetric Residual (f64)
+// ============================================================================
+
+// 9. Diagonal block unit-lower forward solve: L[p:p+b, p:p+b] * X[p:p+b, rhs] = X[p:p+b, rhs] (b <= 128)
+extern "C" __global__ void trsv_lower_diag_block_f64(
+    const double* __restrict__ L,
+    i32 ldL,
+    double* __restrict__ X,
+    i32 ldX,
+    i32 nrhs,
+    i32 p,
+    i32 b
+) {
+    i32 rhs = (i32)blockIdx.x;
+    if (rhs >= nrhs) return;
+    __shared__ double sx[128];
+    i32 tid = (i32)threadIdx.x;
+    double* xcol = X + (size_t)rhs * ldX + p;
+    sx[tid] = (tid < b) ? xcol[tid] : 0.0;
+    __syncthreads();
+    for (i32 k = 0; k < b; ++k) {
+        double xk = sx[k];
+        if (tid > k && tid < b) {
+            sx[tid] = fma(-L[(size_t)(p + k) * ldL + (p + tid)], xk, sx[tid]);
+        }
+        __syncthreads();
+    }
+    if (tid < b) xcol[tid] = sx[tid];
+}
+
+// 10. All-SM trailing forward update: X[p+b:n, rhs] -= L[p+b:n, p:p+b] * X[p:p+b, rhs] (b <= 128)
+extern "C" __global__ void trsv_lower_update_f64(
+    const double* __restrict__ L,
+    i32 ldL,
+    double* __restrict__ X,
+    i32 ldX,
+    i32 nrhs,
+    i32 p,
+    i32 b,
+    i32 n
+) {
+    i32 rhs = (i32)blockIdx.y;
+    if (rhs >= nrhs) return;
+    __shared__ double sx[128];
+    i32 tid = (i32)threadIdx.x;
+    double* xcol = X + (size_t)rhs * ldX;
+    if (tid < b) sx[tid] = xcol[p + tid];
+    __syncthreads();
+    i32 i = p + b + (i32)(blockIdx.x * blockDim.x + tid);
+    if (i >= n) return;
+    double acc = xcol[i];
+    for (i32 k = 0; k < b; ++k) {
+        acc = fma(-L[(size_t)(p + k) * ldL + i], sx[k], acc);
+    }
+    xcol[i] = acc;
+}
+
+// 11. Diagonal block unit-upper backward solve: L[p:p+b, p:p+b]^T * X[p:p+b, rhs] = X[p:p+b, rhs] (b <= 128)
+//     Warp-shuffle reduction (4 warps -> 2 barriers per row instead of 8!)
+extern "C" __global__ void trsv_lower_t_diag_block_f64(
+    const double* __restrict__ L,
+    i32 ldL,
+    double* __restrict__ X,
+    i32 ldX,
+    i32 nrhs,
+    i32 p,
+    i32 b
+) {
+    i32 rhs = (i32)blockIdx.x;
+    if (rhs >= nrhs) return;
+    __shared__ double sx[128];
+    __shared__ double swarp[4];
+    i32 tid = (i32)threadIdx.x;
+    i32 lane = tid & 31;
+    i32 warp = tid >> 5;
+    double* xcol = X + (size_t)rhs * ldX + p;
+    sx[tid] = (tid < b) ? xcol[tid] : 0.0;
+    __syncthreads();
+    for (i32 i = b - 1; i >= 0; --i) {
+        double v = (tid > i && tid < b) ? (L[(size_t)(p + i) * ldL + (p + tid)] * sx[tid]) : 0.0;
+        for (i32 off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) swarp[warp] = v;
+        __syncthreads();
+        if (tid == 0) {
+            sx[i] -= (swarp[0] + swarp[1] + swarp[2] + swarp[3]);
+        }
+        __syncthreads();
+    }
+    if (tid < b) xcol[tid] = sx[tid];
+}
+
+// 12. All-SM leading backward update: X[0:p, rhs] -= L[p:p+b, 0:p]^T * X[p:p+b, rhs] (b <= 128)
+//     1 warp per row i < p, 8 warps per block -> 100% coalesced down column i of L!
+extern "C" __global__ void trsv_lower_t_update_f64(
+    const double* __restrict__ L,
+    i32 ldL,
+    double* __restrict__ X,
+    i32 ldX,
+    i32 nrhs,
+    i32 p,
+    i32 b
+) {
+    i32 rhs = (i32)blockIdx.y;
+    if (rhs >= nrhs) return;
+    __shared__ double sx[128];
+    i32 lane = (i32)threadIdx.x;
+    i32 warp = (i32)threadIdx.y;
+    i32 lin = warp * 32 + lane;
+    double* xcol = X + (size_t)rhs * ldX;
+    if (lin < b) sx[lin] = xcol[p + lin];
+    __syncthreads();
+    i32 i = (i32)blockIdx.x * 8 + warp;
+    if (i >= p) return;
+    const double* col = L + (size_t)i * ldL + p;
+    double acc = 0.0;
+    for (i32 k = lane; k < b; k += 32) {
+        acc = fma(col[k], sx[k], acc);
+    }
+    for (i32 off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) xcol[i] -= acc;
+}
+
+// 13. High-bandwidth col-major GEMV (multi-RHS):
+//     trans == 0: Y[rows, nrhs] = alpha * A[rows, cols] * X[cols, nrhs] + beta * Y
+//     trans == 1: Y[cols, nrhs] = alpha * A[rows, cols]^T * X[rows, nrhs] + beta * Y
+extern "C" __global__ void gemv_n_colmajor_f64(
+    i32 rows,
+    i32 cols,
+    double alpha,
+    const double* __restrict__ A,
+    i32 ldA,
+    const double* __restrict__ X,
+    i32 ldX,
+    double beta,
+    double* __restrict__ Y,
+    i32 ldY,
+    i32 nrhs
+) {
+    i32 rhs = (i32)blockIdx.y;
+    if (rhs >= nrhs) return;
+    __shared__ double sx[256];
+    i32 tid = (i32)threadIdx.x;
+    i32 r = (i32)(blockIdx.x * blockDim.x + tid);
+    const double* xcol = X + (size_t)rhs * ldX;
+    double acc = 0.0;
+    for (i32 c0 = 0; c0 < cols; c0 += 256) {
+        i32 cb = (cols - c0 < 256) ? (cols - c0) : 256;
+        if (tid < cb) sx[tid] = xcol[c0 + tid];
+        __syncthreads();
+        if (r < rows) {
+            for (i32 k = 0; k < cb; ++k) {
+                acc = fma(A[(size_t)(c0 + k) * ldA + r], sx[k], acc);
+            }
+        }
+        __syncthreads();
+    }
+    if (r < rows) {
+        double* yptr = Y + (size_t)rhs * ldY + r;
+        *yptr = (beta == 0.0) ? (alpha * acc) : fma(alpha, acc, beta * (*yptr));
+    }
+}
+
+extern "C" __global__ void gemv_t_colmajor_f64(
+    i32 rows,
+    i32 cols,
+    double alpha,
+    const double* __restrict__ A,
+    i32 ldA,
+    const double* __restrict__ X,
+    i32 ldX,
+    double beta,
+    double* __restrict__ Y,
+    i32 ldY,
+    i32 nrhs
+) {
+    i32 rhs = (i32)blockIdx.y;
+    if (rhs >= nrhs) return;
+    i32 lane = (i32)threadIdx.x;
+    i32 warp = (i32)threadIdx.y;
+    i32 j = (i32)blockIdx.x * 8 + warp;
+    if (j >= cols) return;
+    const double* col = A + (size_t)j * ldA;
+    const double* xcol = X + (size_t)rhs * ldX;
+    double acc = 0.0;
+    for (i32 r = lane; r < rows; r += 32) {
+        acc = fma(col[r], xcol[r], acc);
+    }
+    for (i32 off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        double* yptr = Y + (size_t)rhs * ldY + j;
+        *yptr = (beta == 0.0) ? (alpha * acc) : fma(alpha, acc, beta * (*yptr));
+    }
+}
+
+// 14a. Zero-atomic symmetric residual Part 1 (columns):
+//      y[j] -= diag[j]*x[j] + sum_{i < j} A[i, j]*x[i]
+//      1 warp per column j, 8 warps per block -> 100% coalesced down column j!
+extern "C" __global__ void symv_upper_col_sub_f64(
+    i32 n,
+    const double* __restrict__ A,
+    const double* __restrict__ diag,
+    const double* __restrict__ x,
+    double* __restrict__ y
+) {
+    i32 lane = (i32)threadIdx.x;
+    i32 warp = (i32)threadIdx.y;
+    i32 j = (i32)blockIdx.x * 8 + warp;
+    if (j >= n) return;
+    const double* col = A + (size_t)j * n;
+    double acc = 0.0;
+    for (i32 i = lane; i < j; i += 32) {
+        acc = fma(col[i], x[i], acc);
+    }
+    for (i32 off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[j] -= fma(diag[j], x[j], acc);
+    }
+}
+
+// 14b. Zero-atomic symmetric residual Part 2 (rows):
+//      y[r] -= sum_{j > r} A[r, j]*x[j]
+//      1 block per 32 rows (tx=0..31 coalesced along r, ty=0..7 stepping j by 8!)
+extern "C" __global__ void symv_upper_row_sub_f64(
+    i32 n,
+    const double* __restrict__ A,
+    const double* __restrict__ x,
+    double* __restrict__ y
+) {
+    i32 r0 = (i32)blockIdx.x * 32;
+    i32 tx = (i32)threadIdx.x;
+    i32 ty = (i32)threadIdx.y;
+    i32 r = r0 + tx;
+    double acc = 0.0;
+    if (r < n) {
+        for (i32 j = r0 + 1 + ty; j < n; j += 8) {
+            if (r < j) {
+                acc = fma(A[(size_t)j * n + r], x[j], acc);
+            }
+        }
+    }
+    __shared__ double s_acc[8][33];
+    s_acc[ty][tx] = acc;
+    __syncthreads();
+    if (ty == 0 && r < n) {
+        double sum = s_acc[0][tx] + s_acc[1][tx] + s_acc[2][tx] + s_acc[3][tx]
+                   + s_acc[4][tx] + s_acc[5][tx] + s_acc[6][tx] + s_acc[7][tx];
+        y[r] -= sum;
+    }
+}
+
+// ============================================================================
+// PART E: Phase 2B GPU PSD Schur Assembly (Ginv * A_c * Ginv + svec dot_scatter)
+// ============================================================================
+
+// 15. Sparse-dense T_t = Ginv * A_{c0+t} into stacked col-major d_T [(bw*n) x n].
+//     1 block per column t in 0..bw; threads walk rows i in 0..n (100% coalesced!).
+extern "C" __global__ void psd_ga_batch_f64(
+    i32 n,
+    i32 c0,
+    i32 bw,
+    const double* __restrict__ ginv,
+    const i32* __restrict__ ap_ptr,
+    const u16* __restrict__ ap_q,
+    const u16* __restrict__ ap_p,
+    const double* __restrict__ ap_val,
+    double* __restrict__ d_T
+) {
+    i32 t = (i32)blockIdx.x;
+    if (t >= bw) return;
+    i32 c = c0 + t;
+    i32 start = ap_ptr[c];
+    i32 end = ap_ptr[c + 1];
+    size_t ld = (size_t)bw * (size_t)n;
+    for (i32 i = (i32)threadIdx.x; i < n; i += (i32)blockDim.x) {
+        for (i32 k = start; k < end; ++k) {
+            i32 q = (i32)ap_q[k];
+            i32 p = (i32)ap_p[k];
+            double v = ap_val[k];
+            size_t idx = (size_t)q * ld + (size_t)t * n + i;
+            d_T[idx] = fma(ginv[(size_t)p * n + i], v, d_T[idx]);
+        }
+    }
+}
+
+// 16. Shared-memory 16x16 coalesced upper-triangle tiled M_t = T_t * Ginv -> d_Dvec[pos * width + c0 + t].
+//     Grid = ((n+15)/16, (n+15)/16, bw), Block = (16, 16, 1). Skips lower-triangle tiles (2x less work!),
+//     coalesces both d_T and ginv loads, and avoids INT8-RNS encode/CRT overhead for n < 256!
+extern "C" __global__ void psd_t_ginv_svec_tiled_f64(
+    i32 n,
+    i32 c0,
+    i32 bw,
+    i32 width,
+    const double* __restrict__ d_T,
+    const double* __restrict__ ginv,
+    double* __restrict__ d_Dvec
+) {
+    i32 bi = (i32)blockIdx.x;
+    i32 bj = (i32)blockIdx.y;
+    if (bi > bj) return;
+    i32 t = (i32)blockIdx.z;
+    if (t >= bw) return;
+
+    i32 tx = (i32)threadIdx.x; // row offset (0..15)
+    i32 ty = (i32)threadIdx.y; // col offset (0..15)
+    i32 row = bi * 16 + tx;
+    i32 col = bj * 16 + ty;
+
+    __shared__ double sT[16][17]; // sT[k][tx]
+    __shared__ double sG[16][17]; // sG[k][ty]
+
+    size_t ld = (size_t)bw * (size_t)n;
+    size_t t_base = (size_t)t * n;
+    double acc = 0.0;
+
+    for (i32 q0 = 0; q0 < n; q0 += 16) {
+        i32 qt = q0 + ty;
+        i32 qg = q0 + tx;
+        sT[ty][tx] = (row < n && qt < n) ? d_T[(size_t)qt * ld + t_base + row] : 0.0;
+        sG[tx][ty] = (col < n && qg < n) ? ginv[(size_t)col * n + qg] : 0.0;
+        __syncthreads();
+        #pragma unroll
+        for (i32 k = 0; k < 16; ++k) {
+            acc = fma(sT[k][tx], sG[k][ty], acc);
+        }
+        __syncthreads();
+    }
+
+    if (row <= col && col < n) {
+        i32 pos = col * (col + 1) / 2 + row;
+        if (row < col) acc *= 1.4142135623730950488;
+        d_Dvec[(size_t)pos * width + (c0 + t)] = acc;
+    }
+}
+
+// 17. Pack upper triangle of d_M [(bw*n) x n] into d_Dvec[pos * width + c0 + t].
+extern "C" __global__ void psd_pack_svec_f64(
+    i32 n,
+    i32 svec_n,
+    i32 c0,
+    i32 bw,
+    i32 width,
+    const double* __restrict__ d_M,
+    double* __restrict__ d_Dvec
+) {
+    i32 t = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 pos = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (t >= bw || pos >= svec_n) return;
+    i32 col = (i32)floor((sqrt(8.0 * (double)pos + 1.0) - 1.0) * 0.5);
+    while ((col + 1) * (col + 2) / 2 <= pos) ++col;
+    while (col * (col + 1) / 2 > pos) --col;
+    i32 row = pos - col * (col + 1) / 2;
+    size_t ld = (size_t)bw * (size_t)n;
+    double v = d_M[(size_t)col * ld + (size_t)t * n + row];
+    if (row != col) v *= 1.4142135623730950488;
+    d_Dvec[(size_t)pos * width + (c0 + t)] = v;
+}
+
+// 18. 32x32 Shared-Memory Transposed Sparse-Dense dot_scatter:
+//     d_packed[tri(b) + a] = sum_{(pos, val) in col[a]} val * d_Dvec[pos * width + col_map[b]]
+//     100% coalesced reads of d_Dvec across b AND 100% coalesced writes of d_packed across a!
+//     Grid = ((n_cols+31)/32, (n_cols+31)/32, 1), Block = (32, 8, 1).
+extern "C" __global__ void psd_dot_packed_f64(
+    i32 n_cols,
+    i32 width,
+    const i32* __restrict__ col_ptr,
+    const i32* __restrict__ col_pos,
+    const double* __restrict__ col_val,
+    const i32* __restrict__ col_map,
+    const double* __restrict__ d_Dvec,
+    double* __restrict__ d_packed
+) {
+    i32 bi = (i32)blockIdx.y;
+    i32 bj = (i32)blockIdx.x;
+    if (bj < bi) return;
+
+    i32 a0 = bi * 32;
+    i32 b0 = bj * 32;
+    i32 tx = (i32)threadIdx.x; // 0..31
+    i32 ty = (i32)threadIdx.y; // 0..7
+
+    __shared__ double s_tile[32][33]; // s_tile[b_off][a_off]
+
+    i32 b = b0 + tx;
+    i32 c = (b < n_cols) ? col_map[b] : -1;
+
+    for (i32 a_off = ty; a_off < 32; a_off += 8) {
+        i32 a = a0 + a_off;
+        double acc = 0.0;
+        if (a < n_cols && c >= 0 && b >= a) {
+            i32 start = col_ptr[a];
+            i32 end = col_ptr[a + 1];
+            for (i32 k = start; k < end; ++k) {
+                acc = fma(__ldg(&col_val[k]), d_Dvec[(size_t)__ldg(&col_pos[k]) * width + c], acc);
+            }
+        }
+        s_tile[tx][a_off] = acc;
+    }
+    __syncthreads();
+
+    i32 a_w = a0 + tx;
+    for (i32 b_off = ty; b_off < 32; b_off += 8) {
+        i32 b_w = b0 + b_off;
+        if (b_w < n_cols && a_w <= b_w && col_map[b_w] >= 0) {
+            size_t out_idx = (size_t)b_w * (size_t)(b_w + 1) / 2 + (size_t)a_w;
+            d_packed[out_idx] = s_tile[b_off][tx];
+        }
+    }
+}
+
+// ============================================================================
+// PART F: Phase 3 Batched Shared-Memory One-Sided Jacobi SVD (f64, dim <= 48)
+// ============================================================================
+
+extern "C" __global__ void batched_jacobi_svd_f64(
+    i32 n_cones,
+    const i32* __restrict__ dims,
+    const i32* __restrict__ mat_off,
+    const i32* __restrict__ s_off,
+    const double* __restrict__ A_in,
+    double* __restrict__ Vt_out,
+    double* __restrict__ S_out,
+    i32* __restrict__ ok_out
+) {
+    i32 bid = (i32)blockIdx.x;
+    if (bid >= n_cones) return;
+    i32 n = dims[bid];
+    if (n <= 0 || n > 48) {
+        if (threadIdx.x == 0) ok_out[bid] = 0;
+        return;
+    }
+
+    __shared__ double sA[48 * 48];
+    __shared__ double sV[48 * 48];
+    __shared__ double sred_pp[64];
+    __shared__ double sred_qq[64];
+    __shared__ double sred_pq[64];
+    __shared__ double s_c, s_s;
+    __shared__ i32 s_rot;
+
+    i32 tid = (i32)threadIdx.x;
+    i32 nt = (i32)blockDim.x;
+    const double* src = A_in + mat_off[bid];
+
+    // Load A and initialize V = I_n
+    for (i32 idx = tid; idx < n * n; idx += nt) {
+        sA[idx] = src[idx];
+        i32 r = idx % n;
+        i32 c = idx / n;
+        sV[idx] = (r == c) ? 1.0 : 0.0;
+    }
+    __syncthreads();
+
+    constexpr i32 MAX_SWEEPS = 30;
+    i32 converged = 0;
+    for (i32 sweep = 0; sweep < MAX_SWEEPS; ++sweep) {
+        if (tid == 0) s_rot = 0;
+        __syncthreads();
+        for (i32 p = 0; p < n - 1; ++p) {
+            for (i32 q = p + 1; q < n; ++q) {
+                double app = 0.0, aqq = 0.0, apq = 0.0;
+                for (i32 i = tid; i < n; i += nt) {
+                    double vp = sA[p * n + i];
+                    double vq = sA[q * n + i];
+                    app = fma(vp, vp, app);
+                    aqq = fma(vq, vq, aqq);
+                    apq = fma(vp, vq, apq);
+                }
+                // Simultaneous race-free reduction of app, aqq, apq across 64 threads
+                sred_pp[tid] = app;
+                sred_qq[tid] = aqq;
+                sred_pq[tid] = apq;
+                __syncthreads();
+                for (i32 s = 32; s > 0; s >>= 1) {
+                    if (tid < s) {
+                        sred_pp[tid] += sred_pp[tid + s];
+                        sred_qq[tid] += sred_qq[tid + s];
+                        sred_pq[tid] += sred_pq[tid + s];
+                    }
+                    __syncthreads();
+                }
+                double t_app = sred_pp[0];
+                double t_aqq = sred_qq[0];
+                double t_apq = sred_pq[0];
+                __syncthreads();
+
+                if (fabs(t_apq) > 1e-15 * sqrt(t_app * t_aqq)) {
+                    if (tid == 0) {
+                        double tau = (t_aqq - t_app) / (2.0 * t_apq);
+                        double t;
+                        if (fabs(tau) > 1e150) {
+                            t = 0.5 / tau;
+                        } else {
+                            t = (tau >= 0.0)
+                                ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                        }
+                        double c = 1.0 / sqrt(1.0 + t * t);
+                        s_c = c;
+                        s_s = t * c;
+                        s_rot = 1;
+                    }
+                    __syncthreads();
+                    double c = s_c, s = s_s;
+                    for (i32 i = tid; i < n; i += nt) {
+                        double ap = sA[p * n + i], aq = sA[q * n + i];
+                        sA[p * n + i] = c * ap - s * aq;
+                        sA[q * n + i] = s * ap + c * aq;
+                        double vp = sV[p * n + i], vq = sV[q * n + i];
+                        sV[p * n + i] = c * vp - s * vq;
+                        sV[q * n + i] = s * vp + c * vq;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+        i32 rot = s_rot;
+        __syncthreads();
+        if (rot == 0) {
+            converged = 1;
+            break;
+        }
+    }
+
+    // Compute singular values = column norms of sA, sort descending, write S and Vt
+    __shared__ double s_sigma[48];
+    __shared__ i32 s_perm[48];
+    if (tid < n) {
+        double nrm = 0.0;
+        for (i32 i = 0; i < n; ++i) {
+            double v = sA[tid * n + i];
+            nrm = fma(v, v, nrm);
+        }
+        s_sigma[tid] = sqrt(nrm);
+        s_perm[tid] = tid;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        i32 ok = converged;
+        for (i32 i = 0; i < n; ++i) {
+            if (!isfinite(s_sigma[i])) ok = 0;
+            i32 best = i;
+            for (i32 j = i + 1; j < n; ++j) {
+                if (s_sigma[s_perm[j]] > s_sigma[s_perm[best]]) best = j;
+            }
+            i32 tmp = s_perm[i]; s_perm[i] = s_perm[best]; s_perm[best] = tmp;
+        }
+        ok_out[bid] = ok;
+    }
+    __syncthreads();
+
+    double* s_dst = S_out + s_off[bid];
+    double* vt_dst = Vt_out + mat_off[bid];
+    if (tid < n) s_dst[tid] = s_sigma[s_perm[tid]];
+    // Write Vt column-major: Vt[row=j, col=i] = V[row=i, col=perm[j]]
+    for (i32 idx = tid; idx < n * n; idx += nt) {
+        i32 j = idx % n;
+        i32 i = idx / n;
+        vt_dst[idx] = sV[s_perm[j] * n + i];
     }
 }
 )CUDA";

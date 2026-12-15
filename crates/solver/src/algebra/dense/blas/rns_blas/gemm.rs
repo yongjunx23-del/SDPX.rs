@@ -1214,7 +1214,11 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     }
     #[cfg(feature = "cuda")]
     {
-        if m.saturating_mul(m).saturating_mul(k) >= sdpx_cuda::min_mpfr_work(N)
+        // Row-major SYRK (`m x m` from `k x m`) has arithmetic intensity O(m);
+        // narrow `m` with large row-wise exponent spread wins on CPU's exponent-bucketed path.
+        let min_m = if N <= 4 { 192 } else { 128 };
+        if m >= min_m
+            && m.saturating_mul(m).saturating_mul(k) >= sdpx_cuda::min_mpfr_work(N)
             && sdpx_cuda::available()
         {
             let timer = crate::receipt::start();

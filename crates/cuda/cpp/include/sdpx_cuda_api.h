@@ -12,6 +12,8 @@ extern "C" {
 typedef struct SdpxCudaCtx SdpxCudaCtx;
 typedef struct SdpxCudaResidueCache SdpxCudaResidueCache;
 typedef struct SdpxCudaDenseLdl SdpxCudaDenseLdl;
+typedef struct SdpxCudaDenseBlock SdpxCudaDenseBlock;
+typedef struct SdpxCudaPsdSchur SdpxCudaPsdSchur;
 
 // Matches #[repr(C)] MpFloat<N> in crates/arithmetic/src/lib.rs:
 //   limbs: [u64; N]  (offset 0, size 8*N)
@@ -211,6 +213,96 @@ int32_t sdpx_cuda_dense_block_factor_f64(
     double reg_eps,
     double reg_delta,
     int32_t* s_factored_out
+);
+
+// All-SM blocked forward (L * X = X) and backward (L^T * X = X) solves using
+// the unit-lower factor L already resident on GPU inside `ldl`.
+int32_t sdpx_cuda_ldl_f64_forward(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseLdl* ldl,
+    int32_t nrhs,
+    double* x_col_major,
+    int32_t ldx
+);
+int32_t sdpx_cuda_ldl_f64_backward(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseLdl* ldl,
+    int32_t nrhs,
+    double* x_col_major,
+    int32_t ldx
+);
+
+// Persistent device-resident DenseBlockSolver handle for f64:
+// Keeps H (strict upper = original H, lower = L_H), d_H, Y = U_h^{-T} B,
+// S (lower = L_S), and d_S entirely in VRAM across factor/solve/residual!
+// Zero D2H of H, Y, or S on factor; solve & residual transfer only O(n+m) vectors.
+SdpxCudaDenseBlock* sdpx_cuda_db_create(SdpxCudaCtx* ctx, int32_t n, int32_t m);
+void sdpx_cuda_db_destroy(SdpxCudaDenseBlock* db);
+int32_t sdpx_cuda_db_factor(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* h_upper_col_major,
+    const double* y_col_major,
+    const double* s_upper_col_major,
+    int32_t has_reg,
+    double reg_eps,
+    double reg_delta
+);
+int32_t sdpx_cuda_db_solve(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    int32_t nrhs,
+    double* x_col_major,
+    const double* b_col_major
+);
+// Computes out_u[0..n] = (has_rhs ? out_u[0..n] : 0) - H_unshifted * point_u[0..n]
+// using the strict upper triangle of H already resident in `db->d_H` plus `k_diag[0..n]`.
+int32_t sdpx_cuda_db_residual_h(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* k_diag,
+    const double* point_u,
+    double* out_u,
+    int32_t has_rhs
+);
+
+// Phase 2B: Persistent GPU PSD Schur Assembly (Ginv * A_c * Ginv + svec dot_scatter in VRAM)
+SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
+    SdpxCudaCtx* ctx,
+    int32_t n,
+    int32_t n_cols,
+    int32_t width,
+    const int32_t* ap_ptr,
+    const uint16_t* ap_q,
+    const uint16_t* ap_p,
+    const double* ap_val,
+    const int32_t* col_ptr,
+    const int32_t* col_pos,
+    const double* col_val,
+    const int32_t* col_map
+);
+void sdpx_cuda_psd_schur_destroy(SdpxCudaPsdSchur* ps);
+int32_t sdpx_cuda_psd_schur_eval(
+    SdpxCudaCtx* ctx,
+    SdpxCudaPsdSchur* ps,
+    const double* ginv_col_major,
+    double* packed_out
+);
+
+// Phase 3: Batched Shared-Memory One-Sided Jacobi SVD for f64 PSD cones (dim <= 48).
+// Computes A_b = U_b * diag(S_b) * Vt_b for each cone b in 0..n_cones concurrently on GPU.
+int32_t sdpx_cuda_batched_svd_f64(
+    SdpxCudaCtx* ctx,
+    int32_t n_cones,
+    const int32_t* dims,
+    const int32_t* mat_offsets,
+    const int32_t* s_offsets,
+    int32_t total_mat_elems,
+    int32_t total_s_elems,
+    const double* a_concat,
+    double* vt_concat,
+    double* s_concat,
+    int32_t* ok_out
 );
 
 // Low-level device memory helpers for standalone benchmarks/tests

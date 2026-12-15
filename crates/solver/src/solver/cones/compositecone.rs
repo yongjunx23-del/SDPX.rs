@@ -976,10 +976,102 @@ where
                 }
             }
         }
-        let skip_starts: Vec<usize> = copies
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut skip_starts: Vec<usize> = copies
             .iter()
             .map(|&(i, _)| self.rng_cones[i].start)
             .collect();
+
+        // Phase 3: Batched GPU Jacobi SVD for f64 PSD cones (4 <= dim <= 48) when >= 4 cones qualify.
+        #[cfg(feature = "cuda")]
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() && world.is_none() {
+            let mut gpu_indices: Vec<usize> = Vec::new();
+            let mut dims: Vec<i32> = Vec::new();
+            let mut mat_off: Vec<i32> = Vec::new();
+            let mut s_off: Vec<i32> = Vec::new();
+            let mut total_mat = 0usize;
+            let mut total_s = 0usize;
+            for (idx, (cone, rows)) in self.cones.iter().zip(&self.rng_cones).enumerate() {
+                if !rows.is_empty() && skip_starts.binary_search(&rows.start).is_ok() {
+                    continue;
+                }
+                if let SupportedCone::PSDTriangleCone(c) = cone {
+                    if (4..=48).contains(&c.n) {
+                        gpu_indices.push(idx);
+                        dims.push(c.n as i32);
+                        mat_off.push(total_mat as i32);
+                        s_off.push(total_s as i32);
+                        total_mat += c.n * c.n;
+                        total_s += c.n;
+                    }
+                }
+            }
+            if gpu_indices.len() >= 4 && sdpx_cuda::available() {
+                let mut l1_concat = vec![0.0f64; total_mat];
+                let mut a_concat = vec![0.0f64; total_mat];
+                let mut chol_ok = true;
+                for (b, &idx) in gpu_indices.iter().enumerate() {
+                    let rows = &self.rng_cones[idx];
+                    let off = mat_off[b] as usize;
+                    let n = dims[b] as usize;
+                    let n2 = n * n;
+                    if let SupportedCone::PSDTriangleCone(c) = &self.cones[idx] {
+                        if !c.prepare_f64_svd_batch(
+                            &s[rows.clone()],
+                            &z[rows.clone()],
+                            &mut l1_concat[off..off + n2],
+                            &mut a_concat[off..off + n2],
+                        ) {
+                            chol_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !chol_ok {
+                    if let Some(tail) = tail {
+                        match self.thread_pool() {
+                            Some(pool) => pool.install(|| tail.finish(pool.current_num_threads())),
+                            None => tail.finish(1),
+                        }
+                    }
+                    return false;
+                }
+                let mut vt_concat = vec![0.0f64; total_mat];
+                let mut s_concat = vec![0.0f64; total_s];
+                let mut ok_out = vec![0i32; gpu_indices.len()];
+                let svd_timer = crate::receipt::start();
+                let launched = sdpx_cuda::batched_svd_f64(
+                    &dims,
+                    &mat_off,
+                    &s_off,
+                    &a_concat,
+                    &mut vt_concat,
+                    &mut s_concat,
+                    &mut ok_out,
+                );
+                crate::receipt::finish("cone_svd.gpu", svd_timer);
+                if launched {
+                    for (b, &idx) in gpu_indices.iter().enumerate() {
+                        if ok_out[b] != 0 {
+                            let off = mat_off[b] as usize;
+                            let soff = s_off[b] as usize;
+                            let n = dims[b] as usize;
+                            let n2 = n * n;
+                            if let SupportedCone::PSDTriangleCone(c) = &mut self.cones[idx] {
+                                c.finish_f64_from_svd(
+                                    &l1_concat[off..off + n2],
+                                    &s_concat[soff..soff + n],
+                                    &vt_concat[off..off + n2],
+                                );
+                            }
+                            skip_starts.push(self.rng_cones[idx].start);
+                        }
+                    }
+                    skip_starts.sort_unstable();
+                }
+            }
+        }
+
         let skip = |rows: &Range<usize>| {
             !rows.is_empty() && skip_starts.binary_search(&rows.start).is_ok()
         };

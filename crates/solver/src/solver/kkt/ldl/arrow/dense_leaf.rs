@@ -1021,6 +1021,14 @@ impl<T: FloatT> DenseLeaf<T> {
             // SAFETY: checked `T == f64`.
             let l_f64 = unsafe { std::slice::from_raw_parts(self.l.as_ptr().cast::<f64>(), n * n) };
             let x_f64 = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
+            #[cfg(feature = "cuda")]
+            if n >= 2048 && self.gpu_ldl_valid {
+                if let Some(gpu_ldl) = self.gpu_ldl.as_ref() {
+                    if gpu_ldl.forward(1, x_f64, n) {
+                        return;
+                    }
+                }
+            }
             const B: usize = 256;
             let mut r0 = 0;
             while r0 < n {
@@ -1248,6 +1256,14 @@ impl<T: FloatT> DenseLeaf<T> {
             // SAFETY: checked `T == f64`.
             let l_f64 = unsafe { std::slice::from_raw_parts(self.l.as_ptr().cast::<f64>(), n * n) };
             let x_f64 = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
+            #[cfg(feature = "cuda")]
+            if n >= 2048 && self.gpu_ldl_valid {
+                if let Some(gpu_ldl) = self.gpu_ldl.as_ref() {
+                    if gpu_ldl.backward(1, x_f64, n) {
+                        return;
+                    }
+                }
+            }
             const B: usize = 256;
             let mut r1 = n;
             while r1 > 0 {

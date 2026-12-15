@@ -236,6 +236,116 @@ where
         f.G.data_mut().set(T::zero());
         f.G.syrk(&f.R, T::one(), T::zero(), MatrixTriangle::Triu);
     }
+
+    /// Phase 3 GPU batched SVD helper: computes Cholesky factors `L1` (of `S`) and `L2` (of `Z`),
+    /// writes `L1` into `l1_out` and `L2^T * L1` into `a_out` (both column-major `n x n` `f64`).
+    #[cfg(feature = "cuda")]
+    pub(super) fn prepare_f64_svd_batch(
+        &self,
+        s: &[T],
+        z: &[T],
+        l1_out: &mut [f64],
+        a_out: &mut [f64],
+    ) -> bool {
+        debug_assert_eq!(std::any::TypeId::of::<T>(), std::any::TypeId::of::<f64>());
+        let n = self.n;
+        let ni = n as i32;
+        let scale = std::f64::consts::FRAC_1_SQRT_2;
+        // SAFETY: caller verified `T == f64`.
+        let s_f64 = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<f64>(), s.len()) };
+        let z_f64 = unsafe { std::slice::from_raw_parts(z.as_ptr().cast::<f64>(), z.len()) };
+
+        let mut z_buf = [0.0f64; 48 * 48];
+        let z_mat = &mut z_buf[..n * n];
+
+        let mut idx = 0usize;
+        for j in 0..n {
+            l1_out[j * n..j * n + j].fill(0.0);
+            z_mat[j * n..j * n + j].fill(0.0);
+            for i in 0..=j {
+                let sv = if i == j { s_f64[idx] } else { s_f64[idx] * scale };
+                let zv = if i == j { z_f64[idx] } else { z_f64[idx] * scale };
+                l1_out[i * n + j] = sv;
+                z_mat[i * n + j] = zv;
+                idx += 1;
+            }
+        }
+
+        let mut info1 = 0i32;
+        let mut info2 = 0i32;
+        // SAFETY: `T == f64`.
+        unsafe {
+            let l1_t = std::slice::from_raw_parts_mut(l1_out.as_mut_ptr().cast::<T>(), n * n);
+            let z_t = std::slice::from_raw_parts_mut(z_mat.as_mut_ptr().cast::<T>(), n * n);
+            T::xpotrf(b'L', ni, l1_t, ni, &mut info1);
+            if info1 != 0 {
+                return false;
+            }
+            T::xpotrf(b'L', ni, z_t, ni, &mut info2);
+            if info2 != 0 {
+                return false;
+            }
+        }
+
+        a_out.copy_from_slice(l1_out);
+        unsafe {
+            blas::dtrmm(b'L', b'L', b'T', b'N', ni, ni, 1.0, z_mat, ni, a_out, ni);
+        }
+        true
+    }
+
+    /// Phase 3 GPU batched SVD helper: finishes NT scaling (`λ`, `Λisqrt`, `R`, `Rinv`, `G`)
+    /// from precomputed `L1` and GPU Jacobi SVD `(s_vals, vt_vals)`.
+    #[cfg(feature = "cuda")]
+    pub(super) fn finish_f64_from_svd(&mut self, l1_f64: &[f64], s_vals: &[f64], vt_vals: &[f64]) {
+        debug_assert_eq!(std::any::TypeId::of::<T>(), std::any::TypeId::of::<f64>());
+        let n = self.n;
+        let ni = n as i32;
+        let f = &mut *self.data;
+
+        let mut sqrt_s = [0.0f64; 48];
+        // SAFETY: `T == f64`.
+        let (lam_f64, isqrt_f64, r_f64, rinv_f64) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(f.λ.as_mut_ptr().cast::<f64>(), n),
+                std::slice::from_raw_parts_mut(f.Λisqrt.as_mut_ptr().cast::<f64>(), n),
+                std::slice::from_raw_parts_mut(f.R.data_mut().as_mut_ptr().cast::<f64>(), n * n),
+                std::slice::from_raw_parts_mut(f.Rinv.data_mut().as_mut_ptr().cast::<f64>(), n * n),
+            )
+        };
+        for i in 0..n {
+            let sv = s_vals[i];
+            let rt = sv.sqrt();
+            lam_f64[i] = sv;
+            sqrt_s[i] = rt;
+            isqrt_f64[i] = rt.recip();
+        }
+        // R = L1 * V * Λ^{-1/2}, where V = Vt^T so R[(i, j)] = Vt[(j, i)] = vt_vals[i * n + j]
+        for j in 0..n {
+            for i in 0..n {
+                r_f64[j * n + i] = vt_vals[i * n + j];
+            }
+        }
+        unsafe {
+            blas::dtrmm(b'L', b'L', b'N', b'N', ni, ni, 1.0, l1_f64, ni, r_f64, ni);
+        }
+        f.R.rscale(&f.Λisqrt);
+
+        // Rinv = diag(sqrt(λ)) * Vt * L1^{-1}
+        for j in 0..n {
+            let src = &vt_vals[j * n..(j + 1) * n];
+            let dst = &mut rinv_f64[j * n..(j + 1) * n];
+            for i in 0..n {
+                dst[i] = src[i] * sqrt_s[i];
+            }
+        }
+        unsafe {
+            blas::dtrsm(b'R', b'L', b'N', b'N', ni, ni, 1.0, l1_f64, ni, rinv_f64, ni);
+        }
+
+        f.G.data_mut().set(T::zero());
+        f.G.syrk(&f.R, T::one(), T::zero(), MatrixTriangle::Triu);
+    }
 }
 
 impl<T> Cone<T> for PSDTriangleCone<T>

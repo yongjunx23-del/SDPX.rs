@@ -31,6 +31,11 @@ pub(super) struct DenseBlockSolver {
     // Reusable scratch for `solve_many` (n * ncols and m * ncols).
     many_u: Vec<f64>,
     many_v: Vec<f64>,
+    /// Persistent device-resident GPU DenseBlock factor (zero D2H of H/Y/S).
+    #[cfg(feature = "cuda")]
+    gpu_db: Option<sdpx_cuda::GpuDenseBlock>,
+    #[cfg(feature = "cuda")]
+    gpu_db_valid: bool,
 }
 
 impl DenseBlockSolver {
@@ -101,6 +106,10 @@ impl DenseBlockSolver {
             tiles: Vec::new(),
             many_u: Vec::new(),
             many_v: Vec::new(),
+            #[cfg(feature = "cuda")]
+            gpu_db: None,
+            #[cfg(feature = "cuda")]
+            gpu_db_valid: false,
         }
     }
 
@@ -160,53 +169,19 @@ impl DenseBlockSolver {
         }
         let rule = self.pivot_rule();
         #[cfg(feature = "cuda")]
-        if n >= 1024 && sdpx_cuda::available() {
-            if let Some(s_factored) = sdpx_cuda::dense_block_factor_f64(
-                n,
-                m,
-                &mut self.h,
-                &mut self.y,
-                &mut self.s,
-                rule,
-            ) {
-                if self.valid_factor(&self.h, n) {
-                    if m == 0 {
+        {
+            self.gpu_db_valid = false;
+            if n >= 1024 && sdpx_cuda::available() {
+                if self.gpu_db.is_none() {
+                    self.gpu_db = sdpx_cuda::GpuDenseBlock::new(n, m);
+                }
+                if let Some(db) = self.gpu_db.as_mut() {
+                    // Device-resident factor: H, Y, S stay in VRAM (zero D2H of matrices!).
+                    // On failure (indefinite pivot), host self.h/y/s are untouched -> clean CPU fallback.
+                    if db.factor(&self.h, &self.y, &self.s, rule) {
+                        self.gpu_db_valid = true;
                         return true;
                     }
-                    let s_ok = if s_factored {
-                        true
-                    } else {
-                        factor_block(&mut self.s, m, blocked, &mut self.tiles, rule)
-                    };
-                    if s_ok && self.valid_factor(&self.s, m) {
-                        let tile_m = tile_size(m);
-                        let y_ok = match pool {
-                            Some(pool) => pool.install(|| {
-                                self.y
-                                    .par_chunks(tile_m * n)
-                                    .all(|chunk| chunk.iter().all(|v| v.is_finite()))
-                            }),
-                            None => self.y.iter().all(|v| v.is_finite()),
-                        };
-                        if y_ok {
-                            return true;
-                        }
-                    }
-                }
-                // GPU Cholesky produced an invalid factor (e.g. near-indefinite block):
-                // refill H/Y/S cleanly from KKT and continue on CPU.
-                let refilled = blocked.install(|| {
-                    self.h.par_chunks_mut(n).enumerate().all(primal)
-                        && (m == 0
-                            || self
-                                .y
-                                .par_chunks_mut(n)
-                                .zip(self.s.par_chunks_mut(m))
-                                .enumerate()
-                                .all(border))
-                });
-                if !refilled {
-                    return false;
                 }
             }
         }
@@ -1475,6 +1450,29 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             out[n..].fill(0.0);
             0.
         };
+        #[cfg(feature = "cuda")]
+        if self.use_dense && self.gpu_db_valid {
+            if let Some(db) = self.gpu_db.as_ref() {
+                let mut k_diag = Vec::with_capacity(n);
+                for j in 0..n {
+                    // Packed leading triangle: diagonal of column j is the last stored entry.
+                    k_diag.push(k.nzval[k.colptr[j + 1] - 1]);
+                }
+                if db.residual_h(&k_diag, &point[..n], &mut out[..n], rhs.is_some()) {
+                    for col in n..k.n {
+                        for p in k.colptr[col]..k.colptr[col + 1] {
+                            let row = k.rowval[p];
+                            let value = -k.nzval[p];
+                            out[row] = crate::algebra::fast_fma(value, point[col], out[row]);
+                            if row != col {
+                                out[col] = crate::algebra::fast_fma(value, point[row], out[col]);
+                            }
+                        }
+                    }
+                    return Some(out.norm_inf());
+                }
+            }
+        }
         let tile = tile_size(n);
         if let Some(pool) = self
             .pool
@@ -1610,6 +1608,11 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             self.y = Vec::new();
             self.s = Vec::new();
             self.tiles = Vec::new();
+            #[cfg(feature = "cuda")]
+            {
+                self.gpu_db = None;
+                self.gpu_db_valid = false;
+            }
         }
         self.use_dense || self.factor_fallback(k)
     }
@@ -1617,6 +1620,14 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
         if !self.use_dense {
             self.fallback.as_mut().unwrap().solve(k, x, b);
             return;
+        }
+        #[cfg(feature = "cuda")]
+        if self.gpu_db_valid {
+            if let Some(db) = self.gpu_db.as_ref() {
+                if db.solve(1, x, b) {
+                    return;
+                }
+            }
         }
         x.copy_from_slice(b);
         let (u, v) = x.split_at_mut(self.n);
@@ -1677,6 +1688,14 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                 self.solve(k, x, b);
             }
             return;
+        }
+        #[cfg(feature = "cuda")]
+        if self.gpu_db_valid {
+            if let Some(db) = self.gpu_db.as_ref() {
+                if db.solve(ncols, x, b) {
+                    return;
+                }
+            }
         }
         let (nu, mu) = (self.n, self.m);
         let total = nu + mu;

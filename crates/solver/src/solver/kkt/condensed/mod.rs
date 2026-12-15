@@ -95,6 +95,12 @@ struct PsdBlock<T> {
     mpfr_a_ready: bool,
     mpfr_v_blk: Vec<T>,
     mpfr_gram: Vec<T>,
+    #[cfg(feature = "cuda")]
+    gpu_schur: Option<sdpx_cuda::GpuPsdSchur>,
+    #[cfg(feature = "cuda")]
+    gpu_schur_failed: bool,
+    #[cfg(feature = "cuda")]
+    gpu_packed_buf: Vec<f64>,
 }
 
 struct SampledPsd<T> {

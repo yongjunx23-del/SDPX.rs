@@ -7,6 +7,7 @@
 
 use sdpx_arithmetic::MpFloat;
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[repr(C)]
@@ -21,6 +22,16 @@ struct SdpxCudaResidueCache {
 
 #[repr(C)]
 struct SdpxCudaDenseLdl {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SdpxCudaDenseBlock {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SdpxCudaPsdSchur {
     _private: [u8; 0],
 }
 
@@ -158,6 +169,83 @@ extern "C" {
         dinv: *const f64,
         prod_upper_col_major: *mut f64,
     ) -> i32;
+    fn sdpx_cuda_ldl_f64_forward(
+        ctx: *mut SdpxCudaCtx,
+        ldl: *mut SdpxCudaDenseLdl,
+        nrhs: i32,
+        x_col_major: *mut f64,
+        ldx: i32,
+    ) -> i32;
+    fn sdpx_cuda_ldl_f64_backward(
+        ctx: *mut SdpxCudaCtx,
+        ldl: *mut SdpxCudaDenseLdl,
+        nrhs: i32,
+        x_col_major: *mut f64,
+        ldx: i32,
+    ) -> i32;
+    fn sdpx_cuda_db_create(ctx: *mut SdpxCudaCtx, n: i32, m: i32) -> *mut SdpxCudaDenseBlock;
+    fn sdpx_cuda_db_destroy(db: *mut SdpxCudaDenseBlock);
+    fn sdpx_cuda_db_factor(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        h_upper_col_major: *const f64,
+        y_col_major: *const f64,
+        s_upper_col_major: *const f64,
+        has_reg: i32,
+        reg_eps: f64,
+        reg_delta: f64,
+    ) -> i32;
+    fn sdpx_cuda_db_solve(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        nrhs: i32,
+        x_col_major: *mut f64,
+        b_col_major: *const f64,
+    ) -> i32;
+    fn sdpx_cuda_db_residual_h(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        k_diag: *const f64,
+        point_u: *const f64,
+        out_u: *mut f64,
+        has_rhs: i32,
+    ) -> i32;
+
+    fn sdpx_cuda_psd_schur_create(
+        ctx: *mut SdpxCudaCtx,
+        n: i32,
+        n_cols: i32,
+        width: i32,
+        ap_ptr: *const i32,
+        ap_q: *const u16,
+        ap_p: *const u16,
+        ap_val: *const f64,
+        col_ptr: *const i32,
+        col_pos: *const i32,
+        col_val: *const f64,
+        col_map: *const i32,
+    ) -> *mut SdpxCudaPsdSchur;
+    fn sdpx_cuda_psd_schur_destroy(ps: *mut SdpxCudaPsdSchur);
+    fn sdpx_cuda_psd_schur_eval(
+        ctx: *mut SdpxCudaCtx,
+        ps: *mut SdpxCudaPsdSchur,
+        ginv_col_major: *const f64,
+        packed_out: *mut f64,
+    ) -> i32;
+
+    fn sdpx_cuda_batched_svd_f64(
+        ctx: *mut SdpxCudaCtx,
+        n_cones: i32,
+        dims: *const i32,
+        mat_offsets: *const i32,
+        s_offsets: *const i32,
+        total_mat_elems: i32,
+        total_s_elems: i32,
+        a_concat: *const f64,
+        vt_concat: *mut f64,
+        s_concat: *mut f64,
+        ok_out: *mut i32,
+    ) -> i32;
     fn sdpx_cuda_dense_block_factor_f64(
         ctx: *mut SdpxCudaCtx,
         n: i32,
@@ -182,9 +270,12 @@ impl Drop for RawCtx {
     }
 }
 
+static CTX_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
 fn global_ctx() -> Option<&'static Mutex<RawCtx>> {
     static CTX: OnceLock<Option<Mutex<RawCtx>>> = OnceLock::new();
     CTX.get_or_init(|| {
+        CTX_INITIALIZED.store(true, Ordering::Release);
         if std::env::var("SDPX_GPU").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")) {
             return None;
         }
@@ -231,6 +322,9 @@ pub fn available() -> bool {
 
 /// Release transient GPU scratch arenas (preserving persistent operand caches).
 pub fn trim_scratch() {
+    if !CTX_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(m) = global_ctx() {
         if let Ok(guard) = m.lock() {
             unsafe { sdpx_cuda_trim_scratch(guard.0) };
@@ -278,9 +372,11 @@ impl Drop for GpuResidueCache {
 /// scaling down with precision since higher limbs do quadratically more arithmetic per element.
 pub const fn min_mpfr_work(n_limbs: usize) -> usize {
     match n_limbs {
-        0..=2 => 1 << 17,
-        3..=4 => 1 << 15,
-        _ => 1 << 14,
+        0..=2 => 1 << 22,
+        3..=4 => 1 << 21,
+        5..=8 => 1 << 19,
+        9..=16 => 1 << 17,
+        _ => 1 << 15,
     }
 }
 /// Minimum `m * n * k` for host-to-host f64 INT8-RNS GEMM/SYRK.
@@ -597,6 +693,146 @@ impl GpuDenseLdl {
         };
         ok != 0
     }
+
+    pub fn forward(&self, nrhs: usize, x_col_major: &mut [f64], ldx: usize) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let ok = unsafe {
+            sdpx_cuda_ldl_f64_forward(guard.0, self.ptr, nrhs as i32, x_col_major.as_mut_ptr(), ldx as i32)
+        };
+        ok != 0
+    }
+
+    pub fn backward(&self, nrhs: usize, x_col_major: &mut [f64], ldx: usize) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let ok = unsafe {
+            sdpx_cuda_ldl_f64_backward(guard.0, self.ptr, nrhs as i32, x_col_major.as_mut_ptr(), ldx as i32)
+        };
+        ok != 0
+    }
+}
+
+/// Persistent device-resident `DenseBlockSolver` handle (`H, Y, S` stay in VRAM across factor/solve/residual).
+pub struct GpuDenseBlock {
+    ptr: *mut SdpxCudaDenseBlock,
+    n: usize,
+    m: usize,
+}
+unsafe impl Send for GpuDenseBlock {}
+unsafe impl Sync for GpuDenseBlock {}
+
+impl GpuDenseBlock {
+    pub fn new(n: usize, m: usize) -> Option<Self> {
+        if n < 1024 {
+            return None;
+        }
+        let lock = global_ctx()?;
+        let guard = lock.lock().ok()?;
+        let ptr = unsafe { sdpx_cuda_db_create(guard.0, n as i32, m as i32) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr, n, m })
+        }
+    }
+
+    pub fn factor(
+        &mut self,
+        h_upper: &[f64],
+        y_nm: &[f64],
+        s_upper: &[f64],
+        reg: Option<(f64, f64)>,
+    ) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let (has_reg, eps, delta) = match reg {
+            Some((e, d)) => (1, e, d),
+            None => (0, 0.0, 0.0),
+        };
+        let y_ptr = if self.m > 0 { y_nm.as_ptr() } else { std::ptr::null() };
+        let s_ptr = if self.m > 0 { s_upper.as_ptr() } else { std::ptr::null() };
+        let ok = unsafe {
+            sdpx_cuda_db_factor(
+                guard.0,
+                self.ptr,
+                h_upper.as_ptr(),
+                y_ptr,
+                s_ptr,
+                has_reg,
+                eps,
+                delta,
+            )
+        };
+        ok != 0
+    }
+
+    pub fn solve(&self, nrhs: usize, x_col_major: &mut [f64], b_col_major: &[f64]) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let ok = unsafe {
+            sdpx_cuda_db_solve(
+                guard.0,
+                self.ptr,
+                nrhs as i32,
+                x_col_major.as_mut_ptr(),
+                b_col_major.as_ptr(),
+            )
+        };
+        ok != 0
+    }
+
+    pub fn residual_h(
+        &self,
+        k_diag: &[f64],
+        point_u: &[f64],
+        out_u: &mut [f64],
+        has_rhs: bool,
+    ) -> bool {
+        debug_assert_eq!(k_diag.len(), self.n);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let ok = unsafe {
+            sdpx_cuda_db_residual_h(
+                guard.0,
+                self.ptr,
+                k_diag.as_ptr(),
+                point_u.as_ptr(),
+                out_u.as_mut_ptr(),
+                i32::from(has_rhs),
+            )
+        };
+        ok != 0
+    }
+}
+
+impl Drop for GpuDenseBlock {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { sdpx_cuda_db_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Upper triangle of `Y^T * diag(dinv) * Y` (`q x q`, column-major) via INT8-RNS.
@@ -677,4 +913,122 @@ impl Drop for GpuDenseLdl {
             self.ptr = std::ptr::null_mut();
         }
     }
+}
+
+/// Persistent GPU PSD Schur assembly handle (`Ginv * A_c * Ginv` + `svec` `dot_scatter` in VRAM).
+pub struct GpuPsdSchur {
+    ptr: *mut SdpxCudaPsdSchur,
+    packed_len: usize,
+}
+unsafe impl Send for GpuPsdSchur {}
+unsafe impl Sync for GpuPsdSchur {}
+
+impl GpuPsdSchur {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n: usize,
+        n_cols: usize,
+        width: usize,
+        ap_ptr: &[i32],
+        ap_q: &[u16],
+        ap_p: &[u16],
+        ap_val: &[f64],
+        col_ptr: &[i32],
+        col_pos: &[i32],
+        col_val: &[f64],
+        col_map: &[i32],
+    ) -> Option<Self> {
+        let lock = global_ctx()?;
+        let guard = lock.lock().ok()?;
+        let ptr = unsafe {
+            sdpx_cuda_psd_schur_create(
+                guard.0,
+                n as i32,
+                n_cols as i32,
+                width as i32,
+                ap_ptr.as_ptr(),
+                ap_q.as_ptr(),
+                ap_p.as_ptr(),
+                ap_val.as_ptr(),
+                col_ptr.as_ptr(),
+                col_pos.as_ptr(),
+                col_val.as_ptr(),
+                col_map.as_ptr(),
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                ptr,
+                packed_len: n_cols * (n_cols + 1) / 2,
+            })
+        }
+    }
+
+    pub fn eval(&mut self, ginv_col_major: &[f64], packed_out: &mut [f64]) -> bool {
+        debug_assert!(packed_out.len() >= self.packed_len);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let ok = unsafe {
+            sdpx_cuda_psd_schur_eval(
+                guard.0,
+                self.ptr,
+                ginv_col_major.as_ptr(),
+                packed_out.as_mut_ptr(),
+            )
+        };
+        ok != 0
+    }
+}
+
+impl Drop for GpuPsdSchur {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { sdpx_cuda_psd_schur_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Batched shared-memory cyclic Jacobi SVD for `f64` PSD cones (`dim <= 48`).
+#[allow(clippy::too_many_arguments)]
+pub fn batched_svd_f64(
+    dims: &[i32],
+    mat_offsets: &[i32],
+    s_offsets: &[i32],
+    a_concat: &[f64],
+    vt_concat: &mut [f64],
+    s_concat: &mut [f64],
+    ok_out: &mut [i32],
+) -> bool {
+    if dims.is_empty() {
+        return true;
+    }
+    let Some(lock) = global_ctx() else {
+        return false;
+    };
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    let ok = unsafe {
+        sdpx_cuda_batched_svd_f64(
+            guard.0,
+            dims.len() as i32,
+            dims.as_ptr(),
+            mat_offsets.as_ptr(),
+            s_offsets.as_ptr(),
+            a_concat.len() as i32,
+            s_concat.len() as i32,
+            a_concat.as_ptr(),
+            vt_concat.as_mut_ptr(),
+            s_concat.as_mut_ptr(),
+            ok_out.as_mut_ptr(),
+        )
+    };
+    ok != 0
 }
