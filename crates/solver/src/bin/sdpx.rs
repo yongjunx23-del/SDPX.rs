@@ -17,7 +17,8 @@ use std::{
 const USAGE: &str = "SDPX — native conic solver\n\
 Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
                      [--threads N] [--quiet]\n\
-                     [--checkpoint FILE [--checkpoint-every N]] [--restart FILE]\n\
+                     [--checkpoint FILE [--checkpoint-every N]] [--warm-checkpoint FILE]\n\
+                     [--restart FILE]\n\
 BITS defaults to 53 (Float64); see the compiled precision list below.\n\
 INPUT is conic JSON, compact binary (.sdpxb), an SDPB sampled JSON directory,\n\
 or '-' for stdin (auto-detected). MPFR JSON coefficients use decimal strings,\n\
@@ -43,6 +44,7 @@ struct Options {
     threads: Option<u32>,
     checkpoint: Option<PathBuf>,
     checkpoint_every: Option<u32>,
+    warm_checkpoint: Option<PathBuf>,
     restart: Option<PathBuf>,
     quiet: bool,
 }
@@ -155,7 +157,7 @@ where
             }
             "--quiet" | "-q" => out.quiet = true,
             "--precision" | "--threads" | "--settings" | "--output" | "--checkpoint"
-            | "--checkpoint-every" | "--restart" => {
+            | "--checkpoint-every" | "--warm-checkpoint" | "--restart" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {arg}"))?;
@@ -166,6 +168,7 @@ where
                     "--output" => out.output = Some(value.into()),
                     "--checkpoint" => out.checkpoint = Some(value.into()),
                     "--checkpoint-every" => out.checkpoint_every = Some(value.parse()?),
+                    "--warm-checkpoint" => out.warm_checkpoint = Some(value.into()),
                     "--restart" => out.restart = Some(value.into()),
                     _ => unreachable!(),
                 }
@@ -304,6 +307,9 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
         (|| -> CliResult<()> {
             if mpi.rank() != 0 {
                 return Ok(());
+            }
+            if let Some(ref warm_path) = options.warm_checkpoint {
+                solver.write_warm_checkpoint(warm_path)?;
             }
             let mut receipt_settings = solver.settings().clone();
             if receipt_settings.time_limit.is_infinite() {

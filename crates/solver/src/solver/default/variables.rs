@@ -540,41 +540,77 @@ where
         };
         let mu_old = (sz_old + self.τ * self.κ) / T::from_usize(deg_old + 1).unwrap();
 
-        // Adaptive interior pullback on old cones when warm-starting a perturbed
-        // problem from a near-boundary (e.g., converged) iterate. Because every
-        // cone K and dual cone K* is convex and unit_initialization lies in their
-        // strict interiors, adding ρ·(s_u, z_u) with ρ > 0 preserves strict
-        // cone interiority for every symmetric and nonsymmetric cone type.
-        // Because active/inactive pairs have O(1) in one variable and O(μ) in
-        // the other, adding ρ shifts complementarity by O(ρ), so we use a
-        // gentle 1% of perturbation (capped at 0.05) only when ρ > 4·μ_old.
+        // Adaptive trace-balanced interior pullback on old cones when warm-starting
+        // a perturbed problem from a near-boundary (e.g., converged) iterate.
+        // For each cone c with unit element e_c (degree d_c) and traces
+        // t_s = <e_c, s_c>, t_z = <e_c, z_c>, adding (r_s e_c, r_z e_c) with
+        //   r_s = (Δμ d_c) / max(t_z, d_c sqrt(Δμ)),
+        //   r_z = (Δμ d_c) / max(t_s, d_c sqrt(Δμ))
+        // guarantees the added complementarity
+        //   r_s t_z + r_z t_s + r_s r_z d_c <= 3 Δμ d_c
+        // unconditionally, even under extreme Ruiz equilibration where ||s_c|| >> ||z_c||
+        // or complementary-slackness orthogonality where ||s_c||*||z_c|| >> <s_c, z_c>.
         if perturbation.is_finite() && perturbation > T::zero() {
-            let rho = T::min(perturbation * (0.01).as_T(), (0.05).as_T());
-            if rho > T::max(mu_old, T::zero()) * (4.0).as_T() {
+            let delta_mu = T::min(perturbation * (0.01).as_T(), (1e-3).as_T());
+            if delta_mu > T::max(mu_old, T::zero()) * (4.0).as_T() {
+                let sqrt_dmu = delta_mu.sqrt();
                 let mut su = Vec::new();
                 let mut zu = Vec::new();
                 for ci in 0..old_cone_end {
                     let rng = rng_cones[ci].clone();
                     if Some(ci) == merged_nn_tail {
+                        let d_c = T::from_usize(m_old - rng.start).unwrap();
+                        let mut ts = T::zero();
+                        let mut tz = T::zero();
                         for i in rng.start..m_old {
-                            self.s[i] += rho;
-                            self.z[i] += rho;
+                            ts += self.s[i];
+                            tz += self.z[i];
+                        }
+                        let floor = d_c * sqrt_dmu;
+                        let num = delta_mu * d_c;
+                        let rs = num / T::max(tz, floor);
+                        let rz = num / T::max(ts, floor);
+                        for i in rng.start..m_old {
+                            self.s[i] += rs;
+                            self.z[i] += rz;
                         }
                         continue;
                     }
                     if matches!(cone_list[ci], SupportedCone::ZeroCone(_)) {
                         continue;
                     }
+                    let d_c = T::from_usize(cone_list[ci].degree()).unwrap();
+                    if d_c <= T::zero() {
+                        continue;
+                    }
                     let len = rng.len();
                     su.resize(len, T::zero());
                     zu.resize(len, T::zero());
                     cone_list[ci].unit_initialization(&mut zu, &mut su);
+                    let mut ts = T::zero();
+                    let mut tz = T::zero();
+                    for (k, i) in rng.clone().enumerate() {
+                        ts += self.s[i] * zu[k];
+                        tz += self.z[i] * su[k];
+                    }
+                    let floor = d_c * sqrt_dmu;
+                    let num = delta_mu * d_c;
+                    let rs = num / T::max(tz, floor);
+                    let rz = num / T::max(ts, floor);
                     for (k, i) in rng.enumerate() {
-                        self.s[i] += rho * su[k];
-                        self.z[i] += rho * zu[k];
+                        self.s[i] += rs * su[k];
+                        self.z[i] += rz * zu[k];
                     }
                 }
-                self.κ = T::max(self.κ, rho);
+                let sz_after = if m_old > 0 {
+                    self.s[..m_old].dot(&self.z[..m_old])
+                } else {
+                    T::zero()
+                };
+                let mu_after = sz_after / T::from_usize(deg_old + 1).unwrap();
+                if mu_after.is_finite() && mu_after > T::zero() {
+                    self.κ = T::max(self.κ, mu_after);
+                }
             }
         }
 

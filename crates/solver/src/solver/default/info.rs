@@ -167,6 +167,7 @@ where
             };
             ResidualSummary::compute(owner, pool.as_deref())
         };
+        let sampled_data_norm = data.sampled_input && T::epsilon() < (1e-20).as_T();
         self.update_from_summary(
             &summary,
             variables.τ,
@@ -174,6 +175,7 @@ where
             T::recip(eq.c),
             normb,
             normq,
+            sampled_data_norm,
         );
 
         // solve time so far (includes setup)
@@ -194,6 +196,7 @@ where
         cinv: T,
         normb: T,
         normq: T,
+        sampled_data_norm: bool,
     ) {
         let τinv = T::recip(tau);
         // primal and dual costs. dot products are invariant w.r.t
@@ -252,9 +255,19 @@ where
 
         self.residual_norms = (rz_ns, rx_ns);
 
-        // primal and dual relative residuals.
-        self.res_primal = rz_ns * τinv / T::max(T::one(), normb + normx + norms);
-        self.res_dual = rx_ns * τinv * cinv / T::max(T::one(), normq + normx + normz);
+        // primal and dual residuals.
+        // For high-precision sampled PMPs (SDPB format), damped-Laguerre weights routinely
+        // make `||x||, ||s|| ~ 10^20..10^40` while `||b||, ||q|| ~ O(1)`; normalizing only
+        // by the problem data (`max(1, normb)`, `max(1, normq)`) matches SDPB's residual
+        // semantics and prevents premature stopping on infeasible objective plateaus.
+        // General problems keep Clarabel's upstream relative normalization.
+        if sampled_data_norm {
+            self.res_primal = rz_ns * τinv / T::max(T::one(), normb);
+            self.res_dual = rx_ns * τinv * cinv / T::max(T::one(), normq);
+        } else {
+            self.res_primal = rz_ns * τinv / T::max(T::one(), normb + normx + norms);
+            self.res_dual = rx_ns * τinv * cinv / T::max(T::one(), normq + normx + normz);
+        }
 
         // absolute and relative gaps
         self.gap_abs = T::abs(self.cost_primal - self.cost_dual);

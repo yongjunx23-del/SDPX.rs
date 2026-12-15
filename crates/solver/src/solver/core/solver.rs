@@ -243,6 +243,45 @@ impl<T: FloatT> Solver<T> {
             .snapshot_checkpoint(&self.data, iter, values_hash)
     }
 
+    /// Write the centered mid-solve warm-start snapshot (if captured before
+    /// deep boundary convergence) to a `SDPXCKP3` checkpoint file for nearby
+    /// parameter scans (`--warm-checkpoint` / Navigator / Skydiving workflows).
+    /// Falls back to the final accepted iterate if no mid-solve snapshot was
+    /// captured.
+    pub fn write_warm_checkpoint(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let ck = if let Some(ref centered) = self.centered_warm_snapshot {
+            (**centered).clone()
+        } else {
+            self.snapshot_checkpoint()?
+        };
+        let eq = &self.data.equilibration;
+        if !eq.has_row_automorphisms() {
+            crate::solver::core::checkpoint::write(
+                path,
+                self.data.checkpoint_identity(),
+                ck.iter,
+                ck.presolved,
+                &self.data.cones,
+                [ck.tau, ck.kappa, ck.c],
+                [&ck.x, &ck.s, &ck.z, &ck.d, &ck.e],
+            )
+        } else {
+            let mut s_unb = ck.s.clone();
+            let mut z_unb = ck.z.clone();
+            eq.apply_row_unboost(&mut s_unb);
+            eq.apply_row_boost(&mut z_unb);
+            crate::solver::core::checkpoint::write(
+                path,
+                self.data.checkpoint_identity(),
+                ck.iter,
+                ck.presolved,
+                &self.data.cones,
+                [ck.tau, ck.kappa, ck.c],
+                [&ck.x, &s_unb, &z_unb, &ck.d, &ck.e],
+            )
+        }
+    }
+
     /// Configure this solver to warm-start from `src`'s last solved iterate
     /// (supports identical structure, nearby `q`/`b`, and appended cones),
     /// validating compatibility before mutating `self`.
@@ -386,17 +425,22 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         let mut last_residual = None;
         loop {
             self.evaluate(&mut state, &timers);
-            // Record the last well-centered mid-solve iterate (`1e-6 <= gap_rel <= 1e-2`)
-            // before deep boundary convergence so nearby-parameter warm starts
-            // avoid boundary sticking without extra solves.
-            if state.iter >= 3
+            // Record the last well-centered mid-solve iterate (`1e-5 <= gap_rel <= 1e-2`,
+            // or `1e-6 <= gap_rel <= 1e-2` if none yet captured) before deep boundary
+            // convergence / fixed-tau polish so nearby-parameter warm starts avoid
+            // boundary sticking without extra solves.
+            let in_sweet_spot = self.info.gap_rel.is_finite()
+                && self.info.gap_rel <= (1e-2).as_T()
+                && (self.info.gap_rel >= (1e-5).as_T()
+                    || (self.centered_warm_snapshot.is_none()
+                        && self.info.gap_rel >= (1e-6).as_T()));
+            if state.iter >= 1
+                && !self.variables.fixed_tau
                 && self.variables.τ > T::zero()
                 && self.variables.κ > T::zero()
                 && self.variables.τ.is_finite()
                 && self.variables.κ.is_finite()
-                && self.info.gap_rel.is_finite()
-                && self.info.gap_rel <= (1e-2).as_T()
-                && self.info.gap_rel >= (1e-6).as_T()
+                && in_sweet_spot
                 && self.info.res_primal <= (1e-3).as_T()
                 && self.info.res_dual <= (1e-3).as_T()
             {
