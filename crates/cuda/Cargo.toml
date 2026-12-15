@@ -1,0 +1,9 @@
+[package]
+name = "sdpx-cuda"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Unified CUDA C++20 INT8 Tensor Core RNS backend (f64 + MPFR) for SDPX"
+
+[dependencies]
+sdpx-arithmetic = { path = "../arithmetic" }

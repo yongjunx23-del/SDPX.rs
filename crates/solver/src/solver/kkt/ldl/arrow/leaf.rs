@@ -223,6 +223,19 @@ impl<T: FloatT> Leaf<T> {
             && std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
             && width >= 32
             && self.coupled.len() >= 8;
+        #[cfg(feature = "cuda")]
+        if f64_trsm && width >= 1024 && self.coupled.len() >= 256 && self.factor.gpu_ldl_valid {
+            if let Some(gpu_ldl) = self.factor.gpu_ldl.as_mut() {
+                // SAFETY: checked `T == f64`.
+                let y_f64 = unsafe {
+                    std::slice::from_raw_parts_mut(self.y.as_mut_ptr().cast::<f64>(), self.y.len())
+                };
+                if gpu_ldl.trsm_lower_unit(start, width, self.coupled.len(), y_f64) {
+                    crate::receipt::finish("arrow.leaf_y", timer);
+                    return Ok(());
+                }
+            }
+        }
         let factor = &self.factor;
         const F64_TRSM_BLOCK: usize = 16;
         let block = if rows {
@@ -675,6 +688,14 @@ pub(super) fn subtract_contributions<T: FloatT>(
                         let dinv = unsafe {
                             std::slice::from_raw_parts(leaf.factor.dinv.as_ptr().cast::<f64>(), g)
                         };
+                        let mut prod = vec![0.0f64; q * q];
+                        #[cfg(feature = "cuda")]
+                        if g.saturating_mul(q).saturating_mul(q) >= sdpx_cuda::MIN_F64_WORK
+                            && sdpx_cuda::available()
+                            && sdpx_cuda::weighted_gram_f64(g, q, y, dinv, &mut prod)
+                        {
+                            return prod;
+                        }
                         let mut z = vec![0.0f64; g * q];
                         for c in 0..q {
                             let ycol = &y[c * g..(c + 1) * g];
@@ -683,7 +704,6 @@ pub(super) fn subtract_contributions<T: FloatT>(
                                 *dst = yv * dv;
                             }
                         }
-                        let mut prod = vec![0.0f64; q * q];
                         const PANEL: usize = 32;
                         let run_panel = |(p, slab): (usize, &mut [f64])| {
                             let j0 = p * PANEL;

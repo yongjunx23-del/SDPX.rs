@@ -8,7 +8,7 @@ use super::*;
 /// Returns `false` when the product does not admit an exact
 /// plan (non-finite entry, extreme spread, too many primes); `out` is then
 /// unwritten, except for a reconstruction-range failure the plan excludes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unused_mut)]
 pub(crate) fn gemm<const N: usize>(
     ta: u8,
     tb: u8,
@@ -22,7 +22,7 @@ pub(crate) fn gemm<const N: usize>(
     upper_only: bool,
     pool: Option<&rayon::ThreadPool>,
     out: &mut [F<N>],
-    cache_b: Option<&mut ResidueCache>,
+    mut cache_b: Option<&mut ResidueCache>,
 ) -> bool {
     let packed_output = upper_only && m == n && out.len() == n * (n + 1) / 2;
     let ta_n = ta.to_ascii_uppercase() == b'N';
@@ -50,6 +50,58 @@ pub(crate) fn gemm<const N: usize>(
     } else {
         bv.compact(&mut store_b, &scan)
     };
+    #[cfg(feature = "cuda")]
+    {
+        if m.saturating_mul(n).saturating_mul(k) >= sdpx_cuda::min_mpfr_work(N)
+            && sdpx_cuda::available()
+        {
+            let timer = crate::receipt::start();
+            let ok = if let Some(cb) = cache_b.as_deref_mut() {
+                let hash_b = fingerprint(bv) | 1;
+                let mut gpu_slot = cb.gpu.lock().unwrap();
+                let gpu_cache = gpu_slot.get_or_insert_with(sdpx_cuda::GpuResidueCache::new);
+                sdpx_cuda::gemm_mpfr(
+                    ta,
+                    tb,
+                    m,
+                    n,
+                    k,
+                    av.data,
+                    av.ld,
+                    bv.data,
+                    bv.ld,
+                    out,
+                    m,
+                    upper_only,
+                    packed_output,
+                    Some(gpu_cache),
+                    hash_b,
+                )
+            } else {
+                sdpx_cuda::gemm_mpfr(
+                    ta,
+                    tb,
+                    m,
+                    n,
+                    k,
+                    av.data,
+                    av.ld,
+                    bv.data,
+                    bv.ld,
+                    out,
+                    m,
+                    upper_only,
+                    packed_output,
+                    None,
+                    0,
+                )
+            };
+            if ok {
+                crate::receipt::finish("rns.gemm.gpu", timer);
+                return true;
+            }
+        }
+    }
     let range_a = av.exponent_range_split(&scan);
     let range_b = if same_operand {
         range_a
@@ -1160,6 +1212,22 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
         }
         return true;
     }
+    #[cfg(feature = "cuda")]
+    {
+        if m.saturating_mul(m).saturating_mul(k) >= sdpx_cuda::min_mpfr_work(N)
+            && sdpx_cuda::available()
+        {
+            let timer = crate::receipt::start();
+            // Row-major k x m `b` is identical in memory to col-major m x k `b` (ld = m);
+            // `B^T * B` equals `B_cm * B_cm^T` (ta='N', tb='T', upper_only=true).
+            if sdpx_cuda::gemm_mpfr(
+                b'N', b'T', m, m, k, b, m, b, m, out, m, true, false, None, 0,
+            ) {
+                crate::receipt::finish("rns.syrk_rows.gpu", timer);
+                return true;
+            }
+        }
+    }
     let timer = crate::receipt::start();
     let split = split_plan(pool, u128::MAX);
     let scan_row = |row: &[F<N>]| -> Option<[i64; 2]> {
@@ -2074,11 +2142,17 @@ impl GemmShape {
                     for j in 0..cols {
                         let o = out(j);
                         let len = end(j) - i0;
-                        // SAFETY: task (q, tile) alone writes these outputs of prime
-                        // q, and reads only what its earlier inner chunks wrote.
-                        let dest =
-                            unsafe { std::slice::from_raw_parts_mut(base.get().add(o + i0), len) };
-                        reduce_to_i32(dest, &part[j * rows..j * rows + len], p, pinv, overwrite);
+                        // SAFETY: task (q, tile) alone writes these outputs of prime q;
+                        // `reduce_to_i32_raw` does not read `dest` when `overwrite == true`.
+                        unsafe {
+                            reduce_to_i32_raw(
+                                base.get().add(o + i0),
+                                &part[j * rows..j * rows + len],
+                                p,
+                                pinv,
+                                overwrite,
+                            );
+                        }
                     }
                 }
             }

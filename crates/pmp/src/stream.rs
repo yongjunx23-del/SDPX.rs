@@ -155,7 +155,7 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
     let prepared_cell: std::sync::OnceLock<Arc<crate::Prepared<T>>> = std::sync::OnceLock::new();
     let failed = AtomicBool::new(false);
     let (sender, receiver) = sync_channel::<(usize, Vec<u8>)>(threads.min(24).max(4));
-    let receiver = Arc::new(Mutex::new(receiver));
+    let mut receiver_opt = Some(Arc::new(Mutex::new(receiver)));
     let created_dir = AtomicBool::new(false);
 
     let res = std::thread::scope(|scope| -> Result<Option<(usize, usize)>> {
@@ -174,6 +174,7 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
             )?);
             created_dir.store(true, Ordering::Relaxed);
             if threads > 1 {
+                let receiver = receiver_opt.take().expect("receiver available");
                 handles.reserve(threads);
                 for _ in 0..threads {
                     let rx = Arc::clone(&receiver);
@@ -235,8 +236,7 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
 
         let parsed = crate::xml::frame_blocks_single_pass(file, &mut on_objective, &mut emit_raw);
         drop(sender_opt.take());
-        // Drop the local Arc<Mutex<Receiver>> reference before joining workers.
-        drop(receiver);
+        drop(receiver_opt.take());
         let worker_results: Vec<_> = handles
             .into_iter()
             .map(|h| {

@@ -908,6 +908,26 @@ pub(crate) fn diag_congruence<const N: usize>(
     out: &mut [F<N>],
     cache_a: &mut ResidueCache,
 ) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        if upper_only
+            && m.saturating_mul(m).saturating_mul(k) >= sdpx_cuda::min_mpfr_work(N)
+            && sdpx_cuda::available()
+        {
+            let av_fp = View {
+                data: a,
+                rows: k,
+                cols: m,
+                ld: k,
+            };
+            let hash_a = fingerprint(av_fp) | 1;
+            let mut gpu_slot = cache_a.gpu.lock().unwrap();
+            let gpu_cache = gpu_slot.get_or_insert_with(sdpx_cuda::GpuResidueCache::new);
+            if sdpx_cuda::diag_congruence_mpfr(m, k, a, d, out, Some(gpu_cache), hash_a) {
+                return true;
+            }
+        }
+    }
     let av = View {
         data: a,
         rows: k,

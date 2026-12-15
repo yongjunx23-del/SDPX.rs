@@ -638,7 +638,12 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 }
             }
         }
-        let max = acc.into_iter().fold(0.0f64, f64::max);
+        let f64_all_finite = acc.iter().all(|v| v.is_finite());
+        let max = if f64_all_finite {
+            acc.into_iter().fold(0.0f64, f64::max)
+        } else {
+            f64::INFINITY
+        };
         let four: T = (4.0).as_T();
         let max_t = if max.is_finite() {
             T::from_f64(max).unwrap()
@@ -655,6 +660,9 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                         acc_t[j] += aij * x[i].abs();
                     }
                 }
+            }
+            if !acc_t.iter().all(|v| v.is_finite()) {
+                return T::nan();
             }
             acc_t.into_iter().fold(T::zero(), T::max)
         };

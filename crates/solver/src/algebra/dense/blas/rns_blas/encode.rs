@@ -875,6 +875,9 @@ pub struct ResidueCache {
     /// Serializes concurrent cache-miss rebuilds so worker threads sharing a
     /// cloned cache (`ginv_cache`) do not all re-encode the same matrix at once.
     pub(super) build_gate: Arc<Mutex<()>>,
+    /// Persistent device-side INT8 residue cache for constant operands.
+    #[cfg(feature = "cuda")]
+    pub(super) gpu: Arc<Mutex<Option<sdpx_cuda::GpuResidueCache>>>,
 }
 
 #[derive(Debug)]

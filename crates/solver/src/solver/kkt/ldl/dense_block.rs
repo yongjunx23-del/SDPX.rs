@@ -159,6 +159,57 @@ impl DenseBlockSolver {
             return false;
         }
         let rule = self.pivot_rule();
+        #[cfg(feature = "cuda")]
+        if n >= 1024 && sdpx_cuda::available() {
+            if let Some(s_factored) = sdpx_cuda::dense_block_factor_f64(
+                n,
+                m,
+                &mut self.h,
+                &mut self.y,
+                &mut self.s,
+                rule,
+            ) {
+                if self.valid_factor(&self.h, n) {
+                    if m == 0 {
+                        return true;
+                    }
+                    let s_ok = if s_factored {
+                        true
+                    } else {
+                        factor_block(&mut self.s, m, blocked, &mut self.tiles, rule)
+                    };
+                    if s_ok && self.valid_factor(&self.s, m) {
+                        let tile_m = tile_size(m);
+                        let y_ok = match pool {
+                            Some(pool) => pool.install(|| {
+                                self.y
+                                    .par_chunks(tile_m * n)
+                                    .all(|chunk| chunk.iter().all(|v| v.is_finite()))
+                            }),
+                            None => self.y.iter().all(|v| v.is_finite()),
+                        };
+                        if y_ok {
+                            return true;
+                        }
+                    }
+                }
+                // GPU Cholesky produced an invalid factor (e.g. near-indefinite block):
+                // refill H/Y/S cleanly from KKT and continue on CPU.
+                let refilled = blocked.install(|| {
+                    self.h.par_chunks_mut(n).enumerate().all(primal)
+                        && (m == 0
+                            || self
+                                .y
+                                .par_chunks_mut(n)
+                                .zip(self.s.par_chunks_mut(m))
+                                .enumerate()
+                                .all(border))
+                });
+                if !refilled {
+                    return false;
+                }
+            }
+        }
         if !factor_block(&mut self.h, n, blocked, &mut self.tiles, rule)
             || !self.valid_factor(&self.h, n)
         {

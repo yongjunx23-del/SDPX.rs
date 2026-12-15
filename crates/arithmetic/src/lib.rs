@@ -454,6 +454,7 @@ const ROUND: mpfr::rnd_t = mpfr::rnd_t::RNDN;
 // The inline representation is deliberately limited to 64-bit GMP builds.
 const _: () = assert!(gmp::NUMB_BITS == 64 && std::mem::size_of::<gmp::limb_t>() == 8);
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MpFloat<const N: usize> {
     pub(crate) limbs: [u64; N],
@@ -465,6 +466,9 @@ pub struct MpFloat<const N: usize> {
 }
 pub type Bits128 = MpFloat<2>;
 const _: () = assert!(std::mem::size_of::<Bits128>() == 24);
+const _: () = assert!(std::mem::offset_of!(Bits128, limbs) == 0);
+const _: () = assert!(std::mem::offset_of!(Bits128, kind) == 16);
+const _: () = assert!(std::mem::offset_of!(Bits128, exponent) == 20);
 pub type Bits256 = MpFloat<4>;
 pub type Bits512 = MpFloat<8>;
 pub type Bits768 = MpFloat<12>;
@@ -1970,10 +1974,9 @@ impl<const N: usize> MpFloat<N> {
         d: i64,
         b_exp: i64,
     ) -> Option<Self> {
-        let mut prod_storage = MaybeUninit::<[u64; 32]>::uninit();
-        let prod = unsafe {
-            let ptr = prod_storage.as_mut_ptr().cast::<u64>();
-            let slice = std::slice::from_raw_parts_mut(ptr, 2 * N);
+        let mut prod_storage = [0u64; 32];
+        let prod = {
+            let slice = &mut prod_storage[..2 * N];
             if std::ptr::eq(x, y) {
                 exactdot::sqr_limbs::<N>(x, slice);
             } else {
@@ -2141,10 +2144,9 @@ impl<const N: usize> MpFloat<N> {
         d: i64,
         ep: i64,
     ) -> Option<Self> {
-        let mut prod_storage = MaybeUninit::<[u64; 32]>::uninit();
-        let prod = unsafe {
-            let ptr = prod_storage.as_mut_ptr().cast::<u64>();
-            let slice = std::slice::from_raw_parts_mut(ptr, 2 * N);
+        let mut prod_storage = [0u64; 32];
+        let prod = {
+            let slice = &mut prod_storage[..2 * N];
             if std::ptr::eq(x, y) {
                 exactdot::sqr_limbs::<N>(x, slice);
             } else {
@@ -2313,18 +2315,17 @@ impl<const N: usize> MpFloat<N> {
         scale: i64,
     ) -> Option<Self> {
         let w = 2 * N + 2;
-        let mut storage = MaybeUninit::<[u64; 34]>::uninit();
-        let buf = unsafe {
-            let ptr = storage.as_mut_ptr().cast::<u64>();
-            let slice = std::slice::from_raw_parts_mut(ptr, 2 * N);
+        let mut storage = [0u64; 34];
+        let buf = {
+            let slice = &mut storage[..2 * N];
             if std::ptr::eq(x, y) {
                 exactdot::sqr_limbs::<N>(x, slice);
             } else {
                 exactdot::mul_limbs::<N>(x, y, slice);
             }
-            *ptr.add(2 * N) = 0;
-            *ptr.add(2 * N + 1) = 0;
-            std::slice::from_raw_parts_mut(ptr, w)
+            storage[2 * N] = 0;
+            storage[2 * N + 1] = 0;
+            &mut storage[..w]
         };
         {
             // The addend is z·2^s with s = p - d in [0, p+63]: limbs q..=q+N.

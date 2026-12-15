@@ -47,6 +47,26 @@ pub(crate) fn syrk_upper_dispatch<T: FloatT>(
     pool: Option<&rayon::ThreadPool>,
     tile: usize,
 ) {
+    #[cfg(feature = "cuda")]
+    {
+        if !T::IS_MPFR
+            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
+            && d.saturating_mul(d).saturating_mul(k) >= sdpx_cuda::MIN_F64_WORK
+            && sdpx_cuda::available()
+        {
+            let ta = trans.to_ascii_uppercase();
+            let tb = if ta == b'N' { b'T' } else { b'N' };
+            let a_f64 = unsafe { std::slice::from_raw_parts(a.as_ptr().cast::<f64>(), a.len()) };
+            let g_f64 =
+                unsafe { std::slice::from_raw_parts_mut(gram.as_mut_ptr().cast::<f64>(), gram.len()) };
+            let alpha_f64 = alpha.to_f64().unwrap();
+            if sdpx_cuda::gemm_f64(
+                ta, tb, d, d, k, alpha_f64, a_f64, lda, a_f64, lda, 0.0, g_f64, d, true,
+            ) {
+                return;
+            }
+        }
+    }
     let di = i32::try_from(d).unwrap();
     let ki = i32::try_from(k).unwrap();
     let ldai = i32::try_from(lda).unwrap();

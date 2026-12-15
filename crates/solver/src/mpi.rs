@@ -27,10 +27,25 @@ type MpiDatatype = *mut c_void;
 type MpiOp = *mut c_void;
 type MpiInfo = *mut c_void;
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
+}
+#[cfg(not(unix))]
+unsafe fn dlopen(_filename: *const c_char, _flags: c_int) -> *mut c_void {
+    std::ptr::null_mut()
+}
+#[cfg(not(unix))]
+unsafe fn dlsym(_handle: *mut c_void, _symbol: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
+}
+#[cfg(not(unix))]
+unsafe fn dlerror() -> *const c_char {
+    std::ptr::null()
+}
+extern "C" {
     fn atexit(callback: extern "C" fn()) -> c_int;
 }
 const RTLD_NOW: c_int = 2;

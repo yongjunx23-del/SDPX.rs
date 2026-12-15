@@ -594,6 +594,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdpx-cuda"
+version = "1.0.0"
+dependencies = [
+ "sdpx-arithmetic",
+]
+
+[[package]]
 name = "sdpx-ffi"
 version = "1.0.0"
 dependencies = [
@@ -626,6 +633,7 @@ dependencies = [
  "openblas-src",
  "rayon",
  "sdpx-arithmetic",
+ "sdpx-cuda",
  "sdpx-pmp",
  "serde",
  "serde_json",

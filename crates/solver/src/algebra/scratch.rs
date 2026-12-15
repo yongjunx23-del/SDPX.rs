@@ -45,6 +45,8 @@ pub(crate) fn trim_all_caches(pool: Option<&rayon::ThreadPool>) {
     if let Some(pool) = pool {
         pool.broadcast(|_| trim_one());
     }
+    #[cfg(feature = "cuda")]
+    sdpx_cuda::trim_scratch();
 }
 
 /// Allocations from this size up are fresh mappings (the CLI's

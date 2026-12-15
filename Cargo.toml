@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/solver", "crates/ffi", "crates/arithmetic", "crates/pmp"]
+members = ["crates/solver", "crates/ffi", "crates/arithmetic", "crates/pmp", "crates/cuda"]
 resolver = "2"
 
 [profile.dev]

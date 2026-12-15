@@ -1500,10 +1500,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         solution: &[T],
         reuse_forward: bool,
     ) -> T {
-        // Never reuse a forward product computed through the compressed
-        // elimination panel when certifying a refinement residual: always
-        // evaluate both A^T z and A x against the original matrix A.
-        let reuse_forward = reuse_forward && !self.fused_sampled() && self.eliminated.is_none();
+        // Never reuse a forward product computed through a compressed
+        // elimination panel (`soc_panel`) when certifying a refinement residual.
+        let has_compressed_panel = self
+            .eliminated
+            .as_ref()
+            .is_some_and(|e| e.soc_panel.is_some());
+        let reuse_forward = reuse_forward && !self.fused_sampled() && !has_compressed_panel;
         // Aligned partitions: forward and scaling fill only this rank's rows
         // of ez, exchanged once at the end instead of twice.
         let aligned = if self.fused_sampled() {

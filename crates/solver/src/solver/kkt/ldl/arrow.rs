@@ -54,6 +54,10 @@ const FACTOR_PANEL: usize = 8;
 const REC_FACTOR_MIN: usize = 256;
 #[inline]
 pub(super) fn rec_factor_min<T: FloatT>() -> usize {
+    #[cfg(feature = "cuda")]
+    if T::IS_MPFR && T::precision_bits() >= 256 && sdpx_cuda::available() {
+        return 128;
+    }
     if T::precision_bits() >= 512 {
         160
     } else {
@@ -62,6 +66,15 @@ pub(super) fn rec_factor_min<T: FloatT>() -> usize {
 }
 #[inline]
 pub(super) fn rec_base<T: FloatT>() -> usize {
+    #[cfg(feature = "cuda")]
+    if T::IS_MPFR && sdpx_cuda::available() {
+        if T::precision_bits() >= 512 {
+            return 32;
+        }
+        if T::precision_bits() >= 256 {
+            return 64;
+        }
+    }
     if T::precision_bits() >= 512 {
         64
     } else {
@@ -1408,6 +1421,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         }
         spread(&mut self.c);
         spread_zero(&mut self.tf.l);
+        self.use_arrow = false;
     }
 }
 

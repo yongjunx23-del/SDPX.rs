@@ -461,6 +461,11 @@ pub(super) struct DenseLeaf<T> {
     /// recorded). L keeps this envelope exactly: the products that would
     /// fill it in are exact zeros.
     pub(super) first: Vec<usize>,
+    /// Reusable GPU quasi-definite blocked LDL^T workspace for large f64 leaves (`n >= 1024`).
+    #[cfg(feature = "cuda")]
+    pub(super) gpu_ldl: Option<sdpx_cuda::GpuDenseLdl>,
+    #[cfg(feature = "cuda")]
+    pub(super) gpu_ldl_valid: bool,
 }
 
 impl<T: FloatT> DenseLeaf<T> {
@@ -471,6 +476,10 @@ impl<T: FloatT> DenseLeaf<T> {
             dinv: vec![T::zero(); n],
             back,
             first: Vec::new(),
+            #[cfg(feature = "cuda")]
+            gpu_ldl: None,
+            #[cfg(feature = "cuda")]
+            gpu_ldl_valid: false,
         }
     }
 
@@ -579,6 +588,33 @@ impl<T: FloatT> DenseLeaf<T> {
         debug_assert!(std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>());
         const SUB: usize = 32;
         let n = self.n;
+        #[cfg(feature = "cuda")]
+        {
+            self.gpu_ldl_valid = false;
+            if n >= 1024 && sdpx_cuda::available() {
+                if self.gpu_ldl.is_none() {
+                    self.gpu_ldl = sdpx_cuda::GpuDenseLdl::new(n);
+                }
+                if let Some(ldl) = self.gpu_ldl.as_mut() {
+                    // SAFETY: checked `T == f64`.
+                    let l_f64 = unsafe {
+                        std::slice::from_raw_parts_mut(self.l.as_mut_ptr().cast::<f64>(), n * n)
+                    };
+                    let dinv_f64 = unsafe {
+                        std::slice::from_raw_parts_mut(self.dinv.as_mut_ptr().cast::<f64>(), n)
+                    };
+                    let reg_f64 = reg.map(|(e, d)| (e.to_f64().unwrap(), d.to_f64().unwrap()));
+                    let mut gpu_reg = 0usize;
+                    if ldl.factor(l_f64, n, signs, reg_f64, &mut gpu_reg)
+                        && ldl.download(l_f64, dinv_f64)
+                    {
+                        self.gpu_ldl_valid = true;
+                        *regularize_count += gpu_reg;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         // Matrices < 4096 fit inside L3 cache (~128 MiB) and benefit from finer
         // 64-column slabs for 16-64 core parallelism; larger leaves (>= 4096)
         // exceed L3 and use 256-wide outer panels + 128-column slabs to cut DRAM

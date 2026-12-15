@@ -17,6 +17,7 @@ amd            = "0.2.2"
 enum_dispatch  = "0.3.8"
 num-traits     = "0.2"
 sdpx-arithmetic = { path = "../arithmetic" }
+sdpx-cuda = { path = "../cuda", optional = true }
 thiserror      = "1.0"
 
 
@@ -38,6 +39,9 @@ system-gmp = ["sdpx-arithmetic/system-gmp"]
 
 # Opt in to exponential, 3D power, and generalized power cones.
 extra-cones = []
+
+# Opt in to the unified CUDA C++20 INT8 Tensor Core RNS GPU backend.
+cuda = ["dep:sdpx-cuda"]
 
 # enable reading / writing of problems from json files 
 serde = ["dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
