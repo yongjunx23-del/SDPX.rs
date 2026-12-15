@@ -1671,6 +1671,44 @@ impl ChunkedSlots {
         }
     }
 
+    /// Parallel version of [`Self::add_full_tiled`] for a single group's packed
+    /// `i32` residue table: partitions output chunks disjointly across `split`
+    /// so every worker accumulates directly with zero mutex contention and
+    /// minimal scratch memory.
+    pub(super) fn add_full_tiled_split(
+        &self,
+        plan: &Plan,
+        prod: &[i32],
+        exp128: i128,
+        split: &Split<'_>,
+    ) {
+        debug_assert!(exp128 >= self.base128);
+        let n_chunks = self.chunks.len();
+        if n_chunks == 0 {
+            return;
+        }
+        let shift = (exp128 - self.base128) as usize;
+        let crt = crt_constants(plan);
+        let (rows, chunks) = (plan.count() + 1, crt.chunks);
+        let ways = split_ways(split).min(n_chunks).max(1);
+        run_ways(split, ways, |w| {
+            let c0 = w * n_chunks / ways;
+            let c1 = (w + 1) * n_chunks / ways;
+            let mut local = take_scratch(CRT_TILE * rows);
+            let mut y = take_scratch(CRT_TILE * chunks);
+            let mut frac = take_scratch(CRT_TILE);
+            let mut delta = Vec::new();
+            for c in c0..c1 {
+                self.add_chunk_tiled(
+                    plan, &crt, prod, shift, c, &mut local, &mut y, &mut frac, &mut delta,
+                );
+            }
+            for v in [local, y, frac] {
+                release_buffer(v);
+            }
+        });
+    }
+
     /// Add a full packed upper-triangle group accumulator at `exp128`.
     pub(super) fn add_full(
         &self,

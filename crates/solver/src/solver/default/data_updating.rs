@@ -60,8 +60,17 @@ where
         data: &Data,
     ) -> Result<(), DataUpdateError> {
         self.check_data_update_allowed()?;
-        let e = &self.data.equilibration.e;
-        data.update_vector(&mut self.data.b, e, None)?;
+        let eq = &self.data.equilibration;
+        if !eq.has_row_automorphisms() {
+            data.update_vector(&mut self.data.b, &eq.e, None)?;
+        } else {
+            let ones = vec![T::one(); self.data.b.len()];
+            self.data.b.hadamard(&eq.einv);
+            eq.apply_row_unboost(&mut self.data.b);
+            data.update_vector(&mut self.data.b, &ones, None)?;
+            eq.apply_row_boost(&mut self.data.b);
+            self.data.b.hadamard(&eq.e);
+        }
 
         // flush unscaled norm. Will be recalculated during solve
         self.data.clear_normb();

@@ -98,24 +98,75 @@ where
         let normb = data.get_normb();
         let normq = data.get_normq();
         let eq = &data.equilibration;
-        let owner = ResidualOwner {
-            products: residuals.products,
-            norms: [
-                NormView::dense(&variables.x, &eq.d),
-                NormView::dense(&variables.z, &eq.e),
-                NormView::dense(&variables.s, &eq.einv),
-                NormView::dense(&residuals.rx_inf, &eq.dinv),
-                if data.P.nnz() == 0 {
-                    NormView::dense(&[], &[])
-                } else {
-                    NormView::dense(&residuals.Px, &eq.dinv)
-                },
-                NormView::dense(&residuals.rz_inf, &eq.einv),
-                NormView::dense(&residuals.rz, &eq.einv),
-                NormView::dense(&residuals.rx, &eq.dinv),
-            ],
+        let summary = if !eq.has_row_automorphisms() {
+            let owner = ResidualOwner {
+                products: residuals.products,
+                norms: [
+                    NormView::dense(&variables.x, &eq.d),
+                    NormView::dense(&variables.z, &eq.e),
+                    NormView::dense(&variables.s, &eq.einv),
+                    NormView::dense(&residuals.rx_inf, &eq.dinv),
+                    if data.P.nnz() == 0 {
+                        NormView::dense(&[], &[])
+                    } else {
+                        NormView::dense(&residuals.Px, &eq.dinv)
+                    },
+                    NormView::dense(&residuals.rz_inf, &eq.einv),
+                    NormView::dense(&residuals.rz, &eq.einv),
+                    NormView::dense(&residuals.rx, &eq.dinv),
+                ],
+            };
+            ResidualSummary::compute(owner, pool.as_deref())
+        } else {
+            let m = variables.s.len();
+            let ones = vec![T::one(); m];
+            let mut z_unb: Vec<T> = variables
+                .z
+                .iter()
+                .zip(&eq.e)
+                .map(|(&v, &s)| v * s)
+                .collect();
+            let mut s_unb: Vec<T> = variables
+                .s
+                .iter()
+                .zip(&eq.einv)
+                .map(|(&v, &s)| v * s)
+                .collect();
+            let mut rz_inf_unb: Vec<T> = residuals
+                .rz_inf
+                .iter()
+                .zip(&eq.einv)
+                .map(|(&v, &s)| v * s)
+                .collect();
+            let mut rz_unb: Vec<T> = residuals
+                .rz
+                .iter()
+                .zip(&eq.einv)
+                .map(|(&v, &s)| v * s)
+                .collect();
+            eq.apply_row_boost(&mut z_unb);
+            eq.apply_row_unboost(&mut s_unb);
+            eq.apply_row_unboost(&mut rz_inf_unb);
+            eq.apply_row_unboost(&mut rz_unb);
+            let owner = ResidualOwner {
+                products: residuals.products,
+                norms: [
+                    NormView::dense(&variables.x, &eq.d),
+                    NormView::dense(&z_unb, &ones),
+                    NormView::dense(&s_unb, &ones),
+                    NormView::dense(&residuals.rx_inf, &eq.dinv),
+                    if data.P.nnz() == 0 {
+                        NormView::dense(&[], &[])
+                    } else {
+                        NormView::dense(&residuals.Px, &eq.dinv)
+                    },
+                    NormView::dense(&rz_inf_unb, &ones),
+                    NormView::dense(&rz_unb, &ones),
+                    NormView::dense(&residuals.rx, &eq.dinv),
+                ],
+            };
+            ResidualSummary::compute(owner, pool.as_deref())
         };
-        let summary = ResidualSummary::compute(owner, pool.as_deref());
         self.update_from_summary(
             &summary,
             variables.τ,

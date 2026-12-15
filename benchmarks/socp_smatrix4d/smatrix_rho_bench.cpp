@@ -1,0 +1,1171 @@
+// Classic Single-Center Primal 4D Massive Scalar S-Matrix Bootstrap Benchmark
+//
+// Physics (Paulos et al., arXiv:1708.06765; Guerrieri et al.):
+//   - Identical real massive scalars (m = 1, s + t + u = 4, no bound states)
+//   - Single crossing-symmetric conformal map centered at s_0 = 4/3 (sigma = 20/3):
+//       rho(z) = (sqrt(8/3) - sqrt(4 - z)) / (sqrt(8/3) + sqrt(4 - z))
+//   - Crossing-symmetric polynomial ansatz of total degree <= N_max + threshold singular term:
+//       T(s,t,u) = a_0 + a_th (1/sqrt(4-s) + 1/sqrt(4-t) + 1/sqrt(4-u))
+//                + sum_{a=1}^{N_max} a_a (rho(s)^a + rho(t)^a + rho(u)^a)
+//                + sum_{1<=a<=b, a+b<=N_max} a_{ab} (rho(s)^a rho(t)^b + perms.)
+//     with n_var = (N_max/2 + 1)^2 + 1 independent real parameters (for even N_max).
+//   - Pure partial-wave unitarity discs |1 + i rho_2(s) f_l(s)| <= 1 on N_grid = 300
+//     Chebyshev-angle energies s(phi_k) = 4 + (8/3) tan^2(phi_k / 2), and sparse
+//     high-spin tail:
+//       l in {0, 2, 4, ..., L_cut} U {L_cut + 4, L_cut + 8, ..., 3 * L_cut}
+//     (|L| = L_cut + 1 spins, N_disc = N_grid * (L_cut + 1) Q_3 cones, 0 linear rows).
+//   - Geometric-panel w = sqrt(4 - t) Gauss-Legendre quadrature in high guard precision.
+//   - Built-in SDPX.rs RNS-BLAS Blocked Householder QR (sdpx_qr_factor_wire) and
+//     automatic internal light-cone Q_3 Lorentz boosting (--boost 0 by default).
+//   - Optional 2D (-c_0, c_2) warm-start boundary scan (--warm-scan 1).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include <gmp.h>
+#include <mpfr.h>
+#include <omp.h>
+#include "sdpx.h"
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double elapsed_sec(Clock::time_point t0, Clock::time_point t1) {
+    return std::chrono::duration<double>(t1 - t0).count();
+}
+
+void read_proc_mem_mib(double &rss_mib, double &hwm_mib) {
+    rss_mib = -1.0; hwm_mib = -1.0;
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+            long kb = 0;
+            if (std::sscanf(line.c_str() + 6, "%ld", &kb) == 1) rss_mib = kb / 1024.0;
+        } else if (line.rfind("VmHWM:", 0) == 0) {
+            long kb = 0;
+            if (std::sscanf(line.c_str() + 6, "%ld", &kb) == 1) hwm_mib = kb / 1024.0;
+        }
+    }
+}
+
+struct Mp {
+    mpfr_t v;
+    explicit Mp(mpfr_prec_t prec = 768) { mpfr_init2(v, prec); mpfr_set_ui(v, 0, MPFR_RNDN); }
+    Mp(const Mp &o) { mpfr_init2(v, mpfr_get_prec(o.v)); mpfr_set(v, o.v, MPFR_RNDN); }
+    Mp &operator=(const Mp &o) {
+        if (this != &o) { mpfr_set_prec(v, mpfr_get_prec(o.v)); mpfr_set(v, o.v, MPFR_RNDN); }
+        return *this;
+    }
+    Mp(Mp &&o) noexcept { mpfr_init2(v, 2); mpfr_swap(v, o.v); }
+    Mp &operator=(Mp &&o) noexcept { if (this != &o) mpfr_swap(v, o.v); return *this; }
+    ~Mp() { mpfr_clear(v); }
+};
+
+inline void write_le_i32(uint8_t *dst, int32_t v) {
+    uint32_t u = static_cast<uint32_t>(v);
+    for (int i = 0; i < 4; ++i) dst[i] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+}
+inline void write_le_i64(uint8_t *dst, int64_t v) {
+    uint64_t u = static_cast<uint64_t>(v);
+    for (int i = 0; i < 8; ++i) dst[i] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+}
+inline void write_le_u64(uint8_t *dst, uint64_t u) {
+    for (int i = 0; i < 8; ++i) dst[i] = static_cast<uint8_t>((u >> (8 * i)) & 0xFFu);
+}
+
+void encode_mpfr_wire(const mpfr_t x_in, mpfr_prec_t target_prec, int n_limbs, uint8_t *out) {
+    mpfr_t x;
+    mpfr_init2(x, target_prec);
+    mpfr_set(x, x_in, MPFR_RNDN);
+    int32_t kind = static_cast<int32_t>(mpfr_custom_get_kind(x));
+    int32_t abs_kind = kind < 0 ? -kind : kind;
+    write_le_i32(out, kind);
+    if (abs_kind == MPFR_REGULAR_KIND) {
+        int64_t exp = static_cast<int64_t>(mpfr_custom_get_exp(x));
+        write_le_i64(out + 4, exp);
+        const mp_limb_t *limbs = x->_mpfr_d;
+        for (int i = 0; i < n_limbs; ++i) write_le_u64(out + 12 + 8 * i, static_cast<uint64_t>(limbs[i]));
+    } else {
+        write_le_i64(out + 4, 0);
+        std::memset(out + 12, 0, static_cast<size_t>(n_limbs) * 8);
+    }
+    mpfr_clear(x);
+}
+
+bool decode_mpfr_wire(const uint8_t *in, mpfr_prec_t src_prec, int n_limbs, mpfr_t out) {
+    auto read_le_i32 = [](const uint8_t *p) -> int32_t {
+        uint32_t u = 0;
+        for (int i = 0; i < 4; ++i) u |= static_cast<uint32_t>(p[i]) << (8 * i);
+        return static_cast<int32_t>(u);
+    };
+    auto read_le_i64 = [](const uint8_t *p) -> int64_t {
+        uint64_t u = 0;
+        for (int i = 0; i < 8; ++i) u |= static_cast<uint64_t>(p[i]) << (8 * i);
+        return static_cast<int64_t>(u);
+    };
+    auto read_le_u64 = [](const uint8_t *p) -> uint64_t {
+        uint64_t u = 0;
+        for (int i = 0; i < 8; ++i) u |= static_cast<uint64_t>(p[i]) << (8 * i);
+        return u;
+    };
+    int32_t kind = read_le_i32(in);
+    int32_t abs_kind = kind < 0 ? -kind : kind;
+    if (abs_kind == MPFR_ZERO_KIND) {
+        mpfr_set_ui(out, 0, MPFR_RNDN);
+        return true;
+    }
+    if (abs_kind != MPFR_REGULAR_KIND) {
+        mpfr_set_nan(out);
+        return false;
+    }
+    int64_t exp = read_le_i64(in + 4);
+    std::vector<mp_limb_t> limbs(n_limbs);
+    for (int i = 0; i < n_limbs; ++i) limbs[i] = static_cast<mp_limb_t>(read_le_u64(in + 12 + 8 * i));
+    mpfr_t tmp;
+    mpfr_custom_init_set(tmp, kind, static_cast<mpfr_exp_t>(exp), src_prec, limbs.data());
+    mpfr_set(out, tmp, MPFR_RNDN);
+    return mpfr_number_p(out) != 0;
+}
+
+std::string mpfr_to_dec(const mpfr_t x, int digits = 160) {
+    if (mpfr_zero_p(x)) return "0";
+    mpfr_exp_t exp = 0;
+    char *s = mpfr_get_str(nullptr, &exp, 10, static_cast<size_t>(digits), x, MPFR_RNDN);
+    std::string out;
+    const char *p = s;
+    if (*p == '-') { out.push_back('-'); ++p; }
+    out.push_back(*p++);
+    out.push_back('.');
+    out.append(p);
+    out.push_back('e');
+    out.append(std::to_string(exp - 1));
+    mpfr_free_str(s);
+    return out;
+}
+
+void gauss_legendre(int n, mpfr_prec_t prec, std::vector<Mp> &nodes, std::vector<Mp> &weights) {
+    nodes.assign(n, Mp(prec));
+    weights.assign(n, Mp(prec));
+    mpfr_t x, p0, p1, p2, dp, dx, tmp, tol;
+    mpfr_inits2(prec, x, p0, p1, p2, dp, dx, tmp, tol, (mpfr_ptr)0);
+    mpfr_set_ui_2exp(tol, 1, -(prec - 16), MPFR_RNDN);
+
+    int m = (n + 1) / 2;
+    for (int i = 0; i < m; ++i) {
+        double x0 = std::cos(M_PI * (i + 0.75) / (n + 0.5));
+        mpfr_set_d(x, x0, MPFR_RNDN);
+        for (int it = 0; it < 50; ++it) {
+            mpfr_set_ui(p0, 1, MPFR_RNDN);
+            mpfr_set(p1, x, MPFR_RNDN);
+            for (int k = 2; k <= n; ++k) {
+                mpfr_mul_ui(tmp, x, 2 * k - 1, MPFR_RNDN);
+                mpfr_mul(tmp, tmp, p1, MPFR_RNDN);
+                mpfr_mul_ui(p2, p0, k - 1, MPFR_RNDN);
+                mpfr_sub(p2, tmp, p2, MPFR_RNDN);
+                mpfr_div_ui(p2, p2, k, MPFR_RNDN);
+                mpfr_set(p0, p1, MPFR_RNDN);
+                mpfr_set(p1, p2, MPFR_RNDN);
+            }
+            mpfr_mul(dp, x, p1, MPFR_RNDN);
+            mpfr_sub(dp, dp, p0, MPFR_RNDN);
+            mpfr_mul_ui(dp, dp, n, MPFR_RNDN);
+            mpfr_mul(tmp, x, x, MPFR_RNDN);
+            mpfr_sub_ui(tmp, tmp, 1, MPFR_RNDN);
+            mpfr_div(dp, dp, tmp, MPFR_RNDN);
+            mpfr_div(dx, p1, dp, MPFR_RNDN);
+            mpfr_sub(x, x, dx, MPFR_RNDN);
+            if (mpfr_cmpabs(dx, tol) < 0) break;
+        }
+        mpfr_neg(nodes[i].v, x, MPFR_RNDN);
+        mpfr_set(nodes[n - 1 - i].v, x, MPFR_RNDN);
+        mpfr_mul(tmp, x, x, MPFR_RNDN);
+        mpfr_ui_sub(tmp, 1, tmp, MPFR_RNDN);
+        mpfr_mul(dp, dp, dp, MPFR_RNDN);
+        mpfr_mul(tmp, tmp, dp, MPFR_RNDN);
+        mpfr_ui_div(weights[i].v, 2, tmp, MPFR_RNDN);
+        mpfr_set(weights[n - 1 - i].v, weights[i].v, MPFR_RNDN);
+    }
+    mpfr_clears(x, p0, p1, p2, dp, dx, tmp, tol, (mpfr_ptr)0);
+}
+
+struct BasisTerm {
+    int kind; // 0 = const 1, 1 = rho(s)^a + t + u, 2 = rho(s)^a rho(t)^b + perms, 3 = threshold 1/sqrt(4-s)+t+u
+    int a, b;
+};
+
+struct Problem {
+    int n_var = 0;
+    int n_disc = 0;
+    mpfr_prec_t prec = 768;
+    std::vector<int> spins;
+    std::vector<Mp> c_obj;    // -c_0 = -T(4/3,4/3,4/3)/(32*pi)
+    std::vector<Mp> c2_obj;   // c_2 in T/(32*pi) = c_0 + c_2*(s~^2 + t~^2 + u~^2) + ...
+    std::vector<Mp> disc_re;  // [n_disc * n_var]: Re(rho_2(s) * f_l(s))
+    std::vector<Mp> disc_im;  // [n_disc * n_var]: Im(rho_2(s) * f_l(s))
+};
+
+std::vector<int> build_spin_schedule(int Lcut) {
+    std::vector<int> spins;
+    for (int l = 0; l <= Lcut; l += 2) spins.push_back(l);
+    for (int l = Lcut + 4; l <= 3 * Lcut; l += 4) spins.push_back(l);
+    return spins;
+}
+
+Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t store_prec) {
+    std::vector<int> spins = build_spin_schedule(Lcut);
+    const int n_spins = static_cast<int>(spins.size());
+    const int Lmax = spins.back();
+
+    // Near-threshold cancellation is (s_0 - 4)^Lmax ~ (1.83e-5)^Lmax ~ 2^{-15.74 * Lmax}.
+    // Use generous internal quadrature precision so every partial wave has > 150 accurate digits.
+    mpfr_prec_t quad_prec = std::max<mpfr_prec_t>(store_prec, static_cast<mpfr_prec_t>(16 * Lmax + 768));
+    quad_prec = ((quad_prec + 63) / 64) * 64;
+    const int Nq = std::max(Nq_req, Lmax + 64);
+
+    std::vector<BasisTerm> basis;
+    basis.push_back({0, 0, 0}); // a_0
+    basis.push_back({3, 0, 0}); // a_th: 1/sqrt(4-s) + 1/sqrt(4-t) + 1/sqrt(4-u)
+    for (int a = 1; a <= Nmax; ++a) basis.push_back({1, a, 0});
+    for (int a = 1; a <= Nmax; ++a) {
+        for (int b = a; a + b <= Nmax; ++b) basis.push_back({2, a, b});
+    }
+    const int n_var = static_cast<int>(basis.size());
+
+    Problem prob;
+    prob.n_var = n_var;
+    prob.n_disc = Ngrid * n_spins;
+    prob.prec = store_prec;
+    prob.spins = spins;
+    prob.c_obj.assign(n_var, Mp(store_prec));
+    prob.c2_obj.assign(n_var, Mp(store_prec));
+    prob.disc_re.assign(static_cast<size_t>(prob.n_disc) * n_var, Mp(store_prec));
+    prob.disc_im.assign(static_cast<size_t>(prob.n_disc) * n_var, Mp(store_prec));
+
+    // Exact low-energy Taylor functionals around s = t = u = 4/3 (where rho(4/3) = 0):
+    //   -c_0 = -(a_0 + 3*sqrt(3/8)*a_th) / (32*pi)
+    //    c_2 = (1 / (32*pi)) * ( (27/512)*sqrt(3/8)*a_th + (9/512)*a_1 + (9/1024)*a_2 - (9/2048)*a_{1,1} )
+    {
+        mpfr_t pi, inv32pi, sq38, tmp;
+        mpfr_inits2(store_prec, pi, inv32pi, sq38, tmp, (mpfr_ptr)0);
+        mpfr_const_pi(pi, MPFR_RNDN);
+        mpfr_mul_ui(inv32pi, pi, 32, MPFR_RNDN);
+        mpfr_ui_div(inv32pi, 1, inv32pi, MPFR_RNDN);
+        mpfr_set_ui(sq38, 3, MPFR_RNDN);
+        mpfr_div_ui(sq38, sq38, 8, MPFR_RNDN);
+        mpfr_sqrt(sq38, sq38, MPFR_RNDN);
+
+        for (int j = 0; j < n_var; ++j) {
+            const auto &bt = basis[j];
+            if (bt.kind == 0) {
+                mpfr_neg(prob.c_obj[j].v, inv32pi, MPFR_RNDN);
+            } else if (bt.kind == 3) {
+                mpfr_mul_ui(tmp, sq38, 3, MPFR_RNDN);
+                mpfr_mul(tmp, tmp, inv32pi, MPFR_RNDN);
+                mpfr_neg(prob.c_obj[j].v, tmp, MPFR_RNDN);
+
+                mpfr_mul_ui(tmp, sq38, 27, MPFR_RNDN);
+                mpfr_div_ui(tmp, tmp, 512, MPFR_RNDN);
+                mpfr_mul(prob.c2_obj[j].v, tmp, inv32pi, MPFR_RNDN);
+            } else if (bt.kind == 1 && bt.a == 1) {
+                mpfr_mul_ui(tmp, inv32pi, 9, MPFR_RNDN);
+                mpfr_div_ui(prob.c2_obj[j].v, tmp, 512, MPFR_RNDN);
+            } else if (bt.kind == 1 && bt.a == 2) {
+                mpfr_mul_ui(tmp, inv32pi, 9, MPFR_RNDN);
+                mpfr_div_ui(prob.c2_obj[j].v, tmp, 1024, MPFR_RNDN);
+            } else if (bt.kind == 2 && bt.a == 1 && bt.b == 1) {
+                mpfr_mul_ui(tmp, inv32pi, 9, MPFR_RNDN);
+                mpfr_div_ui(tmp, tmp, 2048, MPFR_RNDN);
+                mpfr_neg(prob.c2_obj[j].v, tmp, MPFR_RNDN);
+            }
+        }
+        mpfr_clears(pi, inv32pi, sq38, tmp, (mpfr_ptr)0);
+    }
+
+    // sqrt(8/3) at quad_prec
+    Mp sq_8_3(quad_prec);
+    mpfr_set_ui(sq_8_3.v, 8, MPFR_RNDN);
+    mpfr_div_ui(sq_8_3.v, sq_8_3.v, 3, MPFR_RNDN);
+    mpfr_sqrt(sq_8_3.v, sq_8_3.v, MPFR_RNDN);
+
+    std::vector<Mp> gl_x, gl_w;
+    gauss_legendre(Nq, quad_prec, gl_x, gl_w);
+
+    Mp pi_q(quad_prec);
+    mpfr_const_pi(pi_q.v, MPFR_RNDN);
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < Ngrid; ++k) {
+        mpfr_t phi, tan_half, s, sm4, sq_sm4, sq_s, rho2_s, inv32pi, prefac;
+        mpfr_t w_lo, w_hi, w_mid, w_half, w, w2, z, sq_4mu, dz_dw, wt;
+        mpfr_t tmp, tmp2, re_s, im_s, num, den;
+        mpfr_inits2(quad_prec, phi, tan_half, s, sm4, sq_sm4, sq_s, rho2_s, inv32pi, prefac,
+                    w_lo, w_hi, w_mid, w_half, w, w2, z, sq_4mu, dz_dw, wt,
+                    tmp, tmp2, re_s, im_s, num, den, (mpfr_ptr)0);
+
+        // s(phi_k) = 4 + (8/3) * tan^2(phi_k / 2), phi_k = (2k + 1) * pi / (2 * Ngrid)
+        mpfr_mul_ui(phi, pi_q.v, 2 * k + 1, MPFR_RNDN);
+        mpfr_div_ui(phi, phi, 2 * Ngrid, MPFR_RNDN);
+        mpfr_div_ui(tmp, phi, 2, MPFR_RNDN);
+        mpfr_tan(tan_half, tmp, MPFR_RNDN);
+        mpfr_mul(sm4, tan_half, tan_half, MPFR_RNDN);
+        mpfr_mul_ui(sm4, sm4, 8, MPFR_RNDN);
+        mpfr_div_ui(sm4, sm4, 3, MPFR_RNDN);
+        mpfr_add_ui(s, sm4, 4, MPFR_RNDN);
+        mpfr_sqrt(sq_sm4, sm4, MPFR_RNDN);
+        mpfr_sqrt(sq_s, s, MPFR_RNDN);
+        mpfr_div(rho2_s, sq_sm4, sq_s, MPFR_RNDN);
+
+        mpfr_mul_ui(inv32pi, pi_q.v, 32, MPFR_RNDN);
+        mpfr_ui_div(inv32pi, 1, inv32pi, MPFR_RNDN);
+        mpfr_mul(prefac, rho2_s, inv32pi, MPFR_RNDN);
+
+        // Precompute rho(s)^a = (cos(a*phi), sin(a*phi)) on the unit circle.
+        std::vector<Mp> rhos_re(Nmax + 1, Mp(quad_prec));
+        std::vector<Mp> rhos_im(Nmax + 1, Mp(quad_prec));
+        mpfr_set_ui(rhos_re[0].v, 1, MPFR_RNDN);
+        mpfr_set_ui(rhos_im[0].v, 0, MPFR_RNDN);
+        mpfr_mul(tmp, sq_8_3.v, sq_8_3.v, MPFR_RNDN); // 8/3
+        mpfr_add(den, tmp, sm4, MPFR_RNDN);
+        mpfr_sub(num, tmp, sm4, MPFR_RNDN);
+        mpfr_div(re_s, num, den, MPFR_RNDN);
+        mpfr_mul(num, sq_8_3.v, sq_sm4, MPFR_RNDN);
+        mpfr_mul_ui(num, num, 2, MPFR_RNDN);
+        mpfr_div(im_s, num, den, MPFR_RNDN);
+        for (int a = 1; a <= Nmax; ++a) {
+            mpfr_mul(tmp, rhos_re[a - 1].v, re_s, MPFR_RNDN);
+            mpfr_mul(tmp2, rhos_im[a - 1].v, im_s, MPFR_RNDN);
+            mpfr_sub(rhos_re[a].v, tmp, tmp2, MPFR_RNDN);
+            mpfr_mul(tmp, rhos_re[a - 1].v, im_s, MPFR_RNDN);
+            mpfr_mul(tmp2, rhos_im[a - 1].v, re_s, MPFR_RNDN);
+            mpfr_add(rhos_im[a].v, tmp, tmp2, MPFR_RNDN);
+        }
+
+        // Geometric doubling panels in w = sqrt(4 - t) in [2, sqrt((s+4)/2)].
+        mpfr_set_ui(w_lo, 2, MPFR_RNDN);
+        mpfr_add_ui(w_hi, s, 4, MPFR_RNDN);
+        mpfr_div_ui(w_hi, w_hi, 2, MPFR_RNDN);
+        mpfr_sqrt(w_hi, w_hi, MPFR_RNDN);
+        std::vector<Mp> panel_edges;
+        {
+            Mp edge(quad_prec);
+            mpfr_set(edge.v, w_lo, MPFR_RNDN);
+            panel_edges.push_back(edge);
+            while (mpfr_cmp(edge.v, w_hi) < 0) {
+                mpfr_mul_ui(edge.v, edge.v, 2, MPFR_RNDN);
+                if (mpfr_cmp(edge.v, w_hi) > 0) mpfr_set(edge.v, w_hi, MPFR_RNDN);
+                panel_edges.push_back(edge);
+            }
+        }
+
+        std::vector<Mp> I1(n_spins * (Nmax + 1), Mp(quad_prec));
+        std::vector<Mp> I2(n_spins * (Nmax + 1) * (Nmax + 1), Mp(quad_prec));
+        std::vector<Mp> Ith(n_spins, Mp(quad_prec));
+        std::vector<Mp> Pl(Lmax + 1, Mp(quad_prec));
+        std::vector<Mp> rhot_pow(Nmax + 1, Mp(quad_prec));
+        std::vector<Mp> rhou_pow(Nmax + 1, Mp(quad_prec));
+
+        for (size_t pi = 0; pi + 1 < panel_edges.size(); ++pi) {
+            mpfr_add(w_mid, panel_edges[pi].v, panel_edges[pi + 1].v, MPFR_RNDN);
+            mpfr_div_ui(w_mid, w_mid, 2, MPFR_RNDN);
+            mpfr_sub(w_half, panel_edges[pi + 1].v, panel_edges[pi].v, MPFR_RNDN);
+            mpfr_div_ui(w_half, w_half, 2, MPFR_RNDN);
+            for (int q = 0; q < Nq; ++q) {
+                mpfr_mul(tmp, w_half, gl_x[q].v, MPFR_RNDN);
+                mpfr_add(w, tmp, w_mid, MPFR_RNDN);
+                mpfr_mul(w2, w, w, MPFR_RNDN);
+
+                // z = 1 - 2*(w^2 - 4)/(s - 4)
+                mpfr_sub_ui(tmp, w2, 4, MPFR_RNDN);
+                mpfr_mul_ui(tmp, tmp, 2, MPFR_RNDN);
+                mpfr_div(tmp, tmp, sm4, MPFR_RNDN);
+                mpfr_ui_sub(z, 1, tmp, MPFR_RNDN);
+
+                // wt = gl_w[q] * w_half * (4*w / (s - 4))
+                mpfr_mul_ui(dz_dw, w, 4, MPFR_RNDN);
+                mpfr_div(dz_dw, dz_dw, sm4, MPFR_RNDN);
+                mpfr_mul(wt, gl_w[q].v, w_half, MPFR_RNDN);
+                mpfr_mul(wt, wt, dz_dw, MPFR_RNDN);
+
+                // Legendre P_0..P_{Lmax}(z)
+                mpfr_set_ui(Pl[0].v, 1, MPFR_RNDN);
+                if (Lmax >= 1) mpfr_set(Pl[1].v, z, MPFR_RNDN);
+                for (int l = 2; l <= Lmax; ++l) {
+                    mpfr_mul_ui(tmp, z, 2 * l - 1, MPFR_RNDN);
+                    mpfr_mul(tmp, tmp, Pl[l - 1].v, MPFR_RNDN);
+                    mpfr_mul_ui(tmp2, Pl[l - 2].v, l - 1, MPFR_RNDN);
+                    mpfr_sub(tmp, tmp, tmp2, MPFR_RNDN);
+                    mpfr_div_ui(Pl[l].v, tmp, l, MPFR_RNDN);
+                }
+
+                // sqrt(4 - u) = sqrt(4 + s - w^2)
+                mpfr_add_ui(tmp, s, 4, MPFR_RNDN);
+                mpfr_sub(tmp, tmp, w2, MPFR_RNDN);
+                mpfr_sqrt(sq_4mu, tmp, MPFR_RNDN);
+
+                mpfr_set_ui(rhot_pow[0].v, 1, MPFR_RNDN);
+                mpfr_set_ui(rhou_pow[0].v, 1, MPFR_RNDN);
+                mpfr_sub(num, sq_8_3.v, w, MPFR_RNDN);
+                mpfr_add(den, sq_8_3.v, w, MPFR_RNDN);
+                mpfr_div(rhot_pow[1].v, num, den, MPFR_RNDN);
+                mpfr_sub(num, sq_8_3.v, sq_4mu, MPFR_RNDN);
+                mpfr_add(den, sq_8_3.v, sq_4mu, MPFR_RNDN);
+                mpfr_div(rhou_pow[1].v, num, den, MPFR_RNDN);
+                for (int a = 2; a <= Nmax; ++a) {
+                    mpfr_mul(rhot_pow[a].v, rhot_pow[a - 1].v, rhot_pow[1].v, MPFR_RNDN);
+                    mpfr_mul(rhou_pow[a].v, rhou_pow[a - 1].v, rhou_pow[1].v, MPFR_RNDN);
+                }
+
+                for (int li = 0; li < n_spins; ++li) {
+                    const int l = spins[li];
+                    mpfr_mul(tmp, wt, Pl[l].v, MPFR_RNDN);
+                    // Threshold t,u-channel integral: 2 * int_0^1 P_l(z) (1/w + 1/sqrt(4-u)) dz
+                    mpfr_ui_div(num, 1, w, MPFR_RNDN);
+                    mpfr_ui_div(den, 1, sq_4mu, MPFR_RNDN);
+                    mpfr_add(tmp2, num, den, MPFR_RNDN);
+                    mpfr_mul_ui(tmp2, tmp2, 2, MPFR_RNDN);
+                    mpfr_mul(num, tmp, tmp2, MPFR_RNDN);
+                    mpfr_add(Ith[li].v, Ith[li].v, num, MPFR_RNDN);
+
+                    const int base1 = li * (Nmax + 1);
+                    const int base2 = li * (Nmax + 1) * (Nmax + 1);
+                    for (int a = 1; a <= Nmax; ++a) {
+                        mpfr_add(tmp2, rhot_pow[a].v, rhou_pow[a].v, MPFR_RNDN);
+                        mpfr_mul_ui(tmp2, tmp2, 2, MPFR_RNDN);
+                        mpfr_mul(num, tmp, tmp2, MPFR_RNDN);
+                        mpfr_add(I1[base1 + a].v, I1[base1 + a].v, num, MPFR_RNDN);
+                        for (int b = a; a + b <= Nmax; ++b) {
+                            mpfr_mul(tmp2, rhot_pow[a].v, rhou_pow[b].v, MPFR_RNDN);
+                            if (a != b) {
+                                mpfr_mul(num, rhot_pow[b].v, rhou_pow[a].v, MPFR_RNDN);
+                                mpfr_add(tmp2, tmp2, num, MPFR_RNDN);
+                            }
+                            mpfr_mul_ui(tmp2, tmp2, 2, MPFR_RNDN);
+                            mpfr_mul(num, tmp, tmp2, MPFR_RNDN);
+                            mpfr_add(I2[base2 + a * (Nmax + 1) + b].v,
+                                     I2[base2 + a * (Nmax + 1) + b].v, num, MPFR_RNDN);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fill disc_re and disc_im (rounded cleanly to store_prec)
+        for (int li = 0; li < n_spins; ++li) {
+            const int d_idx = k * n_spins + li;
+            const size_t row_off = static_cast<size_t>(d_idx) * n_var;
+            const bool is_l0 = (spins[li] == 0);
+            for (int j = 0; j < n_var; ++j) {
+                const auto &bt = basis[j];
+                mpfr_set_ui(re_s, 0, MPFR_RNDN);
+                mpfr_set_ui(im_s, 0, MPFR_RNDN);
+                if (bt.kind == 0) {
+                    if (is_l0) mpfr_set_ui(re_s, 2, MPFR_RNDN);
+                } else if (bt.kind == 3) {
+                    // 1/sqrt(4 - (s+i0)) = i/sqrt(s-4) (l=0 only) + int_{-1}^1 P_l (1/sqrt(4-t)+1/sqrt(4-u)) dz
+                    mpfr_set(re_s, Ith[li].v, MPFR_RNDN);
+                    if (is_l0) {
+                        // prefac * (2 / sqrt(s-4)) = (rho2_s / (32*pi)) * (2 / sqrt(s-4)) = 1 / (16*pi*sqrt(s))
+                        // Store im_s = 2 / sqrt(s-4); multiplying by prefac below cancels sqrt(s-4) exactly.
+                        mpfr_ui_div(im_s, 2, sq_sm4, MPFR_RNDN);
+                    }
+                } else if (bt.kind == 1) {
+                    mpfr_set(re_s, I1[li * (Nmax + 1) + bt.a].v, MPFR_RNDN);
+                    if (is_l0) {
+                        mpfr_mul_ui(tmp, rhos_re[bt.a].v, 2, MPFR_RNDN);
+                        mpfr_add(re_s, re_s, tmp, MPFR_RNDN);
+                        mpfr_mul_ui(im_s, rhos_im[bt.a].v, 2, MPFR_RNDN);
+                    }
+                } else {
+                    const int a = bt.a, b = bt.b;
+                    const auto &I1_b = I1[li * (Nmax + 1) + b].v;
+                    mpfr_mul(re_s, rhos_re[a].v, I1_b, MPFR_RNDN);
+                    mpfr_mul(im_s, rhos_im[a].v, I1_b, MPFR_RNDN);
+                    if (a != b) {
+                        const auto &I1_a = I1[li * (Nmax + 1) + a].v;
+                        mpfr_mul(tmp, rhos_re[b].v, I1_a, MPFR_RNDN);
+                        mpfr_add(re_s, re_s, tmp, MPFR_RNDN);
+                        mpfr_mul(tmp, rhos_im[b].v, I1_a, MPFR_RNDN);
+                        mpfr_add(im_s, im_s, tmp, MPFR_RNDN);
+                    }
+                    mpfr_add(re_s, re_s, I2[li * (Nmax + 1) * (Nmax + 1) + a * (Nmax + 1) + b].v, MPFR_RNDN);
+                }
+                mpfr_mul(tmp, re_s, prefac, MPFR_RNDN);
+                mpfr_set(prob.disc_re[row_off + j].v, tmp, MPFR_RNDN);
+                mpfr_mul(tmp, im_s, prefac, MPFR_RNDN);
+                mpfr_set(prob.disc_im[row_off + j].v, tmp, MPFR_RNDN);
+            }
+        }
+
+        mpfr_clears(phi, tan_half, s, sm4, sq_sm4, sq_s, rho2_s, inv32pi, prefac,
+                    w_lo, w_hi, w_mid, w_half, w, w2, z, sq_4mu, dz_dw, wt,
+                    tmp, tmp2, re_s, im_s, num, den, (mpfr_ptr)0);
+    }
+    return prob;
+}
+
+struct QrResult {
+    Problem qr;
+    std::vector<Mp> R;
+    bool full_rank = false;
+    double min_r_diag = 0.0;
+    double max_orth_err = 0.0;
+};
+
+void solve_rt_rhs(int n, mpfr_prec_t prec, const std::vector<Mp> &R,
+                  const std::vector<Mp> &src, std::vector<Mp> &dst) {
+    dst.assign(n, Mp(prec));
+    mpfr_t acc, tmp;
+    mpfr_inits2(prec, acc, tmp, (mpfr_ptr)0);
+    for (int i = 0; i < n; ++i) {
+        mpfr_set(acc, src[i].v, MPFR_RNDN);
+        for (int k = 0; k < i; ++k) {
+            mpfr_mul(tmp, R[static_cast<size_t>(k) * n + i].v, dst[k].v, MPFR_RNDN);
+            mpfr_sub(acc, acc, tmp, MPFR_RNDN);
+        }
+        mpfr_div(dst[i].v, acc, R[static_cast<size_t>(i) * n + i].v, MPFR_RNDN);
+    }
+    mpfr_clears(acc, tmp, (mpfr_ptr)0);
+}
+
+QrResult qr_precondition(const Problem &src, int threads = 0) {
+    const int n = src.n_var;
+    const int md = src.n_disc;
+    const int rows = 2 * md;
+    const mpfr_prec_t prec = src.prec;
+
+    QrResult out;
+    out.full_rank = (rows >= n && n > 0);
+    if (!out.full_rank) return out;
+
+    std::vector<Mp> Q(static_cast<size_t>(n) * rows, Mp(prec));
+    std::vector<Mp> R(static_cast<size_t>(n) * n, Mp(prec));
+    mpfr_t dot, tmp_s;
+    mpfr_inits2(prec, dot, tmp_s, (mpfr_ptr)0);
+
+    double min_diag = std::numeric_limits<double>::infinity();
+    const int n_limbs = static_cast<int>(prec / 64);
+    const size_t elem_bytes = 12 + static_cast<size_t>(n_limbs) * 8;
+    const size_t mn = static_cast<size_t>(rows) * n;
+    const size_t nn = static_cast<size_t>(n) * n;
+    std::vector<uint8_t> q_wire(mn * elem_bytes, 0);
+    std::vector<uint8_t> r_wire(nn * elem_bytes, 0);
+
+    #pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; ++j) {
+        size_t col_off = static_cast<size_t>(j) * rows;
+        for (int d = 0; d < md; ++d) {
+            encode_mpfr_wire(src.disc_re[static_cast<size_t>(d) * n + j].v, prec, n_limbs,
+                             q_wire.data() + (col_off + 2 * d) * elem_bytes);
+            encode_mpfr_wire(src.disc_im[static_cast<size_t>(d) * n + j].v, prec, n_limbs,
+                             q_wire.data() + (col_off + 2 * d + 1) * elem_bytes);
+        }
+    }
+
+    int qr_rc = sdpx_qr_factor_wire(
+        static_cast<uint32_t>(prec),
+        static_cast<uint32_t>(threads > 0 ? threads : 0),
+        static_cast<uint64_t>(rows),
+        static_cast<uint64_t>(n),
+        q_wire.data(),
+        r_wire.data());
+    if (qr_rc != 0) {
+        char err[512] = {};
+        sdpx_last_error(err, sizeof(err));
+        std::fprintf(stderr, "sdpx_qr_factor_wire failed rc=%d: %s\n", qr_rc, err);
+        out.full_rank = false;
+        mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
+        return out;
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; ++j) {
+        size_t col_off = static_cast<size_t>(j) * rows;
+        for (int r = 0; r < rows; ++r) {
+            decode_mpfr_wire(q_wire.data() + (col_off + r) * elem_bytes, prec, n_limbs,
+                             Q[col_off + r].v);
+        }
+        for (int i = 0; i <= j; ++i) {
+            decode_mpfr_wire(r_wire.data() + (static_cast<size_t>(j) * n + i) * elem_bytes,
+                             prec, n_limbs, R[static_cast<size_t>(i) * n + j].v);
+        }
+    }
+    for (int j = 0; j < n; ++j) {
+        double nd = mpfr_get_d(R[static_cast<size_t>(j) * n + j].v, MPFR_RNDN);
+        if (!std::isfinite(nd) || nd <= 0.0) {
+            out.full_rank = false;
+            mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
+            return out;
+        }
+        if (nd < min_diag) min_diag = nd;
+    }
+
+    // Spot-check orthogonality
+    double max_orth = 0.0;
+    std::vector<int> probe_cols;
+    for (int p = 0; p < n; p += std::max(1, n / 16)) probe_cols.push_back(p);
+    if (probe_cols.back() != n - 1) probe_cols.push_back(n - 1);
+    for (size_t a = 0; a < probe_cols.size(); ++a) {
+        for (size_t b = a; b < probe_cols.size(); ++b) {
+            int ci = probe_cols[a], cj = probe_cols[b];
+            mpfr_set_ui(dot, 0, MPFR_RNDN);
+            size_t oi = static_cast<size_t>(ci) * rows;
+            size_t oj = static_cast<size_t>(cj) * rows;
+            for (int r = 0; r < rows; ++r) {
+                mpfr_mul(tmp_s, Q[oi + r].v, Q[oj + r].v, MPFR_RNDN);
+                mpfr_add(dot, dot, tmp_s, MPFR_RNDN);
+            }
+            if (ci == cj) mpfr_sub_ui(dot, dot, 1, MPFR_RNDN);
+            double err = std::fabs(mpfr_get_d(dot, MPFR_RNDN));
+            if (err > max_orth) max_orth = err;
+        }
+    }
+
+    Problem dst;
+    dst.n_var = n; dst.n_disc = md; dst.prec = prec; dst.spins = src.spins;
+    dst.disc_re.assign(static_cast<size_t>(md) * n, Mp(prec));
+    dst.disc_im.assign(static_cast<size_t>(md) * n, Mp(prec));
+    solve_rt_rhs(n, prec, R, src.c_obj, dst.c_obj);
+    solve_rt_rhs(n, prec, R, src.c2_obj, dst.c2_obj);
+    #pragma omp parallel for schedule(static)
+    for (int d = 0; d < md; ++d) {
+        for (int j = 0; j < n; ++j) {
+            mpfr_set(dst.disc_re[static_cast<size_t>(d) * n + j].v, Q[static_cast<size_t>(j) * rows + 2 * d].v, MPFR_RNDN);
+            mpfr_set(dst.disc_im[static_cast<size_t>(d) * n + j].v, Q[static_cast<size_t>(j) * rows + 2 * d + 1].v, MPFR_RNDN);
+        }
+    }
+    mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
+    out.qr = std::move(dst);
+    out.R = std::move(R);
+    out.min_r_diag = min_diag;
+    out.max_orth_err = max_orth;
+    return out;
+}
+
+void write_scone_file(const Problem &prob, const std::string &path) {
+    std::ofstream out(path);
+    out << "scone-cone-problem 3\n";
+    out << "n " << prob.n_var << "\n";
+    out << "objective 0";
+    for (int j = 0; j < prob.n_var; ++j) out << " " << mpfr_to_dec(prob.c_obj[j].v, 160);
+    out << "\n";
+    for (int d = 0; d < prob.n_disc; ++d) {
+        out << "U";
+        size_t off = static_cast<size_t>(d) * prob.n_var;
+        for (int j = 0; j < prob.n_var; ++j) {
+            out << " " << mpfr_to_dec(prob.disc_re[off + j].v, 160)
+                << " " << mpfr_to_dec(prob.disc_im[off + j].v, 160);
+        }
+        out << "\n";
+    }
+}
+
+struct AuditMetrics {
+    bool ok = false;
+    double neg_c0 = std::numeric_limits<double>::quiet_NaN();
+    double c2 = std::numeric_limits<double>::quiet_NaN();
+    double disc_viol = std::numeric_limits<double>::quiet_NaN();
+};
+
+AuditMetrics audit_problem(const Problem &p, const std::vector<Mp> &x_sol) {
+    AuditMetrics m;
+    const int n = p.n_var;
+    if (static_cast<int>(x_sol.size()) != n) return m;
+    for (int j = 0; j < n; ++j) {
+        if (!mpfr_number_p(x_sol[j].v)) return m;
+    }
+
+    mpfr_t acc0, acc2, tmp;
+    mpfr_inits2(p.prec, acc0, acc2, tmp, (mpfr_ptr)0);
+    mpfr_set_ui(acc0, 0, MPFR_RNDN);
+    mpfr_set_ui(acc2, 0, MPFR_RNDN);
+    for (int j = 0; j < n; ++j) {
+        mpfr_mul(tmp, p.c_obj[j].v, x_sol[j].v, MPFR_RNDN);
+        mpfr_add(acc0, acc0, tmp, MPFR_RNDN);
+        mpfr_mul(tmp, p.c2_obj[j].v, x_sol[j].v, MPFR_RNDN);
+        mpfr_add(acc2, acc2, tmp, MPFR_RNDN);
+    }
+    m.neg_c0 = mpfr_get_d(acc0, MPFR_RNDN);
+    m.c2 = mpfr_get_d(acc2, MPFR_RNDN);
+    mpfr_clears(acc0, acc2, tmp, (mpfr_ptr)0);
+
+    double max_dv = -1e300;
+    int nonfinite = 0;
+    #pragma omp parallel for reduction(max:max_dv) reduction(+:nonfinite)
+    for (int d = 0; d < p.n_disc; ++d) {
+        mpfr_t re, im, t1, t2, viol, prd;
+        mpfr_inits2(p.prec, re, im, t1, t2, viol, prd, (mpfr_ptr)0);
+        mpfr_set_ui(re, 0, MPFR_RNDN);
+        mpfr_set_ui(im, 0, MPFR_RNDN);
+        size_t off = static_cast<size_t>(d) * n;
+        for (int j = 0; j < n; ++j) {
+            mpfr_mul(prd, p.disc_re[off + j].v, x_sol[j].v, MPFR_RNDN);
+            mpfr_add(re, re, prd, MPFR_RNDN);
+            mpfr_mul(prd, p.disc_im[off + j].v, x_sol[j].v, MPFR_RNDN);
+            mpfr_add(im, im, prd, MPFR_RNDN);
+        }
+        mpfr_mul(t1, re, re, MPFR_RNDN);
+        mpfr_mul(prd, im, im, MPFR_RNDN);
+        mpfr_add(t1, t1, prd, MPFR_RNDN);
+        mpfr_mul_ui(t2, im, 2, MPFR_RNDN);
+        mpfr_sub(viol, t1, t2, MPFR_RNDN);
+        if (!mpfr_number_p(viol)) {
+            nonfinite += 1;
+        } else {
+            double vd = mpfr_get_d(viol, MPFR_RNDN);
+            if (vd > max_dv) max_dv = vd;
+        }
+        mpfr_clears(re, im, t1, t2, viol, prd, (mpfr_ptr)0);
+    }
+
+    if (nonfinite == 0 && std::isfinite(m.neg_c0) && std::isfinite(m.c2) && std::isfinite(max_dv)) {
+        m.disc_viol = max_dv;
+        m.ok = true;
+    }
+    return m;
+}
+
+bool recover_raw_solution(const Problem &raw_prob, const std::vector<Mp> &qr_R,
+                          const std::vector<Mp> &u_sol, std::vector<Mp> &alpha_out) {
+    const int n = raw_prob.n_var;
+    alpha_out.assign(n, Mp(raw_prob.prec));
+    mpfr_t acc, tmp_r;
+    mpfr_inits2(raw_prob.prec, acc, tmp_r, (mpfr_ptr)0);
+    bool ok = true;
+    for (int i = n - 1; i >= 0; --i) {
+        mpfr_set(acc, u_sol[i].v, MPFR_RNDN);
+        for (int k = i + 1; k < n; ++k) {
+            mpfr_mul(tmp_r, qr_R[static_cast<size_t>(i) * n + k].v, alpha_out[k].v, MPFR_RNDN);
+            mpfr_sub(acc, acc, tmp_r, MPFR_RNDN);
+        }
+        mpfr_div(alpha_out[i].v, acc, qr_R[static_cast<size_t>(i) * n + i].v, MPFR_RNDN);
+        if (!mpfr_number_p(alpha_out[i].v)) ok = false;
+    }
+    mpfr_clears(acc, tmp_r, (mpfr_ptr)0);
+    return ok;
+}
+
+struct PackedProblem {
+    int n = 0;
+    int m = 0;
+    int n_limbs = 0;
+    size_t elem_bytes = 0;
+    std::vector<uint64_t> p_colptr;
+    std::vector<uint64_t> a_colptr;
+    std::vector<uint64_t> a_rowval;
+    std::vector<uint8_t> a_nzval;
+    std::vector<uint8_t> b_buf;
+    std::vector<uint8_t> q_buf;
+    std::vector<sdpx_cone> cones;
+};
+
+void encode_q_angle(const Problem &prob, double theta_rad, double gamma,
+                    int prec_bits, int n_limbs, size_t elem_bytes, std::vector<uint8_t> &q_buf) {
+    // Maximize cos(theta)*(-c_0) - gamma*sin(theta)*c_2
+    // <=> Minimize -(cos(theta)*c_obj - gamma*sin(theta)*c2_obj)^T x
+    const int n = prob.n_var;
+    q_buf.resize(static_cast<size_t>(n) * elem_bytes);
+    mpfr_t ct, st, t1, t2, val;
+    mpfr_inits2(prob.prec, ct, st, t1, t2, val, (mpfr_ptr)0);
+    mpfr_set_d(ct, std::cos(theta_rad), MPFR_RNDN);
+    mpfr_set_d(st, gamma * std::sin(theta_rad), MPFR_RNDN);
+    for (int j = 0; j < n; ++j) {
+        mpfr_mul(t1, ct, prob.c_obj[j].v, MPFR_RNDN);
+        mpfr_mul(t2, st, prob.c2_obj[j].v, MPFR_RNDN);
+        mpfr_sub(val, t1, t2, MPFR_RNDN);
+        mpfr_neg(val, val, MPFR_RNDN);
+        encode_mpfr_wire(val, prec_bits, n_limbs, q_buf.data() + static_cast<size_t>(j) * elem_bytes);
+    }
+    mpfr_clears(ct, st, t1, t2, val, (mpfr_ptr)0);
+}
+
+PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta_rad = 0.0, double gamma = 10.0) {
+    PackedProblem pk;
+    pk.n = prob.n_var;
+    pk.m = 3 * prob.n_disc;
+    pk.n_limbs = prec_bits / 64;
+    pk.elem_bytes = 12 + static_cast<size_t>(pk.n_limbs) * 8;
+
+    encode_q_angle(prob, theta_rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
+
+    pk.b_buf.resize(static_cast<size_t>(pk.m) * pk.elem_bytes);
+    mpfr_t one, zero, neg_re;
+    mpfr_inits2(prec_bits, one, zero, neg_re, (mpfr_ptr)0);
+    mpfr_set_ui(one, 1, MPFR_RNDN);
+    mpfr_set_ui(zero, 0, MPFR_RNDN);
+    for (int d = 0; d < prob.n_disc; ++d) {
+        encode_mpfr_wire(one,  prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(3 * d + 0) * pk.elem_bytes);
+        encode_mpfr_wire(one,  prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(3 * d + 1) * pk.elem_bytes);
+        encode_mpfr_wire(zero, prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(3 * d + 2) * pk.elem_bytes);
+    }
+
+    // Raw unboosted Q_3 rows: s_0 = 1, s_1 = 1 - Im, s_2 = Re (SDPX.rs applies internal light-cone boost).
+    pk.a_colptr.assign(pk.n + 1, 0);
+    pk.a_rowval.reserve(static_cast<size_t>(pk.n) * 2 * prob.n_disc);
+    pk.a_nzval.reserve(static_cast<size_t>(pk.n) * 2 * prob.n_disc * pk.elem_bytes);
+    std::vector<uint8_t> enc(pk.elem_bytes);
+
+    for (int j = 0; j < pk.n; ++j) {
+        pk.a_colptr[j] = pk.a_rowval.size();
+        for (int d = 0; d < prob.n_disc; ++d) {
+            size_t off = static_cast<size_t>(d) * pk.n + j;
+            if (!mpfr_zero_p(prob.disc_im[off].v)) {
+                pk.a_rowval.push_back(3 * d + 1);
+                encode_mpfr_wire(prob.disc_im[off].v, prec_bits, pk.n_limbs, enc.data());
+                pk.a_nzval.insert(pk.a_nzval.end(), enc.begin(), enc.end());
+            }
+            if (!mpfr_zero_p(prob.disc_re[off].v)) {
+                mpfr_neg(neg_re, prob.disc_re[off].v, MPFR_RNDN);
+                pk.a_rowval.push_back(3 * d + 2);
+                encode_mpfr_wire(neg_re, prec_bits, pk.n_limbs, enc.data());
+                pk.a_nzval.insert(pk.a_nzval.end(), enc.begin(), enc.end());
+            }
+        }
+    }
+    pk.a_colptr[pk.n] = pk.a_rowval.size();
+    pk.p_colptr.assign(pk.n + 1, 0);
+    pk.cones.resize(prob.n_disc);
+    for (int d = 0; d < prob.n_disc; ++d) {
+        pk.cones[d] = sdpx_cone{2, 0, 3, sdpx_scalars{}};
+    }
+    mpfr_clears(one, zero, neg_re, (mpfr_ptr)0);
+    return pk;
+}
+
+int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
+                      double gap_tol, double feas_tol, int max_iter, const std::string &tag,
+                      const Problem *raw_prob = nullptr, const std::vector<Mp> *qr_R = nullptr) {
+    auto t0 = Clock::now();
+    PackedProblem pk = pack_sdpx_problem(prob, prec_bits);
+
+    sdpx_scalars empty_sc{2, static_cast<uint32_t>(pk.elem_bytes), 0, nullptr, nullptr};
+    sdpx_csc P_csc{static_cast<uint64_t>(pk.n), static_cast<uint64_t>(pk.n), 0, pk.p_colptr.data(), nullptr, empty_sc};
+    sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
+    sdpx_scalars b_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.m), nullptr, reinterpret_cast<const char *const *>(pk.b_buf.data())};
+    sdpx_scalars a_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.a_rowval.size()), nullptr, reinterpret_cast<const char *const *>(pk.a_nzval.data())};
+    sdpx_csc A_csc{static_cast<uint64_t>(pk.m), static_cast<uint64_t>(pk.n), static_cast<uint64_t>(pk.a_rowval.size()), pk.a_colptr.data(), pk.a_rowval.data(), a_sc};
+
+    char gap_str[32], feas_str[32];
+    std::snprintf(gap_str, sizeof(gap_str), "%.3e", gap_tol);
+    std::snprintf(feas_str, sizeof(feas_str), "%.3e", feas_tol);
+
+    sdpx_settings settings{};
+    sdpx_default_settings(&settings);
+    settings.precision_bits = static_cast<uint32_t>(prec_bits);
+    settings.max_threads = static_cast<uint32_t>(threads);
+    settings.max_iter = static_cast<uint32_t>(max_iter);
+    settings.tol_gap_abs = gap_str;
+    settings.tol_gap_rel = gap_str;
+    settings.tol_feas = feas_str;
+    settings.verbose = 0;
+
+    auto t1 = Clock::now();
+    sdpx_handle *solver = nullptr;
+    int32_t prep_err = sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &solver);
+    if (prep_err != 0 || !solver) {
+        std::fprintf(stderr, "sdpx_prepare failed: tag=%s prec=%d err=%d\n", tag.c_str(), prec_bits, prep_err);
+        return 1;
+    }
+    auto t2 = Clock::now();
+    int32_t solve_err = sdpx_solve(solver);
+    auto t3 = Clock::now();
+
+    sdpx_info res{};
+    int32_t info_err = sdpx_get_info(solver, &res);
+
+    AuditMetrics qr_audit, raw_audit;
+    bool wire_ok = false;
+    std::string err_reason = "ok";
+    if (solve_err != 0) err_reason = "solve_failed";
+    else if (info_err != 0) err_reason = "info_failed";
+
+    uint64_t wire_req = 0;
+    if (solve_err == 0 && info_err == 0 &&
+        sdpx_result_wire(solver, nullptr, 0, &wire_req) == 0 &&
+        wire_req >= static_cast<uint64_t>(pk.n) * pk.elem_bytes) {
+        std::vector<uint8_t> wout(wire_req);
+        if (sdpx_result_wire(solver, wout.data(), wire_req, &wire_req) == 0) {
+            std::vector<Mp> x_sol(pk.n, Mp(prob.prec));
+            bool all_finite = true;
+            for (int j = 0; j < pk.n; ++j) {
+                if (!decode_mpfr_wire(wout.data() + static_cast<size_t>(j) * pk.elem_bytes,
+                                      prec_bits, pk.n_limbs, x_sol[j].v)) {
+                    all_finite = false;
+                }
+            }
+            if (all_finite) {
+                wire_ok = true;
+                qr_audit = audit_problem(prob, x_sol);
+                if (raw_prob && qr_R) {
+                    std::vector<Mp> alpha;
+                    if (recover_raw_solution(*raw_prob, *qr_R, x_sol, alpha)) {
+                        raw_audit = audit_problem(*raw_prob, alpha);
+                    }
+                } else {
+                    raw_audit = qr_audit;
+                }
+            } else {
+                err_reason = "nonfinite_wire";
+            }
+        }
+    }
+
+    const bool status_ok = (res.status == 1 || res.status == 4);
+    const double audit_tol = std::max(1e-8, 1e4 * feas_tol);
+    const bool audit_ok = wire_ok && qr_audit.ok && raw_audit.ok && raw_audit.disc_viol <= audit_tol;
+    if (err_reason == "ok" && !status_ok) err_reason = "status_not_solved";
+    else if (err_reason == "ok" && !audit_ok) err_reason = "audit_failed";
+
+    double rss = 0, hwm = 0;
+    read_proc_mem_mib(rss, hwm);
+    std::printf("SDPX_RHO tag=%s prec=%d n_var=%d n_disc=%d status=%u iters=%u audit_ok=%d err_reason=%s "
+                "pack_s=%.4f prep_s=%.4f solve_s=%.4f neg_c0=%.12f neg_c0_dual=%.12f "
+                "raw_neg_c0=%.12f raw_c2=%.12f pres=%.3e dres=%.3e gap_rel=%.3e "
+                "qr_dv=%.3e raw_dv=%.3e peak_rss_mib=%.1f\n",
+                tag.c_str(), prec_bits, pk.n, prob.n_disc, res.status, res.iterations,
+                audit_ok ? 1 : 0, err_reason.c_str(),
+                elapsed_sec(t0, t1), elapsed_sec(t1, t2), elapsed_sec(t2, t3),
+                -res.objective, -res.dual_objective,
+                raw_audit.neg_c0, raw_audit.c2,
+                res.primal_residual, res.dual_residual, res.gap_rel,
+                qr_audit.disc_viol, raw_audit.disc_viol, hwm);
+    std::fflush(stdout);
+    sdpx_destroy(solver);
+    return (solve_err == 0 && info_err == 0 && status_ok && audit_ok) ? 0 : 1;
+}
+
+int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vector<Mp> *qr_R,
+                  int prec_bits, int threads, double gap_tol, double feas_tol, int max_iter,
+                  int n_angles, double step_deg, double gamma, const std::string &tag) {
+    PackedProblem pk = pack_sdpx_problem(prob, prec_bits, 0.0, gamma);
+    sdpx_scalars empty_sc{2, static_cast<uint32_t>(pk.elem_bytes), 0, nullptr, nullptr};
+    sdpx_csc P_csc{static_cast<uint64_t>(pk.n), static_cast<uint64_t>(pk.n), 0, pk.p_colptr.data(), nullptr, empty_sc};
+    sdpx_scalars b_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.m), nullptr, reinterpret_cast<const char *const *>(pk.b_buf.data())};
+    sdpx_scalars a_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.a_rowval.size()), nullptr, reinterpret_cast<const char *const *>(pk.a_nzval.data())};
+    sdpx_csc A_csc{static_cast<uint64_t>(pk.m), static_cast<uint64_t>(pk.n), static_cast<uint64_t>(pk.a_rowval.size()), pk.a_colptr.data(), pk.a_rowval.data(), a_sc};
+
+    char gap_str[32], feas_str[32];
+    std::snprintf(gap_str, sizeof(gap_str), "%.3e", gap_tol);
+    std::snprintf(feas_str, sizeof(feas_str), "%.3e", feas_tol);
+
+    sdpx_settings settings{};
+    sdpx_default_settings(&settings);
+    settings.precision_bits = static_cast<uint32_t>(prec_bits);
+    settings.max_threads = static_cast<uint32_t>(threads);
+    settings.max_iter = static_cast<uint32_t>(max_iter);
+    settings.preprocessing_flags = SDPX_PREPROCESS_RUIZ; // enable sdpx_update
+    settings.tol_gap_abs = gap_str;
+    settings.tol_gap_rel = gap_str;
+    settings.tol_feas = feas_str;
+    settings.verbose = 0;
+
+    auto extract_audit = [&](sdpx_handle *h) -> AuditMetrics {
+        AuditMetrics out;
+        uint64_t req = 0;
+        if (sdpx_result_wire(h, nullptr, 0, &req) != 0 || req < static_cast<uint64_t>(pk.n) * pk.elem_bytes) return out;
+        std::vector<uint8_t> wout(req);
+        if (sdpx_result_wire(h, wout.data(), req, &req) != 0) return out;
+        std::vector<Mp> x_sol(pk.n, Mp(prob.prec));
+        for (int j = 0; j < pk.n; ++j) {
+            if (!decode_mpfr_wire(wout.data() + static_cast<size_t>(j) * pk.elem_bytes, prec_bits, pk.n_limbs, x_sol[j].v)) return out;
+        }
+        if (raw_prob && qr_R) {
+            std::vector<Mp> alpha;
+            if (!recover_raw_solution(*raw_prob, *qr_R, x_sol, alpha)) return out;
+            return audit_problem(*raw_prob, alpha);
+        }
+        return audit_problem(prob, x_sol);
+    };
+
+    std::printf("=== WARM_SCAN tag=%s prec=%d n_angles=%d step_deg=%.2f gamma=%.2f ===\n",
+                tag.c_str(), prec_bits, n_angles, step_deg, gamma);
+    double warm_tot_s = 0.0, cold_tot_s = 0.0;
+    int warm_tot_it = 0, cold_tot_it = 0;
+
+    // 1. Warm chain on a single persistent handle
+    sdpx_handle *h_warm = nullptr;
+    {
+        sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
+        if (sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &h_warm) != 0) {
+            std::fprintf(stderr, "warm scan prepare failed\n");
+            return 1;
+        }
+    }
+    for (int k = 0; k < n_angles; ++k) {
+        double deg = k * step_deg;
+        double rad = deg * M_PI / 180.0;
+        if (k > 0) {
+            encode_q_angle(prob, rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
+            sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
+            int32_t urc = sdpx_update(h_warm, &q_sc, &b_sc);
+            if (urc != 0) { std::fprintf(stderr, "sdpx_update fail rc=%d\n", urc); return 1; }
+            int32_t wrc = sdpx_warm_start_from(h_warm, h_warm);
+            if (wrc != 0) { std::fprintf(stderr, "sdpx_warm_start_from fail rc=%d\n", wrc); return 1; }
+        }
+        auto ts0 = Clock::now();
+        int32_t src = sdpx_solve(h_warm);
+        auto ts1 = Clock::now();
+        sdpx_info inf{};
+        sdpx_get_info(h_warm, &inf);
+        AuditMetrics am = extract_audit(h_warm);
+        double dt = elapsed_sec(ts0, ts1);
+        warm_tot_s += dt;
+        warm_tot_it += static_cast<int>(inf.iterations);
+        std::printf("SCAN_WARM k=%d deg=%.1f rc=%d status=%u iters=%u solve_s=%.4f obj=%.12f "
+                    "neg_c0=%.12f c2=%.12f gap_rel=%.3e raw_dv=%.3e\n",
+                    k, deg, src, inf.status, inf.iterations, dt, -inf.objective,
+                    am.neg_c0, am.c2, inf.gap_rel, am.disc_viol);
+        std::fflush(stdout);
+    }
+    sdpx_destroy(h_warm);
+
+    // 2. Independent cold starts for every angle
+    for (int k = 0; k < n_angles; ++k) {
+        double deg = k * step_deg;
+        double rad = deg * M_PI / 180.0;
+        encode_q_angle(prob, rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
+        sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
+        sdpx_handle *h_cold = nullptr;
+        if (sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &h_cold) != 0) return 1;
+        auto ts0 = Clock::now();
+        int32_t src = sdpx_solve(h_cold);
+        auto ts1 = Clock::now();
+        sdpx_info inf{};
+        sdpx_get_info(h_cold, &inf);
+        AuditMetrics am = extract_audit(h_cold);
+        double dt = elapsed_sec(ts0, ts1);
+        cold_tot_s += dt;
+        cold_tot_it += static_cast<int>(inf.iterations);
+        std::printf("SCAN_COLD k=%d deg=%.1f rc=%d status=%u iters=%u solve_s=%.4f obj=%.12f "
+                    "neg_c0=%.12f c2=%.12f gap_rel=%.3e raw_dv=%.3e\n",
+                    k, deg, src, inf.status, inf.iterations, dt, -inf.objective,
+                    am.neg_c0, am.c2, inf.gap_rel, am.disc_viol);
+        std::fflush(stdout);
+        sdpx_destroy(h_cold);
+    }
+
+    std::printf("SCAN_SUMMARY tag=%s warm_iters=%d warm_s=%.4f cold_iters=%d cold_s=%.4f "
+                "iter_speedup=%.3f time_speedup=%.3f\n",
+                tag.c_str(), warm_tot_it, warm_tot_s, cold_tot_it, cold_tot_s,
+                static_cast<double>(cold_tot_it) / std::max(1, warm_tot_it),
+                cold_tot_s / std::max(1e-9, warm_tot_s));
+    std::fflush(stdout);
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
+    int prec = 256, guard_prec = 768, threads = 64, use_qr = 1, max_iter = 250;
+    int warm_scan = 0, scan_angles = 6;
+    double gap_tol = 1e-12, feas_tol = -1.0, scan_step = 3.0, scan_gamma = 10.0;
+    std::string tag = "rho", dump_raw = "", dump_qr = "", precs_csv = "";
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--nmax" && i + 1 < argc) Nmax = std::atoi(argv[++i]);
+        else if (a == "--lcut" && i + 1 < argc) Lcut = std::atoi(argv[++i]);
+        else if (a == "--ngrid" && i + 1 < argc) Ngrid = std::atoi(argv[++i]);
+        else if (a == "--nq" && i + 1 < argc) Nq = std::atoi(argv[++i]);
+        else if (a == "--prec" && i + 1 < argc) prec = std::atoi(argv[++i]);
+        else if (a == "--guard-prec" && i + 1 < argc) guard_prec = std::atoi(argv[++i]);
+        else if (a == "--precs" && i + 1 < argc) precs_csv = argv[++i];
+        else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
+        else if (a == "--qr" && i + 1 < argc) use_qr = std::atoi(argv[++i]);
+        else if (a == "--max-iter" && i + 1 < argc) max_iter = std::atoi(argv[++i]);
+        else if (a == "--gap" && i + 1 < argc) gap_tol = std::atof(argv[++i]);
+        else if (a == "--feas" && i + 1 < argc) feas_tol = std::atof(argv[++i]);
+        else if (a == "--tag" && i + 1 < argc) tag = argv[++i];
+        else if (a == "--dump-raw" && i + 1 < argc) dump_raw = argv[++i];
+        else if (a == "--dump-qr" && i + 1 < argc) dump_qr = argv[++i];
+        else if (a == "--warm-scan" && i + 1 < argc) warm_scan = std::atoi(argv[++i]);
+        else if (a == "--scan-angles" && i + 1 < argc) scan_angles = std::atoi(argv[++i]);
+        else if (a == "--scan-step" && i + 1 < argc) scan_step = std::atof(argv[++i]);
+        else if (a == "--scan-gamma" && i + 1 < argc) scan_gamma = std::atof(argv[++i]);
+    }
+
+    std::vector<int> prec_list;
+    if (!precs_csv.empty()) {
+        size_t pos = 0;
+        while (pos < precs_csv.size()) {
+            size_t comma = precs_csv.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? precs_csv.substr(pos) : precs_csv.substr(pos, comma - pos);
+            if (!tok.empty() && tok != "0") prec_list.push_back(std::atoi(tok.c_str()));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    } else if (prec > 0) {
+        prec_list.push_back(prec);
+    }
+
+    auto default_feas = [](int p) -> double {
+        if (p <= 128) return 1e-16;
+        if (p <= 256) return 1e-35;
+        if (p <= 512) return 1e-45;
+        return 1e-80;
+    };
+
+    omp_set_num_threads(threads);
+    auto tg0 = Clock::now();
+    Problem prob = build_rho_problem(Nmax, Lcut, Ngrid, Nq, guard_prec);
+    auto tg1 = Clock::now();
+    std::printf("GEN_RHO tag=%s Nmax=%d Lcut=%d Lmax=%d n_spins=%zu Ngrid=%d n_var=%d n_disc=%d guard_prec=%d gen_s=%.3f\n",
+                tag.c_str(), Nmax, Lcut, prob.spins.back(), prob.spins.size(), Ngrid,
+                prob.n_var, prob.n_disc, guard_prec, elapsed_sec(tg0, tg1));
+    std::fflush(stdout);
+
+    if (!dump_raw.empty()) write_scone_file(prob, dump_raw);
+
+    int any_fail = 0;
+    if (use_qr) {
+        auto tq0 = Clock::now();
+        QrResult qres = qr_precondition(prob, threads);
+        auto tq1 = Clock::now();
+        std::printf("QR_RHO tag=%s qr_s=%.3f full_rank=%d min_r_diag=%.3e max_orth_err=%.3e\n",
+                    tag.c_str(), elapsed_sec(tq0, tq1), qres.full_rank ? 1 : 0,
+                    qres.min_r_diag, qres.max_orth_err);
+        std::fflush(stdout);
+        if (!qres.full_rank) return 1;
+        if (!dump_qr.empty()) write_scone_file(qres.qr, dump_qr);
+
+        if (warm_scan) {
+            int p = prec_list.empty() ? 256 : prec_list[0];
+            double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
+            return run_warm_scan(qres.qr, &prob, &qres.R, p, threads, gap_tol, ft, max_iter,
+                                 scan_angles, scan_step, scan_gamma, tag);
+        }
+        for (int p : prec_list) {
+            double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
+            std::string t = (prec_list.size() > 1) ? (tag + "_p" + std::to_string(p)) : tag;
+            if (solve_sdpx_single(qres.qr, p, threads, gap_tol, ft, max_iter, t, &prob, &qres.R) != 0) {
+                any_fail = 1;
+            }
+        }
+        return any_fail;
+    }
+
+    if (warm_scan) {
+        int p = prec_list.empty() ? 256 : prec_list[0];
+        double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
+        return run_warm_scan(prob, nullptr, nullptr, p, threads, gap_tol, ft, max_iter,
+                             scan_angles, scan_step, scan_gamma, tag);
+    }
+    for (int p : prec_list) {
+        double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
+        std::string t = (prec_list.size() > 1) ? (tag + "_p" + std::to_string(p)) : tag;
+        if (solve_sdpx_single(prob, p, threads, gap_tol, ft, max_iter, t) != 0) {
+            any_fail = 1;
+        }
+    }
+    return any_fail;
+}

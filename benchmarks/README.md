@@ -1,21 +1,21 @@
 # SDPX.rs Physics Bootstrap Benchmark Suite
 
 Self-contained generators and benchmark drivers covering every conic family in the
-`SDPX.rs` hierarchy (**LP → SOCP → SDP → PMP → ORE**), matching Section 4 of the
-accompanying JHEP paper.
+`SDPX.rs` hierarchy (**LP → SOCP → SDP → PMP → ORE**), matching Section 4 (Tables 2–8
+and Figures 6–7) of the accompanying JHEP paper.
 
 | Directory | Cone Family | Physics Problem | Precision | Reference Solver(s) |
 | :--- | :--- | :--- | :--- | :--- |
-| [`lp_eft/`](lp_eft/) | **LP** ($\mathbb{R}_+^m$) | 4D scalar EFT dispersive positivity bounds (high-order null constraints) | `f64`, 128, 256-bit | MOSEK 11 |
-| [`socp_smatrix4d/`](socp_smatrix4d/) | **SOCP** ($\mathcal{Q}_3$ unitarity discs) | 4D primal $S$-matrix bootstrap ($N=14$–$20$) & 2D warm-start angle scan | 512-bit MPFR | `scone`, `SDPB` |
-| [`sdp_matrix_quartic/`](sdp_matrix_quartic/) | **SDP** ($\mathbb{S}_+^d$, ill-conditioned) | Hamiltonian quartic single-matrix oscillator ($H = \operatorname{Tr}(P^2+X^2+X^4)$, $L=8,12,16$) | 512-bit MPFR | `SDPA-OMP` (`sdpa-gmp-omp`) |
-| [`sdp_su2_lym/`](sdp_su2_lym/) | **SDP** ($\mathbb{S}_+^d$, well-conditioned) | 3D $\mathrm{SU}(2)$ lattice Yang–Mills Wilson-loop bootstrap parametrized by cutoff $L$ | `f64` | MOSEK 11 |
-| [`pmp_ising3d/`](pmp_ising3d/) | **PMP** (sampled PSD) | 3D Ising mixed-correlator $(\sigma,\epsilon)$ conformal bootstrap ($\Lambda=27$) | 1024-bit MPFR | `SDPB` (end-to-end) |
-| [`ore_thermal_mqm/`](ore_thermal_mqm/) | **ORE** ($\mathcal{K}_{\mathrm{ORE}}$) | Cho–Lin–Yin finite-temperature matrix quantum mechanics ($L=4$–$16$, $\beta=1$) | `f64`, 128, 256-bit | `QICS` |
+| [`lp_eft/`](lp_eft/) | **LP** ($\mathcal{K}_0 \times \mathbb{R}_+^m$) | 4D massless scalar EFT dispersive positivity bounds (high-order null constraints, Table 2) | `f64`, 128, 256-bit | MOSEK 11.1 |
+| [`socp_smatrix4d/`](socp_smatrix4d/) | **SOCP** ($\mathcal{Q}_3$ unitarity discs) | 4D massive scalar $S$-matrix bootstrap: single-center $\rho$-ansatz + $\alpha_{\mathrm{th}}$ ($N_{\max}=20$–$52$, Table 3) & 2D $(-c_0, c_2)$ warm-start scan (Figure 6) | 256, 512-bit MPFR (built-in `RNS-BLAS` QR) | `scone 0.2.0` |
+| [`sdp_matrix_quartic/`](sdp_matrix_quartic/) | **SDP** ($\mathbb{S}_+^r$, ill-conditioned) | Ground-state ($T=0$) 1D quartic oscillator ($H = -Q^2 + x^2 + g x^4$, $L=8,12,16$, Table 4) | 512-bit MPFR | `SDPA-OMP` (`sdpa-gmp-omp`) |
+| [`ore_thermal_mqm/`](ore_thermal_mqm/) | **ORE** ($\mathcal{K}_{\mathrm{ORE}}$) | Finite-temperature ($\beta=1$) 1D quartic oscillator KMS bootstrap ($L=4$–$16$, Table 5) | `f64`, 128, 256-bit | `QICS` |
+| [`sdp_su2_lym/`](sdp_su2_lym/) | **SDP** ($\mathbb{S}_+^r$, well-conditioned) | 3D $\mathrm{SU}(2)$ lattice Yang–Mills Wilson-loop bootstrap ($L=10,12,14$, Table 6) | `f64` | MOSEK 11.2.2 |
+| [`pmp_ising3d/`](pmp_ising3d/) | **PMP** (sampled PSD) | 3D Ising $(\sigma,\epsilon)$ conformal bootstrap: $\Lambda=27$ precision ablation (Table 7), $1024$-bit scaling (Table 8), & $\Lambda=11$ 81-point 2D island scan (Figure 7) | 256, 512, 1024-bit MPFR | `SDPB 3.1` |
 
 ## Quick Build & Run
 
-Build `sdpx`, `sdpx-pmp2sdp`, and the C ABI library `libsdpx`:
+Build `sdpx`, `sdpx-pmp2sdp`, `sdpx-bootstrap`, and the C-ABI v4 shared library `libsdpx`:
 
 ```sh
 cargo build --release -p sdpx-solver --bin sdpx
@@ -24,12 +24,28 @@ cargo build --release -p sdpx-ffi
 ```
 
 - **C++ zero-copy FFI benchmarks** (`lp_eft`, `socp_smatrix4d`, `sdp_matrix_quartic`):
-  link against `target/release/libsdpx` with `-Iinclude -lsdpx -lmpfr -lgmp -lm`.
+  link against `target/release/libsdpx` with `-Iinclude -Ltarget/release -lsdpx -lmpfr -lgmp -lm`.
+  For the 4D scalar $S$-matrix SOCP benchmark (`smatrix_rho_bench.cpp`):
+  ```sh
+  g++ -O3 -std=c++17 -fopenmp -Iinclude benchmarks/socp_smatrix4d/smatrix_rho_bench.cpp \
+      -Ltarget/release -Wl,-rpath,'$ORIGIN/target/release' -lsdpx -lmpfr -lgmp -lm -o smatrix_rho_bench
+  ./smatrix_rho_bench --nmax 28 --lcut 12 --ngrid 300 --prec 256 --threads 64 --scan-warm
+  ```
 - **3D $\mathrm{SU}(2)$ Lattice Yang–Mills** (`sdp_su2_lym`):
   ```sh
   python3 benchmarks/sdp_su2_lym/generate_su2_lym.py --dim 3 --L 12 --beta 2.0 --out su2_L12.json
   target/release/sdpx su2_L12.json --precision 53 --threads 16 --output su2_L12.out.json
   ```
-- **Thermal Matrix Quantum Mechanics** (`ore_thermal_mqm`):
+- **Thermal Quantum Mechanics** (`ore_thermal_mqm`):
   based on the `QICS` thermal bootstrap formulation kindly shared by Yuan Xin; run
   `python3 benchmarks/ore_thermal_mqm/run_thermal_mqm.py` with `sdpx` on `PATH`.
+- **3D Ising Conformal Bootstrap PMPs** (`pmp_ising3d`):
+  ```sh
+  # Lambda=27 end-to-end precision ablation (256 / 512 / 1024 bits) or multi-core scaling
+  ./benchmarks/pmp_ising3d/run_ising3d_pmp_e2e.sh /path/to/ising_L27_pmp.xml 64 256
+  ./benchmarks/pmp_ising3d/run_ising3d_pmp_e2e.sh /path/to/ising_L27_pmp.xml 64 1024
+
+  # Lambda=11 81-point 2D (Delta_sigma, Delta_eps) island scan (16 workers x 4 cores)
+  python3 benchmarks/pmp_ising3d/run_ising3d_island_scan.py \
+      --pycftboot-dir /path/to/pycftboot --workers 16 --threads-per-worker 4
+  ```

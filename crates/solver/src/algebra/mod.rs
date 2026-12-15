@@ -35,6 +35,7 @@ pub use csc::*;
 
 mod dense;
 pub(crate) use dense::*;
+pub use dense::{blocked_householder_qr, blocked_householder_qr_threaded};
 
 //configure tests of internals
 #[cfg(test)]

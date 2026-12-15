@@ -487,16 +487,9 @@ impl<T: Scalar> Typed<T> {
         Ok(())
     }
     fn warm_start_from_self(&mut self) -> Result<()> {
-        let ckpt = self
-            .solver
-            .snapshot_checkpoint()
-            .map_err(|e| invalid(e.to_string()))?;
-        self.solver.set_restart_checkpoint(ckpt);
-        if let Err(e) = self.solver.check_restart() {
-            self.solver.clear_restart();
-            return Err(invalid(e.to_string()));
-        }
-        Ok(())
+        self.solver
+            .warm_start_from_self()
+            .map_err(|e| invalid(e.to_string()))
     }
     fn warm_start_from(&mut self, src: &Self) -> Result<()> {
         self.solver
@@ -871,6 +864,92 @@ pub unsafe extern "C" fn sdpx_wire_info(
         ptr::write(wire_tag, tag);
         ptr::write(wire_size, size);
         Ok(())
+    })
+}
+
+fn qr_factor_wire_mpfr<const N: usize>(
+    max_threads: u32,
+    m: usize,
+    n: usize,
+    a_ptr: *mut u8,
+    r_ptr: *mut u8,
+) -> Result<()> {
+    use sdpx_arithmetic::Scalar;
+    use sdpx_solver::algebra::blocked_householder_qr_threaded;
+    let size = MpFloat::<N>::wire_size()
+        .ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
+    let mn = m
+        .checked_mul(n)
+        .ok_or_else(|| invalid("QR dimensions overflow"))?;
+    let nn = n
+        .checked_mul(n)
+        .ok_or_else(|| invalid("QR R dimensions overflow"))?;
+    let a_bytes_len = mn
+        .checked_mul(size)
+        .ok_or_else(|| invalid("QR A wire byte length overflow"))?;
+    let r_bytes_len = nn
+        .checked_mul(size)
+        .ok_or_else(|| invalid("QR R wire byte length overflow"))?;
+    if mn > 0 && a_ptr.is_null() {
+        return Err(invalid("null pointer for QR input/output A"));
+    }
+    if nn > 0 && r_ptr.is_null() {
+        return Err(invalid("null pointer for QR output R"));
+    }
+    let a_bytes = if a_bytes_len == 0 {
+        &mut [][..]
+    } else {
+        unsafe { slice::from_raw_parts_mut(a_ptr, a_bytes_len) }
+    };
+    let r_bytes = if r_bytes_len == 0 {
+        &mut [][..]
+    } else {
+        unsafe { slice::from_raw_parts_mut(r_ptr, r_bytes_len) }
+    };
+    let mut a: Vec<MpFloat<N>> = a_bytes
+        .chunks_exact(size)
+        .map(|chunk| MpFloat::<N>::read_wire(chunk).ok_or_else(|| invalid("corrupt QR wire scalar")))
+        .collect::<Result<_>>()?;
+    let mut r = vec![MpFloat::<N>::default(); nn];
+    if !blocked_householder_qr_threaded(m, n, &mut a, &mut r, max_threads as usize) {
+        return Err(invalid("QR factorization failed (rank-deficient or non-finite input)"));
+    }
+    for (dst, &val) in a_bytes.chunks_exact_mut(size).zip(&a) {
+        if !val.write_wire(dst) {
+            return Err(invalid("failed to encode QR Q wire scalar"));
+        }
+    }
+    for (dst, &val) in r_bytes.chunks_exact_mut(size).zip(&r) {
+        if !val.write_wire(dst) {
+            return Err(invalid("failed to encode QR R wire scalar"));
+        }
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_qr_factor_wire(
+    precision_bits: u32,
+    max_threads: u32,
+    m: u64,
+    n: u64,
+    a_col_major_inout: *mut u8,
+    r_col_major_out: *mut u8,
+) -> i32 {
+    boundary(|| {
+        let m = usize::try_from(m).map_err(|_| invalid("QR m overflows usize"))?;
+        let n = usize::try_from(n).map_err(|_| invalid("QR n overflows usize"))?;
+        if m < n {
+            return Err(invalid("QR requires m >= n"));
+        }
+        match precision_bits {
+            128 => qr_factor_wire_mpfr::<2>(max_threads, m, n, a_col_major_inout, r_col_major_out),
+            256 => qr_factor_wire_mpfr::<4>(max_threads, m, n, a_col_major_inout, r_col_major_out),
+            512 => qr_factor_wire_mpfr::<8>(max_threads, m, n, a_col_major_inout, r_col_major_out),
+            768 => qr_factor_wire_mpfr::<12>(max_threads, m, n, a_col_major_inout, r_col_major_out),
+            1024 => qr_factor_wire_mpfr::<16>(max_threads, m, n, a_col_major_inout, r_col_major_out),
+            _ => Err((2, format!("unsupported QR wire precision {precision_bits} (expected 128, 256, 512, 768, or 1024)"))),
+        }
     })
 }
 #[no_mangle]

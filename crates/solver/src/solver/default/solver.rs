@@ -313,6 +313,7 @@ impl<T: FloatT> DefaultSolver<T> {
             prescaled: None,
             restart_checkpoint: None,
             last_iterate_meta: None,
+            centered_warm_snapshot: None,
             last_checkpoint_iter: None,
         };
         timers.stop_setup();

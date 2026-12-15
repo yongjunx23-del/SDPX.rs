@@ -85,6 +85,12 @@ pub struct Checkpoint<T> {
     pub(crate) z: Vec<T>,
     pub(crate) d: Vec<T>,
     pub(crate) e: Vec<T>,
+    /// Exact internal row automorphisms (`Soc3Boost` and homogeneous `R_+` power-of-two
+    /// shifts) active when this in-memory snapshot was captured. Empty for on-disk files,
+    /// which store unboosted `(s, z)`. Storing boosted `(s, z)` alongside the boost metadata
+    /// avoids catastrophic `1 +/- 2^{-2p}` cancellation when `2p > precision_bits`.
+    pub(crate) soc3_boosts: Vec<crate::solver::default::Soc3Boost>,
+    pub(crate) lin_shifts: Vec<(usize, i64)>,
 }
 
 impl<T> Checkpoint<T> {
@@ -467,5 +473,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         z,
         d,
         e,
+        soc3_boosts: Vec::new(),
+        lin_shifts: Vec::new(),
     })
 }

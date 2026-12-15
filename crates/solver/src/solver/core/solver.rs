@@ -151,6 +151,11 @@ pub struct Solver<T: FloatT> {
     /// `(iter, values_hash)` of the pre-unscale internal iterate preserved in
     /// `self.step_lhs` at the end of the last `solve()`.
     pub(crate) last_iterate_meta: Option<(u32, u64)>,
+    /// Well-centered mid-solve checkpoint (`1e-6 <= gap_rel <= 1e-2`) captured
+    /// before the solver dives deep onto the cone boundary, used automatically
+    /// for nearby-parameter hot starts (`q` / `b` updates) to avoid boundary
+    /// sticking while keeping exact continuation on the final iterate.
+    pub(crate) centered_warm_snapshot: Option<Box<crate::solver::core::Checkpoint<T>>>,
     /// Iteration number of the most recently written checkpoint file during the
     /// current `solve()`, used to avoid duplicate writes at `finish()`.
     pub(crate) last_checkpoint_iter: Option<u32>,
@@ -241,8 +246,47 @@ impl<T: FloatT> Solver<T> {
     /// Configure this solver to warm-start from `src`'s last solved iterate
     /// (supports identical structure, nearby `q`/`b`, and appended cones),
     /// validating compatibility before mutating `self`.
+    ///
+    /// For exact same-problem continuation (`values_hash` matches), uses the
+    /// final solved iterate; for nearby-parameter scans (`q`/`b` changed),
+    /// prefers the centered mid-solve snapshot (`gap_rel ~ 1e-5`) if available
+    /// so boundary overshoots do not stall the next parameter step.
     pub fn warm_start_from(&mut self, src: &Self) -> std::io::Result<()> {
-        let ckpt = src.snapshot_checkpoint()?;
+        let same_values = src
+            .last_iterate_meta
+            .is_some_and(|(_, h)| h == self.data.checkpoint_identity().values);
+        let same_structure = self.data.n == src.data.n && self.data.m == src.data.m;
+        let deep_boundary = src.info.gap_rel.is_finite() && src.info.gap_rel < (1e-10).as_T();
+        let ckpt = if same_structure && !same_values && deep_boundary {
+            if let Some(ref centered) = src.centered_warm_snapshot {
+                (**centered).clone()
+            } else {
+                src.snapshot_checkpoint()?
+            }
+        } else {
+            src.snapshot_checkpoint()?
+        };
+        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
+        self.set_restart_checkpoint(ckpt);
+        Ok(())
+    }
+
+    /// Configure this solver to warm-start in place from its own previous solve
+    /// (typically after `update_q` / `update_b` on a persistent handle).
+    pub fn warm_start_from_self(&mut self) -> std::io::Result<()> {
+        let same_values = self
+            .last_iterate_meta
+            .is_some_and(|(_, h)| h == self.data.checkpoint_identity().values);
+        let deep_boundary = self.info.gap_rel.is_finite() && self.info.gap_rel < (1e-10).as_T();
+        let ckpt = if !same_values && deep_boundary {
+            if let Some(ref centered) = self.centered_warm_snapshot {
+                (**centered).clone()
+            } else {
+                self.snapshot_checkpoint()?
+            }
+        } else {
+            self.snapshot_checkpoint()?
+        };
         DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
         self.set_restart_checkpoint(ckpt);
         Ok(())
@@ -328,6 +372,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.start_tau = None;
         self.chase_sides = None;
         self.last_iterate_meta = None;
+        self.centered_warm_snapshot = None;
         self.last_checkpoint_iter = None;
         timeit! {"default start"; {
             self.start_point();
@@ -341,6 +386,28 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         let mut last_residual = None;
         loop {
             self.evaluate(&mut state, &timers);
+            // Record the last well-centered mid-solve iterate (`1e-6 <= gap_rel <= 1e-2`)
+            // before deep boundary convergence so nearby-parameter warm starts
+            // avoid boundary sticking without extra solves.
+            if state.iter >= 3
+                && self.variables.τ > T::zero()
+                && self.variables.κ > T::zero()
+                && self.variables.τ.is_finite()
+                && self.variables.κ.is_finite()
+                && self.info.gap_rel.is_finite()
+                && self.info.gap_rel <= (1e-2).as_T()
+                && self.info.gap_rel >= (1e-6).as_T()
+                && self.info.res_primal <= (1e-3).as_T()
+                && self.info.res_dual <= (1e-3).as_T()
+            {
+                if let Ok(snap) = self.variables.snapshot_checkpoint(
+                    &self.data,
+                    state.iter,
+                    self.data.checkpoint_identity().values,
+                ) {
+                    self.centered_warm_snapshot = Some(Box::new(snap));
+                }
+            }
             // Exact directions never increase the residual norms, so growth
             // means the solves are no longer accurate enough: refine harder
             // from here on.

@@ -292,8 +292,7 @@ where
         if let Some(norm) = self.normb {
             norm
         } else {
-            let einv = &self.equilibration.einv;
-            let norm = self.b.norm_inf_scaled(einv);
+            let norm = self.equilibration.unscaled_primal_row_norm_inf(&self.b);
             self.normb = Some(norm);
             norm
         }
@@ -446,7 +445,6 @@ where
 
     pub(crate) fn equilibrate(&mut self, cones: &CompositeCone<T>, settings: &DefaultSettings<T>) {
         let data = self;
-        let equil = &mut data.equilibration;
 
         // if equilibration is disabled, just return.  Note that
         // the default equilibration structure initializes with
@@ -455,6 +453,15 @@ where
             return;
         }
 
+        let pool = cones.thread_pool();
+        let _vpool = crate::algebra::VectorPoolGuard::install(pool.clone());
+
+        // Exact power-of-two SO^+(1,1) Lorentz boost for light-cone-aligned
+        // unitarity Q_3 cones (e.g. partial-wave unitarity discs with tiny
+        // high-spin cross sections). Applied before Ruiz so `E` and `L` commute.
+        data.apply_soc3_lorentz_boosts(cones, pool.as_deref());
+
+        let equil = &mut data.equilibration;
         // references to scaling matrices from workspace
         let (d, e) = (&mut equil.d, &mut equil.e);
 
@@ -468,8 +475,6 @@ where
 
         let scale_min = settings.equilibrate_min_scaling;
         let scale_max = settings.equilibrate_max_scaling;
-        let pool = cones.thread_pool();
-        let _vpool = crate::algebra::VectorPoolGuard::install(pool.clone());
 
         // perform scaling operations for a fixed number of steps
         for _ in 0..settings.equilibrate_max_iter {
@@ -569,6 +574,201 @@ where
         // update the inverse scaling data
         equil.dinv.scalarop_from(T::recip, d);
         equil.einv.scalarop_from(T::recip, e);
+    }
+
+    /// Detect light-cone-aligned `Q_3` cones whose apex row is constant
+    /// (`A[r0, :] == 0`, `b[r0] > 0`, `b[r0 + axis] == ±b[r0]`, `b[r0 + other] == 0`)
+    /// with tiny spatial row norm `‖A[r0+1..r0+3, :]‖_∞ ≪ b[r0]`, and apply an
+    /// exact power-of-two `SO^+(1,1)` Lorentz boost `L` (`g = 2^(2p)`, `2p <= prec - 64`)
+    /// to `(A, b)`. This balances `s_0 ± s_axis` without rounding error and keeps
+    /// `A[r0, :]` proportional to `A[r0 + axis, :]` for automatic 2-row compression.
+    fn apply_soc3_lorentz_boosts(
+        &mut self,
+        cones: &CompositeCone<T>,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        if !T::IS_MPFR
+            || self.sampled.is_some()
+            || std::env::var("SDPX_SOC3_AUTO_BOOST").as_deref() == Ok("0")
+        {
+            return;
+        }
+        let has_soc3 = cones.iter().zip(&cones.rng_cones).any(|(cone, rng)| {
+            matches!(cone, SupportedCone::SecondOrderCone(_)) && rng.len() == 3
+        });
+        if !has_soc3 {
+            return;
+        }
+        // No artificial boost cap below working precision: for ultra-small discs
+        // (`2p > prec_bits`, where `v < 2^(-prec_bits)`), `(g ± 1)/2` rounds to
+        // `g/2`, matching rotated-cone / `scone` evaluation `v(2 - v) - u^2 = 2v - u^2`
+        // to within `v^2 < 2^(-2*prec_bits)` while keeping full O(1) conditioning.
+        let mut dwork = vec![T::zero(); self.n];
+        let mut row_max = vec![T::zero(); self.m];
+        kkt_col_norms_pooled(&self.P, &self.A, &mut dwork, &mut row_max, pool);
+
+        let tol_eq = T::from_f64(1e-12).unwrap();
+        let mut boosts: Vec<Soc3Boost> = Vec::new();
+        for (cone, rng) in cones.iter().zip(&cones.rng_cones) {
+            if !matches!(cone, SupportedCone::SecondOrderCone(_)) || rng.len() != 3 {
+                continue;
+            }
+            let r0 = rng.start;
+            let b0 = self.b[r0];
+            if !row_max[r0].is_zero() || !(b0 > T::zero()) {
+                continue;
+            }
+            let b1 = self.b[r0 + 1];
+            let b2 = self.b[r0 + 2];
+            let axis = if b2.is_zero() && (b1.abs() - b0).abs() <= b0 * tol_eq {
+                1u8
+            } else if b1.is_zero() && (b2.abs() - b0).abs() <= b0 * tol_eq {
+                2u8
+            } else {
+                continue;
+            };
+            let m_spatial = T::max(row_max[r0 + 1], row_max[r0 + 2]);
+            if !(m_spatial > T::zero()) {
+                continue;
+            }
+            let ratio = m_spatial / b0;
+            let Some((_, exp2)) = ratio.frexp_f64() else {
+                continue;
+            };
+            if exp2 > -4 {
+                continue;
+            }
+            let shift = ((-exp2) / 2).clamp(0, 1024) as u32;
+            if shift < 2 {
+                continue;
+            }
+            let sign_pos = self.b[r0 + axis as usize] > T::zero();
+            boosts.push(Soc3Boost {
+                r0,
+                axis,
+                sign_pos,
+                shift,
+            });
+        }
+        if boosts.is_empty() {
+            return;
+        }
+
+        // Companion exact power-of-two normalization for homogeneous (`b[r] == 0`)
+        // `NonnegativeCone` rows so extreme high-spin linear inequalities match O(1)
+        // boosted `Q_3` rows without hitting Ruiz's `equilibrate_max_scaling` cap.
+        let mut lin_shifts: Vec<(usize, i64)> = Vec::new();
+        let mut row_lin_shift = vec![0i64; self.m];
+        for (cone, rng) in cones.iter().zip(&cones.rng_cones) {
+            if !matches!(cone, SupportedCone::NonnegativeCone(_)) {
+                continue;
+            }
+            for r in rng.clone() {
+                if self.b[r].is_zero() && row_max[r] > T::zero() {
+                    if let Some((_, exp2)) = row_max[r].frexp_f64() {
+                        if exp2 <= -8 || exp2 >= 8 {
+                            let sh = -exp2;
+                            lin_shifts.push((r, sh));
+                            row_lin_shift[r] = sh;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply `L` to `b` in place.
+        for boost in &boosts {
+            boost.apply_forward(&mut self.b);
+        }
+
+        // Map spatial rows of boosted cones to `(boost_idx, is_axis)` and rebuild `A`
+        // column-by-column in parallel while preserving strictly sorted row indices.
+        const NONE: usize = usize::MAX;
+        let mut row_to_boost = vec![NONE; self.m];
+        for (idx, boost) in boosts.iter().enumerate() {
+            row_to_boost[boost.r0 + 1] = idx;
+            row_to_boost[boost.r0 + 2] = idx;
+        }
+        let half = T::from_f64(0.5).unwrap();
+        let coeffs: Vec<(T, T, T)> = boosts
+            .iter()
+            .map(|boost| {
+                let p = boost.shift as i64;
+                let half_g = T::one().scale_pow2(2 * p - 1);
+                let c0 = if boost.sign_pos {
+                    -(half_g - half)
+                } else {
+                    half_g - half
+                };
+                let ck = half_g + half;
+                let cj = T::one().scale_pow2(p);
+                (c0, ck, cj)
+            })
+            .collect();
+
+        let (m, n) = self.A.size();
+        let (colptr, rowval, nzval) = (&self.A.colptr, &self.A.rowval, &self.A.nzval);
+        let build_col = |j: usize| -> (Vec<usize>, Vec<T>) {
+            let start = colptr[j];
+            let end = colptr[j + 1];
+            let mut r_out = Vec::with_capacity((end - start) * 3 / 2 + 4);
+            let mut v_out = Vec::with_capacity((end - start) * 3 / 2 + 4);
+            for p in start..end {
+                let row = rowval[p];
+                let val = nzval[p];
+                let bidx = row_to_boost[row];
+                if bidx == NONE {
+                    let sh = row_lin_shift[row];
+                    r_out.push(row);
+                    v_out.push(if sh != 0 { val.scale_pow2(sh) } else { val });
+                    continue;
+                }
+                let boost = &boosts[bidx];
+                let (c0, ck, cj) = coeffs[bidx];
+                if row == boost.r0 + boost.axis as usize {
+                    let v0 = c0 * val;
+                    let vk = ck * val;
+                    if boost.axis == 2 && r_out.last() == Some(&(boost.r0 + 1)) {
+                        // Keep strictly sorted order: `r0 < r0+1 < r0+2`.
+                        let prev_r = r_out.pop().unwrap();
+                        let prev_v = v_out.pop().unwrap();
+                        r_out.push(boost.r0);
+                        v_out.push(v0);
+                        r_out.push(prev_r);
+                        v_out.push(prev_v);
+                    } else {
+                        r_out.push(boost.r0);
+                        v_out.push(v0);
+                    }
+                    r_out.push(row);
+                    v_out.push(vk);
+                } else {
+                    r_out.push(row);
+                    v_out.push(cj * val);
+                }
+            }
+            (r_out, v_out)
+        };
+        let cols: Vec<(Vec<usize>, Vec<T>)> = match pool {
+            Some(p) if p.current_num_threads() > 1 && n >= 8 => {
+                use rayon::prelude::*;
+                p.install(|| (0..n).into_par_iter().map(build_col).collect())
+            }
+            _ => (0..n).map(build_col).collect(),
+        };
+        let total_nnz: usize = cols.iter().map(|(r, _)| r.len()).sum();
+        let mut new_colptr = Vec::with_capacity(n + 1);
+        let mut new_rowval = Vec::with_capacity(total_nnz);
+        let mut new_nzval = Vec::with_capacity(total_nnz);
+        new_colptr.push(0);
+        for (r_col, v_col) in cols {
+            new_rowval.extend_from_slice(&r_col);
+            new_nzval.extend_from_slice(&v_col);
+            new_colptr.push(new_rowval.len());
+        }
+        self.A = CscMatrix::new(m, n, new_colptr, new_rowval, new_nzval);
+        self.equilibration.soc3_boosts = boosts;
+        self.equilibration.lin_shifts = lin_shifts;
     }
 }
 

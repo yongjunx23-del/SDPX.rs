@@ -1409,6 +1409,93 @@ fn syrk_rows_upper_matches_exact_dots_serial_and_pooled() {
 }
 
 #[test]
+fn syrk_rows_upper_shared_parallel_matches_serial() {
+    // m = 700 (non-multiple of 64) at 512-bit gives outputs = 245_350 and
+    // >= 45 primes (> TILED_PROD_LIMIT = 8<<20), exercising `shared_parallel`.
+    let m = 700usize;
+    let k = 5usize;
+    let mut rng = Lcg(0x5eed_cafe_1234_5678);
+    let b = random::<8>(&mut rng, k * m, 24);
+    let mut serial = vec![F::<8>::zero(); m * m];
+    assert!(syrk_rows_upper(m, k, &b, &mut serial, None));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let mut par = vec![F::<8>::zero(); m * m];
+    assert!(syrk_rows_upper(m, k, &b, &mut par, Some(&pool)));
+    for j in 0..m {
+        for i in 0..=j {
+            assert_eq!(
+                par[i + j * m].exact_encode(),
+                serial[i + j * m].exact_encode(),
+                "mismatch at ({i}, {j})"
+            );
+        }
+    }
+}
+
+#[test]
+fn blocked_householder_qr_ill_conditioned_mpfr() {
+    use num_traits::{One, ToPrimitive};
+    fn check<const N: usize>(m: usize, n: usize, tol: f64) {
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15 ^ (N as u64));
+        let mut orig = random::<N>(&mut rng, m * n, 8);
+        // Scale columns over 50 orders of magnitude (testing extreme conditioning).
+        for j in 0..n {
+            let shift = -((j as i64 * 160) / (n.max(1) as i64));
+            for i in 0..m {
+                orig[i + j * m] = orig[i + j * m].scale_pow2(shift);
+            }
+        }
+        let mut q = orig.clone();
+        let mut r = vec![F::<N>::zero(); n * n];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        assert!(blocked_householder_qr(m, n, &mut q, &mut r, Some(&pool)));
+
+        // Positive diagonal and strict upper triangularity of R.
+        for j in 0..n {
+            assert!(r[j + j * n] > F::<N>::zero(), "R[{j},{j}] must be positive");
+            for i in j + 1..n {
+                assert!(r[i + j * n].is_zero(), "R[{i},{j}] must be zero");
+            }
+        }
+        // Check orthogonality ||Q^T Q - I||_inf.
+        let mut max_orth = 0.0f64;
+        for j in 0..n {
+            let qj = &q[j * m..(j + 1) * m];
+            for i in 0..=j {
+                let qi = &q[i * m..(i + 1) * m];
+                let d = F::<N>::dot_slices(qi, qj)
+                    - if i == j { F::<N>::one() } else { F::<N>::zero() };
+                max_orth = max_orth.max(d.abs().to_f64().unwrap());
+            }
+        }
+        assert!(max_orth < tol, "N={N} max_orth={max_orth:.3e} >= {tol:.3e}");
+
+        // Check reconstruction ||Q R - M||_inf / ||M||_inf.
+        let mut qr_prod = vec![F::<N>::zero(); m * n];
+        assert!(gemm(b'N', b'N', m, n, n, &q, m, &r, n, false, Some(&pool), &mut qr_prod, None));
+        let mut max_rec = 0.0f64;
+        let mut max_m = 0.0f64;
+        for idx in 0..m * n {
+            max_rec = max_rec.max((qr_prod[idx] - orig[idx]).abs().to_f64().unwrap());
+            max_m = max_m.max(orig[idx].abs().to_f64().unwrap());
+        }
+        assert!(
+            max_rec / max_m.max(1.0) < tol,
+            "N={N} rel_rec={:.3e} >= {tol:.3e}",
+            max_rec / max_m.max(1.0)
+        );
+    }
+    check::<4>(180, 95, 1e-65);
+    check::<8>(150, 80, 1e-140);
+}
+
+#[test]
 fn svec_quadratic_zeroes_dirty_scratch_for_small_h() {
     // Regression: reused TLS scratch must zero strictly lower entries of `m`
     // before `upper_tri_gemm` (which runs a full GEMM for h <= 32).

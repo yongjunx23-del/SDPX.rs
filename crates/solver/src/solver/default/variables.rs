@@ -73,15 +73,31 @@ where
         iter: u32,
     ) -> std::io::Result<()> {
         let eq = &data.equilibration;
-        checkpoint::write(
-            path,
-            data.checkpoint_identity(),
-            iter,
-            data.presolver.is_some(),
-            &data.cones,
-            [self.τ, self.κ, eq.c],
-            [&self.x, &self.s, &self.z, &eq.d, &eq.e],
-        )
+        if !eq.has_row_automorphisms() {
+            checkpoint::write(
+                path,
+                data.checkpoint_identity(),
+                iter,
+                data.presolver.is_some(),
+                &data.cones,
+                [self.τ, self.κ, eq.c],
+                [&self.x, &self.s, &self.z, &eq.d, &eq.e],
+            )
+        } else {
+            let mut s_unb = self.s.clone();
+            let mut z_unb = self.z.clone();
+            eq.apply_row_unboost(&mut s_unb);
+            eq.apply_row_boost(&mut z_unb);
+            checkpoint::write(
+                path,
+                data.checkpoint_identity(),
+                iter,
+                data.presolver.is_some(),
+                &data.cones,
+                [self.τ, self.κ, eq.c],
+                [&self.x, &s_unb, &z_unb, &eq.d, &eq.e],
+            )
+        }
     }
 
     /// Capture an in-memory checkpoint snapshot of this internal iterate.
@@ -127,6 +143,8 @@ where
             z: self.z.clone(),
             d: eq.d.clone(),
             e: eq.e.clone(),
+            soc3_boosts: eq.soc3_boosts.clone(),
+            lin_shifts: eq.lin_shifts.clone(),
         })
     }
 
@@ -238,10 +256,112 @@ where
             && ck.c == eq.c
             && ck.d == eq.d
             && ck.e == eq.e;
+        let remap_automorphisms = |s_vec: &mut [T], z_vec: &mut [T], limit: usize| {
+            // Remap Q_3 light-cone boosts from ck.soc3_boosts -> eq.soc3_boosts on 0..limit.
+            // Fast path: identical boosts on prefix -> exact no-op (zero cancellation).
+            let src_soc: Vec<_> = ck
+                .soc3_boosts
+                .iter()
+                .copied()
+                .filter(|b| b.r0 + 3 <= limit)
+                .collect();
+            let dst_soc: Vec<_> = eq
+                .soc3_boosts
+                .iter()
+                .copied()
+                .filter(|b| b.r0 + 3 <= limit)
+                .collect();
+            if src_soc != dst_soc {
+                let mut i = 0;
+                let mut j = 0;
+                while i < src_soc.len() || j < dst_soc.len() {
+                    match (src_soc.get(i), dst_soc.get(j)) {
+                        (Some(&sb), Some(&db)) if sb.r0 == db.r0 => {
+                            if sb.axis == db.axis && sb.sign_pos == db.sign_pos {
+                                let delta = db.shift as i64 - sb.shift as i64;
+                                db.apply_delta(s_vec, delta);
+                                db.apply_delta(z_vec, -delta);
+                            } else {
+                                sb.apply_inverse(s_vec);
+                                db.apply_forward(s_vec);
+                                sb.apply_forward(z_vec);
+                                db.apply_inverse(z_vec);
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                        (Some(&sb), Some(&db)) if sb.r0 < db.r0 => {
+                            sb.apply_inverse(s_vec);
+                            sb.apply_forward(z_vec);
+                            i += 1;
+                        }
+                        (Some(&sb), None) => {
+                            sb.apply_inverse(s_vec);
+                            sb.apply_forward(z_vec);
+                            i += 1;
+                        }
+                        (_, Some(&db)) => {
+                            db.apply_forward(s_vec);
+                            db.apply_inverse(z_vec);
+                            j += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+            }
+            // Remap homogeneous R_+ power-of-two row shifts from ck.lin_shifts -> eq.lin_shifts.
+            let src_lin: Vec<_> = ck
+                .lin_shifts
+                .iter()
+                .copied()
+                .filter(|&(r, _)| r < limit)
+                .collect();
+            let dst_lin: Vec<_> = eq
+                .lin_shifts
+                .iter()
+                .copied()
+                .filter(|&(r, _)| r < limit)
+                .collect();
+            if src_lin != dst_lin {
+                let mut i = 0;
+                let mut j = 0;
+                while i < src_lin.len() || j < dst_lin.len() {
+                    match (src_lin.get(i), dst_lin.get(j)) {
+                        (Some(&(sr, ss)), Some(&(dr, ds))) if sr == dr => {
+                            let delta = (ds - ss) as i64;
+                            if delta != 0 {
+                                s_vec[dr] = s_vec[dr].scale_pow2(delta);
+                                z_vec[dr] = z_vec[dr].scale_pow2(-delta);
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                        (Some(&(sr, ss)), Some(&(dr, _))) if sr < dr => {
+                            s_vec[sr] = s_vec[sr].scale_pow2(-(ss as i64));
+                            z_vec[sr] = z_vec[sr].scale_pow2(ss as i64);
+                            i += 1;
+                        }
+                        (Some(&(sr, ss)), None) => {
+                            s_vec[sr] = s_vec[sr].scale_pow2(-(ss as i64));
+                            z_vec[sr] = z_vec[sr].scale_pow2(ss as i64);
+                            i += 1;
+                        }
+                        (_, Some(&(dr, ds))) => {
+                            s_vec[dr] = s_vec[dr].scale_pow2(ds as i64);
+                            z_vec[dr] = z_vec[dr].scale_pow2(-(ds as i64));
+                            j += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+            }
+        };
+
         if exact {
             self.x.copy_from_slice(&ck.x);
             self.s.copy_from_slice(&ck.s);
             self.z.copy_from_slice(&ck.z);
+            remap_automorphisms(&mut self.s, &mut self.z, m);
             self.τ = ck.tau;
             self.κ = ck.kappa;
             self.fixed_tau = false;
@@ -249,7 +369,7 @@ where
         }
 
         // Map old variables through original coordinates into the new scaling:
-        // x̂ = d∘x, ŝ = s/e, ẑ = e∘z/c, κ̂ = κ/c. Validate finiteness before mutating `self`.
+        // x̂ = d∘x, ŝ = L_dst L_src^{-1}(s/e_src * e_dst), ẑ = L_dst^{-1} L_src(e_src∘z/c_src * c_dst/e_dst), κ̂ = κ/c.
         let mut x_mapped = vec![T::zero(); n];
         let mut s_mapped = vec![T::zero(); m];
         let mut z_mapped = vec![T::zero(); m];
@@ -260,6 +380,7 @@ where
             s_mapped[i] = (ck.s[i] / ck.e[i]) * eq.e[i];
             z_mapped[i] = ((ck.e[i] * ck.z[i]) / ck.c) * (eq.c * eq.einv[i]);
         }
+        remap_automorphisms(&mut s_mapped, &mut z_mapped, m_old);
         let tau_mapped = ck.tau;
         let kappa_mapped = (ck.kappa / ck.c) * eq.c;
         if !(tau_mapped.is_finite()
@@ -954,14 +1075,19 @@ where
             }
         };
 
-        // also undo the equilibration
-        let d = &data.equilibration.d;
-        let (e, einv) = (&data.equilibration.e, &data.equilibration.einv);
-        let cinv = T::recip(data.equilibration.c);
+        // also undo the equilibration (and any exact `Q_3` Lorentz boosts)
+        let eq = &data.equilibration;
+        let d = &eq.d;
+        let (e, einv) = (&eq.e, &eq.einv);
+        let cinv = T::recip(eq.c);
 
         self.x.hadamard(d).scale(scaleinv);
         self.z.hadamard(e).scale(scaleinv * cinv);
         self.s.hadamard(einv).scale(scaleinv);
+        if eq.has_row_automorphisms() {
+            eq.apply_row_boost(&mut self.z);
+            eq.apply_row_unboost(&mut self.s);
+        }
 
         self.τ *= scaleinv;
         self.κ *= scaleinv;

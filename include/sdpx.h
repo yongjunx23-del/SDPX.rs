@@ -96,6 +96,12 @@ int32_t sdpx_prepare_file(const char *path, const sdpx_settings *settings, sdpx_
 /* Query canonical binary wire tag and per-scalar byte width for precision_bits
  * (e.g., 53 -> 8 bytes, 128 -> 28 bytes, 256 -> 44 bytes). */
 int32_t sdpx_wire_info(uint32_t precision_bits, uint64_t *wire_tag, uint32_t *wire_size);
+/* RNS-BLAS-accelerated thin Blocked Householder QR (M = Q R) for column-major
+ * m x n (m >= n) MPFR matrices encoded in canonical LE binary wire format.
+ * Overwrites a_col_major_inout (m*n scalars) with orthonormal Q and writes
+ * upper-triangular R (n*n scalars, R_{ii} > 0) to r_col_major_out.
+ * Supports precision_bits in {128, 256, 512, 768, 1024}; max_threads=0 uses all CPUs. */
+int32_t sdpx_qr_factor_wire(uint32_t precision_bits, uint32_t max_threads, uint64_t m, uint64_t n, uint8_t *a_col_major_inout, uint8_t *r_col_major_out);
 /* Configure periodic (+ completion) checkpoint writing; path==NULL disables. */
 int32_t sdpx_set_checkpoint(sdpx_handle *handle, const char *path, uint32_t every);
 /* Configure and validate file-based restart (exact continuation, nearby hot
