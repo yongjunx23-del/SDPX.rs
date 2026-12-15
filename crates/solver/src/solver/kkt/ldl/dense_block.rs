@@ -36,6 +36,14 @@ pub(super) struct DenseBlockSolver {
     gpu_db: Option<sdpx_cuda::GpuDenseBlock>,
     #[cfg(feature = "cuda")]
     gpu_db_valid: bool,
+    #[cfg(feature = "cuda")]
+    gpu_h_preloaded: bool,
+    #[cfg(feature = "cuda")]
+    gpu_base_diag: Vec<f64>,
+    #[cfg(feature = "cuda")]
+    gpu_res_synced: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "cuda")]
+    gpu_kkt_synced: std::sync::atomic::AtomicBool,
 }
 
 impl DenseBlockSolver {
@@ -110,6 +118,14 @@ impl DenseBlockSolver {
             gpu_db: None,
             #[cfg(feature = "cuda")]
             gpu_db_valid: false,
+            #[cfg(feature = "cuda")]
+            gpu_h_preloaded: false,
+            #[cfg(feature = "cuda")]
+            gpu_base_diag: Vec::new(),
+            #[cfg(feature = "cuda")]
+            gpu_res_synced: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "cuda")]
+            gpu_kkt_synced: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -154,23 +170,67 @@ impl DenseBlockSolver {
             }
             true
         };
-        let filled = blocked.install(|| {
-            self.h.par_chunks_mut(n).enumerate().all(primal)
-                && (m == 0
-                    || self
-                        .y
+        let rule = self.pivot_rule();
+        #[cfg(feature = "cuda")]
+        if self.gpu_h_preloaded {
+            self.gpu_db_valid = false;
+            self.gpu_res_synced
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            // Fill only border Y & S on CPU (H is already assembled in GPU VRAM!).
+            let border_ok = m == 0
+                || blocked.install(|| {
+                    self.y
                         .par_chunks_mut(n)
                         .zip(self.s.par_chunks_mut(m))
                         .enumerate()
-                        .all(border))
-        });
-        if !filled {
-            return false;
-        }
-        let rule = self.pivot_rule();
-        #[cfg(feature = "cuda")]
-        {
+                        .all(border)
+                });
+            if !border_ok {
+                return false;
+            }
+            let mut diag_shift = Vec::with_capacity(n);
+            for j in 0..n {
+                let d_cur = k.nzval[k.colptr[j + 1] - 1];
+                let d_base = self.gpu_base_diag[j];
+                let sh = d_cur - d_base;
+                if !sh.is_finite() {
+                    return false;
+                }
+                diag_shift.push(sh);
+            }
+            if let Some(db) = self.gpu_db.as_mut() {
+                if db.factor_preloaded(&diag_shift, &self.y, &self.s, rule) {
+                    self.gpu_db_valid = true;
+                    return true;
+                }
+                // Rare indefinite pivot on preloaded GPU path: download pristine unshifted H upper,
+                // add diag_shift on diagonal, and continue through standard CPU factor_block.
+                if !db.download_h_upper(&mut self.h) {
+                    return false;
+                }
+                for j in 0..n {
+                    self.h[j * n + j] += diag_shift[j];
+                }
+            } else {
+                return false;
+            }
+        } else {
+            let filled = blocked.install(|| {
+                self.h.par_chunks_mut(n).enumerate().all(primal)
+                    && (m == 0
+                        || self
+                            .y
+                            .par_chunks_mut(n)
+                            .zip(self.s.par_chunks_mut(m))
+                            .enumerate()
+                            .all(border))
+            });
+            if !filled {
+                return false;
+            }
             self.gpu_db_valid = false;
+            self.gpu_res_synced
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             if n >= 1024 && sdpx_cuda::available() {
                 if self.gpu_db.is_none() {
                     self.gpu_db = sdpx_cuda::GpuDenseBlock::new(n, m);
@@ -183,6 +243,22 @@ impl DenseBlockSolver {
                         return true;
                     }
                 }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let filled = blocked.install(|| {
+                self.h.par_chunks_mut(n).enumerate().all(primal)
+                    && (m == 0
+                        || self
+                            .y
+                            .par_chunks_mut(n)
+                            .zip(self.s.par_chunks_mut(m))
+                            .enumerate()
+                            .all(border))
+            });
+            if !filled {
+                return false;
             }
         }
         if !factor_block(&mut self.h, n, blocked, &mut self.tiles, rule)
@@ -322,6 +398,31 @@ impl DenseBlockSolver {
         solver.set_pool(self.pool.clone());
         // Fallback can be dormant across many dense updates. Synchronize all
         // current values, including the caller's temporary static shift.
+        #[cfg(feature = "cuda")]
+        if self.gpu_h_preloaded {
+            if let Some(db) = self.gpu_db.as_ref() {
+                let n = self.n;
+                let mut h_full = vec![0.0f64; n * n];
+                if db.download_h_upper(&mut h_full) {
+                    let mut full_nz = k.nzval.clone();
+                    for j in 0..n {
+                        let span = k.colptr[j]..k.colptr[j + 1];
+                        let diag_pos = k.colptr[j + 1] - 1;
+                        let d_shift = k.nzval[diag_pos] - self.gpu_base_diag[j];
+                        if self.packed_leading {
+                            full_nz[span].copy_from_slice(&h_full[j * n..j * n + j + 1]);
+                        } else {
+                            for p in span {
+                                full_nz[p] = h_full[j * n + k.rowval[p]];
+                            }
+                        }
+                        full_nz[diag_pos] += d_shift;
+                    }
+                    solver.update_prefix(&full_nz);
+                    return solver.refactor(k);
+                }
+            }
+        }
         solver.update_prefix(&k.nzval);
         solver.refactor(k)
     }
@@ -1439,10 +1540,54 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
         rhs: Option<&[f64]>,
         point: &[f64],
     ) -> Option<f64> {
+        let n = self.n;
+        #[cfg(feature = "cuda")]
+        if self.use_dense && self.gpu_db_valid {
+            if let Some(db) = self.gpu_db.as_ref() {
+                if let Some(rhs) = rhs {
+                    out.copy_from_slice(rhs);
+                }
+                if !self
+                    .gpu_res_synced
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    if !self.gpu_h_preloaded {
+                        let mut k_diag = Vec::with_capacity(n);
+                        for j in 0..n {
+                            k_diag.push(k.nzval[k.colptr[j + 1] - 1]);
+                        }
+                        let _ = db.set_diag(&k_diag);
+                    }
+                    if self.m > 0 {
+                        let mut c_diag = vec![0.0f64; self.m];
+                        let mut has_nonzero_c = false;
+                        for j in 0..self.m {
+                            for p in k.colptr[n + j]..k.colptr[n + j + 1] {
+                                let r = k.rowval[p];
+                                if r >= n {
+                                    let v = k.nzval[p];
+                                    if v != 0.0 {
+                                        has_nonzero_c = true;
+                                    }
+                                    if r == n + j {
+                                        c_diag[j] = -v;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = db.set_c_diag(&c_diag, has_nonzero_c);
+                    }
+                    self.gpu_res_synced
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                if db.residual_full(point, out, rhs.is_some()) {
+                    return Some(out.norm_inf());
+                }
+            }
+        }
         if !self.packed_leading || k.colptr[self.n] > i32::MAX as usize {
             return None;
         }
-        let n = self.n;
         let beta = if let Some(rhs) = rhs {
             out.copy_from_slice(rhs);
             1.
@@ -1450,29 +1595,6 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             out[n..].fill(0.0);
             0.
         };
-        #[cfg(feature = "cuda")]
-        if self.use_dense && self.gpu_db_valid {
-            if let Some(db) = self.gpu_db.as_ref() {
-                let mut k_diag = Vec::with_capacity(n);
-                for j in 0..n {
-                    // Packed leading triangle: diagonal of column j is the last stored entry.
-                    k_diag.push(k.nzval[k.colptr[j + 1] - 1]);
-                }
-                if db.residual_h(&k_diag, &point[..n], &mut out[..n], rhs.is_some()) {
-                    for col in n..k.n {
-                        for p in k.colptr[col]..k.colptr[col + 1] {
-                            let row = k.rowval[p];
-                            let value = -k.nzval[p];
-                            out[row] = crate::algebra::fast_fma(value, point[col], out[row]);
-                            if row != col {
-                                out[col] = crate::algebra::fast_fma(value, point[row], out[col]);
-                            }
-                        }
-                    }
-                    return Some(out.norm_inf());
-                }
-            }
-        }
         let tile = tile_size(n);
         if let Some(pool) = self
             .pool
@@ -1612,9 +1734,69 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             {
                 self.gpu_db = None;
                 self.gpu_db_valid = false;
+                self.gpu_h_preloaded = false;
             }
         }
-        self.use_dense || self.factor_fallback(k)
+        let ok = self.use_dense || self.factor_fallback(k);
+        #[cfg(feature = "cuda")]
+        if !self.use_dense {
+            self.gpu_h_preloaded = false;
+        }
+        ok
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gpu_db_prepare_schur(&mut self, n: usize) -> Option<&mut sdpx_cuda::GpuDenseBlock> {
+        if n != self.n
+            || n < 1024
+            || (self.large && self.fallback.is_some())
+            || !sdpx_cuda::available()
+        {
+            self.gpu_h_preloaded = false;
+            return None;
+        }
+        if self.gpu_db.is_none() {
+            self.gpu_db = sdpx_cuda::GpuDenseBlock::new(self.n, self.m);
+        }
+        self.gpu_h_preloaded = false;
+        self.gpu_db.as_mut()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gpu_db_mark_preloaded(&mut self, base_diag: Vec<f64>) {
+        self.gpu_base_diag = base_diag;
+        self.gpu_h_preloaded = true;
+        self.gpu_kkt_synced
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ensure_kkt_synced(&self, kkt: &mut CscMatrix<f64>) {
+        if !self.gpu_h_preloaded
+            || self
+                .gpu_kkt_synced
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if let Some(db) = self.gpu_db.as_ref() {
+            let n = self.n;
+            let mut h_full = vec![0.0f64; n * n];
+            if db.download_h_upper(&mut h_full) {
+                for j in 0..n {
+                    let span = kkt.colptr[j]..kkt.colptr[j + 1];
+                    if self.packed_leading {
+                        kkt.nzval[span].copy_from_slice(&h_full[j * n..j * n + j + 1]);
+                    } else {
+                        for p in span {
+                            kkt.nzval[p] = h_full[j * n + kkt.rowval[p]];
+                        }
+                    }
+                }
+                self.gpu_kkt_synced
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
     fn solve(&mut self, k: &CscMatrix<f64>, x: &mut [f64], b: &mut [f64]) {
         if !self.use_dense {

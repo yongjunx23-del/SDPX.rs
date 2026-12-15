@@ -14,6 +14,8 @@ typedef struct SdpxCudaResidueCache SdpxCudaResidueCache;
 typedef struct SdpxCudaDenseLdl SdpxCudaDenseLdl;
 typedef struct SdpxCudaDenseBlock SdpxCudaDenseBlock;
 typedef struct SdpxCudaPsdSchur SdpxCudaPsdSchur;
+typedef struct SdpxCudaSocPanel SdpxCudaSocPanel;
+typedef struct SdpxCudaMpfrMat SdpxCudaMpfrMat;
 
 // Matches #[repr(C)] MpFloat<N> in crates/arithmetic/src/lib.rs:
 //   limbs: [u64; N]  (offset 0, size 8*N)
@@ -265,8 +267,64 @@ int32_t sdpx_cuda_db_residual_h(
     double* out_u,
     int32_t has_rhs
 );
+// Optimization A+B: Direct GPU Global Schur Accumulation + GPU Sparse Border Residual
+int32_t sdpx_cuda_db_zero_h(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db
+);
+int32_t sdpx_cuda_db_upload_packed_h(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* h_packed_upper
+);
+int32_t sdpx_cuda_db_upload_csc_h(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const int32_t* col_ptr,
+    const int32_t* row_val,
+    const double* nz_val
+);
+int32_t sdpx_cuda_db_factor_preloaded(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* diag_shift,
+    const double* y_col_major,
+    const double* s_upper_col_major,
+    int32_t has_reg,
+    double reg_eps,
+    double reg_delta
+);
+int32_t sdpx_cuda_db_download_h_upper(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    double* h_upper_col_major
+);
+int32_t sdpx_cuda_db_get_diag(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    double* diag_out
+);
+int32_t sdpx_cuda_db_set_c_diag(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* c_diag,
+    int32_t has_nonzero_c
+);
+int32_t sdpx_cuda_db_set_diag(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* k_diag
+);
+int32_t sdpx_cuda_db_residual_full(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* point,
+    double* out,
+    int32_t has_rhs
+);
 
-// Phase 2B: Persistent GPU PSD Schur Assembly (Ginv * A_c * Ginv + svec dot_scatter in VRAM)
+// Phase 2B + Optimization A: Persistent GPU PSD Schur Assembly
+// (`global_col` maps local column 0..n_cols to global Schur column index for direct VRAM accumulation).
 SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
     SdpxCudaCtx* ctx,
     int32_t n,
@@ -279,7 +337,8 @@ SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
     const int32_t* col_ptr,
     const int32_t* col_pos,
     const double* col_val,
-    const int32_t* col_map
+    const int32_t* col_map,
+    const int32_t* global_col
 );
 void sdpx_cuda_psd_schur_destroy(SdpxCudaPsdSchur* ps);
 int32_t sdpx_cuda_psd_schur_eval(
@@ -287,6 +346,13 @@ int32_t sdpx_cuda_psd_schur_eval(
     SdpxCudaPsdSchur* ps,
     const double* ginv_col_major,
     double* packed_out
+);
+int32_t sdpx_cuda_psd_schur_eval_add_db(
+    SdpxCudaCtx* ctx,
+    SdpxCudaPsdSchur* ps,
+    const double* ginv_col_major,
+    SdpxCudaDenseBlock* db,
+    double scale
 );
 
 // Phase 3: Batched Shared-Memory One-Sided Jacobi SVD for f64 PSD cones (dim <= 48).
@@ -303,6 +369,96 @@ int32_t sdpx_cuda_batched_svd_f64(
     double* vt_concat,
     double* s_concat,
     int32_t* ok_out
+);
+
+// Optimization C: Persistent Device-Resident GPU SocPanel + Exponent-Bucketed MPFR SYRK
+SdpxCudaSocPanel* sdpx_cuda_soc_panel_create(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t k,
+    int32_t d,
+    int32_t n_blocks,
+    const int32_t* row_off,
+    const int32_t* blk_dim,
+    const int32_t* mat_off,
+    int32_t total_mat_elems,
+    const void* a_rows_host
+);
+void sdpx_cuda_soc_panel_destroy(SdpxCudaSocPanel* sp);
+int32_t sdpx_cuda_soc_panel_eval_gram(
+    SdpxCudaCtx* ctx,
+    SdpxCudaSocPanel* sp,
+    const void* m_blocks_host,
+    void* gram_upper_col_major
+);
+
+// Optimizations D, E, F: Device-Resident MPFR Matrix for Blocked QR, LDL^T, Cholesky & Lower Inverse
+SdpxCudaMpfrMat* sdpx_cuda_mpfr_mat_create(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t rows,
+    int32_t cols
+);
+void sdpx_cuda_mpfr_mat_destroy(SdpxCudaMpfrMat* mat);
+int32_t sdpx_cuda_mpfr_mat_upload_rect(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t r0,
+    int32_t c0,
+    int32_t mr,
+    int32_t nc,
+    const void* host_src,
+    int32_t ld_src
+);
+int32_t sdpx_cuda_mpfr_mat_download_rect(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t r0,
+    int32_t c0,
+    int32_t mr,
+    int32_t nc,
+    void* host_dst,
+    int32_t ld_dst
+);
+int32_t sdpx_cuda_mpfr_mat_set_identity(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat
+);
+// QR trailing update in VRAM: mat[r0..r0+rem_r, c0..c0+rem_c] -= V * (op(T) * (V^T * mat[...]))
+int32_t sdpx_cuda_mpfr_mat_qr_update(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t r0,
+    int32_t c0,
+    int32_t rem_r,
+    int32_t rem_c,
+    int32_t nb,
+    const void* v_host,
+    const void* t_host,
+    int32_t trans_t
+);
+// LDL^T / Cholesky Schur update in VRAM: mat[pe..pe+rem, pe..pe+rem] -= W21 * L21^T (lower triangle only!)
+int32_t sdpx_cuda_mpfr_mat_schur_sub_lower(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t pe,
+    int32_t rem,
+    int32_t b,
+    const void* w21_host,
+    int32_t ldw,
+    const void* l21_host,
+    int32_t ldl
+);
+// Lower-triangular inverse step in VRAM:
+//   T = d_L[k1..k2, k0..k1] * d_X[k0..k1, k0..k1]
+//   d_X[k1..k2, k0..k1] = -d_X[k1..k2, k1..k2] * T
+int32_t sdpx_cuda_mpfr_lower_inv_step(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat_l,
+    SdpxCudaMpfrMat* mat_x,
+    int32_t k0,
+    int32_t n1,
+    int32_t n2
 );
 
 // Low-level device memory helpers for standalone benchmarks/tests

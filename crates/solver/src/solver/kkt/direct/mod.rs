@@ -69,4 +69,20 @@ pub trait DirectLDLSolver<T: FloatT>: HasLinearSolverInfo {
     /// Share the factorization over the ranks of `world` where the backend
     /// supports it; every rank must make the same call.
     fn set_world(&mut self, _world: crate::MpiContext) {}
+
+    /// Prepare persistent GPU DenseBlock handle for direct VRAM Schur accumulation (`f64` only).
+    #[cfg(feature = "cuda")]
+    fn gpu_db_prepare_schur(&mut self, _n: usize) -> Option<&mut sdpx_cuda::GpuDenseBlock> {
+        None
+    }
+
+    /// Mark that GPU DenseBlock `d_L` holds the assembled unshifted upper Schur matrix with
+    /// diagonal `base_diag`.
+    #[cfg(feature = "cuda")]
+    fn gpu_db_mark_preloaded(&mut self, _base_diag: Vec<f64>) {}
+
+    /// Ensure `kkt.nzval` reflects the full unshifted leading block if it was assembled
+    /// directly in GPU VRAM (called lazily only by GMRES rounding-floor fallback).
+    #[cfg(feature = "cuda")]
+    fn ensure_kkt_synced(&self, _kkt: &mut CscMatrix<T>) {}
 }

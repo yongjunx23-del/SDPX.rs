@@ -999,6 +999,53 @@ where
             .set_world(crate::MpiContext::from_world(world));
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gpu_db_prepare_schur(
+        &mut self,
+        n: usize,
+    ) -> Option<&mut sdpx_cuda::GpuDenseBlock> {
+        self.ldlsolver.gpu_db_prepare_schur(n)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gpu_db_init_schur_from_kkt(
+        &mut self,
+        n: usize,
+        schur_nnz: usize,
+        is_zero_base: bool,
+    ) -> Option<&mut sdpx_cuda::GpuDenseBlock> {
+        if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+            return None;
+        }
+        let db = self.ldlsolver.gpu_db_prepare_schur(n)?;
+        let ok = if is_zero_base {
+            db.zero_h()
+        } else if schur_nnz == triangular_number(n) {
+            // SAFETY: T == f64 and `self.KKT` is disjoint from `self.ldlsolver`.
+            let base_slice = unsafe {
+                std::slice::from_raw_parts(self.KKT.nzval.as_ptr().cast::<f64>(), schur_nnz)
+            };
+            db.upload_packed_h(base_slice)
+        } else {
+            let col_ptr: Vec<i32> = self.KKT.colptr[..=n].iter().map(|&p| p as i32).collect();
+            let row_val: Vec<i32> = self.KKT.rowval[..schur_nnz]
+                .iter()
+                .map(|&r| r as i32)
+                .collect();
+            // SAFETY: T == f64 and `self.KKT` is disjoint from `self.ldlsolver`.
+            let nz_val = unsafe {
+                std::slice::from_raw_parts(self.KKT.nzval.as_ptr().cast::<f64>(), schur_nnz)
+            };
+            db.upload_csc_h(&col_ptr, &row_val, nz_val)
+        };
+        ok.then_some(db)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gpu_db_mark_preloaded(&mut self, base_diag: Vec<f64>) {
+        self.ldlsolver.gpu_db_mark_preloaded(base_diag);
+    }
+
     pub(crate) fn set_residual_pool(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
         let words = T::precision_bits().div_ceil(64) as u128;
         let work = self.KKT.nzval.len() as u128 * words * words;

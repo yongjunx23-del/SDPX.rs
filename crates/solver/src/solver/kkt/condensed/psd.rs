@@ -2178,75 +2178,166 @@ impl<T: FloatT> PsdBlock<T> {
     }
 
     #[cfg(feature = "cuda")]
+    pub(super) fn is_gpu_direct_eligible(&mut self, values: &[T]) -> bool {
+        if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>()
+            || self.sampled.is_some()
+            || self.gpu_schur_failed
+        {
+            return false;
+        }
+        self.prepare_coefficients(values);
+        let n = self.Ginv.nrows();
+        let n_cols = self.columns.len();
+        let total_width = self.dense_indices.len();
+        n >= 16
+            && n <= 1024
+            && total_width >= 32
+            && n_cols <= 65_535
+            && (n as u64) * (n as u64) * (total_width as u64) >= 65_536
+            && (n_cols as u64) * (total_width as u64) >= 4_096
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ensure_gpu_schur(&mut self, values: &[T]) -> bool {
+        if self.gpu_schur.is_some() {
+            return true;
+        }
+        let n = self.Ginv.nrows();
+        let n_cols = self.columns.len();
+        let total_width = self.dense_indices.len();
+        let mut ap_ptr = Vec::with_capacity(total_width + 1);
+        let mut ap_q = Vec::new();
+        let mut ap_p = Vec::new();
+        let mut ap_val = Vec::new();
+        ap_ptr.push(0i32);
+        for &ci in &self.dense_indices {
+            let col = &self.columns[ci];
+            for &(q, p, eidx) in &self.axpy_plans[ci] {
+                let e = &col.entries[eidx as usize];
+                // SAFETY: caller verified `!T::IS_MPFR` (T == f64).
+                let raw = unsafe { *(values.as_ptr().add(e.position).cast::<f64>()) };
+                let v = if e.i == e.j {
+                    raw
+                } else {
+                    raw * std::f64::consts::FRAC_1_SQRT_2
+                };
+                ap_q.push(q as u16);
+                ap_p.push(p as u16);
+                ap_val.push(v);
+            }
+            ap_ptr.push(ap_val.len() as i32);
+        }
+
+        let mut col_ptr = Vec::with_capacity(n_cols + 1);
+        let mut col_pos = Vec::new();
+        let mut col_val = Vec::new();
+        let mut col_map = Vec::with_capacity(n_cols);
+        let mut global_col = Vec::with_capacity(n_cols);
+        col_ptr.push(0i32);
+        for (b, col) in self.columns.iter().enumerate() {
+            for e in &col.entries {
+                col_pos.push((triangular_number(e.j) + e.i) as i32);
+                let raw = unsafe { *(values.as_ptr().add(e.position).cast::<f64>()) };
+                col_val.push(raw);
+            }
+            col_ptr.push(col_val.len() as i32);
+            col_map.push(if col.sparse {
+                -1i32
+            } else {
+                self.dense_column_map[b] as i32
+            });
+            global_col.push(col.index as i32);
+        }
+
+        let Some(gpu) = sdpx_cuda::GpuPsdSchur::new(
+            n,
+            n_cols,
+            total_width,
+            &ap_ptr,
+            &ap_q,
+            &ap_p,
+            &ap_val,
+            &col_ptr,
+            &col_pos,
+            &col_val,
+            &col_map,
+            &global_col,
+        ) else {
+            self.gpu_schur_failed = true;
+            return false;
+        };
+        self.gpu_schur = Some(gpu);
+        true
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn eval_gpu_add_db(
+        &mut self,
+        values: &[T],
+        db: &mut sdpx_cuda::GpuDenseBlock,
+        scale: f64,
+    ) -> bool {
+        if !self.ensure_gpu_schur(values) {
+            return false;
+        }
+        let n = self.Ginv.nrows();
+        // SAFETY: caller verified T == f64.
+        let ginv_f64 = unsafe {
+            std::slice::from_raw_parts(self.Ginv.data().as_ptr().cast::<f64>(), n * n)
+        };
+        let gpu_timer = crate::receipt::start();
+        let ok = self
+            .gpu_schur
+            .as_mut()
+            .unwrap()
+            .eval_add_db(ginv_f64, db, scale);
+        crate::receipt::finish("schur.gpu_psd", gpu_timer);
+        if !ok {
+            self.gpu_schur_failed = true;
+        }
+        ok
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn add_sparse_only(
+        &self,
+        values: &[T],
+        schur: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        if !self.columns.iter().any(|c| c.sparse) {
+            return;
+        }
+        let target = PackedSchur::new(schur);
+        if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && self.columns.len() >= 128)
+        {
+            pool.install(|| {
+                self.columns.par_iter().enumerate().for_each(|(b, right)| {
+                    if right.sparse {
+                        self.sparse_column(values, b, right, |_, k, v| target.add(k, v));
+                    }
+                });
+            });
+        } else {
+            for (b, right) in self.columns.iter().enumerate() {
+                if right.sparse {
+                    self.sparse_column(values, b, right, |_, k, v| target.add(k, v));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
     fn try_gpu_psd_schur<F: FnMut(usize, usize, usize, T)>(
         &mut self,
         values: &[T],
         sink: &mut SchurSink<'_, F, T>,
     ) -> bool {
+        if !self.ensure_gpu_schur(values) {
+            return false;
+        }
         let n = self.Ginv.nrows();
         let n_cols = self.columns.len();
-        let total_width = self.dense_indices.len();
-        if self.gpu_schur.is_none() {
-            let mut ap_ptr = Vec::with_capacity(total_width + 1);
-            let mut ap_q = Vec::new();
-            let mut ap_p = Vec::new();
-            let mut ap_val = Vec::new();
-            ap_ptr.push(0i32);
-            for &ci in &self.dense_indices {
-                let col = &self.columns[ci];
-                for &(q, p, eidx) in &self.axpy_plans[ci] {
-                    let e = &col.entries[eidx as usize];
-                    // SAFETY: caller verified `!T::IS_MPFR` (T == f64).
-                    let raw = unsafe { *(values.as_ptr().add(e.position).cast::<f64>()) };
-                    let v = if e.i == e.j {
-                        raw
-                    } else {
-                        raw * std::f64::consts::FRAC_1_SQRT_2
-                    };
-                    ap_q.push(q as u16);
-                    ap_p.push(p as u16);
-                    ap_val.push(v);
-                }
-                ap_ptr.push(ap_val.len() as i32);
-            }
-
-            let mut col_ptr = Vec::with_capacity(n_cols + 1);
-            let mut col_pos = Vec::new();
-            let mut col_val = Vec::new();
-            let mut col_map = Vec::with_capacity(n_cols);
-            col_ptr.push(0i32);
-            for (b, col) in self.columns.iter().enumerate() {
-                for e in &col.entries {
-                    col_pos.push((triangular_number(e.j) + e.i) as i32);
-                    let raw = unsafe { *(values.as_ptr().add(e.position).cast::<f64>()) };
-                    col_val.push(raw);
-                }
-                col_ptr.push(col_val.len() as i32);
-                col_map.push(if col.sparse {
-                    -1i32
-                } else {
-                    self.dense_column_map[b] as i32
-                });
-            }
-
-            let Some(gpu) = sdpx_cuda::GpuPsdSchur::new(
-                n,
-                n_cols,
-                total_width,
-                &ap_ptr,
-                &ap_q,
-                &ap_p,
-                &ap_val,
-                &col_ptr,
-                &col_pos,
-                &col_val,
-                &col_map,
-            ) else {
-                return false;
-            };
-            self.gpu_schur = Some(gpu);
-        }
-
         let packed_len = n_cols * (n_cols + 1) / 2;
         if self.gpu_packed_buf.len() < packed_len {
             self.gpu_packed_buf.resize(packed_len, 0.0);

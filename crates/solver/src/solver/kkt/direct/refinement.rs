@@ -617,6 +617,10 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// maximum to `T` before multiplying by `4` (avoiding `f64::MAX / 4` overflow),
     /// falling back to exact `T`-precision accumulation when binary64 overflows.
     fn rounding_floor(&mut self, x: &[T]) -> T {
+        #[cfg(feature = "cuda")]
+        if self.abs_kkt.is_none() {
+            self.ldlsolver.ensure_kkt_synced(&mut self.KKT);
+        }
         let kkt = &self.KKT;
         let abs = self.abs_kkt.get_or_insert_with(|| {
             kkt.nzval

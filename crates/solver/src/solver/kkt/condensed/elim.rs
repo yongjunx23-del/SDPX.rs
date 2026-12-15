@@ -279,6 +279,14 @@ pub(super) struct SocPanel<T> {
     pub(super) block_row_offsets: Vec<usize>,
     pub(super) block_global_starts: Vec<usize>,
     pub(super) non_panel_rows: Vec<usize>,
+    #[cfg(feature = "cuda")]
+    pub(super) gpu_panel: Option<sdpx_cuda::GpuSocPanel>,
+    #[cfg(feature = "cuda")]
+    pub(super) gpu_panel_failed: bool,
+    #[cfg(feature = "cuda")]
+    pub(super) gpu_mat_off: Vec<i32>,
+    #[cfg(feature = "cuda")]
+    pub(super) gpu_m_buf: Vec<T>,
 }
 
 #[inline]
@@ -966,6 +974,14 @@ impl<T: FloatT> EliminatedRows<T> {
                 block_row_offsets,
                 block_global_starts,
                 non_panel_rows,
+                #[cfg(feature = "cuda")]
+                gpu_panel: None,
+                #[cfg(feature = "cuda")]
+                gpu_panel_failed: false,
+                #[cfg(feature = "cuda")]
+                gpu_mat_off: Vec::new(),
+                #[cfg(feature = "cuda")]
+                gpu_m_buf: Vec::new(),
             }
         });
         let need_gram = fixed.is_some() || soc_panel.is_some() || k > 0;
@@ -1214,6 +1230,200 @@ impl<T: FloatT> EliminatedRows<T> {
                 }
                 soc.filled = true;
             }
+            #[cfg(feature = "cuda")]
+            let gpu_soc_done = {
+                let k_soc = soc.k;
+                let n_limbs = T::precision_bits() / 64;
+                let eligible = T::IS_MPFR
+                    && !soc.sharded
+                    && !soc.gpu_panel_failed
+                    && n_limbs >= 2
+                    && n_limbs <= 16
+                    && std::mem::size_of::<T>() == n_limbs * 8 + 8
+                    && d >= 64
+                    && k_soc >= 512
+                    && d.saturating_mul(d).saturating_mul(k_soc)
+                        >= sdpx_cuda::min_mpfr_work(n_limbs) / 2
+                    && soc.blocks.iter().all(|b| b.dim <= 8)
+                    && sdpx_cuda::available();
+                if eligible {
+                    if soc.gpu_panel.is_none() {
+                        let row_off: Vec<i32> =
+                            soc.block_row_offsets.iter().map(|&r| r as i32).collect();
+                        let blk_dim: Vec<i32> =
+                            soc.blocks.iter().map(|b| b.dim as i32).collect();
+                        let mut mat_off = Vec::with_capacity(soc.blocks.len());
+                        let mut total_m = 0usize;
+                        for b in &soc.blocks {
+                            mat_off.push(total_m as i32);
+                            total_m += b.dim * b.dim;
+                        }
+                        // SAFETY: T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
+                        let created = unsafe {
+                            sdpx_cuda::GpuSocPanel::new_raw(
+                                n_limbs,
+                                k_soc,
+                                d,
+                                &row_off,
+                                &blk_dim,
+                                &mat_off,
+                                total_m,
+                                &soc.a_rows,
+                            )
+                        };
+                        if let Some(gp) = created {
+                            soc.gpu_mat_off = mat_off;
+                            soc.gpu_m_buf.resize(total_m, T::zero());
+                            soc.gpu_panel = Some(gp);
+                        } else {
+                            soc.gpu_panel_failed = true;
+                        }
+                    }
+                    if let Some(gp) = soc.gpu_panel.as_mut() {
+                        let gpu_timer = crate::receipt::start();
+                        let sqrt2 = T::SQRT_2();
+                        let two: T = (2.0).as_T();
+                        let fill_m = |bi: usize, m_out: &mut [T]| {
+                            let blk = &soc.blocks[bi];
+                            match blk.kind {
+                                PanelBlockKind::Soc3Rank2 => {
+                                    let Scaling::SocElim { w, eta, .. } =
+                                        &blocks[blk.block].scaling
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let inv = eta.recip();
+                                    let u2 = -w[2];
+                                    let c = blk.one_minus_rho2;
+                                    let (l00, l01, l11) = if c == T::zero() {
+                                        let u1 = if blk.rho < T::zero() {
+                                            if w[1] < T::zero() {
+                                                -((T::one() + w[2] * w[2]) / (w[0] - w[1]))
+                                            } else {
+                                                -(w[0] + w[1])
+                                            }
+                                        } else if w[1] > T::zero() {
+                                            (T::one() + w[2] * w[2]) / (w[0] + w[1])
+                                        } else {
+                                            w[0] - w[1]
+                                        };
+                                        let l00 = sqrt2 * u1.abs();
+                                        let l01 = if u1 < T::zero() {
+                                            -(sqrt2 * u2)
+                                        } else {
+                                            sqrt2 * u2
+                                        };
+                                        (l00, l01, T::one())
+                                    } else {
+                                        let u1 = if blk.rho == T::zero() {
+                                            -w[1]
+                                        } else {
+                                            blk.rho * w[0] - w[1]
+                                        };
+                                        let u1sq2 = two * (u1 * u1);
+                                        let u2sq2 = two * (u2 * u2);
+                                        let l00 = (c + u1sq2).sqrt();
+                                        let l00_inv = l00.recip();
+                                        let l01 = (two * u1 * u2) * l00_inv;
+                                        let l11 =
+                                            (c * (T::one() + u2sq2) + u1sq2).sqrt() * l00_inv;
+                                        (l00, l01, l11)
+                                    };
+                                    m_out[0] = l00 * inv;
+                                    m_out[1] = l01 * inv;
+                                    m_out[2] = T::zero();
+                                    m_out[3] = l11 * inv;
+                                }
+                                PanelBlockKind::Psd2 => {
+                                    let Scaling::Psd2Elim { rinv, .. } =
+                                        &blocks[blk.block].scaling
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let m = psd2_map(rinv[0], rinv[1], rinv[2], rinv[3], sqrt2);
+                                    for r in 0..3 {
+                                        for c in 0..3 {
+                                            m_out[r * 3 + c] = m[r][c];
+                                        }
+                                    }
+                                }
+                                PanelBlockKind::Soc => {
+                                    let Scaling::SocElim { w, eta, .. } =
+                                        &blocks[blk.block].scaling
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let dim = blk.dim;
+                                    let inv = eta.recip();
+                                    let tail = (T::one() + w[0]).recip();
+                                    m_out[0] = w[0] * inv;
+                                    for r in 1..dim {
+                                        let v = -(w[r] * inv);
+                                        m_out[r] = v;
+                                        m_out[r * dim] = v;
+                                    }
+                                    for r in 1..dim {
+                                        let wr_t = w[r] * tail;
+                                        for c in 1..dim {
+                                            let base = if r == c { T::one() } else { T::zero() };
+                                            m_out[r * dim + c] =
+                                                crate::algebra::fast_fma(wr_t, w[c], base) * inv;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(dim) = soc.uniform_dim {
+                            let stride = dim * dim;
+                            match pool.filter(|p| p.current_num_threads() > 1) {
+                                Some(pool) => pool.install(|| {
+                                    soc.gpu_m_buf
+                                        .par_chunks_exact_mut(stride)
+                                        .enumerate()
+                                        .for_each(|(bi, chunk)| fill_m(bi, chunk));
+                                }),
+                                None => soc
+                                    .gpu_m_buf
+                                    .chunks_exact_mut(stride)
+                                    .enumerate()
+                                    .for_each(|(bi, chunk)| fill_m(bi, chunk)),
+                            }
+                        } else {
+                            let mut rest = soc.gpu_m_buf.as_mut_slice();
+                            for bi in 0..soc.blocks.len() {
+                                let sz = soc.blocks[bi].dim * soc.blocks[bi].dim;
+                                let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(sz);
+                                rest = tail;
+                                fill_m(bi, chunk);
+                            }
+                        }
+                        let mut gpu_ok = false;
+                        self.gram_work.add_upper(
+                            k_soc,
+                            soc.sharded,
+                            &self.out,
+                            schur,
+                            pool,
+                            |dst| {
+                                // SAFETY: T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
+                                gpu_ok = unsafe { gp.eval_gram_raw(&soc.gpu_m_buf, dst) };
+                                if !gpu_ok {
+                                    dst.fill(T::zero());
+                                }
+                            },
+                        );
+                        crate::receipt::finish("elim.soc_gpu", gpu_timer);
+                        gpu_ok
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(feature = "cuda"))]
+            let gpu_soc_done = false;
+            if !gpu_soc_done {
             let scale_timer = crate::receipt::start();
             let sqrt2 = T::SQRT_2();
             let run_one =
@@ -1310,6 +1520,7 @@ impl<T: FloatT> EliminatedRows<T> {
                         );
                     }
                 });
+            }
         }
         crate::receipt::finish("elim.soc", timer);
         let timer = crate::receipt::start();

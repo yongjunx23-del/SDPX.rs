@@ -36,6 +36,16 @@ struct SdpxCudaPsdSchur {
 }
 
 #[repr(C)]
+struct SdpxCudaSocPanel {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SdpxCudaMpfrMat {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceInfo {
     pub available: i32,
@@ -210,6 +220,57 @@ extern "C" {
         out_u: *mut f64,
         has_rhs: i32,
     ) -> i32;
+    fn sdpx_cuda_db_zero_h(ctx: *mut SdpxCudaCtx, db: *mut SdpxCudaDenseBlock) -> i32;
+    fn sdpx_cuda_db_upload_packed_h(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        h_packed_upper: *const f64,
+    ) -> i32;
+    fn sdpx_cuda_db_upload_csc_h(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        col_ptr: *const i32,
+        row_val: *const i32,
+        nz_val: *const f64,
+    ) -> i32;
+    fn sdpx_cuda_db_get_diag(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        diag_out: *mut f64,
+    ) -> i32;
+    fn sdpx_cuda_db_factor_preloaded(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        diag_shift: *const f64,
+        y_col_major: *const f64,
+        s_upper_col_major: *const f64,
+        has_reg: i32,
+        reg_eps: f64,
+        reg_delta: f64,
+    ) -> i32;
+    fn sdpx_cuda_db_download_h_upper(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        h_upper_col_major: *mut f64,
+    ) -> i32;
+    fn sdpx_cuda_db_set_c_diag(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        c_diag: *const f64,
+        has_nonzero_c: i32,
+    ) -> i32;
+    fn sdpx_cuda_db_set_diag(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        k_diag: *const f64,
+    ) -> i32;
+    fn sdpx_cuda_db_residual_full(
+        ctx: *mut SdpxCudaCtx,
+        db: *mut SdpxCudaDenseBlock,
+        point: *const f64,
+        out: *mut f64,
+        has_rhs: i32,
+    ) -> i32;
 
     fn sdpx_cuda_psd_schur_create(
         ctx: *mut SdpxCudaCtx,
@@ -224,6 +285,7 @@ extern "C" {
         col_pos: *const i32,
         col_val: *const f64,
         col_map: *const i32,
+        global_col: *const i32,
     ) -> *mut SdpxCudaPsdSchur;
     fn sdpx_cuda_psd_schur_destroy(ps: *mut SdpxCudaPsdSchur);
     fn sdpx_cuda_psd_schur_eval(
@@ -231,6 +293,13 @@ extern "C" {
         ps: *mut SdpxCudaPsdSchur,
         ginv_col_major: *const f64,
         packed_out: *mut f64,
+    ) -> i32;
+    fn sdpx_cuda_psd_schur_eval_add_db(
+        ctx: *mut SdpxCudaCtx,
+        ps: *mut SdpxCudaPsdSchur,
+        ginv_col_major: *const f64,
+        db: *mut SdpxCudaDenseBlock,
+        scale: f64,
     ) -> i32;
 
     fn sdpx_cuda_batched_svd_f64(
@@ -257,6 +326,86 @@ extern "C" {
         reg_eps: f64,
         reg_delta: f64,
         s_factored_out: *mut i32,
+    ) -> i32;
+
+    fn sdpx_cuda_soc_panel_create(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        k: i32,
+        d: i32,
+        n_blocks: i32,
+        row_off: *const i32,
+        blk_dim: *const i32,
+        mat_off: *const i32,
+        total_mat_elems: i32,
+        a_rows_host: *const c_void,
+    ) -> *mut SdpxCudaSocPanel;
+    fn sdpx_cuda_soc_panel_destroy(sp: *mut SdpxCudaSocPanel);
+    fn sdpx_cuda_soc_panel_eval_gram(
+        ctx: *mut SdpxCudaCtx,
+        sp: *mut SdpxCudaSocPanel,
+        m_blocks_host: *const c_void,
+        gram_upper_col_major: *mut c_void,
+    ) -> i32;
+
+    fn sdpx_cuda_mpfr_mat_create(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        rows: i32,
+        cols: i32,
+    ) -> *mut SdpxCudaMpfrMat;
+    fn sdpx_cuda_mpfr_mat_destroy(mat: *mut SdpxCudaMpfrMat);
+    fn sdpx_cuda_mpfr_mat_upload_rect(
+        ctx: *mut SdpxCudaCtx,
+        mat: *mut SdpxCudaMpfrMat,
+        r0: i32,
+        c0: i32,
+        mr: i32,
+        nc: i32,
+        host_src: *const c_void,
+        ld_src: i32,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_mat_download_rect(
+        ctx: *mut SdpxCudaCtx,
+        mat: *mut SdpxCudaMpfrMat,
+        r0: i32,
+        c0: i32,
+        mr: i32,
+        nc: i32,
+        host_dst: *mut c_void,
+        ld_dst: i32,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_mat_set_identity(ctx: *mut SdpxCudaCtx, mat: *mut SdpxCudaMpfrMat) -> i32;
+    fn sdpx_cuda_mpfr_mat_qr_update(
+        ctx: *mut SdpxCudaCtx,
+        mat: *mut SdpxCudaMpfrMat,
+        r0: i32,
+        c0: i32,
+        rem_r: i32,
+        rem_c: i32,
+        nb: i32,
+        v_host: *const c_void,
+        t_host: *const c_void,
+        trans_t: i32,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_mat_schur_sub_lower(
+        ctx: *mut SdpxCudaCtx,
+        mat: *mut SdpxCudaMpfrMat,
+        pe: i32,
+        rem: i32,
+        b: i32,
+        w21_host: *const c_void,
+        ldw: i32,
+        l21_host: *const c_void,
+        ldl: i32,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_lower_inv_step(
+        ctx: *mut SdpxCudaCtx,
+        mat_l: *mut SdpxCudaMpfrMat,
+        mat_x: *mut SdpxCudaMpfrMat,
+        k0: i32,
+        n1: i32,
+        n2: i32,
     ) -> i32;
 }
 
@@ -824,6 +973,154 @@ impl GpuDenseBlock {
         };
         ok != 0
     }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    pub fn zero_h(&mut self) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe { sdpx_cuda_db_zero_h(guard.0, self.ptr) != 0 }
+    }
+
+    pub fn upload_packed_h(&mut self, h_packed_upper: &[f64]) -> bool {
+        debug_assert!(h_packed_upper.len() >= self.n * (self.n + 1) / 2);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe { sdpx_cuda_db_upload_packed_h(guard.0, self.ptr, h_packed_upper.as_ptr()) != 0 }
+    }
+
+    pub fn upload_csc_h(&mut self, col_ptr: &[i32], row_val: &[i32], nz_val: &[f64]) -> bool {
+        debug_assert_eq!(col_ptr.len(), self.n + 1);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let rv_ptr = if row_val.is_empty() { std::ptr::null() } else { row_val.as_ptr() };
+        let nz_ptr = if nz_val.is_empty() { std::ptr::null() } else { nz_val.as_ptr() };
+        unsafe {
+            sdpx_cuda_db_upload_csc_h(guard.0, self.ptr, col_ptr.as_ptr(), rv_ptr, nz_ptr) != 0
+        }
+    }
+
+    pub fn get_diag(&self, diag_out: &mut [f64]) -> bool {
+        debug_assert_eq!(diag_out.len(), self.n);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe { sdpx_cuda_db_get_diag(guard.0, self.ptr, diag_out.as_mut_ptr()) != 0 }
+    }
+
+    pub fn factor_preloaded(
+        &mut self,
+        diag_shift: &[f64],
+        y_nm: &[f64],
+        s_upper: &[f64],
+        reg: Option<(f64, f64)>,
+    ) -> bool {
+        debug_assert_eq!(diag_shift.len(), self.n);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let (has_reg, eps, delta) = match reg {
+            Some((e, d)) => (1, e, d),
+            None => (0, 0.0, 0.0),
+        };
+        let y_ptr = if self.m > 0 { y_nm.as_ptr() } else { std::ptr::null() };
+        let s_ptr = if self.m > 0 { s_upper.as_ptr() } else { std::ptr::null() };
+        unsafe {
+            sdpx_cuda_db_factor_preloaded(
+                guard.0,
+                self.ptr,
+                diag_shift.as_ptr(),
+                y_ptr,
+                s_ptr,
+                has_reg,
+                eps,
+                delta,
+            ) != 0
+        }
+    }
+
+    pub fn download_h_upper(&self, h_upper_col_major: &mut [f64]) -> bool {
+        debug_assert!(h_upper_col_major.len() >= self.n * self.n);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_db_download_h_upper(guard.0, self.ptr, h_upper_col_major.as_mut_ptr()) != 0
+        }
+    }
+
+    pub fn set_c_diag(&self, c_diag: &[f64], has_nonzero_c: bool) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let ptr = if c_diag.is_empty() {
+            std::ptr::null()
+        } else {
+            c_diag.as_ptr()
+        };
+        unsafe { sdpx_cuda_db_set_c_diag(guard.0, self.ptr, ptr, i32::from(has_nonzero_c)) != 0 }
+    }
+
+    pub fn set_diag(&self, k_diag: &[f64]) -> bool {
+        debug_assert_eq!(k_diag.len(), self.n);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe { sdpx_cuda_db_set_diag(guard.0, self.ptr, k_diag.as_ptr()) != 0 }
+    }
+
+    pub fn residual_full(&self, point: &[f64], out: &mut [f64], has_rhs: bool) -> bool {
+        debug_assert_eq!(point.len(), self.n + self.m);
+        debug_assert_eq!(out.len(), self.n + self.m);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_db_residual_full(
+                guard.0,
+                self.ptr,
+                point.as_ptr(),
+                out.as_mut_ptr(),
+                i32::from(has_rhs),
+            ) != 0
+        }
+    }
 }
 
 impl Drop for GpuDenseBlock {
@@ -937,9 +1234,15 @@ impl GpuPsdSchur {
         col_pos: &[i32],
         col_val: &[f64],
         col_map: &[i32],
+        global_col: &[i32],
     ) -> Option<Self> {
         let lock = global_ctx()?;
         let guard = lock.lock().ok()?;
+        let gc_ptr = if global_col.is_empty() {
+            std::ptr::null()
+        } else {
+            global_col.as_ptr()
+        };
         let ptr = unsafe {
             sdpx_cuda_psd_schur_create(
                 guard.0,
@@ -954,6 +1257,7 @@ impl GpuPsdSchur {
                 col_pos.as_ptr(),
                 col_val.as_ptr(),
                 col_map.as_ptr(),
+                gc_ptr,
             )
         };
         if ptr.is_null() {
@@ -983,6 +1287,29 @@ impl GpuPsdSchur {
             )
         };
         ok != 0
+    }
+
+    pub fn eval_add_db(
+        &mut self,
+        ginv_col_major: &[f64],
+        db: &mut GpuDenseBlock,
+        scale: f64,
+    ) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_psd_schur_eval_add_db(
+                guard.0,
+                self.ptr,
+                ginv_col_major.as_ptr(),
+                db.ptr,
+                scale,
+            ) != 0
+        }
     }
 }
 
@@ -1031,4 +1358,480 @@ pub fn batched_svd_f64(
         )
     };
     ok != 0
+}
+
+/// Persistent device-resident GPU SocPanel (`B = M * A` scaling + exponent-bucketed MPFR SYRK in VRAM).
+pub struct GpuSocPanel {
+    ptr: *mut SdpxCudaSocPanel,
+    n_limbs: usize,
+    d: usize,
+}
+unsafe impl Send for GpuSocPanel {}
+unsafe impl Sync for GpuSocPanel {}
+
+impl GpuSocPanel {
+    /// Generic constructor accepting any `#[repr(C)]` `MpFloat<N>` slice with `n_limbs` 64-bit limbs.
+    ///
+    /// # Safety
+    /// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<n_limbs>`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_raw<T>(
+        n_limbs: usize,
+        k: usize,
+        d: usize,
+        row_off: &[i32],
+        blk_dim: &[i32],
+        mat_off: &[i32],
+        total_mat_elems: usize,
+        a_rows: &[T],
+    ) -> Option<Self> {
+        if n_limbs == 0
+            || n_limbs > 16
+            || std::mem::size_of::<T>() != n_limbs * 8 + 8
+            || k == 0
+            || d == 0
+            || row_off.is_empty()
+        {
+            return None;
+        }
+        let lock = global_ctx()?;
+        let guard = lock.lock().ok()?;
+        let ptr = sdpx_cuda_soc_panel_create(
+            guard.0,
+            n_limbs as i32,
+            k as i32,
+            d as i32,
+            row_off.len() as i32,
+            row_off.as_ptr(),
+            blk_dim.as_ptr(),
+            mat_off.as_ptr(),
+            total_mat_elems as i32,
+            a_rows.as_ptr().cast(),
+        );
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr, n_limbs, d })
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<self.n_limbs>`.
+    pub unsafe fn eval_gram_raw<T>(
+        &mut self,
+        m_blocks: &[T],
+        gram_upper_col_major: &mut [T],
+    ) -> bool {
+        debug_assert_eq!(std::mem::size_of::<T>(), self.n_limbs * 8 + 8);
+        debug_assert!(gram_upper_col_major.len() >= self.d * self.d);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        sdpx_cuda_soc_panel_eval_gram(
+            guard.0,
+            self.ptr,
+            m_blocks.as_ptr().cast(),
+            gram_upper_col_major.as_mut_ptr().cast(),
+        ) != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<const N: usize>(
+        k: usize,
+        d: usize,
+        row_off: &[i32],
+        blk_dim: &[i32],
+        mat_off: &[i32],
+        total_mat_elems: usize,
+        a_rows: &[MpFloat<N>],
+    ) -> Option<Self> {
+        if N == 0 || N > 16 || k == 0 || d == 0 || row_off.is_empty() {
+            return None;
+        }
+        let lock = global_ctx()?;
+        let guard = lock.lock().ok()?;
+        let ptr = unsafe {
+            sdpx_cuda_soc_panel_create(
+                guard.0,
+                N as i32,
+                k as i32,
+                d as i32,
+                row_off.len() as i32,
+                row_off.as_ptr(),
+                blk_dim.as_ptr(),
+                mat_off.as_ptr(),
+                total_mat_elems as i32,
+                a_rows.as_ptr().cast(),
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                ptr,
+                n_limbs: N,
+                d,
+            })
+        }
+    }
+
+    pub fn eval_gram<const N: usize>(
+        &mut self,
+        m_blocks: &[MpFloat<N>],
+        gram_upper_col_major: &mut [MpFloat<N>],
+    ) -> bool {
+        debug_assert_eq!(N, self.n_limbs);
+        debug_assert!(gram_upper_col_major.len() >= self.d * self.d);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_soc_panel_eval_gram(
+                guard.0,
+                self.ptr,
+                m_blocks.as_ptr().cast(),
+                gram_upper_col_major.as_mut_ptr().cast(),
+            ) != 0
+        }
+    }
+}
+
+impl Drop for GpuSocPanel {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { sdpx_cuda_soc_panel_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Device-resident column-major `MpFloat<N>` matrix for blocked QR, LDL^T, Cholesky & lower inverse.
+pub struct GpuMpfrMat {
+    ptr: *mut SdpxCudaMpfrMat,
+    n_limbs: usize,
+    rows: usize,
+    cols: usize,
+}
+unsafe impl Send for GpuMpfrMat {}
+unsafe impl Sync for GpuMpfrMat {}
+
+impl GpuMpfrMat {
+    /// # Safety
+    /// Caller guarantees `n_limbs` matches `MpFloat<n_limbs>` layout for subsequent raw calls.
+    pub unsafe fn new_raw(n_limbs: usize, rows: usize, cols: usize) -> Option<Self> {
+        if n_limbs == 0 || n_limbs > 16 || rows == 0 || cols == 0 {
+            return None;
+        }
+        let lock = global_ctx()?;
+        let guard = lock.lock().ok()?;
+        let ptr = sdpx_cuda_mpfr_mat_create(guard.0, n_limbs as i32, rows as i32, cols as i32);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                ptr,
+                n_limbs,
+                rows,
+                cols,
+            })
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<self.n_limbs>`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn upload_rect_raw<T>(
+        &mut self,
+        r0: usize,
+        c0: usize,
+        mr: usize,
+        nc: usize,
+        host_src: &[T],
+        ld_src: usize,
+    ) -> bool {
+        debug_assert_eq!(std::mem::size_of::<T>(), self.n_limbs * 8 + 8);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        sdpx_cuda_mpfr_mat_upload_rect(
+            guard.0,
+            self.ptr,
+            r0 as i32,
+            c0 as i32,
+            mr as i32,
+            nc as i32,
+            host_src.as_ptr().cast(),
+            ld_src as i32,
+        ) != 0
+    }
+
+    /// # Safety
+    /// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<self.n_limbs>`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn download_rect_raw<T>(
+        &self,
+        r0: usize,
+        c0: usize,
+        mr: usize,
+        nc: usize,
+        host_dst: &mut [T],
+        ld_dst: usize,
+    ) -> bool {
+        debug_assert_eq!(std::mem::size_of::<T>(), self.n_limbs * 8 + 8);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        sdpx_cuda_mpfr_mat_download_rect(
+            guard.0,
+            self.ptr,
+            r0 as i32,
+            c0 as i32,
+            mr as i32,
+            nc as i32,
+            host_dst.as_mut_ptr().cast(),
+            ld_dst as i32,
+        ) != 0
+    }
+
+    /// # Safety
+    /// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<self.n_limbs>`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn schur_sub_lower_raw<T>(
+        &mut self,
+        pe: usize,
+        rem: usize,
+        b: usize,
+        w21_host: &[T],
+        ldw: usize,
+        l21_host: &[T],
+        ldl: usize,
+    ) -> bool {
+        debug_assert_eq!(std::mem::size_of::<T>(), self.n_limbs * 8 + 8);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        sdpx_cuda_mpfr_mat_schur_sub_lower(
+            guard.0,
+            self.ptr,
+            pe as i32,
+            rem as i32,
+            b as i32,
+            w21_host.as_ptr().cast(),
+            ldw as i32,
+            l21_host.as_ptr().cast(),
+            ldl as i32,
+        ) != 0
+    }
+
+    pub fn new<const N: usize>(rows: usize, cols: usize) -> Option<Self> {
+        if N == 0 || N > 16 || rows == 0 || cols == 0 {
+            return None;
+        }
+        let lock = global_ctx()?;
+        let guard = lock.lock().ok()?;
+        let ptr = unsafe { sdpx_cuda_mpfr_mat_create(guard.0, N as i32, rows as i32, cols as i32) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                ptr,
+                n_limbs: N,
+                rows,
+                cols,
+            })
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_rect<const N: usize>(
+        &mut self,
+        r0: usize,
+        c0: usize,
+        mr: usize,
+        nc: usize,
+        host_src: &[MpFloat<N>],
+        ld_src: usize,
+    ) -> bool {
+        debug_assert_eq!(N, self.n_limbs);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_mpfr_mat_upload_rect(
+                guard.0,
+                self.ptr,
+                r0 as i32,
+                c0 as i32,
+                mr as i32,
+                nc as i32,
+                host_src.as_ptr().cast(),
+                ld_src as i32,
+            ) != 0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_rect<const N: usize>(
+        &self,
+        r0: usize,
+        c0: usize,
+        mr: usize,
+        nc: usize,
+        host_dst: &mut [MpFloat<N>],
+        ld_dst: usize,
+    ) -> bool {
+        debug_assert_eq!(N, self.n_limbs);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_mpfr_mat_download_rect(
+                guard.0,
+                self.ptr,
+                r0 as i32,
+                c0 as i32,
+                mr as i32,
+                nc as i32,
+                host_dst.as_mut_ptr().cast(),
+                ld_dst as i32,
+            ) != 0
+        }
+    }
+
+    pub fn set_identity(&mut self) -> bool {
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe { sdpx_cuda_mpfr_mat_set_identity(guard.0, self.ptr) != 0 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qr_update<const N: usize>(
+        &mut self,
+        r0: usize,
+        c0: usize,
+        rem_r: usize,
+        rem_c: usize,
+        nb: usize,
+        v_host: &[MpFloat<N>],
+        t_host: &[MpFloat<N>],
+        trans_t: bool,
+    ) -> bool {
+        debug_assert_eq!(N, self.n_limbs);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_mpfr_mat_qr_update(
+                guard.0,
+                self.ptr,
+                r0 as i32,
+                c0 as i32,
+                rem_r as i32,
+                rem_c as i32,
+                nb as i32,
+                v_host.as_ptr().cast(),
+                t_host.as_ptr().cast(),
+                i32::from(trans_t),
+            ) != 0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn schur_sub_lower<const N: usize>(
+        &mut self,
+        pe: usize,
+        rem: usize,
+        b: usize,
+        w21_host: &[MpFloat<N>],
+        ldw: usize,
+        l21_host: &[MpFloat<N>],
+        ldl: usize,
+    ) -> bool {
+        debug_assert_eq!(N, self.n_limbs);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_mpfr_mat_schur_sub_lower(
+                guard.0,
+                self.ptr,
+                pe as i32,
+                rem as i32,
+                b as i32,
+                w21_host.as_ptr().cast(),
+                ldw as i32,
+                l21_host.as_ptr().cast(),
+                ldl as i32,
+            ) != 0
+        }
+    }
+
+    pub fn lower_inv_step(mat_l: &Self, mat_x: &mut Self, k0: usize, n1: usize, n2: usize) -> bool {
+        debug_assert_eq!(mat_l.n_limbs, mat_x.n_limbs);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        unsafe {
+            sdpx_cuda_mpfr_lower_inv_step(
+                guard.0,
+                mat_l.ptr,
+                mat_x.ptr,
+                k0 as i32,
+                n1 as i32,
+                n2 as i32,
+            ) != 0
+        }
+    }
+}
+
+impl Drop for GpuMpfrMat {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let _guard = global_ctx().and_then(|l| l.lock().ok());
+            unsafe { sdpx_cuda_mpfr_mat_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
 }

@@ -981,7 +981,8 @@ extern "C" __global__ void mpfr_reduce_batch_to_u16(
     i32 bi = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
     i32 bj = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
     if (bi >= block_m || bj >= block_n) return;
-    if (upper_only && (row_off + bi) > (col_off + bj)) return;
+    if (upper_only > 0 && (row_off + bi) > (col_off + bj)) return;
+    if (upper_only < 0 && (row_off + bi) < (col_off + bj)) return;
 
     size_t elem_id = (size_t)bj * block_m + bi;
     size_t num_elems = (size_t)block_m * (size_t)block_n;
@@ -1059,7 +1060,8 @@ extern "C" __global__ void mpfr_super_crt_u64(
     if (bi >= block_m || bj >= block_n) return;
     i32 gi = row_off + bi;
     i32 gj = col_off + bj;
-    if (upper_only && gi > gj) return;
+    if (upper_only > 0 && gi > gj) return;
+    if (upper_only < 0 && gi < gj) return;
 
     size_t elem_bytes = (size_t)n_limbs * 8 + 8;
     size_t out_idx = packed_upper
@@ -1296,12 +1298,16 @@ extern "C" __global__ void ldl_diag_block_f64(
                     dk = s * reg_delta;
                     (*reg_count) += 1ULL;
                 }
-            } else if (has_reg == 2) {
-                // Exact potrf_dynamic pivot rule from dense_block.rs:
-                // reject clearly negative pivots relative to the original diagonal.
+            } else if (has_reg == 2 || has_reg == 3) {
+                // Exact potrf_dynamic pivot rule from dense_block.rs (has_reg == 2), or
+                // resilient near-singular SPD retry (has_reg == 3, clamping numerical cancellation
+                // pivots while still rejecting genuinely indefinite O(1) negative pivots).
                 if (dk <= reg_eps) {
                     double od = (orig_diag != nullptr) ? orig_diag[p + k] : 1.0;
-                    if (dk < -64.0 * 2.220446049250313e-16 * (double)n * od) {
+                    double neg_lim = (has_reg == 2)
+                        ? (-64.0 * 2.220446049250313e-16 * (double)n * od)
+                        : (-1.0e-2 * od);
+                    if (dk < neg_lim) {
                         s_fail = 1;
                         *fail_flag = 1;
                     } else {
@@ -1810,10 +1816,11 @@ extern "C" __global__ void gemv_t_colmajor_f64(
 }
 
 // 14a. Zero-atomic symmetric residual Part 1 (columns):
-//      y[j] -= diag[j]*x[j] + sum_{i < j} A[i, j]*x[i]
+//      y[j] += scale * (diag[j]*x[j] + sum_{i < j} A[i, j]*x[i])
 //      1 warp per column j, 8 warps per block -> 100% coalesced down column j!
 extern "C" __global__ void symv_upper_col_sub_f64(
     i32 n,
+    double scale,
     const double* __restrict__ A,
     const double* __restrict__ diag,
     const double* __restrict__ x,
@@ -1832,15 +1839,16 @@ extern "C" __global__ void symv_upper_col_sub_f64(
         acc += __shfl_down_sync(0xffffffffu, acc, off);
     }
     if (lane == 0) {
-        y[j] -= fma(diag[j], x[j], acc);
+        y[j] = fma(scale, fma(diag[j], x[j], acc), y[j]);
     }
 }
 
 // 14b. Zero-atomic symmetric residual Part 2 (rows):
-//      y[r] -= sum_{j > r} A[r, j]*x[j]
+//      y[r] += scale * sum_{j > r} A[r, j]*x[j]
 //      1 block per 32 rows (tx=0..31 coalesced along r, ty=0..7 stepping j by 8!)
 extern "C" __global__ void symv_upper_row_sub_f64(
     i32 n,
+    double scale,
     const double* __restrict__ A,
     const double* __restrict__ x,
     double* __restrict__ y
@@ -1863,12 +1871,75 @@ extern "C" __global__ void symv_upper_row_sub_f64(
     if (ty == 0 && r < n) {
         double sum = s_acc[0][tx] + s_acc[1][tx] + s_acc[2][tx] + s_acc[3][tx]
                    + s_acc[4][tx] + s_acc[5][tx] + s_acc[6][tx] + s_acc[7][tx];
-        y[r] -= sum;
+        y[r] = fma(scale, sum, y[r]);
     }
 }
 
+// 14c. Scatter sparse upper-triangular CSC (colptr[0..=n], rowval, nzval) into col-major n x n A.
+extern "C" __global__ void scatter_csc_upper_f64(
+    i32 n,
+    const i32* __restrict__ col_ptr,
+    const i32* __restrict__ row_val,
+    const double* __restrict__ nz_val,
+    double* __restrict__ A
+) {
+    i32 j = (i32)blockIdx.x;
+    if (j >= n) return;
+    i32 start = col_ptr[j];
+    i32 end = col_ptr[j + 1];
+    double* col = A + (size_t)j * n;
+    for (i32 p = start + (i32)threadIdx.x; p < end; p += (i32)blockDim.x) {
+        col[row_val[p]] = nz_val[p];
+    }
+}
+
+// 14d. Unpack packed upper triangle h_packed[j*(j+1)/2 + i] into col-major A[j*n + i] (i <= j).
+extern "C" __global__ void unpack_packed_upper_f64(
+    i32 n,
+    const double* __restrict__ h_packed,
+    double* __restrict__ A
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= n || j >= n || i > j) return;
+    size_t pidx = (size_t)j * (size_t)(j + 1) / 2 + (size_t)i;
+    A[(size_t)j * n + i] = h_packed[pidx];
+}
+
+// 14e. Mirror strict upper triangle of preloaded H to lower, read unshifted diag from unshifted_diag,
+//      add diag_shift[i] to diagonal A[i,i], and save |A[i,i]| to orig_diag. (Idempotent across retries!)
+extern "C" __global__ void mirror_upper_to_lower_shifted_f64(
+    double* __restrict__ A,
+    const double* __restrict__ diag_shift,
+    const double* __restrict__ unshifted_diag,
+    double* __restrict__ orig_diag,
+    i32 n
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= n || j >= n) return;
+    if (i < j) {
+        A[(size_t)i * n + j] = A[(size_t)j * n + i];
+    } else if (i == j) {
+        double u = unshifted_diag[i];
+        double s = u + diag_shift[i];
+        A[(size_t)i * n + i] = s;
+        orig_diag[i] = fabs(s);
+    }
+}
+
+// 14f. Extract diagonal of col-major n x n matrix A into diag_out[0..n].
+extern "C" __global__ void extract_diag_f64(
+    i32 n,
+    const double* __restrict__ A,
+    double* __restrict__ diag_out
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) diag_out[i] = A[(size_t)i * n + i];
+}
+
 // ============================================================================
-// PART E: Phase 2B GPU PSD Schur Assembly (Ginv * A_c * Ginv + svec dot_scatter)
+// PART E: Phase 2B Persistent GPU PSD Schur Assembly Kernels (f64)
 // ============================================================================
 
 // 15. Sparse-dense T_t = Ginv * A_{c0+t} into stacked col-major d_T [(bw*n) x n].
@@ -2026,6 +2097,53 @@ extern "C" __global__ void psd_dot_packed_f64(
     }
 }
 
+// 18b. Direct VRAM Global Schur Accumulation:
+//      d_H[gj * n_global + gi] += scale * sum_{(pos, val) in col[a]} val * d_Dvec[pos * width + col_map[b]]
+//      where (gi, gj) = (min(gc_a, gc_b), max(gc_a, gc_b)).
+//      Every unordered pair {a, b} in one PSD block maps to a unique (gi, gj) -> ZERO atomicAdd, ZERO d_packed D2H!
+extern "C" __global__ void psd_dot_add_upper_f64(
+    i32 n_cols,
+    i32 width,
+    i32 n_global,
+    double scale,
+    const i32* __restrict__ col_ptr,
+    const i32* __restrict__ col_pos,
+    const double* __restrict__ col_val,
+    const i32* __restrict__ col_map,
+    const i32* __restrict__ global_col,
+    const double* __restrict__ d_Dvec,
+    double* __restrict__ d_H
+) {
+    i32 bi = (i32)blockIdx.y;
+    i32 bj = (i32)blockIdx.x;
+    if (bj < bi) return;
+
+    i32 a0 = bi * 32;
+    i32 b0 = bj * 32;
+    i32 tx = (i32)threadIdx.x;
+    i32 ty = (i32)threadIdx.y;
+
+    i32 b = b0 + tx;
+    i32 c = (b < n_cols) ? col_map[b] : -1;
+    i32 gc_b = (b < n_cols) ? global_col[b] : 0;
+
+    for (i32 a_off = ty; a_off < 32; a_off += 8) {
+        i32 a = a0 + a_off;
+        if (a < n_cols && c >= 0 && b >= a) {
+            i32 start = col_ptr[a];
+            i32 end = col_ptr[a + 1];
+            double acc = 0.0;
+            for (i32 k = start; k < end; ++k) {
+                acc = fma(__ldg(&col_val[k]), d_Dvec[(size_t)__ldg(&col_pos[k]) * width + c], acc);
+            }
+            i32 gc_a = global_col[a];
+            i32 gi = (gc_a <= gc_b) ? gc_a : gc_b;
+            i32 gj = (gc_a <= gc_b) ? gc_b : gc_a;
+            d_H[(size_t)gj * n_global + (size_t)gi] += scale * acc;
+        }
+    }
+}
+
 // ============================================================================
 // PART F: Phase 3 Batched Shared-Memory One-Sided Jacobi SVD (f64, dim <= 48)
 // ============================================================================
@@ -2176,6 +2294,506 @@ extern "C" __global__ void batched_jacobi_svd_f64(
         i32 j = idx % n;
         i32 i = idx / n;
         vt_dst[idx] = sV[s_perm[j] * n + i];
+    }
+}
+
+// ============================================================================
+// PART G: Exact Inline MpFloat<N> Device Arithmetic (N <= 16) +
+//         Optimization C (GPU SocPanel & Bucketed SYRK) +
+//         Optimizations D, E, F (Device-Resident MPFR QR / LDL / Cholesky / Inv)
+// ============================================================================
+
+template<int MAX_N>
+__device__ __forceinline__ void mpfr_set_zero(i32 n, u8* dst) {
+    u64* dl = (u64*)dst;
+    for (i32 t = 0; t < n; ++t) dl[t] = 0ULL;
+    *(i32*)(dst + (size_t)n * 8) = 2;
+    *(i32*)(dst + (size_t)n * 8 + 4) = 0;
+}
+
+template<int MAX_N>
+__device__ __forceinline__ void mpfr_mul_t(i32 n, const u8* a, const u8* b, u8* out) {
+    i32 ka = *(const i32*)(a + (size_t)n * 8);
+    i32 kb = *(const i32*)(b + (size_t)n * 8);
+    if ((ka != 3 && ka != -3) || (kb != 3 && kb != -3)) {
+        mpfr_set_zero<MAX_N>(n, out);
+        return;
+    }
+    i32 neg = ((ka < 0) ^ (kb < 0)) ? 1 : 0;
+    i32 ea = *(const i32*)(a + (size_t)n * 8 + 4);
+    i32 eb = *(const i32*)(b + (size_t)n * 8 + 4);
+    const u64* la = (const u64*)a;
+    const u64* lb = (const u64*)b;
+
+    u64 prod[2 * MAX_N];
+    for (i32 t = 0; t < 2 * n; ++t) prod[t] = 0ULL;
+
+    for (i32 i = 0; i < n; ++i) {
+        u64 ai = la[i];
+        u64 carry = 0ULL;
+        for (i32 j = 0; j < n; ++j) {
+            u64 bj = lb[j];
+            u64 lo = ai * bj;
+            u64 hi = __umul64hi(ai, bj);
+            u64 s1 = prod[i + j] + lo;
+            u64 c1 = (s1 < lo) ? 1ULL : 0ULL;
+            u64 s2 = s1 + carry;
+            u64 c2 = (s2 < carry) ? 1ULL : 0ULL;
+            prod[i + j] = s2;
+            carry = hi + c1 + c2;
+        }
+        prod[i + n] = carry;
+    }
+
+    u64 res[MAX_N];
+    i32 out_exp;
+    bool rbit, sticky = false;
+    if ((prod[2 * n - 1] >> 63) != 0ULL) {
+        out_exp = ea + eb;
+        for (i32 t = 0; t < n; ++t) res[t] = prod[n + t];
+        rbit = ((prod[n - 1] >> 63) & 1ULL) != 0ULL;
+        sticky = (prod[n - 1] & ((1ULL << 63) - 1ULL)) != 0ULL;
+    } else {
+        out_exp = ea + eb - 1;
+        for (i32 t = 0; t < n; ++t) {
+            res[t] = (prod[n + t] << 1) | (prod[n + t - 1] >> 63);
+        }
+        rbit = ((prod[n - 1] >> 62) & 1ULL) != 0ULL;
+        sticky = (prod[n - 1] & ((1ULL << 62) - 1ULL)) != 0ULL;
+    }
+    for (i32 t = 0; t < n - 1 && !sticky; ++t) {
+        if (prod[t] != 0ULL) sticky = true;
+    }
+    if (rbit && (sticky || ((res[0] & 1ULL) != 0ULL))) {
+        u64 c = 1ULL;
+        for (i32 t = 0; t < n && c != 0ULL; ++t) {
+            u64 v = res[t] + c;
+            c = (v < res[t]) ? 1ULL : 0ULL;
+            res[t] = v;
+        }
+        if (c != 0ULL) {
+            for (i32 t = 0; t < n - 1; ++t) res[t] = 0ULL;
+            res[n - 1] = 1ULL << 63;
+            out_exp += 1;
+        }
+    }
+    u64* ol = (u64*)out;
+    for (i32 t = 0; t < n; ++t) ol[t] = res[t];
+    *(i32*)(out + (size_t)n * 8) = neg ? -3 : 3;
+    *(i32*)(out + (size_t)n * 8 + 4) = out_exp;
+}
+
+template<int MAX_N>
+__device__ __forceinline__ void mpfr_add_sub_t(i32 n, const u8* a, const u8* b, i32 flip_b, u8* out) {
+    i32 ka = *(const i32*)(a + (size_t)n * 8);
+    i32 kb = *(const i32*)(b + (size_t)n * 8);
+    bool a_nz = (ka == 3 || ka == -3);
+    bool b_nz = (kb == 3 || kb == -3);
+    if (b_nz && flip_b) kb = -kb;
+
+    if (!a_nz && !b_nz) {
+        mpfr_set_zero<MAX_N>(n, out);
+        return;
+    }
+    if (!a_nz) {
+        const u64* lb = (const u64*)b;
+        u64* ol = (u64*)out;
+        for (i32 t = 0; t < n; ++t) ol[t] = lb[t];
+        *(i32*)(out + (size_t)n * 8) = kb;
+        *(i32*)(out + (size_t)n * 8 + 4) = *(const i32*)(b + (size_t)n * 8 + 4);
+        return;
+    }
+    if (!b_nz) {
+        const u64* la = (const u64*)a;
+        u64* ol = (u64*)out;
+        for (i32 t = 0; t < n; ++t) ol[t] = la[t];
+        *(i32*)(out + (size_t)n * 8) = ka;
+        *(i32*)(out + (size_t)n * 8 + 4) = *(const i32*)(a + (size_t)n * 8 + 4);
+        return;
+    }
+
+    i32 ea = *(const i32*)(a + (size_t)n * 8 + 4);
+    i32 eb = *(const i32*)(b + (size_t)n * 8 + 4);
+    const u64* la = (const u64*)a;
+    const u64* lb = (const u64*)b;
+    bool neg_a = (ka < 0);
+    bool neg_b = (kb < 0);
+
+    bool a_lt_b = false;
+    if (ea != eb) {
+        a_lt_b = (ea < eb);
+    } else {
+        for (i32 t = n - 1; t >= 0; --t) {
+            if (la[t] != lb[t]) {
+                a_lt_b = (la[t] < lb[t]);
+                break;
+            }
+        }
+    }
+    if (a_lt_b) {
+        const u64* tmp_l = la; la = lb; lb = tmp_l;
+        i32 tmp_e = ea; ea = eb; eb = tmp_e;
+        bool tmp_n = neg_a; neg_a = neg_b; neg_b = tmp_n;
+    }
+
+    i32 diff = ea - eb;
+    bool same_sign = (neg_a == neg_b);
+    if (diff >= n * 64 + 3) {
+        u64* ol = (u64*)out;
+        for (i32 t = 0; t < n; ++t) ol[t] = la[t];
+        *(i32*)(out + (size_t)n * 8) = neg_a ? -3 : 3;
+        *(i32*)(out + (size_t)n * 8 + 4) = ea;
+        return;
+    }
+
+    // 64 guard bits below limb 0: A_ext[1..n+1] = la[0..n], A_ext[0] = 0
+    u64 B_ext[MAX_N + 1];
+    i32 qw = diff >> 6;
+    i32 rb = diff & 63;
+    auto get_b = [&](i32 idx) -> u64 {
+        return (idx >= 0 && idx < n) ? lb[idx] : 0ULL;
+    };
+    for (i32 t = 0; t <= n; ++t) {
+        u64 lo_w = get_b(t - 1 + qw);
+        u64 hi_w = get_b(t + qw);
+        B_ext[t] = (rb == 0) ? lo_w : ((lo_w >> rb) | (hi_w << (64 - rb)));
+    }
+    bool b_sticky = false;
+    if (diff > 64) {
+        i32 drop_b = diff - 64;
+        i32 dq = drop_b >> 6;
+        i32 dr = drop_b & 63;
+        if (dr > 0 && (get_b(dq) & ((1ULL << dr) - 1ULL)) != 0ULL) b_sticky = true;
+        for (i32 t = 0; t < dq && !b_sticky; ++t) {
+            if (get_b(t) != 0ULL) b_sticky = true;
+        }
+    }
+
+    u64 res[MAX_N];
+    i32 out_exp = ea;
+    bool rbit = false;
+    bool sticky = b_sticky;
+
+    if (same_sign) {
+        u64 S[MAX_N + 1];
+        S[0] = B_ext[0];
+        u64 carry = 0ULL;
+        for (i32 t = 0; t < n; ++t) {
+            u64 s1 = la[t] + B_ext[t + 1];
+            u64 c1 = (s1 < la[t]) ? 1ULL : 0ULL;
+            u64 s2 = s1 + carry;
+            u64 c2 = (s2 < carry) ? 1ULL : 0ULL;
+            S[t + 1] = s2;
+            carry = c1 + c2;
+        }
+        if (carry != 0ULL) {
+            out_exp = ea + 1;
+            for (i32 t = 0; t < n - 1; ++t) {
+                res[t] = (S[t + 1] >> 1) | (S[t + 2] << 63);
+            }
+            res[n - 1] = (S[n] >> 1) | (1ULL << 63);
+            rbit = (S[1] & 1ULL) != 0ULL;
+            if (S[0] != 0ULL) sticky = true;
+        } else {
+            for (i32 t = 0; t < n; ++t) res[t] = S[t + 1];
+            rbit = ((S[0] >> 63) & 1ULL) != 0ULL;
+            if ((S[0] & ((1ULL << 63) - 1ULL)) != 0ULL) sticky = true;
+        }
+    } else {
+        u64 D[MAX_N + 1];
+        u64 borrow = b_sticky ? 1ULL : 0ULL;
+        // Limb 0: 0 - B_ext[0] - borrow
+        {
+            u64 d1 = 0ULL - B_ext[0];
+            u64 b1 = (B_ext[0] != 0ULL) ? 1ULL : 0ULL;
+            u64 d2 = d1 - borrow;
+            u64 b2 = (d1 < borrow) ? 1ULL : 0ULL;
+            D[0] = d2;
+            borrow = b1 + b2;
+        }
+        for (i32 t = 0; t < n; ++t) {
+            u64 av = la[t];
+            u64 bv = B_ext[t + 1];
+            u64 d1 = av - bv;
+            u64 b1 = (av < bv) ? 1ULL : 0ULL;
+            u64 d2 = d1 - borrow;
+            u64 b2 = (d1 < borrow) ? 1ULL : 0ULL;
+            D[t + 1] = d2;
+            borrow = b1 + b2;
+        }
+        i32 top = n;
+        while (top >= 0 && D[top] == 0ULL) --top;
+        if (top < 0 && !b_sticky) {
+            mpfr_set_zero<MAX_N>(n, out);
+            return;
+        }
+        i32 lz = __clzll(D[top]);
+        i32 lsh = (n - top) * 64 + lz;
+        out_exp = ea - lsh;
+        if (lsh == 0) {
+            for (i32 t = 0; t < n; ++t) res[t] = D[t + 1];
+            rbit = ((D[0] >> 63) & 1ULL) != 0ULL;
+            if ((D[0] & ((1ULL << 63) - 1ULL)) != 0ULL) sticky = true;
+        } else if (lsh < 64) {
+            for (i32 t = 0; t < n; ++t) {
+                res[t] = (D[t + 1] << lsh) | (D[t] >> (64 - lsh));
+            }
+            u64 rem = D[0] << lsh;
+            rbit = ((rem >> 63) & 1ULL) != 0ULL;
+            if ((rem & ((1ULL << 63) - 1ULL)) != 0ULL) sticky = true;
+        } else {
+            // Cancellation >= 64 bits => diff <= 1 => b_sticky == false, exact fit!
+            i32 lw = lsh >> 6;
+            i32 lb2 = lsh & 63;
+            auto get_d = [&](i32 idx) -> u64 {
+                return (idx >= 0 && idx <= n) ? D[idx] : 0ULL;
+            };
+            for (i32 t = 0; t < n; ++t) {
+                i32 src = t + 1 - lw;
+                if (lb2 == 0) res[t] = get_d(src);
+                else res[t] = (get_d(src) << lb2) | (get_d(src - 1) >> (64 - lb2));
+            }
+            rbit = false;
+            sticky = false;
+        }
+    }
+
+    if (rbit && (sticky || ((res[0] & 1ULL) != 0ULL))) {
+        u64 c = 1ULL;
+        for (i32 t = 0; t < n && c != 0ULL; ++t) {
+            u64 v = res[t] + c;
+            c = (v < res[t]) ? 1ULL : 0ULL;
+            res[t] = v;
+        }
+        if (c != 0ULL) {
+            for (i32 t = 0; t < n - 1; ++t) res[t] = 0ULL;
+            res[n - 1] = 1ULL << 63;
+            out_exp += 1;
+        }
+    }
+
+    u64* ol = (u64*)out;
+    for (i32 t = 0; t < n; ++t) ol[t] = res[t];
+    *(i32*)(out + (size_t)n * 8) = neg_a ? -3 : 3;
+    *(i32*)(out + (size_t)n * 8 + 4) = out_exp;
+}
+
+__device__ __forceinline__ void mpfr_mul_dyn(i32 n, const u8* a, const u8* b, u8* out) {
+    if (n <= 4) mpfr_mul_t<4>(n, a, b, out);
+    else if (n <= 8) mpfr_mul_t<8>(n, a, b, out);
+    else mpfr_mul_t<16>(n, a, b, out);
+}
+
+__device__ __forceinline__ void mpfr_add_sub_dyn(i32 n, const u8* a, const u8* b, i32 flip_b, u8* out) {
+    if (n <= 4) mpfr_add_sub_t<4>(n, a, b, flip_b, out);
+    else if (n <= 8) mpfr_add_sub_t<8>(n, a, b, flip_b, out);
+    else mpfr_add_sub_t<16>(n, a, b, flip_b, out);
+}
+
+// 19. GPU SocPanel scaling: B_blk[r, c] = sum_{p=0..dim-1} M_blk[r, p] * A_blk[p, c]
+//     Grid = ((d + 127) / 128, n_blocks, 1), Block = (128, 1, 1). 100% coalesced across c!
+extern "C" __global__ void mpfr_soc_scale_rows(
+    i32 n_limbs,
+    i32 n_blocks,
+    i32 d,
+    const i32* __restrict__ row_off,
+    const i32* __restrict__ blk_dim,
+    const i32* __restrict__ mat_off,
+    const u8* __restrict__ d_M,
+    const u8* __restrict__ d_A,
+    u8* __restrict__ d_B
+) {
+    i32 c = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 b = (i32)blockIdx.y;
+    if (b >= n_blocks || c >= d) return;
+
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    i32 r0 = row_off[b];
+    i32 dim = blk_dim[b];
+    i32 m0 = mat_off[b];
+
+    u8 acc[16 * 8 + 8];
+    u8 prod[16 * 8 + 8];
+    for (i32 r = 0; r < dim; ++r) {
+        const u8* m_ptr0 = d_M + (size_t)(m0 + r * dim) * elem_bytes;
+        const u8* a_ptr0 = d_A + ((size_t)r0 * d + c) * elem_bytes;
+        mpfr_mul_dyn(n_limbs, m_ptr0, a_ptr0, acc);
+        for (i32 p = 1; p < dim; ++p) {
+            const u8* mp = d_M + (size_t)(m0 + r * dim + p) * elem_bytes;
+            const u8* ap = d_A + ((size_t)(r0 + p) * d + c) * elem_bytes;
+            i32 mk = *(const i32*)(mp + (size_t)n_limbs * 8);
+            i32 ak = *(const i32*)(ap + (size_t)n_limbs * 8);
+            if ((mk == 3 || mk == -3) && (ak == 3 || ak == -3)) {
+                mpfr_mul_dyn(n_limbs, mp, ap, prod);
+                mpfr_add_sub_dyn(n_limbs, acc, prod, 0, acc);
+            }
+        }
+        u8* dst = d_B + ((size_t)(r0 + r) * d + c) * elem_bytes;
+        for (size_t bi = 0; bi < elem_bytes; ++bi) dst[bi] = acc[bi];
+    }
+}
+
+// 20. Gather selected rows of row-major k x d MpFloat<N> matrix into contiguous k_b x d matrix.
+extern "C" __global__ void mpfr_gather_rows(
+    i32 n_limbs,
+    i32 k_b,
+    i32 d,
+    const i32* __restrict__ row_ids,
+    const u8* __restrict__ src,
+    u8* __restrict__ dst
+) {
+    i32 c = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 r = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (c >= d || r >= k_b) return;
+    i32 sr = row_ids[r];
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    const u64* sp = (const u64*)(src + ((size_t)sr * d + c) * elem_bytes);
+    u64* dp = (u64*)(dst + ((size_t)r * d + c) * elem_bytes);
+    i32 n_u64 = n_limbs + 1;
+    for (i32 t = 0; t < n_u64; ++t) dp[t] = sp[t];
+}
+
+// 21. Accumulate packed upper triangle: dst[idx] += src[idx] in MpFloat<acc_limbs> (or copy if first).
+extern "C" __global__ void mpfr_accum_packed_add(
+    i32 acc_limbs,
+    i32 count,
+    i32 is_first,
+    const u8* __restrict__ src,
+    u8* __restrict__ dst
+) {
+    i32 idx = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= count) return;
+    size_t elem_bytes = (size_t)acc_limbs * 8 + 8;
+    const u8* sp = src + (size_t)idx * elem_bytes;
+    u8* dp = dst + (size_t)idx * elem_bytes;
+    if (is_first) {
+        const u64* s64 = (const u64*)sp;
+        u64* d64 = (u64*)dp;
+        for (i32 t = 0; t <= acc_limbs; ++t) d64[t] = s64[t];
+    } else {
+        u8 tmp[16 * 8 + 8];
+        mpfr_add_sub_dyn(acc_limbs, dp, sp, 0, tmp);
+        const u64* t64 = (const u64*)tmp;
+        u64* d64 = (u64*)dp;
+        for (i32 t = 0; t <= acc_limbs; ++t) d64[t] = t64[t];
+    }
+}
+
+// 22. Exact round-to-nearest-even conversion from MpFloat<src_limbs> -> MpFloat<dst_limbs> (src_limbs >= dst_limbs).
+extern "C" __global__ void mpfr_round_limbs(
+    i32 src_limbs,
+    i32 dst_limbs,
+    i32 count,
+    const u8* __restrict__ src,
+    u8* __restrict__ dst
+) {
+    i32 idx = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= count) return;
+    size_t s_bytes = (size_t)src_limbs * 8 + 8;
+    size_t d_bytes = (size_t)dst_limbs * 8 + 8;
+    const u8* sp = src + (size_t)idx * s_bytes;
+    u8* dp = dst + (size_t)idx * d_bytes;
+    i32 kind = *(const i32*)(sp + (size_t)src_limbs * 8);
+    if (kind != 3 && kind != -3) {
+        u64* d64 = (u64*)dp;
+        for (i32 t = 0; t < dst_limbs; ++t) d64[t] = 0ULL;
+        *(i32*)(dp + (size_t)dst_limbs * 8) = 2;
+        *(i32*)(dp + (size_t)dst_limbs * 8 + 4) = 0;
+        return;
+    }
+    i32 exp = *(const i32*)(sp + (size_t)src_limbs * 8 + 4);
+    const u64* sl = (const u64*)sp;
+    u64* dl = (u64*)dp;
+    i32 drop = src_limbs - dst_limbs;
+    for (i32 t = 0; t < dst_limbs; ++t) dl[t] = sl[t + drop];
+    if (drop > 0) {
+        bool rbit = ((sl[drop - 1] >> 63) & 1ULL) != 0ULL;
+        bool sticky = (sl[drop - 1] & ((1ULL << 63) - 1ULL)) != 0ULL;
+        for (i32 t = 0; t < drop - 1 && !sticky; ++t) {
+            if (sl[t] != 0ULL) sticky = true;
+        }
+        if (rbit && (sticky || ((dl[0] & 1ULL) != 0ULL))) {
+            u64 c = 1ULL;
+            for (i32 t = 0; t < dst_limbs && c != 0ULL; ++t) {
+                u64 v = dl[t] + c;
+                c = (v < dl[t]) ? 1ULL : 0ULL;
+                dl[t] = v;
+            }
+            if (c != 0ULL) {
+                for (i32 t = 0; t < dst_limbs - 1; ++t) dl[t] = 0ULL;
+                dl[dst_limbs - 1] = 1ULL << 63;
+                exp += 1;
+            }
+        }
+    }
+    *(i32*)(dp + (size_t)dst_limbs * 8) = kind;
+    *(i32*)(dp + (size_t)dst_limbs * 8 + 4) = exp;
+}
+
+// 23. Matrix subtract / negate in VRAM for MpFloat<N>:
+//     mode == 0: C[r0+i, c0+j] -= P[i, j]
+//     mode == 1: C[r0+i, c0+j] = -P[i, j]
+//     tri_mode: 0 = full, 1 = upper (i <= j), -1 = lower (i >= j)
+extern "C" __global__ void mpfr_mat_sub_neg(
+    i32 n_limbs,
+    i32 rows,
+    i32 cols,
+    i32 r0,
+    i32 c0,
+    i32 ldc,
+    i32 ldp,
+    i32 tri_mode,
+    i32 mode,
+    const u8* __restrict__ P,
+    u8* __restrict__ C
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= rows || j >= cols) return;
+    if (tri_mode > 0 && i > j) return;
+    if (tri_mode < 0 && i < j) return;
+
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    const u8* pp = P + ((size_t)j * ldp + i) * elem_bytes;
+    u8* cp = C + ((size_t)(c0 + j) * ldc + (r0 + i)) * elem_bytes;
+    if (mode == 1) {
+        const u64* p64 = (const u64*)pp;
+        u64* c64 = (u64*)cp;
+        for (i32 t = 0; t < n_limbs; ++t) c64[t] = p64[t];
+        i32 pk = *(const i32*)(pp + (size_t)n_limbs * 8);
+        *(i32*)(cp + (size_t)n_limbs * 8) = (pk == 3 || pk == -3) ? -pk : 2;
+        *(i32*)(cp + (size_t)n_limbs * 8 + 4) = *(const i32*)(pp + (size_t)n_limbs * 8 + 4);
+    } else {
+        u8 tmp[16 * 8 + 8];
+        mpfr_add_sub_dyn(n_limbs, cp, pp, 1, tmp);
+        const u64* t64 = (const u64*)tmp;
+        u64* c64 = (u64*)cp;
+        for (i32 t = 0; t <= n_limbs; ++t) c64[t] = t64[t];
+    }
+}
+
+// 24. Initialize m x n col-major MpFloat<N> matrix to identity I_{m, n} (or +0.0 if zero_only != 0).
+extern "C" __global__ void mpfr_mat_set_identity(
+    i32 n_limbs,
+    i32 m,
+    i32 n,
+    i32 zero_only,
+    u8* __restrict__ C
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= m || j >= n) return;
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    u8* cp = C + ((size_t)j * m + i) * elem_bytes;
+    u64* cl = (u64*)cp;
+    for (i32 t = 0; t < n_limbs; ++t) cl[t] = 0ULL;
+    if (!zero_only && i == j) {
+        cl[n_limbs - 1] = 1ULL << 63;
+        *(i32*)(cp + (size_t)n_limbs * 8) = 3;
+        *(i32*)(cp + (size_t)n_limbs * 8 + 4) = 1; // 0.5 * 2^1 = 1.0!
+    } else {
+        *(i32*)(cp + (size_t)n_limbs * 8) = 2;
+        *(i32*)(cp + (size_t)n_limbs * 8 + 4) = 0;
     }
 }
 )CUDA";

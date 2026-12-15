@@ -180,6 +180,11 @@ fn ldl_rec<T: FloatT>(
         *regularize_count += count2;
         return r1.and(r2);
     }
+    #[cfg(feature = "cuda")]
+    if let Some(res) = try_ldl_blocked_gpu(l, ld, n, first, sign, reg, regularize_count, ways, dinv)
+    {
+        return res;
+    }
     let (n1, n2) = (n / 2, n - n / 2);
     let (left, right) = l.split_at_mut(n1 * ld);
     let (d1, d2) = dinv.split_at_mut(n1);
@@ -265,6 +270,149 @@ fn ldl_rec<T: FloatT>(
         ways,
         d2,
     )
+}
+
+/// Optimization E: Device-resident blocked right-looking MPFR LDL^T.
+/// Keeps the trailing `n × n` `MpFloat<N>` matrix resident in VRAM across `B = 64/128` panels
+/// so `A22 -= W21 * L21^T` runs on GPU INT8 Tensor Core RNS with zero `A22` PCIe transfers.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn try_ldl_blocked_gpu<T: FloatT>(
+    l: &mut [T],
+    ld: usize,
+    n: usize,
+    first: &[usize],
+    sign: &(dyn Fn(usize) -> T + Sync),
+    reg: Option<(T, T)>,
+    regularize_count: &mut usize,
+    ways: usize,
+    dinv: &mut [T],
+) -> Option<Result<(), &'static str>> {
+    if !T::IS_MPFR || n < 1024 {
+        return None;
+    }
+    let n_limbs = T::precision_bits() / 64;
+    if n_limbs < 4
+        || n_limbs > 16
+        || std::mem::size_of::<T>() != n_limbs * 8 + 8
+        || n.saturating_mul(n).saturating_mul(n) < sdpx_cuda::min_mpfr_work(n_limbs) * 4
+        || !sdpx_cuda::available()
+    {
+        return None;
+    }
+    // SAFETY: verified T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
+    let mut gm = unsafe { sdpx_cuda::GpuMpfrMat::new_raw(n_limbs, n, n) }?;
+    if !unsafe { gm.upload_rect_raw(0, 0, n, n, l, ld) } {
+        return None;
+    }
+
+    // Use wide panels (`256`) so INT8-RNS CRT overhead is minimized while trailing A stays in VRAM.
+    let panel_b = 256usize;
+    let mut p = 0usize;
+    while p < n {
+        let b = panel_b.min(n - p);
+        let pe = p + b;
+        let rem = n - pe;
+
+        // Download only the current (n - p) x b panel from VRAM.
+        if p > 0
+            && !unsafe { gm.download_rect_raw(p, p, n - p, b, &mut l[p * ld + p..], ld) }
+        {
+            return None;
+        }
+
+        // Factor the b x b diagonal block on CPU (exact dynamic regularization & signs).
+        let diag_first: Vec<usize> = first[p..pe]
+            .iter()
+            .map(|&f| f.saturating_sub(p))
+            .collect();
+        let sign_p = |k: usize| sign(p + k);
+        let diag_res = ldl_rec(
+            &mut l[p * ld + p..],
+            ld,
+            b,
+            &diag_first,
+            &sign_p,
+            reg,
+            regularize_count,
+            ways,
+            &mut dinv[p..pe],
+        );
+        if let Err(e) = diag_res {
+            return Some(Err(e));
+        }
+
+        if rem > 0 {
+            // Solve W21 * L11^T = A21 and form L21 = W21 * D1^{-1}.
+            let mut w = zeros(rem * b, ways);
+            let panel_slice = &mut l[p * ld..pe * ld];
+            for_columns(&mut w, rem, b, rem, ways, |j, col| {
+                col.copy_from_slice(&panel_slice[pe + j * ld..pe + j * ld + rem]);
+            });
+            let low: Vec<usize> = first[pe..]
+                .iter()
+                .map(|&f| f.saturating_sub(p).min(b))
+                .collect();
+            solve_unit_lower_t(rem, b, &panel_slice[p..], ld, &mut w, rem, &low, ways);
+            let d1 = &dinv[p..pe];
+            for_columns(panel_slice, ld, b, rem, ways, |j, col| {
+                let dj = d1[j];
+                for (dst, &wj) in col[pe..pe + rem]
+                    .iter_mut()
+                    .zip(&w[j * rem..(j + 1) * rem])
+                {
+                    *dst = wj * dj;
+                }
+            });
+
+            // Schur update A22 -= W21 * L21^T (lower triangle only) in VRAM!
+            let gpu_ok = if rem >= 64 {
+                unsafe { gm.schur_sub_lower_raw(pe, rem, b, &w, rem, &l[p * ld + pe..], ld) }
+            } else {
+                false
+            };
+            if !gpu_ok {
+                // Download remaining trailing block and finish cleanly on CPU.
+                if !unsafe { gm.download_rect_raw(pe, pe, rem, rem, &mut l[pe * ld + pe..], ld) } {
+                    return None;
+                }
+                let mut s = zeros(rem * rem, ways);
+                exact_product(
+                    (b'N', b'T'),
+                    (rem, rem, b),
+                    (&w, rem),
+                    (&l[p * ld + pe..], ld),
+                    &mut s,
+                    ways,
+                );
+                let right = &mut l[pe * ld..];
+                for_columns(right, ld, rem, rem, ways, |a, col| {
+                    for r in a..rem {
+                        col[pe + r] -= s[a + r * rem];
+                    }
+                });
+                drop((w, s));
+                let tail: Vec<usize> = first[pe..]
+                    .iter()
+                    .map(|&f| f.saturating_sub(pe))
+                    .collect();
+                let sign_tail = |k: usize| sign(pe + k);
+                return Some(ldl_rec(
+                    &mut l[pe * ld + pe..],
+                    ld,
+                    rem,
+                    &tail,
+                    &sign_tail,
+                    reg,
+                    regularize_count,
+                    ways,
+                    &mut dinv[pe..],
+                ));
+            }
+        }
+        p = pe;
+    }
+    Some(Ok(()))
 }
 
 /// X·Lᵀ = B for X (`m × n`, overwriting B with leading dimension `ldb`), L

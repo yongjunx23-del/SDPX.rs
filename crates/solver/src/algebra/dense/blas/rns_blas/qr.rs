@@ -95,12 +95,35 @@ pub fn blocked_householder_qr<const N: usize>(
     let mut w2: Vec<F<N>> = Vec::new();
     let mut delta: Vec<F<N>> = Vec::new();
 
+    #[cfg(feature = "cuda")]
+    let mut gpu_mat = if N <= 16
+        && m >= 256
+        && n >= 128
+        && m.saturating_mul(n).saturating_mul(n) >= sdpx_cuda::min_mpfr_work(N)
+        && sdpx_cuda::available()
+    {
+        sdpx_cuda::GpuMpfrMat::new::<N>(m, n).and_then(|mut gm| {
+            gm.upload_rect(0, 0, m, n, a, m).then_some(gm)
+        })
+    } else {
+        None
+    };
+
     // ---- Forward pass: blocked Householder factorization into in-place `V` + `R` ----
     let mut j0 = 0usize;
     while j0 < n {
         let b = NB.min(n - j0);
         let rem_rows = m - j0;
         let rem_cols = n - (j0 + b);
+
+        #[cfg(feature = "cuda")]
+        if j0 > 0 {
+            if let Some(gm) = gpu_mat.as_ref() {
+                if !gm.download_rect(0, j0, m, b, &mut a[j0 * m..(j0 + b) * m], m) {
+                    return false;
+                }
+            }
+        }
 
         // Build compact-WY `(V, T)` on panel columns `j0..j0+b`.
         let mut v_mat = vec![F::<N>::zero(); rem_rows * b];
@@ -173,6 +196,29 @@ pub fn blocked_householder_qr<const N: usize>(
 
         // Trailing update via `RNS-BLAS`: `A_trail -= V * (Tᵀ * (Vᵀ * A_trail))`.
         if rem_cols > 0 {
+            #[cfg(feature = "cuda")]
+            let gpu_updated = if let Some(gm) = gpu_mat.as_mut() {
+                if gm.qr_update(j0, j0 + b, rem_rows, rem_cols, b, &v_mat, &t_mat, true) {
+                    true
+                } else {
+                    // Fallback to CPU for remaining panels: sync trailing cols from VRAM.
+                    let _ = gm.download_rect(
+                        0,
+                        j0 + b,
+                        m,
+                        rem_cols,
+                        &mut a[(j0 + b) * m..n * m],
+                        m,
+                    );
+                    gpu_mat = None;
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(feature = "cuda"))]
+            let gpu_updated = false;
+            if !gpu_updated {
             let trail_off = (j0 + b) * m + j0;
             w1.resize(b * rem_cols, F::zero());
             gemm_or_fallback(
@@ -235,6 +281,7 @@ pub fn blocked_householder_qr<const N: usize>(
                 }
                 _ => trail_slice.chunks_mut(m).enumerate().for_each(sub_col),
             }
+            }
         }
 
         t_panels.push((j0, b, t_mat));
@@ -249,7 +296,43 @@ pub fn blocked_householder_qr<const N: usize>(
     }
 
     // ---- Backward pass (`DORGQR`): form explicit thin `Q = H_0 ... H_{n-1} [I_n; 0]` ----
-    let mut q = vec![F::<N>::zero(); m * n];
+    #[cfg(feature = "cuda")]
+    let mut q_from_gpu = false;
+    #[cfg(not(feature = "cuda"))]
+    let q_from_gpu = false;
+
+    let mut q: Vec<F<N>> = Vec::new();
+    #[cfg(feature = "cuda")]
+    if let Some(mut gm) = gpu_mat {
+        if gm.set_identity() {
+            let mut ok_bwd = true;
+            for &(j0, b, ref t_mat) in t_panels.iter().rev() {
+                let rem_rows = m - j0;
+                let q_cols = n - j0;
+                let mut v_mat = vec![F::<N>::zero(); rem_rows * b];
+                for k in 0..b {
+                    let col = j0 + k;
+                    let v_col = &mut v_mat[k * rem_rows..(k + 1) * rem_rows];
+                    v_col[k] = F::<N>::one();
+                    let tail_len = rem_rows - k - 1;
+                    if tail_len > 0 {
+                        v_col[k + 1..rem_rows]
+                            .copy_from_slice(&a[col * m + j0 + k + 1..(col + 1) * m]);
+                    }
+                }
+                if !gm.qr_update(j0, j0, rem_rows, q_cols, b, &v_mat, t_mat, false) {
+                    ok_bwd = false;
+                    break;
+                }
+            }
+            if ok_bwd && gm.download_rect(0, 0, m, n, a, m) {
+                q_from_gpu = true;
+            }
+        }
+    }
+
+    if !q_from_gpu {
+    q.resize(m * n, F::<N>::zero());
     for i in 0..n {
         q[i + i * m] = F::<N>::one();
     }
@@ -333,6 +416,7 @@ pub fn blocked_householder_qr<const N: usize>(
             _ => q_slice.chunks_mut(m).enumerate().for_each(sub_col),
         }
     }
+    }
 
     // Normalize diagonal signs so `R_{ii} > 0` (matching standard QR convention).
     let neg_sign: Vec<bool> = (0..n).map(|i| r_out[i + i * n] < F::<N>::zero()).collect();
@@ -350,14 +434,17 @@ pub fn blocked_householder_qr<const N: usize>(
             }
         }
     };
+    let q_target: &mut [F<N>] = if q_from_gpu { a } else { &mut q };
     match pool {
         Some(p) if p.current_num_threads() > 1 && n >= 8 => {
-            p.install(|| q.par_chunks_mut(m).enumerate().for_each(flip_q));
+            p.install(|| q_target.par_chunks_mut(m).enumerate().for_each(flip_q));
         }
-        _ => q.chunks_mut(m).enumerate().for_each(flip_q),
+        _ => q_target.chunks_mut(m).enumerate().for_each(flip_q),
     }
 
-    a.copy_from_slice(&q);
+    if !q_from_gpu {
+        a.copy_from_slice(&q);
+    }
     true
 }
 

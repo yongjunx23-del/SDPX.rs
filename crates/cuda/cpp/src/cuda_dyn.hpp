@@ -28,7 +28,10 @@ using CUmodule = void*;
 using CUfunction = void*;
 using CUstream = void*;
 using CUevent = void*;
+using CUgraph = void*;
+using CUgraphExec = void*;
 using CUdeviceptr = uint64_t;
+constexpr int CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1;
 
 constexpr CUresult CUDA_SUCCESS = 0;
 constexpr int CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16;
@@ -159,6 +162,14 @@ struct CudaApi {
     ) = nullptr;
     CUresult (*cuGetErrorString)(CUresult, const char**) = nullptr;
 
+    // Optional CUDA Graph API (eliminates WDDM per-launch latency in db_solve!)
+    CUresult (*cuStreamBeginCapture)(CUstream, int) = nullptr;
+    CUresult (*cuStreamEndCapture)(CUstream, CUgraph*) = nullptr;
+    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec*, CUgraph, uint64_t) = nullptr;
+    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream) = nullptr;
+    CUresult (*cuGraphDestroy)(CUgraph) = nullptr;
+    CUresult (*cuGraphExecDestroy)(CUgraphExec) = nullptr;
+
     // NVRTC API
     nvrtcResult (*nvrtcCreateProgram)(
         nvrtcProgram*, const char*, const char*, int, const char* const*, const char* const*
@@ -275,6 +286,14 @@ struct CudaApi {
         ok &= load_sym(lib_cuda, cuModuleGetGlobal, "cuModuleGetGlobal_v2", "cuModuleGetGlobal");
         ok &= load_sym(lib_cuda, cuLaunchKernel, "cuLaunchKernel");
         ok &= load_sym(lib_cuda, cuGetErrorString, "cuGetErrorString");
+
+        // Optional CUDA Graph symbols (non-fatal if unavailable)
+        load_sym(lib_cuda, cuStreamBeginCapture, "cuStreamBeginCapture_v2", "cuStreamBeginCapture");
+        load_sym(lib_cuda, cuStreamEndCapture, "cuStreamEndCapture");
+        load_sym(lib_cuda, cuGraphInstantiateWithFlags, "cuGraphInstantiateWithFlags");
+        load_sym(lib_cuda, cuGraphLaunch, "cuGraphLaunch");
+        load_sym(lib_cuda, cuGraphDestroy, "cuGraphDestroy");
+        load_sym(lib_cuda, cuGraphExecDestroy, "cuGraphExecDestroy");
 
         ok &= load_sym(lib_nvrtc, nvrtcCreateProgram, "nvrtcCreateProgram");
         ok &= load_sym(lib_nvrtc, nvrtcDestroyProgram, "nvrtcDestroyProgram");

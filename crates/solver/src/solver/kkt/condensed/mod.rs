@@ -915,6 +915,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
         }
         let source = |i: usize| owner.get(i).copied().unwrap_or(i);
+        #[cfg(feature = "cuda")]
+        if let Some(ok) = self.try_assemble_gpu_direct(&owner) {
+            return ok;
+        }
         let parallel_publication = self.scaling_workers > 1 && self.n > 1;
         let timer = crate::receipt::start();
         // Each PSD block owns its contribution buffer. After joining, each
@@ -1133,6 +1137,159 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         crate::receipt::finish("assemble.ore", timer);
         schur.nzval[..self.schur_nnz].is_finite()
+    }
+
+    /// Optimization A: Assemble base (`P` + sparse PSD columns + `elim` + `ore`) on CPU,
+    /// upload packed upper base to `GpuDenseBlock`, and accumulate every GPU-eligible dense PSD
+    /// block directly into `GpuDenseBlock`'s VRAM `d_L` (eliminating `d_packed` D2H, CPU
+    /// `assemble.publish`, and `H` H2D).
+    #[cfg(feature = "cuda")]
+    fn try_assemble_gpu_direct(&mut self, owner: &[usize]) -> Option<bool> {
+        if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>()
+            || self.mpi_world().is_some()
+            || !sdpx_cuda::available()
+        {
+            return None;
+        }
+        // Probe whether the reduced linear solver is a GPU-capable DenseBlockSolver.
+        self.reduced.gpu_db_prepare_schur(self.n)?;
+        let dense = self.schur_nnz == triangular_number(self.n);
+
+        let nblocks = self.blocks.len();
+        let source = |i: usize| owner.get(i).copied().unwrap_or(i);
+        let mut gpu_direct = vec![false; nblocks];
+        let mut mult = vec![0.0f64; nblocks];
+        let mut any_gpu = false;
+        for i in 0..nblocks {
+            let s = source(i);
+            mult[s] += 1.0;
+            if s == i {
+                if let Scaling::Psd(psd) = &mut self.blocks[i].scaling {
+                    if psd.is_gpu_direct_eligible(&self.A.nzval) {
+                        gpu_direct[i] = true;
+                        any_gpu = true;
+                    }
+                }
+            }
+        }
+        if !any_gpu {
+            return None;
+        }
+
+        let has_base = self.P.nnz() > 0
+            || (0..nblocks).any(|i| {
+                let s = source(i);
+                match &self.blocks[s].scaling {
+                    Scaling::Psd(psd) => {
+                        !gpu_direct[s] || psd.columns.iter().any(|c| c.sparse)
+                    }
+                    Scaling::Orthant { .. }
+                    | Scaling::SocElim { .. }
+                    | Scaling::Psd2Elim { .. }
+                    | Scaling::OreElim(_) => true,
+                    _ => false,
+                }
+            });
+
+        if has_base {
+            let timer = crate::receipt::start();
+            let pool = self.pool.clone();
+            let schur = self.reduced.kkt_matrix_mut();
+            match pool.as_deref().filter(|p| p.current_num_threads() > 1) {
+                Some(pool) => pool.install(|| {
+                    schur.nzval[..self.schur_nnz]
+                        .par_chunks_mut(8192)
+                        .for_each(|chunk| chunk.fill(T::zero()))
+                }),
+                None => schur.nzval[..self.schur_nnz].fill(T::zero()),
+            }
+            for j in 0..self.n {
+                for p in self.P.colptr[j]..self.P.colptr[j + 1] {
+                    let i = self.P.rowval[p];
+                    if i <= j {
+                        let dst = if dense {
+                            schur.colptr[j] + i
+                        } else {
+                            schur_position(schur, i, j)
+                        };
+                        schur.nzval[dst] += self.P.nzval[p];
+                    }
+                }
+            }
+            for i in 0..nblocks {
+                let s = source(i);
+                if gpu_direct[s] {
+                    if let Scaling::Psd(psd) = &self.blocks[s].scaling {
+                        psd.add_sparse_only(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                    }
+                } else if let Scaling::Psd(psd) = &mut self.blocks[s].scaling {
+                    psd.add_schur(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                }
+            }
+            let elim = self.eliminated.get_or_insert_with(|| {
+                EliminatedRows::new(
+                    &self.blocks,
+                    &self.A.nzval,
+                    |i, j| {
+                        if dense {
+                            schur.colptr[j] + i
+                        } else {
+                            schur_position(schur, i, j)
+                        }
+                    },
+                    pool.as_deref(),
+                )
+            });
+            elim.accumulate(
+                &mut schur.nzval,
+                &self.blocks,
+                &self.A.nzval,
+                pool.as_deref(),
+            );
+            for block in &mut self.blocks {
+                if let Scaling::OreElim(ore) = &mut block.scaling {
+                    ore.add_schur(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                }
+            }
+            if !schur.nzval[..self.schur_nnz].is_finite() {
+                return Some(false);
+            }
+            crate::receipt::finish("assemble.base", timer);
+        }
+
+        let gpu_timer = crate::receipt::start();
+        let db = self
+            .reduced
+            .gpu_db_init_schur_from_kkt(self.n, self.schur_nnz, !has_base)?;
+        for i in 0..nblocks {
+            if gpu_direct[i] && mult[i] > 0.0 {
+                if let Scaling::Psd(psd) = &mut self.blocks[i].scaling {
+                    if !psd.eval_gpu_add_db(&self.A.nzval, db, mult[i]) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut diag_out = vec![0.0f64; self.n];
+        if !db.get_diag(&mut diag_out) {
+            return None;
+        }
+        crate::receipt::finish("assemble.gpu_direct", gpu_timer);
+
+        if !diag_out.iter().all(|v| v.is_finite()) {
+            return Some(false);
+        }
+        // Mirror the exact assembled diagonal back into KKT.nzval so static regularization
+        // (`norm_inf` of diagonal) and `diag_shift` recovery see the true Schur diagonal.
+        let schur = self.reduced.kkt_matrix_mut();
+        for (j, &d) in diag_out.iter().enumerate() {
+            let diag_pos = schur.colptr[j + 1] - 1;
+            debug_assert_eq!(schur.rowval[diag_pos], j);
+            // SAFETY: T == f64.
+            schur.nzval[diag_pos] = unsafe { *(&d as *const f64 as *const T) };
+        }
+        self.reduced.gpu_db_mark_preloaded(diag_out);
+        Some(true)
     }
 
     pub(crate) fn fused_sampled(&self) -> bool {

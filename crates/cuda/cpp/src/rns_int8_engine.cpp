@@ -156,11 +156,20 @@ struct SdpxCudaDenseBlock {
     SdpxCudaDenseLdl* ldl_h = nullptr;
     SdpxCudaDenseLdl* ldl_s = nullptr;
     CUdeviceptr d_Y = 0;
+    CUdeviceptr d_B_orig = 0;
+    CUdeviceptr d_C_orig = 0;
+    CUdeviceptr d_c_diag = 0;
     CUdeviceptr d_u = 0;
     CUdeviceptr d_v = 0;
     CUdeviceptr d_diag = 0;
+    CUdeviceptr d_shift = 0;
+    CUdeviceptr d_res_x = 0;
+    CUdeviceptr d_res_y = 0;
+    int32_t has_nonzero_c = 0;
     int32_t rhs_cap = 0;
     int32_t valid = 0;
+    int32_t diag_set = 0;
+    CUgraphExec solve_graph[2] = { nullptr, nullptr };
     SdpxCudaCtx* owner = nullptr;
 };
 
@@ -179,12 +188,55 @@ struct SdpxCudaPsdSchur {
     CUdeviceptr d_col_pos = 0;
     CUdeviceptr d_col_val = 0;
     CUdeviceptr d_col_map = 0;
+    CUdeviceptr d_global_col = 0;
     CUdeviceptr d_ginv = 0;
     CUdeviceptr d_Dvec = 0;
     CUdeviceptr d_packed = 0;
     CUdeviceptr d_T = 0;
     CUdeviceptr d_M = 0;
     SdpxCudaCtx* owner = nullptr;
+};
+
+struct SdpxCudaSocPanel {
+    int32_t n_limbs = 0;
+    int32_t acc_limbs = 0;
+    int32_t k = 0;
+    int32_t d = 0;
+    int32_t n_blocks = 0;
+    int32_t total_mat_elems = 0;
+    CUdeviceptr d_row_off = 0;
+    CUdeviceptr d_blk_dim = 0;
+    CUdeviceptr d_mat_off = 0;
+    CUdeviceptr d_M = 0;
+    CUdeviceptr d_A = 0;
+    CUdeviceptr d_B = 0;
+    CUdeviceptr d_B_grp = 0;
+    CUdeviceptr d_row_lo = 0;
+    CUdeviceptr d_row_hi = 0;
+    CUdeviceptr d_row_ids = 0;
+    CUdeviceptr d_bad = 0;
+    CUdeviceptr d_G_tmp = 0;
+    CUdeviceptr d_G_acc = 0;
+    CUdeviceptr d_G_out = 0;
+    std::vector<int32_t> h_lo;
+    std::vector<int32_t> h_hi;
+    std::vector<int32_t> h_ids;
+    SdpxCudaCtx* owner = nullptr;
+};
+
+struct SdpxCudaMpfrMat {
+    int32_t n_limbs = 0;
+    int32_t rows = 0;
+    int32_t cols = 0;
+    int32_t pool_slot = -1;
+    CUdeviceptr d_data = 0;
+    ScratchBuffer tmp1, tmp2, tmp3, tmp4;
+    SdpxCudaCtx* owner = nullptr;
+};
+
+struct MpfrMatPoolSlot {
+    bool in_use = false;
+    ScratchBuffer data, tmp1, tmp2, tmp3, tmp4;
 };
 
 struct SdpxCudaCtx {
@@ -227,11 +279,22 @@ struct SdpxCudaCtx {
     CUfunction fn_gemv_t = nullptr;
     CUfunction fn_symv_upper_col = nullptr;
     CUfunction fn_symv_upper_row = nullptr;
+    CUfunction fn_scatter_csc_upper = nullptr;
+    CUfunction fn_unpack_packed_upper = nullptr;
+    CUfunction fn_mirror_u2l_shifted = nullptr;
+    CUfunction fn_extract_diag = nullptr;
     CUfunction fn_psd_ga_batch = nullptr;
     CUfunction fn_psd_t_ginv_tiled = nullptr;
     CUfunction fn_psd_pack_svec = nullptr;
     CUfunction fn_psd_dot_packed = nullptr;
+    CUfunction fn_psd_dot_add_upper = nullptr;
     CUfunction fn_batched_svd_f64 = nullptr;
+    CUfunction fn_mpfr_soc_scale_rows = nullptr;
+    CUfunction fn_mpfr_gather_rows = nullptr;
+    CUfunction fn_mpfr_accum_packed_add = nullptr;
+    CUfunction fn_mpfr_round_limbs = nullptr;
+    CUfunction fn_mpfr_mat_sub_neg = nullptr;
+    CUfunction fn_mpfr_mat_set_identity = nullptr;
 
     SdpxCudaDeviceInfo info{};
     double vram_fraction = 0.8;
@@ -242,6 +305,7 @@ struct SdpxCudaCtx {
     ScratchArena tile_arena;  // C_i32 + rem_u16 + CRT scratch
     ScratchArena scan_arena;  // tiny exponent scan arrays
     ScratchBuffer dev_a_buf, dev_b_buf, dev_c_buf, svd_buf;
+    MpfrMatPoolSlot mpfr_pool[2];
     std::vector<uint8_t> host_stage; // fallback host staging
     void* pinned_stage = nullptr;
     size_t pinned_cap = 0;
@@ -348,7 +412,7 @@ struct SdpxCudaCtx {
     bool compile_and_load_kernels() {
         std::string arch = "compute_" + std::to_string(info.cc_major) + std::to_string(info.cc_minor);
         if (info.cc_major > 9 || (info.cc_major == 9 && info.cc_minor > 0)) arch = "compute_90";
-        std::string key_str = arch + "|v8-p23-smem-mpfr-coal-psd-pinned|" + std::string(kRnsKernelsCu);
+        std::string key_str = arch + "|v12-p6-resilient-spd|" + std::string(kRnsKernelsCu);
         uint64_t h = fnv1a_64(key_str.data(), key_str.size());
 
         std::string ptx;
@@ -437,11 +501,22 @@ struct SdpxCudaCtx {
         if (!get_fn(fn_gemv_t, "gemv_t_colmajor_f64")) return false;
         if (!get_fn(fn_symv_upper_col, "symv_upper_col_sub_f64")) return false;
         if (!get_fn(fn_symv_upper_row, "symv_upper_row_sub_f64")) return false;
+        if (!get_fn(fn_scatter_csc_upper, "scatter_csc_upper_f64")) return false;
+        if (!get_fn(fn_unpack_packed_upper, "unpack_packed_upper_f64")) return false;
+        if (!get_fn(fn_mirror_u2l_shifted, "mirror_upper_to_lower_shifted_f64")) return false;
+        if (!get_fn(fn_extract_diag, "extract_diag_f64")) return false;
         if (!get_fn(fn_psd_ga_batch, "psd_ga_batch_f64")) return false;
         if (!get_fn(fn_psd_t_ginv_tiled, "psd_t_ginv_svec_tiled_f64")) return false;
         if (!get_fn(fn_psd_pack_svec, "psd_pack_svec_f64")) return false;
         if (!get_fn(fn_psd_dot_packed, "psd_dot_packed_f64")) return false;
+        if (!get_fn(fn_psd_dot_add_upper, "psd_dot_add_upper_f64")) return false;
         if (!get_fn(fn_batched_svd_f64, "batched_jacobi_svd_f64")) return false;
+        if (!get_fn(fn_mpfr_soc_scale_rows, "mpfr_soc_scale_rows")) return false;
+        if (!get_fn(fn_mpfr_gather_rows, "mpfr_gather_rows")) return false;
+        if (!get_fn(fn_mpfr_accum_packed_add, "mpfr_accum_packed_add")) return false;
+        if (!get_fn(fn_mpfr_round_limbs, "mpfr_round_limbs")) return false;
+        if (!get_fn(fn_mpfr_mat_sub_neg, "mpfr_mat_sub_neg")) return false;
+        if (!get_fn(fn_mpfr_mat_set_identity, "mpfr_mat_set_identity")) return false;
 
         // Upload fixed 18-modulus f64 tables to __constant__ memory once!
         RnsPlanHost f64_plan = build_rns_plan(F64_MOD1, 0);
@@ -532,6 +607,13 @@ struct SdpxCudaCtx {
         if (dev_b_buf.ptr) api.cuMemFree(dev_b_buf.ptr);
         if (dev_c_buf.ptr) api.cuMemFree(dev_c_buf.ptr);
         if (svd_buf.ptr) api.cuMemFree(svd_buf.ptr);
+        for (int s = 0; s < 2; ++s) {
+            if (mpfr_pool[s].data.ptr) api.cuMemFree(mpfr_pool[s].data.ptr);
+            if (mpfr_pool[s].tmp1.ptr) api.cuMemFree(mpfr_pool[s].tmp1.ptr);
+            if (mpfr_pool[s].tmp2.ptr) api.cuMemFree(mpfr_pool[s].tmp2.ptr);
+            if (mpfr_pool[s].tmp3.ptr) api.cuMemFree(mpfr_pool[s].tmp3.ptr);
+            if (mpfr_pool[s].tmp4.ptr) api.cuMemFree(mpfr_pool[s].tmp4.ptr);
+        }
         if (mod) api.cuModuleUnload(mod);
         if (cublas) api.cublasDestroy(cublas);
         if (stream_compute) api.cuStreamDestroy(stream_compute);
@@ -605,6 +687,14 @@ void sdpx_cuda_trim_scratch(SdpxCudaCtx* ctx) {
     if (ctx->dev_b_buf.ptr) { ctx->api.cuMemFree(ctx->dev_b_buf.ptr); ctx->dev_b_buf = {}; }
     if (ctx->dev_c_buf.ptr) { ctx->api.cuMemFree(ctx->dev_c_buf.ptr); ctx->dev_c_buf = {}; }
     if (ctx->svd_buf.ptr) { ctx->api.cuMemFree(ctx->svd_buf.ptr); ctx->svd_buf = {}; }
+    for (int s = 0; s < 2; ++s) {
+        if (!ctx->mpfr_pool[s].in_use) {
+            auto frb = [&](ScratchBuffer& b) { if (b.ptr) { ctx->api.cuMemFree(b.ptr); b = {}; } };
+            frb(ctx->mpfr_pool[s].data);
+            frb(ctx->mpfr_pool[s].tmp1); frb(ctx->mpfr_pool[s].tmp2);
+            frb(ctx->mpfr_pool[s].tmp3); frb(ctx->mpfr_pool[s].tmp4);
+        }
+    }
 }
 
 const char* sdpx_cuda_last_error(SdpxCudaCtx* ctx) { return ctx ? ctx->last_err.c_str() : "null context"; }
@@ -1039,9 +1129,10 @@ static int32_t run_mpfr_rns_product(
     for (int32_t c0 = 0; c0 < n && ok; c0 += block_n) {
         int32_t cur_n = std::min(block_n, n - c0);
         int32_t cur_np = align32(cur_n);
-        int32_t r_limit = is_syrk ? std::min(m, c0 + cur_n) : m;
+        int32_t r_start = (is_syrk && upper_only < 0) ? c0 : 0;
+        int32_t r_limit = (is_syrk && upper_only > 0) ? std::min(m, c0 + cur_n) : m;
 
-        for (int32_t r0 = 0; r0 < r_limit && ok; r0 += block_m) {
+        for (int32_t r0 = r_start; r0 < r_limit && ok; r0 += block_m) {
             int32_t cur_m = std::min(block_m, r_limit - r0);
             int32_t cur_mp = align32(cur_m);
             long long stride_c = static_cast<long long>(cur_mp) * cur_np;
@@ -2209,7 +2300,7 @@ static void gpu_trsv_lower_unit_dev(
             int32_t rem = n - (p + b);
             void* args_u[] = { &d_L, &ldL, &d_X, &ldX, &nrhs, &p, &b, &n };
             ctx->api.cuLaunchKernel(
-                ctx->fn_trsv_l_upd, (rem + 255) / 256, nrhs, 1, 256, 1, 1, 0, st, args_u, nullptr
+                ctx->fn_trsv_l_upd, (rem + 127) / 128, nrhs, 1, 128, 1, 1, 0, st, args_u, nullptr
             );
         }
     }
@@ -2351,29 +2442,101 @@ SdpxCudaDenseBlock* sdpx_cuda_db_create(SdpxCudaCtx* ctx, int32_t n, int32_t m) 
     if (m > 0) {
         db->ldl_s = sdpx_cuda_ldl_f64_create(ctx, m);
         if (!db->ldl_s ||
-            !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_Y, static_cast<size_t>(n) * m * sizeof(double)), "db_alloc(Y)")) {
+            !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_Y, static_cast<size_t>(n) * m * sizeof(double)), "db_alloc(Y)") ||
+            !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_B_orig, static_cast<size_t>(n) * m * sizeof(double)), "db_alloc(B_orig)") ||
+            !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_C_orig, static_cast<size_t>(m) * m * sizeof(double)), "db_alloc(C_orig)") ||
+            !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_c_diag, static_cast<size_t>(m) * sizeof(double)), "db_alloc(c_diag)")) {
             sdpx_cuda_db_destroy(db.release());
             return nullptr;
         }
     }
-    if (!ctx->check_cu(ctx->api.cuMemAlloc(&db->d_diag, static_cast<size_t>(n) * sizeof(double)), "db_alloc(diag)")) {
+    int32_t total = n + m;
+    int32_t init_cap = 4;
+    if (!ctx->check_cu(ctx->api.cuMemAlloc(&db->d_diag, static_cast<size_t>(n) * sizeof(double)), "db_alloc(diag)") ||
+        !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_shift, static_cast<size_t>(n) * sizeof(double)), "db_alloc(shift)") ||
+        !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_res_x, static_cast<size_t>(total) * sizeof(double)), "db_alloc(res_x)") ||
+        !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_res_y, static_cast<size_t>(total) * sizeof(double)), "db_alloc(res_y)") ||
+        !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_u, static_cast<size_t>(n) * init_cap * sizeof(double)), "db_alloc(u)") ||
+        (m > 0 && !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_v, static_cast<size_t>(m) * init_cap * sizeof(double)), "db_alloc(v)"))) {
         sdpx_cuda_db_destroy(db.release());
         return nullptr;
     }
+    db->rhs_cap = init_cap;
     return db.release();
+}
+
+static void db_clear_solve_graphs(SdpxCudaDenseBlock* db) {
+    if (!db || !db->owner) return;
+    auto& api = db->owner->api;
+    if (!api.cuGraphExecDestroy) return;
+    for (int i = 0; i < 2; ++i) {
+        if (db->solve_graph[i]) {
+            api.cuGraphExecDestroy(db->solve_graph[i]);
+            db->solve_graph[i] = nullptr;
+        }
+    }
 }
 
 void sdpx_cuda_db_destroy(SdpxCudaDenseBlock* db) {
     if (!db) return;
+    if (db->owner) {
+        db->owner->api.cuCtxSetCurrent(db->owner->cu_ctx);
+        db_clear_solve_graphs(db);
+    }
     if (db->ldl_h) { sdpx_cuda_ldl_f64_destroy(db->ldl_h); db->ldl_h = nullptr; }
     if (db->ldl_s) { sdpx_cuda_ldl_f64_destroy(db->ldl_s); db->ldl_s = nullptr; }
     if (db->owner) {
         auto& api = db->owner->api;
         api.cuCtxSetCurrent(db->owner->cu_ctx);
         auto fr = [&](CUdeviceptr& p) { if (p) { api.cuMemFree(p); p = 0; } };
-        fr(db->d_Y); fr(db->d_u); fr(db->d_v); fr(db->d_diag);
+        fr(db->d_Y); fr(db->d_B_orig); fr(db->d_C_orig); fr(db->d_c_diag);
+        fr(db->d_u); fr(db->d_v); fr(db->d_diag); fr(db->d_shift);
+        fr(db->d_res_x); fr(db->d_res_y);
     }
     delete db;
+}
+
+static int32_t db_factor_ys_part(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* y_col_major,
+    const double* s_upper_col_major,
+    int32_t spd_reg,
+    double reg_eps,
+    double reg_delta
+) {
+    int32_t n = db->n, m = db->m;
+    if (m <= 0) return 1;
+    if (!y_col_major || !s_upper_col_major || !db->ldl_s) return 0;
+    CUstream st = ctx->stream_compute;
+    int8_t pos_sign = 1;
+    size_t y_bytes = static_cast<size_t>(n) * m * sizeof(double);
+    size_t s_bytes = static_cast<size_t>(m) * m * sizeof(double);
+    ctx->api.cuMemcpyHtoDAsync(db->ldl_s->d_signs, &pos_sign, 1, st);
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_Y, y_col_major, y_bytes, st), "db_h2d(Y)")) return 0;
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->ldl_s->d_L, s_upper_col_major, s_bytes, st), "db_h2d(S)")) return 0;
+    // Save pristine B and upper C in VRAM for zero-atomic GPU full residual!
+    if (!ctx->check_cu(ctx->api.cuMemcpyDtoDAsync(db->d_B_orig, db->d_Y, y_bytes, st), "db_d2d(B_orig)")) return 0;
+    if (!ctx->check_cu(ctx->api.cuMemcpyDtoDAsync(db->d_C_orig, db->ldl_s->d_L, s_bytes, st), "db_d2d(C_orig)")) return 0;
+
+    if (!gpu_trsm_lower_unit_dev(ctx, db->ldl_h->d_L, n, db->d_Y, n, n, m)) return 0;
+    {
+        int32_t mode = 1; // rsqrt(d_H)
+        void* args_sc[] = { &db->d_Y, &db->ldl_h->d_d, &db->d_Y, &n, &m, &n, &mode };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_scale_rows_vec, (n + 15) / 16, (m + 15) / 16, 1, 16, 16, 1, 0, st, args_sc, nullptr
+        );
+    }
+    if (!run_gemm_f64_dev_impl(
+            ctx, 'T', 'N', m, m, n,
+            1.0, db->d_Y, n, db->d_Y, n,
+            1.0, db->ldl_s->d_L, m,
+            1 /* upper_only */, false, nullptr)) return 0;
+    {
+        void* args_m[] = { &db->ldl_s->d_L, &db->ldl_s->d_orig_diag, &m };
+        ctx->api.cuLaunchKernel(ctx->fn_mirror_u2l, (m + 15) / 16, (m + 15) / 16, 1, 16, 16, 1, 0, st, args_m, nullptr);
+    }
+    return run_ldl_f64_dev_impl(ctx, db->ldl_s, m, 1, spd_reg, reg_eps, reg_delta, nullptr);
 }
 
 int32_t sdpx_cuda_db_factor(
@@ -2388,9 +2551,10 @@ int32_t sdpx_cuda_db_factor(
 ) {
     if (!ctx || !db || !h_upper_col_major) return 0;
     db->valid = 0;
+    db->diag_set = 0;
     ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
     CUstream st = ctx->stream_compute;
-    int32_t n = db->n, m = db->m;
+    int32_t n = db->n;
     int32_t spd_reg = has_reg ? 2 : 0;
 
     int8_t pos_sign = 1;
@@ -2403,81 +2567,215 @@ int32_t sdpx_cuda_db_factor(
         void* args_m[] = { &db->ldl_h->d_L, &db->ldl_h->d_orig_diag, &n };
         ctx->api.cuLaunchKernel(ctx->fn_mirror_u2l, (n + 15) / 16, (n + 15) / 16, 1, 16, 16, 1, 0, st, args_m, nullptr);
     }
-    if (!run_ldl_f64_dev_impl(ctx, db->ldl_h, n, 1, spd_reg, reg_eps, reg_delta, nullptr)) return 0;
-
-    // 2. If m > 0: upload Y & S, solve Y = D_H^{-1/2} L_H^{-1} Y, S += Y^T Y, factor S = L_S D_S L_S^T
-    if (m > 0) {
-        if (!y_col_major || !s_upper_col_major || !db->ldl_s) return 0;
-        size_t y_bytes = static_cast<size_t>(n) * m * sizeof(double);
-        size_t s_bytes = static_cast<size_t>(m) * m * sizeof(double);
-        ctx->api.cuMemcpyHtoDAsync(db->ldl_s->d_signs, &pos_sign, 1, st);
-        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_Y, y_col_major, y_bytes, st), "db_h2d(Y)")) return 0;
-        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->ldl_s->d_L, s_upper_col_major, s_bytes, st), "db_h2d(S)")) return 0;
-
-        if (!gpu_trsm_lower_unit_dev(ctx, db->ldl_h->d_L, n, db->d_Y, n, n, m)) return 0;
-        {
-            int32_t mode = 1; // rsqrt(d_H)
-            void* args_sc[] = { &db->d_Y, &db->ldl_h->d_d, &db->d_Y, &n, &m, &n, &mode };
-            ctx->api.cuLaunchKernel(
-                ctx->fn_scale_rows_vec, (n + 15) / 16, (m + 15) / 16, 1, 16, 16, 1, 0, st, args_sc, nullptr
-            );
-        }
-        if (!run_gemm_f64_dev_impl(
-                ctx, 'T', 'N', m, m, n,
-                1.0, db->d_Y, n, db->d_Y, n,
-                1.0, db->ldl_s->d_L, m,
-                1 /* upper_only */, false, nullptr)) return 0;
-        {
-            void* args_m[] = { &db->ldl_s->d_L, &db->ldl_s->d_orig_diag, &m };
-            ctx->api.cuLaunchKernel(ctx->fn_mirror_u2l, (m + 15) / 16, (m + 15) / 16, 1, 16, 16, 1, 0, st, args_m, nullptr);
-        }
-        if (!run_ldl_f64_dev_impl(ctx, db->ldl_s, m, 1, spd_reg, reg_eps, reg_delta, nullptr)) return 0;
+    if (!run_ldl_f64_dev_impl(ctx, db->ldl_h, n, 1, spd_reg, reg_eps, reg_delta, nullptr) ||
+        !db_factor_ys_part(ctx, db, y_col_major, s_upper_col_major, spd_reg, reg_eps, reg_delta)) {
+        if (!has_reg) return 0;
+        // Resilient near-singular SPD retry (clamps numerical cancellation pivots like QDLDL
+        // without paying a ~10s sparse AMD/QDLDL fallback; genuinely indefinite pivots still fail).
+        void* args_m2[] = { &db->ldl_h->d_L, &db->ldl_h->d_orig_diag, &n };
+        ctx->api.cuLaunchKernel(ctx->fn_mirror_u2l, (n + 15) / 16, (n + 15) / 16, 1, 16, 16, 1, 0, st, args_m2, nullptr);
+        if (!run_ldl_f64_dev_impl(ctx, db->ldl_h, n, 1, 3, reg_eps, reg_delta, nullptr)) return 0;
+        if (!db_factor_ys_part(ctx, db, y_col_major, s_upper_col_major, 3, reg_eps, reg_delta)) return 0;
     }
 
-    // ZERO D2H of H, Y, or S! Everything stays resident in VRAM for solve & residual!
     db->valid = 1;
     return 1;
 }
 
-int32_t sdpx_cuda_db_solve(
+int32_t sdpx_cuda_db_zero_h(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db
+) {
+    if (!ctx || !db || !db->ldl_h) return 0;
+    db->valid = 0;
+    db->diag_set = 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    size_t h_bytes = static_cast<size_t>(db->n) * static_cast<size_t>(db->n) * sizeof(double);
+    return ctx->check_cu(ctx->api.cuMemsetD8Async(db->ldl_h->d_L, 0, h_bytes, ctx->stream_compute), "db_zero_h") ? 1 : 0;
+}
+
+int32_t sdpx_cuda_db_upload_packed_h(
     SdpxCudaCtx* ctx,
     SdpxCudaDenseBlock* db,
-    int32_t nrhs,
-    double* x_col_major,
-    const double* b_col_major
+    const double* h_packed_upper
 ) {
-    if (!ctx || !db || !db->valid || nrhs <= 0 || !x_col_major || !b_col_major) return 0;
+    if (!ctx || !db || !h_packed_upper) return 0;
+    db->valid = 0;
+    db->diag_set = 0;
     ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
     CUstream st = ctx->stream_compute;
-    int32_t n = db->n, m = db->m;
-    int32_t total = n + m;
+    int32_t n = db->n;
+    size_t packed_bytes = (static_cast<size_t>(n) * (static_cast<size_t>(n) + 1) / 2) * sizeof(double);
+    if (!ctx->ensure_buf(ctx->dev_a_buf, packed_bytes)) return 0;
+    if (!ctx->h2d_pinned_stream(ctx->dev_a_buf.ptr, h_packed_upper, packed_bytes, st, "db_h2d(packed_H)")) return 0;
+    void* args[] = { &n, &ctx->dev_a_buf.ptr, &db->ldl_h->d_L };
+    ctx->api.cuLaunchKernel(
+        ctx->fn_unpack_packed_upper,
+        (n + 15) / 16, (n + 15) / 16, 1,
+        16, 16, 1, 0, st, args, nullptr
+    );
+    return 1;
+}
 
-    if (nrhs > db->rhs_cap) {
-        if (db->d_u) { ctx->api.cuMemFree(db->d_u); db->d_u = 0; }
-        if (db->d_v) { ctx->api.cuMemFree(db->d_v); db->d_v = 0; }
-        db->rhs_cap = 0;
-        int32_t cap = std::max(nrhs, 4);
-        if (!ctx->check_cu(ctx->api.cuMemAlloc(&db->d_u, static_cast<size_t>(n) * cap * sizeof(double)), "db_alloc(u)")) return 0;
-        if (m > 0 && !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_v, static_cast<size_t>(m) * cap * sizeof(double)), "db_alloc(v)")) return 0;
-        db->rhs_cap = cap;
+int32_t sdpx_cuda_db_upload_csc_h(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const int32_t* col_ptr,
+    const int32_t* row_val,
+    const double* nz_val
+) {
+    if (!ctx || !db || !col_ptr) return 0;
+    db->valid = 0;
+    db->diag_set = 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n;
+    size_t h_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * sizeof(double);
+    if (!ctx->check_cu(ctx->api.cuMemsetD8Async(db->ldl_h->d_L, 0, h_bytes, st), "db_zero_csc_h")) return 0;
+    size_t nnz = static_cast<size_t>(col_ptr[n]);
+    if (nnz == 0) return 1;
+    if (!row_val || !nz_val) return 0;
+
+    size_t cp_bytes = align_up(static_cast<size_t>(n + 1) * sizeof(int32_t), 256);
+    size_t rv_bytes = align_up(nnz * sizeof(int32_t), 256);
+    size_t nz_bytes = nnz * sizeof(double);
+    if (!ctx->ensure_buf(ctx->dev_a_buf, cp_bytes + rv_bytes + nz_bytes)) return 0;
+    CUdeviceptr d_cp = ctx->dev_a_buf.ptr;
+    CUdeviceptr d_rv = d_cp + cp_bytes;
+    CUdeviceptr d_nz = d_rv + rv_bytes;
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(d_cp, col_ptr, static_cast<size_t>(n + 1) * sizeof(int32_t), st), "db_csc(cp)")) return 0;
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(d_rv, row_val, nnz * sizeof(int32_t), st), "db_csc(rv)")) return 0;
+    if (!ctx->h2d_pinned_stream(d_nz, nz_val, nz_bytes, st, "db_csc(nz)")) return 0;
+
+    void* args[] = { &n, &d_cp, &d_rv, &d_nz, &db->ldl_h->d_L };
+    ctx->api.cuLaunchKernel(ctx->fn_scatter_csc_upper, n, 1, 1, 128, 1, 1, 0, st, args, nullptr);
+    return 1;
+}
+
+int32_t sdpx_cuda_db_get_diag(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    double* diag_out
+) {
+    if (!ctx || !db || !diag_out) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n;
+    void* args[] = { &n, &db->ldl_h->d_L, &db->d_diag };
+    ctx->api.cuLaunchKernel(ctx->fn_extract_diag, (n + 255) / 256, 1, 1, 256, 1, 1, 0, st, args, nullptr);
+    size_t n_bytes = static_cast<size_t>(n) * sizeof(double);
+    if (!ctx->check_cu(ctx->api.cuMemcpyDtoHAsync(diag_out, db->d_diag, n_bytes, st), "db_d2h(diag)")) return 0;
+    if (!ctx->check_cu(ctx->api.cuStreamSynchronize(st), "db_diag_sync")) return 0;
+    db->diag_set = 1;
+    return 1;
+}
+
+int32_t sdpx_cuda_db_factor_preloaded(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* diag_shift,
+    const double* y_col_major,
+    const double* s_upper_col_major,
+    int32_t has_reg,
+    double reg_eps,
+    double reg_delta
+) {
+    if (!ctx || !db || !diag_shift) return 0;
+    db->valid = 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n;
+    int32_t spd_reg = has_reg ? 2 : 0;
+
+    int8_t pos_sign = 1;
+    ctx->api.cuMemcpyHtoDAsync(db->ldl_h->d_signs, &pos_sign, 1, st);
+    size_t n_bytes = static_cast<size_t>(n) * sizeof(double);
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_shift, diag_shift, n_bytes, st), "db_h2d(shift)")) return 0;
+    if (!db->diag_set) {
+        void* args_ed[] = { &n, &db->ldl_h->d_L, &db->d_diag };
+        ctx->api.cuLaunchKernel(ctx->fn_extract_diag, (n + 255) / 256, 1, 1, 256, 1, 1, 0, st, args_ed, nullptr);
+        db->diag_set = 1;
+    }
+    {
+        void* args_ms[] = { &db->ldl_h->d_L, &db->d_shift, &db->d_diag, &db->ldl_h->d_orig_diag, &n };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mirror_u2l_shifted,
+            (n + 15) / 16, (n + 15) / 16, 1,
+            16, 16, 1, 0, st, args_ms, nullptr
+        );
+    }
+    if (!run_ldl_f64_dev_impl(ctx, db->ldl_h, n, 1, spd_reg, reg_eps, reg_delta, nullptr) ||
+        !db_factor_ys_part(ctx, db, y_col_major, s_upper_col_major, spd_reg, reg_eps, reg_delta)) {
+        if (!has_reg) return 0;
+        // Resilient near-singular SPD retry (re-mirrors pristine upper H + d_diag + d_shift).
+        void* args_ms2[] = { &db->ldl_h->d_L, &db->d_shift, &db->d_diag, &db->ldl_h->d_orig_diag, &n };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mirror_u2l_shifted,
+            (n + 15) / 16, (n + 15) / 16, 1,
+            16, 16, 1, 0, st, args_ms2, nullptr
+        );
+        if (!run_ldl_f64_dev_impl(ctx, db->ldl_h, n, 1, 3, reg_eps, reg_delta, nullptr)) return 0;
+        if (!db_factor_ys_part(ctx, db, y_col_major, s_upper_col_major, 3, reg_eps, reg_delta)) return 0;
     }
 
-    size_t u_bytes = static_cast<size_t>(n) * nrhs * sizeof(double);
-    size_t v_bytes = static_cast<size_t>(m) * nrhs * sizeof(double);
-    if (nrhs == 1) {
-        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_u, b_col_major, u_bytes, st), "db_h2d(u1)")) return 0;
-        if (m > 0 && !ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_v, b_col_major + n, v_bytes, st), "db_h2d(v1)")) return 0;
-    } else {
-        uint8_t* stage = ctx->ensure_stage(u_bytes + v_bytes);
-        double* su = reinterpret_cast<double*>(stage);
-        double* sv = su + static_cast<size_t>(n) * nrhs;
-        for (int32_t c = 0; c < nrhs; ++c) {
-            std::memcpy(su + static_cast<size_t>(c) * n, b_col_major + static_cast<size_t>(c) * total, static_cast<size_t>(n) * sizeof(double));
-            if (m > 0) std::memcpy(sv + static_cast<size_t>(c) * m, b_col_major + static_cast<size_t>(c) * total + n, static_cast<size_t>(m) * sizeof(double));
+    db->valid = 1;
+    return 1;
+}
+
+int32_t sdpx_cuda_db_download_h_upper(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    double* h_upper_col_major
+) {
+    if (!ctx || !db || !h_upper_col_major) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n;
+    size_t h_bytes = static_cast<size_t>(n) * n * sizeof(double);
+    if (!ctx->d2h_pinned_sync(h_upper_col_major, db->ldl_h->d_L, h_bytes, st, "db_d2h(H_upper)")) return 0;
+    if (db->diag_set) {
+        std::vector<double> diag(static_cast<size_t>(n));
+        if (!ctx->check_cu(ctx->api.cuMemcpyDtoH(diag.data(), db->d_diag, static_cast<size_t>(n) * sizeof(double)), "db_d2h(H_diag)")) return 0;
+        for (int32_t j = 0; j < n; ++j) {
+            h_upper_col_major[static_cast<size_t>(j) * n + j] = diag[j];
         }
-        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_u, su, u_bytes, st), "db_h2d(u)")) return 0;
-        if (m > 0 && !ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_v, sv, v_bytes, st), "db_h2d(v)")) return 0;
     }
+    return 1;
+}
+
+int32_t sdpx_cuda_db_set_c_diag(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* c_diag,
+    int32_t has_nonzero_c
+) {
+    if (!ctx || !db) return 0;
+    db->has_nonzero_c = has_nonzero_c ? 1 : 0;
+    if (db->m <= 0 || !has_nonzero_c) return 1;
+    if (!c_diag) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    size_t m_bytes = static_cast<size_t>(db->m) * sizeof(double);
+    return ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_c_diag, c_diag, m_bytes, st), "db_h2d(c_diag)") ? 1 : 0;
+}
+
+int32_t sdpx_cuda_db_set_diag(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* k_diag
+) {
+    if (!ctx || !db || !k_diag) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    size_t n_bytes = static_cast<size_t>(db->n) * sizeof(double);
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_diag, k_diag, n_bytes, st), "db_h2d(k_diag)")) return 0;
+    db->diag_set = 1;
+    return 1;
+}
+
+static void launch_db_solve_kernels(SdpxCudaCtx* ctx, SdpxCudaDenseBlock* db, int32_t nrhs) {
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n, m = db->m;
 
     // 1. u = U_h^{-T} b_u = D_H^{-1/2} L_H^{-1} b_u
     gpu_trsv_lower_unit_dev(ctx, db->ldl_h->d_L, n, db->d_u, n, n, nrhs);
@@ -2512,6 +2810,77 @@ int32_t sdpx_cuda_db_solve(
         ctx->api.cuLaunchKernel(ctx->fn_scale_rows_vec, (n + 255) / 256, nrhs, 1, 256, 1, 1, 0, st, args_sc, nullptr);
     }
     gpu_trsv_lower_unit_t_dev(ctx, db->ldl_h->d_L, n, db->d_u, n, n, nrhs);
+}
+
+int32_t sdpx_cuda_db_solve(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    int32_t nrhs,
+    double* x_col_major,
+    const double* b_col_major
+) {
+    if (!ctx || !db || !db->valid || nrhs <= 0 || !x_col_major || !b_col_major) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n, m = db->m;
+    int32_t total = n + m;
+
+    if (nrhs > db->rhs_cap) {
+        db_clear_solve_graphs(db);
+        if (db->d_u) { ctx->api.cuMemFree(db->d_u); db->d_u = 0; }
+        if (db->d_v) { ctx->api.cuMemFree(db->d_v); db->d_v = 0; }
+        db->rhs_cap = 0;
+        int32_t cap = std::max(nrhs, 4);
+        if (!ctx->check_cu(ctx->api.cuMemAlloc(&db->d_u, static_cast<size_t>(n) * cap * sizeof(double)), "db_alloc(u)")) return 0;
+        if (m > 0 && !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_v, static_cast<size_t>(m) * cap * sizeof(double)), "db_alloc(v)")) return 0;
+        db->rhs_cap = cap;
+    }
+
+    size_t u_bytes = static_cast<size_t>(n) * nrhs * sizeof(double);
+    size_t v_bytes = static_cast<size_t>(m) * nrhs * sizeof(double);
+    if (nrhs == 1) {
+        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_u, b_col_major, u_bytes, st), "db_h2d(u1)")) return 0;
+        if (m > 0 && !ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_v, b_col_major + n, v_bytes, st), "db_h2d(v1)")) return 0;
+    } else {
+        uint8_t* stage = ctx->ensure_stage(u_bytes + v_bytes);
+        double* su = reinterpret_cast<double*>(stage);
+        double* sv = su + static_cast<size_t>(n) * nrhs;
+        for (int32_t c = 0; c < nrhs; ++c) {
+            std::memcpy(su + static_cast<size_t>(c) * n, b_col_major + static_cast<size_t>(c) * total, static_cast<size_t>(n) * sizeof(double));
+            if (m > 0) std::memcpy(sv + static_cast<size_t>(c) * m, b_col_major + static_cast<size_t>(c) * total + n, static_cast<size_t>(m) * sizeof(double));
+        }
+        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_u, su, u_bytes, st), "db_h2d(u)")) return 0;
+        if (m > 0 && !ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_v, sv, v_bytes, st), "db_h2d(v)")) return 0;
+    }
+
+    // Optimization B: Capture & replay ~285 TRSV/GEMV kernels as a single CUDA Graph launch!
+    bool can_graph = (nrhs == 1 || nrhs == 2) &&
+                     ctx->api.cuStreamBeginCapture && ctx->api.cuStreamEndCapture &&
+                     ctx->api.cuGraphInstantiateWithFlags && ctx->api.cuGraphLaunch &&
+                     ctx->api.cuGraphDestroy;
+    if (can_graph) {
+        int gidx = nrhs - 1;
+        if (!db->solve_graph[gidx]) {
+            CUgraph graph = nullptr;
+            if (ctx->api.cuStreamBeginCapture(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
+                launch_db_solve_kernels(ctx, db, nrhs);
+                if (ctx->api.cuStreamEndCapture(st, &graph) == CUDA_SUCCESS && graph) {
+                    CUgraphExec exec = nullptr;
+                    if (ctx->api.cuGraphInstantiateWithFlags(&exec, graph, 0) == CUDA_SUCCESS && exec) {
+                        db->solve_graph[gidx] = exec;
+                    }
+                    ctx->api.cuGraphDestroy(graph);
+                }
+            }
+        }
+        if (db->solve_graph[gidx]) {
+            if (!ctx->check_cu(ctx->api.cuGraphLaunch(db->solve_graph[gidx], st), "db_graph_launch")) return 0;
+        } else {
+            launch_db_solve_kernels(ctx, db, nrhs);
+        }
+    } else {
+        launch_db_solve_kernels(ctx, db, nrhs);
+    }
 
     if (nrhs == 1) {
         if (!ctx->check_cu(ctx->api.cuMemcpyDtoHAsync(x_col_major, db->d_u, u_bytes, st), "db_d2h(u1)")) return 0;
@@ -2546,19 +2915,11 @@ int32_t sdpx_cuda_db_residual_h(
     int32_t n = db->n;
     size_t n_bytes = static_cast<size_t>(n) * sizeof(double);
 
-    // Ensure d_u holds at least 2 vectors (x and y)
-    if (db->rhs_cap < 2) {
-        if (db->d_u) { ctx->api.cuMemFree(db->d_u); db->d_u = 0; }
-        if (db->d_v) { ctx->api.cuMemFree(db->d_v); db->d_v = 0; }
-        int32_t cap = 4;
-        if (!ctx->check_cu(ctx->api.cuMemAlloc(&db->d_u, static_cast<size_t>(n) * cap * sizeof(double)), "db_alloc(res_u)")) return 0;
-        if (db->m > 0 && !ctx->check_cu(ctx->api.cuMemAlloc(&db->d_v, static_cast<size_t>(db->m) * cap * sizeof(double)), "db_alloc(res_v)")) return 0;
-        db->rhs_cap = cap;
-    }
-    CUdeviceptr d_x = db->d_u;
-    CUdeviceptr d_y = db->d_u + n_bytes;
+    CUdeviceptr d_x = db->d_res_x;
+    CUdeviceptr d_y = db->d_res_y;
 
     if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(db->d_diag, k_diag, n_bytes, st), "db_res_h2d(diag)")) return 0;
+    db->diag_set = 1;
     if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(d_x, point_u, n_bytes, st), "db_res_h2d(x)")) return 0;
     if (has_rhs) {
         if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(d_y, out_u, n_bytes, st), "db_res_h2d(rhs)")) return 0;
@@ -2566,17 +2927,71 @@ int32_t sdpx_cuda_db_residual_h(
         ctx->api.cuMemsetD8Async(d_y, 0, n_bytes, st);
     }
 
-    void* args_col[] = { &n, &db->ldl_h->d_L, &db->d_diag, &d_x, &d_y };
+    double neg_one = -1.0;
+    void* args_col[] = { &n, &neg_one, &db->ldl_h->d_L, &db->d_diag, &d_x, &d_y };
     ctx->api.cuLaunchKernel(ctx->fn_symv_upper_col, (n + 7) / 8, 1, 1, 32, 8, 1, 0, st, args_col, nullptr);
-    void* args_row[] = { &n, &db->ldl_h->d_L, &d_x, &d_y };
+    void* args_row[] = { &n, &neg_one, &db->ldl_h->d_L, &d_x, &d_y };
     ctx->api.cuLaunchKernel(ctx->fn_symv_upper_row, (n + 31) / 32, 1, 1, 32, 8, 1, 0, st, args_row, nullptr);
 
     if (!ctx->check_cu(ctx->api.cuMemcpyDtoHAsync(out_u, d_y, n_bytes, st), "db_res_d2h(y)")) return 0;
     return ctx->check_cu(ctx->api.cuStreamSynchronize(st), "db_res_sync") ? 1 : 0;
 }
 
+int32_t sdpx_cuda_db_residual_full(
+    SdpxCudaCtx* ctx,
+    SdpxCudaDenseBlock* db,
+    const double* point,
+    double* out,
+    int32_t has_rhs
+) {
+    if (!ctx || !db || !db->valid || !db->diag_set || !point || !out) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t n = db->n;
+    int32_t m = db->m;
+    int32_t total = n + m;
+    size_t tot_bytes = static_cast<size_t>(total) * sizeof(double);
+
+    CUdeviceptr d_x = db->d_res_x;
+    CUdeviceptr d_y = db->d_res_y;
+
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(d_x, point, tot_bytes, st), "db_resf_h2d(x)")) return 0;
+    if (has_rhs) {
+        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(d_y, out, tot_bytes, st), "db_resf_h2d(rhs)")) return 0;
+    } else {
+        ctx->api.cuMemsetD8Async(d_y, 0, tot_bytes, st);
+    }
+
+    // 1. y_u -= H * x_u (zero-atomic!)
+    double neg_one = -1.0, pos_one = 1.0;
+    void* args_col[] = { &n, &neg_one, &db->ldl_h->d_L, &db->d_diag, &d_x, &d_y };
+    ctx->api.cuLaunchKernel(ctx->fn_symv_upper_col, (n + 7) / 8, 1, 1, 32, 8, 1, 0, st, args_col, nullptr);
+    void* args_row[] = { &n, &neg_one, &db->ldl_h->d_L, &d_x, &d_y };
+    ctx->api.cuLaunchKernel(ctx->fn_symv_upper_row, (n + 31) / 32, 1, 1, 32, 8, 1, 0, st, args_row, nullptr);
+
+    // 2. If m > 0: y_u -= B * x_v; y_v -= B^T * x_u; if C != 0: y_v += C * x_v (100% zero-atomic!)
+    if (m > 0) {
+        CUdeviceptr d_xv = d_x + static_cast<size_t>(n) * sizeof(double);
+        CUdeviceptr d_yv = d_y + static_cast<size_t>(n) * sizeof(double);
+        int32_t one_rhs = 1;
+        void* args_gn[] = { &n, &m, &neg_one, &db->d_B_orig, &n, &d_xv, &m, &pos_one, &d_y, &n, &one_rhs };
+        ctx->api.cuLaunchKernel(ctx->fn_gemv_n, (n + 255) / 256, 1, 1, 256, 1, 1, 0, st, args_gn, nullptr);
+        void* args_gt[] = { &n, &m, &neg_one, &db->d_B_orig, &n, &d_x, &n, &pos_one, &d_yv, &m, &one_rhs };
+        ctx->api.cuLaunchKernel(ctx->fn_gemv_t, (m + 7) / 8, 1, 1, 32, 8, 1, 0, st, args_gt, nullptr);
+        if (db->has_nonzero_c) {
+            void* args_cc[] = { &m, &pos_one, &db->d_C_orig, &db->d_c_diag, &d_xv, &d_yv };
+            ctx->api.cuLaunchKernel(ctx->fn_symv_upper_col, (m + 7) / 8, 1, 1, 32, 8, 1, 0, st, args_cc, nullptr);
+            void* args_cr[] = { &m, &pos_one, &db->d_C_orig, &d_xv, &d_yv };
+            ctx->api.cuLaunchKernel(ctx->fn_symv_upper_row, (m + 31) / 32, 1, 1, 32, 8, 1, 0, st, args_cr, nullptr);
+        }
+    }
+
+    if (!ctx->check_cu(ctx->api.cuMemcpyDtoHAsync(out, d_y, tot_bytes, st), "db_resf_d2h(y)")) return 0;
+    return ctx->check_cu(ctx->api.cuStreamSynchronize(st), "db_resf_sync") ? 1 : 0;
+}
+
 // ============================================================================
-// PART E: Phase 2B Persistent GPU PSD Schur Assembly (f64)
+// PART E: Phase 2B + Optimization A Persistent GPU PSD Schur Assembly (f64)
 // ============================================================================
 
 SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
@@ -2591,7 +3006,8 @@ SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
     const int32_t* col_ptr,
     const int32_t* col_pos,
     const double* col_val,
-    const int32_t* col_map
+    const int32_t* col_map,
+    const int32_t* global_col
 ) {
     if (!ctx || n <= 0 || n > 1024 || n_cols <= 0 || n_cols > 65535 || width <= 0 ||
         !ap_ptr || !col_ptr || !col_map) {
@@ -2602,7 +3018,6 @@ SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
     int32_t svec_n = n * (n + 1) / 2;
     size_t nnz_ap = static_cast<size_t>(ap_ptr[width]);
     size_t nnz_col = static_cast<size_t>(col_ptr[n_cols]);
-    size_t packed_len = static_cast<size_t>(n_cols) * (static_cast<size_t>(n_cols) + 1) / 2;
 
     // Choose batch width so temporary d_T (+ d_M if GEMM path) stays <= 128 MiB.
     // Use exact 139-bit INT8-RNS GEMM for n >= 128 (0.00 ulp accuracy + high Tensor Core throughput),
@@ -2614,16 +3029,15 @@ SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
     int32_t batch_w = static_cast<int32_t>(std::max<size_t>(1, std::min<size_t>(32768, std::min<size_t>(width, max_temp / (mul * per_col_bytes)))));
 
     size_t sz_dvec = static_cast<size_t>(svec_n) * static_cast<size_t>(width) * sizeof(double);
-    size_t sz_packed = packed_len * sizeof(double);
     size_t sz_T = static_cast<size_t>(batch_w) * per_col_bytes;
     size_t sz_M = use_gemm ? sz_T : 0;
     size_t sz_static = (static_cast<size_t>(width) + 1) * sizeof(int32_t)
                      + nnz_ap * (2 * sizeof(uint16_t) + sizeof(double))
                      + (static_cast<size_t>(n_cols) + 1) * sizeof(int32_t)
                      + nnz_col * (sizeof(int32_t) + sizeof(double))
-                     + static_cast<size_t>(n_cols) * sizeof(int32_t)
+                     + static_cast<size_t>(n_cols) * 2 * sizeof(int32_t)
                      + per_col_bytes;
-    size_t total_est = sz_dvec + sz_packed + sz_T + sz_M + sz_static + (128ULL << 20);
+    size_t total_est = sz_dvec + sz_T + sz_M + sz_static + (128ULL << 20);
     size_t free_b = 0, total_b = 0;
     if (ctx->api.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS && total_est > free_b) {
         ctx->last_err = "insufficient VRAM for GPU PSD Schur block";
@@ -2656,9 +3070,9 @@ SdpxCudaPsdSchur* sdpx_cuda_psd_schur_create(
         !alloc_up(ps->d_col_pos, col_pos, nnz_col * sizeof(int32_t), "psd(col_pos)") ||
         !alloc_up(ps->d_col_val, col_val, nnz_col * sizeof(double), "psd(col_val)") ||
         !alloc_up(ps->d_col_map, col_map, static_cast<size_t>(n_cols) * sizeof(int32_t), "psd(col_map)") ||
+        (global_col && !alloc_up(ps->d_global_col, global_col, static_cast<size_t>(n_cols) * sizeof(int32_t), "psd(global_col)")) ||
         !alloc_up(ps->d_ginv, nullptr, per_col_bytes, "psd(ginv)") ||
         !alloc_up(ps->d_Dvec, nullptr, sz_dvec, "psd(Dvec)") ||
-        !alloc_up(ps->d_packed, nullptr, sz_packed, "psd(packed)") ||
         !alloc_up(ps->d_T, nullptr, sz_T, "psd(T)") ||
         (use_gemm && !alloc_up(ps->d_M, nullptr, sz_M, "psd(M)"))) {
         sdpx_cuda_psd_schur_destroy(ps.release());
@@ -2674,25 +3088,20 @@ void sdpx_cuda_psd_schur_destroy(SdpxCudaPsdSchur* ps) {
         api.cuCtxSetCurrent(ps->owner->cu_ctx);
         auto fr = [&](CUdeviceptr& p) { if (p) { api.cuMemFree(p); p = 0; } };
         fr(ps->d_ap_ptr); fr(ps->d_ap_q); fr(ps->d_ap_p); fr(ps->d_ap_val);
-        fr(ps->d_col_ptr); fr(ps->d_col_pos); fr(ps->d_col_val); fr(ps->d_col_map);
+        fr(ps->d_col_ptr); fr(ps->d_col_pos); fr(ps->d_col_val); fr(ps->d_col_map); fr(ps->d_global_col);
         fr(ps->d_ginv); fr(ps->d_Dvec); fr(ps->d_packed); fr(ps->d_T); fr(ps->d_M);
     }
     delete ps;
 }
 
-int32_t sdpx_cuda_psd_schur_eval(
+static int32_t eval_psd_dvec_dev(
     SdpxCudaCtx* ctx,
     SdpxCudaPsdSchur* ps,
-    const double* ginv_col_major,
-    double* packed_out
+    const double* ginv_col_major
 ) {
-    if (!ctx || !ps || !ginv_col_major || !packed_out) return 0;
-    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
     CUstream st = ctx->stream_compute;
-
     int32_t n = ps->n;
     int32_t svec_n = ps->svec_n;
-    int32_t n_cols = ps->n_cols;
     int32_t width = ps->width;
     size_t ginv_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * sizeof(double);
     if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(ps->d_ginv, ginv_col_major, ginv_bytes, st), "psd_h2d(ginv)")) return 0;
@@ -2735,6 +3144,26 @@ int32_t sdpx_cuda_psd_schur_eval(
             );
         }
     }
+    return 1;
+}
+
+int32_t sdpx_cuda_psd_schur_eval(
+    SdpxCudaCtx* ctx,
+    SdpxCudaPsdSchur* ps,
+    const double* ginv_col_major,
+    double* packed_out
+) {
+    if (!ctx || !ps || !ginv_col_major || !packed_out) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+
+    int32_t n_cols = ps->n_cols;
+    int32_t width = ps->width;
+    size_t packed_bytes = (static_cast<size_t>(n_cols) * (static_cast<size_t>(n_cols) + 1) / 2) * sizeof(double);
+    if (!ps->d_packed) {
+        if (!ctx->check_cu(ctx->api.cuMemAlloc(&ps->d_packed, std::max<size_t>(packed_bytes, 16)), "psd(packed)")) return 0;
+    }
+    if (!eval_psd_dvec_dev(ctx, ps, ginv_col_major)) return 0;
 
     int32_t dot_tiles = (n_cols + 31) / 32;
     void* args_dot[] = {
@@ -2748,8 +3177,36 @@ int32_t sdpx_cuda_psd_schur_eval(
         32, 8, 1, 0, st, args_dot, nullptr
     );
 
-    size_t packed_bytes = (static_cast<size_t>(n_cols) * (static_cast<size_t>(n_cols) + 1) / 2) * sizeof(double);
     return ctx->d2h_pinned_sync(packed_out, ps->d_packed, packed_bytes, st, "psd_d2h(packed)") ? 1 : 0;
+}
+
+int32_t sdpx_cuda_psd_schur_eval_add_db(
+    SdpxCudaCtx* ctx,
+    SdpxCudaPsdSchur* ps,
+    const double* ginv_col_major,
+    SdpxCudaDenseBlock* db,
+    double scale
+) {
+    if (!ctx || !ps || !ginv_col_major || !db || !db->ldl_h || !ps->d_global_col) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    if (!eval_psd_dvec_dev(ctx, ps, ginv_col_major)) return 0;
+
+    int32_t n_cols = ps->n_cols;
+    int32_t width = ps->width;
+    int32_t n_global = db->n;
+    int32_t dot_tiles = (n_cols + 31) / 32;
+    void* args_add[] = {
+        &n_cols, &width, &n_global, &scale,
+        &ps->d_col_ptr, &ps->d_col_pos, &ps->d_col_val, &ps->d_col_map, &ps->d_global_col,
+        &ps->d_Dvec, &db->ldl_h->d_L
+    };
+    ctx->api.cuLaunchKernel(
+        ctx->fn_psd_dot_add_upper,
+        dot_tiles, dot_tiles, 1,
+        32, 8, 1, 0, st, args_add, nullptr
+    );
+    return 1;
 }
 
 // ============================================================================
@@ -2811,6 +3268,800 @@ int32_t sdpx_cuda_batched_svd_f64(
         return 0;
     }
     return ctx->check_cu(ctx->api.cuStreamSynchronize(st), "svd_sync") ? 1 : 0;
+}
+
+// ============================================================================
+// PART G: Device-Resident Exact MPFR GEMM + Optimization C (SocPanel) +
+//         Optimizations D, E, F (SdpxCudaMpfrMat: QR, LDL^T, Cholesky, LowerInv)
+// ============================================================================
+
+static int32_t run_mpfr_gemm_dev_impl(
+    SdpxCudaCtx* ctx,
+    int32_t in_limbs,
+    int32_t out_limbs,
+    char ta,
+    char tb,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    CUdeviceptr d_a,
+    int32_t lda,
+    CUdeviceptr d_b,
+    int32_t ldb,
+    CUdeviceptr d_c,
+    int32_t ldc,
+    int32_t tri_mode,
+    int32_t packed_upper,
+    bool allow_k_equil
+) {
+    if (!ctx || in_limbs <= 0 || in_limbs > 16 || out_limbs <= 0 || out_limbs > 16) return 0;
+    if (m <= 0 || n <= 0 || k <= 0) return 1;
+    if (k > 131071) return 0;
+
+    CUstream st = ctx->stream_compute;
+    bool ta_t = (ta == 'T' || ta == 't');
+    bool tb_t = (tb == 'T' || tb == 't');
+    bool same_ab = (d_a == d_b && lda == ldb && m == n && ta_t != tb_t);
+    int32_t a_k_contig = ta_t ? 1 : 0;
+    int32_t b_k_contig = tb_t ? 0 : 1;
+
+    bool can_k_equil = (allow_k_equil && !same_ab && k >= 16);
+    size_t scan_bytes = static_cast<size_t>(2 * m + 2 * n + 16) * sizeof(int32_t) + 1024;
+    if (can_k_equil) {
+        scan_bytes += static_cast<size_t>(5 * k + 2 * m + 2 * n + 16) * sizeof(int32_t) + 2048;
+    }
+    if (!ctx->scan_arena.ensure(ctx->api, scan_bytes, ctx->last_err)) return 0;
+    ctx->scan_arena.reset();
+    CUdeviceptr d_lo_a = ctx->scan_arena.alloc(static_cast<size_t>(m) * sizeof(int32_t));
+    CUdeviceptr d_hi_a = ctx->scan_arena.alloc(static_cast<size_t>(m) * sizeof(int32_t));
+    CUdeviceptr d_lo_b = ctx->scan_arena.alloc(static_cast<size_t>(n) * sizeof(int32_t));
+    CUdeviceptr d_hi_b = ctx->scan_arena.alloc(static_cast<size_t>(n) * sizeof(int32_t));
+    CUdeviceptr d_bad = ctx->scan_arena.alloc(sizeof(int32_t));
+    CUdeviceptr d_k_lo_a = 0, d_k_hi_a = 0, d_k_lo_b = 0, d_k_hi_b = 0, d_k_shift = 0;
+    CUdeviceptr d_lo_a2 = 0, d_hi_a2 = 0, d_lo_b2 = 0, d_hi_b2 = 0;
+    if (can_k_equil) {
+        d_k_lo_a = ctx->scan_arena.alloc(static_cast<size_t>(k) * sizeof(int32_t));
+        d_k_hi_a = ctx->scan_arena.alloc(static_cast<size_t>(k) * sizeof(int32_t));
+        d_k_lo_b = ctx->scan_arena.alloc(static_cast<size_t>(k) * sizeof(int32_t));
+        d_k_hi_b = ctx->scan_arena.alloc(static_cast<size_t>(k) * sizeof(int32_t));
+        d_k_shift = ctx->scan_arena.alloc(static_cast<size_t>(k) * sizeof(int32_t));
+        d_lo_a2 = ctx->scan_arena.alloc(static_cast<size_t>(m) * sizeof(int32_t));
+        d_hi_a2 = ctx->scan_arena.alloc(static_cast<size_t>(m) * sizeof(int32_t));
+        d_lo_b2 = ctx->scan_arena.alloc(static_cast<size_t>(n) * sizeof(int32_t));
+        d_hi_b2 = ctx->scan_arena.alloc(static_cast<size_t>(n) * sizeof(int32_t));
+    }
+
+    int32_t zero_i = 0;
+    CUdeviceptr null_ks = 0;
+    ctx->api.cuMemcpyHtoDAsync(d_bad, &zero_i, sizeof(int32_t), st);
+
+    void* args_sa[] = { &d_a, &in_limbs, &m, &k, &lda, &a_k_contig, &null_ks, &zero_i, &d_lo_a, &d_hi_a, &d_bad };
+    ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_outer, m, 1, 1, 256, 1, 1, 0, st, args_sa, nullptr);
+    if (!same_ab) {
+        void* args_sb[] = { &d_b, &in_limbs, &n, &k, &ldb, &b_k_contig, &null_ks, &zero_i, &d_lo_b, &d_hi_b, &d_bad };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_outer, n, 1, 1, 256, 1, 1, 0, st, args_sb, nullptr);
+    }
+
+    if ((int32_t)ctx->h_lo_a.size() < m) { ctx->h_lo_a.resize(m); ctx->h_hi_a.resize(m); }
+    if ((int32_t)ctx->h_lo_b.size() < n) { ctx->h_lo_b.resize(n); ctx->h_hi_b.resize(n); }
+    int32_t h_bad = 0;
+    ctx->api.cuMemcpyDtoHAsync(ctx->h_lo_a.data(), d_lo_a, static_cast<size_t>(m) * sizeof(int32_t), st);
+    ctx->api.cuMemcpyDtoHAsync(ctx->h_hi_a.data(), d_hi_a, static_cast<size_t>(m) * sizeof(int32_t), st);
+    if (!same_ab) {
+        ctx->api.cuMemcpyDtoHAsync(ctx->h_lo_b.data(), d_lo_b, static_cast<size_t>(n) * sizeof(int32_t), st);
+        ctx->api.cuMemcpyDtoHAsync(ctx->h_hi_b.data(), d_hi_b, static_cast<size_t>(n) * sizeof(int32_t), st);
+    }
+    ctx->api.cuMemcpyDtoHAsync(&h_bad, d_bad, sizeof(int32_t), st);
+    if (!ctx->check_cu(ctx->api.cuStreamSynchronize(st), "mpfr_dev_scan_sync")) return 0;
+    if (h_bad != 0) { ctx->last_err = "non-finite MpFloat device input"; return 0; }
+
+    int32_t spread_a = 0;
+    for (int32_t i = 0; i < m; ++i) {
+        if (ctx->h_lo_a[i] != 0x7FFFFFFF) spread_a = std::max(spread_a, ctx->h_hi_a[i] - ctx->h_lo_a[i]);
+    }
+    int32_t spread_b = same_ab ? spread_a : 0;
+    if (!same_ab) {
+        for (int32_t j = 0; j < n; ++j) {
+            if (ctx->h_lo_b[j] != 0x7FFFFFFF) spread_b = std::max(spread_b, ctx->h_hi_b[j] - ctx->h_lo_b[j]);
+        }
+    }
+
+    CUdeviceptr active_ks = 0;
+    CUdeviceptr active_lo_a = d_lo_a;
+    CUdeviceptr active_lo_b = d_lo_b;
+    if (can_k_equil && (spread_a + spread_b) > 96) {
+        void* args_ka[] = { &d_a, &in_limbs, &m, &k, &lda, &a_k_contig, &d_k_lo_a, &d_k_hi_a };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_k_bounds, k, 1, 1, 256, 1, 1, 0, st, args_ka, nullptr);
+        void* args_kb[] = { &d_b, &in_limbs, &n, &k, &ldb, &b_k_contig, &d_k_lo_b, &d_k_hi_b };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_k_bounds, k, 1, 1, 256, 1, 1, 0, st, args_kb, nullptr);
+        void* args_ks[] = { &d_k_lo_a, &d_k_hi_a, &d_k_lo_b, &d_k_hi_b, &k, &d_k_shift };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_compute_k_shift, (k + 255) / 256, 1, 1, 256, 1, 1, 0, st, args_ks, nullptr);
+
+        int32_t s_neg = -1, s_pos = 1;
+        void* args_sa2[] = { &d_a, &in_limbs, &m, &k, &lda, &a_k_contig, &d_k_shift, &s_neg, &d_lo_a2, &d_hi_a2, &d_bad };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_outer, m, 1, 1, 256, 1, 1, 0, st, args_sa2, nullptr);
+        void* args_sb2[] = { &d_b, &in_limbs, &n, &k, &ldb, &b_k_contig, &d_k_shift, &s_pos, &d_lo_b2, &d_hi_b2, &d_bad };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_outer, n, 1, 1, 256, 1, 1, 0, st, args_sb2, nullptr);
+
+        if ((int32_t)ctx->h_lo_a2.size() < m) { ctx->h_lo_a2.resize(m); ctx->h_hi_a2.resize(m); }
+        if ((int32_t)ctx->h_lo_b2.size() < n) { ctx->h_lo_b2.resize(n); ctx->h_hi_b2.resize(n); }
+        ctx->api.cuMemcpyDtoHAsync(ctx->h_lo_a2.data(), d_lo_a2, static_cast<size_t>(m) * sizeof(int32_t), st);
+        ctx->api.cuMemcpyDtoHAsync(ctx->h_hi_a2.data(), d_hi_a2, static_cast<size_t>(m) * sizeof(int32_t), st);
+        ctx->api.cuMemcpyDtoHAsync(ctx->h_lo_b2.data(), d_lo_b2, static_cast<size_t>(n) * sizeof(int32_t), st);
+        ctx->api.cuMemcpyDtoHAsync(ctx->h_hi_b2.data(), d_hi_b2, static_cast<size_t>(n) * sizeof(int32_t), st);
+        ctx->api.cuStreamSynchronize(st);
+
+        int32_t sp_a2 = 0, sp_b2 = 0;
+        for (int32_t i = 0; i < m; ++i) {
+            if (ctx->h_lo_a2[i] != 0x7FFFFFFF) sp_a2 = std::max(sp_a2, ctx->h_hi_a2[i] - ctx->h_lo_a2[i]);
+        }
+        for (int32_t j = 0; j < n; ++j) {
+            if (ctx->h_lo_b2[j] != 0x7FFFFFFF) sp_b2 = std::max(sp_b2, ctx->h_hi_b2[j] - ctx->h_lo_b2[j]);
+        }
+        if (sp_a2 <= 2048 && sp_b2 <= 2048 && (sp_a2 + sp_b2) < (spread_a + spread_b)) {
+            spread_a = sp_a2;
+            spread_b = sp_b2;
+            active_ks = d_k_shift;
+            active_lo_a = d_lo_a2;
+            active_lo_b = d_lo_b2;
+        }
+    }
+    if (spread_a > 2048 || spread_b > 2048) { ctx->last_err = "device mpfr spread > 2048"; return 0; }
+
+    double needed_bits = 2.0 * (64 * in_limbs) + static_cast<double>(spread_a + spread_b) +
+                         std::log2(static_cast<double>(std::max(1, k))) + 3.0;
+    int n1 = 0, n2 = 0;
+    select_moduli_for_bits(needed_bits, n1, n2);
+    GpuPlanTables* plan = ctx->get_or_build_plan(n1, n2);
+    if (!plan || plan->host.n_groups > 80) return 0;
+
+    int32_t m_pad = align32(m), n_pad = align32(n), k_pad = align32(k);
+    int32_t n_planes = plan->host.n_planes;
+    size_t sz_a_planes = static_cast<size_t>(n_planes) * m_pad * k_pad;
+    size_t sz_b_planes = same_ab ? 0 : (static_cast<size_t>(n_planes) * n_pad * k_pad);
+    if (!ctx->arena.ensure(ctx->api, sz_a_planes + sz_b_planes + 1024, ctx->last_err)) return 0;
+    ctx->arena.reset();
+    CUdeviceptr d_a_planes = ctx->arena.alloc(sz_a_planes);
+    CUdeviceptr d_b_planes = same_ab ? d_a_planes : ctx->arena.alloc(sz_b_planes);
+    CUdeviceptr use_lo_b = same_ab ? active_lo_a : active_lo_b;
+
+    launch_mpfr_encode(ctx, d_a, in_limbs, m, k, lda, m_pad, k_pad, a_k_contig, active_lo_a, active_ks, active_ks ? -1 : 0, plan, d_a_planes);
+    if (!same_ab) {
+        launch_mpfr_encode(ctx, d_b, in_limbs, n, k, ldb, n_pad, k_pad, b_k_contig, active_lo_b, active_ks, active_ks ? 1 : 0, plan, d_b_planes);
+    }
+    return run_mpfr_rns_product(
+        ctx, out_limbs, m, n, m_pad, n_pad, k_pad,
+        d_a_planes, d_b_planes, active_lo_a, use_lo_b, 0,
+        plan, tri_mode, packed_upper, d_c, ldc, nullptr
+    );
+}
+
+// Fast zero-sync device-resident MPFR SYRK when uniform exponent bounds [b_lo, b_hi] are already known.
+static int32_t run_mpfr_syrk_known_bounds_dev(
+    SdpxCudaCtx* ctx,
+    int32_t in_limbs,
+    int32_t out_limbs,
+    int32_t d,
+    int32_t k_b,
+    CUdeviceptr d_b_grp,
+    int32_t b_lo,
+    int32_t b_hi,
+    CUdeviceptr d_c_packed
+) {
+    if (!ctx || in_limbs <= 0 || in_limbs > 16 || out_limbs <= 0 || out_limbs > 16) return 0;
+    if (d <= 0 || k_b <= 0) return 1;
+    if (k_b > 131071) return 0;
+    int32_t spread = b_hi - b_lo;
+    if (spread < 0 || spread > 2048) return 0;
+
+    CUstream st = ctx->stream_compute;
+    size_t scan_bytes = static_cast<size_t>(d + 16) * sizeof(int32_t) + 256;
+    if (!ctx->scan_arena.ensure(ctx->api, scan_bytes, ctx->last_err)) return 0;
+    ctx->scan_arena.reset();
+    CUdeviceptr d_lo_a = ctx->scan_arena.alloc(static_cast<size_t>(d) * sizeof(int32_t));
+    {
+        void* args_init[] = { &d_lo_a, &d, &b_lo };
+        ctx->api.cuLaunchKernel(ctx->fn_f64_init_exp, (d + 255) / 256, 1, 1, 256, 1, 1, 0, st, args_init, nullptr);
+    }
+
+    double needed_bits = 2.0 * (64 * in_limbs) + 2.0 * static_cast<double>(spread) +
+                         std::log2(static_cast<double>(std::max(1, k_b))) + 3.0;
+    int n1 = 0, n2 = 0;
+    select_moduli_for_bits(needed_bits, n1, n2);
+    GpuPlanTables* plan = ctx->get_or_build_plan(n1, n2);
+    if (!plan || plan->host.n_groups > 80) return 0;
+
+    int32_t d_pad = align32(d), k_pad = align32(k_b);
+    size_t sz_a_planes = static_cast<size_t>(plan->host.n_planes) * d_pad * k_pad;
+    if (!ctx->arena.ensure(ctx->api, sz_a_planes + 1024, ctx->last_err)) return 0;
+    ctx->arena.reset();
+    CUdeviceptr d_a_planes = ctx->arena.alloc(sz_a_planes);
+
+    launch_mpfr_encode(ctx, d_b_grp, in_limbs, d, k_b, d, d_pad, k_pad, 0 /*a_k_contig*/, d_lo_a, 0, 0, plan, d_a_planes);
+    return run_mpfr_rns_product(
+        ctx, out_limbs, d, d, d_pad, d_pad, k_pad,
+        d_a_planes, d_a_planes, d_lo_a, d_lo_a, 0,
+        plan, 1 /*upper*/, 1 /*packed*/, d_c_packed, d, nullptr
+    );
+}
+
+// --- Optimization C: Persistent Device-Resident SocPanel + Bucketed SYRK ---
+
+SdpxCudaSocPanel* sdpx_cuda_soc_panel_create(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t k,
+    int32_t d,
+    int32_t n_blocks,
+    const int32_t* row_off,
+    const int32_t* blk_dim,
+    const int32_t* mat_off,
+    int32_t total_mat_elems,
+    const void* a_rows_host
+) {
+    if (!ctx || n_limbs <= 0 || n_limbs > 16 || k <= 0 || d <= 0 || n_blocks <= 0 ||
+        !row_off || !blk_dim || !mat_off || !a_rows_host) {
+        return nullptr;
+    }
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+
+    int32_t acc_limbs = std::min<int32_t>(n_limbs + 2, 16);
+    size_t elem_bytes = static_cast<size_t>(n_limbs) * 8 + 8;
+    size_t acc_bytes = static_cast<size_t>(acc_limbs) * 8 + 8;
+    size_t kd_bytes = static_cast<size_t>(k) * static_cast<size_t>(d) * elem_bytes;
+    size_t packed_len = static_cast<size_t>(d) * (static_cast<size_t>(d) + 1) / 2;
+
+    size_t est = 3 * kd_bytes + static_cast<size_t>(total_mat_elems) * elem_bytes +
+                 2 * packed_len * acc_bytes + packed_len * elem_bytes + (128ULL << 20);
+    size_t free_b = 0, total_b = 0;
+    if (ctx->api.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS && est > free_b) {
+        ctx->last_err = "insufficient VRAM for GPU SocPanel";
+        return nullptr;
+    }
+
+    auto sp = std::make_unique<SdpxCudaSocPanel>();
+    sp->n_limbs = n_limbs;
+    sp->acc_limbs = acc_limbs;
+    sp->k = k;
+    sp->d = d;
+    sp->n_blocks = n_blocks;
+    sp->total_mat_elems = total_mat_elems;
+    sp->owner = ctx;
+    sp->h_lo.resize(k);
+    sp->h_hi.resize(k);
+    sp->h_ids.reserve(k);
+
+    auto alloc_up = [&](CUdeviceptr& dst, const void* src, size_t bytes, const char* tag) -> bool {
+        size_t sz = std::max<size_t>(bytes, 16);
+        if (!ctx->check_cu(ctx->api.cuMemAlloc(&dst, sz), tag)) return false;
+        if (src && bytes > 0) {
+            if (!ctx->check_cu(ctx->api.cuMemcpyHtoD(dst, src, bytes), tag)) return false;
+        }
+        return true;
+    };
+
+    if (!alloc_up(sp->d_row_off, row_off, static_cast<size_t>(n_blocks) * sizeof(int32_t), "soc(row_off)") ||
+        !alloc_up(sp->d_blk_dim, blk_dim, static_cast<size_t>(n_blocks) * sizeof(int32_t), "soc(blk_dim)") ||
+        !alloc_up(sp->d_mat_off, mat_off, static_cast<size_t>(n_blocks) * sizeof(int32_t), "soc(mat_off)") ||
+        !alloc_up(sp->d_M, nullptr, static_cast<size_t>(total_mat_elems) * elem_bytes, "soc(M)") ||
+        !alloc_up(sp->d_A, a_rows_host, kd_bytes, "soc(A)") ||
+        !alloc_up(sp->d_B, nullptr, kd_bytes, "soc(B)") ||
+        !alloc_up(sp->d_B_grp, nullptr, kd_bytes, "soc(B_grp)") ||
+        !alloc_up(sp->d_row_lo, nullptr, static_cast<size_t>(k) * sizeof(int32_t), "soc(lo)") ||
+        !alloc_up(sp->d_row_hi, nullptr, static_cast<size_t>(k) * sizeof(int32_t), "soc(hi)") ||
+        !alloc_up(sp->d_row_ids, nullptr, static_cast<size_t>(k) * sizeof(int32_t), "soc(ids)") ||
+        !alloc_up(sp->d_bad, nullptr, sizeof(int32_t), "soc(bad)") ||
+        !alloc_up(sp->d_G_tmp, nullptr, packed_len * acc_bytes, "soc(G_tmp)") ||
+        !alloc_up(sp->d_G_acc, nullptr, packed_len * acc_bytes, "soc(G_acc)") ||
+        !alloc_up(sp->d_G_out, nullptr, packed_len * elem_bytes, "soc(G_out)")) {
+        sdpx_cuda_soc_panel_destroy(sp.release());
+        return nullptr;
+    }
+    return sp.release();
+}
+
+void sdpx_cuda_soc_panel_destroy(SdpxCudaSocPanel* sp) {
+    if (!sp) return;
+    if (sp->owner) {
+        auto& api = sp->owner->api;
+        api.cuCtxSetCurrent(sp->owner->cu_ctx);
+        auto fr = [&](CUdeviceptr& p) { if (p) { api.cuMemFree(p); p = 0; } };
+        fr(sp->d_row_off); fr(sp->d_blk_dim); fr(sp->d_mat_off);
+        fr(sp->d_M); fr(sp->d_A); fr(sp->d_B); fr(sp->d_B_grp);
+        fr(sp->d_row_lo); fr(sp->d_row_hi); fr(sp->d_row_ids); fr(sp->d_bad);
+        fr(sp->d_G_tmp); fr(sp->d_G_acc); fr(sp->d_G_out);
+    }
+    delete sp;
+}
+
+int32_t sdpx_cuda_soc_panel_eval_gram(
+    SdpxCudaCtx* ctx,
+    SdpxCudaSocPanel* sp,
+    const void* m_blocks_host,
+    void* gram_upper_col_major
+) {
+    if (!ctx || !sp || !m_blocks_host || !gram_upper_col_major) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+
+    int32_t n_limbs = sp->n_limbs;
+    int32_t acc_limbs = sp->acc_limbs;
+    int32_t k = sp->k;
+    int32_t d = sp->d;
+    int32_t n_blocks = sp->n_blocks;
+    size_t elem_bytes = static_cast<size_t>(n_limbs) * 8 + 8;
+    size_t m_bytes = static_cast<size_t>(sp->total_mat_elems) * elem_bytes;
+
+    // 1. Upload tiny per-block scaling matrices M_b -> GPU
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(sp->d_M, m_blocks_host, m_bytes, st), "soc_h2d(M)")) return 0;
+
+    // 2. Scale all k rows in VRAM: d_B = M * d_A
+    {
+        void* args_sc[] = {
+            &n_limbs, &n_blocks, &d,
+            &sp->d_row_off, &sp->d_blk_dim, &sp->d_mat_off,
+            &sp->d_M, &sp->d_A, &sp->d_B
+        };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mpfr_soc_scale_rows,
+            (d + 127) / 128, n_blocks, 1,
+            128, 1, 1, 0, st, args_sc, nullptr
+        );
+    }
+
+    // 3. Scan min/max exponent per row r in 0..k of row-major d_B [k x d]
+    int32_t zero_i = 0, k_contig = 1;
+    CUdeviceptr null_ks = 0;
+    ctx->api.cuMemcpyHtoDAsync(sp->d_bad, &zero_i, sizeof(int32_t), st);
+    {
+        void* args_scan[] = {
+            &sp->d_B, &n_limbs, &k, &d, &d, &k_contig, &null_ks, &zero_i,
+            &sp->d_row_lo, &sp->d_row_hi, &sp->d_bad
+        };
+        ctx->api.cuLaunchKernel(ctx->fn_mpfr_scan_outer, k, 1, 1, 256, 1, 1, 0, st, args_scan, nullptr);
+    }
+
+    int32_t h_bad = 0;
+    ctx->api.cuMemcpyDtoHAsync(sp->h_lo.data(), sp->d_row_lo, static_cast<size_t>(k) * sizeof(int32_t), st);
+    ctx->api.cuMemcpyDtoHAsync(sp->h_hi.data(), sp->d_row_hi, static_cast<size_t>(k) * sizeof(int32_t), st);
+    ctx->api.cuMemcpyDtoHAsync(&h_bad, sp->d_bad, sizeof(int32_t), st);
+    if (!ctx->check_cu(ctx->api.cuStreamSynchronize(st), "soc_scan_sync")) return 0;
+    if (h_bad != 0) return 0;
+
+    // 4. Sort non-zero rows by lo exponent and greedily partition into low-spread buckets
+    sp->h_ids.clear();
+    for (int32_t r = 0; r < k; ++r) {
+        if (sp->h_lo[r] != 0x7FFFFFFF && sp->h_lo[r] <= sp->h_hi[r]) {
+            sp->h_ids.push_back(r);
+        }
+    }
+    if (sp->h_ids.empty()) {
+        uint8_t* dst = static_cast<uint8_t*>(gram_upper_col_major);
+        for (int32_t j = 0; j < d; ++j) {
+            for (int32_t i = 0; i <= j; ++i) {
+                uint8_t* p = dst + (static_cast<size_t>(j) * d + i) * elem_bytes;
+                std::memset(p, 0, elem_bytes);
+                int32_t k2 = 2;
+                std::memcpy(p + static_cast<size_t>(n_limbs) * 8, &k2, sizeof(int32_t));
+            }
+        }
+        return 1;
+    }
+
+    const auto& h_lo = sp->h_lo;
+    const auto& h_hi = sp->h_hi;
+    std::sort(sp->h_ids.begin(), sp->h_ids.end(), [&](int32_t a, int32_t b) {
+        return (h_lo[a] != h_lo[b]) ? (h_lo[a] < h_lo[b]) : (a < b);
+    });
+
+    struct Bucket { int32_t start; int32_t len; int32_t lo; int32_t hi; };
+    std::vector<Bucket> buckets;
+    int32_t n_ids = static_cast<int32_t>(sp->h_ids.size());
+    int32_t max_spread_cap = (n_limbs <= 2) ? 128 : 256;
+    int32_t spread_step = (n_limbs <= 2) ? 48 : 96;
+    constexpr int32_t MAX_BUCKET_ROWS = 2048;
+
+    int32_t pos = 0;
+    while (pos < n_ids) {
+        int32_t r0 = sp->h_ids[pos];
+        int32_t lo = h_lo[r0], hi = h_hi[r0];
+        int32_t end = pos + 1;
+        int32_t lim = std::min(pos + MAX_BUCKET_ROWS, n_ids);
+        while (end < lim) {
+            int32_t r = sp->h_ids[end];
+            int32_t nlo = std::min(lo, h_lo[r]);
+            int32_t nhi = std::max(hi, h_hi[r]);
+            int32_t cur_sp = hi - lo;
+            int32_t new_sp = nhi - nlo;
+            if (new_sp > max_spread_cap && new_sp > cur_sp + spread_step) break;
+            lo = nlo; hi = nhi;
+            ++end;
+        }
+        if (hi - lo > 1536) return 0; // extreme single-row spread -> CPU exact fallback
+        buckets.push_back({ pos, end - pos, lo, hi });
+        pos = end;
+    }
+
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(sp->d_row_ids, sp->h_ids.data(), static_cast<size_t>(n_ids) * sizeof(int32_t), st), "soc_h2d(ids)")) {
+        return 0;
+    }
+
+    // 5. Per-bucket gather + zero-sync INT8-RNS SYRK (at acc_limbs guard precision) + VRAM accumulation
+    int32_t packed_len = d * (d + 1) / 2;
+    for (size_t bi = 0; bi < buckets.size(); ++bi) {
+        int32_t k_b = buckets[bi].len;
+        CUdeviceptr d_ids_b = sp->d_row_ids + static_cast<size_t>(buckets[bi].start) * sizeof(int32_t);
+        {
+            void* args_g[] = { &n_limbs, &k_b, &d, &d_ids_b, &sp->d_B, &sp->d_B_grp };
+            ctx->api.cuLaunchKernel(
+                ctx->fn_mpfr_gather_rows,
+                (d + 15) / 16, (k_b + 15) / 16, 1,
+                16, 16, 1, 0, st, args_g, nullptr
+            );
+        }
+        // Row-major [k_b x d] == col-major [d x k_b], so B_grp^T * B_grp == B_cm * B_cm^T!
+        if (!run_mpfr_syrk_known_bounds_dev(
+                ctx, n_limbs, acc_limbs, d, k_b,
+                sp->d_B_grp, buckets[bi].lo, buckets[bi].hi, sp->d_G_tmp)) {
+            return 0;
+        }
+        int32_t is_first = (bi == 0) ? 1 : 0;
+        void* args_acc[] = { &acc_limbs, &packed_len, &is_first, &sp->d_G_tmp, &sp->d_G_acc };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mpfr_accum_packed_add,
+            (packed_len + 255) / 256, 1, 1,
+            256, 1, 1, 0, st, args_acc, nullptr
+        );
+    }
+
+    // 6. Single final round-to-nearest-even from acc_limbs -> n_limbs and D2H unpack
+    {
+        void* args_rnd[] = { &acc_limbs, &n_limbs, &packed_len, &sp->d_G_acc, &sp->d_G_out };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mpfr_round_limbs,
+            (packed_len + 255) / 256, 1, 1,
+            256, 1, 1, 0, st, args_rnd, nullptr
+        );
+    }
+
+    size_t packed_bytes = static_cast<size_t>(packed_len) * elem_bytes;
+    uint8_t* stage = ctx->ensure_stage(packed_bytes);
+    if (!ctx->check_cu(ctx->api.cuMemcpyDtoHAsync(stage, sp->d_G_out, packed_bytes, st), "soc_d2h(gram)")) return 0;
+    if (!ctx->check_cu(ctx->api.cuStreamSynchronize(st), "soc_gram_sync")) return 0;
+    uint8_t* dst = static_cast<uint8_t*>(gram_upper_col_major);
+    size_t off = 0;
+    for (int32_t j = 0; j < d; ++j) {
+        size_t col_bytes = static_cast<size_t>(j + 1) * elem_bytes;
+        std::memcpy(dst + static_cast<size_t>(j) * d * elem_bytes, stage + off, col_bytes);
+        off += col_bytes;
+    }
+    return 1;
+}
+
+// --- Optimizations D, E, F: Device-Resident MPFR Matrix (QR / LDL / Cholesky / LowerInv) ---
+
+SdpxCudaMpfrMat* sdpx_cuda_mpfr_mat_create(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t rows,
+    int32_t cols
+) {
+    if (!ctx || n_limbs <= 0 || n_limbs > 16 || rows <= 0 || cols <= 0) return nullptr;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    size_t elem_bytes = static_cast<size_t>(n_limbs) * 8 + 8;
+    size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols) * elem_bytes;
+
+    auto mat = std::make_unique<SdpxCudaMpfrMat>();
+    mat->n_limbs = n_limbs;
+    mat->rows = rows;
+    mat->cols = cols;
+    mat->owner = ctx;
+
+    // Borrow from persistent 2-slot VRAM pool to eliminate WDDM cuMemAlloc/cuMemFree stalls!
+    int slot = -1;
+    for (int s = 0; s < 2; ++s) {
+        if (!ctx->mpfr_pool[s].in_use) { slot = s; break; }
+    }
+    if (slot >= 0) {
+        auto& ps = ctx->mpfr_pool[slot];
+        if (bytes > ps.data.cap) {
+            size_t free_b = 0, total_b = 0;
+            if (ctx->api.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS &&
+                bytes + (256ULL << 20) > free_b + ps.data.cap) {
+                ctx->last_err = "insufficient VRAM for SdpxCudaMpfrMat";
+                return nullptr;
+            }
+            if (!ctx->ensure_buf(ps.data, bytes)) return nullptr;
+        }
+        ps.in_use = true;
+        mat->pool_slot = slot;
+        mat->d_data = ps.data.ptr;
+        mat->tmp1 = ps.tmp1; ps.tmp1 = {};
+        mat->tmp2 = ps.tmp2; ps.tmp2 = {};
+        mat->tmp3 = ps.tmp3; ps.tmp3 = {};
+        mat->tmp4 = ps.tmp4; ps.tmp4 = {};
+    } else {
+        size_t free_b = 0, total_b = 0;
+        if (ctx->api.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS && bytes + (256ULL << 20) > free_b) {
+            ctx->last_err = "insufficient VRAM for SdpxCudaMpfrMat";
+            return nullptr;
+        }
+        if (!ctx->check_cu(ctx->api.cuMemAlloc(&mat->d_data, bytes), "mpfr_mat_alloc")) return nullptr;
+    }
+
+    int32_t zero_only = 1;
+    void* args[] = { &n_limbs, &rows, &cols, &zero_only, &mat->d_data };
+    ctx->api.cuLaunchKernel(
+        ctx->fn_mpfr_mat_set_identity,
+        (rows + 15) / 16, (cols + 15) / 16, 1,
+        16, 16, 1, 0, ctx->stream_compute, args, nullptr
+    );
+    return mat.release();
+}
+
+void sdpx_cuda_mpfr_mat_destroy(SdpxCudaMpfrMat* mat) {
+    if (!mat) return;
+    if (mat->owner) {
+        if (mat->pool_slot >= 0 && mat->pool_slot < 2) {
+            auto& ps = mat->owner->mpfr_pool[mat->pool_slot];
+            ps.tmp1 = mat->tmp1;
+            ps.tmp2 = mat->tmp2;
+            ps.tmp3 = mat->tmp3;
+            ps.tmp4 = mat->tmp4;
+            ps.in_use = false;
+        } else {
+            auto& api = mat->owner->api;
+            api.cuCtxSetCurrent(mat->owner->cu_ctx);
+            auto fr = [&](CUdeviceptr& p) { if (p) { api.cuMemFree(p); p = 0; } };
+            fr(mat->d_data);
+            fr(mat->tmp1.ptr); fr(mat->tmp2.ptr); fr(mat->tmp3.ptr); fr(mat->tmp4.ptr);
+        }
+    }
+    delete mat;
+}
+
+int32_t sdpx_cuda_mpfr_mat_upload_rect(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t r0,
+    int32_t c0,
+    int32_t mr,
+    int32_t nc,
+    const void* host_src,
+    int32_t ld_src
+) {
+    if (!ctx || !mat || !host_src || mr <= 0 || nc <= 0 || r0 < 0 || c0 < 0 ||
+        r0 + mr > mat->rows || c0 + nc > mat->cols || ld_src < mr) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    size_t eb = static_cast<size_t>(mat->n_limbs) * 8 + 8;
+    if (r0 == 0 && mr == mat->rows && ld_src == mat->rows) {
+        size_t bytes = static_cast<size_t>(mr) * nc * eb;
+        CUdeviceptr dst = mat->d_data + static_cast<size_t>(c0) * mat->rows * eb;
+        return ctx->h2d_pinned_stream(dst, host_src, bytes, st, "mpfr_mat_h2d") ? 1 : 0;
+    }
+    const uint8_t* src = static_cast<const uint8_t*>(host_src);
+    size_t col_bytes = static_cast<size_t>(mr) * eb;
+    for (int32_t j = 0; j < nc; ++j) {
+        CUdeviceptr dst = mat->d_data + (static_cast<size_t>(c0 + j) * mat->rows + r0) * eb;
+        if (!ctx->check_cu(ctx->api.cuMemcpyHtoDAsync(dst, src + static_cast<size_t>(j) * ld_src * eb, col_bytes, st), "mpfr_mat_h2d_col")) {
+            return 0;
+        }
+    }
+    return ctx->check_cu(ctx->api.cuStreamSynchronize(st), "mpfr_mat_h2d_sync") ? 1 : 0;
+}
+
+int32_t sdpx_cuda_mpfr_mat_download_rect(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t r0,
+    int32_t c0,
+    int32_t mr,
+    int32_t nc,
+    void* host_dst,
+    int32_t ld_dst
+) {
+    if (!ctx || !mat || !host_dst || mr <= 0 || nc <= 0 || r0 < 0 || c0 < 0 ||
+        r0 + mr > mat->rows || c0 + nc > mat->cols || ld_dst < mr) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    size_t eb = static_cast<size_t>(mat->n_limbs) * 8 + 8;
+    if (r0 == 0 && mr == mat->rows && ld_dst == mat->rows) {
+        size_t bytes = static_cast<size_t>(mr) * nc * eb;
+        CUdeviceptr src = mat->d_data + static_cast<size_t>(c0) * mat->rows * eb;
+        return ctx->d2h_pinned_sync(host_dst, src, bytes, st, "mpfr_mat_d2h") ? 1 : 0;
+    }
+    uint8_t* dst = static_cast<uint8_t*>(host_dst);
+    size_t col_bytes = static_cast<size_t>(mr) * eb;
+    for (int32_t j = 0; j < nc; ++j) {
+        CUdeviceptr src = mat->d_data + (static_cast<size_t>(c0 + j) * mat->rows + r0) * eb;
+        if (!ctx->check_cu(ctx->api.cuMemcpyDtoHAsync(dst + static_cast<size_t>(j) * ld_dst * eb, src, col_bytes, st), "mpfr_mat_d2h_col")) {
+            return 0;
+        }
+    }
+    return ctx->check_cu(ctx->api.cuStreamSynchronize(st), "mpfr_mat_d2h_sync") ? 1 : 0;
+}
+
+int32_t sdpx_cuda_mpfr_mat_set_identity(SdpxCudaCtx* ctx, SdpxCudaMpfrMat* mat) {
+    if (!ctx || !mat) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    int32_t zero_only = 0;
+    void* args[] = { &mat->n_limbs, &mat->rows, &mat->cols, &zero_only, &mat->d_data };
+    ctx->api.cuLaunchKernel(
+        ctx->fn_mpfr_mat_set_identity,
+        (mat->rows + 15) / 16, (mat->cols + 15) / 16, 1,
+        16, 16, 1, 0, ctx->stream_compute, args, nullptr
+    );
+    return 1;
+}
+
+int32_t sdpx_cuda_mpfr_mat_qr_update(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t r0,
+    int32_t c0,
+    int32_t rem_r,
+    int32_t rem_c,
+    int32_t nb,
+    const void* v_host,
+    const void* t_host,
+    int32_t trans_t
+) {
+    if (!ctx || !mat || !v_host || !t_host || rem_r <= 0 || rem_c <= 0 || nb <= 0) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t nl = mat->n_limbs;
+    size_t eb = static_cast<size_t>(nl) * 8 + 8;
+
+    size_t v_bytes = static_cast<size_t>(rem_r) * nb * eb;
+    size_t t_bytes = static_cast<size_t>(nb) * nb * eb;
+    size_t w_bytes = static_cast<size_t>(nb) * rem_c * eb;
+    size_t p_bytes = static_cast<size_t>(rem_r) * rem_c * eb;
+    size_t vt_off = align_up(v_bytes, 256);
+
+    if (!ctx->ensure_buf(mat->tmp1, vt_off + t_bytes) ||
+        !ctx->ensure_buf(mat->tmp2, w_bytes) ||
+        !ctx->ensure_buf(mat->tmp3, w_bytes) ||
+        !ctx->ensure_buf(mat->tmp4, p_bytes)) {
+        return 0;
+    }
+    CUdeviceptr d_v = mat->tmp1.ptr;
+    CUdeviceptr d_t = mat->tmp1.ptr + vt_off;
+    CUdeviceptr d_w1 = mat->tmp2.ptr;
+    CUdeviceptr d_w2 = mat->tmp3.ptr;
+    CUdeviceptr d_p = mat->tmp4.ptr;
+    CUdeviceptr d_sub = mat->d_data + (static_cast<size_t>(c0) * mat->rows + r0) * eb;
+
+    if (!ctx->check_cu(ctx->api.cuMemcpyHtoD(d_v, v_host, v_bytes), "qr_h2d(V)") ||
+        !ctx->check_cu(ctx->api.cuMemcpyHtoD(d_t, t_host, t_bytes), "qr_h2d(T)")) {
+        return 0;
+    }
+
+    // 1. W1 = V^T * mat[r0..r0+rem_r, c0..c0+rem_c]  (nb x rem_c)
+    if (!run_mpfr_gemm_dev_impl(ctx, nl, nl, 'T', 'N', nb, rem_c, rem_r, d_v, rem_r, d_sub, mat->rows, d_w1, nb, 0, 0, true)) return 0;
+    // 2. W2 = op(T) * W1  (nb x rem_c)
+    if (!run_mpfr_gemm_dev_impl(ctx, nl, nl, trans_t ? 'T' : 'N', 'N', nb, rem_c, nb, d_t, nb, d_w1, nb, d_w2, nb, 0, 0, true)) return 0;
+    // 3. P = V * W2  (rem_r x rem_c)
+    if (!run_mpfr_gemm_dev_impl(ctx, nl, nl, 'N', 'N', rem_r, rem_c, nb, d_v, rem_r, d_w2, nb, d_p, rem_r, 0, 0, true)) return 0;
+    // 4. mat[r0..r0+rem_r, c0..c0+rem_c] -= P
+    {
+        int32_t tri_mode = 0, mode = 0;
+        void* args[] = { &nl, &rem_r, &rem_c, &r0, &c0, &mat->rows, &rem_r, &tri_mode, &mode, &d_p, &mat->d_data };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mpfr_mat_sub_neg,
+            (rem_r + 15) / 16, (rem_c + 15) / 16, 1,
+            16, 16, 1, 0, st, args, nullptr
+        );
+    }
+    return 1;
+}
+
+int32_t sdpx_cuda_mpfr_mat_schur_sub_lower(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat,
+    int32_t pe,
+    int32_t rem,
+    int32_t b,
+    const void* w21_host,
+    int32_t ldw,
+    const void* l21_host,
+    int32_t ldl
+) {
+    if (!ctx || !mat || !w21_host || !l21_host || rem <= 0 || b <= 0 || pe < 0 || pe + rem > mat->rows) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t nl = mat->n_limbs;
+    size_t eb = static_cast<size_t>(nl) * 8 + 8;
+
+    bool same = (w21_host == l21_host && ldw == ldl);
+    size_t panel_bytes = static_cast<size_t>(rem) * b * eb;
+    size_t p_bytes = static_cast<size_t>(rem) * rem * eb;
+    if (!ctx->ensure_buf(mat->tmp1, panel_bytes) ||
+        (!same && !ctx->ensure_buf(mat->tmp2, panel_bytes)) ||
+        !ctx->ensure_buf(mat->tmp3, p_bytes)) {
+        return 0;
+    }
+
+    auto upload_panel = [&](CUdeviceptr dst, const void* src, int32_t ld, const char* tag) -> bool {
+        if (ld == rem) {
+            return ctx->check_cu(ctx->api.cuMemcpyHtoD(dst, src, panel_bytes), tag);
+        }
+        uint8_t* stage = ctx->ensure_stage(panel_bytes);
+        const uint8_t* sp = static_cast<const uint8_t*>(src);
+        size_t col_b = static_cast<size_t>(rem) * eb;
+        for (int32_t j = 0; j < b; ++j) {
+            std::memcpy(stage + static_cast<size_t>(j) * col_b, sp + static_cast<size_t>(j) * ld * eb, col_b);
+        }
+        return ctx->check_cu(ctx->api.cuMemcpyHtoD(dst, stage, panel_bytes), tag);
+    };
+
+    CUdeviceptr d_w = mat->tmp1.ptr;
+    CUdeviceptr d_l = same ? d_w : mat->tmp2.ptr;
+    CUdeviceptr d_p = mat->tmp3.ptr;
+
+    if (!upload_panel(d_w, w21_host, ldw, "schur_h2d(W21)")) return 0;
+    if (!same && !upload_panel(d_l, l21_host, ldl, "schur_h2d(L21)")) return 0;
+
+    // P = W21 * L21^T (lower triangle only!)
+    if (!run_mpfr_gemm_dev_impl(ctx, nl, nl, 'N', 'T', rem, rem, b, d_w, rem, d_l, rem, d_p, rem, -1 /*lower*/, 0, true)) {
+        return 0;
+    }
+    // mat[pe..pe+rem, pe..pe+rem] -= P (lower triangle only!)
+    {
+        int32_t tri_mode = -1, mode = 0;
+        void* args[] = { &nl, &rem, &rem, &pe, &pe, &mat->rows, &rem, &tri_mode, &mode, &d_p, &mat->d_data };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mpfr_mat_sub_neg,
+            (rem + 15) / 16, (rem + 15) / 16, 1,
+            16, 16, 1, 0, st, args, nullptr
+        );
+    }
+    return 1;
+}
+
+int32_t sdpx_cuda_mpfr_lower_inv_step(
+    SdpxCudaCtx* ctx,
+    SdpxCudaMpfrMat* mat_l,
+    SdpxCudaMpfrMat* mat_x,
+    int32_t k0,
+    int32_t n1,
+    int32_t n2
+) {
+    if (!ctx || !mat_l || !mat_x || mat_l->n_limbs != mat_x->n_limbs || mat_l->rows != mat_x->rows ||
+        n1 <= 0 || n2 <= 0 || k0 < 0 || k0 + n1 + n2 > mat_l->rows) return 0;
+    ctx->api.cuCtxSetCurrent(ctx->cu_ctx);
+    CUstream st = ctx->stream_compute;
+    int32_t nl = mat_l->n_limbs;
+    int32_t n = mat_l->rows;
+    int32_t k1 = k0 + n1;
+    size_t eb = static_cast<size_t>(nl) * 8 + 8;
+    size_t t_bytes = static_cast<size_t>(n2) * n1 * eb;
+
+    if (!ctx->ensure_buf(mat_x->tmp1, t_bytes) ||
+        !ctx->ensure_buf(mat_x->tmp2, t_bytes)) {
+        return 0;
+    }
+    CUdeviceptr d_L21 = mat_l->d_data + (static_cast<size_t>(k0) * n + k1) * eb;
+    CUdeviceptr d_X11 = mat_x->d_data + (static_cast<size_t>(k0) * n + k0) * eb;
+    CUdeviceptr d_X22 = mat_x->d_data + (static_cast<size_t>(k1) * n + k1) * eb;
+    CUdeviceptr d_T = mat_x->tmp1.ptr;
+    CUdeviceptr d_P = mat_x->tmp2.ptr;
+
+    // 1. T = L21 * X11 (n2 x n1)
+    if (!run_mpfr_gemm_dev_impl(ctx, nl, nl, 'N', 'N', n2, n1, n1, d_L21, n, d_X11, n, d_T, n2, 0, 0, true)) return 0;
+    // 2. P = X22 * T (n2 x n1)
+    if (!run_mpfr_gemm_dev_impl(ctx, nl, nl, 'N', 'N', n2, n1, n2, d_X22, n, d_T, n2, d_P, n2, 0, 0, true)) return 0;
+    // 3. X[k1..k1+n2, k0..k0+n1] = -P
+    {
+        int32_t tri_mode = 0, mode = 1;
+        void* args[] = { &nl, &n2, &n1, &k1, &k0, &n, &n2, &tri_mode, &mode, &d_P, &mat_x->d_data };
+        ctx->api.cuLaunchKernel(
+            ctx->fn_mpfr_mat_sub_neg,
+            (n2 + 15) / 16, (n1 + 15) / 16, 1,
+            16, 16, 1, 0, st, args, nullptr
+        );
+    }
+    return 1;
 }
 
 } // extern "C"
