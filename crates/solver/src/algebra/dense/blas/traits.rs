@@ -319,10 +319,11 @@ pub trait XgemmScalar: Sized {
         _pool: Option<&rayon::ThreadPool>
     ) -> bool { false }
     // As above, but repeatedly fill a reusable row panel. The first argument
-    // to fill is its global row offset. Only successful calls publish a Gram.
+    // to fill is its global row offset. Return the number of complete rows
+    // produced so no variable-height block straddles a tile.
     fn xsyrk_row_panels_exact(
         _m: usize, _k: usize, _panel: &mut [Self], _c: &mut [Self],
-        _pool: Option<&rayon::ThreadPool>, _fill: &mut dyn FnMut(usize, &mut [Self]),
+        _pool: Option<&rayon::ThreadPool>, _fill: &mut dyn FnMut(usize, &mut [Self]) -> usize,
     ) -> bool { false }
     // Upper triangle of `aᵀ·diag(d)·a` for a constant column-major `k × m`
     // operand `a` (its residues kept in `cache_a`), each entry the exact sum

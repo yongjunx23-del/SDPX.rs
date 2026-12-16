@@ -955,17 +955,18 @@ impl<T: FloatT> EliminatedRows<T> {
             } else {
                 Vec::new()
             };
-            // Uniform cones can be scaled a panel at a time. Keep small
-            // operands contiguous to avoid the cost of extra CRT windows.
-            let panel_rows = match uniform_dim {
-                Some(dim)
-                    if T::IS_MPFR
-                        && T::residue_gram_applies(d, k_soc, false)
-                        && k_soc * d >= (32 << 20) / std::mem::size_of::<T>() =>
-                {
-                    k_soc.min(dim * 512)
-                }
-                _ => k_soc,
+            // Compressed and uncompressed SOCs may be interleaved. Size
+            // the tile for 512 ordinary Q3 blocks or one larger whole block.
+            // On smaller panels keep global exponent sorting and enough
+            // independent row groups for a wide pool.
+            let panel_rows = if T::IS_MPFR
+                && T::residue_gram_applies(d, k_soc, false)
+                && k_soc * d >= (192 << 20) / std::mem::size_of::<T>()
+            {
+                let max_dim = soc_blocks.iter().map(|b| b.dim).max().unwrap_or(0);
+                k_soc.min(max_dim.max(uniform_dim.unwrap_or(2) * 512))
+            } else {
+                k_soc
             };
             SocPanel {
                 blocks: soc_blocks,
@@ -1227,8 +1228,13 @@ impl<T: FloatT> EliminatedRows<T> {
                 soc.filled = true;
             }
             let sqrt2 = T::SQRT_2();
-            let run_one =
-                |(blk, (a_blk, b_blk)): (&SocPanelBlock<T>, (&[T], &mut [T]))| match blk.kind {
+            let streamed = soc.b_rows.len() < soc.a_rows.len();
+            let run_one = |(blk, (a_blk, b_blk)): (&SocPanelBlock<T>, (&[T], &mut [T]))| {
+                // The previous tile may have stored a different set of columns.
+                if streamed && blk.col_slots.is_some() {
+                    b_blk.fill(T::zero());
+                }
+                match blk.kind {
                     PanelBlockKind::Soc => {
                         let Scaling::SocElim { w, eta, .. } = &blocks[blk.block].scaling else {
                             unreachable!()
@@ -1247,12 +1253,15 @@ impl<T: FloatT> EliminatedRows<T> {
                         };
                         scale_psd2_panel_block(blk, rinv, sqrt2, a_blk, b_blk, d);
                     }
-                };
+                }
+            };
             let k_soc = soc.k;
             let input = &soc.a_rows;
             let descriptors = &soc.blocks;
             let uniform_dim = soc.uniform_dim;
+            let offsets = &soc.block_row_offsets;
             let mut fill = |row: usize, dst: &mut [T]| {
+                let mut used = dst.len();
                 let timer = crate::receipt::start();
                 let a = &input[row * d..row * d + dst.len()];
                 if let Some(dim) = uniform_dim {
@@ -1273,28 +1282,37 @@ impl<T: FloatT> EliminatedRows<T> {
                             .for_each(run_one),
                     }
                 } else {
-                    // Different block heights use the original full panel.
+                    let first = if row == 0 {
+                        0
+                    } else {
+                        offsets.binary_search(&row).unwrap()
+                    };
                     let (mut a_rest, mut b_rest) = (a, dst);
-                    let mut items = Vec::with_capacity(descriptors.len());
-                    for blk in descriptors {
+                    let mut items = Vec::with_capacity(descriptors.len().min(used / d));
+                    for blk in &descriptors[first..] {
                         let len = blk.dim * d;
+                        if len > b_rest.len() {
+                            break;
+                        }
                         let (a_blk, at) = a_rest.split_at(len);
                         let (b_blk, bt) = b_rest.split_at_mut(len);
                         a_rest = at;
                         b_rest = bt;
                         items.push((blk, (a_blk, b_blk)));
                     }
+                    used -= b_rest.len();
                     match pool.filter(|p| p.current_num_threads() > 1) {
                         Some(pool) => pool.install(|| items.into_par_iter().for_each(run_one)),
                         None => items.into_iter().for_each(run_one),
                     }
                 }
                 crate::receipt::finish("elim.soc_scale", timer);
+                used / d
             };
             let panel = &mut soc.b_rows;
             self.gram_work
                 .add_upper(k_soc, soc.sharded, &self.out, schur, pool, |dst| {
-                    if panel.len() < input.len() {
+                    if streamed {
                         if T::xsyrk_row_panels_exact(d, k_soc, panel, dst, pool, &mut fill) {
                             return;
                         }

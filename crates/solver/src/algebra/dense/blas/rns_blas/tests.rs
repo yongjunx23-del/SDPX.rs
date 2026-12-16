@@ -1379,8 +1379,10 @@ fn syrk_panels_accumulate_before_rounding_and_expand_both_ends() {
             lanes,
             &mut |row, b| {
                 assert_eq!(row, next);
-                next += b.len() / m;
-                b.copy_from_slice(&a[row * m..next * m]);
+                let rows = (b.len() / m).min(if row == 25 { 23 } else { 25 });
+                next += rows;
+                b[..rows * m].copy_from_slice(&a[row * m..next * m]);
+                rows
             }
         ));
         assert_eq!(next, k);

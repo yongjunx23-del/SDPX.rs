@@ -542,18 +542,23 @@ impl<const N: usize> XgemmScalar for F<N> {
         panel: &mut [Self],
         c: &mut [Self],
         pool: Option<&rayon::ThreadPool>,
-        fill: &mut dyn FnMut(usize, &mut [Self]),
+        fill: &mut dyn FnMut(usize, &mut [Self]) -> usize,
     ) -> bool {
         if !Self::residue_gram_applies(m, k, false) || m == 0 || panel.len() < m {
             return false;
         }
         let rows = panel.len() / m;
         super::rns_blas::syrk_panels(m, c, pool, |push| {
-            (0..k).step_by(rows).all(|start| {
+            let mut start = 0;
+            while start < k {
                 let tile = &mut panel[..rows.min(k - start) * m];
-                fill(start, tile);
-                push(tile)
-            })
+                let count = fill(start, tile);
+                if count == 0 || !push(&tile[..count * m]) {
+                    return false;
+                }
+                start += count;
+            }
+            true
         })
     }
     fn xsyrk_rows_upper_exact(

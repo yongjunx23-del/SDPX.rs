@@ -735,6 +735,47 @@ fn condensed_mixed_original_operator_mpfr128() {
 }
 
 #[test]
+fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
+    use num_traits::{FromPrimitive, One, Zero};
+    type T = Bits128;
+    let (n, count) = (32, 64);
+    let kinds = vec![SupportedConeT::SecondOrderConeT(3); count];
+    let mut cones = CompositeCone::<T>::new(&kinds);
+    cones.configure_threads(4).unwrap();
+    let mut p = CscMatrix::zeros((3 * count, n));
+    for i in 0..count {
+        for j in 0..n {
+            if i % n == j {
+                continue;
+            }
+            if i % 2 == 1 {
+                p.set_entry((3 * i, j), T::from_usize(j + 1).unwrap());
+            }
+            p.set_entry((3 * i + 1, j), T::one());
+            p.set_entry((3 * i + 2, j), T::from_usize(i + j + 1).unwrap());
+        }
+    }
+    let settings = CoreSettings::<T>::default();
+    let mut kkt = CondensedKKTSolver::new(&CscMatrix::identity(n), &p, &kinds, &cones, &settings);
+    let (mut s, mut z) = (vec![T::zero(); 3 * count], vec![T::zero(); 3 * count]);
+    cones.unit_initialization(&mut z, &mut s);
+    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(kkt.update(&cones, &settings));
+    let reference = kkt.reduced.kkt_matrix().nzval[..kkt.schur_nnz].to_vec();
+    let panel = kkt.eliminated.as_mut().unwrap().soc_panel.as_mut().unwrap();
+    assert_eq!(panel.k, 5 * count / 2);
+    assert!(panel.uniform_dim.is_none());
+    // Odd capacity splits neither a two-row nor a three-row block.
+    panel.b_rows = vec![T::one(); 13 * n];
+    for _ in 0..2 {
+        assert!(kkt.assemble());
+        assert_eq!(kkt.reduced.kkt_matrix().nzval[..kkt.schur_nnz], reference);
+        let panel = kkt.eliminated.as_ref().unwrap().soc_panel.as_ref().unwrap();
+        assert_eq!(panel.b_rows.len(), 13 * n);
+    }
+}
+
+#[test]
 fn condensed_panel_only_soc_rows() {
     // Two eliminated SOCs over the same two columns: both columns are dense,
     // so every virtual row lies in the panel and reaches the Gram only
