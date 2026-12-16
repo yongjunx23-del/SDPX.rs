@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 const MAGIC_V2: &[u8; 8] = b"SDPXCKP2";
 const MAGIC_V3: &[u8; 8] = b"SDPXCKP3";
+const MAGIC_V4: &[u8; 8] = b"SDPXCKP4";
 const HEADER: usize = 8 + 8 + 8 + 8 + 4 + 8 + 8;
 
 /// Checkpoint and restart requests attached to a solver.
@@ -107,6 +108,31 @@ impl<T> Checkpoint<T> {
     /// Number of constraint rows `m` recorded in this checkpoint.
     pub fn m(&self) -> usize {
         self.s.len()
+    }
+}
+
+impl<T: FloatT> Checkpoint<T> {
+    /// Atomically serialize this snapshot to disk (`SDPXCKP3`, or `SDPXCKP4` when
+    /// exact row automorphisms are active so boosted `(s, z)` are preserved losslessly).
+    pub(crate) fn write_file(
+        &self,
+        path: &Path,
+        fallback_cones: &[SupportedConeT<T>],
+    ) -> io::Result<()> {
+        write(
+            path,
+            Identity {
+                structure: self.structure,
+                values: self.values,
+            },
+            self.iter,
+            self.presolved,
+            self.cones.as_deref().unwrap_or(fallback_cones),
+            [self.tau, self.kappa, self.c],
+            [&self.x, &self.s, &self.z, &self.d, &self.e],
+            &self.soc3_boosts,
+            &self.lin_shifts,
+        )
     }
 }
 
@@ -338,8 +364,102 @@ pub(crate) fn match_cones<T: FloatT>(
     ))
 }
 
+fn encode_automorphisms(
+    out: &mut Vec<u8>,
+    soc3_boosts: &[crate::solver::default::Soc3Boost],
+    lin_shifts: &[(usize, i64)],
+) {
+    out.extend_from_slice(&(soc3_boosts.len() as u64).to_le_bytes());
+    for b in soc3_boosts {
+        out.extend_from_slice(&(b.r0 as u64).to_le_bytes());
+        out.extend_from_slice(&b.shift.to_le_bytes());
+        out.push(b.axis);
+        out.push(u8::from(b.sign_pos));
+    }
+    out.extend_from_slice(&(lin_shifts.len() as u64).to_le_bytes());
+    for &(row, sh) in lin_shifts {
+        out.extend_from_slice(&(row as u64).to_le_bytes());
+        out.extend_from_slice(&sh.to_le_bytes());
+    }
+}
+
+fn decode_automorphisms(
+    bytes: &[u8],
+    cursor: &mut usize,
+    ck_m: usize,
+) -> io::Result<(Vec<crate::solver::default::Soc3Boost>, Vec<(usize, i64)>)> {
+    if bytes.len().saturating_sub(*cursor) < 8 {
+        return Err(bad("truncated checkpoint boost count"));
+    }
+    let n_soc = usize::try_from(u64::from_le_bytes(
+        bytes[*cursor..*cursor + 8].try_into().unwrap(),
+    ))
+    .map_err(|_| bad("checkpoint boost count overflow"))?;
+    *cursor += 8;
+    if n_soc.saturating_mul(14) > bytes.len().saturating_sub(*cursor) {
+        return Err(bad("truncated checkpoint boost trailer"));
+    }
+    let mut soc = Vec::with_capacity(n_soc);
+    let mut min_next_r0 = 0usize;
+    for _ in 0..n_soc {
+        let r0 = usize::try_from(u64::from_le_bytes(
+            bytes[*cursor..*cursor + 8].try_into().unwrap(),
+        ))
+        .map_err(|_| bad("checkpoint boost row overflow"))?;
+        let shift = u32::from_le_bytes(bytes[*cursor + 8..*cursor + 12].try_into().unwrap());
+        let axis = bytes[*cursor + 12];
+        let sign_b = bytes[*cursor + 13];
+        *cursor += 14;
+        if r0 < min_next_r0
+            || r0.checked_add(3).is_none_or(|end| end > ck_m)
+            || (axis != 1 && axis != 2)
+            || sign_b > 1
+            || !(1..=1024).contains(&shift)
+        {
+            return Err(bad("invalid Q_3 boost record in checkpoint trailer"));
+        }
+        min_next_r0 = r0 + 3;
+        soc.push(crate::solver::default::Soc3Boost {
+            r0,
+            axis,
+            sign_pos: sign_b != 0,
+            shift,
+        });
+    }
+    if bytes.len().saturating_sub(*cursor) < 8 {
+        return Err(bad("truncated checkpoint lin_shift count"));
+    }
+    let n_lin = usize::try_from(u64::from_le_bytes(
+        bytes[*cursor..*cursor + 8].try_into().unwrap(),
+    ))
+    .map_err(|_| bad("checkpoint lin_shift count overflow"))?;
+    *cursor += 8;
+    if n_lin.saturating_mul(16) > bytes.len().saturating_sub(*cursor) {
+        return Err(bad("truncated checkpoint lin_shift trailer"));
+    }
+    let mut lin = Vec::with_capacity(n_lin);
+    let mut prev_row: Option<usize> = None;
+    for _ in 0..n_lin {
+        let row = usize::try_from(u64::from_le_bytes(
+            bytes[*cursor..*cursor + 8].try_into().unwrap(),
+        ))
+        .map_err(|_| bad("checkpoint lin_shift row overflow"))?;
+        let sh = i64::from_le_bytes(bytes[*cursor + 8..*cursor + 16].try_into().unwrap());
+        *cursor += 16;
+        if row >= ck_m || prev_row.is_some_and(|p| row <= p) || !(-4096..=4096).contains(&sh) {
+            return Err(bad("invalid lin_shift record in checkpoint trailer"));
+        }
+        prev_row = Some(row);
+        lin.push((row, sh));
+    }
+    Ok((soc, lin))
+}
+
 /// Write atomically (temporary file, then rename). `vectors` are
-/// `[x, s, z, d, e]`; `scalars` are `[τ, κ, c]`.
+/// `[x, s, z, d, e]`; `scalars` are `[τ, κ, c]`. Emits `SDPXCKP3` when no row
+/// automorphisms are active, or `SDPXCKP4` with boosted `(s, z)` and exact
+/// automorphism descriptors when boosts/shifts are present.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write<T: FloatT>(
     path: &Path,
     id: Identity,
@@ -348,12 +468,20 @@ pub(crate) fn write<T: FloatT>(
     cones: &[SupportedConeT<T>],
     scalars: [T; 3],
     vectors: [&[T]; 5],
+    soc3_boosts: &[crate::solver::default::Soc3Boost],
+    lin_shifts: &[(usize, i64)],
 ) -> io::Result<()> {
     let size = wire_size::<T>()?;
     let (n, m) = (vectors[0].len(), vectors[1].len());
     let count = 3 + vectors.iter().map(|v| v.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(HEADER + size * count + 1 + 8 + cones.len() * 16);
-    out.extend_from_slice(MAGIC_V3);
+    let has_auto = !soc3_boosts.is_empty() || !lin_shifts.is_empty();
+    let auto_bytes = if has_auto {
+        16 + soc3_boosts.len() * 14 + lin_shifts.len() * 16
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(HEADER + size * count + 1 + 8 + cones.len() * 16 + auto_bytes);
+    out.extend_from_slice(if has_auto { MAGIC_V4 } else { MAGIC_V3 });
     for w in [T::wire_tag(), id.structure, id.values] {
         out.extend_from_slice(&w.to_le_bytes());
     }
@@ -365,24 +493,28 @@ pub(crate) fn write<T: FloatT>(
     }
     out.push(u8::from(presolved));
     encode_cones(&mut out, cones, size)?;
+    if has_auto {
+        encode_automorphisms(&mut out, soc3_boosts, lin_shifts);
+    }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".part");
     std::fs::write(&tmp, out)?;
     std::fs::rename(&tmp, path)
 }
 
-/// Read a checkpoint file (`SDPXCKP3` or legacy `SDPXCKP2`) and validate
-/// precision, scalar finiteness, positivity, and dimension bounds (`ck.n == n`,
-/// `ck.m <= m`).
+/// Read a checkpoint file (`SDPXCKP4`, `SDPXCKP3`, or legacy `SDPXCKP2`) and
+/// validate precision, scalar finiteness, positivity, and dimension bounds
+/// (`ck.n == n`, `ck.m <= m`).
 pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Checkpoint<T>> {
     let size = wire_size::<T>()?;
     let bytes = std::fs::read(path)?;
     if bytes.len() < HEADER {
         return Err(bad("not an SDPX checkpoint"));
     }
-    let is_v3 = match &bytes[..8] {
-        b if b == MAGIC_V3 => true,
-        b if b == MAGIC_V2 => false,
+    let version = match &bytes[..8] {
+        b if b == MAGIC_V4 => 4u8,
+        b if b == MAGIC_V3 => 3u8,
+        b if b == MAGIC_V2 => 2u8,
         _ => return Err(bad("not an SDPX checkpoint")),
     };
     let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
@@ -411,7 +543,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
     let scalars_end = HEADER
         .checked_add(scalar_bytes)
         .ok_or_else(|| bad("length overflow"))?;
-    if is_v3 {
+    if version >= 3 {
         if bytes.len() < scalars_end + 9 {
             return Err(bad("checkpoint has the wrong length"));
         }
@@ -444,7 +576,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
             "checkpoint homogenization and scaling must be positive",
         ));
     }
-    let (presolved, cones) = if is_v3 {
+    let (presolved, cones, soc3_boosts, lin_shifts) = if version >= 3 {
         let mut cursor = scalars_end;
         let presolved_byte = bytes[cursor];
         if presolved_byte > 1 {
@@ -452,12 +584,17 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         }
         cursor += 1;
         let cones = decode_cones::<T>(&bytes, &mut cursor, size)?;
+        let (soc, lin) = if version == 4 {
+            decode_automorphisms(&bytes, &mut cursor, ck_m)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if cursor != bytes.len() {
             return Err(bad("checkpoint has trailing bytes"));
         }
-        (presolved_byte != 0, Some(cones))
+        (presolved_byte != 0, Some(cones), soc, lin)
     } else {
-        (false, None)
+        (false, None, Vec::new(), Vec::new())
     };
     Ok(Checkpoint {
         structure,
@@ -473,7 +610,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         z,
         d,
         e,
-        soc3_boosts: Vec::new(),
-        lin_shifts: Vec::new(),
+        soc3_boosts,
+        lin_shifts,
     })
 }

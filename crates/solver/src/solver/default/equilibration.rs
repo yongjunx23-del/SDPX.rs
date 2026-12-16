@@ -75,6 +75,38 @@ impl Soc3Boost {
         v[rj] = vj.scale_pow2(-p);
     }
 
+    /// Apply `L^{-1}` in-place to a `Q_3` slack block `(r0..r0+3)`, preserving
+    /// exact `Q_3` cone membership (`s0 >= sqrt(s1^2 + s2^2)`) when `2 * shift`
+    /// exceeds working precision and `vp +/- vm` rounds `s0` and `|sk|` together
+    /// while `sj = vj * 2^(-shift)` remains nonzero.
+    #[inline]
+    pub fn apply_inverse_cone<T: FloatT>(&self, v: &mut [T]) {
+        let r0 = self.r0;
+        let rk = r0 + self.axis as usize;
+        let rj = r0 + (3 - self.axis) as usize;
+        let (v0, vk, vj) = (v[r0], v[rk], v[rj]);
+        let was_inside =
+            v0 >= T::zero() && T::dot_slices(&[v0, -vk, -vj], &[v0, vk, vj]) >= T::zero();
+        self.apply_inverse(v);
+        if was_inside {
+            let (mut u0, uk, uj) = (v[r0], v[rk], v[rj]);
+            if u0 < T::zero() || T::dot_slices(&[u0, -uk, -uj], &[u0, uk, uj]) < T::zero() {
+                let mut rad = T::dot_slices(&[uk, uj], &[uk, uj]).sqrt();
+                while T::dot_slices(&[rad, -uk, -uj], &[rad, uk, uj]) < T::zero() {
+                    let step = rad.abs().max(uj.abs()) * T::epsilon();
+                    if !(step > T::zero()) {
+                        break;
+                    }
+                    rad += step;
+                }
+                if rad > u0 {
+                    u0 = rad;
+                    v[r0] = u0;
+                }
+            }
+        }
+    }
+
     /// Apply the relative light-cone boost `L(delta_p)` in-place to the 3 rows `(r0..r0+3)`
     /// of `v` without passing through unboosted coordinates (`delta_p == 0` is an exact no-op).
     #[inline]
@@ -180,18 +212,116 @@ where
         }
     }
 
+    /// Apply cone-preserving inverse `L^{-1}` to primal slack vector `s`.
+    #[inline]
+    pub fn apply_row_unboost_cone(&self, s: &mut [T]) {
+        for boost in &self.soc3_boosts {
+            boost.apply_inverse_cone(s);
+        }
+        for &(row, shift) in &self.lin_shifts {
+            if row < s.len() {
+                s[row] = s[row].scale_pow2(-shift);
+            }
+        }
+    }
+
+    /// Remap `(s, z)` on rows `0..limit` from `(src_soc, src_lin)` automorphisms
+    /// to `(self.soc3_boosts, self.lin_shifts)` using differential light-cone shifts.
+    pub(crate) fn remap_row_automorphisms(
+        &self,
+        src_soc_all: &[Soc3Boost],
+        src_lin_all: &[(usize, i64)],
+        s_vec: &mut [T],
+        z_vec: &mut [T],
+        limit: usize,
+    ) {
+        let src_soc = &src_soc_all[..src_soc_all.partition_point(|b| b.r0 + 3 <= limit)];
+        let dst_soc =
+            &self.soc3_boosts[..self.soc3_boosts.partition_point(|b| b.r0 + 3 <= limit)];
+        if src_soc != dst_soc {
+            let (mut i, mut j) = (0, 0);
+            while i < src_soc.len() || j < dst_soc.len() {
+                match (src_soc.get(i), dst_soc.get(j)) {
+                    (Some(&sb), Some(&db)) if sb.r0 == db.r0 => {
+                        if sb.axis == db.axis && sb.sign_pos == db.sign_pos {
+                            let delta = db.shift as i64 - sb.shift as i64;
+                            db.apply_delta(s_vec, delta);
+                            db.apply_delta(z_vec, -delta);
+                        } else {
+                            sb.apply_inverse(s_vec);
+                            db.apply_forward(s_vec);
+                            sb.apply_forward(z_vec);
+                            db.apply_inverse(z_vec);
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                    (Some(&sb), Some(&db)) if sb.r0 < db.r0 => {
+                        sb.apply_inverse(s_vec);
+                        sb.apply_forward(z_vec);
+                        i += 1;
+                    }
+                    (Some(&sb), None) => {
+                        sb.apply_inverse(s_vec);
+                        sb.apply_forward(z_vec);
+                        i += 1;
+                    }
+                    (_, Some(&db)) => {
+                        db.apply_forward(s_vec);
+                        db.apply_inverse(z_vec);
+                        j += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
+        let src_lin = &src_lin_all[..src_lin_all.partition_point(|&(r, _)| r < limit)];
+        let dst_lin = &self.lin_shifts[..self.lin_shifts.partition_point(|&(r, _)| r < limit)];
+        if src_lin != dst_lin {
+            let (mut i, mut j) = (0, 0);
+            while i < src_lin.len() || j < dst_lin.len() {
+                match (src_lin.get(i), dst_lin.get(j)) {
+                    (Some(&(sr, ss)), Some(&(dr, ds))) if sr == dr => {
+                        let delta = ds - ss;
+                        if delta != 0 {
+                            s_vec[dr] = s_vec[dr].scale_pow2(delta);
+                            z_vec[dr] = z_vec[dr].scale_pow2(-delta);
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                    (Some(&(sr, ss)), Some(&(dr, _))) if sr < dr => {
+                        s_vec[sr] = s_vec[sr].scale_pow2(-ss);
+                        z_vec[sr] = z_vec[sr].scale_pow2(ss);
+                        i += 1;
+                    }
+                    (Some(&(sr, ss)), None) => {
+                        s_vec[sr] = s_vec[sr].scale_pow2(-ss);
+                        z_vec[sr] = z_vec[sr].scale_pow2(ss);
+                        i += 1;
+                    }
+                    (_, Some(&(dr, ds))) => {
+                        s_vec[dr] = s_vec[dr].scale_pow2(ds);
+                        z_vec[dr] = z_vec[dr].scale_pow2(-ds);
+                        j += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
+    }
+
     /// Compute `‖L^{-1} E^{-1} v‖_∞` (original primal row space infinity norm).
     pub fn unscaled_primal_row_norm_inf(&self, v: &[T]) -> T {
         if !self.has_row_automorphisms() {
             return v.norm_inf_scaled(&self.einv);
         }
-        let mut tmp: Vec<T> = v
-            .iter()
-            .zip(&self.einv)
-            .map(|(&vi, &ei)| vi * ei)
-            .collect();
-        self.apply_row_unboost(&mut tmp);
-        tmp.norm_inf()
+        crate::algebra::scratch::with_scratch(|tmp: &mut Vec<T>| {
+            tmp.clear();
+            tmp.extend(v.iter().zip(&self.einv).map(|(&vi, &ei)| vi * ei));
+            self.apply_row_unboost(tmp);
+            tmp.norm_inf()
+        })
     }
 }
 
@@ -342,5 +472,106 @@ mod tests {
         let want = -F::from_f64(2.25).unwrap();
         let err = (solver.solution.obj_val - want).abs().to_f64().unwrap();
         assert!(err < 1e-35, "warm-started extreme-boost err={err:.3e}");
+
+        // Verify unscaled `solution.s` stays strictly/weakly inside Q_3 even when
+        // `2 * shift > PRECISION_BITS` while transverse `s_2` is representable.
+        for blk in [0usize, 3usize] {
+            let (s0, s1, s2) = (
+                solver.solution.s[blk],
+                solver.solution.s[blk + 1],
+                solver.solution.s[blk + 2],
+            );
+            assert!(s0 >= zero);
+            assert!(
+                F::dot_slices(&[s0, -s1, -s2], &[s0, s1, s2]) >= zero,
+                "unscaled s[{blk}..{}] violated Q_3",
+                blk + 3
+            );
+        }
+
+        // Verify on-disk `--warm-checkpoint` (`SDPXCKP4`) roundtrip preserves
+        // extreme-boosted iterates without collapsing `1 +/- 2^(-400)` to boundary.
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt_path = dir.path().join("extreme_boost.ckpt");
+        solver.write_warm_checkpoint(&ckpt_path).unwrap();
+
+        let c2 = F::from_f64(0.5).unwrap();
+        let q3 = vec![-one, -c2];
+        let mut s_disk = DefaultSolver::new(&p, &q3, &a, &b, &cones, {
+            let mut st = DefaultSettings::<F>::default();
+            st.verbose = false;
+            st.presolve_enable = false;
+            st
+        })
+        .unwrap();
+        s_disk.set_restart(&ckpt_path);
+        s_disk.check_restart().unwrap();
+        s_disk.solve();
+        assert_eq!(s_disk.solution.status, SolverStatus::Solved);
+        // max (x0 + 0.5 x1) on (x0 - 1)^2 + x1^2 <= 1 -> -(1 + sqrt(1.25))
+        let want_disk = -(one + F::from_f64(1.25).unwrap().sqrt());
+        let err_disk = (s_disk.solution.obj_val - want_disk).abs().to_f64().unwrap();
+        assert!(err_disk < 1e-35, "disk warm-checkpoint extreme-boost err={err_disk:.3e}");
+    }
+
+    #[test]
+    fn soc3_auto_boost_parabolic_threshold_and_partial_update_b() {
+        type F = sdpx_arithmetic::Bits256;
+        let zero = F::zero();
+        let one = F::one();
+        // O(1) s-wave disc `(1, 1 - x0, -x1) in Q_3` plus parabolic near-threshold
+        // disc `(1, 1 - eps_v * x0, -eps_u * x1) in Q_3` with `eps_v = 2^-140` (`v ~ eps^2`)
+        // and `eps_u = 2^-70` (`u ~ eps`), plus upper bound `x1 <= b[7]`.
+        // Full parabolic boost must select `shift ~ 70` (not `35`), bringing both
+        // boosted spatial rows of disc 2 to O(1).
+        let eps_u = one.scale_pow2(-70);
+        let eps_v = one.scale_pow2(-140);
+        let two = F::from_f64(2.0).unwrap();
+        let p = CscMatrix::<F>::zeros((2, 2));
+        let q = vec![-one, -one];
+        let mut a = CscMatrix::<F>::zeros((8, 2));
+        a.set_entry((1, 0), one);
+        a.set_entry((2, 1), -one);
+        a.set_entry((4, 0), eps_v);
+        a.set_entry((5, 1), -eps_u);
+        a.set_entry((6, 0), -one);
+        a.set_entry((7, 1), one);
+        let b = vec![one, one, zero, one, one, zero, zero, two];
+        let cones = vec![SecondOrderConeT(3), SecondOrderConeT(3), NonnegativeConeT(2)];
+        let mut settings = DefaultSettings::<F>::default();
+        settings.verbose = false;
+        settings.presolve_enable = false;
+        settings.input_sparse_dropzeros = false;
+        let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
+        assert_eq!(solver.data.equilibration.soc3_boosts.len(), 1);
+        let shift = solver.data.equilibration.soc3_boosts[0].shift;
+        assert!(
+            (68..=72).contains(&shift),
+            "parabolic disc must select full shift ~70, got {shift}"
+        );
+        solver.solve();
+        assert_eq!(solver.solution.status, SolverStatus::Solved);
+        for blk in [0usize, 3usize] {
+            let (s0, s1, s2) = (
+                solver.solution.s[blk],
+                solver.solution.s[blk + 1],
+                solver.solution.s[blk + 2],
+            );
+            assert!(F::dot_slices(&[s0, -s1, -s2], &[s0, s1, s2]) >= zero);
+        }
+
+        // Partial `update_b` on row 7 (`x1 <= 0.5`) must leave the boosted Q_3 rows
+        // `b[3..6]` bitwise untouched and converge accurately from warm start.
+        let b_boosted_before = solver.data.b[3..6].to_vec();
+        let half = F::from_f64(0.5).unwrap();
+        solver.update_b(&(vec![7usize], vec![half])).unwrap();
+        assert_eq!(solver.data.b[3..6], b_boosted_before[..]);
+        solver.warm_start_from_self().unwrap();
+        solver.solve();
+        assert_eq!(solver.solution.status, SolverStatus::Solved);
+        // With x1 <= 0.5 active on (x0 - 1)^2 + x1^2 <= 1, x0 = 1 + sqrt(0.75), obj = -(1.5 + sqrt(0.75)).
+        let want = -(F::from_f64(1.5).unwrap() + F::from_f64(0.75).unwrap().sqrt());
+        let err = (solver.solution.obj_val - want).abs().to_f64().unwrap();
+        assert!(err < 1e-35, "partial update_b warm-start err={err:.3e}");
     }
 }

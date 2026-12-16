@@ -627,21 +627,37 @@ where
             } else {
                 continue;
             };
-            let m_spatial = T::max(row_max[r0 + 1], row_max[r0 + 2]);
-            if !(m_spatial > T::zero()) {
+            let rk = r0 + axis as usize;
+            let rj = r0 + (3 - axis) as usize;
+            let (m_axis, m_other) = (row_max[rk], row_max[rj]);
+            if !(m_axis > T::zero() || m_other > T::zero()) {
                 continue;
             }
-            let ratio = m_spatial / b0;
-            let Some((_, exp2)) = ratio.frexp_f64() else {
-                continue;
+            // Under L(p), the aligned spatial row `rk` scales by ~(2^(2p-1)) while
+            // the transverse row `rj` scales by 2^p. Bound `p` independently on each
+            // nonzero spatial row so parabolic near-threshold discs (`m_axis ~ eps^2`,
+            // `m_other ~ eps`) boost both rows to O(b0) without over-boosting `rj`.
+            let p_axis = if m_axis > T::zero() {
+                let Some((_, exp2)) = (m_axis / b0).frexp_f64() else {
+                    continue;
+                };
+                ((-exp2) / 2).max(0)
+            } else {
+                i64::MAX
             };
-            if exp2 > -4 {
+            let p_other = if m_other > T::zero() {
+                let Some((_, exp2)) = (m_other / b0).frexp_f64() else {
+                    continue;
+                };
+                (-exp2).max(0)
+            } else {
+                i64::MAX
+            };
+            let p_raw = p_axis.min(p_other);
+            if p_raw < 2 || p_raw == i64::MAX {
                 continue;
             }
-            let shift = ((-exp2) / 2).clamp(0, 1024) as u32;
-            if shift < 2 {
-                continue;
-            }
+            let shift = p_raw.clamp(0, 1024) as u32;
             let sign_pos = self.b[r0 + axis as usize] > T::zero();
             boosts.push(Soc3Boost {
                 r0,

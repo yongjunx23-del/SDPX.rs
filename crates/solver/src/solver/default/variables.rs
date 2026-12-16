@@ -65,7 +65,8 @@ impl<T> DefaultVariables<T>
 where
     T: FloatT,
 {
-    /// Write the iterate to a checkpoint file (`SDPXCKP3`).
+    /// Write the iterate to a checkpoint file (`SDPXCKP3`, or `SDPXCKP4` when
+    /// exact row automorphisms are active).
     pub fn write_checkpoint(
         &self,
         data: &DefaultProblemData<T>,
@@ -73,31 +74,17 @@ where
         iter: u32,
     ) -> std::io::Result<()> {
         let eq = &data.equilibration;
-        if !eq.has_row_automorphisms() {
-            checkpoint::write(
-                path,
-                data.checkpoint_identity(),
-                iter,
-                data.presolver.is_some(),
-                &data.cones,
-                [self.τ, self.κ, eq.c],
-                [&self.x, &self.s, &self.z, &eq.d, &eq.e],
-            )
-        } else {
-            let mut s_unb = self.s.clone();
-            let mut z_unb = self.z.clone();
-            eq.apply_row_unboost(&mut s_unb);
-            eq.apply_row_boost(&mut z_unb);
-            checkpoint::write(
-                path,
-                data.checkpoint_identity(),
-                iter,
-                data.presolver.is_some(),
-                &data.cones,
-                [self.τ, self.κ, eq.c],
-                [&self.x, &s_unb, &z_unb, &eq.d, &eq.e],
-            )
-        }
+        checkpoint::write(
+            path,
+            data.checkpoint_identity(),
+            iter,
+            data.presolver.is_some(),
+            &data.cones,
+            [self.τ, self.κ, eq.c],
+            [&self.x, &self.s, &self.z, &eq.d, &eq.e],
+            &eq.soc3_boosts,
+            &eq.lin_shifts,
+        )
     }
 
     /// Capture an in-memory checkpoint snapshot of this internal iterate.
@@ -217,9 +204,24 @@ where
                 return Err(bad("mapped checkpoint x overflowed"));
             }
         }
-        for i in 0..m_old {
-            let sm = (ck.s[i] / ck.e[i]) * eq.e[i];
-            let zm = ((ck.e[i] * ck.z[i]) / ck.c) * (eq.c * eq.einv[i]);
+        if ck.soc3_boosts.is_empty()
+            && eq.soc3_boosts.is_empty()
+            && ck.lin_shifts.is_empty()
+            && eq.lin_shifts.is_empty()
+        {
+            for i in 0..m_old {
+                let sm = (ck.s[i] / ck.e[i]) * eq.e[i];
+                let zm = ((ck.e[i] * ck.z[i]) / ck.c) * (eq.c * eq.einv[i]);
+                if !sm.is_finite() || !zm.is_finite() {
+                    return Err(bad("mapped checkpoint s/z overflowed"));
+                }
+            }
+        } else {
+            let mut sm: Vec<T> = (0..m_old).map(|i| (ck.s[i] / ck.e[i]) * eq.e[i]).collect();
+            let mut zm: Vec<T> = (0..m_old)
+                .map(|i| ((ck.e[i] * ck.z[i]) / ck.c) * (eq.c * eq.einv[i]))
+                .collect();
+            eq.remap_row_automorphisms(&ck.soc3_boosts, &ck.lin_shifts, &mut sm, &mut zm, m_old);
             if !sm.is_finite() || !zm.is_finite() {
                 return Err(bad("mapped checkpoint s/z overflowed"));
             }
@@ -257,104 +259,7 @@ where
             && ck.d == eq.d
             && ck.e == eq.e;
         let remap_automorphisms = |s_vec: &mut [T], z_vec: &mut [T], limit: usize| {
-            // Remap Q_3 light-cone boosts from ck.soc3_boosts -> eq.soc3_boosts on 0..limit.
-            // Fast path: identical boosts on prefix -> exact no-op (zero cancellation).
-            let src_soc: Vec<_> = ck
-                .soc3_boosts
-                .iter()
-                .copied()
-                .filter(|b| b.r0 + 3 <= limit)
-                .collect();
-            let dst_soc: Vec<_> = eq
-                .soc3_boosts
-                .iter()
-                .copied()
-                .filter(|b| b.r0 + 3 <= limit)
-                .collect();
-            if src_soc != dst_soc {
-                let mut i = 0;
-                let mut j = 0;
-                while i < src_soc.len() || j < dst_soc.len() {
-                    match (src_soc.get(i), dst_soc.get(j)) {
-                        (Some(&sb), Some(&db)) if sb.r0 == db.r0 => {
-                            if sb.axis == db.axis && sb.sign_pos == db.sign_pos {
-                                let delta = db.shift as i64 - sb.shift as i64;
-                                db.apply_delta(s_vec, delta);
-                                db.apply_delta(z_vec, -delta);
-                            } else {
-                                sb.apply_inverse(s_vec);
-                                db.apply_forward(s_vec);
-                                sb.apply_forward(z_vec);
-                                db.apply_inverse(z_vec);
-                            }
-                            i += 1;
-                            j += 1;
-                        }
-                        (Some(&sb), Some(&db)) if sb.r0 < db.r0 => {
-                            sb.apply_inverse(s_vec);
-                            sb.apply_forward(z_vec);
-                            i += 1;
-                        }
-                        (Some(&sb), None) => {
-                            sb.apply_inverse(s_vec);
-                            sb.apply_forward(z_vec);
-                            i += 1;
-                        }
-                        (_, Some(&db)) => {
-                            db.apply_forward(s_vec);
-                            db.apply_inverse(z_vec);
-                            j += 1;
-                        }
-                        (None, None) => break,
-                    }
-                }
-            }
-            // Remap homogeneous R_+ power-of-two row shifts from ck.lin_shifts -> eq.lin_shifts.
-            let src_lin: Vec<_> = ck
-                .lin_shifts
-                .iter()
-                .copied()
-                .filter(|&(r, _)| r < limit)
-                .collect();
-            let dst_lin: Vec<_> = eq
-                .lin_shifts
-                .iter()
-                .copied()
-                .filter(|&(r, _)| r < limit)
-                .collect();
-            if src_lin != dst_lin {
-                let mut i = 0;
-                let mut j = 0;
-                while i < src_lin.len() || j < dst_lin.len() {
-                    match (src_lin.get(i), dst_lin.get(j)) {
-                        (Some(&(sr, ss)), Some(&(dr, ds))) if sr == dr => {
-                            let delta = (ds - ss) as i64;
-                            if delta != 0 {
-                                s_vec[dr] = s_vec[dr].scale_pow2(delta);
-                                z_vec[dr] = z_vec[dr].scale_pow2(-delta);
-                            }
-                            i += 1;
-                            j += 1;
-                        }
-                        (Some(&(sr, ss)), Some(&(dr, _))) if sr < dr => {
-                            s_vec[sr] = s_vec[sr].scale_pow2(-(ss as i64));
-                            z_vec[sr] = z_vec[sr].scale_pow2(ss as i64);
-                            i += 1;
-                        }
-                        (Some(&(sr, ss)), None) => {
-                            s_vec[sr] = s_vec[sr].scale_pow2(-(ss as i64));
-                            z_vec[sr] = z_vec[sr].scale_pow2(ss as i64);
-                            i += 1;
-                        }
-                        (_, Some(&(dr, ds))) => {
-                            s_vec[dr] = s_vec[dr].scale_pow2(ds as i64);
-                            z_vec[dr] = z_vec[dr].scale_pow2(-(ds as i64));
-                            j += 1;
-                        }
-                        (None, None) => break,
-                    }
-                }
-            }
+            eq.remap_row_automorphisms(&ck.soc3_boosts, &ck.lin_shifts, s_vec, z_vec, limit);
         };
 
         if exact {
@@ -1122,7 +1027,7 @@ where
         self.s.hadamard(einv).scale(scaleinv);
         if eq.has_row_automorphisms() {
             eq.apply_row_boost(&mut self.z);
-            eq.apply_row_unboost(&mut self.s);
+            eq.apply_row_unboost_cone(&mut self.s);
         }
 
         self.τ *= scaleinv;

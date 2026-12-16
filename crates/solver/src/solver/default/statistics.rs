@@ -21,20 +21,86 @@ impl<T: FloatT> ResidualProducts<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RowAuto<'a, T> {
+    None,
+    Forward(&'a super::DefaultEquilibrationData<T>),
+    Inverse(&'a super::DefaultEquilibrationData<T>),
+}
+
 /// Borrowed coordinates and their matching equilibration scales.
 #[derive(Clone, Copy)]
 pub(crate) struct NormView<'a, T> {
     pub values: &'a [T],
     pub scales: &'a [T],
+    pub auto: RowAuto<'a, T>,
 }
 
 impl<'a, T: FloatT> NormView<'a, T> {
     pub fn dense(values: &'a [T], scales: &'a [T]) -> Self {
-        Self { values, scales }
+        Self {
+            values,
+            scales,
+            auto: RowAuto::None,
+        }
+    }
+
+    pub fn row_boosted(
+        values: &'a [T],
+        scales: &'a [T],
+        eq: &'a super::DefaultEquilibrationData<T>,
+    ) -> Self {
+        Self {
+            values,
+            scales,
+            auto: if eq.has_row_automorphisms() {
+                RowAuto::Forward(eq)
+            } else {
+                RowAuto::None
+            },
+        }
+    }
+
+    pub fn row_unboosted(
+        values: &'a [T],
+        scales: &'a [T],
+        eq: &'a super::DefaultEquilibrationData<T>,
+    ) -> Self {
+        Self {
+            values,
+            scales,
+            auto: if eq.has_row_automorphisms() {
+                RowAuto::Inverse(eq)
+            } else {
+                RowAuto::None
+            },
+        }
     }
 
     fn scan(&self) -> ScaledNorm<T> {
         assert_eq!(self.values.len(), self.scales.len());
+        if !matches!(self.auto, RowAuto::None) {
+            return crate::algebra::scratch::with_scratch(|buf: &mut Vec<T>| {
+                buf.clear();
+                buf.extend(self.values.iter().zip(self.scales).map(|(&v, &d)| v * d));
+                match self.auto {
+                    RowAuto::None => {}
+                    RowAuto::Forward(eq) => eq.apply_row_boost(buf),
+                    RowAuto::Inverse(eq) => eq.apply_row_unboost(buf),
+                }
+                if T::IS_MPFR {
+                    if rayon::current_thread_index().is_some() && buf.len() >= POOLED_SCAN_MIN {
+                        let chunks = buf.len().div_ceil(POOLED_SCAN_MIN / 4);
+                        let sumsq = T::dot_slices_chunked(buf, buf, chunks, &|n, f| {
+                            (0..n).into_par_iter().for_each(f)
+                        });
+                        return ScaledNorm::from_exact_sumsq(sumsq);
+                    }
+                    return ScaledNorm::from_exact_sumsq(T::dot_slices(buf, buf));
+                }
+                ScaledNorm::from_iter(buf.iter().copied())
+            });
+        }
         if T::IS_MPFR
             && rayon::current_thread_index().is_some()
             && self.values.len() >= POOLED_SCAN_MIN

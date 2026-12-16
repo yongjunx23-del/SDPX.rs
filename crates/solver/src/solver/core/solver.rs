@@ -244,42 +244,32 @@ impl<T: FloatT> Solver<T> {
     }
 
     /// Write the centered mid-solve warm-start snapshot (if captured before
-    /// deep boundary convergence) to a `SDPXCKP3` checkpoint file for nearby
-    /// parameter scans (`--warm-checkpoint` / Navigator / Skydiving workflows).
-    /// Falls back to the final accepted iterate if no mid-solve snapshot was
-    /// captured.
+    /// deep boundary convergence) to a checkpoint file (`SDPXCKP3` / `SDPXCKP4`)
+    /// for nearby parameter scans (`--warm-checkpoint` / Navigator workflows).
+    /// Falls back to the final accepted iterate if no mid-solve snapshot was captured.
     pub fn write_warm_checkpoint(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let ck = if let Some(ref centered) = self.centered_warm_snapshot {
-            (**centered).clone()
+        if let Some(ref centered) = self.centered_warm_snapshot {
+            centered.write_file(path, &self.data.cones)
         } else {
-            self.snapshot_checkpoint()?
-        };
-        let eq = &self.data.equilibration;
-        if !eq.has_row_automorphisms() {
-            crate::solver::core::checkpoint::write(
-                path,
-                self.data.checkpoint_identity(),
-                ck.iter,
-                ck.presolved,
-                &self.data.cones,
-                [ck.tau, ck.kappa, ck.c],
-                [&ck.x, &ck.s, &ck.z, &ck.d, &ck.e],
-            )
-        } else {
-            let mut s_unb = ck.s.clone();
-            let mut z_unb = ck.z.clone();
-            eq.apply_row_unboost(&mut s_unb);
-            eq.apply_row_boost(&mut z_unb);
-            crate::solver::core::checkpoint::write(
-                path,
-                self.data.checkpoint_identity(),
-                ck.iter,
-                ck.presolved,
-                &self.data.cones,
-                [ck.tau, ck.kappa, ck.c],
-                [&ck.x, &s_unb, &z_unb, &ck.d, &ck.e],
-            )
+            self.snapshot_checkpoint()?.write_file(path, &self.data.cones)
         }
+    }
+
+    fn select_warm_checkpoint(
+        &self,
+        target_values: u64,
+        same_structure: bool,
+    ) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
+        let same_values = self
+            .last_iterate_meta
+            .is_some_and(|(_, h)| h == target_values);
+        let deep_boundary = self.info.gap_rel.is_finite() && self.info.gap_rel < (1e-10).as_T();
+        if same_structure && !same_values && deep_boundary {
+            if let Some(ref centered) = self.centered_warm_snapshot {
+                return Ok((**centered).clone());
+            }
+        }
+        self.snapshot_checkpoint()
     }
 
     /// Configure this solver to warm-start from `src`'s last solved iterate
@@ -291,20 +281,9 @@ impl<T: FloatT> Solver<T> {
     /// prefers the centered mid-solve snapshot (`gap_rel ~ 1e-5`) if available
     /// so boundary overshoots do not stall the next parameter step.
     pub fn warm_start_from(&mut self, src: &Self) -> std::io::Result<()> {
-        let same_values = src
-            .last_iterate_meta
-            .is_some_and(|(_, h)| h == self.data.checkpoint_identity().values);
         let same_structure = self.data.n == src.data.n && self.data.m == src.data.m;
-        let deep_boundary = src.info.gap_rel.is_finite() && src.info.gap_rel < (1e-10).as_T();
-        let ckpt = if same_structure && !same_values && deep_boundary {
-            if let Some(ref centered) = src.centered_warm_snapshot {
-                (**centered).clone()
-            } else {
-                src.snapshot_checkpoint()?
-            }
-        } else {
-            src.snapshot_checkpoint()?
-        };
+        let ckpt =
+            src.select_warm_checkpoint(self.data.checkpoint_identity().values, same_structure)?;
         DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
         self.set_restart_checkpoint(ckpt);
         Ok(())
@@ -313,19 +292,7 @@ impl<T: FloatT> Solver<T> {
     /// Configure this solver to warm-start in place from its own previous solve
     /// (typically after `update_q` / `update_b` on a persistent handle).
     pub fn warm_start_from_self(&mut self) -> std::io::Result<()> {
-        let same_values = self
-            .last_iterate_meta
-            .is_some_and(|(_, h)| h == self.data.checkpoint_identity().values);
-        let deep_boundary = self.info.gap_rel.is_finite() && self.info.gap_rel < (1e-10).as_T();
-        let ckpt = if !same_values && deep_boundary {
-            if let Some(ref centered) = self.centered_warm_snapshot {
-                (**centered).clone()
-            } else {
-                self.snapshot_checkpoint()?
-            }
-        } else {
-            self.snapshot_checkpoint()?
-        };
+        let ckpt = self.select_warm_checkpoint(self.data.checkpoint_identity().values, true)?;
         DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
         self.set_restart_checkpoint(ckpt);
         Ok(())

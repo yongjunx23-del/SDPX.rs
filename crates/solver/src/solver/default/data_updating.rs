@@ -64,12 +64,66 @@ where
         if !eq.has_row_automorphisms() {
             data.update_vector(&mut self.data.b, &eq.e, None)?;
         } else {
-            let ones = vec![T::one(); self.data.b.len()];
-            self.data.b.hadamard(&eq.einv);
-            eq.apply_row_unboost(&mut self.data.b);
-            data.update_vector(&mut self.data.b, &ones, None)?;
-            eq.apply_row_boost(&mut self.data.b);
-            self.data.b.hadamard(&eq.e);
+            let m = self.data.b.len();
+            // Probe touched indices without modifying `self.data.b`: for every scalar
+            // `v` (finite, +-inf, or NaN), `v * 0` is either `+-0` or `NaN`, never `1`.
+            let zeros = vec![T::zero(); m];
+            let mut touched = vec![T::one(); m];
+            data.update_vector(&mut touched, &zeros, None)?;
+            if touched.iter().any(|&t| !(t == T::one())) {
+                let ones = vec![T::one(); m];
+                let mut raw = vec![T::zero(); m];
+                data.update_vector(&mut raw, &ones, None)?;
+                let is_touched = |r: usize| !(touched[r] == T::one());
+
+                let mut special = vec![false; m];
+                for boost in &eq.soc3_boosts {
+                    let r0 = boost.r0;
+                    special[r0] = true;
+                    special[r0 + 1] = true;
+                    special[r0 + 2] = true;
+                    let (t0, t1, t2) = (is_touched(r0), is_touched(r0 + 1), is_touched(r0 + 2));
+                    if !(t0 || t1 || t2) {
+                        continue;
+                    }
+                    let local_boost = crate::solver::default::Soc3Boost { r0: 0, ..*boost };
+                    let mut blk = if t0 && t1 && t2 {
+                        [raw[r0], raw[r0 + 1], raw[r0 + 2]]
+                    } else {
+                        let mut cur = [
+                            self.data.b[r0] * eq.einv[r0],
+                            self.data.b[r0 + 1] * eq.einv[r0 + 1],
+                            self.data.b[r0 + 2] * eq.einv[r0 + 2],
+                        ];
+                        local_boost.apply_inverse(&mut cur);
+                        if t0 {
+                            cur[0] = raw[r0];
+                        }
+                        if t1 {
+                            cur[1] = raw[r0 + 1];
+                        }
+                        if t2 {
+                            cur[2] = raw[r0 + 2];
+                        }
+                        cur
+                    };
+                    local_boost.apply_forward(&mut blk);
+                    self.data.b[r0] = blk[0] * eq.e[r0];
+                    self.data.b[r0 + 1] = blk[1] * eq.e[r0 + 1];
+                    self.data.b[r0 + 2] = blk[2] * eq.e[r0 + 2];
+                }
+                for &(r, sh) in &eq.lin_shifts {
+                    special[r] = true;
+                    if is_touched(r) {
+                        self.data.b[r] = raw[r].scale_pow2(sh) * eq.e[r];
+                    }
+                }
+                for r in 0..m {
+                    if !special[r] && is_touched(r) {
+                        self.data.b[r] = raw[r] * eq.e[r];
+                    }
+                }
+            }
         }
 
         // flush unscaled norm. Will be recalculated during solve
