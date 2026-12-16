@@ -1,6 +1,6 @@
-# SDPX.rs
+# SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap
 
-**A high-precision conic interior-point solver in Rust for the numerical bootstrap.**
+**`SDPX.rs` v1.0.0** — an open-source, high-precision conic optimization solver in Rust for the numerical bootstrap.
 
 SDPX.rs v1.0.0 solves general convex conic programs in standard primal–dual form
 
@@ -33,10 +33,10 @@ Opt-in `--features extra-cones` additionally exposes exponential, 3D power, and 
 ## Key Capabilities
 
 - **Linear-scaling multiprecision BLAS (`RNS-BLAS`):** Maps arbitrary-precision MPFR matrix products, symmetric rank-$k$ updates, bilinear congruences, and blocked Householder QR (`sdpx_qr_factor_wire`) onto hardware `Float64` `dgemm`/`dsyrk` via CRT modular arithmetic with single-rounding reconstruction.
-- **Certified mixed-precision KKT refinement:** Factors dense Schur complements in hardware `Float64`, refines solutions against exact $p$-bit residuals (with GMRES escalation), and automatically promotes to full $p$-bit MPFR Cholesky/$LDL^\top$ when late-iteration conditioning tightens.
-- **Bootstrap-aware Schur reductions & auto-routing:** Automatic $SO^+(1,1)$ light-cone boost and 2-row compression for unitarity $\mathcal{Q}_3$ cones; factor-authoritative sampled PMP congruences (`sdpx-pmp2sdp`); exact $\nabla^2 f_{\mathrm{ORE}}$ / matrix-free CG for thermal entropy cones; and automatic selection among dense Schur, bordered/arrow block factorization, and sparse augmented $LDL^\top$.
-- **In-memory warm starts, binary I/O, and lossless FFI:** Compact `.sdpxb` binary format, `--checkpoint` / `--restart` resumption (including append-cone warm starts), centered in-memory warm-starting (`sdpx_warm_start_from`, preserved directly in boosted coordinates), zero-copy C-ABI v4 (`include/sdpx.h`), and Python bindings (`python/sdpx.py`).
-- **Rigorous certification:** Unscaled original-coordinate KKT and Farkas-ray infeasibility audits, plus Weyl-certified Cholesky bounds for `find_dual_feasible` PMP exclusion scans.
+- **Residual-checked mixed-precision KKT refinement:** Factors dense Schur complements in hardware `Float64`, refines solutions against exact $p$-bit residuals (with GMRES escalation), and automatically promotes to full $p$-bit MPFR Cholesky/$LDL^\top$ when late-iteration conditioning tightens.
+- **Bootstrap-aware Schur reductions & auto-routing:** Automatic $SO^+(1,1)$ light-cone boost and 2-row compression for unitarity $\mathcal{Q}_3$ cones; factor-authoritative sampled PMP congruences (`sdpx-pmp2sdp`); exact $\nabla^2 f_{\mathrm{ORE}}$ / matrix-free $O(r^3)$ Hessian–vector products for thermal entropy cones; and automatic selection among dense Schur, bordered/arrow block factorization, and sparse augmented $LDL^\top$.
+- **In-memory warm starts, binary I/O, and lossless FFI:** Compact `.sdpxb` binary format, `--checkpoint` / `--restart` resumption (including append-cone warm starts), centered in-memory warm-starting (`sdpx_warm_start_from`, preserved directly in boosted coordinates), in-memory C-ABI v4 (`include/sdpx.h`), and Python bindings (`python/sdpx.py`).
+- **Residual auditing:** Unscaled original-coordinate KKT and Farkas-ray infeasibility audits, plus Weyl-bounded Cholesky checks for `find_dual_feasible` PMP exclusion scans.
 
 ## Build
 
