@@ -541,8 +541,19 @@ fn rows_at_floor<'a, T: FloatT>(
                 match &block.scaling {
                     Scaling::Ore(c) => c.hs_prod(&mut row, &u),
                     Scaling::OreLimit(c) => c.hs_prod(&mut row, &u),
-                    Scaling::OreElim(o) if !o.cone.matrix_free() => o.cone.hs_prod(&mut row, &u),
-                    _ => return false,
+                    Scaling::OreElim(o) if o.cone.matrix_free() => {
+                        // Both the equation and RHS are scaled by Hs⁻¹.
+                        // The floor therefore uses |Hs⁻¹| (|A||x|+|b|)
+                        // plus |z|, not the scale of the unscaled row.
+                        o.cone.hess_mul(&mut row, &u);
+                        u[i] = T::zero();
+                        let scale = (0..row.len())
+                            .fold(z[i].abs(), |s, j| s + row[j].abs() * (ax[j] + b[j].abs()));
+                        let floor = T::epsilon() * scale;
+                        return floor.is_finite() && e[i].abs() <= floor;
+                    }
+                    Scaling::OreElim(o) => o.cone.hs_prod(&mut row, &u),
+                    _ => unreachable!(),
                 }
                 u[i] = T::zero();
                 let h = row
