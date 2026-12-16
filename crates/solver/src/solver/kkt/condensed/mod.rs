@@ -99,8 +99,6 @@ struct PsdBlock<T> {
     gpu_schur: Option<sdpx_cuda::GpuPsdSchur>,
     #[cfg(feature = "cuda")]
     gpu_schur_failed: bool,
-    #[cfg(feature = "cuda")]
-    gpu_packed_buf: Vec<f64>,
 }
 
 struct SampledPsd<T> {

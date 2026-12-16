@@ -1375,8 +1375,6 @@ impl<T: FloatT> PsdBlock<T> {
             gpu_schur: None,
             #[cfg(feature = "cuda")]
             gpu_schur_failed: false,
-            #[cfg(feature = "cuda")]
-            gpu_packed_buf: Vec::new(),
         }
     }
 
@@ -2339,8 +2337,17 @@ impl<T: FloatT> PsdBlock<T> {
         let n = self.Ginv.nrows();
         let n_cols = self.columns.len();
         let packed_len = n_cols * (n_cols + 1) / 2;
-        if self.gpu_packed_buf.len() < packed_len {
-            self.gpu_packed_buf.resize(packed_len, 0.0);
+        // Share a single process-wide packed host buffer across all PSD blocks and rayon workers:
+        // avoids 16 concurrent threads x 72 blocks allocating 30-50 GB on giant LYM problems (n~30k),
+        // and immediately frees temporary buffers > 256 MiB after scattering into the Schur matrix.
+        static GPU_PACKED_BUF: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+        let mut guard = GPU_PACKED_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < packed_len {
+            let extra = packed_len - guard.len();
+            if guard.try_reserve_exact(extra).is_err() {
+                return false;
+            }
+            guard.resize(packed_len, 0.0);
         }
         // SAFETY: caller verified `!T::IS_MPFR` (T == f64).
         let ginv_f64 = unsafe {
@@ -2351,13 +2358,16 @@ impl<T: FloatT> PsdBlock<T> {
             .gpu_schur
             .as_mut()
             .unwrap()
-            .eval(ginv_f64, &mut self.gpu_packed_buf[..packed_len]);
+            .eval(ginv_f64, &mut guard[..packed_len]);
         crate::receipt::finish("schur.gpu_psd", gpu_timer);
         if !ok {
+            if guard.capacity() > (32 << 20) {
+                *guard = Vec::new();
+            }
             return false;
         }
 
-        let buf = &self.gpu_packed_buf[..packed_len];
+        let buf = &guard[..packed_len];
         match sink {
             SchurSink::Packed(packed) => {
                 assert!(
@@ -2393,7 +2403,15 @@ impl<T: FloatT> PsdBlock<T> {
                     }
                 }
             }
-            SchurSink::Mapped(_, _) => return false,
+            SchurSink::Mapped(_, _) => {
+                if guard.capacity() > (32 << 20) {
+                    *guard = Vec::new();
+                }
+                return false;
+            }
+        }
+        if guard.capacity() > (32 << 20) {
+            *guard = Vec::new();
         }
         true
     }
