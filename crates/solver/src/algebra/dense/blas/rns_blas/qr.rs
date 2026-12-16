@@ -47,13 +47,11 @@ fn gemm_or_fallback<const N: usize>(
             }
         } else {
             for (i, dst) in col_out.iter_mut().enumerate() {
-                let mut acc = F::<N>::zero();
-                for p in 0..k {
-                    let av = if ta_t { a[p + i * lda] } else { a[i + p * lda] };
-                    let bv = if tb_t { b[j + p * ldb] } else { b[p + j * ldb] };
-                    acc = acc + av * bv;
-                }
-                *dst = acc;
+                *dst = F::<N>::dot_fma((0..k).map(|p| {
+                    let ia = if ta_t { p + i * lda } else { i + p * lda };
+                    let ib = if tb_t { j + p * ldb } else { p + j * ldb };
+                    (&a[ia], &b[ib])
+                }));
             }
         }
     };
@@ -82,7 +80,7 @@ pub fn blocked_householder_qr<const N: usize>(
     r_out: &mut [F<N>],
     pool: Option<&rayon::ThreadPool>,
 ) -> bool {
-    if m < n || a.len() != m * n || r_out.len() != n * n {
+    if m < n || m.checked_mul(n) != Some(a.len()) || n.checked_mul(n) != Some(r_out.len()) {
         return false;
     }
     if n == 0 {
@@ -148,7 +146,11 @@ pub fn blocked_householder_qr<const N: usize>(
                     }
                 };
                 match pool {
-                    Some(p) if p.current_num_threads() > 1 && (b - k - 1) >= 4 => {
+                    Some(p)
+                        if p.current_num_threads() > 1
+                            && b - k - 1 >= 4
+                            && qr_tasks::<N>(len, b - k - 1) > 1 =>
+                    {
                         p.install(|| panel_rest.par_chunks_mut(m).for_each(apply_col));
                     }
                     _ => panel_rest.chunks_mut(m).for_each(apply_col),
@@ -393,22 +395,40 @@ pub fn blocked_householder_qr<const N: usize>(
     true
 }
 
-fn build_qr_pool(max_threads: usize) -> Option<rayon::ThreadPool> {
+// One reflector has a dot and an update per remaining column. Reflectors
+// in a panel are sequential, so count a single wave, not the entire QR.
+fn qr_tasks<const N: usize>(m: usize, n: usize) -> usize {
+    use sdpx_arithmetic::inner_parallel::{tasks_if, weight};
+    let Some(area) = m.checked_mul(n) else { return 1 };
+    let work = 2 * area as u128 * weight(N * 64);
+    tasks_if(true, work, n)
+}
+
+fn build_qr_pool<const N: usize>(
+    m: usize,
+    n: usize,
+    max_threads: usize,
+) -> Option<rayon::ThreadPool> {
+    let tasks = qr_tasks::<N>(m, n);
+    if tasks <= 1 || max_threads == 1 {
+        return None;
+    }
     let threads = if max_threads == 0 {
         std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(1)
     } else {
         max_threads
-    };
+    }
+    .min(tasks);
     if threads <= 1 {
         return None;
     }
     rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
 }
 
-/// Convenience wrapper for [`blocked_householder_qr`] that builds a temporary
-/// Rayon pool of `max_threads` workers (`0` = all available CPUs, `1` = serial).
+/// Convenience wrapper for [`blocked_householder_qr`] with a temporary pool
+/// of up to `max_threads` workers (`0` = automatic, `1` = serial).
 pub fn blocked_householder_qr_threaded<const N: usize>(
     m: usize,
     n: usize,
@@ -416,7 +436,7 @@ pub fn blocked_householder_qr_threaded<const N: usize>(
     r_out: &mut [F<N>],
     max_threads: usize,
 ) -> bool {
-    let pool = build_qr_pool(max_threads);
+    let pool = build_qr_pool::<N>(m, n, max_threads);
     blocked_householder_qr(m, n, a, r_out, pool.as_ref())
 }
 
@@ -447,7 +467,7 @@ pub fn blocked_householder_qr_wire_threaded<const N: usize>(
         return Ok(());
     }
 
-    let pool = build_qr_pool(max_threads);
+    let pool = build_qr_pool::<N>(m, n, max_threads);
     let mut a = vec![F::<N>::zero(); mn];
     let col_bytes = m * size;
     let decode_col = |(src_col, dst_col): (&[u8], &mut [F<N>])| -> Result<(), &'static str> {
@@ -516,4 +536,28 @@ pub fn blocked_householder_qr_wire_threaded<const N: usize>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_pool_tracks_independent_work() {
+        assert!(build_qr_pool::<4>(18, 12, 0).is_none());
+        assert!(build_qr_pool::<4>(32, 20, 8).is_none());
+        assert!(build_qr_pool::<4>(512, 256, 1).is_none());
+        assert!(qr_tasks::<4>(75, 68) >= 2);
+        assert!(qr_tasks::<8>(256, 8) <= 8);
+    }
+
+    #[test]
+    fn qr_strided_fallback_preserves_cancellation() {
+        let one = F::<4>::one();
+        let hi = one.scale_pow2(MAX_SPREAD + 5);
+        let mut out = [F::<4>::zero(); 2];
+        let a = [hi, one, one, -one, -hi, one];
+        gemm_or_fallback(b'N', b'N', 2, 1, 3, &a, 2, &[one; 3], 3, None, &mut out);
+        assert_eq!(out, [one, one]);
+    }
 }
