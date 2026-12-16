@@ -955,25 +955,38 @@ impl<T: FloatT> EliminatedRows<T> {
             } else {
                 Vec::new()
             };
-            // Compressed and uncompressed SOCs may be interleaved. Size
-            // the tile for 512 ordinary Q3 blocks or one larger whole block.
-            // On smaller panels keep global exponent sorting and enough
-            // independent row groups for a wide pool.
+            // A wide pool needs several independent row groups per
+            // window. Balance the windows so the last one is not a tiny,
+            // serial tail. Never split an individual cone across windows.
             let panel_rows = if T::IS_MPFR
                 && T::residue_gram_applies(d, k_soc, false)
                 && k_soc * d >= (192 << 20) / std::mem::size_of::<T>()
             {
                 let max_dim = soc_blocks.iter().map(|b| b.dim).max().unwrap_or(0);
-                k_soc.min(max_dim.max(uniform_dim.unwrap_or(2) * 512))
+                let threads = pool.map_or(1, |p| p.current_num_threads());
+                let rows = (96 * threads).max(1024);
+                let cap = rows
+                    .min((384 << 20) / std::mem::size_of::<T>() / d)
+                    .max(max_dim);
+                let balanced = k_soc.div_ceil(k_soc.div_ceil(cap));
+                k_soc.min(match uniform_dim {
+                    Some(dim) => balanced.next_multiple_of(dim),
+                    None => balanced + max_dim - 1, // slack for a variable-height boundary
+                })
             } else {
                 k_soc
+            };
+            let panel = |rows| {
+                let len = rows * d;
+                pool.and_then(|p| crate::algebra::scratch::spread_vec(len, |_| T::zero(), p))
+                    .unwrap_or_else(|| vec![T::zero(); len])
             };
             SocPanel {
                 blocks: soc_blocks,
                 k: k_soc,
                 uniform_dim,
-                a_rows: vec![T::zero(); k_soc * d],
-                b_rows: vec![T::zero(); panel_rows * d],
+                a_rows: panel(k_soc),
+                b_rows: panel(panel_rows),
                 filled: false,
                 sharded: soc_sharded,
                 block_row_offsets,
