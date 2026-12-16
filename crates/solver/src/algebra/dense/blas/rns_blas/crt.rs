@@ -1190,51 +1190,43 @@ pub(super) fn crt_tiled_raw(
     let mut local = take_scratch(CRT_TILE.div_ceil(nr) * nr * rows);
     let mut y = take_scratch(CRT_TILE * chunks);
     let mut frac = take_scratch(CRT_TILE);
-    let mut mag = Vec::new();
     #[cfg(target_arch = "x86_64")]
-    let mut batch_buf: Vec<u64> = Vec::new();
-    #[cfg(target_arch = "x86_64")]
-    let use_batch8 = (20..=25).contains(&crt.width)
+    let use_batch8 = chunks >= 8 && (20..=25).contains(&crt.width)
         && std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("avx512dq")
         && std::is_x86_feature_detected!("bmi2");
-    let mut ok = true;
-    'tiles: for t0 in outputs.clone().step_by(CRT_TILE) {
-        let t = (outputs.end - t0).min(CRT_TILE);
-        eval_crt_tile(plan, &crt, prod, stride, read, t0, t, &mut local, &mut frac, &mut y);
-        let mut i = 0usize;
-        #[cfg(target_arch = "x86_64")]
-        if use_batch8 {
-            while i + 8 <= t {
-                // SAFETY: AVX-512F/DQ/BMI2 verified above; `i + 8 <= t` guarantees `y[(i + 8) * chunks]` in bounds.
-                let batch_ok = unsafe {
-                    pack_8_and_emit_avx512dq(
-                        &y[i * chunks..(i + 8) * chunks],
-                        chunks,
-                        crt.width,
-                        &mut batch_buf,
-                        t0 + i,
-                        emit,
-                    )
+    // A tile emits complete groups before its tail. Both can borrow the
+    // same thread-local buffer because emit consumes the limbs synchronously.
+    let ok = crate::algebra::scratch::with_scratch(|mag: &mut Vec<u64>| {
+        for t0 in outputs.clone().step_by(CRT_TILE) {
+            let t = (outputs.end - t0).min(CRT_TILE);
+            eval_crt_tile(plan, &crt, prod, stride, read, t0, t, &mut local, &mut frac, &mut y);
+            let mut i = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if use_batch8 {
+                while i + 8 <= t {
+                    // SAFETY: CPU features checked above. Each group has eight complete outputs.
+                    if !unsafe {
+                        pack_8_and_emit_avx512dq(
+                            &y[i * chunks..(i + 8) * chunks], chunks, crt.width, mag, t0 + i, emit,
+                        )
+                    } {
+                        return false;
+                    }
+                    i += 8;
+                }
+            }
+            while i < t {
+                let Some(negative) = pack_slice(&y[i * chunks..(i + 1) * chunks], crt.width, mag)
+                else {
+                    return false;
                 };
-                if !batch_ok {
-                    ok = false;
-                    break 'tiles;
-                }
-                i += 8;
+                emit(t0 + i, negative, mag);
+                i += 1;
             }
         }
-        while i < t {
-            match pack_slice(&y[i * chunks..(i + 1) * chunks], crt.width, &mut mag) {
-                Some(negative) => emit(t0 + i, negative, &mag),
-                None => {
-                    ok = false;
-                    break 'tiles;
-                }
-            }
-            i += 1;
-        }
-    }
+        true
+    });
     for v in [local, y, frac] {
         release_buffer(v);
     }
@@ -1422,8 +1414,7 @@ unsafe fn pack_step(
 }
 
 /// Compile-time-width 8-chunk carry propagation + branchless constant-shift byte-packing.
-/// Keeps the loop-carried dependency strictly to `add + sar imm8` (2 cycles/chunk) while
-/// bit-packing and unaligned stores execute completely off the carry critical path.
+/// Only the add and constant shift depend on the previous carry.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,bmi2")]
 unsafe fn pack_loop_avx512dq_const<const W: u32>(
@@ -1619,16 +1610,12 @@ unsafe fn pack_loop_scalar(digits: &[f64], width: u32, ptr: *mut u64) -> (usize,
     (written, acc, carry)
 }
 
-/// Pack signed base-`2^width` digit sums into a sign and magnitude limbs.
-/// Returns `None` if the value does not fit the digit range (never for a
-/// correctly sized plan).
 /// Cross-output 8-wide AVX-512DQ carry propagation and SIMD bit-packing for
 /// 8 consecutive CRT outputs (`y_base[lane * chunks .. (lane + 1) * chunks]`).
 ///
 /// Processes 8×8 blocks (8 outputs × 8 chunks): converts `f64 -> i64` via
 /// `_mm512_cvttpd_epi64`, transposes 8×8 in registers so each ZMM lane holds
-/// one output, propagates carries across all 8 outputs in parallel (`vpaddq` +
-/// `vpsraq`, 0.25 cyc/chunk/output vs 2.0 cyc/chunk scalar), and packs the
+/// one output, propagates the carries in parallel, and packs the
 /// resulting 8 `W`-bit digits directly in SIMD into 3 (`W <= 24`) or 4
 /// (`W == 25`) `u64` words per output without a second 8×8 transpose.
 #[cfg(target_arch = "x86_64")]
@@ -1959,45 +1946,46 @@ unsafe fn pack_8_and_emit_avx512dq(
         25 => unsafe { pack_8_outputs_avx512dq_const::<25>(y_base, chunks, out_len, buf_ptr) },
         _ => unreachable!(),
     };
-    let top = nbits / 64;
-    let used = nbits % 64;
-    for lane in 0..8 {
-        // SAFETY: `lane * out_len + out_len <= batch_buf.len()`.
-        let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr.add(lane * out_len), out_len) };
-        let mut w = written_arr[lane];
-        slice[w] = acc_arr[lane];
-        w += 1;
-        while w < out_len {
-            slice[w] = 0;
-            w += 1;
-        }
-        let mut len = out_len;
-        match carry_arr[lane] {
-            0 => {}
-            -1 => {
-                let mut c = 1u64;
-                for limb in &mut slice[..=top] {
-                    let (v, o) = (!*limb).overflowing_add(c);
-                    *limb = v;
-                    c = u64::from(o);
-                }
-                if used != 0 {
-                    slice[top] &= (1u64 << used) - 1;
-                    len = top + 1;
-                } else {
-                    len = top;
-                }
-            }
-            _ => return false,
-        }
-        while len > 0 && slice[len - 1] == 0 {
-            len -= 1;
-        }
+    for (lane, slice) in batch_buf[..total_words].chunks_exact_mut(out_len).enumerate() {
+        debug_assert_eq!(written_arr[lane], nbits / 64);
+        slice[written_arr[lane]] = acc_arr[lane];
+        let Some(len) = finish_pack(slice, nbits, carry_arr[lane]) else {
+            return false;
+        };
         emit(base_out + lane, carry_arr[lane] == -1, &slice[..len]);
     }
     true
 }
 
+/// Convert the low `nbits` of a signed result to magnitude in place.
+/// Reject values outside (-2^nbits, 2^nbits), including the lower endpoint
+/// which would otherwise appear to be negative zero.
+#[inline]
+fn finish_pack(words: &mut [u64], nbits: usize, carry: i64) -> Option<usize> {
+    let mut len = nbits.div_ceil(64);
+    match carry {
+        0 => {}
+        -1 => {
+            let mut c = 1u64;
+            for limb in &mut words[..len] {
+                let (v, overflow) = (!*limb).overflowing_add(c);
+                *limb = v;
+                c = u64::from(overflow);
+            }
+            if nbits % 64 != 0 {
+                words[len - 1] &= (1u64 << (nbits % 64)) - 1;
+            }
+        }
+        _ => return None,
+    }
+    while len > 0 && words[len - 1] == 0 {
+        len -= 1;
+    }
+    (carry == 0 || len != 0).then_some(len)
+}
+
+/// Pack signed base-`2^width` digit sums into sign and magnitude limbs.
+/// Returns `None` if the value does not fit the digit range.
 pub(super) fn pack_slice(digits: &[f64], width: u32, mag: &mut Vec<u64>) -> Option<bool> {
     debug_assert!(width > 0 && width < 64);
     let chunks = digits.len();
@@ -2007,7 +1995,7 @@ pub(super) fn pack_slice(digits: &[f64], width: u32, mag: &mut Vec<u64>) -> Opti
     mag.reserve(out_len);
     let ptr = mag.as_mut_ptr();
     #[cfg(target_arch = "x86_64")]
-    let (mut written, acc, carry) = if std::is_x86_feature_detected!("avx512f")
+    let (written, acc, carry) = if std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("avx512dq")
         && std::is_x86_feature_detected!("bmi2")
     {
@@ -2021,41 +2009,16 @@ pub(super) fn pack_slice(digits: &[f64], width: u32, mag: &mut Vec<u64>) -> Opti
         unsafe { pack_loop_scalar(digits, width, ptr) }
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let (mut written, acc, carry) = unsafe { pack_loop_scalar(digits, width, ptr) };
-    // SAFETY: `written <= nbits / 64 < out_len`, and `mag` has capacity >= `out_len`.
+    let (written, acc, carry) = unsafe { pack_loop_scalar(digits, width, ptr) };
+    debug_assert_eq!(written, nbits / 64);
+    // SAFETY: the kernel initialized `written` full words and reserved
+    // at least one extra word, including for unaligned vector stores.
     unsafe {
         *ptr.add(written) = acc;
-        written += 1;
-        while written < out_len {
-            *ptr.add(written) = 0;
-            written += 1;
-        }
-        mag.set_len(out_len);
+        mag.set_len(written + 1);
     }
-    match carry {
-        0 => {}
-        -1 => {
-            // Two's complement over `nbits` bits gives |X| = 2^nbits - D.
-            let top = nbits / 64;
-            let used = nbits % 64;
-            let mut c = 1u64;
-            for limb in &mut mag[..=top] {
-                let (v, o) = (!*limb).overflowing_add(c);
-                *limb = v;
-                c = u64::from(o);
-            }
-            if used != 0 {
-                mag[top] &= (1u64 << used) - 1;
-                mag.truncate(top + 1);
-            } else {
-                mag.truncate(top);
-            }
-        }
-        _ => return None,
-    }
-    while mag.last() == Some(&0) {
-        mag.pop();
-    }
+    let len = finish_pack(mag, nbits, carry)?;
+    mag.truncate(len);
     Some(carry == -1)
 }
 
@@ -2379,4 +2342,86 @@ pub(super) fn pack_slots(slots: &[i128], mag: &mut Vec<u64>) -> bool {
         }
     }
     negative
+}
+
+#[test]
+fn packed_carries_match_independently_generated_integer_limbs() {
+    // Start with magnitude bits, then add arbitrary telescoping carries.
+    // This oracle neither uses the scalar packer nor decodes the result.
+    let mut seed = 0x9b6c_202a_6f9a_e171u64;
+    let mut mag = Vec::new();
+    for w in 20..=25usize {
+        let base = 1i64 << w;
+        for chunks in (1..=49usize).chain([64, 81, 96, 9]) {
+            let mut inputs = vec![0.; 8 * chunks];
+            let mut expected = Vec::new();
+            for (lane, digits) in inputs.chunks_exact_mut(chunks).enumerate() {
+                let mut limbs = vec![0u64; (chunks * w).div_ceil(64)];
+                let negative = lane % 2 == 1;
+                let mut prev = 0;
+                for (k, digit) in digits.iter_mut().enumerate() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let d = match lane {
+                        0 => 0,
+                        1 | 2 => base - 1,
+                        _ => (seed as i64 & (base - 1)) | 1,
+                    };
+                    for bit in 0..w {
+                        let pos = k * w + bit;
+                        limbs[pos / 64] |= (((d >> bit) & 1) as u64) << (pos % 64);
+                    }
+                    let q = if k + 1 == chunks {
+                        0
+                    } else {
+                        (seed as i64) >> (w + 11)
+                    };
+                    let value = if negative { -d } else { d };
+                    *digit = (value - prev + q * base) as f64;
+                    prev = q;
+                }
+                while limbs.last() == Some(&0) {
+                    limbs.pop();
+                }
+                assert_eq!(pack_slice(digits, w as u32, &mut mag), Some(negative));
+                assert_eq!(mag, limbs);
+                expected.push((negative, limbs));
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512dq")
+                && std::is_x86_feature_detected!("bmi2")
+            {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let count = AtomicUsize::new(0);
+                let emit = |i: usize, neg: bool, words: &[u64]| {
+                    let lane = count.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(i, 17 + lane);
+                    assert_eq!(neg, expected[lane].0);
+                    assert_eq!(
+                        words, &expected[lane].1,
+                        "w={w} chunks={chunks} lane={lane}"
+                    );
+                };
+                // SAFETY: features checked, exactly eight complete inputs.
+                assert!(unsafe {
+                    pack_8_and_emit_avx512dq(&inputs, chunks, w as u32, &mut mag, 17, &emit)
+                });
+                assert_eq!(count.into_inner(), 8);
+                inputs[..chunks].fill(0.);
+                inputs[chunks - 1] = -(base as f64);
+                assert!(!unsafe {
+                    pack_8_and_emit_avx512dq(&inputs, chunks, w as u32, &mut mag, 17, &|_, _, _| {
+                        panic!("unexpected output")
+                    })
+                });
+            }
+            for high in [base, -base, -2 * base] {
+                inputs[..chunks].fill(0.);
+                inputs[chunks - 1] = high as f64;
+                assert_eq!(pack_slice(&inputs[..chunks], w as u32, &mut mag), None);
+            }
+        }
+    }
 }

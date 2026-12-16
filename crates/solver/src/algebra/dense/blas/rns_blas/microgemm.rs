@@ -532,6 +532,47 @@ unsafe fn pack_a_panel<const P_MR: usize>(
     }
 }
 
+/// Transpose the final incomplete A^T or B panel. Keep full-panel strides.
+/// SAFETY: AVX2, 0 < live < W, kc-by-live input and kc*W output.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_partial_avx2<const W: usize>(
+    kc: usize,
+    live: usize,
+    a: *const f64,
+    ld: usize,
+    dst: *mut f64,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(W % 4 == 0 && live > 0 && live < W);
+    let end = kc / 4 * 4;
+    for j in (0..W).step_by(4) {
+        // The live-column checks are invariant across the k loop.
+        for k in (0..end).step_by(4) {
+            let load = |col| {
+                if col < live {
+                    _mm256_loadu_pd(a.add(col * ld + k))
+                } else {
+                    _mm256_setzero_pd()
+                }
+            };
+            let (x0, x1, x2, x3) = (load(j), load(j + 1), load(j + 2), load(j + 3));
+            let (lo, hi) = (_mm256_unpacklo_pd(x0, x1), _mm256_unpackhi_pd(x0, x1));
+            let (lo2, hi2) = (_mm256_unpacklo_pd(x2, x3), _mm256_unpackhi_pd(x2, x3));
+            let d = dst.add(k * W + j);
+            _mm256_storeu_pd(d, _mm256_permute2f128_pd(lo, lo2, 0x20));
+            _mm256_storeu_pd(d.add(W), _mm256_permute2f128_pd(hi, hi2, 0x20));
+            _mm256_storeu_pd(d.add(2 * W), _mm256_permute2f128_pd(lo, lo2, 0x31));
+            _mm256_storeu_pd(d.add(3 * W), _mm256_permute2f128_pd(hi, hi2, 0x31));
+        }
+    }
+    for k in end..kc {
+        for j in 0..W {
+            *dst.add(k * W + j) = if j < live { *a.add(j * ld + k) } else { 0.0 };
+        }
+    }
+}
+
 /// AVX2 4×4 transposed packing of `A^T` (`mc × kc`, i.e., `kc` rows × `mc` cols of `A`)
 /// into `P_MR`-row micro-panels (multiple of 4) contiguous along `k`.
 #[cfg(target_arch = "x86_64")]
@@ -587,16 +628,8 @@ unsafe fn pack_a_panel_t_avx2<const P_MR: usize>(
                 p += 1;
             }
         } else {
-            for p in 0..kc {
-                let row = pc + p;
-                for r in 0..rm {
-                    *dst.add(r) = *a.add(row + (col0 + r) * lda);
-                }
-                for r in rm..P_MR {
-                    *dst.add(r) = 0.0;
-                }
-                dst = dst.add(P_MR);
-            }
+            pack_partial_avx2::<P_MR>(kc, rm, a.add(pc + col0 * lda), lda, dst);
+            dst = dst.add(kc * P_MR);
         }
         ir += P_MR;
     }
@@ -715,16 +748,8 @@ unsafe fn pack_b_panel_n_avx2<const P_NR: usize>(
                 p += 1;
             }
         } else {
-            for p in 0..kc {
-                let row = pc + p;
-                for j in 0..rn {
-                    *dst.add(j) = *b.add(row + (col0 + j) * ldb);
-                }
-                for j in rn..P_NR {
-                    *dst.add(j) = 0.0;
-                }
-                dst = dst.add(P_NR);
-            }
+            pack_partial_avx2::<P_NR>(kc, rn, b.add(pc + col0 * ldb), ldb, dst);
+            dst = dst.add(kc * P_NR);
         }
         jr += P_NR;
     }
@@ -2106,7 +2131,14 @@ mod tests {
             (8, 4, 16),
             (12, 4, 16),
             (13, 5, 17),
+            // Partial Aᵀ/B panels, non-unit leading padding and K tails.
+            (11, 3, 259),
             (16, 16, 20),
+            (16, 9, 257),
+            (17, 10, 258),
+            (23, 11, 259),
+            (24, 12, 260),
+            (31, 15, 3),
             (53, 53, 53),
             (101, 67, 263),
             (24, 8, 256),
