@@ -6,7 +6,7 @@
 
 use num_traits::{FromPrimitive, One, ToPrimitive, Zero};
 use rayon::prelude::*;
-use sdpx_arithmetic::{Bits256, Scalar};
+use sdpx_arithmetic::{Bits512, Scalar};
 use sdpx_pmp::{PolynomialMatrix, PolynomialMatrixProgram, Prefactor};
 use sdpx_solver::solver::sampled::{read_sdpb_sampled, SampledJsonProblem};
 use sdpx_solver::solver::{DefaultSettings, DefaultSolver, IPSolver, SolverStatus};
@@ -17,12 +17,52 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-type T = Bits256;
+type T = Bits512;
 
-const K_MAX: usize = 14;
-const L_MAX: usize = 12;
-const M_MAX: usize = 2;
-const N_MAX: usize = 4; // Lambda = M_MAX + 2*N_MAX + 1 = 11
+#[derive(Clone, Copy)]
+struct NavConfig {
+    lambda: usize,
+    k_max: usize,
+    l_max: usize,
+    m_max: usize,
+    n_max: usize,
+    n_odd: usize,
+    n_even: usize,
+    n_comp: usize,
+}
+
+impl NavConfig {
+    fn from_lambda(lambda: usize) -> Self {
+        let (k_max, l_max, m_max, n_max) = match lambda {
+            11 => (14, 12, 2, 4),
+            19 => (20, 24, 1, 9),
+            27 => (26, 30, 1, 13),
+            _ => panic!("Unsupported --lambda {lambda}; supported: 11, 19, 27"),
+        };
+        let mut n_odd = 0usize;
+        let mut n_even = 0usize;
+        for n in 0..=n_max {
+            for m in 0..=(2 * (n_max - n) + m_max) {
+                if m % 2 == 1 {
+                    n_odd += 1;
+                } else {
+                    n_even += 1;
+                }
+            }
+        }
+        let n_comp = 4 * n_odd + n_even;
+        Self {
+            lambda,
+            k_max,
+            l_max,
+            m_max,
+            n_max,
+            n_odd,
+            n_even,
+            n_comp,
+        }
+    }
+}
 
 fn from_f(x: f64) -> T {
     T::from_f64(x).unwrap()
@@ -535,7 +575,7 @@ fn build_conformal_block_table_3d(
                 g_r[i] = acc;
             }
             // Chain rule r -> a for m = 0..=3
-            let mut derivs: Vec<Poly> = Vec::with_capacity(35);
+            let mut derivs: Vec<Poly> = Vec::with_capacity((total_m + 1) * (n_max + 1));
             derivs.push(g_r[0].clone()); // m=0
             derivs.push(g_r[1].scale(r1)); // m=1
             let mut d2 = g_r[1].scale(r2);
@@ -793,17 +833,23 @@ fn build_conformal_block_table_3d(
 
 /// Evaluate convolved F_- (symmetric=false, odd m) or F_+ (symmetric=true, even m)
 /// for a given spin entry and external dimension parameter `delta_ext`.
-fn convolve_entry(cb: &ConformalBlockTable, entry: &BlockEntry, symmetric: bool, delta_ext: T) -> Vec<Poly> {
+fn convolve_entry(
+    cb: &ConformalBlockTable,
+    entry: &BlockEntry,
+    symmetric: bool,
+    delta_ext: T,
+    cfg: NavConfig,
+) -> Vec<Poly> {
     // Build (n, m) -> index lookup
-    let mut idx = vec![vec![usize::MAX; M_MAX + 2 * N_MAX + 1]; N_MAX + 1];
+    let mut idx = vec![vec![usize::MAX; cfg.m_max + 2 * cfg.n_max + 1]; cfg.n_max + 1];
     for (k, (&m, &n)) in cb.m_order.iter().zip(cb.n_order.iter()).enumerate() {
         idx[n][m] = k;
     }
     let quarter_pow = from_f(0.25).powf(delta_ext);
     let two = from_i(2);
     let mut out = Vec::new();
-    for n in 0..=N_MAX {
-        for m in 0..=(2 * (N_MAX - n) + M_MAX) {
+    for n in 0..=cfg.n_max {
+        for m in 0..=(2 * (cfg.n_max - n) + cfg.m_max) {
             if (!symmetric && m % 2 == 0) || (symmetric && m % 2 == 1) {
                 continue;
             }
@@ -824,12 +870,12 @@ fn convolve_entry(cb: &ConformalBlockTable, entry: &BlockEntry, symmetric: bool,
     out
 }
 
-fn identity_convolved_vec(symmetric: bool, param: T) -> Vec<T> {
+fn identity_convolved_vec(symmetric: bool, param: T, cfg: NavConfig) -> Vec<T> {
     let quarter_pow = from_f(0.25).powf(param);
     let two = from_i(2);
     let mut out = Vec::new();
-    for n in 0..=N_MAX {
-        for m in 0..=(2 * (N_MAX - n) + M_MAX) {
+    for n in 0..=cfg.n_max {
+        for m in 0..=(2 * (cfg.n_max - n) + cfg.m_max) {
             if (!symmetric && m % 2 == 0) || (symmetric && m % 2 == 1) {
                 continue;
             }
@@ -870,52 +916,51 @@ fn build_ising_blocks(
     ds: T,
     de: T,
     g1: &ConformalBlockTable,
+    cfg: NavConfig,
 ) -> (Vec<T>, Vec<NavBlock>) {
     let d_avg = (ds + de) * from_f(0.5);
-    let g2 = build_conformal_block_table_3d(K_MAX, L_MAX, M_MAX, N_MAX, de - ds, ds - de, true);
-    let g3 = build_conformal_block_table_3d(K_MAX, L_MAX, M_MAX, N_MAX, ds - de, ds - de, true);
+    let g2 = build_conformal_block_table_3d(cfg.k_max, cfg.l_max, cfg.m_max, cfg.n_max, de - ds, ds - de, true);
+    let g3 = build_conformal_block_table_3d(cfg.k_max, cfg.l_max, cfg.m_max, cfg.n_max, ds - de, ds - de, true);
 
-    // 1. Identity vector (80 components: m1, m2, m3=0, m4, m5)
-    let mut unit = Vec::with_capacity(80);
-    unit.extend(identity_convolved_vec(false, ds)); // m1 (15)
-    unit.extend(identity_convolved_vec(false, de)); // m2 (15)
-    unit.extend(vec![T::zero(); 15]); // m3 (15)
-    unit.extend(identity_convolved_vec(false, d_avg)); // m4 (15): 0.5 + 0.5 = 1
-    unit.extend(identity_convolved_vec(true, d_avg)); // m5 (20): 0.5 + 0.5 = 1
-    assert_eq!(unit.len(), 80);
+    // 1. Identity vector (n_comp components: m1, m2, m3=0, m4, m5)
+    let mut unit = Vec::with_capacity(cfg.n_comp);
+    unit.extend(identity_convolved_vec(false, ds, cfg));
+    unit.extend(identity_convolved_vec(false, de, cfg));
+    unit.extend(vec![T::zero(); cfg.n_odd]);
+    unit.extend(identity_convolved_vec(false, d_avg, cfg));
+    unit.extend(identity_convolved_vec(true, d_avg, cfg));
+    assert_eq!(unit.len(), cfg.n_comp);
 
-    let zero15 = || vec![Poly::zero(); 15];
-    let zero20 = || vec![Poly::zero(); 20];
+    let zero_odd = || vec![Poly::zero(); cfg.n_odd];
+    let zero_even = || vec![Poly::zero(); cfg.n_even];
     let half = from_f(0.5);
-
-    let mut blocks = Vec::with_capacity(20);
 
     // Helper: construct z2-even-l-even 2x2 block at even spin l
     let make_even_2x2 = |l: usize| -> (Vec<T>, Vec<Vec<Vec<Poly>>>) {
         let e1 = &g1.table[l / 2];
-        let f_m_ds = convolve_entry(g1, e1, false, ds);
-        let f_m_de = convolve_entry(g1, e1, false, de);
-        let f_m_av = convolve_entry(g1, e1, false, d_avg);
-        let f_p_av = convolve_entry(g1, e1, true, d_avg);
+        let f_m_ds = convolve_entry(g1, e1, false, ds, cfg);
+        let f_m_de = convolve_entry(g1, e1, false, de, cfg);
+        let f_m_av = convolve_entry(g1, e1, false, d_avg, cfg);
+        let f_p_av = convolve_entry(g1, e1, true, d_avg, cfg);
 
-        let mut m00 = Vec::with_capacity(80);
+        let mut m00 = Vec::with_capacity(cfg.n_comp);
         m00.extend(f_m_ds);
-        m00.extend(zero15());
-        m00.extend(zero15());
-        m00.extend(zero15());
-        m00.extend(zero20());
+        m00.extend(zero_odd());
+        m00.extend(zero_odd());
+        m00.extend(zero_odd());
+        m00.extend(zero_even());
 
-        let mut m11 = Vec::with_capacity(80);
-        m11.extend(zero15());
+        let mut m11 = Vec::with_capacity(cfg.n_comp);
+        m11.extend(zero_odd());
         m11.extend(f_m_de);
-        m11.extend(zero15());
-        m11.extend(zero15());
-        m11.extend(zero20());
+        m11.extend(zero_odd());
+        m11.extend(zero_odd());
+        m11.extend(zero_even());
 
-        let mut m01 = Vec::with_capacity(80);
-        m01.extend(zero15());
-        m01.extend(zero15());
-        m01.extend(zero15());
+        let mut m01 = Vec::with_capacity(cfg.n_comp);
+        m01.extend(zero_odd());
+        m01.extend(zero_odd());
+        m01.extend(zero_odd());
         m01.extend(f_m_av.iter().map(|p| p.scale(half)));
         m01.extend(f_p_av.iter().map(|p| p.scale(half)));
 
@@ -925,10 +970,9 @@ fn build_ising_blocks(
 
     // Helper: unify poles of two entries (with multiplicities) and return common poles + missing factors
     let unify_poles = |p1: &[T], p2: &[T]| -> (Vec<T>, Vec<T>, Vec<T>) {
-        // Count approximate multiplicities (poles are exact half-integers, tol 1e-12)
         let mut all: Vec<T> = p1.to_vec();
         let mut used1 = vec![false; p1.len()];
-        let mut miss1 = Vec::new(); // poles in p2 not matched in p1
+        let mut miss1 = Vec::new();
         for &q in p2 {
             let mut found = false;
             for (i, &r) in p1.iter().enumerate() {
@@ -943,7 +987,7 @@ fn build_ising_blocks(
                 miss1.push(q);
             }
         }
-        let mut miss2 = Vec::new(); // poles in p1 not matched in p2
+        let mut miss2 = Vec::new();
         for (i, &r) in p1.iter().enumerate() {
             if !used1[i] {
                 miss2.push(r);
@@ -952,7 +996,7 @@ fn build_ising_blocks(
         (all, miss1, miss2)
     };
 
-    // Helper: construct z2-odd 1x1 block (odd_spin = false => vec2; true => vec3)
+    // Helper: construct z2-odd 1x1 block (is_odd = false => vec2; true => vec3)
     let make_odd_1x1 = |l: usize, is_odd: bool| -> (Vec<T>, Vec<Vec<Vec<Poly>>>) {
         let e2 = &g2.table[l];
         let e3 = &g3.table[l];
@@ -965,87 +1009,105 @@ fn build_ising_blocks(
             }
             vec_p
         };
-        let f3_m = mul_poles(convolve_entry(&g3, e3, false, d_avg), &miss_e3);
-        let f2_m = mul_poles(convolve_entry(&g2, e2, false, ds), &miss_e2);
-        let f2_p = mul_poles(convolve_entry(&g2, e2, true, ds), &miss_e2);
+        let f3_m = mul_poles(convolve_entry(&g3, e3, false, d_avg, cfg), &miss_e3);
+        let f2_m = mul_poles(convolve_entry(&g2, e2, false, ds, cfg), &miss_e2);
+        let f2_p = mul_poles(convolve_entry(&g2, e2, true, ds, cfg), &miss_e2);
         let s3 = if is_odd { -T::one() } else { T::one() };
         let s4 = if is_odd { T::one() } else { -T::one() };
 
-        let mut v = Vec::with_capacity(80);
-        v.extend(zero15());
-        v.extend(zero15());
+        let mut v = Vec::with_capacity(cfg.n_comp);
+        v.extend(zero_odd());
+        v.extend(zero_odd());
         v.extend(f3_m);
         v.extend(f2_m.iter().map(|p| p.scale(s3)));
         v.extend(f2_p.iter().map(|p| p.scale(s4)));
         (all_poles, vec![vec![v]])
     };
 
-    // 1. z2-even-l-even (l = 0, 2, 4, 6, 8, 10)
-    let mut even_l0_saved = None;
-    for l in (0..L_MAX).step_by(2) {
-        let (poles, mat) = make_even_2x2(l);
-        if l == 0 {
-            even_l0_saved = Some((poles.clone(), mat.clone()));
+    let even_spins: Vec<usize> = (0..=cfg.l_max).step_by(2).collect();
+    let odd_spins: Vec<usize> = (1..=cfg.l_max).step_by(2).collect();
+
+    // Build all three continuous spin sectors in parallel!
+    let even_blocks: Vec<NavBlock> = even_spins
+        .par_iter()
+        .map(|&l| {
+            let (poles, mat) = make_even_2x2(l);
+            let dmin = if l == 0 { from_i(3) } else { from_u(l + 1) };
+            NavBlock {
+                size: 2,
+                poles,
+                delta_min: dmin,
+                is_point: false,
+                point_val: T::zero(),
+                mat,
+            }
+        })
+        .collect();
+
+    let odd_even_blocks: Vec<NavBlock> = even_spins
+        .par_iter()
+        .map(|&l| {
+            let (poles, mat) = make_odd_1x1(l, false);
+            let dmin = if l == 0 { from_i(3) } else { from_u(l + 1) };
+            NavBlock {
+                size: 1,
+                poles,
+                delta_min: dmin,
+                is_point: false,
+                point_val: T::zero(),
+                mat,
+            }
+        })
+        .collect();
+
+    let odd_odd_blocks: Vec<NavBlock> = odd_spins
+        .par_iter()
+        .map(|&l| {
+            let (poles, mat) = make_odd_1x1(l, true);
+            NavBlock {
+                size: 1,
+                poles,
+                delta_min: from_u(l + 1),
+                is_point: false,
+                point_val: T::zero(),
+                mat,
+            }
+        })
+        .collect();
+
+    // 4. Merged isolated (sigma, epsilon) 2x2 block (UNFIXED OPE RATIO — pure KPS 2014 Eq. (2.21)):
+    //    M_iso = V_{even,0}(de) + diag(V_{odd,0}(ds), 0) with exact (4*r_cross)^Delta prefactor.
+    let ep_blk = &even_blocks[0];
+    let sg_blk = &odd_even_blocks[0];
+    let four = from_i(4);
+    let chi_ep = four.powf(de) * shifted_prefactor(&ep_blk.poles, de, T::zero());
+    let chi_sg = four.powf(ds) * shifted_prefactor(&sg_blk.poles, ds, T::zero());
+    let mut iso_mat = vec![vec![vec![Poly::zero(); cfg.n_comp]; 2]; 2];
+    for r in 0..2 {
+        for s in 0..2 {
+            for n in 0..cfg.n_comp {
+                let mut v = chi_ep * ep_blk.mat[r][s][n].eval(de);
+                if r == 0 && s == 0 {
+                    v += chi_sg * sg_blk.mat[0][0][n].eval(ds);
+                }
+                iso_mat[r][s][n] = Poly(vec![v]);
+            }
         }
-        let dmin = if l == 0 { from_i(3) } else { from_u(l + 1) };
-        blocks.push(NavBlock {
-            size: 2,
-            poles,
-            delta_min: dmin,
-            is_point: false,
-            point_val: T::zero(),
-            mat,
-        });
     }
-    // 2. z2-odd-l-even (l = 0, 2, 4, 6, 8, 10)
-    let mut odd_l0_saved = None;
-    for l in (0..L_MAX).step_by(2) {
-        let (poles, mat) = make_odd_1x1(l, false);
-        if l == 0 {
-            odd_l0_saved = Some((poles.clone(), mat.clone()));
-        }
-        let dmin = if l == 0 { from_i(3) } else { from_u(l + 1) };
-        blocks.push(NavBlock {
-            size: 1,
-            poles,
-            delta_min: dmin,
-            is_point: false,
-            point_val: T::zero(),
-            mat,
-        });
-    }
-    // 3. z2-odd-l-odd (l = 1, 3, 5, 7, 9, 11)
-    for l in (1..L_MAX).step_by(2) {
-        let (poles, mat) = make_odd_1x1(l, true);
-        blocks.push(NavBlock {
-            size: 1,
-            poles,
-            delta_min: from_u(l + 1),
-            is_point: false,
-            point_val: T::zero(),
-            mat,
-        });
-    }
-    // 4. Isolated scalar epsilon (2x2 at Delta = de)
-    let (ep_poles, ep_mat) = even_l0_saved.unwrap();
-    blocks.push(NavBlock {
+    let iso_block = NavBlock {
         size: 2,
-        poles: ep_poles,
+        poles: vec![],
         delta_min: T::zero(),
         is_point: true,
-        point_val: de,
-        mat: ep_mat,
-    });
-    // 5. Isolated scalar sigma (1x1 at Delta = ds)
-    let (sg_poles, sg_mat) = odd_l0_saved.unwrap();
-    blocks.push(NavBlock {
-        size: 1,
-        poles: sg_poles,
-        delta_min: T::zero(),
-        is_point: true,
-        point_val: ds,
-        mat: sg_mat,
-    });
+        point_val: T::zero(),
+        mat: iso_mat,
+    };
+
+    let mut blocks = Vec::with_capacity(even_blocks.len() + odd_even_blocks.len() + odd_odd_blocks.len() + 1);
+    blocks.extend(even_blocks);
+    blocks.extend(odd_even_blocks);
+    blocks.extend(odd_odd_blocks);
+    blocks.push(iso_block);
 
     (unit, blocks)
 }
@@ -1065,82 +1127,101 @@ fn build_sampled_sigma_navigator(
     ds_f: f64,
     de_f: f64,
     g1: &ConformalBlockTable,
+    cfg: NavConfig,
     weights_opt: Option<&[f64]>,
+    locked_pivot_opt: Option<usize>,
     pmp_threads: usize,
 ) -> (SampledJsonProblem<T>, Vec<f64>, usize, f64) {
     let t0 = Instant::now();
     let ds = from_f(ds_f);
     let de = from_f(de_f);
-    let (mut unit, mut blocks) = build_ising_blocks(ds, de, g1);
+    let (mut unit, mut blocks) = build_ising_blocks(ds, de, g1, cfg);
+    let n_comp = cfg.n_comp;
 
-    let shifts: [T; 6] = [
-        from_f(0.05),
-        from_f(0.4),
-        from_f(1.5),
-        from_f(4.0),
-        from_f(10.0),
-        from_f(22.0),
-    ];
+    let shifts_f: &[f64] = match cfg.lambda {
+        11 => &[0.05, 0.4, 1.5, 4.0, 10.0, 22.0],
+        19 => &[0.03, 0.15, 0.5, 1.2, 2.5, 4.5, 7.5, 12.0, 18.0, 26.0],
+        _ => &[0.02, 0.1, 0.3, 0.7, 1.3, 2.2, 3.5, 5.2, 7.5, 10.5, 14.5, 19.5, 26.0, 34.0],
+    };
+    let shifts: Vec<T> = shifts_f.iter().map(|&x| from_f(x)).collect();
 
-    // Evaluate M_Sigma(p) deep in int(C(p)): normalize EVERY individual (block, shift)
-    // sample vector so all 110 vectors contribute O(1) weight (preventing damped-rational
-    // decay 4^{-xd} from collapsing high shifts to 1e-17 and pushing M_Sigma near dC(p)).
-    let mut bvecs: Vec<Vec<T>> = Vec::with_capacity(blocks.len() * shifts.len());
+    // Evaluate M_Sigma(p) deep in int(C(p)) with physical (4*r_cross)^Delta decay:
+    // every (block, shift) contributes strictly positively so M_Sigma is strictly interior,
+    // while avoiding the ~1e9 inside/outside scale kink caused by flat O(1) high-Delta weights.
+    let mut bvecs: Vec<(f64, Vec<T>)> = Vec::with_capacity(blocks.len() * shifts.len());
     for blk in &blocks {
         if blk.is_point {
-            let mut bv = vec![T::zero(); 80];
+            let mut bv = vec![T::zero(); n_comp];
             let chi = shifted_prefactor(&blk.poles, blk.point_val, T::zero());
             for r in 0..blk.size {
-                for n in 0..80 {
+                for n in 0..n_comp {
                     bv[n] += chi * blk.mat[r][r][n].eval(blk.point_val);
                 }
             }
-            bvecs.push(bv);
+            bvecs.push((0.0, bv));
         } else {
             for &xd in &shifts {
-                let mut bv = vec![T::zero(); 80];
+                let mut bv = vec![T::zero(); n_comp];
                 let chi = shifted_prefactor(&blk.poles, xd, blk.delta_min);
                 let arg = blk.delta_min + xd;
                 for r in 0..blk.size {
-                    for n in 0..80 {
+                    for n in 0..n_comp {
                         bv[n] += chi * blk.mat[r][r][n].eval(arg);
                     }
                 }
-                bvecs.push(bv);
+                bvecs.push((to_f(arg), bv));
             }
         }
     }
 
     let weights: Vec<f64> = match weights_opt {
         Some(w) => w.to_vec(),
-        None => bvecs
-            .iter()
-            .map(|bv| {
-                let mx = bv.iter().map(|&v| to_f(v).abs()).fold(0.0_f64, f64::max);
-                if mx > 0.0 { 1.0 / mx } else { 1.0 }
-            })
-            .collect(),
+        None => {
+            let four_r = 4.0 * (3.0 - 2.0 * 2.0_f64.sqrt()); // ~0.6862915
+            let raw: Vec<f64> = bvecs
+                .iter()
+                .map(|(delta, bv)| {
+                    let mx = bv.iter().map(|&v| to_f(v).abs()).fold(0.0_f64, f64::max);
+                    let decay = if *delta <= 0.0 { 1.0 } else { four_r.powf(*delta) };
+                    if mx > 0.0 { decay / mx } else { decay }
+                })
+                .collect();
+            let mut tmp_sig = vec![T::zero(); n_comp];
+            for (&wf, (_, bv)) in raw.iter().zip(bvecs.iter()) {
+                let w = from_f(wf);
+                for n in 0..n_comp {
+                    tmp_sig[n] += w * bv[n];
+                }
+            }
+            let unit_mx = unit.iter().map(|&v| to_f(v).abs()).fold(0.0_f64, f64::max);
+            let sig_mx = tmp_sig.iter().map(|&v| to_f(v).abs()).fold(0.0_f64, f64::max);
+            let scale = if sig_mx > 0.0 { unit_mx / sig_mx } else { 1.0 };
+            raw.into_iter().map(|w| w * scale).collect()
+        }
     };
 
-    let mut sigma_vec = vec![T::zero(); 80];
-    for (&wf, bv) in weights.iter().zip(bvecs.iter()) {
+    let mut sigma_vec = vec![T::zero(); n_comp];
+    for (&wf, (_, bv)) in weights.iter().zip(bvecs.iter()) {
         let w = from_f(wf);
-        for n in 0..80 {
+        for n in 0..n_comp {
             sigma_vec[n] += w * bv[n];
         }
     }
-    // Exact diagonal dual-basis rescaling on coordinate 11 (alpha'_11 = alpha_11 / 100)
-    // leaves the SDP value N(p) and gradient mathematically invariant while keeping
-    // sdpx_pmp's elimination pivot locked at index 11 across the entire (Delta_sigma, Delta_eps)
-    // plane (eliminating basis permutations in warm-starting and finite-difference gradients).
-    const LOCKED_PIVOT: usize = 11;
+    let locked_pivot = locked_pivot_opt.unwrap_or_else(|| {
+        sigma_vec
+            .iter()
+            .enumerate()
+            .max_by(|a, b| to_f(*a.1).abs().partial_cmp(&to_f(*b.1).abs()).unwrap())
+            .unwrap()
+            .0
+    });
     let pivot_scale = from_f(100.0);
-    unit[LOCKED_PIVOT] *= pivot_scale;
-    sigma_vec[LOCKED_PIVOT] *= pivot_scale;
+    unit[locked_pivot] *= pivot_scale;
+    sigma_vec[locked_pivot] *= pivot_scale;
     for blk in &mut blocks {
         for r in 0..blk.size {
             for s in 0..blk.size {
-                blk.mat[r][s][LOCKED_PIVOT] = blk.mat[r][s][LOCKED_PIVOT].scale(pivot_scale);
+                blk.mat[r][s][locked_pivot] = blk.mat[r][s][locked_pivot].scale(pivot_scale);
             }
         }
     }
@@ -1151,62 +1232,64 @@ fn build_sampled_sigma_navigator(
         .unwrap()
         .0;
 
-    // Build sdpx_pmp::PolynomialMatrixProgram (handles normalization & SDPB 3.1 damped Laguerre!)
+    // Build sdpx_pmp::PolynomialMatrixProgram in parallel across blocks!
     let rc = r_cross();
     let rc_s = rc.decimal_string();
-    let mut matrices = Vec::with_capacity(blocks.len());
-    for blk in &blocks {
-        if blk.is_point {
-            let chi = shifted_prefactor(&blk.poles, blk.point_val, T::zero());
-            let mut polys = vec![vec![vec![vec![]; 80]; blk.size]; blk.size];
-            for r in 0..blk.size {
-                for s in 0..blk.size {
-                    for n in 0..80 {
-                        let v = chi * blk.mat[r][s][n].eval(blk.point_val);
-                        polys[r][s][n] = vec![v.decimal_string()];
+    let matrices: Vec<PolynomialMatrix> = blocks
+        .par_iter()
+        .map(|blk| {
+            if blk.is_point {
+                let chi = shifted_prefactor(&blk.poles, blk.point_val, T::zero());
+                let mut polys = vec![vec![vec![vec![]; n_comp]; blk.size]; blk.size];
+                for r in 0..blk.size {
+                    for s in 0..blk.size {
+                        for n in 0..n_comp {
+                            let v = chi * blk.mat[r][s][n].eval(blk.point_val);
+                            polys[r][s][n] = vec![v.decimal_string()];
+                        }
                     }
                 }
-            }
-            matrices.push(PolynomialMatrix {
-                polynomials: polys,
-                prefactor: Some(Prefactor {
-                    constant: "1".to_string(),
-                    base: "1".to_string(),
-                    poles: vec![],
-                }),
-                ..Default::default()
-            });
-        } else {
-            let mut polys = vec![vec![vec![vec![]; 80]; blk.size]; blk.size];
-            for r in 0..blk.size {
-                for s in 0..blk.size {
-                    for n in 0..80 {
-                        let sp = blk.mat[r][s][n].shift(blk.delta_min);
-                        polys[r][s][n] = if sp.0.is_empty() {
-                            vec!["0".to_string()]
-                        } else {
-                            sp.0.iter().map(|c| c.decimal_string()).collect()
-                        };
+                PolynomialMatrix {
+                    polynomials: polys,
+                    prefactor: Some(Prefactor {
+                        constant: "1".to_string(),
+                        base: "1".to_string(),
+                        poles: vec![],
+                    }),
+                    ..Default::default()
+                }
+            } else {
+                let mut polys = vec![vec![vec![vec![]; n_comp]; blk.size]; blk.size];
+                for r in 0..blk.size {
+                    for s in 0..blk.size {
+                        for n in 0..n_comp {
+                            let sp = blk.mat[r][s][n].shift(blk.delta_min);
+                            polys[r][s][n] = if sp.0.is_empty() {
+                                vec!["0".to_string()]
+                            } else {
+                                sp.0.iter().map(|c| c.decimal_string()).collect()
+                            };
+                        }
                     }
                 }
+                let pref_const = rc.powf(blk.delta_min).decimal_string();
+                let pref_poles: Vec<String> = blk
+                    .poles
+                    .iter()
+                    .map(|&p| (p - blk.delta_min).decimal_string())
+                    .collect();
+                PolynomialMatrix {
+                    polynomials: polys,
+                    prefactor: Some(Prefactor {
+                        constant: pref_const,
+                        base: rc_s.clone(),
+                        poles: pref_poles,
+                    }),
+                    ..Default::default()
+                }
             }
-            let pref_const = rc.powf(blk.delta_min).decimal_string();
-            let pref_poles: Vec<String> = blk
-                .poles
-                .iter()
-                .map(|&p| (p - blk.delta_min).decimal_string())
-                .collect();
-            matrices.push(PolynomialMatrix {
-                polynomials: polys,
-                prefactor: Some(Prefactor {
-                    constant: pref_const,
-                    base: rc_s.clone(),
-                    poles: pref_poles,
-                }),
-                ..Default::default()
-            });
-        }
-    }
+        })
+        .collect();
 
     let pmp = PolynomialMatrixProgram {
         objective: unit.iter().map(|v| v.decimal_string()).collect(),
@@ -1247,12 +1330,10 @@ fn lagrangian(sdp: &SampledJsonProblem<T>, x: &[T], z: &[T]) -> T {
     val
 }
 
-fn make_settings(threads: usize, tol_str: &str) -> DefaultSettings<T> {
+fn make_settings(threads: usize, tol_gap_str: &str, tol_feas_str: &str) -> DefaultSettings<T> {
     let mut s = DefaultSettings::<T>::default();
-    let tol_gap = T::from_str(tol_str).unwrap();
-    // Standard SDPB rule for conformal bootstrap PMPs: dual functionals ||y*|| ~ 10^6..10^8,
-    // so primal/dual feasibility must satisfy ||y*|| * tol_feas << tol_gap.
-    let tol_feas = T::from_str("1e-14").unwrap().min(tol_gap);
+    let tol_gap = T::from_str(tol_gap_str).unwrap();
+    let tol_feas = T::from_str(tol_feas_str).unwrap();
     s.verbose = std::env::var("SDPX_VERBOSE").is_ok();
     s.max_iter = 250;
     s.tol_feas = tol_feas;
@@ -1266,10 +1347,11 @@ fn solve_sampled(
     sdp: &SampledJsonProblem<T>,
     prev_warm: Option<&DefaultSolver<T>>,
     threads: usize,
-    tol_str: &str,
+    tol_gap_str: &str,
+    tol_feas_str: &str,
 ) -> (DefaultSolver<T>, f64, usize, f64, SolverStatus) {
     let p = &sdp.problem;
-    let settings = make_settings(threads, tol_str);
+    let settings = make_settings(threads, tol_gap_str, tol_feas_str);
     let mut solver = DefaultSolver::new_sampled(
         &p.P,
         &p.q,
@@ -1324,14 +1406,22 @@ fn main() {
         .position(|a| a == "--threads")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(16);
+        .unwrap_or(64);
+    let lambda: usize = args
+        .iter()
+        .position(|a| a == "--lambda")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(27);
+    let cfg = NavConfig::from_lambda(lambda);
     let out_json_path: String = args
         .iter()
         .position(|a| a == "--out")
         .and_then(|i| args.get(i + 1))
         .cloned()
-        .unwrap_or_else(|| "navigator_results.json".to_string());
+        .unwrap_or_else(|| format!("navigator_L{}_results.json", lambda));
     let sanity_only = args.iter().any(|a| a == "--sanity-only");
+    let skip_cold = args.iter().any(|a| a == "--warm-only");
     let trace_dir: f64 = args
         .iter()
         .position(|a| a == "--dir")
@@ -1344,51 +1434,108 @@ fn main() {
         .position(|a| a == "--start-ds")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0.517369);
+        .unwrap_or(0.51835);
     let start_b_de: f64 = args
         .iter()
         .position(|a| a == "--start-de")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(1.399299);
+        .unwrap_or(1.41263);
     let max_ds: f64 = args
         .iter()
         .position(|a| a == "--max-ds")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0.5270);
-    let tol_str = "1e-10";
+        .unwrap_or(0.5350);
+    let tol_gap_str: String = args
+        .iter()
+        .position(|a| a == "--tol-gap")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| if cfg.lambda >= 19 { "1e-16".to_string() } else { "1e-11".to_string() });
+    let tol_feas_str: String = args
+        .iter()
+        .position(|a| a == "--tol-feas")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| if cfg.lambda >= 19 { "1e-26".to_string() } else { "1e-16".to_string() });
 
     println!(
-        "=== PURE-RUST 3D ISING (Lambda=11, 256-bit, {} threads) SIGMA-NAVIGATOR ===",
-        threads
+        "=== PURE-RUST 3D ISING (Lambda={}, k_max={}, l_max={}, n_comp={}, unfixed OPE ratio, 512-bit, tol={}/{}, {} threads) SIGMA-NAVIGATOR ===",
+        cfg.lambda, cfg.k_max, cfg.l_max, cfg.n_comp, tol_gap_str, tol_feas_str, threads
     );
     let t_g1 = Instant::now();
-    let g1 = build_conformal_block_table_3d(K_MAX, L_MAX, M_MAX, N_MAX, T::zero(), T::zero(), false);
+    let g1 = build_conformal_block_table_3d(cfg.k_max, cfg.l_max, cfg.m_max, cfg.n_max, T::zero(), T::zero(), false);
     println!("Built cached G1 table in {:.3}s", t_g1.elapsed().as_secs_f64());
 
-    // 1. Sanity check: verify exact match with PyCFTBoot & verify approx-objective gradient!
-    println!("\n=== 1. SANITY CHECK: SIGN & IN-MEMORY APPROX-OBJECTIVE GRADIENT ===");
-    let p_out = [0.5145_f64, 1.3900_f64];
-    let p_in = [0.51815_f64, 1.41263_f64];
+    // 1. Sanity check (full check only under --sanity-only; otherwise start BFGS immediately!)
+    let (p_out, p_in, p_ne, s_vec, t_ray_init, ray_clamp, m_major, m_minor, h_arc, max_steps) = match cfg.lambda {
+        11 => (
+            [0.5145_f64, 1.3900_f64],
+            [0.51815_f64, 1.41263_f64],
+            [0.5260_f64, 1.4700_f64],
+            [0.0015_f64, 0.012_f64],
+            0.0008_f64,
+            0.0020_f64,
+            0.018_f64,
+            0.0006_f64,
+            0.36_f64,
+            26usize,
+        ),
+        19 => (
+            // Lambda=19 unfixed OPE ratio (KPS 2014 Fig. 1): razor-sharp closed island around (0.51818, 1.4128)
+            [0.51775_f64, 1.40940_f64],
+            [0.51818_f64, 1.41280_f64],
+            [0.5205_f64, 1.4320_f64],
+            [0.00025_f64, 0.0020_f64],
+            0.00005_f64,
+            0.00006_f64,
+            0.0014_f64,
+            0.000045_f64,
+            0.36_f64,
+            26usize,
+        ),
+        _ => (
+            // Lambda=27 unfixed OPE ratio (KPS 2014 Fig. 2): closed island around (0.51815, 1.41263)
+            [0.5172_f64, 1.4045_f64],
+            [0.51815_f64, 1.41263_f64],
+            [0.5192_f64, 1.4210_f64],
+            [0.00035_f64, 0.0028_f64],
+            0.00025_f64,
+            0.0006_f64,
+            0.0042_f64,
+            0.00014_f64,
+            0.38_f64,
+            24usize,
+        ),
+    };
+    let pmp_threads = threads.min(32);
 
-    let (sdp_out, weights, piv_out, b_out) =
-        build_sampled_sigma_navigator(p_out[0], p_out[1], &g1, None, threads.min(16));
-    let sign = if skip_bfgs_ray {
+    let (sdp_out, weights, locked_pivot, b_out) =
+        build_sampled_sigma_navigator(p_out[0], p_out[1], &g1, cfg, None, None, pmp_threads);
+    let sign = if !sanity_only {
         1.0
     } else {
-        let (sol_out, val_out, it_out, s_out, st_out) = solve_sampled(&sdp_out, None, threads, tol_str);
+        println!("\n=== 1. SANITY CHECK: CLOSED-ISLAND SIGNS & APPROX-OBJECTIVE GRADIENT ===");
+        let (sol_out, val_out, it_out, s_out, st_out) = solve_sampled(&sdp_out, None, threads, &tol_gap_str, &tol_feas_str);
         println!(
             "SAN_OUT ({:.5},{:.5}): piv={} build={:.3}s status={:?} iters={} solve={:.2}s N={:+.12e}",
-            p_out[0], p_out[1], piv_out, b_out, st_out, it_out, s_out, val_out
+            p_out[0], p_out[1], locked_pivot, b_out, st_out, it_out, s_out, val_out
         );
 
         let (sdp_in, _, piv_in, b_in) =
-            build_sampled_sigma_navigator(p_in[0], p_in[1], &g1, Some(&weights), threads.min(16));
-        let (_sol_in, val_in, it_in, s_in, st_in) = solve_sampled(&sdp_in, None, threads, tol_str);
+            build_sampled_sigma_navigator(p_in[0], p_in[1], &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (_sol_in, val_in, it_in, s_in, st_in) = solve_sampled(&sdp_in, None, threads, &tol_gap_str, &tol_feas_str);
         println!(
             "SAN_IN  ({:.5},{:.5}): piv={} build={:.3}s status={:?} iters={} solve={:.2}s N={:+.12e}",
             p_in[0], p_in[1], piv_in, b_in, st_in, it_in, s_in, val_in
+        );
+        let (sdp_ne, _, piv_ne, b_ne) =
+            build_sampled_sigma_navigator(p_ne[0], p_ne[1], &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (_sol_ne, val_ne, it_ne, s_ne, st_ne) = solve_sampled(&sdp_ne, None, threads, &tol_gap_str, &tol_feas_str);
+        println!(
+            "SAN_NE  ({:.5},{:.5}): piv={} build={:.3}s status={:?} iters={} solve={:.2}s N={:+.12e}",
+            p_ne[0], p_ne[1], piv_ne, b_ne, st_ne, it_ne, s_ne, val_ne
         );
 
         let sign = if val_out > 0.0 && val_in < 0.0 {
@@ -1402,27 +1549,24 @@ fn main() {
         let tg = Instant::now();
         let h = 1e-6_f64;
         let base_l = lagrangian(&sdp_out, &sol_out.solution.x, &sol_out.solution.z);
-        let (s0, _, _, _) = build_sampled_sigma_navigator(p_out[0] + h, p_out[1], &g1, Some(&weights), threads.min(16));
-        let (s1, _, _, _) = build_sampled_sigma_navigator(p_out[0], p_out[1] + h, &g1, Some(&weights), threads.min(16));
+        let (s0, _, _, _) = build_sampled_sigma_navigator(p_out[0] + h, p_out[1], &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (s1, _, _, _) = build_sampled_sigma_navigator(p_out[0], p_out[1] + h, &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
         let l0 = lagrangian(&s0, &sol_out.solution.x, &sol_out.solution.z);
         let l1 = lagrangian(&s1, &sol_out.solution.x, &sol_out.solution.z);
         let g_approx = [sign * to_f(l0 - base_l) / h, sign * to_f(l1 - base_l) / h];
         let gt = tg.elapsed().as_secs_f64();
 
         let h_fd = 1e-5;
-        let (fd0, _, piv_fd0, _) = build_sampled_sigma_navigator(p_out[0] + h_fd, p_out[1], &g1, Some(&weights), threads.min(16));
-        let (s_fd0_c, v_fd0_c, it_fd0_c, _, st_fd0_c) = solve_sampled(&fd0, None, threads, tol_str);
-        let (s_fd0_w, v_fd0_w, it_fd0_w, _, st_fd0_w) = solve_sampled(&fd0, Some(&sol_out), threads, tol_str);
-        let db_max = sdp_out.problem.b.iter().zip(fd0.problem.b.iter()).map(|(a, b)| to_f((*a - *b).abs())).fold(0.0_f64, f64::max);
-        let dq_max = sdp_out.problem.q.iter().zip(fd0.problem.q.iter()).map(|(a, b)| to_f((*a - *b).abs())).fold(0.0_f64, f64::max);
-        let dc = to_f((sdp_out.objective_constant - fd0.objective_constant).abs());
-        println!("FD0_DIAG piv={} db={:.3e} dq={:.3e} dc={:.3e}", piv_fd0, db_max, dq_max, dc);
-        println!("  FD0 COLD: st={:?} it={} N={:+.12e} rp={:.2e} rd={:.2e}", st_fd0_c, it_fd0_c, v_fd0_c, to_f(s_fd0_c.solution.r_prim), to_f(s_fd0_c.solution.r_dual));
-        println!("  FD0 WARM: st={:?} it={} N={:+.12e} rp={:.2e} rd={:.2e}", st_fd0_w, it_fd0_w, v_fd0_w, to_f(s_fd0_w.solution.r_prim), to_f(s_fd0_w.solution.r_dual));
-        let v_fd0 = v_fd0_w;
-        let (fd1, _, _, _) = build_sampled_sigma_navigator(p_out[0], p_out[1] + h_fd, &g1, Some(&weights), threads.min(16));
-        let (_, v_fd1, _, _, _) = solve_sampled(&fd1, Some(&sol_out), threads, tol_str);
-        let g_fd = [sign * (v_fd0 - val_out) / h_fd, sign * (v_fd1 - val_out) / h_fd];
+        let (fd0, _, piv_fd0, _) = build_sampled_sigma_navigator(p_out[0] + h_fd, p_out[1], &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (s_fd0_c, v_fd0_c, it_fd0_c, t_fd0_c, st_fd0_c) = solve_sampled(&fd0, None, threads, &tol_gap_str, &tol_feas_str);
+        let (s_fd0_w, v_fd0_w, it_fd0_w, t_fd0_w, st_fd0_w) = solve_sampled(&fd0, Some(&sol_out), threads, &tol_gap_str, &tol_feas_str);
+        println!("FD0_DIAG piv={} COLD=({}it,{:.2}s,{:?},N={:+.10e}) WARM=({}it,{:.2}s,{:?},N={:+.10e}) sp={:.2}x/{:.2}x",
+            piv_fd0, it_fd0_c, t_fd0_c, st_fd0_c, v_fd0_c, it_fd0_w, t_fd0_w, st_fd0_w, v_fd0_w,
+            (it_fd0_c as f64)/(it_fd0_w.max(1) as f64), t_fd0_c/t_fd0_w.max(1e-9));
+        let _ = (&s_fd0_c, &s_fd0_w);
+        let (fd1, _, _, _) = build_sampled_sigma_navigator(p_out[0], p_out[1] + h_fd, &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (_, v_fd1, _, _, _) = solve_sampled(&fd1, Some(&sol_out), threads, &tol_gap_str, &tol_feas_str);
+        let g_fd = [sign * (v_fd0_w - val_out) / h_fd, sign * (v_fd1 - val_out) / h_fd];
         let rel_err = vnorm(vsub(g_approx, g_fd)) / vnorm(g_fd).max(1e-30);
         println!(
             "GRAD_CHECK approx=[{:.6}, {:.6}] fd=[{:.6}, {:.6}] rel_err={:.3e} grad_time={:.3}s",
@@ -1435,8 +1579,8 @@ fn main() {
         let tg = Instant::now();
         let h = 1e-6_f64;
         let base_l = lagrangian(base_sdp, &sol.solution.x, &sol.solution.z);
-        let (s0, _, _, _) = build_sampled_sigma_navigator(p[0] + h, p[1], &g1, Some(&weights), threads.min(16));
-        let (s1, _, _, _) = build_sampled_sigma_navigator(p[0], p[1] + h, &g1, Some(&weights), threads.min(16));
+        let (s0, _, _, _) = build_sampled_sigma_navigator(p[0] + h, p[1], &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (s1, _, _, _) = build_sampled_sigma_navigator(p[0], p[1] + h, &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
         let l0 = lagrangian(&s0, &sol.solution.x, &sol.solution.z);
         let l1 = lagrangian(&s1, &sol.solution.x, &sol.solution.z);
         let g0 = sign * to_f(l0 - base_l) / h;
@@ -1451,16 +1595,17 @@ fn main() {
 
     // Record history
     let mut history: Vec<serde_json::Value> = Vec::new();
-    let mut eval_step = |phase: &str,
-                         tag: &str,
-                         p: [f64; 2],
-                         prev_warm: Option<&DefaultSolver<T>>|
+    let eval_step = |history: &mut Vec<serde_json::Value>,
+                     phase: &str,
+                     tag: &str,
+                     p: [f64; 2],
+                     prev_warm: Option<&DefaultSolver<T>>|
      -> (DefaultSolver<T>, f64, [f64; 2]) {
         let (sdp, _, piv, build_s) =
-            build_sampled_sigma_navigator(p[0], p[1], &g1, Some(&weights), threads.min(16));
-        let (sol_w, val_w, it_w, tw, st_w) = solve_sampled(&sdp, prev_warm, threads, tol_str);
-        let (val_c, it_c, tc, st_c) = if prev_warm.is_some() {
-            let (_sol_c, vc, ic, tc, sc) = solve_sampled(&sdp, None, threads, tol_str);
+            build_sampled_sigma_navigator(p[0], p[1], &g1, cfg, Some(&weights), Some(locked_pivot), pmp_threads);
+        let (sol_w, val_w, it_w, tw, st_w) = solve_sampled(&sdp, prev_warm, threads, &tol_gap_str, &tol_feas_str);
+        let (val_c, it_c, tc, st_c) = if prev_warm.is_some() && !skip_cold {
+            let (_sol_c, vc, ic, tc, sc) = solve_sampled(&sdp, None, threads, &tol_gap_str, &tol_feas_str);
             (vc, ic, tc, sc)
         } else {
             (val_w, it_w, tw, st_w)
@@ -1485,54 +1630,64 @@ fn main() {
         (sol_w, nav_w, grad)
     };
 
+    // Cigar-aligned metric M = [m_major * e1, m_minor * e2] used for BOTH BFGS and Phase 2B
+    // so the 30:1 tilted Ising island becomes an O(1)-conditioned unit disk in u-space!
+    let _ = s_vec;
+    let e1_raw = [0.001_f64, 0.0082_f64];
+    let e1 = vscale(1.0 / vnorm(e1_raw), e1_raw);
+    let e2 = [-e1[1], e1[0]];
+    let m_mat = [[m_major * e1[0], m_minor * e2[0]], [m_major * e1[1], m_minor * e2[1]]];
+    let m_inv = inv2(m_mat);
+
     // ========================================================================
-    // 2. PHASE 1 & 2A (skipped when --trace-only is supplied for second branch)
+    // 2. PHASE 1 & 2A (skipped when --trace-only is supplied)
     // ========================================================================
     let mut bfgs_path: Vec<[f64; 3]> = Vec::new();
-    let (p_center, p_b0, mut cur_sol, g_b, nv_b) = if skip_bfgs_ray {
-        let pc = [0.516972_f64, 1.399299_f64];
+    let (p_center, p_b0, mut cur_sol, g_b, nv_b, island_depth) = if skip_bfgs_ray {
+        let pc = p_in;
         let pb = [start_b_ds, start_b_de];
-        let (sb, nv, gb) = eval_step("TRACE", "tr_start", pb, None);
-        (pc, pb, sb, gb, nv)
+        let (sb, nv, gb) = eval_step(&mut history, "TRACE", "tr_start", pb, None);
+        let depth = if cfg.lambda >= 19 { 1.0e-4 } else { 1.0e-3 };
+        (pc, pb, sb, gb, nv, depth)
     } else {
-        println!("\n=== 2. PHASE 1: BFGS ISLAND LOCALIZATION ===");
-        let s_vec = [0.0015_f64, 0.012_f64];
-        let mut p = [0.5145_f64, 1.3900_f64];
-        let (mut cur_sol, mut f_val, g_raw) = eval_step("BFGS", "bfgs_0", p, None);
-        let mut g = [g_raw[0] * s_vec[0], g_raw[1] * s_vec[1]];
+        println!("\n=== 2. PHASE 1: BFGS ISLAND LOCALIZATION (CIGAR-ALIGNED METRIC) ===");
+        let mut p = p_out;
+        let (mut cur_sol, mut f_val, g_raw) = eval_step(&mut history, "BFGS", "bfgs_0", p, None);
+        let mut g = mtv2(m_mat, g_raw);
         let mut h_mat = [[1.0_f64, 0.0], [0.0, 1.0]];
         let mut h_initialized = false;
         bfgs_path.push([p[0], p[1], f_val]);
 
         for k in 1..=14 {
-            if vnorm(g) < 1e-6 {
+            if vnorm(g) < 1e-11 && f_val < 0.0 {
                 break;
             }
             let mut d_u = if !h_initialized {
                 let gn = vnorm(g);
-                vscale(-0.8 / gn, g)
+                vscale(-0.6 / gn, g)
             } else {
                 let mut d = vscale(-1.0, mv2(h_mat, g));
                 if vdot(d, g) >= 0.0 {
                     let gn = vnorm(g);
                     h_mat = [[1.0 / gn, 0.0], [0.0, 1.0 / gn]];
-                    d = vscale(-0.8 / gn, g);
+                    d = vscale(-0.6 / gn, g);
                 }
                 d
             };
             let dn = vnorm(d_u);
-            if dn > 1.3 {
-                d_u = vscale(1.3 / dn, d_u);
+            if dn > 0.9 {
+                d_u = vscale(0.9 / dn, d_u);
             }
             let mut alpha = 1.0;
             let mut accepted = None;
             for ls in 0..5 {
-                let p_try = [p[0] + alpha * d_u[0] * s_vec[0], p[1] + alpha * d_u[1] * s_vec[1]];
+                let dp = mv2(m_mat, vscale(alpha, d_u));
+                let p_try = vadd(p, dp);
                 if !(0.505..=0.535).contains(&p_try[0]) || !(1.33..=1.52).contains(&p_try[1]) {
                     alpha *= 0.5;
                     continue;
                 }
-                let (s_try, f_try, g_try) = eval_step("BFGS", &format!("bfgs_{k}_{ls}"), p_try, Some(&cur_sol));
+                let (s_try, f_try, g_try) = eval_step(&mut history, "BFGS", &format!("bfgs_{k}_{ls}"), p_try, Some(&cur_sol));
                 if f_try < f_val {
                     accepted = Some((p_try, s_try, f_try, g_try));
                     break;
@@ -1543,14 +1698,14 @@ fn main() {
                 println!("BFGS line search stopped");
                 break;
             };
-            let s_u = [(p_new[0] - p[0]) / s_vec[0], (p_new[1] - p[1]) / s_vec[1]];
-            let g_new = [g_raw_new[0] * s_vec[0], g_raw_new[1] * s_vec[1]];
+            let s_u = mv2(m_inv, vsub(p_new, p));
+            let g_new = mtv2(m_mat, g_raw_new);
             let y_u = vsub(g_new, g);
             let sy = vdot(s_u, y_u);
-            if sy > 1e-12 {
+            if sy > 1e-18 {
                 if !h_initialized {
                     let yy = vdot(y_u, y_u);
-                    let gamma = (sy / yy).clamp(1e-2, 1e4);
+                    let gamma = (sy / yy).clamp(1e-4, 1e6);
                     h_mat = [[gamma, 0.0], [0.0, gamma]];
                     h_initialized = true;
                 }
@@ -1571,7 +1726,7 @@ fn main() {
             f_val = f_new;
             g = g_new;
             bfgs_path.push([p[0], p[1], f_val]);
-            if vnorm(s_u) < 0.04 && f_val < 0.0 {
+            if vnorm(s_u) < 0.08 && f_val < 0.0 {
                 println!(
                     "BFGS converged inside island at p=({:.6},{:.6}), N={:+.6e}",
                     p[0], p[1], f_val
@@ -1581,46 +1736,44 @@ fn main() {
         }
 
         let p_center = p;
+        let depth = f_val.abs().max(1e-10);
+        let ray_tol = (0.03 * depth).max(1e-11);
         println!(
-            "ISLAND_CENTER p_c=({:.6}, {:.6}) N={:+.6e}",
-            p_center[0], p_center[1], f_val
+            "ISLAND_CENTER p_c=({:.6}, {:.6}) N={:+.6e} depth={:.3e} ray_tol={:.3e}",
+            p_center[0], p_center[1], f_val, depth, ray_tol
         );
 
         println!("\n=== 3. PHASE 2A: RAY-NEWTON TO BOUNDARY ===");
         let u_ray = [1.0_f64, 0.0];
-        let mut t_ray = 0.0008_f64;
+        let mut t_ray = t_ray_init;
         let mut p_b = p_center;
         let mut g_b = [0.0, 0.0];
         let mut nv_b = 0.0;
         for j in 0..6 {
             p_b = vadd(p_center, vscale(t_ray, u_ray));
-            let (s_b, nv, gb) = eval_step("RAY", &format!("ray_{j}"), p_b, Some(&cur_sol));
+            let (s_b, nv, gb) = eval_step(&mut history, "RAY", &format!("ray_{j}"), p_b, Some(&cur_sol));
             cur_sol = s_b;
             g_b = gb;
             nv_b = nv;
-            if nv.abs() < 3e-8 {
+            if nv.abs() < ray_tol {
                 break;
             }
             let dv = vdot(gb, u_ray);
-            let dt = (-nv / dv).clamp(-0.002, 0.002);
+            let dt = (-nv / dv).clamp(-ray_clamp, ray_clamp);
             t_ray += dt;
         }
         println!(
             "BOUNDARY_START p_b0=({:.6}, {:.6}) N={:+.6e}",
             p_b[0], p_b[1], nv_b
         );
-        (p_center, p_b, cur_sol, g_b, nv_b)
+        (p_center, p_b, cur_sol, g_b, nv_b, depth)
     };
 
     // ========================================================================
     // 4. PHASE 2B: Tangential Predictor-Corrector Closed Boundary Trace
     // ========================================================================
-    println!("\n=== 4. PHASE 2B: TANGENTIAL PREDICTOR-CORRECTOR BOUNDARY TRACE ===");
-    let e1_raw = [0.001_f64, 0.0082_f64];
-    let e1 = vscale(1.0 / vnorm(e1_raw), e1_raw);
-    let e2 = [-e1[1], e1[0]];
-    let m_mat = [[0.018 * e1[0], 0.0006 * e2[0]], [0.018 * e1[1], 0.0006 * e2[1]]];
-    let m_inv = inv2(m_mat);
+    let trace_tol = (0.06 * island_depth).max(2e-11);
+    println!("\n=== 4. PHASE 2B: TANGENTIAL PREDICTOR-CORRECTOR CLOSED ISLAND TRACE (trace_tol={:.2e}) ===", trace_tol);
     let to_z = |pt: [f64; 2]| mv2(m_inv, vsub(pt, p_center));
     let from_z = |zv: [f64; 2]| vadd(p_center, mv2(m_mat, zv));
 
@@ -1628,10 +1781,9 @@ fn main() {
     let mut p_cur = p_b0;
     let mut g_cur = g_b;
     let z_start = to_z(p_b0);
-    let h_arc = 0.36_f64;
     let mut moved_away = false;
 
-    for step in 1..=26 {
+    for step in 1..=max_steps {
         let g_z = mtv2(m_mat, g_cur);
         let n_z = vscale(1.0 / vnorm(g_z), g_z);
         let t_z = [-trace_dir * n_z[1], trace_dir * n_z[0]];
@@ -1640,12 +1792,14 @@ fn main() {
 
         let mut nv = 0.0;
         let mut gt = g_cur;
+        let mut p_eval = p_try;
         for corr in 0..3 {
-            let (s_t, nv_t, g_t) = eval_step("TRACE", &format!("tr_{step}_{corr}"), p_try, Some(&cur_sol));
+            let (s_t, nv_t, g_t) = eval_step(&mut history, "TRACE", &format!("tr_{step}_{corr}"), p_try, Some(&cur_sol));
             cur_sol = s_t;
+            p_eval = p_try;
             nv = nv_t;
             gt = g_t;
-            if nv.abs() < 8e-8 {
+            if nv.abs() < trace_tol || corr == 2 {
                 break;
             }
             let gz_t = mtv2(m_mat, gt);
@@ -1657,14 +1811,25 @@ fn main() {
             p_try = from_z(vadd(to_z(p_try), dz));
         }
 
-        p_cur = p_try;
+        p_cur = p_eval;
         g_cur = gt;
         boundary_pts.push([p_cur[0], p_cur[1], nv]);
+        // Persist incremental JSON after each boundary step!
+        let _ = fs::write(
+            &out_json_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "lambda": cfg.lambda,
+                "bfgs_path": bfgs_path,
+                "boundary_pts": boundary_pts,
+                "history": history,
+            }))
+            .unwrap(),
+        );
         let dist_start = vnorm(vsub(to_z(p_cur), z_start));
         if step >= 5 && dist_start > 0.6 {
             moved_away = true;
         }
-        if moved_away && dist_start < 0.38 {
+        if moved_away && dist_start < 0.42 {
             println!("BOUNDARY_LOOP_CLOSED at step={step}, dist_start={dist_start:.3}");
             break;
         }
