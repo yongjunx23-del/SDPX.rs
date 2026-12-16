@@ -952,6 +952,36 @@ bool audit_wire(sdpx_handle *solver, const PackedProblem &pk, const Problem &pro
     return true;
 }
 
+// A_raw = A_qr R, so r_d(raw) = Rᵀ r_d(qr) before input rounding.
+// Convert the requested *original* feasibility tolerance into QR units.
+// Bound ||R||₂ by its Frobenius norm, and ||q_qr||∞ uniformly over a
+// scan. This never loosens the QR test. The guard audit still evaluates
+// both bases independently, including errors in tiny rows and in the wire.
+std::string qr_feasibility(const Problem &p, const std::vector<Mp> *r,
+                           const char *requested, double gamma = 0) {
+    if (!r) return requested;
+    Mp norm(p.prec), scale(p.prec), t(p.prec), u(p.prec);
+    for (const auto &v : *r) mpfr_fma(norm.v, v.v, v.v, norm.v, MPFR_RNDU);
+    mpfr_sqrt(norm.v, norm.v, MPFR_RNDU);
+    mpfr_set_ui(scale.v, 1, MPFR_RNDN);
+    for (int j = 0; j < p.n_var; ++j) {
+        mpfr_abs(t.v, p.c_obj[j].v, MPFR_RNDU);
+        mpfr_abs(u.v, p.c2_obj[j].v, MPFR_RNDU);
+        mpfr_mul_d(u.v, u.v, std::abs(gamma), MPFR_RNDU);
+        mpfr_add(t.v, t.v, u.v, MPFR_RNDU);
+        mpfr_max(scale.v, scale.v, t.v, MPFR_RNDU);
+    }
+    mpfr_mul(scale.v, scale.v, norm.v, MPFR_RNDU);
+    if (mpfr_cmp_ui(scale.v, 1) <= 0) return requested;
+    mpfr_set_str(t.v, requested, 10, MPFR_RNDN);
+    mpfr_div_2si(t.v, t.v, mpfr_get_exp(scale.v), MPFR_RNDD);
+    char buf[64];
+    mpfr_snprintf(buf, sizeof(buf), "%.20RDe", t.v);
+    std::printf("QR_TOL original=%s internal=%s guard_bits=%ld\n", requested, buf,
+                static_cast<long>(mpfr_get_exp(scale.v)));
+    return buf;
+}
+
 int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
                       double gap_tol, double feas_tol, int max_iter, const std::string &tag,
                       const Problem *raw_prob = nullptr, const std::vector<Mp> *qr_R = nullptr) {
@@ -976,7 +1006,8 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     settings.max_iter = static_cast<uint32_t>(max_iter);
     settings.tol_gap_abs = gap_str;
     settings.tol_gap_rel = gap_str;
-    settings.tol_feas = feas_str;
+    const auto internal_feas = qr_feasibility(prob, qr_R, feas_str);
+    settings.tol_feas = internal_feas.c_str();
     settings.verbose = 0;
 
     auto t1 = Clock::now();
@@ -1055,7 +1086,8 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
     settings.preprocessing_flags = SDPX_PREPROCESS_RUIZ; // enable sdpx_update
     settings.tol_gap_abs = gap_str;
     settings.tol_gap_rel = gap_str;
-    settings.tol_feas = feas_str;
+    const auto internal_feas = qr_feasibility(prob, qr_R, feas_str, gamma);
+    settings.tol_feas = internal_feas.c_str();
     settings.verbose = 0;
 
     std::printf("=== WARM_SCAN tag=%s prec=%d n_angles=%d step_deg=%.2f gamma=%.2f ===\n",
