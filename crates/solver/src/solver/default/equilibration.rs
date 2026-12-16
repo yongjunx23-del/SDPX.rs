@@ -185,11 +185,7 @@ where
         if !self.has_row_automorphisms() {
             return v.norm_inf_scaled(&self.einv);
         }
-        let mut tmp: Vec<T> = v
-            .iter()
-            .zip(&self.einv)
-            .map(|(&vi, &ei)| vi * ei)
-            .collect();
+        let mut tmp: Vec<T> = v.iter().zip(&self.einv).map(|(&vi, &ei)| vi * ei).collect();
         self.apply_row_unboost(&mut tmp);
         tmp.norm_inf()
     }
@@ -243,7 +239,11 @@ mod tests {
         let b = vec![one, one, zero, one, one, zero, zero, zero];
         let p = CscMatrix::<F>::zeros((2, 2));
         let q = vec![-one, -one];
-        let cones = vec![SecondOrderConeT(3), SecondOrderConeT(3), NonnegativeConeT(2)];
+        let cones = vec![
+            SecondOrderConeT(3),
+            SecondOrderConeT(3),
+            NonnegativeConeT(2),
+        ];
         let mut settings = DefaultSettings::<F>::default();
         settings.verbose = false;
         let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
@@ -263,12 +263,18 @@ mod tests {
         let err1 = (solver.solution.x[1] - want_x1).abs().to_f64().unwrap();
         // On a smooth circle boundary, O(tol_gap) objective error gives O(sqrt(tol_gap)) coordinate error.
         assert!(err_obj < 1e-35, "err_obj={err_obj:.3e}");
-        assert!(err0 < 1e-18 && err1 < 1e-18, "err0={err0:.3e} err1={err1:.3e}");
+        assert!(
+            err0 < 1e-18 && err1 < 1e-18,
+            "err0={err0:.3e} err1={err1:.3e}"
+        );
         // Verify unscaled primal & dual feasibility on the original unboosted (A, b, q).
         let mut ax_s = vec![zero; 8];
         a.gemv(&mut ax_s, &solver.solution.x, one, zero);
         for i in 0..8 {
-            let r = (ax_s[i] + solver.solution.s[i] - b[i]).abs().to_f64().unwrap();
+            let r = (ax_s[i] + solver.solution.s[i] - b[i])
+                .abs()
+                .to_f64()
+                .unwrap();
             assert!(r < 1e-30, "unscaled primal residual row {i}: {r:.3e}");
         }
         let mut atz_q = q.clone();
@@ -325,7 +331,12 @@ mod tests {
         settings.presolve_enable = false;
         let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
         assert!(
-            solver.data.equilibration.soc3_boosts.iter().any(|b| b.shift >= 190),
+            solver
+                .data
+                .equilibration
+                .soc3_boosts
+                .iter()
+                .any(|b| b.shift >= 190),
             "expected extreme shift >= 190 on 2^(-400) cone"
         );
         solver.solve();

@@ -876,8 +876,8 @@ fn qr_factor_wire_mpfr<const N: usize>(
 ) -> Result<()> {
     use sdpx_arithmetic::Scalar;
     use sdpx_solver::algebra::blocked_householder_qr_threaded;
-    let size = MpFloat::<N>::wire_size()
-        .ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
+    let size =
+        MpFloat::<N>::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
     let mn = m
         .checked_mul(n)
         .ok_or_else(|| invalid("QR dimensions overflow"))?;
@@ -908,11 +908,15 @@ fn qr_factor_wire_mpfr<const N: usize>(
     };
     let mut a: Vec<MpFloat<N>> = a_bytes
         .chunks_exact(size)
-        .map(|chunk| MpFloat::<N>::read_wire(chunk).ok_or_else(|| invalid("corrupt QR wire scalar")))
+        .map(|chunk| {
+            MpFloat::<N>::read_wire(chunk).ok_or_else(|| invalid("corrupt QR wire scalar"))
+        })
         .collect::<Result<_>>()?;
     let mut r = vec![MpFloat::<N>::default(); nn];
     if !blocked_householder_qr_threaded(m, n, &mut a, &mut r, max_threads as usize) {
-        return Err(invalid("QR factorization failed (rank-deficient or non-finite input)"));
+        return Err(invalid(
+            "QR factorization failed (rank-deficient or non-finite input)",
+        ));
     }
     for (dst, &val) in a_bytes.chunks_exact_mut(size).zip(&a) {
         if !val.write_wire(dst) {

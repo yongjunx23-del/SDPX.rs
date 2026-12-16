@@ -593,9 +593,10 @@ where
         {
             return;
         }
-        let has_soc3 = cones.iter().zip(&cones.rng_cones).any(|(cone, rng)| {
-            matches!(cone, SupportedCone::SecondOrderCone(_)) && rng.len() == 3
-        });
+        let has_soc3 = cones
+            .iter()
+            .zip(&cones.rng_cones)
+            .any(|(cone, rng)| matches!(cone, SupportedCone::SecondOrderCone(_)) && rng.len() == 3);
         if !has_soc3 {
             return;
         }
