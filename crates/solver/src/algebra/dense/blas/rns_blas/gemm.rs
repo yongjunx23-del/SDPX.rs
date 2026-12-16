@@ -1181,6 +1181,14 @@ pub(crate) fn syrk_panels<const N: usize>(
     ok
 }
 
+struct RowGroup {
+    rows: Vec<usize>,
+    lo: i64,
+    spread: i64,
+    plan: Plan,
+    cost: f64,
+}
+
 fn accumulate_rows<const N: usize>(
     m: usize,
     b: &[F<N>],
@@ -1210,25 +1218,17 @@ fn accumulate_rows<const N: usize>(
         return true;
     }
     ids.sort_unstable_by_key(|&r| (windows[r][0], r));
-    struct Group {
-        rows: Vec<usize>,
-        lo: i64,
-        spread: i64,
-        plan: Plan,
-        cost: f64,
-    }
     let precision = F::<N>::PRECISION_BITS as f64;
     let cols_f = m as f64;
     let outputs = m * (m + 1) / 2;
     let total_ways = split_ways(&split).max(1);
     const TILED_PROD_LIMIT: usize = 8 << 20;
-    // Estimate whether `shared_parallel` will engage (large `m` at high precision):
-    // in shared-parallel mode, groups execute one at a time across all workers, so
-    // larger 256-row groups cut CRT passes 3× and keep GEMM inner dimension full.
+    // A wide pool should not have to choose between too few row groups
+    // and small inner products. Share each cache-sized group among a few
+    // workers, with independent groups in flight on the same pool.
     let est_primes = (2.0 * precision / 27.0).ceil() as usize;
-    // A short, wide panel exposes too few independent groups for a large
-    // pool. Split its prime products across workers instead of idling them.
-    let by_prime = m >= 96 && total_ways >= 8 && k < total_ways.saturating_mul(64);
+    let wide_pool = matches!(split, Split::Pool(_)) && total_ways >= 32;
+    let by_prime = m >= 96 && total_ways >= 8 && (wide_pool || k < total_ways.saturating_mul(64));
     let likely_shared =
         by_prime || (total_ways > 1 && est_primes.saturating_mul(outputs) > TILED_PROD_LIMIT);
     let max_group_rows = if likely_shared {
@@ -1274,7 +1274,7 @@ fn accumulate_rows<const N: usize>(
             * kr as f64
             * cols_f
             * ((precision + spread as f64) / 28.0 + cols_f / 2.0);
-        groups.push(Group {
+        groups.push(RowGroup {
             rows: chunk.to_vec(),
             lo,
             spread,
@@ -1306,7 +1306,6 @@ fn accumulate_rows<const N: usize>(
         .map(|(rr, cc)| rr.len() * cc.len())
         .max()
         .unwrap_or(0);
-    // Reduce one upper-triangle tile `tile_buf` into packed `cq` (overwriting
     // Run upper-triangle SYRK tiles for prime `q` and pass each tile's `(rr, cc, tile_buf)`
     // to `store`. Shared between the tiled-`i32` and streamed-`f64` paths.
     fn run_upper_tiles(
@@ -1336,153 +1335,26 @@ fn accumulate_rows<const N: usize>(
         }
     }
     let max_count = groups.iter().map(|g| g.plan.count()).max().unwrap_or(0);
-    // Only engage shared-parallel mode when per-worker `prod_i32` exceeds
-    // `TILED_PROD_LIMIT` (where the per-worker path would otherwise allocate
-    // 64 full `CrtAccumulator`s = 15–30 GiB on 64 cores at `m >= 750`, 512-bit).
-    // For smaller `m`, the zero-barrier per-worker `prod_i32` path is fastest.
-    let shared_parallel =
-        by_prime || (total_ways > 1 && max_count.saturating_mul(outputs) > TILED_PROD_LIMIT);
-    if shared_parallel {
-        let mut prod_i32: Vec<i32> = Vec::new();
-        let mut br: Vec<f64> = Vec::new();
-        let col_blocks = m.div_ceil(PANEL);
-        let n_tiles = tiles.len();
-        for group in &groups {
-            let (kr, plan) = (group.rows.len(), &group.plan);
-            let len = kr * m;
-            let mut cb = ChunkMatrix::new::<N>(len, group.spread, plan, &split);
-            let cb_chunks = cb.chunks;
-            let cb_width = cb.width;
-            let cb_ptr = SendValues(cb.e.as_mut_ptr());
-            let fill_ways = total_ways.min(col_blocks).max(1);
-            run_ways(&split, fill_ways, |w| {
-                let b0 = w * col_blocks / fill_ways;
-                let b1 = (w + 1) * col_blocks / fill_ways;
-                for blk in b0..b1 {
-                    let j0 = blk * PANEL;
-                    let j1 = (j0 + PANEL).min(m);
-                    let r0 = j0 * kr;
-                    let r1 = j1 * kr;
-                    let e_start = r0 * cb_chunks;
-                    let e_end = r1.div_ceil(PANEL) * PANEL * cb_chunks;
-                    // SAFETY: `j0` is a multiple of `PANEL` (hence `r0` is a multiple of `PANEL`),
-                    // and `j1` is either a multiple of `PANEL` or `m`, so each block `blk` owns
-                    // a strictly disjoint panel range `[e_start, e_end)` of `cb.e`.
-                    let blk_e = unsafe {
-                        std::slice::from_raw_parts_mut(cb_ptr.get().add(e_start), e_end - e_start)
-                    };
-                    for (i, &r) in group.rows.iter().enumerate() {
-                        let row = &b[r * m..r * m + j1];
-                        for j in j0..j1 {
-                            let b0_slot = chunk_slot(j * kr + i, cb_chunks);
-                            fill_chunk(
-                                &row[j],
-                                &mut blk_e[b0_slot - e_start..],
-                                cb_chunks,
-                                group.lo,
-                                cb_width,
-                            );
-                        }
-                    }
-                }
-            });
-            debug_assert!(kr <= plan.k_chunk);
-            let wb = weights(plan, cb.width, cb.chunks);
-            let count = plan.count();
-            let prod_len = count * outputs;
-            if prod_i32.len() < prod_len {
-                prod_i32.resize(prod_len, 0);
-            }
-            let prod_ptr = SendValues(prod_i32.as_mut_ptr());
-            let res_ways = total_ways.min(len.div_ceil(PANEL)).max(1);
-            for q0 in (0..count).step_by(STREAM_GROUP) {
-                let q1 = (q0 + STREAM_GROUP).min(count);
-                let g_cnt = q1 - q0;
-                if br.len() < g_cnt * len {
-                    br.resize(g_cnt * len, 0.0);
-                }
-                let br_ptr = SendValues(br.as_mut_ptr());
-                run_ways(&split, res_ways, |w| {
-                    let (r0, r1) = panel_rows(len, res_ways, w);
-                    if r0 >= r1 {
-                        return;
-                    }
-                    let sub_len = r1 - r0;
-                    let mut tmp = Vec::with_capacity(g_cnt * sub_len);
-                    group_residues_with_weights(cb.rows(r0, r1), plan, &wb, q0, q1, &mut tmp);
-                    for qi in 0..g_cnt {
-                        // SAFETY: each worker `w` owns a disjoint `[r0..r1]` range within every prime `qi`.
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                br_ptr.get().add(qi * len + r0),
-                                sub_len,
-                            )
-                        };
-                        dst.copy_from_slice(&tmp[qi * sub_len..(qi + 1) * sub_len]);
-                    }
-                });
-                let total_jobs = g_cnt * n_tiles;
-                let next_job = std::sync::atomic::AtomicUsize::new(0);
-                let gemm_ways = total_ways.min(total_jobs).max(1);
-                let br_ref: &[f64] = &br[..g_cnt * len];
-                run_ways(&split, gemm_ways, |_| {
-                    let mut tile_buf = vec![0.0f64; largest_tile];
-                    loop {
-                        let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if job >= total_jobs {
-                            break;
-                        }
-                        let qi = job / n_tiles;
-                        let ti = job % n_tiles;
-                        let q = q0 + qi;
-                        let (rr, cc) = &tiles[ti];
-                        let height = rr.len();
-                        let cols = cc.len();
-                        let bq = &br_ref[qi * len..(qi + 1) * len];
-                        let buf = &mut tile_buf[..height * cols];
-                        int_gemm(
-                            b'T',
-                            b'N',
-                            height,
-                            cols,
-                            kr,
-                            &bq[rr.start * kr..],
-                            kr,
-                            &bq[cc.start * kr..],
-                            kr,
-                            buf,
-                            height,
-                        );
-                        let (p, pinv) = (plan.p[q], plan.pinv[q]);
-                        let base_q = q * outputs;
-                        for (jc, col) in cc.clone().enumerate() {
-                            let end = rr.end.min(col + 1);
-                            let offset = base_q + col * (col + 1) / 2;
-                            // SAFETY: `upper_blocks` partitions upper triangle into disjoint `(rr, cc)` tiles.
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    prod_ptr.get().add(offset + rr.start),
-                                    end - rr.start,
-                                )
-                            };
-                            reduce_to_i32(
-                                dst,
-                                &buf[jc * height..jc * height + (end - rr.start)],
-                                p,
-                                pinv,
-                                true,
-                            );
-                        }
-                    }
-                });
-            }
-            slots.add_full_tiled_split(
-                plan,
-                &prod_i32[..prod_len],
-                2i128 * group.lo as i128,
-                &split,
-            );
-        }
+    let table = max_count.saturating_mul(outputs);
+    if by_prime || (total_ways > 1 && table > TILED_PROD_LIMIT) {
+        // Share the residue table, with at most the old private-table
+        // budget over all teams. Nested board callers keep their grant.
+        let teams = if matches!(split, Split::Pool(_)) {
+            let budget = total_ways.saturating_mul(TILED_PROD_LIMIT);
+            (total_ways / 4)
+                .min(groups.len())
+                .min(budget / table.max(1))
+                .max(1)
+        } else {
+            1
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let sub = Split::Ways(total_ways.div_ceil(teams));
+        let team = if teams == 1 { &split } else { &sub };
+        let tiles = split_upper_tiles(tiles);
+        run_ways(&split, teams, |_| {
+            row_products(m, b, &groups, &next, &tiles, slots, team);
+        });
         return true;
     }
     let ways = total_ways.min(groups.len()).max(1);
@@ -1596,6 +1468,184 @@ fn accumulate_rows<const N: usize>(
     true
 }
 
+/// Bound the largest task without changing the diagonal leaf layout.
+/// Off-diagonal rectangles are strictly above the diagonal.
+fn split_upper_tiles(
+    tiles: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    const SIDE: usize = 128;
+    let mut parts = Vec::with_capacity(tiles.len());
+    for (rr, cc) in tiles {
+        for j in cc.clone().step_by(SIDE) {
+            for i in rr.clone().step_by(SIDE) {
+                debug_assert!(i <= j);
+                parts.push((i..(i + SIDE).min(rr.end), j..(j + SIDE).min(cc.end)));
+            }
+        }
+    }
+    parts.sort_unstable_by_key(|(r, c)| std::cmp::Reverse(r.len() * c.len()));
+    parts
+}
+
+/// A team owns one residue table, reused across row groups. Exact signed
+/// CRT sums commute, so only the chunk updates need to synchronize.
+fn row_products<const N: usize>(
+    m: usize,
+    b: &[F<N>],
+    groups: &[RowGroup],
+    next: &std::sync::atomic::AtomicUsize,
+    tiles: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
+    slots: &ChunkedSlots,
+    split: &Split<'_>,
+) {
+    let total_ways = split_ways(split);
+    let outputs = m * (m + 1) / 2;
+    let largest_tile = tiles[0].0.len() * tiles[0].1.len();
+    let mut prod_i32: Vec<i32> = Vec::new();
+    let mut br: Vec<f64> = Vec::new();
+    let col_blocks = m.div_ceil(PANEL);
+    let n_tiles = tiles.len();
+    while let Some(group) = groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        let (kr, plan) = (group.rows.len(), &group.plan);
+        let len = kr * m;
+        let mut cb = ChunkMatrix::new::<N>(len, group.spread, plan, split);
+        let cb_chunks = cb.chunks;
+        let cb_width = cb.width;
+        let cb_ptr = SendValues(cb.e.as_mut_ptr());
+        let fill_ways = total_ways.min(col_blocks).max(1);
+        run_ways(split, fill_ways, |w| {
+            let b0 = w * col_blocks / fill_ways;
+            let b1 = (w + 1) * col_blocks / fill_ways;
+            for blk in b0..b1 {
+                let j0 = blk * PANEL;
+                let j1 = (j0 + PANEL).min(m);
+                let r0 = j0 * kr;
+                let r1 = j1 * kr;
+                let e_start = r0 * cb_chunks;
+                let e_end = r1.div_ceil(PANEL) * PANEL * cb_chunks;
+                // SAFETY: `j0` is a multiple of `PANEL` (hence `r0` is a multiple of `PANEL`),
+                // and `j1` is either a multiple of `PANEL` or `m`, so each block `blk` owns
+                // a strictly disjoint panel range `[e_start, e_end)` of `cb.e`.
+                let blk_e = unsafe {
+                    std::slice::from_raw_parts_mut(cb_ptr.get().add(e_start), e_end - e_start)
+                };
+                for (i, &r) in group.rows.iter().enumerate() {
+                    let row = &b[r * m..r * m + j1];
+                    for j in j0..j1 {
+                        let b0_slot = chunk_slot(j * kr + i, cb_chunks);
+                        fill_chunk(
+                            &row[j],
+                            &mut blk_e[b0_slot - e_start..],
+                            cb_chunks,
+                            group.lo,
+                            cb_width,
+                        );
+                    }
+                }
+            }
+        });
+        debug_assert!(kr <= plan.k_chunk);
+        let wb = weights(plan, cb.width, cb.chunks);
+        let count = plan.count();
+        let prod_len = count * outputs;
+        if prod_i32.len() < prod_len {
+            prod_i32 = vec![0; prod_len];
+        }
+        let prod_ptr = SendValues(prod_i32.as_mut_ptr());
+        let res_ways = total_ways.min(len.div_ceil(PANEL)).max(1);
+        for q0 in (0..count).step_by(STREAM_GROUP) {
+            let q1 = (q0 + STREAM_GROUP).min(count);
+            let g_cnt = q1 - q0;
+            if br.len() < g_cnt * len {
+                br = vec![0.0; g_cnt * len];
+            }
+            let br_ptr = SendValues(br.as_mut_ptr());
+            run_ways(split, res_ways, |w| {
+                let (r0, r1) = panel_rows(len, res_ways, w);
+                if r0 >= r1 {
+                    return;
+                }
+                // Each worker owns the same disjoint panel interval of
+                // every prime. Emit each residue once into its final slice.
+                panel_residues_with_weights(
+                    cb.rows(r0, r1),
+                    plan,
+                    &wb,
+                    q0,
+                    q1,
+                    |qi, offset, values| {
+                        debug_assert!(qi < g_cnt && offset + values.len() <= r1 - r0);
+                        // SAFETY: [r0, r1) is exclusive to this worker, and
+                        // values is a temporary independent of the output.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                values.as_ptr(),
+                                br_ptr.get().add(qi * len + r0 + offset),
+                                values.len(),
+                            );
+                        }
+                    },
+                );
+            });
+            let total_jobs = g_cnt * n_tiles;
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let gemm_ways = total_ways.min(total_jobs).max(1);
+            let br_ref: &[f64] = &br[..g_cnt * len];
+            run_ways(split, gemm_ways, |_| {
+                let mut tile_buf = take_scratch(largest_tile);
+                loop {
+                    let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if job >= total_jobs {
+                        break;
+                    }
+                    let qi = job / n_tiles;
+                    let ti = job % n_tiles;
+                    let q = q0 + qi;
+                    let (rr, cc) = &tiles[ti];
+                    let height = rr.len();
+                    let cols = cc.len();
+                    let bq = &br_ref[qi * len..(qi + 1) * len];
+                    let buf = &mut tile_buf[..height * cols];
+                    int_gemm(
+                        b'T',
+                        b'N',
+                        height,
+                        cols,
+                        kr,
+                        &bq[rr.start * kr..],
+                        kr,
+                        &bq[cc.start * kr..],
+                        kr,
+                        buf,
+                        height,
+                    );
+                    let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                    let base_q = q * outputs;
+                    for (jc, col) in cc.clone().enumerate() {
+                        let end = rr.end.min(col + 1);
+                        let offset = base_q + col * (col + 1) / 2;
+                        // SAFETY: `upper_blocks` partitions upper triangle into disjoint `(rr, cc)` tiles.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                prod_ptr.get().add(offset + rr.start),
+                                end - rr.start,
+                            )
+                        };
+                        reduce_to_i32(
+                            dst,
+                            &buf[jc * height..jc * height + (end - rr.start)],
+                            p,
+                            pinv,
+                            true,
+                        );
+                    }
+                }
+                release_buffer(tile_buf);
+            });
+        }
+        slots.add_full_tiled_split(plan, &prod_i32[..prod_len], 2i128 * group.lo as i128, split);
+    }
+}
 
 /// Widest diagonal leaf of [`upper_blocks`].
 pub(super) const TRIANGLE_LEAF: usize = 64;

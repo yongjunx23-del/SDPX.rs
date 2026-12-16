@@ -2206,8 +2206,8 @@ impl ChunkedSlots {
 
     /// Parallel version of [`Self::add_full_tiled`] for a single group's packed
     /// `i32` residue table: partitions output chunks disjointly across `split`
-    /// so every worker accumulates directly with zero mutex contention and
-    /// minimal scratch memory.
+    /// within one team. Concurrent groups share only the final chunk
+    /// additions, after the per-prime conversion has finished.
     pub(super) fn add_full_tiled_split(
         &self,
         plan: &Plan,

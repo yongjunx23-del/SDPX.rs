@@ -1491,6 +1491,34 @@ fn syrk_rows_upper_shared_parallel_matches_serial() {
 }
 
 #[test]
+fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
+    // Four exponent groups in flight. A non-aligned off-diagonal
+    // rectangle is cut into tiles, including a final one-column tail.
+    let (m, k) = (289, 781);
+    let mut rng = Lcg(0x9c6e_d24f_7865_5a11);
+    let mut b = random::<2>(&mut rng, k * m, 18);
+    b[17 * m..18 * m].fill(F::zero());
+    let mut expected = vec![F::zero(); m * m];
+    assert!(syrk_rows_upper(m, k, &b, &mut expected, None));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(16)
+        .build()
+        .unwrap();
+    for height in [k, 401] {
+        let mut actual = vec![F::zero(); m * m];
+        assert!(syrk_panels(m, &mut actual, Some(&pool), |push| b
+            .chunks(height * m)
+            .all(push)));
+        for j in 0..m {
+            assert_eq!(
+                &actual[j * m..j * m + j + 1],
+                &expected[j * m..j * m + j + 1]
+            );
+        }
+    }
+}
+
+#[test]
 fn blocked_householder_qr_ill_conditioned_mpfr() {
     use num_traits::{One, ToPrimitive};
     fn check<const N: usize>(m: usize, n: usize, tol: f64) {
