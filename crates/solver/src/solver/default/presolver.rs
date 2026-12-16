@@ -8,11 +8,15 @@ use crate::solver::SupportedConeT;
 // Data type for default problem presolver
 // ---------------
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct PresolverRowReductionIndex {
     // vector of length = original RHS.   Entries are false
     // for those rows that should be eliminated before solve
     pub keep_logical: Vec<bool>,
+    // Non-diagonal PSD splits in cone order, each with its component sizes.
+    psd_splits: Vec<(usize, Vec<usize>)>,
+    // Only interleaved components require a reduced-to-original row map.
+    row_order: Vec<usize>,
 }
 
 /// Presolver data for the standard solver implementation
@@ -64,12 +68,14 @@ where
         let init_cones = cones.to_vec();
         let mfull = b.len();
 
-        let (mut reduce_map, mut mreduced) = make_reduction_map(A, cones, b, infbound.as_T());
+        let (mut reduce_map, mut mreduced) =
+            make_reduction_map(A, cones, b, infbound.as_T(), sampled.is_none());
         let soc_tails = soc_constant_tails(A, b, cones);
         if !soc_tails.is_empty() {
             let keep = &mut reduce_map
                 .get_or_insert_with(|| PresolverRowReductionIndex {
                     keep_logical: vec![true; mfull],
+                    ..Default::default()
                 })
                 .keep_logical;
             for tail in &soc_tails {
@@ -97,6 +103,7 @@ where
             let keep = &mut reduce_map
                 .get_or_insert_with(|| PresolverRowReductionIndex {
                     keep_logical: vec![true; mfull],
+                    ..Default::default()
                 })
                 .keep_logical;
             let columns = keep_columns.get_or_insert_with(|| vec![true; A.n]);
@@ -106,6 +113,11 @@ where
                 mreduced -= 1;
             }
             objective_offset = T::dot_fma(fixed.iter().map(|f| (&q[f.column], &f.x)));
+        }
+
+        if let Some(map) = &mut reduce_map {
+            map.row_order.retain(|&i| map.keep_logical[i]);
+            debug_assert!(map.row_order.is_empty() || map.row_order.len() == mreduced);
         }
 
         Self {
@@ -159,12 +171,21 @@ where
         assert!(self.reduce_map.is_some());
         let map = self.reduce_map.as_ref().unwrap();
 
-        let mut A = A.select_rows(&map.keep_logical);
+        let rhs = reduced_rhs(b, &self.soc_tails);
+        let (mut A, b) = if map.row_order.is_empty() {
+            (
+                A.select_rows(&map.keep_logical),
+                rhs.select(&map.keep_logical),
+            )
+        } else {
+            (
+                gather_rows(A, map),
+                map.row_order.iter().map(|&i| rhs[i]).collect(),
+            )
+        };
         if let Some(keep) = &self.keep_columns {
             A = select_columns(&A, keep);
         }
-        let b = reduced_rhs(b, &self.soc_tails).select(&map.keep_logical);
-
         (A, b)
     }
 
@@ -178,8 +199,9 @@ where
 
         let mut cones_new = Vec::with_capacity(cones.len());
         let mut keep_iter = map.keep_logical.iter();
+        let mut splits = map.psd_splits.iter().peekable();
 
-        for cone in cones {
+        for (index, cone) in cones.iter().enumerate() {
             let numel_cone = cone.nvars();
             let markers = keep_iter.by_ref().take(numel_cone);
 
@@ -194,6 +216,23 @@ where
                     } else {
                         SupportedConeT::NonnegativeConeT(nkeep)
                     });
+                }
+            } else if let SupportedConeT::PSDTriangleConeT(side) = cone {
+                let kept = markers.filter(|&&keep| keep).count();
+                if kept == numel_cone {
+                    cones_new.push(cone.clone());
+                } else if let Some((_, sizes)) = splits.next_if(|(id, _)| *id == index) {
+                    for &size in sizes {
+                        cones_new.push(if size == 1 {
+                            SupportedConeT::NonnegativeConeT(1)
+                        } else {
+                            SupportedConeT::PSDTriangleConeT(size)
+                        });
+                    }
+                } else {
+                    // All components are singletons.
+                    debug_assert_eq!(kept, *side);
+                    cones_new.push(SupportedConeT::NonnegativeConeT(kept));
                 }
             } else if matches!(cone, SupportedConeT::SecondOrderConeT(_)) {
                 cones_new.push(SupportedConeT::SecondOrderConeT(
@@ -244,10 +283,19 @@ where
         let mut ctr = 0;
 
         let zero_rows = self._init_cones.iter().flat_map(|c| {
-            std::iter::repeat_n(matches!(c, SupportedConeT::ZeroConeT(_)), c.nvars())
+            // Cross-component slacks and multipliers lift to exact zeros,
+            // including infeasibility certificates.
+            std::iter::repeat_n(
+                matches!(
+                    c,
+                    SupportedConeT::ZeroConeT(_) | SupportedConeT::PSDTriangleConeT(_)
+                ),
+                c.nvars(),
+            )
         });
         for ((idx, &keep), zero) in map.keep_logical.iter().enumerate().zip(zero_rows) {
             if keep {
+                let idx = map.row_order.get(ctr).copied().unwrap_or(idx);
                 solution.s[idx] = variables.s[ctr];
                 solution.z[idx] = variables.z[ctr];
                 ctr += 1;
@@ -413,6 +461,41 @@ fn singleton_columns<T: FloatT>(
     fixed
 }
 
+/// Gather interleaved rows into sorted CSC without sorting or rounding values.
+/// Index the original entries by row, then fill each column in new row order.
+fn gather_rows<T: FloatT>(A: &CscMatrix<T>, map: &PresolverRowReductionIndex) -> CscMatrix<T> {
+    let mut ptr = vec![0usize; A.m + 1];
+    for &r in &A.rowval {
+        ptr[r] += 1;
+    }
+    for i in 1..=A.m {
+        ptr[i] += ptr[i - 1];
+    }
+    let mut entries = vec![(0, 0); A.nnz()];
+    let mut colptr = vec![0; A.n + 1];
+    let mut nnz = 0;
+    for j in 0..A.n {
+        colptr[j + 1] = nnz;
+        for p in A.colptr[j]..A.colptr[j + 1] {
+            let r = A.rowval[p];
+            ptr[r] -= 1;
+            entries[ptr[r]] = (j, p);
+            nnz += usize::from(map.keep_logical[r]);
+        }
+    }
+    let mut rows = vec![0; nnz];
+    let mut values = vec![T::zero(); nnz];
+    for (i, &r) in map.row_order.iter().enumerate() {
+        for &(j, p) in &entries[ptr[r]..ptr[r + 1]] {
+            let next = &mut colptr[j + 1];
+            rows[*next] = i;
+            values[*next] = A.nzval[p];
+            *next += 1;
+        }
+    }
+    CscMatrix::new(map.row_order.len(), A.n, colptr, rows, values)
+}
+
 pub(super) fn select_columns<T: FloatT>(A: &CscMatrix<T>, keep: &[bool]) -> CscMatrix<T> {
     let mut colptr = vec![0];
     let (mut rowval, mut nzval) = (Vec::new(), Vec::new());
@@ -475,11 +558,20 @@ fn soc_constant_tails<T: FloatT>(
     tails
 }
 
+fn root(parent: &mut [usize], mut v: usize) -> usize {
+    while parent[v] != v {
+        parent[v] = parent[parent[v]];
+        v = parent[v];
+    }
+    v
+}
+
 fn make_reduction_map<T>(
     A: &CscMatrix<T>,
     cones: &[SupportedConeT<T>],
     b: &[T],
     infbound: T,
+    explicit_psd: bool,
 ) -> (Option<PresolverRowReductionIndex>, usize)
 where
     T: FloatT,
@@ -488,8 +580,96 @@ where
     let mut keep_logical = vec![true; b.len()];
     let mut mreduced = b.len();
 
-    // only try to reduce nn cones.  Make a slight contraction
-    // so that we are firmly "less than" here
+    let mut row_order = Vec::new();
+    let mut psd_splits = Vec::new();
+    if explicit_psd
+        && cones
+            .iter()
+            .any(|c| matches!(c, SupportedConeT::PSDTriangleConeT(n) if *n > 1))
+    {
+        let mut occupied = vec![false; b.len()];
+        for &i in &A.rowval {
+            occupied[i] = true;
+        }
+        let mut start = 0;
+        let mut parent = Vec::new();
+        for (id, cone) in cones.iter().enumerate() {
+            let first = start;
+            start += cone.nvars();
+            let SupportedConeT::PSDTriangleConeT(n) = *cone else {
+                continue;
+            };
+            if n < 2 {
+                continue;
+            }
+            // Connect i,j for any stored A entry (even a zero) or exactly
+            // nonzero RHS. No cross-component entry can depend on x.
+            let row = |i: usize, j: usize| first + j * (j + 1) / 2 + i;
+            parent.clear();
+            parent.extend(0..n);
+            let mut count = n;
+            'scan: for j in 1..n {
+                for i in 0..j {
+                    let k = row(i, j);
+                    if !occupied[k] && b[k] == T::zero() {
+                        continue;
+                    }
+                    let a = root(&mut parent, i);
+                    let c = root(&mut parent, j);
+                    if a != c {
+                        parent[a.max(c)] = a.min(c);
+                        count -= 1;
+                        if count == 1 {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if count == 1 {
+                continue;
+            }
+            if count == n {
+                for j in 1..n {
+                    keep_logical[row(0, j)..row(j, j)].fill(false);
+                    mreduced -= j;
+                }
+                continue;
+            }
+            // The smallest vertex is the root. Emit components and their
+            // vertices in original order, keeping the upper svec orientation.
+            let mut groups = vec![Vec::new(); n];
+            for i in 0..n {
+                groups[root(&mut parent, i)].push(i);
+            }
+            keep_logical[first..start].fill(false);
+            let mut sizes = Vec::with_capacity(count);
+            let mut rows = Vec::new();
+            for group in groups.iter().filter(|g| !g.is_empty()) {
+                sizes.push(group.len());
+                for (k, &j) in group.iter().enumerate() {
+                    for &i in &group[..=k] {
+                        let r = row(i, j);
+                        rows.push(r);
+                        keep_logical[r] = true;
+                    }
+                }
+            }
+            mreduced -= cone.nvars() - rows.len();
+            psd_splits.push((id, sizes));
+            if !rows.is_sorted() {
+                // Use retained slots for now. Compact after every other
+                // reduction, including non-PSD rows preceding this block.
+                if row_order.is_empty() {
+                    row_order.extend(0..b.len());
+                }
+                for (slot, old) in (first..start).filter(|&i| keep_logical[i]).zip(rows) {
+                    row_order[slot] = old;
+                }
+            }
+        }
+    }
+
+    // Only input orthant rows use the infinity sentinel.
     let infbound = (T::one() - T::epsilon() * (10.).as_T()) * infbound;
 
     // we loop through b and remove any entries that are both infinite
@@ -523,7 +703,11 @@ where
 
     let outoption = {
         if mreduced < b.len() {
-            Some(PresolverRowReductionIndex { keep_logical })
+            Some(PresolverRowReductionIndex {
+                keep_logical,
+                psd_splits,
+                row_order,
+            })
         } else {
             None
         }
@@ -1081,6 +1265,146 @@ mod reduction_tests {
         let mut solver = DefaultSolver::new(P, q, A, b, cones, settings).unwrap();
         solver.solve();
         solver
+    }
+
+    #[test]
+    fn diagonal_psd_reduction_lifts_and_respects_structure() {
+        let a = CscMatrix::new(3, 1, vec![0, 2], vec![0, 2], vec![1., -1.]);
+        let p = CscMatrix::<f64>::zeros((1, 1));
+        let cones = [PSDTriangleConeT(2)];
+        let b = [1., 0., 1.];
+        let result = solve(&p, &[1.], &a, &b, &cones, true);
+        assert_eq!(result.solution.status, SolverStatus::Solved);
+        assert_eq!(result.data.m, 2);
+        assert_eq!(result.solution.s[1], 0.);
+        assert_eq!(result.solution.z[1], 0.);
+        assert!((result.solution.x[0] + 1.).abs() < result.settings.tol_feas);
+        assert!(!result.is_data_update_allowed());
+        let mut full = solve(&p, &[1.], &a, &b, &cones, false);
+        assert_eq!(full.data.m, 3);
+        assert!(full.is_data_update_allowed());
+        assert_eq!(full.solution.status, SolverStatus::Solved);
+        full.set_restart_checkpoint(result.snapshot_checkpoint().unwrap());
+        assert!(full.check_restart().is_err());
+        let infeasible = solve(&p, &[1.], &a, &[-1., 0., -1.], &cones, true);
+        assert_eq!(infeasible.solution.status, SolverStatus::PrimalInfeasible);
+        assert_eq!(infeasible.solution.s[1], 0.);
+        assert_eq!(infeasible.solution.z[1], 0.);
+        let explicit = CscMatrix::new(3, 1, vec![0, 3], vec![0, 1, 2], vec![1., 0., -1.]);
+        let tiny = [1., f64::MIN_POSITIVE, 1.];
+        for (mat, rhs, enabled) in [(&a, &b, false), (&a, &tiny, true), (&explicit, &b, true)] {
+            assert!(make_reduction_map(mat, &cones, rhs, 1e20, enabled)
+                .0
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn diagonal_psd_reduction_is_local_and_does_not_cap_finite_diagonals() {
+        let a = CscMatrix::new(7, 1, vec![0, 2], vec![0, 5], vec![1., 1.]);
+        let p = CscMatrix::<f64>::zeros((1, 1));
+        let cones = [
+            PSDTriangleConeT(2),
+            NonnegativeConeT(1),
+            PSDTriangleConeT(2),
+        ];
+        let large = 2. * crate::get_infinity();
+        let b = [large, 0., 1., 2., 1., 0., 1.];
+        let data = DefaultProblemData::new(&p, &[1.], &a, &b, &cones, &DefaultSettings::default());
+        // The neighboring orthant can merge. The second PSD has a structural off-diagonal.
+        assert_eq!(data.b, [large, 1., 2., 1., 0., 1.]);
+        assert!(matches!(
+            data.cones.as_slice(),
+            [NonnegativeConeT(3), PSDTriangleConeT(2)]
+        ));
+    }
+
+    #[test]
+    fn interleaved_psd_gathers_sorted_columns_after_other_reductions() {
+        let cones = [
+            NonnegativeConeT(1),
+            PSDTriangleConeT(4),
+            NonnegativeConeT(1),
+        ];
+        let p = CscMatrix::<f64>::zeros((2, 2));
+        let a = CscMatrix::new(
+            12,
+            2,
+            vec![0, 6, 10],
+            vec![0, 1, 3, 4, 8, 11, 3, 6, 8, 10],
+            vec![9., 1., 2., 3., 4., 5., 6., 7., 8., 9.],
+        );
+        let mut b = [
+            crate::get_infinity(),
+            1.,
+            0.,
+            2.,
+            3.,
+            0.,
+            4.,
+            0.,
+            5.,
+            0.,
+            6.,
+            7.,
+        ];
+        let ps = Presolver::new(&p, &[1., 1.], &a, &b, &cones, None);
+        let (ar, br, cr, _) = ps.presolve(&p, &[1., 1.], &a, &b, &cones);
+        assert!(ar.check_format().is_ok());
+        assert_eq!(ar.colptr, [0, 5, 9]);
+        assert_eq!(ar.rowval, [0, 1, 3, 4, 6, 2, 3, 4, 5]);
+        assert_eq!(ar.nzval, [1., 3., 2., 4., 5., 7., 6., 8., 9.]);
+        assert_eq!(br, [1., 3., 4., 2., 5., 6., 7.]);
+        assert!(matches!(
+            cr.as_slice(),
+            [
+                PSDTriangleConeT(2),
+                PSDTriangleConeT(2),
+                NonnegativeConeT(1)
+            ]
+        ));
+        // A tiny constant joins the two components. Sampled operators must
+        // never be inferred from the explicit part of their matrix.
+        b[0] = 1.;
+        assert!(make_reduction_map(&a, &cones, &b, 1e20, false).0.is_none());
+        b[2] = f64::MIN_POSITIVE;
+        assert!(make_reduction_map(&a, &cones, &b, 1e20, true).0.is_none());
+    }
+
+    #[test]
+    fn interleaved_psd_lifts_points_and_certificates() {
+        // Two nontrivial components use the same variable. The first binds
+        // at x = 1. Check primal and dual equations on the original rows.
+        let cones = [PSDTriangleConeT(4)];
+        let p = CscMatrix::<f64>::zeros((1, 1));
+        let a = CscMatrix::new(10, 1, vec![0, 2], vec![3, 7], vec![2f64.sqrt(), 1.]);
+        let mut b = [1., 0., 2., 0., 0., 1., 0., 0., 0., 2.];
+        for infeasible in [false, true] {
+            if infeasible {
+                b[0] = -1.;
+            }
+            let solver = solve(&p, &[-1.], &a, &b, &cones, true);
+            let sol = &solver.solution;
+            let tol = solver.settings.tol_feas;
+            assert_eq!(solver.data.m, 6);
+            assert!(!solver.is_data_update_allowed());
+            for j in [1, 4, 6, 8] {
+                assert_eq!((sol.s[j], sol.z[j]), (0., 0.));
+            }
+            let atz = a.nzval[0] * sol.z[3] + sol.z[7];
+            if infeasible {
+                assert_eq!(sol.status, SolverStatus::PrimalInfeasible);
+                assert!(atz.abs() < tol);
+                assert!(b.iter().zip(&sol.z).map(|(x, z)| x * z).sum::<f64>() < 0.);
+            } else {
+                assert_eq!(sol.status, SolverStatus::Solved);
+                assert!((sol.x[0] - 1.).abs() < tol);
+                assert!((atz - 1.).abs() < tol);
+                let mut ax_s = sol.s.clone();
+                a.gemv(&mut ax_s, &sol.x, 1., 1.);
+                assert!(ax_s.iter().zip(b).all(|(v, b)| (v - b).abs() < tol));
+            }
+        }
     }
 
     fn soc_gap<T: FloatT>(v: &[T]) -> T {
