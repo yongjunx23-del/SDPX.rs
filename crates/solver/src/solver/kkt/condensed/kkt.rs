@@ -1113,10 +1113,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let sync = |(block, cone, owned): (&mut Block<T>, &SupportedCone<T>, bool)| {
             match (&mut block.scaling, cone) {
                 (Scaling::Psd(p), SupportedCone::PSDTriangleCone(c)) => {
-                    if !p.R.data().is_empty() {
-                        p.R.copy_from_slice(c.scaling_R().data());
-                    }
-                    p.Rinv.copy_from_slice(c.scaling_Rinv().data());
+                    p.set_factors(c.scaling_R(), c.scaling_Rinv());
                     if let Some(sampled) = &mut p.sampled {
                         // One parallel level only. Fine inner lanes are reserved
                         // for the single dominant block; handing the pool to every

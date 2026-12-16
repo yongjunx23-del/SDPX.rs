@@ -98,7 +98,7 @@ fn congruence_sym<T: FloatT>(
     }
 }
 
-/// Primitive-float [`congruence_sym`] leaving only the upper triangle of `c`
+/// Variant of [`congruence_sym`] leaving only the upper triangle of `c`
 /// defined (the same entries, without the mirror).
 fn congruence_upper<T: FloatT>(
     c: &mut Matrix<T>,
@@ -1338,7 +1338,7 @@ impl<T: FloatT> PsdBlock<T> {
         } else {
             Vec::new()
         };
-        // Binary64 applies H through R; wide arithmetic uses G.
+        // Wide arithmetic only needs a copy of R for an extremely graded block.
         let (r_size, g_size) = if !T::IS_MPFR {
             ((n, n), (0, 0))
         } else {
@@ -2510,6 +2510,27 @@ impl<T: FloatT> PsdBlock<T> {
         })
     }
 
+    pub(super) fn set_factors(&mut self, r: &Matrix<T>, rinv: &Matrix<T>) {
+        self.Rinv.copy_from_slice(rinv.data());
+        // A lower bound on cond₂(R). If squaring already loses all
+        // significant digits, a rounded G = RRᵀ can be singular even
+        // though R is invertible. Reuse the two-congruence action then.
+        if T::IS_MPFR {
+            let grade = r.data().norm_inf() * rinv.data().norm_inf();
+            if T::epsilon() * grade * grade < T::one() {
+                if !self.R.data().is_empty() {
+                    self.R = Matrix::zeros((0, 0));
+                }
+                return;
+            }
+        }
+        if self.R.data().is_empty() {
+            self.R = r.clone();
+        } else {
+            self.R.copy_from_slice(r.data());
+        }
+    }
+
     pub(super) fn apply(
         &mut self,
         y: &mut [T],
@@ -2519,13 +2540,9 @@ impl<T: FloatT> PsdBlock<T> {
     ) {
         with_block_work(self.Rinv.nrows(), |w: &mut BlockWork<T>| {
             svec_to_mat(&mut w.mat1, x);
-            if !T::IS_MPFR {
-                // binary64: apply H = R·Rᵀ (H⁻¹ = Rinvᵀ·Rinv) through its factor
-                // in two congruences. The squared G/Ginv lose cond(R)² accuracy
-                // near convergence, so refinement would converge to a different
-                // operator than the cones' W-based `Δs` and the primal residual
-                // grows. At MPFR precision the IPM's grading stays far above
-                // eps·‖G‖, and the single congruence is 5.5% faster end to end.
+            if !self.R.data().is_empty() {
+                // Apply H = R·Rᵀ (H⁻¹ = Rinvᵀ·Rinv) through its factor in
+                // binary64 or when the wide Gram would lose the small modes.
                 let (r, first, second) = if inverse {
                     (&self.Rinv, false, true)
                 } else {

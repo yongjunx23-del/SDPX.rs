@@ -8,13 +8,19 @@ fn check<T: FloatT>() {
     let mut failures = 0;
     for inverse in [false, true] {
         let mut p = PsdBlock::<T>::new(2, &CscMatrix::zeros((3, 0)), &(0..3));
-        if inverse {
-            p.Rinv = Matrix::from(&[[T::one(), T::one()], [T::zero(), t]]);
-            p.R = Matrix::from(&[[T::one(), -t.recip()], [T::zero(), t.recip()]]);
+        let (r, rinv) = if inverse {
+            (
+                Matrix::from(&[[T::one(), -t.recip()], [T::zero(), t.recip()]]),
+                Matrix::from(&[[T::one(), T::one()], [T::zero(), t]]),
+            )
         } else {
-            p.R = Matrix::from(&[[T::one(), T::zero()], [T::one(), t]]);
-            p.Rinv = Matrix::from(&[[T::one(), T::zero()], [-t.recip(), t.recip()]]);
-        }
+            (
+                Matrix::from(&[[T::one(), T::zero()], [T::one(), t]]),
+                Matrix::from(&[[T::one(), T::zero()], [-t.recip(), t.recip()]]),
+            )
+        };
+        p.set_factors(&r, &rinv);
+        assert!(!p.R.data().is_empty());
         p.Ginv
             .syrk(&p.Rinv.t(), T::one(), T::zero(), MatrixTriangle::Triu);
         p.Ginv[(1, 0)] = p.Ginv[(0, 1)];
@@ -32,6 +38,9 @@ fn check<T: FloatT>() {
             inverse,
             pass
         );
+        let eye = Matrix::from(&[[T::one(), T::zero()], [T::zero(), T::one()]]);
+        p.set_factors(&eye, &eye);
+        assert_eq!(p.R.data().is_empty(), T::IS_MPFR);
         if !pass {
             failures += 1;
         }
@@ -43,11 +52,7 @@ fn check<T: FloatT>() {
 fn condensed_graded_f64() {
     check::<f64>();
 }
-// Grading of cond(R) = 1/eps is beyond any IPM state at MPFR precision
-// (cond(W)² ~ 1/μ² stays far above eps there); MPFR keeps the single G·X·G
-// congruence, measured 5.5% faster on ising11 (journal 2026-09-30).
 #[test]
-#[ignore = "by design: MPFR applies the rounded G·X·G; see comment above"]
 fn condensed_graded_mpfr() {
     check::<MpFloat<8>>();
 }
