@@ -182,6 +182,15 @@ fn dense_transform_lanes_match_the_serial_chunk_loop() {
     assert!(parallel_transform_lanes() > lanes_before);
 }
 
+fn prefer_condensed<T: FloatT>(
+    p: &CscMatrix<T>,
+    a: &CscMatrix<T>,
+    cones: &CompositeCone<T>,
+    settings: &CoreSettings<T>,
+) -> bool {
+    CondensedKKTSolver::auto_plan(p, a, cones, settings).0
+}
+
 // Repeated small PSD blocks share local column groups, while equality
 // rows touch every variable. Dimensions are deliberately generic and
 // chosen so charging a dense primal factor would reject this structure.
@@ -1294,4 +1303,110 @@ fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
     let tol = T::epsilon() * T::from_f64(65536.0).unwrap();
     assert!(got_x.norm_inf_diff(&exact_x) <= tol);
     assert!(got_z.norm_inf_diff(&probe_z) <= tol);
+}
+
+#[test]
+fn dominant_soc_stays_in_the_border() {
+    let n = 256;
+    let side = 8;
+    let rows = triangular_number(side);
+    let mut kinds = vec![SupportedConeT::PSDTriangleConeT(side); n / 2];
+    kinds.push(SupportedConeT::SecondOrderConeT(3));
+    kinds.push(SupportedConeT::SecondOrderConeT(3));
+    let cones = CompositeCone::new(&kinds);
+    let p = CscMatrix::<f64>::identity(n);
+    let mut ptr = vec![0];
+    let mut ix = vec![];
+    let start = n / 2 * rows;
+    for j in 0..n {
+        ix.push((j / 2) * rows + (j % 2));
+        ix.push(start + 1 + (j % 2));
+        if j < 2 {
+            // Both rows of the second SOC touch both columns. Count columns once.
+            ix.extend([start + 4, start + 5]);
+        }
+        ptr.push(ix.len());
+    }
+    let a = CscMatrix::new(start + 6, n, ptr, ix.clone(), vec![0.; ix.len()]);
+    let (degrees, _, border) = selector::schur_degrees(&p, &a, &cones);
+    assert_eq!(border, Some(n / 2));
+    assert_eq!(&degrees[n / 2..], &[0, 2]);
+    let settings = CoreSettings::default();
+    let plan = CondensedKKTSolver::auto_plan(&p, &a, &cones, &settings);
+    assert_eq!(plan, (true, Some(n / 2)));
+    let kkt = CondensedKKTSolver::new_with_values(&p, &a, &kinds, &cones, &settings, true, plan.1);
+    assert_eq!(kkt.retained_indices, [n / 2]);
+    assert_eq!(kkt.retained_rows, [start, start + 1, start + 2]);
+    let pattern = sparse_schur_pattern(&p, &kkt.blocks, false).unwrap();
+    assert_eq!(pattern.1.len(), 3 * n / 2);
+    // An already dense P removes any benefit from retaining this SOC.
+    let dense = CscMatrix::from(&vec![vec![1.; n]; n]);
+    let (degrees, _, border) = selector::schur_degrees(&dense, &a, &cones);
+    assert_eq!(border, None);
+    assert_eq!(&degrees[n / 2..], &[n, 2]);
+}
+
+#[test]
+fn tall_orthant_only_condenses_for_supported_shapes() {
+    use num_traits::Zero;
+    type F = sdpx_arithmetic::Bits256;
+    let (m, n) = (512, 32);
+    let p = CscMatrix::<F>::zeros((n, n));
+    let cones = CompositeCone::new(&[SupportedConeT::NonnegativeConeT(m)]);
+    let s = CoreSettings::default();
+    let make = |width: usize| {
+        CscMatrix::new(
+            m,
+            n,
+            (0..=n).map(|i| i * width).collect(),
+            (0..n).flat_map(|_| 0..width).collect(),
+            vec![F::zero(); n * width],
+        )
+    };
+    let a = make(m / 2);
+    assert_eq!(selector::auto_plan(&p, &a, &cones, &s), (true, None));
+    assert!(!prefer_condensed(&p, &make(m / 2 - 1), &cones, &s));
+    assert!(!prefer_condensed(&CscMatrix::identity(n), &a, &cones, &s));
+    let s = CoreSettings {
+        direct_solve_method: "qdldl".into(),
+        ..s
+    };
+    assert!(!prefer_condensed(&p, &a, &cones, &s));
+}
+
+#[test]
+fn packing_a_nearly_dense_schur_preserves_the_missing_pair() {
+    let n = 128;
+    let rows = triangular_number(4);
+    let kinds = vec![SupportedConeT::PSDTriangleConeT(4); 2];
+    let mut cones = CompositeCone::new(&kinds);
+    let mut data = vec![vec![0.; n]; 2 * rows];
+    data[0][..n - 1].fill(1.);
+    data[rows][1..].fill(2.);
+    let a = CscMatrix::from(&data);
+    let p = CscMatrix::identity(n);
+    let mut z = vec![0.; 2 * rows];
+    let mut slack = z.clone();
+    cones.unit_initialization(&mut z, &mut slack);
+    assert!(cones.update_scaling(&slack, &z, 1., ScalingStrategy::PrimalDual));
+    for (backend, packed) in [("auto", true), ("qdldl", false)] {
+        let s = CoreSettings {
+            direct_solve_method: backend.into(),
+            ..Default::default()
+        };
+        let mut solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &s);
+        assert_eq!(
+            solver.schur_nnz,
+            triangular_number(n) - usize::from(!packed)
+        );
+        for _ in 0..2 {
+            assert!(solver.update(&cones, &s));
+            let k = solver.reduced.kkt_matrix();
+            if packed {
+                assert_eq!(k.nzval[schur_position(k, 0, n - 1)], 0.);
+            }
+            assert_eq!(k.nzval[schur_position(k, 1, n - 1)], 4.);
+            assert_eq!(k.nzval[schur_position(k, 1, 1)], 6.);
+        }
+    }
 }

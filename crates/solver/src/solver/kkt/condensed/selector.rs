@@ -30,10 +30,11 @@ pub(crate) fn parallel_assembly_budget_bytes() -> usize {
 }
 
 /// A full-column PSD block proves the primal triangle is dense. Otherwise
-/// build the exact column union, stopping after its count if it is dense.
+/// build the exact union. Stop after counting if a dense layout saves space.
 pub(super) fn sparse_schur_pattern<T: FloatT>(
     P: &CscMatrix<T>,
     blocks: &[Block<T>],
+    may_pack: bool,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let n = P.n;
     if blocks.iter().any(|b| match &b.scaling {
@@ -80,8 +81,25 @@ pub(super) fn sparse_schur_pattern<T: FloatT>(
     let mut rowval = Vec::new();
     for fill in [false, true] {
         if fill {
-            if colptr[n] == triangular_number(n) {
+            let dense = triangular_number(n);
+            if colptr[n] == dense {
                 return None;
+            }
+            if may_pack && dense - colptr[n] <= dense / 5 {
+                // Compare the extra CSC value and row index (plus conservative
+                // headroom) with the PSD pair offsets that packing avoids.
+                let missing = (dense - colptr[n]) as u128;
+                let extra = missing * std::mem::size_of::<(T, usize)>() as u128;
+                let offsets: u128 = blocks
+                    .iter()
+                    .filter_map(|b| match &b.scaling {
+                        Scaling::Psd(p) => Some(triangular_number(p.columns.len()) as u128),
+                        _ => None,
+                    })
+                    .sum();
+                if extra * 6 <= offsets * std::mem::size_of::<u32>() as u128 {
+                    return None;
+                }
             }
             assert!(
                 colptr
@@ -180,33 +198,95 @@ pub(crate) fn psd_form_costs(
     (condensed, augmented, scaling)
 }
 
-/// Number of distinct columns of `A` with a nonzero in each row range.
-pub(crate) fn columns_touching<T: FloatT>(A: &CscMatrix<T>, ranges: &[Range<usize>]) -> Vec<usize> {
-    let mut owner = vec![usize::MAX; A.m];
-    for (k, rows) in ranges.iter().enumerate() {
-        owner[rows.clone()].fill(k);
-    }
-    let mut count = vec![0usize; ranges.len()];
-    let mut last = vec![usize::MAX; ranges.len()];
-    for col in 0..A.n {
-        for p in A.colptr[col]..A.colptr[col + 1] {
-            let k = owner[A.rowval[p]];
-            if k != usize::MAX && last[k] != col {
-                last[k] = col;
-                count[k] += 1;
-            }
-        }
-    }
-    count
-}
-
-/// Conservative storage selection, independent of numerical coefficients.
-pub(crate) fn prefer_condensed<T: FloatT>(
+/// Retain a small SOC as a border only when its clique alone costs
+/// more than all other primal storage plus a fully dense border.
+/// Use the same structural test in selection and assembly.
+pub(super) fn schur_degrees<T: FloatT>(
     P: &CscMatrix<T>,
     A: &CscMatrix<T>,
     cones: &CompositeCone<T>,
-    _settings: &CoreSettings<T>,
-) -> bool {
+) -> (Vec<usize>, Vec<usize>, Option<usize>) {
+    let count = cones.len();
+    let mut row_owner = vec![usize::MAX; A.m];
+    let mut orthant_degrees = Vec::new();
+    for (ci, (cone, rows)) in cones.iter().zip(&cones.rng_cones).enumerate() {
+        match cone {
+            SupportedCone::PSDTriangleCone(_) => row_owner[rows.clone()].fill(ci),
+            // Match the union clique of Scaling::SocElim in sparse_schur_pattern.
+            SupportedCone::SecondOrderCone(c) if eliminated_soc(c.dim) => {
+                row_owner[rows.clone()].fill(ci)
+            }
+            SupportedCone::OpRelEntropyCone(c) if eliminated_ore::<T>(c.n) => {
+                row_owner[rows.clone()].fill(ci)
+            }
+            SupportedCone::NonnegativeCone(_) => {
+                let start = orthant_degrees.len();
+                orthant_degrees.resize(start + rows.len(), 0usize);
+                for (offset, row) in rows.clone().enumerate() {
+                    row_owner[row] = count + start + offset;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut degrees = vec![0usize; count];
+    let mut last_column = vec![usize::MAX; count];
+    for col in 0..A.n {
+        for p in A.colptr[col]..A.colptr[col + 1] {
+            let owner = row_owner[A.rowval[p]];
+            if owner == usize::MAX {
+                continue;
+            } else if owner < count {
+                if last_column[owner] != col {
+                    degrees[owner] += 1;
+                    last_column[owner] = col;
+                }
+            } else {
+                orthant_degrees[owner - count] += 1;
+            }
+        }
+    }
+    let mut border = None;
+    if A.n >= 256
+        && cones
+            .iter()
+            .any(|c| matches!(c, SupportedCone::PSDTriangleCone(_)))
+    {
+        let soc = cones
+            .iter()
+            .enumerate()
+            .filter(
+                |(_, c)| matches!(c, SupportedCone::SecondOrderCone(s) if eliminated_soc(s.dim)),
+            )
+            .max_by_key(|(i, _)| degrees[*i]);
+        if let Some((i, cone)) = soc {
+            let tri = |d: usize| (d as u128) * (d as u128 + 1) / 2;
+            let clique = tri(degrees[i]);
+            let r = cone.numel() + 2 * usize::from(cone.is_sparse_expandable());
+            let other = A.n as u128
+                + P.nnz() as u128
+                + degrees
+                    .iter()
+                    .chain(&orthant_degrees)
+                    .map(|&d| tri(d))
+                    .sum::<u128>()
+                - clique;
+            if clique > other + A.n as u128 * r as u128 + tri(r) {
+                border = Some(i);
+                degrees[i] = 0;
+            }
+        }
+    }
+    (degrees, orthant_degrees, border)
+}
+
+/// Conservative storage selection, independent of numerical coefficients.
+pub(super) fn auto_plan<T: FloatT>(
+    P: &CscMatrix<T>,
+    A: &CscMatrix<T>,
+    cones: &CompositeCone<T>,
+    settings: &CoreSettings<T>,
+) -> (bool, Option<usize>) {
     let mut psd = 0usize;
     let mut ore_elim = 0usize;
     let mut elim_soc = 0usize;
@@ -254,24 +334,32 @@ pub(crate) fn prefer_condensed<T: FloatT>(
             }
         }
     }
+    // Tall dense orthants can share the fixed-coefficient Gram path. Restrict
+    // this to small primal systems. A banded graph needs a sparse fill test.
+    let tall_lp = T::precision_bits() == 256
+        && settings.direct_solve_method == "auto"
+        && (24..=64).contains(&A.n)
+        && A.m >= 8 * A.n
+        && cones
+            .iter()
+            .all(|c| matches!(c, SupportedCone::NonnegativeCone(_)));
     // Wide-precision tall-dense SOCPs with P = 0 and no retained rows
     // condense directly to a small dense n × n Schur complement via cached
     // orthant congruences and row-major exact SYRK over the eliminated SOCs.
     if T::IS_MPFR
         && retained == 0
         && P.nnz() == 0
-        && elim_soc > 0
+        && (elim_soc > 0 || tall_lp)
         && A.n > 0
         && A.n <= 2048
         && A.m >= 512
         && A.m >= 4 * A.n
         && (A.nnz() as u128) * 2 >= (A.m as u128) * (A.n as u128)
     {
-        return true;
+        return (true, None);
     }
-    let reduced = A.n.saturating_add(retained);
     if A.n == 0 || (psd < 256 && (ore_elim < 30 || A.n > 4096)) {
-        return false;
+        return (false, None);
     }
     // Wide types have no static regularization, so with P = 0 and only
     // PSD/orthant rows the x diagonal is zero: an augmented factor must
@@ -282,50 +370,21 @@ pub(crate) fn prefer_condensed<T: FloatT>(
     // augmented: dE3 first iteration 13 s / 134 s, truss5 0.94 / 1.34 s,
     // same iterations.
     if T::IS_MPFR && only_psd && P.nnz() == 0 {
-        return true;
+        return (true, None);
     }
 
     // Bound the same structural union built by new(): P plus diagonals,
-    // each PSD's participating-column clique, and each independent NN row's
+    // each PSD or eliminated SOC's column clique, and each independent NN row's
     // clique. Count stored entries, including zeros. Distinct cone cliques
     // may overlap, so cap their sum by the dense upper-triangular count.
     // This scan is O(nnz(A)+nnz(P)+m); it never builds a dense trial Schur.
-    let count = cones.len();
-    let mut row_owner = vec![usize::MAX; A.m];
-    let mut orthant_degrees = Vec::new();
-    for (ci, (cone, rows)) in cones.iter().zip(&cones.rng_cones).enumerate() {
-        match cone {
-            SupportedCone::PSDTriangleCone(_) => row_owner[rows.clone()].fill(ci),
-            SupportedCone::OpRelEntropyCone(c) if eliminated_ore::<T>(c.n) => {
-                row_owner[rows.clone()].fill(ci)
-            }
-            SupportedCone::NonnegativeCone(_) => {
-                let start = orthant_degrees.len();
-                orthant_degrees.resize(start + rows.len(), 0usize);
-                for (offset, row) in rows.clone().enumerate() {
-                    row_owner[row] = count + start + offset;
-                }
-            }
-            _ => {}
-        }
+    let (degrees, orthant_degrees, border) = schur_degrees(P, A, cones);
+    if let Some(i) = border {
+        let cone = &cones.iter().as_slice()[i];
+        retained += cone.numel();
+        retained_aux += 2 * usize::from(cone.is_sparse_expandable());
     }
-    let mut psd_degrees = vec![0usize; count];
-    let mut last_column = vec![usize::MAX; count];
-    for col in 0..A.n {
-        for p in A.colptr[col]..A.colptr[col + 1] {
-            let owner = row_owner[A.rowval[p]];
-            if owner == usize::MAX {
-                continue;
-            } else if owner < count {
-                if last_column[owner] != col {
-                    psd_degrees[owner] += 1;
-                    last_column[owner] = col;
-                }
-            } else {
-                orthant_degrees[owner - count] += 1;
-            }
-        }
-    }
+    let reduced = A.n.saturating_add(retained);
     let n = A.n as u128;
     let dense_upper = n * (n + 1) / 2;
     let mut schur_upper = n;
@@ -339,7 +398,7 @@ pub(crate) fn prefer_condensed<T: FloatT>(
     for (ci, cone) in cones.iter().enumerate() {
         if let SupportedCone::OpRelEntropyCone(c) = cone {
             if eliminated_ore::<T>(c.n) {
-                let d = psd_degrees[ci] as u128;
+                let d = degrees[ci] as u128;
                 let m = triangular_number(c.n) as u128;
                 // Augmented `ore_pattern` densifies N⁻¹A (3m·d) and its leaf
                 // elimination fills the touching d×d clique in L; condensed
@@ -349,7 +408,7 @@ pub(crate) fn prefer_condensed<T: FloatT>(
             }
         }
     }
-    for degree in psd_degrees.iter().copied().chain(orthant_degrees) {
+    for degree in degrees.iter().copied().chain(orthant_degrees) {
         let d = degree as u128;
         schur_upper = (schur_upper + d * (d + 1) / 2).min(dense_upper);
     }
@@ -363,27 +422,25 @@ pub(crate) fn prefer_condensed<T: FloatT>(
     let r = retained as u128 + retained_aux as u128;
     let reduced_cells = 2 * schur_upper - n + 2 * n * r + r * r;
     if 6 * reduced_cells + factor_cells >= 3 * augmented_cells {
-        return false;
+        return (false, None);
     }
     // Storage allows both: take the cheaper per-iteration flops. This
     // replaces the former `reduced > psd / 4` gate, which sent SDP_qap5 and
     // SDP_qap6 to the augmented form at 2-3x the time.
-    let mut ranges = Vec::new();
-    let mut sides = Vec::new();
-    for (cone, rows) in cones.iter().zip(&cones.rng_cones) {
-        if let SupportedCone::PSDTriangleCone(c) = cone {
-            ranges.push(rows.clone());
-            sides.push(c.n);
-        }
-    }
-    let counts = columns_touching(A, &ranges);
-    let blocks: Vec<(usize, usize)> = sides.into_iter().zip(counts).collect();
+    let blocks: Vec<_> = cones
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, cone)| match cone {
+            SupportedCone::PSDTriangleCone(c) => Some((c.n, degrees[ci])),
+            _ => None,
+        })
+        .collect();
     let fill = schur_upper as f64 / dense_upper.max(1) as f64;
     let (mut condensed, mut augmented, _) = psd_form_costs(&blocks, A.n, reduced - A.n, fill);
     for (ci, cone) in cones.iter().enumerate() {
         if let SupportedCone::OpRelEntropyCone(c) = cone {
             if eliminated_ore::<T>(c.n) {
-                let d = psd_degrees[ci] as f64;
+                let d = degrees[ci] as f64;
                 let m = triangular_number(c.n) as f64;
                 let side = c.n as f64;
                 // Condensed: T-block congruence (2 d n³) + U = L₀ᵀ B (2 m² d) + μ Zᵀ Z (1.5 m d²).
@@ -396,5 +453,5 @@ pub(crate) fn prefer_condensed<T: FloatT>(
     if crate::receipt::profile_requested() {
         eprintln!("KKT_FORM condensed_flops={condensed:.3e} augmented_flops={augmented:.3e}");
     }
-    condensed <= augmented
+    (condensed <= augmented, border)
 }

@@ -278,15 +278,16 @@ pub(crate) struct CondensedKKTSolver<T: FloatT> {
 }
 
 impl<T: FloatT> CondensedKKTSolver<T> {
-    pub(crate) fn prefer_condensed(
+    pub(crate) fn auto_plan(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
-    ) -> bool {
-        prefer_condensed(P, A, cones, settings)
+    ) -> (bool, Option<usize>) {
+        selector::auto_plan(P, A, cones, settings)
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
@@ -294,33 +295,23 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
     ) -> Self {
-        Self::new_with_values(P, A, types, cones, settings, true)
-    }
-
-    /// [`Self::new`] for a problem whose every PSD cone is a sampled block
-    /// and whose other cones are zero or nonnegative cones: products then use
-    /// the sampled factors, so the solver keeps values for non-PSD rows only.
-    pub(crate) fn new_fully_sampled(
-        P: &CscMatrix<T>,
-        A: &CscMatrix<T>,
-        types: &[SupportedConeT<T>],
-        cones: &CompositeCone<T>,
-        settings: &CoreSettings<T>,
-    ) -> Self {
-        Self::new_with_values(P, A, types, cones, settings, false)
+        Self::new_with_values(P, A, types, cones, settings, true, None)
     }
 
     fn mpi_world(&self) -> Option<crate::mpi::World> {
         crate::mpi::World::get()
     }
 
-    fn new_with_values(
+    /// Keep explicit PSD values unless every PSD uses a sampled operator.
+    /// `border` is the retained SOC chosen in the same symbolic pass as the form.
+    pub(crate) fn new_with_values(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
         types: &[SupportedConeT<T>],
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
         keep_values: bool,
+        border: Option<usize>,
     ) -> Self {
         let (n, m) = (A.n, A.m);
         assert!(n > 0, "condensed KKT requires primal variables");
@@ -390,7 +381,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     orthant_starts.push(rows.start);
                     orthant_entries.push(vec![Vec::new(); rows.len()]);
                 }
-                SupportedCone::SecondOrderCone(c) if eliminated_soc(c.dim) => {
+                SupportedCone::SecondOrderCone(c)
+                    if eliminated_soc(c.dim) && Some(ci) != border =>
+                {
                     let soc = soc_starts.len();
                     row_soc[rows.clone()].fill(soc as u32);
                     soc_starts.push(rows.start);
@@ -533,11 +526,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     }
                 }
                 SupportedCone::ZeroCone(_) => Scaling::Zero,
-                SupportedCone::SecondOrderCone(c) if eliminated_soc(c.dim) => Scaling::SocElim {
-                    w: c.w.clone(),
-                    eta: c.η,
-                    rows: soc_taken.next().expect("one entry set per eliminated SOC"),
-                },
+                SupportedCone::SecondOrderCone(c)
+                    if eliminated_soc(c.dim) && Some(ci) != border =>
+                {
+                    Scaling::SocElim {
+                        w: c.w.clone(),
+                        eta: c.η,
+                        rows: soc_taken.next().expect("one entry set per eliminated SOC"),
+                    }
+                }
                 SupportedCone::SecondOrderCone(c) => Scaling::Soc {
                     w: c.w.clone(),
                     eta: c.η,
@@ -593,7 +590,25 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::receipt::memory_mark("kkt cone blocks");
         let nr = retained_rows.len();
         let retained_A = CscMatrix::new(nr, n, colptr, rowval, nzval);
-        let pattern = sparse_schur_pattern(P, &blocks);
+        // Restrict padding to the usual binary64 dense-block admission region.
+        // No extra sparse-expansion coordinates or forced backend.
+        let may_pack = !T::IS_MPFR
+            && settings.direct_solve_method == "auto"
+            && n >= 128
+            && nr <= 256
+            && nr <= n / 4
+            && (n as u128).pow(2) + n as u128 * nr as u128 + (nr as u128).pow(2)
+                <= 256 * 1024 * 1024
+            && blocks.iter().all(|b| {
+                matches!(
+                    &b.scaling,
+                    Scaling::Psd(_)
+                        | Scaling::Psd2Elim { .. }
+                        | Scaling::Orthant { .. }
+                        | Scaling::Zero
+                )
+            });
+        let pattern = sparse_schur_pattern(P, &blocks, may_pack);
         let count = pattern
             .as_ref()
             .map_or_else(|| triangular_number(n), |(_, rows)| rows.len());
@@ -687,7 +702,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             A: if keep_values {
                 A.clone()
             } else {
-                // Structure only (see `new_fully_sampled`): the sampled
+                // Structure only for fully sampled blocks: the sampled
                 // operator supplies PSD rows, so only other rows keep values.
                 CscMatrix::new(A.m, A.n, compact_colptr, compact_rowval, compact_nzval)
             },
@@ -1778,9 +1793,7 @@ use ore::{eliminated_ore, OreElimBlock};
 mod selector;
 pub(super) use selector::effective_memory_bytes;
 use selector::{assembly_buffer_bytes, sparse_schur_pattern};
-pub(crate) use selector::{
-    parallel_assembly_allowed, parallel_assembly_budget_bytes, prefer_condensed,
-};
+pub(crate) use selector::{parallel_assembly_allowed, parallel_assembly_budget_bytes};
 
 #[path = "scaling.rs"]
 mod scaling;

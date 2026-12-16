@@ -54,14 +54,22 @@ where
         cones: &CompositeCone<T>,
         settings: &DefaultSettings<T>,
     ) -> bool {
+        Self::form(data, cones, settings).0
+    }
+
+    fn form(
+        data: &DefaultProblemData<T>,
+        cones: &CompositeCone<T>,
+        settings: &DefaultSettings<T>,
+    ) -> (bool, Option<usize>) {
         // A matrix-free ORE cone has no dense Hs for the augmented form.
         if cones.has_free_ore() {
-            return true;
+            return (true, None);
         }
         match settings.kkt_form.as_str() {
-            "condensed" => data.n > 0,
-            "augmented" => false,
-            _ => CondensedKKTSolver::prefer_condensed(&data.P, &data.A, cones, settings),
+            "condensed" => (data.n > 0, None),
+            "augmented" => (false, None),
+            _ => CondensedKKTSolver::auto_plan(&data.P, &data.A, cones, settings),
         }
     }
     /// Create a new KKT system solver
@@ -73,7 +81,7 @@ where
         let (m, n) = (data.m, data.n);
 
         // Both formulations share the embedding and recovery.
-        let use_condensed = Self::uses_condensed(data, cones, settings);
+        let (use_condensed, border) = Self::form(data, cones, settings);
         let augmented = || -> BoxedKKTSolver<T> {
             let mut solver = DirectLDLKKTSolver::<T>::new(&data.P, &data.A, cones, m, n, settings);
             solver.set_world(crate::mpi::World::get());
@@ -84,12 +92,15 @@ where
                 .sampled
                 .as_ref()
                 .is_some_and(|op| op.covers_all_psd(&data.cones));
-            let build = if fully_sampled {
-                CondensedKKTSolver::<T>::new_fully_sampled
-            } else {
-                CondensedKKTSolver::<T>::new
-            };
-            Box::new(build(&data.P, &data.A, &data.cones, cones, settings))
+            Box::new(CondensedKKTSolver::new_with_values(
+                &data.P,
+                &data.A,
+                &data.cones,
+                cones,
+                settings,
+                !fully_sampled,
+                border,
+            ))
         } else {
             augmented()
         };
