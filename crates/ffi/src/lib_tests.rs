@@ -792,3 +792,63 @@ fn ffi_wire_scalars_prepare_file_and_warm_start() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn ffi_qr_factor_wire_serial_and_threaded_roundtrip() {
+    use sdpx_arithmetic::{MpFloat, Scalar};
+    type F = MpFloat<4>;
+    let (m, n) = (75usize, 68usize);
+    let size = F::wire_size().unwrap();
+    let zero: F = "0".parse().unwrap();
+    let one: F = "1".parse().unwrap();
+    let tol_orth = one.scale_pow2(-230);
+    let tol_rec = one.scale_pow2(-225);
+    let mut orig = Vec::with_capacity(m * n);
+    let mut orig_wire = vec![0u8; m * n * size];
+    for j in 0..n {
+        for i in 0..m {
+            let base = ((i * 17 + j * 31 + 5) % 97) as i64 - 45;
+            let v: F = (base + if i == j { 120 } else { 0 }).to_string().parse().unwrap();
+            assert!(v.write_wire(&mut orig_wire[(j * m + i) * size..(j * m + i + 1) * size]));
+            orig.push(v);
+        }
+    }
+    for threads in [1u32, 4u32] {
+        let mut q_wire = orig_wire.clone();
+        let mut r_wire = vec![0u8; n * n * size];
+        let rc = unsafe {
+            sdpx_qr_factor_wire(
+                256,
+                threads,
+                m as u64,
+                n as u64,
+                q_wire.as_mut_ptr(),
+                r_wire.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let q: Vec<F> = q_wire
+            .chunks_exact(size)
+            .map(|c| F::read_wire(c).unwrap())
+            .collect();
+        let r: Vec<F> = r_wire
+            .chunks_exact(size)
+            .map(|c| F::read_wire(c).unwrap())
+            .collect();
+        for j in 0..n {
+            assert!(r[j + j * n] > zero);
+            let d = F::dot_slices(&q[j * m..(j + 1) * m], &q[j * m..(j + 1) * m]) - one;
+            assert!(d.abs() < tol_orth);
+        }
+        for j in 0..n {
+            for i in 0..m {
+                let mut acc = zero;
+                for k in 0..=j {
+                    acc = acc + q[i + k * m] * r[k + j * n];
+                }
+                let err = (acc - orig[i + j * m]).abs();
+                assert!(err < tol_rec);
+            }
+        }
+    }
+}

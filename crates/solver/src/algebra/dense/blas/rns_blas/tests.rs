@@ -1493,6 +1493,36 @@ fn blocked_householder_qr_ill_conditioned_mpfr() {
     }
     check::<4>(180, 95, 1e-65);
     check::<8>(150, 80, 1e-140);
+    // Edge case: square m == n across multiple panels.
+    check::<4>(128, 128, 1e-65);
+    check::<4>(70, 70, 1e-65);
+}
+
+#[test]
+#[ignore]
+fn bench_blocked_householder_qr() {
+    fn run<const N: usize>(label: &str, m: usize, n: usize, reps: usize) {
+        let mut rng = Lcg(0x243f_6a88_85a3_08d3 ^ (N as u64));
+        let orig = random::<N>(&mut rng, m * n, 12);
+        let mut a = orig.clone();
+        let mut r = vec![F::<N>::zero(); n * n];
+        // Warmup
+        assert!(blocked_householder_qr(m, n, &mut a, &mut r, None));
+        let mut times = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            a.copy_from_slice(&orig);
+            let t0 = std::time::Instant::now();
+            assert!(blocked_householder_qr(m, n, &mut a, &mut r, None));
+            std::hint::black_box(&a);
+            std::hint::black_box(&r);
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        eprintln!("qr {label} ({m}x{n}): median {:.2} ms (runs={times:.2?})", times[reps / 2]);
+    }
+    run::<4>("Bits256", 1200, 192, 3);
+    run::<4>("Bits256-sq", 256, 256, 3);
+    run::<8>("Bits512", 800, 160, 3);
 }
 
 #[test]

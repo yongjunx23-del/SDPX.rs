@@ -71,7 +71,7 @@ fn gemm_or_fallback<const N: usize>(
 /// matrix (`m >= n`) in fixed-width arbitrary precision `MpFloat<N>`.
 ///
 /// On success (`true`):
-/// - `a` (`m * n`, column-major) is overwritten with orthonormal `Q` (`Qᵀ Q = I_n`).
+/// - `a` (`m * n`, column-major) is overwritten in-place with orthonormal `Q` (`Qᵀ Q = I_n`).
 /// - `r_out` (`n * n`, column-major) contains upper-triangular `R` with `R_{ii} > 0`.
 ///
 /// Returns `false` if `m < n` or a numerically zero / non-finite pivot is encountered.
@@ -91,6 +91,8 @@ pub fn blocked_householder_qr<const N: usize>(
 
     let n_panels = n.div_ceil(NB);
     let mut t_panels: Vec<(usize, usize, Vec<F<N>>)> = Vec::with_capacity(n_panels);
+    let mut v_mat: Vec<F<N>> = vec![F::zero(); m * NB.min(n)];
+    let mut z = [F::<N>::zero(); NB];
     let mut w1: Vec<F<N>> = Vec::new();
     let mut w2: Vec<F<N>> = Vec::new();
     let mut delta: Vec<F<N>> = Vec::new();
@@ -102,8 +104,8 @@ pub fn blocked_householder_qr<const N: usize>(
         let rem_rows = m - j0;
         let rem_cols = n - (j0 + b);
 
-        // Build compact-WY `(V, T)` on panel columns `j0..j0+b`.
-        let mut v_mat = vec![F::<N>::zero(); rem_rows * b];
+        // Build compact-WY `(V, T)` on panel columns `j0..j0+b` reusing `v_mat`.
+        let v_panel = &mut v_mat[..rem_rows * b];
         let mut t_mat = vec![F::<N>::zero(); b * b];
 
         for k in 0..b {
@@ -122,9 +124,10 @@ pub fn blocked_householder_qr<const N: usize>(
             let inv_v0 = v0.recip();
             let tau = -v0 / alpha;
 
-            // Populate unit Householder vector `v_k` in `v_mat[k..rem_rows, k]`
+            // Populate unit Householder vector `v_k` in `v_panel[k..rem_rows, k]`
             // and store reflector tail in `a[row0+1..m, col]` with `R_{col,col} = alpha`.
-            let v_col = &mut v_mat[k * rem_rows..(k + 1) * rem_rows];
+            let v_col = &mut v_panel[k * rem_rows..(k + 1) * rem_rows];
+            v_col[..k].fill(F::<N>::zero());
             v_col[k] = F::<N>::one();
             for i in 1..len {
                 v_col[k + i] = col_slice[i] * inv_v0;
@@ -133,7 +136,7 @@ pub fn blocked_householder_qr<const N: usize>(
             a[col * m + row0 + 1..(col + 1) * m].copy_from_slice(&v_col[k + 1..rem_rows]);
 
             // Apply `H_k = I - tau * v_k v_kᵀ` to remaining columns within this panel.
-            let v_tail = &v_mat[k * rem_rows + k..(k + 1) * rem_rows];
+            let v_tail = &v_panel[k * rem_rows + k..(k + 1) * rem_rows];
             if k + 1 < b {
                 let panel_rest = &mut a[(col + 1) * m..(j0 + b) * m];
                 let apply_col = |c_slice: &mut [F<N>]| {
@@ -154,9 +157,8 @@ pub fn blocked_householder_qr<const N: usize>(
 
             // Update compact `T`: `T[0..k, k] = -tau * T[0..k, 0..k] * (V[:, 0..k]ᵀ v_k)`, `T[k, k] = tau`.
             if k > 0 {
-                let mut z = vec![F::<N>::zero(); k];
                 for r in 0..k {
-                    let vr = &v_mat[r * rem_rows + k..(r + 1) * rem_rows];
+                    let vr = &v_panel[r * rem_rows + k..(r + 1) * rem_rows];
                     z[r] = F::<N>::dot_slices(vr, v_tail);
                 }
                 let neg_tau = -tau;
@@ -181,23 +183,19 @@ pub fn blocked_householder_qr<const N: usize>(
                 b,
                 rem_cols,
                 rem_rows,
-                &v_mat,
+                v_panel,
                 rem_rows,
                 &a[trail_off..],
                 m,
                 pool,
                 &mut w1,
             );
-            // `w2 = Tᵀ * w1` (T is upper triangular -> Tᵀ is lower triangular).
+            // `w2 = Tᵀ * w1` (column `i` of upper-triangular `T` is contiguous `0..=i`).
             w2.resize(b * rem_cols, F::zero());
             let apply_tt = |(c, w2_col): (usize, &mut [F<N>])| {
                 let w1_col = &w1[c * b..(c + 1) * b];
-                for i in 0..b {
-                    let mut acc = F::<N>::zero();
-                    for r in 0..=i {
-                        acc = acc + t_mat[r + i * b] * w1_col[r];
-                    }
-                    w2_col[i] = acc;
+                for (i, dst) in w2_col.iter_mut().enumerate() {
+                    *dst = F::<N>::dot_slices(&t_mat[i * b..i * b + i + 1], &w1_col[..i + 1]);
                 }
             };
             match pool {
@@ -214,7 +212,7 @@ pub fn blocked_householder_qr<const N: usize>(
                 rem_rows,
                 rem_cols,
                 b,
-                &v_mat,
+                v_panel,
                 rem_rows,
                 &w2,
                 b,
@@ -241,26 +239,26 @@ pub fn blocked_householder_qr<const N: usize>(
         j0 += b;
     }
 
-    // Extract upper-triangular `R` before overwriting `a` with `Q`.
+    // Extract upper-triangular `R` before forming `Q` in place inside `a`.
     r_out.fill(F::zero());
     for j in 0..n {
         let a_col = &a[j * m..j * m + j + 1];
         r_out[j * n..j * n + j + 1].copy_from_slice(a_col);
     }
 
-    // ---- Backward pass (`DORGQR`): form explicit thin `Q = H_0 ... H_{n-1} [I_n; 0]` ----
-    let mut q = vec![F::<N>::zero(); m * n];
-    for i in 0..n {
-        q[i + i * m] = F::<N>::one();
-    }
-
+    // ---- In-place backward pass (`DORGQR`): overwrite `a` with thin `Q` ----
+    // Inductive invariant before step `(j0, b)`: columns `j0+b..n` of `a` hold
+    // `(H_{j0+b} ... H_{n-1})(:, j0+b..n)` with rows `0..j0+b` identically zero,
+    // while columns `0..j0+b` still hold their stored Householder reflector tails.
     for (j0, b, t_mat) in t_panels.into_iter().rev() {
         let rem_rows = m - j0;
         let q_cols = n - j0;
-        let mut v_mat = vec![F::<N>::zero(); rem_rows * b];
+        let rem_cols = q_cols - b;
+        let v_panel = &mut v_mat[..rem_rows * b];
         for k in 0..b {
             let col = j0 + k;
-            let v_col = &mut v_mat[k * rem_rows..(k + 1) * rem_rows];
+            let v_col = &mut v_panel[k * rem_rows..(k + 1) * rem_rows];
+            v_col[..k].fill(F::<N>::zero());
             v_col[k] = F::<N>::one();
             let tail_len = rem_rows - k - 1;
             if tail_len > 0 {
@@ -269,39 +267,62 @@ pub fn blocked_householder_qr<const N: usize>(
             }
         }
 
-        // Apply `I - V T Vᵀ` to `Q[j0..m, j0..n]` via `RNS-BLAS`.
-        let q_off = j0 * m + j0;
-        w1.resize(b * q_cols, F::zero());
-        gemm_or_fallback(
-            b'T',
-            b'N',
-            b,
-            q_cols,
-            rem_rows,
-            &v_mat,
-            rem_rows,
-            &q[q_off..],
-            m,
-            pool,
-            &mut w1,
-        );
-        // `w2 = T * w1` (T is upper triangular).
+        // Form `w2` (`b × q_cols`) = `T * Vᵀ * Q[j0..m, j0..n]`:
+        // - Panel columns `0..b` act on `[I_b; 0]`, so `Vᵀ [I_b; 0] = V_1ᵀ` (unit upper
+        //   triangular `b × b`) and `w2[:, 0..b] = T * V_1ᵀ` directly in O(b³/6).
+        // - Trailing columns `b..q_cols` are zero on rows `j0..j0+b`, so
+        //   `Vᵀ Q_trail = V_2ᵀ Q[j0+b..m, j0+b..n]` over `trail_rows = rem_rows - b`.
         w2.resize(b * q_cols, F::zero());
-        let apply_t = |(c, w2_col): (usize, &mut [F<N>])| {
-            let w1_col = &w1[c * b..(c + 1) * b];
-            for i in 0..b {
-                let mut acc = F::<N>::zero();
-                for r in i..b {
-                    acc = acc + t_mat[i + r * b] * w1_col[r];
+        for c in 0..b {
+            let w2_col = &mut w2[c * b..(c + 1) * b];
+            for i in 0..=c {
+                let mut acc = t_mat[i + c * b];
+                for r in i..c {
+                    acc = acc + t_mat[i + r * b] * v_panel[c + r * rem_rows];
                 }
                 w2_col[i] = acc;
             }
-        };
-        match pool {
-            Some(p) if p.current_num_threads() > 1 && q_cols >= 8 => {
-                p.install(|| w2[..b * q_cols].par_chunks_mut(b).enumerate().for_each(apply_t));
+            w2_col[c + 1..b].fill(F::<N>::zero());
+        }
+
+        if rem_cols > 0 {
+            let trail_rows = rem_rows - b;
+            if trail_rows > 0 {
+                w1.resize(b * rem_cols, F::zero());
+                let q2_off = (j0 + b) * m + (j0 + b);
+                gemm_or_fallback(
+                    b'T',
+                    b'N',
+                    b,
+                    rem_cols,
+                    trail_rows,
+                    &v_panel[b..],
+                    rem_rows,
+                    &a[q2_off..n * m],
+                    m,
+                    pool,
+                    &mut w1,
+                );
+                let apply_t = |(c, w2_col): (usize, &mut [F<N>])| {
+                    let w1_col = &w1[c * b..(c + 1) * b];
+                    for i in 0..b {
+                        let mut acc = F::<N>::zero();
+                        for r in i..b {
+                            acc = acc + t_mat[i + r * b] * w1_col[r];
+                        }
+                        w2_col[i] = acc;
+                    }
+                };
+                let w2_trail = &mut w2[b * b..b * q_cols];
+                match pool {
+                    Some(p) if p.current_num_threads() > 1 && rem_cols >= 8 => {
+                        p.install(|| w2_trail.par_chunks_mut(b).enumerate().for_each(apply_t));
+                    }
+                    _ => w2_trail.chunks_mut(b).enumerate().for_each(apply_t),
+                }
+            } else {
+                w2[b * b..b * q_cols].fill(F::<N>::zero());
             }
-            _ => w2[..b * q_cols].chunks_mut(b).enumerate().for_each(apply_t),
         }
 
         delta.resize(rem_rows * q_cols, F::zero());
@@ -311,7 +332,7 @@ pub fn blocked_householder_qr<const N: usize>(
             rem_rows,
             q_cols,
             b,
-            &v_mat,
+            v_panel,
             rem_rows,
             &w2,
             b,
@@ -319,46 +340,71 @@ pub fn blocked_householder_qr<const N: usize>(
             &mut delta,
         );
 
-        let q_slice = &mut q[j0 * m..n * m];
-        let sub_col = |(c, q_col): (usize, &mut [F<N>])| {
+        let q_slice = &mut a[j0 * m..n * m];
+        let update_col = |(c, q_col): (usize, &mut [F<N>])| {
             let d_col = &delta[c * rem_rows..(c + 1) * rem_rows];
-            for (dst, &dv) in q_col[j0..m].iter_mut().zip(d_col) {
-                *dst = *dst - dv;
+            if c < b {
+                q_col[..j0].fill(F::<N>::zero());
+                for (i, (dst, &dv)) in q_col[j0..m].iter_mut().zip(d_col).enumerate() {
+                    *dst = if i == c { F::<N>::one() - dv } else { -dv };
+                }
+            } else {
+                for (dst, &dv) in q_col[j0..j0 + b].iter_mut().zip(&d_col[..b]) {
+                    *dst = -dv;
+                }
+                for (dst, &dv) in q_col[j0 + b..m].iter_mut().zip(&d_col[b..rem_rows]) {
+                    *dst = *dst - dv;
+                }
             }
         };
         match pool {
             Some(p) if p.current_num_threads() > 1 && q_cols >= 8 => {
-                p.install(|| q_slice.par_chunks_mut(m).enumerate().for_each(sub_col));
+                p.install(|| q_slice.par_chunks_mut(m).enumerate().for_each(update_col));
             }
-            _ => q_slice.chunks_mut(m).enumerate().for_each(sub_col),
+            _ => q_slice.chunks_mut(m).enumerate().for_each(update_col),
         }
     }
 
-    // Normalize diagonal signs so `R_{ii} > 0` (matching standard QR convention).
+    // Normalize diagonal signs in place so `R_{ii} > 0` (standard QR convention).
     let neg_sign: Vec<bool> = (0..n).map(|i| r_out[i + i * n] < F::<N>::zero()).collect();
-    for i in 0..n {
-        if neg_sign[i] {
-            for j in i..n {
-                r_out[i + j * n] = -r_out[i + j * n];
+    if neg_sign.iter().any(|&neg| neg) {
+        for i in 0..n {
+            if neg_sign[i] {
+                for j in i..n {
+                    r_out[i + j * n] = -r_out[i + j * n];
+                }
             }
         }
-    }
-    let flip_q = |(j, q_col): (usize, &mut [F<N>])| {
-        if neg_sign[j] {
-            for v in q_col.iter_mut() {
-                *v = -*v;
+        let flip_q = |(j, q_col): (usize, &mut [F<N>])| {
+            if neg_sign[j] {
+                for v in q_col.iter_mut() {
+                    *v = -*v;
+                }
             }
+        };
+        match pool {
+            Some(p) if p.current_num_threads() > 1 && n >= 8 => {
+                p.install(|| a.par_chunks_mut(m).enumerate().for_each(flip_q));
+            }
+            _ => a.chunks_mut(m).enumerate().for_each(flip_q),
         }
-    };
-    match pool {
-        Some(p) if p.current_num_threads() > 1 && n >= 8 => {
-            p.install(|| q.par_chunks_mut(m).enumerate().for_each(flip_q));
-        }
-        _ => q.chunks_mut(m).enumerate().for_each(flip_q),
     }
 
-    a.copy_from_slice(&q);
     true
+}
+
+fn build_qr_pool(max_threads: usize) -> Option<rayon::ThreadPool> {
+    let threads = if max_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    } else {
+        max_threads
+    };
+    if threads <= 1 {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
 }
 
 /// Convenience wrapper for [`blocked_householder_qr`] that builds a temporary
@@ -370,18 +416,104 @@ pub fn blocked_householder_qr_threaded<const N: usize>(
     r_out: &mut [F<N>],
     max_threads: usize,
 ) -> bool {
-    let threads = if max_threads == 0 {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-    } else {
-        max_threads
+    let pool = build_qr_pool(max_threads);
+    blocked_householder_qr(m, n, a, r_out, pool.as_ref())
+}
+
+/// Binary-wire wrapper for [`blocked_householder_qr`] that shares a single
+/// Rayon pool across parallel column wire-decoding, QR factorization, and
+/// parallel column wire-encoding.
+pub fn blocked_householder_qr_wire_threaded<const N: usize>(
+    m: usize,
+    n: usize,
+    a_bytes: &mut [u8],
+    r_bytes: &mut [u8],
+    max_threads: usize,
+) -> Result<(), &'static str> {
+    use sdpx_arithmetic::Scalar;
+    if m < n {
+        return Err("QR requires m >= n");
+    }
+    let size = F::<N>::wire_size().ok_or("scalar has no binary wire encoding")?;
+    let mn = m.checked_mul(n).ok_or("QR dimensions overflow")?;
+    let nn = n.checked_mul(n).ok_or("QR R dimensions overflow")?;
+    if a_bytes.len() != mn.checked_mul(size).ok_or("QR A wire byte length overflow")? {
+        return Err("QR A wire buffer length mismatch");
+    }
+    if r_bytes.len() != nn.checked_mul(size).ok_or("QR R wire byte length overflow")? {
+        return Err("QR R wire buffer length mismatch");
+    }
+    if n == 0 {
+        return Ok(());
+    }
+
+    let pool = build_qr_pool(max_threads);
+    let mut a = vec![F::<N>::zero(); mn];
+    let col_bytes = m * size;
+    let decode_col = |(src_col, dst_col): (&[u8], &mut [F<N>])| -> Result<(), &'static str> {
+        for (chunk, dst) in src_col.chunks_exact(size).zip(dst_col.iter_mut()) {
+            *dst = F::<N>::read_wire(chunk).ok_or("corrupt QR wire scalar")?;
+        }
+        Ok(())
     };
-    if threads <= 1 {
-        return blocked_householder_qr(m, n, a, r_out, None);
+    match pool.as_ref() {
+        Some(p) if n >= 4 => p.install(|| {
+            a_bytes
+                .par_chunks_exact(col_bytes)
+                .zip(a.par_chunks_exact_mut(m))
+                .try_for_each(decode_col)
+        })?,
+        _ => a_bytes
+            .chunks_exact(col_bytes)
+            .zip(a.chunks_exact_mut(m))
+            .try_for_each(decode_col)?,
     }
-    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-        Ok(pool) => blocked_householder_qr(m, n, a, r_out, Some(&pool)),
-        Err(_) => blocked_householder_qr(m, n, a, r_out, None),
+
+    let mut r = vec![F::<N>::zero(); nn];
+    if !blocked_householder_qr(m, n, &mut a, &mut r, pool.as_ref()) {
+        return Err("QR factorization failed (rank-deficient or non-finite input)");
     }
+
+    let encode_q_col = |(dst_col, src_col): (&mut [u8], &[F<N>])| -> Result<(), &'static str> {
+        for (dst, &val) in dst_col.chunks_exact_mut(size).zip(src_col.iter()) {
+            if !val.write_wire(dst) {
+                return Err("failed to encode QR Q wire scalar");
+            }
+        }
+        Ok(())
+    };
+    let r_col_bytes = n * size;
+    let encode_r_col = |(dst_col, src_col): (&mut [u8], &[F<N>])| -> Result<(), &'static str> {
+        for (dst, &val) in dst_col.chunks_exact_mut(size).zip(src_col.iter()) {
+            if !val.write_wire(dst) {
+                return Err("failed to encode QR R wire scalar");
+            }
+        }
+        Ok(())
+    };
+    match pool.as_ref() {
+        Some(p) if n >= 4 => {
+            p.install(|| {
+                a_bytes
+                    .par_chunks_exact_mut(col_bytes)
+                    .zip(a.par_chunks_exact(m))
+                    .try_for_each(encode_q_col)?;
+                r_bytes
+                    .par_chunks_exact_mut(r_col_bytes)
+                    .zip(r.par_chunks_exact(n))
+                    .try_for_each(encode_r_col)
+            })?;
+        }
+        _ => {
+            a_bytes
+                .chunks_exact_mut(col_bytes)
+                .zip(a.chunks_exact(m))
+                .try_for_each(encode_q_col)?;
+            r_bytes
+                .chunks_exact_mut(r_col_bytes)
+                .zip(r.chunks_exact(n))
+                .try_for_each(encode_r_col)?;
+        }
+    }
+    Ok(())
 }
