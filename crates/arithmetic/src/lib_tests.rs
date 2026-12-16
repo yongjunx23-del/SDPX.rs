@@ -1079,6 +1079,13 @@ fn check_exact_div<const N: usize>(spread: u64) {
     };
     let one = MpFloat::<N>::one();
     for v in &vals {
+        let sq = v.sqr();
+        let want_sq = v.binary(*v, mpfr::mul);
+        assert_eq!(
+            (sq.kind, sq.exponent, sq.limbs),
+            (want_sq.kind, want_sq.exponent, want_sq.limbs),
+            "square N={N} spread={spread}"
+        );
         let got = v.recip();
         let want = mdiv(&one, v);
         assert_eq!(
@@ -1087,6 +1094,37 @@ fn check_exact_div<const N: usize>(spread: u64) {
             "recip N={N} spread={spread}"
         );
     }
+    // Equal leading limbs force the saturating quotient digit. Exercise
+    // carries and borrows across the entire low part for both signs.
+    if N >= 3 {
+        for hi in [1u64 << 63, u64::MAX] {
+            for lo in [1, u64::MAX] {
+                let mut a = one;
+                a.limbs[N - 1] = hi;
+                a.limbs[N - 2] = lo;
+                let mut b = a;
+                b.limbs[..N - 2].fill(u64::MAX);
+                check(&a, &b);
+                check(&b, &a);
+                check(&(-a), &b);
+                check(&a, &(-b));
+            }
+        }
+    }
+    for v in [
+        MpFloat::<N>::zero(),
+        -MpFloat::<N>::zero(),
+        MpFloat::<N>::infinity(),
+        -MpFloat::<N>::infinity(),
+    ] {
+        let got = v.sqr();
+        let want = v.binary(v, mpfr::mul);
+        assert_eq!(
+            (got.kind, got.exponent, got.limbs),
+            (want.kind, want.exponent, want.limbs)
+        );
+    }
+    assert!(MpFloat::<N>::nan().sqr().is_nan());
     for w in vals.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         check(a, b);
@@ -1115,8 +1153,11 @@ fn exact_div_matches_mpfr_bitwise() {
         check_exact_div::<2>(spread);
         check_exact_div::<3>(spread);
         check_exact_div::<4>(spread);
+        // The shorter generic ADX loop and its longest odd width.
+        check_exact_div::<5>(spread);
         check_exact_div::<8>(spread);
         check_exact_div::<12>(spread);
+        check_exact_div::<15>(spread);
         check_exact_div::<16>(spread);
     }
 }

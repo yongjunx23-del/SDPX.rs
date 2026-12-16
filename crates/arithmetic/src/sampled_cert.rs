@@ -71,10 +71,11 @@ fn scaled_cholesky_with_inv_frob_sq<T: Scalar>(
 
     let mut l = vec![T::zero(); n * n];
     if symmetrize {
-        let half_inv_scale = (T::one() / T::from_usize(2).unwrap()) * inv_scale;
+        // Preserve the original rounding order even at extreme scales.
+        let half = T::one() / T::from_usize(2).unwrap();
         for i in 0..n {
             for j in 0..=i {
-                l[i * n + j] = (a[i * n + j] + a[j * n + i]) * half_inv_scale;
+                l[i * n + j] = (a[i * n + j] + a[j * n + i]) * half * inv_scale;
             }
         }
     } else {
