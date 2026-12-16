@@ -47,6 +47,24 @@ pub(super) struct Leaf<T> {
     pub(super) product: Vec<T>,
 }
 
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn border_sums<T: FloatT, const C: usize>(
+    sums: &mut [T],
+    y: &[T],
+    coupled: &[usize],
+    xt: &[T],
+) {
+    sums.fill(T::zero());
+    for (&j, col) in coupled.iter().zip(y.chunks_exact(sums.len() / C)) {
+        let rhs = &xt[j * C..(j + 1) * C];
+        for (&a, row) in col.iter().zip(sums.chunks_exact_mut(C)) {
+            for c in 0..C {
+                row[c] = a.mul_add(rhs[c], row[c]);
+            }
+        }
+    }
+}
+
 impl<T: FloatT> Leaf<T> {
     pub(super) fn new(ids: Vec<usize>) -> Self {
         let g = ids.len();
@@ -362,38 +380,62 @@ impl<T: FloatT> Leaf<T> {
             }
         }
     }
-    pub(super) fn second_many(&mut self, xt: &[T], cols: usize, chunks: usize, split: bool) {
+    // After the trunk solve the forward values are dead. Reuse them for
+    // contiguous row-interleaved sums, in exactly the original FMA order.
+    fn subtract_border(&mut self, xt: &[T], cols: usize, batched: bool) {
         let g = self.ids.len();
         let start = self.coupling_start;
         let width = g - start;
-        let values = &self.y;
-        let (coupled, dinv) = (&self.coupled, &self.factor.dinv);
+        let (w, sums) = if batched {
+            (&mut self.batch_w, &mut self.batch_v)
+        } else {
+            (&mut self.w, &mut self.v)
+        };
+        let (y, coupled, dinv) = (&self.y, &self.coupled, &self.factor.dinv);
+        let parallel = rayon::current_thread_index().is_some()
+            && g * coupled.len() * cols >= f64_scaled::<T>(1 << 14, 16);
+        let lanes = !T::IS_MPFR && !parallel && width >= 8 && cols <= 2;
+        #[cfg(target_arch = "x86_64")]
+        let lanes = lanes && crate::algebra::has_avx2_fma();
+        if lanes {
+            // SAFETY: CPU support checked above. Each lane retains the
+            // source order of dot_fma, with no intermediate reductions.
+            unsafe {
+                if cols == 1 {
+                    border_sums::<T, 1>(sums, y, coupled, xt);
+                } else {
+                    border_sums::<T, 2>(sums, y, coupled, xt);
+                }
+            }
+        }
         let update = |(i, row): (usize, &mut [T])| {
             for (c, v) in row.iter_mut().enumerate() {
                 let s = if i < start {
                     T::zero()
+                } else if lanes {
+                    sums[(i - start) * cols + c]
                 } else {
                     T::dot_fma(
                         coupled
                             .iter()
                             .enumerate()
-                            .map(|(p, &j)| (&values[i - start + p * width], &xt[j * cols + c])),
+                            .map(|(p, &j)| (&y[i - start + p * width], &xt[j * cols + c])),
                     )
                 };
                 *v = (*v - s) * dinv[i];
             }
         };
-        if rayon::current_thread_index().is_some()
-            && g * coupled.len() * cols >= f64_scaled::<T>(1 << 14, 16)
-        {
-            self.batch_w
-                .par_chunks_mut(cols)
+        if parallel {
+            w.par_chunks_mut(cols)
                 .enumerate()
                 .with_min_len(8)
                 .for_each(update);
         } else {
-            self.batch_w.chunks_mut(cols).enumerate().for_each(update);
+            w.chunks_mut(cols).enumerate().for_each(update);
         }
+    }
+    pub(super) fn second_many(&mut self, xt: &[T], cols: usize, chunks: usize, split: bool) {
+        self.subtract_border(xt, cols, true);
         if chunks > 1 {
             self.factor
                 .chunked(&mut self.batch_w, cols, chunks, DenseLeaf::backward_many);
@@ -432,36 +474,7 @@ impl<T: FloatT> Leaf<T> {
     }
 
     pub(super) fn second_solve(&mut self, xt: &[T], split: bool) {
-        let g = self.ids.len();
-        let start = self.coupling_start;
-        let width = g - start;
-        let values = &self.y;
-        let (coupled, dinv) = (&self.coupled, &self.factor.dinv);
-        let update = |(i, v): (usize, &mut T)| {
-            let s = if i < start {
-                T::zero()
-            } else {
-                T::dot_fma(
-                    coupled
-                        .iter()
-                        .enumerate()
-                        .map(|(p, &j)| (&values[i - start + p * width], &xt[j])),
-                )
-            };
-            *v = (*v - s) * dinv[i];
-        };
-        // Only on a pool worker: a serial caller must not reach the global pool.
-        if rayon::current_thread_index().is_some()
-            && g * coupled.len() >= f64_scaled::<T>(1 << 14, 16)
-        {
-            self.w
-                .par_iter_mut()
-                .enumerate()
-                .with_min_len(8)
-                .for_each(update);
-        } else {
-            self.w.iter_mut().enumerate().for_each(update);
-        }
+        self.subtract_border(xt, 1, false);
         if split && self.factor.n >= f64_scaled::<T>(LEAF_SPLIT_MIN, 16) {
             self.factor.backward_blocked(&mut self.w, 1);
         } else {
