@@ -126,6 +126,7 @@ impl<T: FloatT> MixedF64Precond<T> {
         val: T,
         i: usize,
         j: usize,
+        sums: &mut [f64],
     ) -> Option<f64> {
         let (vm, ve) = val.frexp_f64()?;
         if vm == 0.0 {
@@ -139,6 +140,8 @@ impl<T: FloatT> MixedF64Precond<T> {
         if !f.is_finite() || f.abs() > MAX_EQ_OFFDIAG {
             return None;
         }
+        sums[i] += f.abs();
+        sums[j] += f.abs();
         Some(f)
     }
 
@@ -222,147 +225,126 @@ impl<T: FloatT> MixedF64Precond<T> {
         self.n_neg = n_neg;
 
         let tri = dim * (dim + 1) / 2;
-        if dim <= MAX_DENSE_DIM && kkt.nzval.len() * 4 >= tri && n_pos > 0 {
-            if self.try_factor_dense(kkt, dsigns) {
-                self.backend = Backend::DenseBlock;
-                return true;
-            }
+        let dense = dim <= MAX_DENSE_DIM && kkt.nzval.len() * 4 >= tri && n_pos > 0;
+        if !dense && dim < MIN_MIXED_DIM {
             return false;
         }
 
-        if dim < MIN_MIXED_DIM {
+        // The diagonal of D K D is ±1. Accumulate absolute column sums
+        // during conversion, before the factor overwrites the triangle.
+        let mut sums = vec![1.0; dim];
+        if dense {
+            if !self.try_factor_dense(kkt, dsigns, &mut sums) {
+                return false;
+            }
+            self.backend = Backend::DenseBlock;
+        } else {
+            if !self.try_factor_sparse(kkt, dsigns, &mut sums) {
+                return false;
+            }
+            self.backend = Backend::SparseQdldl;
+        }
+        let norm = sums.iter().copied().fold(0.0, f64::max);
+        if !self.well_conditioned(norm, &mut sums) {
+            self.backend = Backend::None;
             return false;
         }
-        if self.try_factor_sparse(kkt, dsigns) {
-            self.backend = Backend::SparseQdldl;
-            return true;
-        }
-        false
+        true
     }
 
-    fn try_factor_dense(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8]) -> bool {
-        let (dim, n_pos, n_neg) = (self.dim, self.n_pos, self.n_neg);
-        let is_identity = dsigns[..n_pos].iter().all(|&s| s == 1);
-        self.is_identity_perm = is_identity;
-
-        self.h.resize(n_pos * n_pos, 0.0);
-        self.h.fill(0.0);
-
-        if is_identity {
-            for j in 0..n_pos {
-                let col = &mut self.h[j * n_pos..(j + 1) * n_pos];
-                for p in kkt.colptr[j]..kkt.colptr[j + 1] {
-                    let i = kkt.rowval[p];
-                    if i > j {
-                        continue;
-                    }
-                    col[i] = if i == j {
-                        1.0
-                    } else {
-                        let Some(f) =
-                            Self::equilibrate_entry(&self.diag_m, &self.diag_e, kkt.nzval[p], i, j)
-                        else {
+    /// Estimate κ₁(D K D) with the already computed factor. A small final
+    /// pivot is sufficient for rejection but not necessary: a near-null
+    /// direction can be spread across *all* columns. This estimate is
+    /// only a cost/conditioning screen, never a residual certificate.
+    fn well_conditioned(&mut self, norm: f64, x: &mut [f64]) -> bool {
+        let n = self.dim;
+        crate::algebra::scratch::with_scratch(|(v, sign): &mut (Vec<f64>, Vec<i32>)| {
+            v.resize(n, 0.0);
+            sign.resize(n, 0);
+            let (mut est, mut kase, mut state) = ([0.0], 0, [0; 3]);
+            loop {
+                // SAFETY: LAPACK requires n elements in v, x and sign, a
+                // scalar estimate and three saved integers across requests.
+                unsafe {
+                    lapack::dlacn2(n as i32, v, x, sign, &mut est, &mut kase, &mut state);
+                }
+                if kase == 0 {
+                    return est[0].is_finite() && est[0] > 0.0 && norm * est[0] < 1e13;
+                }
+                // Both requests use the same inverse because K is symmetric.
+                match self.backend {
+                    Backend::SparseQdldl => self.qdldl.as_mut().unwrap().solve(x),
+                    Backend::DenseBlock => {
+                        // Work in the block permutation; the 1-norm is invariant.
+                        self.rhs_u.clear();
+                        self.rhs_u.extend_from_slice(&x[..self.n_pos]);
+                        self.rhs_v.clear();
+                        self.rhs_v.extend_from_slice(&x[self.n_pos..]);
+                        if !self.apply_dense(1) {
                             return false;
-                        };
-                        f
-                    };
-                }
-            }
-            if n_neg > 0 {
-                self.y.resize(n_pos * n_neg, 0.0);
-                self.y.fill(0.0);
-                self.s.resize(n_neg * n_neg, 0.0);
-                self.s.fill(0.0);
-                for j in 0..n_neg {
-                    let col_idx = n_pos + j;
-                    let y_col = &mut self.y[j * n_pos..(j + 1) * n_pos];
-                    let s_col = &mut self.s[j * n_neg..(j + 1) * n_neg];
-                    for p in kkt.colptr[col_idx]..kkt.colptr[col_idx + 1] {
-                        let i = kkt.rowval[p];
-                        if i < n_pos {
-                            let Some(f) = Self::equilibrate_entry(
-                                &self.diag_m,
-                                &self.diag_e,
-                                kkt.nzval[p],
-                                i,
-                                col_idx,
-                            ) else {
-                                return false;
-                            };
-                            y_col[i] = f;
-                        } else {
-                            let r = i - n_pos;
-                            if r > j {
-                                continue;
-                            }
-                            s_col[r] = if r == j {
-                                1.0
-                            } else {
-                                let Some(f) = Self::equilibrate_entry(
-                                    &self.diag_m,
-                                    &self.diag_e,
-                                    kkt.nzval[p],
-                                    i,
-                                    col_idx,
-                                ) else {
-                                    return false;
-                                };
-                                -f
-                            };
                         }
+                        x[..self.n_pos].copy_from_slice(&self.rhs_u);
+                        x[self.n_pos..].copy_from_slice(&self.rhs_v);
                     }
+                    Backend::None => unreachable!(),
+                }
+                if x.iter().any(|t| !t.is_finite()) {
+                    return false;
                 }
             }
-        } else {
-            self.pos_idx.clear();
-            self.neg_idx.clear();
-            self.pos_idx.reserve(n_pos);
-            self.neg_idx.reserve(n_neg);
-            self.slot.resize(dim, 0);
-            for (idx, &s) in dsigns.iter().enumerate() {
-                if s == 1 {
-                    self.slot[idx] = self.pos_idx.len();
-                    self.pos_idx.push(idx);
-                } else {
-                    self.slot[idx] = self.neg_idx.len();
-                    self.neg_idx.push(idx);
+        })
+    }
+
+    fn try_factor_dense(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8], sums: &mut [f64]) -> bool {
+        let (dim, n_pos, n_neg) = (self.dim, self.n_pos, self.n_neg);
+        self.h.resize(n_pos * n_pos, 0.0);
+        self.y.resize(n_pos * n_neg, 0.0);
+        self.s.resize(n_neg * n_neg, 0.0);
+        self.h.fill(0.0);
+        self.s.fill(0.0);
+        self.y.fill(0.0);
+        // Stable within each sign, so both diagonal blocks remain upper
+        // triangular regardless of where the negative columns occur.
+        self.is_identity_perm = dsigns[..n_pos].iter().all(|&s| s == 1);
+        self.pos_idx.clear();
+        self.neg_idx.clear();
+        self.slot.resize(dim, 0);
+        for (idx, &s) in dsigns.iter().enumerate() {
+            let ids = if s == 1 {
+                &mut self.pos_idx
+            } else {
+                &mut self.neg_idx
+            };
+            self.slot[idx] = ids.len();
+            ids.push(idx);
+        }
+        for j in 0..dim {
+            let sj = dsigns[j];
+            let rj = self.slot[j];
+            for p in kkt.colptr[j]..kkt.colptr[j + 1] {
+                let i = kkt.rowval[p];
+                if i > j {
+                    return false;
                 }
-            }
-            if n_neg > 0 {
-                self.y.resize(n_pos * n_neg, 0.0);
-                self.y.fill(0.0);
-                self.s.resize(n_neg * n_neg, 0.0);
-                self.s.fill(0.0);
-            }
-            for j in 0..dim {
-                let sj = dsigns[j];
-                let rj = self.slot[j];
-                for p in kkt.colptr[j]..kkt.colptr[j + 1] {
-                    let i = kkt.rowval[p];
-                    if i > j {
-                        continue;
+                let ri = self.slot[i];
+                if i == j {
+                    if sj == 1 {
+                        self.h[ri + rj * n_pos] = 1.0;
+                    } else {
+                        self.s[ri + rj * n_neg] = 1.0;
                     }
-                    let si = dsigns[i];
-                    let ri = self.slot[i];
-                    if i == j {
-                        if sj == 1 {
-                            self.h[rj + rj * n_pos] = 1.0;
-                        } else {
-                            self.s[rj + rj * n_neg] = 1.0;
-                        }
-                        continue;
-                    }
-                    let Some(f) =
-                        Self::equilibrate_entry(&self.diag_m, &self.diag_e, kkt.nzval[p], i, j)
-                    else {
-                        return false;
-                    };
-                    match (si, sj) {
-                        (1, 1) => self.h[ri + rj * n_pos] = f,
-                        (1, -1) => self.y[ri + rj * n_pos] = f,
-                        (-1, 1) => self.y[rj + ri * n_pos] = f,
-                        _ => self.s[ri + rj * n_neg] = -f,
-                    }
+                    continue;
+                }
+                let Some(f) =
+                    Self::equilibrate_entry(&self.diag_m, &self.diag_e, kkt.nzval[p], i, j, sums)
+                else {
+                    return false;
+                };
+                match (dsigns[i], sj) {
+                    (1, 1) => self.h[ri + rj * n_pos] = f,
+                    (1, -1) => self.y[ri + rj * n_pos] = f,
+                    (-1, 1) => self.y[rj + ri * n_pos] = f,
+                    _ => self.s[ri + rj * n_neg] = -f,
                 }
             }
         }
@@ -414,7 +396,7 @@ impl<T: FloatT> MixedF64Precond<T> {
         self.y.iter().all(|v| v.is_finite())
     }
 
-    fn try_factor_sparse(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8]) -> bool {
+    fn try_factor_sparse(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8], sums: &mut [f64]) -> bool {
         let dim = self.dim;
         self.qdldl_vals.resize(kkt.nzval.len(), 0.0);
         for j in 0..dim {
@@ -427,9 +409,14 @@ impl<T: FloatT> MixedF64Precond<T> {
                 self.qdldl_vals[p] = if i == j {
                     dsign_j
                 } else {
-                    let Some(f) =
-                        Self::equilibrate_entry(&self.diag_m, &self.diag_e, kkt.nzval[p], i, j)
-                    else {
+                    let Some(f) = Self::equilibrate_entry(
+                        &self.diag_m,
+                        &self.diag_e,
+                        kkt.nzval[p],
+                        i,
+                        j,
+                        sums,
+                    ) else {
                         return false;
                     };
                     f
@@ -533,95 +520,8 @@ impl<T: FloatT> MixedF64Precond<T> {
         }
     }
 
-    fn solve_many_dense(&mut self, x: &mut [T], b: &[T], cols: usize) -> bool {
-        let (n_pos, n_neg, dim) = (self.n_pos, self.n_neg, self.dim);
-        debug_assert_eq!(x.len(), dim * cols);
-        debug_assert_eq!(b.len(), dim * cols);
-        if cols == 0 || dim == 0 {
-            return true;
-        }
-        self.rhs_u.resize(n_pos * cols, 0.0);
-        self.rhs_v.resize(n_neg * cols, 0.0);
-        self.b_exps.resize(cols, 0);
-        self.b_zero.resize(cols, false);
-
-        let mut all_zero = true;
-        for c in 0..cols {
-            let bc = &b[c * dim..(c + 1) * dim];
-            let mut max_exp = i64::MIN;
-            for i in 0..dim {
-                let Some((bm, be)) = bc[i].frexp_f64() else {
-                    return false;
-                };
-                if bm != 0.0 {
-                    let e = be + self.diag_e[i];
-                    if e > max_exp {
-                        max_exp = e;
-                    }
-                }
-            }
-            if max_exp == i64::MIN {
-                self.b_zero[c] = true;
-                self.b_exps[c] = 0;
-                self.rhs_u[c * n_pos..(c + 1) * n_pos].fill(0.0);
-                if n_neg > 0 {
-                    self.rhs_v[c * n_neg..(c + 1) * n_neg].fill(0.0);
-                }
-                continue;
-            }
-            all_zero = false;
-            self.b_zero[c] = false;
-            self.b_exps[c] = max_exp;
-            let u_col = &mut self.rhs_u[c * n_pos..(c + 1) * n_pos];
-            if self.is_identity_perm {
-                for i in 0..n_pos {
-                    let (bm, be) = bc[i].frexp_f64().unwrap();
-                    u_col[i] = if bm == 0.0 {
-                        0.0
-                    } else {
-                        bm * self.diag_m[i] * pow2_f64(be + self.diag_e[i] - max_exp)
-                    };
-                }
-                if n_neg > 0 {
-                    let v_col = &mut self.rhs_v[c * n_neg..(c + 1) * n_neg];
-                    for i in 0..n_neg {
-                        let idx = n_pos + i;
-                        let (bm, be) = bc[idx].frexp_f64().unwrap();
-                        v_col[i] = if bm == 0.0 {
-                            0.0
-                        } else {
-                            bm * self.diag_m[idx] * pow2_f64(be + self.diag_e[idx] - max_exp)
-                        };
-                    }
-                }
-            } else {
-                for (k, &idx) in self.pos_idx.iter().enumerate() {
-                    let (bm, be) = bc[idx].frexp_f64().unwrap();
-                    u_col[k] = if bm == 0.0 {
-                        0.0
-                    } else {
-                        bm * self.diag_m[idx] * pow2_f64(be + self.diag_e[idx] - max_exp)
-                    };
-                }
-                if n_neg > 0 {
-                    let v_col = &mut self.rhs_v[c * n_neg..(c + 1) * n_neg];
-                    for (k, &idx) in self.neg_idx.iter().enumerate() {
-                        let (bm, be) = bc[idx].frexp_f64().unwrap();
-                        v_col[k] = if bm == 0.0 {
-                            0.0
-                        } else {
-                            bm * self.diag_m[idx] * pow2_f64(be + self.diag_e[idx] - max_exp)
-                        };
-                    }
-                }
-            }
-        }
-
-        if all_zero {
-            x.fill(T::zero());
-            return true;
-        }
-
+    fn apply_dense(&mut self, cols: usize) -> bool {
+        let (n_pos, n_neg) = (self.n_pos, self.n_neg);
         let mut info = 0i32;
         if n_neg == 0 {
             unsafe {
@@ -718,6 +618,101 @@ impl<T: FloatT> MixedF64Precond<T> {
             }
         }
 
+        true
+    }
+
+    fn solve_many_dense(&mut self, x: &mut [T], b: &[T], cols: usize) -> bool {
+        let (n_pos, n_neg, dim) = (self.n_pos, self.n_neg, self.dim);
+        debug_assert_eq!(x.len(), dim * cols);
+        debug_assert_eq!(b.len(), dim * cols);
+        if cols == 0 || dim == 0 {
+            return true;
+        }
+        self.rhs_u.resize(n_pos * cols, 0.0);
+        self.rhs_v.resize(n_neg * cols, 0.0);
+        self.b_exps.resize(cols, 0);
+        self.b_zero.resize(cols, false);
+
+        let mut all_zero = true;
+        for c in 0..cols {
+            let bc = &b[c * dim..(c + 1) * dim];
+            let mut max_exp = i64::MIN;
+            for i in 0..dim {
+                let Some((bm, be)) = bc[i].frexp_f64() else {
+                    return false;
+                };
+                if bm != 0.0 {
+                    let e = be + self.diag_e[i];
+                    if e > max_exp {
+                        max_exp = e;
+                    }
+                }
+            }
+            if max_exp == i64::MIN {
+                self.b_zero[c] = true;
+                self.b_exps[c] = 0;
+                self.rhs_u[c * n_pos..(c + 1) * n_pos].fill(0.0);
+                if n_neg > 0 {
+                    self.rhs_v[c * n_neg..(c + 1) * n_neg].fill(0.0);
+                }
+                continue;
+            }
+            all_zero = false;
+            self.b_zero[c] = false;
+            self.b_exps[c] = max_exp;
+            let u_col = &mut self.rhs_u[c * n_pos..(c + 1) * n_pos];
+            if self.is_identity_perm {
+                for i in 0..n_pos {
+                    let (bm, be) = bc[i].frexp_f64().unwrap();
+                    u_col[i] = if bm == 0.0 {
+                        0.0
+                    } else {
+                        bm * self.diag_m[i] * pow2_f64(be + self.diag_e[i] - max_exp)
+                    };
+                }
+                if n_neg > 0 {
+                    let v_col = &mut self.rhs_v[c * n_neg..(c + 1) * n_neg];
+                    for i in 0..n_neg {
+                        let idx = n_pos + i;
+                        let (bm, be) = bc[idx].frexp_f64().unwrap();
+                        v_col[i] = if bm == 0.0 {
+                            0.0
+                        } else {
+                            bm * self.diag_m[idx] * pow2_f64(be + self.diag_e[idx] - max_exp)
+                        };
+                    }
+                }
+            } else {
+                for (k, &idx) in self.pos_idx.iter().enumerate() {
+                    let (bm, be) = bc[idx].frexp_f64().unwrap();
+                    u_col[k] = if bm == 0.0 {
+                        0.0
+                    } else {
+                        bm * self.diag_m[idx] * pow2_f64(be + self.diag_e[idx] - max_exp)
+                    };
+                }
+                if n_neg > 0 {
+                    let v_col = &mut self.rhs_v[c * n_neg..(c + 1) * n_neg];
+                    for (k, &idx) in self.neg_idx.iter().enumerate() {
+                        let (bm, be) = bc[idx].frexp_f64().unwrap();
+                        v_col[k] = if bm == 0.0 {
+                            0.0
+                        } else {
+                            bm * self.diag_m[idx] * pow2_f64(be + self.diag_e[idx] - max_exp)
+                        };
+                    }
+                }
+            }
+        }
+
+        if all_zero {
+            x.fill(T::zero());
+            return true;
+        }
+
+        if !self.apply_dense(cols) {
+            return false;
+        }
         for c in 0..cols {
             let xc = &mut x[c * dim..(c + 1) * dim];
             if self.b_zero[c] {

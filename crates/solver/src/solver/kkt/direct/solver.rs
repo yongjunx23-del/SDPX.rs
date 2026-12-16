@@ -174,9 +174,6 @@ pub struct DirectLDLKKTSolver<T> {
     pub(super) packed_primal: usize,
     /// Incoming symmetric mirrors of the fixed KKT pattern (MPFR exact residuals).
     pub(super) exact_rows: Option<ExactRows>,
-    /// `|K|` in binary64 for the GMRES-IR rounding floor; rebuilt after
-    /// each factorization (the KKT values change only there).
-    pub(super) abs_kkt: Option<Vec<f64>>,
     pub(super) residual_pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     /// Ranks sharing the replicated system: exact residual rows are split
     /// between them and gathered (each row is rounded once, so the result
@@ -186,9 +183,7 @@ pub struct DirectLDLKKTSolver<T> {
     /// Certified mixed-precision `f64` block-Cholesky preconditioner for high-precision dense KKT.
     pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond<T>>,
     /// True while `mixed_precond` holds the active factor and full-precision `ldlsolver.refactor` is deferred.
-    mixed_active: bool,
-    /// Skip retrying `mixed_precond` for a few refactors after a fallback to full precision.
-    mixed_cooldown: usize,
+    pub(super) mixed_active: bool,
     /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
     deferred_shift: Option<T>,
 }
@@ -355,13 +350,11 @@ where
             packed_residual,
             packed_primal,
             exact_rows: None,
-            abs_kkt: None,
             residual_world: None,
             residual_pool: None,
             ore,
             mixed_precond: None,
             mixed_active: false,
-            mixed_cooldown: 0,
             deferred_shift: None,
         }
     }
@@ -423,50 +416,9 @@ where
         settings: &CoreSettings<T>,
     ) -> bool {
         self.counters.rhs_applied += 1;
-        self.counters.linear_solves += 1;
-        let is_success = if self.mixed_active {
-            let mixed_ok = if settings.iterative_refinement_enable {
-                let timer = crate::receipt::start();
-                let (mut x, b) = (std::mem::take(&mut self.x), std::mem::take(&mut self.b));
-                let res = self.solve_mixed_certified(&mut x, &b, 1, settings);
-                (self.x, self.b) = (x, b);
-                crate::receipt::finish("ir", timer);
-                res.map(|f| f[0])
-            } else {
-                None
-            };
-            if let Some(ok) = mixed_ok {
-                ok
-            } else {
-                if !self.promote_to_full_precision() {
-                    false
-                } else {
-                    let timer = crate::receipt::start();
-                    self.ldlsolver.solve(&self.KKT, &mut self.x, &mut self.b);
-                    crate::receipt::finish("trsv", timer);
-                    if settings.iterative_refinement_enable {
-                        let timer = crate::receipt::start();
-                        let r = self.iterative_refinement(settings);
-                        crate::receipt::finish("ir", timer);
-                        r
-                    } else {
-                        self.x.is_finite()
-                    }
-                }
-            }
-        } else {
-            let timer = crate::receipt::start();
-            self.ldlsolver.solve(&self.KKT, &mut self.x, &mut self.b);
-            crate::receipt::finish("trsv", timer);
-            if settings.iterative_refinement_enable {
-                let timer = crate::receipt::start();
-                let r = self.iterative_refinement(settings);
-                crate::receipt::finish("ir", timer);
-                r
-            } else {
-                self.x.is_finite()
-            }
-        };
+        let (mut x, mut b) = (std::mem::take(&mut self.x), std::mem::take(&mut self.b));
+        let is_success = self.solve_columns(&mut x, &mut b, 1, settings)[0];
+        (self.x, self.b) = (x, b);
 
         if is_success {
             self.getlhs(lhsx, lhsz);
@@ -519,50 +471,7 @@ where
             }
         }
         self.counters.rhs_applied += cols as u64;
-        self.counters.linear_solves += cols as u64;
-        let flags = if self.mixed_active {
-            let mixed_ok = if settings.iterative_refinement_enable {
-                let timer = crate::receipt::start();
-                let res = self.solve_mixed_certified(&mut x, &b, cols, settings);
-                crate::receipt::finish("ir", timer);
-                res
-            } else {
-                None
-            };
-            if let Some(f) = mixed_ok {
-                f
-            } else if !self.promote_to_full_precision() {
-                vec![false; cols]
-            } else {
-                let timer = crate::receipt::start();
-                self.ldlsolver.solve_many(&self.KKT, &mut x, &mut b, cols);
-                crate::receipt::finish("trsv", timer);
-                let timer = crate::receipt::start();
-                let f = if settings.iterative_refinement_enable {
-                    self.refine(&mut x, &b, cols, settings)
-                } else {
-                    (0..cols)
-                        .map(|c| x[c * full..(c + 1) * full].is_finite())
-                        .collect()
-                };
-                crate::receipt::finish("ir", timer);
-                f
-            }
-        } else {
-            let timer = crate::receipt::start();
-            self.ldlsolver.solve_many(&self.KKT, &mut x, &mut b, cols);
-            crate::receipt::finish("trsv", timer);
-            let timer = crate::receipt::start();
-            let f = if settings.iterative_refinement_enable {
-                self.refine(&mut x, &b, cols, settings)
-            } else {
-                (0..cols)
-                    .map(|c| x[c * full..(c + 1) * full].is_finite())
-                    .collect()
-            };
-            crate::receipt::finish("ir", timer);
-            f
-        };
+        let flags = self.solve_columns(&mut x, &mut b, cols, settings);
         {
             use rayon::prelude::*;
             let ore = &self.ore;
@@ -614,6 +523,59 @@ where
 }
 
 impl<T: FloatT> DirectLDLKKTSolver<T> {
+    /// Apply the factor of the current Newton matrix. The double precision
+    /// factor is only a right preconditioner. All iterates and RHS stay in T.
+    pub(super) fn apply_factor(&mut self, x: &mut [T], b: &mut [T], cols: usize) -> bool {
+        if self.mixed_active {
+            return self.mixed_precond.as_mut().unwrap().solve_many(x, b, cols);
+        }
+        if cols == 1 {
+            self.ldlsolver.solve(&self.KKT, x, b);
+        } else {
+            self.ldlsolver.solve_many(&self.KKT, x, b, cols);
+        }
+        true
+    }
+
+    /// Use one factor for every RHS. On failure, redo the entire batch from
+    /// its original RHS with the target-precision factor, once for this K.
+    fn solve_columns(
+        &mut self,
+        x: &mut [T],
+        b: &mut [T],
+        cols: usize,
+        settings: &CoreSettings<T>,
+    ) -> Vec<bool> {
+        loop {
+            self.counters.linear_solves += cols as u64;
+            let timer = crate::receipt::start();
+            let applied = (!self.mixed_active || settings.iterative_refinement_enable)
+                && self.apply_factor(x, b, cols);
+            crate::receipt::finish("trsv", timer);
+            let flags = if !applied {
+                vec![false; cols]
+            } else if T::IS_MPFR || settings.iterative_refinement_enable {
+                let timer = crate::receipt::start();
+                let flags = self.refine(x, b, cols, settings);
+                crate::receipt::finish("ir", timer);
+                flags
+            } else {
+                (0..cols)
+                    .map(|c| x[c * self.KKT.n..(c + 1) * self.KKT.n].is_finite())
+                    .collect()
+            };
+            if !self.mixed_active || flags.iter().all(|ok| *ok) {
+                return flags;
+            }
+            let timer = crate::receipt::start();
+            let promoted = self.promote_to_full_precision();
+            crate::receipt::finish("ir.promote", timer);
+            if !promoted {
+                return vec![false; cols];
+            }
+        }
+    }
+
     /// The complete-diagonal upper primal block is the KKT's leading prefix.
     /// Condensed assembly writes that prefix before notifying the backend.
     pub(crate) fn kkt_matrix_mut(&mut self) -> &mut CscMatrix<T> {
@@ -823,7 +785,6 @@ where
         settings: &CoreSettings<T>,
         shift: Option<T>,
     ) -> bool {
-        self.abs_kkt = None;
         let map = &self.map;
         let KKT = &mut self.KKT;
         let dsigns = &self.dsigns;
@@ -881,16 +842,24 @@ where
         let try_mixed = T::precision_bits() >= 128
             && settings.iterative_refinement_enable
             && self.residual_world.is_none()
-            && self.mixed_cooldown == 0;
-        if self.mixed_cooldown > 0 {
-            self.mixed_cooldown -= 1;
-        }
-        let is_success = if try_mixed
+            && settings.direct_solve_method == "auto";
+        let timer = crate::receipt::start();
+        let use_mixed = try_mixed
             && self
                 .mixed_precond
                 .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
-                .try_factor(KKT, dsigns)
-        {
+                .try_factor(KKT, dsigns);
+        if try_mixed {
+            crate::receipt::finish(
+                if use_mixed {
+                    "ir.precondition"
+                } else {
+                    "ir.declined"
+                },
+                timer,
+            );
+        }
+        let is_success = if use_mixed {
             self.mixed_active = true;
             self.deferred_shift = applied_shift.then_some(self.diagonal_regularizer);
             if applied_shift {
@@ -941,7 +910,6 @@ where
     /// certification does not converge to working precision.
     fn promote_to_full_precision(&mut self) -> bool {
         self.mixed_active = false;
-        self.mixed_cooldown = 3;
         let eps_opt = self.deferred_shift.take();
         let diag_len = self.map.diag_full.len();
         let mut diag_saved = Vec::new();
@@ -1509,9 +1477,9 @@ mod parallel_residual_tests {
             let mut expected = vec![T::zero(); n];
             let k = solver.KKT.sym(solver.KKTuplo);
             let en = _get_refine_error(&mut expected, &rhs, &k, &mut x, None, &Default::default());
-            solver.b.copy_from_slice(&rhs);
-            solver.x.copy_from_slice(&x);
-            assert!(solver.iterative_refinement(&settings));
+            // This arbitrary point is not a certified MPFR solution. With
+            // zero corrections its original residual must still be computed.
+            assert_eq!(solver.refine(&mut x, &rhs, 1, &settings), [!T::IS_MPFR]);
             if let Some(plan) = &solver.residual_plan {
                 let (actual_workers, address) = plan.test_pool_and_storage();
                 assert_eq!(actual_workers, workers);
@@ -1538,6 +1506,157 @@ mod parallel_residual_tests {
     #[test]
     fn activation_mpfr512() {
         activation::<sdpx_arithmetic::Bits512>();
+    }
+
+    #[test]
+    fn mixed_ir_rechecks_each_matrix_and_preserves_p_bit_rhs() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::{Bits256 as F, Scalar};
+        let n = 128;
+        let p = CscMatrix::<F>::identity(n);
+        let a = CscMatrix::zeros((0, n));
+        let cones = CompositeCone::<F>::new(&[]);
+        let mut s = CoreSettings::<F>::default();
+        s.static_regularization_enable = false;
+        let mut k = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &s);
+        let mut rhs = vec![F::zero(); 3 * n];
+        rhs[n] = F::one();
+        // Impossible to represent by a single binary64 mantissa.
+        rhs[2 * n + 3] = F::one() + (F::one() + F::one()).powi(-101);
+        let original = rhs.clone();
+        let mut out = vec![F::zero(); rhs.len()];
+        assert!(k.factor_with_shift(&s, None) && k.mixed_active);
+        let matrix = k.KKT.nzval.clone();
+        s.iterative_refinement_max_iter = 0;
+        assert_eq!(k.solve_many(n, &rhs, &mut out, 3, &s), [true; 3]);
+        assert_eq!(out, rhs);
+        assert!(!k.mixed_active);
+        assert_eq!(k.counters.factorizations, 1);
+        assert_eq!(k.solve_many(n, &rhs, &mut out, 3, &s), [true; 3]);
+        assert_eq!(k.counters.factorizations, 1);
+        // No cooldown on the next matrix, including after a late-RHS failure.
+        s.iterative_refinement_max_iter = 2;
+        assert!(k.factor_with_shift(&s, None) && k.mixed_active);
+        let before = k.counters.refinements;
+        assert_eq!(k.solve_many(n, &rhs, &mut out, 3, &s), [true; 3]);
+        assert!(k.mixed_active);
+        assert_eq!(k.counters.refinements - before, 1);
+        assert_eq!(out, original);
+        assert_eq!(rhs, original);
+        assert_eq!(k.KKT.nzval, matrix);
+        s.direct_solve_method = "qdldl".into();
+        let mut pinned = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &s);
+        assert!(pinned.factor_with_shift(&s, None));
+        assert!(!pinned.mixed_active);
+    }
+
+    #[test]
+    fn mixed_ir_uses_right_gmres_only_for_slow_monotone_progress() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::{Bits256 as F, Scalar};
+        let n = 128;
+        let p = CscMatrix::<F>::identity(n);
+        let a = CscMatrix::zeros((0, n));
+        let cones = CompositeCone::<F>::new(&[]);
+        let mut s = CoreSettings::<F>::default();
+        s.static_regularization_enable = true;
+        s.iterative_refinement_max_iter = 2;
+        let mut k = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &s);
+        let mut rhs = vec![F::zero(); n];
+        rhs[3] = F::one();
+        let mut x = vec![F::zero(); n];
+        // M = 2I: stationary IR alone gives x0=1/2, x1=3/4 and x2=7/8.
+        // One right-preconditioned Arnoldi step closes the remaining gap.
+        assert!(k.factor_with_shift(&s, Some(F::one())) && k.mixed_active);
+        k.setrhs(&rhs, &[]);
+        assert!(k.solve(Some(&mut x), None, &s));
+        assert!(k.mixed_active);
+        assert_eq!(k.counters.refinements, 2);
+        assert_eq!(k.counters.factorizations, 0);
+        assert!((x[3] - F::one()).abs() <= s.iterative_refinement_abstol);
+        assert_eq!(k.KKT.nzval, p.nzval);
+
+        // Simulate a bad preconditioner M = I/4 without changing K or b.
+        // The first correction grows the error; promote immediately.
+        s.static_regularization_enable = false;
+        assert!(k.factor_with_shift(&s, None) && k.mixed_active);
+        let mut bad = p.clone();
+        bad.nzval.fill((0.25).as_T());
+        assert!(k
+            .mixed_precond
+            .as_mut()
+            .unwrap()
+            .try_factor(&bad, &k.dsigns));
+        let before = k.counters.refinements;
+        k.setrhs(&rhs, &[]);
+        assert!(k.solve(Some(&mut x), None, &s));
+        assert!(!k.mixed_active);
+        assert_eq!(k.counters.refinements - before, 1);
+        assert_eq!(k.counters.factorizations, 1);
+        assert_eq!(x, rhs);
+        assert_eq!(k.KKT.nzval, p.nzval);
+    }
+
+    #[test]
+    fn mixed_ir_screens_a_delocalized_near_null_direction() {
+        use num_traits::{FromPrimitive, One, Zero};
+        use sdpx_arithmetic::{Bits256 as F, Scalar};
+        // I − (1−δ)11ᵀ/n has one small eigenvalue δ and no tiny
+        // diagonal. The last Cholesky pivot squared is about nδ.
+        let n = 128;
+        let a = CscMatrix::zeros((0, n));
+        let cones = CompositeCone::<F>::new(&[]);
+        let mut s = CoreSettings::<F>::default();
+        s.static_regularization_enable = false;
+        let one = F::one();
+        for exp in [-36, -44, -85] {
+            let delta = (one + one).powi(exp);
+            let off = (delta - one) / F::from_usize(n).unwrap();
+            let values = (0..n)
+                .flat_map(|j| (0..=j).map(move |i| if i == j { one + off } else { off }))
+                .collect();
+            let p = CscMatrix::new(
+                n,
+                n,
+                (0..=n).map(|j| j * (j + 1) / 2).collect(),
+                (0..n).flat_map(|j| 0..=j).collect(),
+                values,
+            );
+            let mut k = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &s);
+            assert!(k.factor_with_shift(&s, None));
+            assert_eq!(k.mixed_active, exp == -36, "δ = 2^{exp}");
+            let rhs = vec![one; n];
+            let mut x = vec![F::zero(); n];
+            k.setrhs(&rhs, &[]);
+            assert!(k.solve(Some(&mut x), None, &s));
+            let scale = (one + one).powi(-exp);
+            assert!(x
+                .iter()
+                .all(|&v| (v - scale).abs() < scale * (one + one).powi(-155)));
+            assert_eq!(k.KKT.nzval, p.nzval);
+        }
+    }
+
+    #[test]
+    fn full_precision_fallback_must_also_pass_the_unshifted_residual() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+        let n = 128;
+        let p = CscMatrix::<F>::identity(n);
+        let a = CscMatrix::zeros((0, n));
+        let cones = CompositeCone::<F>::new(&[]);
+        let mut s = CoreSettings::<F>::default();
+        s.static_regularization_enable = true;
+        s.iterative_refinement_max_iter = 0;
+        let mut k = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &s);
+        assert!(k.factor_with_shift(&s, Some(F::one())) && k.mixed_active);
+        let rhs = vec![F::one(); n];
+        let mut x = vec![F::zero(); n];
+        k.setrhs(&rhs, &[]);
+        assert!(!k.solve(Some(&mut x), None, &s));
+        assert_eq!(x, vec![F::zero(); n]);
+        assert_eq!(k.counters.factorizations, 1);
+        assert_eq!(k.KKT.nzval, p.nzval);
     }
 
     #[test]
@@ -1795,16 +1914,15 @@ mod parallel_residual_tests {
             let mut best_full = f64::INFINITY;
             let mut best_mixed = f64::INFINITY;
             for _ in 0..iters {
-                // Full-precision baseline (force cooldown high so mixed_precond is bypassed)
-                solver_full.mixed_cooldown = 1000;
+                let mut full = settings.clone();
+                full.iterative_refinement_enable = false;
                 let t0 = Instant::now();
-                assert!(solver_full.factor_with_shift(&settings, None));
+                assert!(solver_full.factor_with_shift(&full, None));
                 let flags = solver_full.solve_many(n, &rhs, &mut out, 2, &settings);
                 assert!(flags.iter().all(|&f| f));
                 best_full = best_full.min(t0.elapsed().as_secs_f64() * 1e3);
 
                 // Certified mixed-precision preconditioned IR
-                solver_mixed.mixed_cooldown = 0;
                 let t1 = Instant::now();
                 assert!(solver_mixed.factor_with_shift(&settings, None));
                 assert!(solver_mixed.mixed_active);
@@ -2079,14 +2197,14 @@ mod parallel_residual_tests {
             let mut best_full = f64::INFINITY;
             let mut best_mixed = f64::INFINITY;
             for _ in 0..iters {
-                solver_full.mixed_cooldown = 1000;
+                let mut full = settings.clone();
+                full.iterative_refinement_enable = false;
                 let t0 = Instant::now();
-                assert!(solver_full.update(&hs_cones, &settings));
+                assert!(solver_full.update(&hs_cones, &full));
                 let flags = solver_full.solve_many(np, &rhs, &mut out, 2, &settings);
                 assert!(flags.iter().all(|&f| f));
                 best_full = best_full.min(t0.elapsed().as_secs_f64() * 1e3);
 
-                solver_mixed.mixed_cooldown = 0;
                 let t1 = Instant::now();
                 assert!(solver_mixed.update(&hs_cones, &settings));
                 assert!(solver_mixed.mixed_active);
