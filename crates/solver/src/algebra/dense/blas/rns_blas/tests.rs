@@ -1711,6 +1711,33 @@ fn bench_rns_syr2k_and_mpfr_syevr() {
 }
 
 #[test]
+fn symmetric_panel_ignores_padding_and_poisoned_lower_triangle() {
+    let mut rng = Lcg(71);
+    for m in [7, 8, 9, 31, 113] {
+        let ld = m + 4;
+        let mut a = vec![F::<4>::nan(); ld * m];
+        for j in 0..m {
+            a[j * ld..j * ld + j + 1].copy_from_slice(&random(&mut rng, j + 1, 7));
+        }
+        let v = random::<4>(&mut rng, m - 2, 7);
+        let panel = PanelResidues::new_symmetric(&a, m, ld, 96);
+        // Up to eight terms the plan uses 26-bit primes. The cache
+        // admits at most 25 bits, so these sizes must fall back.
+        if m <= 8 {
+            assert!(panel.is_none());
+            continue;
+        }
+        let mut panel = panel.expect("symmetric panel with cacheable primes");
+        let mut out = vec![F::zero(); m - 1];
+        assert!(panel.matvec_sub(1, m, 2, m, &v, &mut out));
+        for i in 1..m {
+            let row: Vec<_> = (2..m).map(|j| a[i.min(j) + ld * i.max(j)]).collect();
+            assert_eq!(out[i - 1], F::dot_slices(&row, &v));
+        }
+    }
+}
+
+#[test]
 fn panel_residues_matvec_exact_bit_for_bit() {
     fn check<const N: usize>(rows: usize, cols: usize, lda: usize, r0: usize, c0: usize) {
         let mut rng = Lcg(0x9e37_79b9_7f4a_7c15 ^ (rows as u64) ^ ((N as u64) << 32));

@@ -17,9 +17,8 @@ use num_traits::FromPrimitive;
 // leaf QL cost by >5x while keeping merge overhead negligible.
 const DC_LEAF: usize = 6;
 
-/// Compute `out[j] = vals[j].recip()` for all `j` using Montgomery's batch
-/// inversion (1 MPFR division + `3 * n` multiplies). Returns `false` if any
-/// prefix underflows/overflows or is zero so the caller can fall back.
+/// Direct rounded reciprocals through 16 limbs. Wider inputs use Montgomery
+/// inversion with the existing fallback if a prefix is zero or nonfinite.
 #[inline]
 fn batch_recip<const N: usize>(
     vals: &[F<N>],
@@ -30,10 +29,7 @@ fn batch_recip<const N: usize>(
     if n == 0 {
         return true;
     }
-    // With inline schoolbook / BMI2+ADX division (`div_regular`), direct
-    // `1 / v` has zero loop-carried dependency, zero prefix buffer traffic,
-    // single-rounding (0.5 ULP) accuracy, and beats Montgomery's 3*n
-    // multiplies across N = 2..=16 (where div <= 3*mul).
+    // These independent reciprocals need no prefix array.
     if N <= 16 || n == 1 {
         for (o, &v) in out.iter_mut().zip(vals) {
             let inv = v.recip();
@@ -63,6 +59,106 @@ fn batch_recip<const N: usize>(
     }
     out[0] = inv_acc;
     true
+}
+
+/// Form the same Gu-Eisenstat products for every worker count. Each tile
+/// owns an interval in each product array. The inverse columns are in
+/// `order`, while the pole differences stay in increasing pole order.
+fn cached_weight_products<const N: usize>(
+    d: &[F<N>],
+    order: &[usize],
+    u: &[F<N>],
+    inv: &mut [F<N>],
+    den: &mut [F<N>],
+) -> bool {
+    let r = d.len();
+    if !d.windows(2).all(|p| p[0] < p[1]) {
+        return false;
+    }
+    let fill = |start: usize, inv: &mut [F<N>], den: &mut [F<N>]| {
+        let end = start + inv.len();
+        for (k, col) in u.chunks_exact(r).enumerate() {
+            for (j, &v) in col[start..end].iter().enumerate() {
+                if (v < F::zero()) != (k >= order[start + j]) || v == F::zero() || !v.is_finite() {
+                    return false;
+                }
+                inv[j] *= v.abs();
+            }
+        }
+        // Before, inside, after: every product visits k in the same order
+        // as the serial upper triangle. Only cross-tile gaps are recomputed.
+        for &di in &d[..start] {
+            for (dp, &dk) in den.iter_mut().zip(&d[start..end]) {
+                *dp *= dk - di;
+            }
+        }
+        for i in start..end {
+            let di = d[i];
+            let mut dp = den[i - start];
+            for k in i + 1..end {
+                let gap = d[k] - di;
+                dp *= gap;
+                den[k - start] *= gap;
+            }
+            for &dk in &d[end..] {
+                dp *= dk - di;
+            }
+            den[i - start] = dp;
+        }
+        true
+    };
+    const TILE: usize = 32;
+    let parts = inner_tasks::<N>(2 * r * r, r / TILE);
+    if parts <= 1 {
+        return fill(0, inv, den);
+    }
+    inv.par_chunks_mut(TILE)
+        .zip(den.par_chunks_mut(TILE))
+        .with_min_len(r / TILE / parts)
+        .enumerate()
+        .all(|(i, (a, b))| {
+            // Keep hot products private. Publish each result only once.
+            let mut x = [F::one(); TILE];
+            let mut y = [F::one(); TILE];
+            if !fill(i * TILE, &mut x[..a.len()], &mut y[..b.len()]) {
+                return false;
+            }
+            a.copy_from_slice(&x[..a.len()]);
+            b.copy_from_slice(&y[..b.len()]);
+            true
+        })
+}
+
+#[test]
+fn secular_weights_do_not_depend_on_pool_size() {
+    let n = 67;
+    let run = |workers| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                let _guard = sdpx_arithmetic::inner_parallel::Guard::enter_levels(
+                    workers > 1,
+                    workers > 1,
+                );
+                let mut d: Vec<_> = (0..n)
+                    .map(|i| F::<4>::from_f64(((i * 23) % 17) as f64 / 64.).unwrap())
+                    .collect();
+                let mut e = vec![F::one(); n];
+                let mut z = vec![F::zero(); n * n];
+                tridiagonal_dc_eig(&mut d, &mut e, &mut z, n).unwrap();
+                d.extend(z);
+                d
+            })
+    };
+    let serial = run(1);
+    for threads in [2, 5] {
+        let split = run(threads);
+        for (a, b) in serial.iter().zip(&split) {
+            assert_eq!(a.exact_encode(), b.exact_encode());
+        }
+    }
 }
 
 /// Compute the full eigendecomposition of symmetric tridiagonal `(d, e)` directly
@@ -403,45 +499,33 @@ fn dc_recurse<const N: usize>(
     let n_bot = c12 + c2;
 
     // Solve all `r` secular roots with shifted origin, staged precision-lifted
-    // warm-start, Montgomery batch inversion, lazy derivative evaluation, and
+    // warm-start, independent or batched reciprocals, lazy derivatives, and
     // exact IFMA dot_slices.
     let mut u_mat = vec![F::zero(); r * r];
     let parts = inner_tasks::<N>(12 * r * r, r);
-    let root_results: Vec<Result<(usize, F<N>, F<N>, bool), ()>> = if parts > 1 && r >= 32 {
+    // Each indexed job may solve several roots. Keep all of its scratch
+    // private and retain the same split granularity and collection order.
+    let root = |sc: &mut SecularScratch<N>, (k, u_col): (usize, &mut [F<N>])| {
+        let (orig, tau, cached_invs) = solve_secular_root(
+            &d_act, &d_f64, &z2_act, &z2_f64, &z2_m2, &z2_m4, &z2_m8, rho_s, rho_f64, k, eps,
+            &order_act, u_col, sc,
+        )?;
+        let lam = d_act[orig] + tau;
+        if !lam.is_finite() {
+            return Err(());
+        }
+        Ok((orig, tau, lam, cached_invs))
+    };
+    let root_results: Vec<_> = if parts > 1 && r >= 32 {
         u_mat
             .par_chunks_exact_mut(r)
             .with_min_len(r.div_ceil(parts))
             .enumerate()
-            .map(|(k, u_col)| {
-                let mut sc = SecularScratch::new(r);
-                let (orig, tau, cached_invs) = solve_secular_root(
-                    &d_act, &d_f64, &z2_act, &z2_f64, &z2_m2, &z2_m4, &z2_m8, rho_s, rho_f64, k, eps,
-                    &order_act, u_col, &mut sc,
-                )?;
-                let lam = d_act[orig] + tau;
-                if !lam.is_finite() {
-                    return Err(());
-                }
-                Ok((orig, tau, lam, cached_invs))
-            })
+            .map_init(|| SecularScratch::new(r), root)
             .collect()
     } else {
         let mut sc = SecularScratch::new(r);
-        u_mat
-            .chunks_exact_mut(r)
-            .enumerate()
-            .map(|(k, u_col)| {
-                let (orig, tau, cached_invs) = solve_secular_root(
-                    &d_act, &d_f64, &z2_act, &z2_f64, &z2_m2, &z2_m4, &z2_m8, rho_s, rho_f64, k, eps,
-                    &order_act, u_col, &mut sc,
-                )?;
-                let lam = d_act[orig] + tau;
-                if !lam.is_finite() {
-                    return Err(());
-                }
-                Ok((orig, tau, lam, cached_invs))
-            })
-            .collect()
+        u_mat.chunks_exact_mut(r).enumerate().map(|col| root(&mut sc, col)).collect()
     };
 
     let mut origins: Vec<usize> = Vec::with_capacity(r);
@@ -520,60 +604,24 @@ fn dc_recurse<const N: usize>(
         Ok(if z_act[i] < F::zero() { -mag } else { mag })
     };
 
-    // Fast path when all columns cached `1 / (d_j - λ_k)` in `u_mat`:
-    // accumulate `prod_k |u_mat[row_out + k*r]|` in unit-stride column order
-    // (eliminating all `2*r^2` subtractions in `diff_dk`) and `prod_{k!=i} |d_k - d_i|`
-    // over the upper triangle only (halving `d_k - d_i` subtractions).
-    let mut z_hat_ord: Vec<F<N>> = Vec::new();
-    if parts <= 1 && cached_inv_flags.iter().all(|&f| f) {
-        let mut inv_u_prod = vec![F::one(); r];
-        let mut fast_ok = true;
-        'cols: for (k, u_col) in u_mat.chunks_exact(r).enumerate() {
-            for row_out in 0..r {
-                let pos = order_act[row_out];
-                let u = u_col[row_out];
-                if (u < F::zero()) != (k >= pos) || u == F::zero() || !u.is_finite() {
-                    fast_ok = false;
-                    break 'cols;
+    // Use the same rounded expression in serial and parallel merges.
+    // Reuse the inverse product buffer for the final ordered weights.
+    let mut z_hat_ord = Vec::new();
+    if cached_inv_flags.iter().all(|&f| f) {
+        z_hat_ord.resize(r, F::one());
+        let mut den = vec![F::one(); r];
+        let ok = cached_weight_products(&d_act, &order_act, &u_mat, &mut z_hat_ord, &mut den)
+            && z_hat_ord.iter_mut().zip(&order_act).all(|(v, &i)| {
+                let prod = *v * den[i];
+                if !(prod > F::zero() && prod.is_finite()) {
+                    return false;
                 }
-                inv_u_prod[row_out] *= u.abs();
-            }
-        }
-        if fast_ok {
-            let mut den_prod = vec![F::one(); r];
-            'pairs: for i in 0..r {
-                let di = d_act[i];
-                let mut dp_i = den_prod[i];
-                for k in (i + 1)..r {
-                    let d_ik = d_act[k] - di;
-                    if !(d_ik > F::zero() && d_ik.is_finite()) {
-                        fast_ok = false;
-                        break 'pairs;
-                    }
-                    dp_i *= d_ik;
-                    den_prod[k] *= d_ik;
-                }
-                den_prod[i] = dp_i;
-            }
-            if fast_ok {
-                z_hat_ord.reserve(r);
-                for (row_out, &pos) in order_act.iter().enumerate() {
-                    let prod_inv = inv_u_prod[row_out] * den_prod[pos];
-                    if !(prod_inv > F::zero() && prod_inv.is_finite()) {
-                        fast_ok = false;
-                        break;
-                    }
-                    let mag = prod_inv.recip().sqrt();
-                    if !mag.is_finite() {
-                        fast_ok = false;
-                        break;
-                    }
-                    z_hat_ord.push(if z_act[pos] < F::zero() { -mag } else { mag });
-                }
-                if !fast_ok {
-                    z_hat_ord.clear();
-                }
-            }
+                let mag = prod.recip().sqrt();
+                *v = if z_act[i] < F::zero() { -mag } else { mag };
+                mag > F::zero() && mag.is_finite()
+            });
+        if !ok {
+            z_hat_ord.clear();
         }
     }
     if z_hat_ord.is_empty() {
@@ -595,7 +643,7 @@ fn dc_recurse<const N: usize>(
 
     // Finish eigenvector matrix U (r × r, column-major): reuse cached
     // `1 / (d_j - λ_k)` stashed in `u_mat` by `solve_secular_root` when
-    // available, falling back to Montgomery batch inversion only for rare
+    // available, falling back to recomputed reciprocals only for rare
     // non-residual exits.
     let build_u_col = |k: usize, u_col: &mut [F<N>], denoms: &mut Vec<F<N>>, prefix: &mut Vec<F<N>>, invs: &mut Vec<F<N>>| -> Result<(), ()> {
         if cached_inv_flags[k] {
@@ -605,7 +653,9 @@ fn dc_recurse<const N: usize>(
         } else {
             if denoms.len() != r {
                 denoms.resize(r, F::zero());
-                prefix.resize(r, F::zero());
+                if N > 16 {
+                    prefix.resize(r, F::zero());
+                }
                 invs.resize(r, F::zero());
             }
             for (row_out, &pos) in order_act.iter().enumerate() {
@@ -642,12 +692,10 @@ fn dc_recurse<const N: usize>(
             .par_chunks_exact_mut(r)
             .with_min_len(r.div_ceil(parts))
             .enumerate()
-            .try_for_each(|(k, u_col)| {
-                let mut denoms = Vec::new();
-                let mut prefix = Vec::new();
-                let mut invs = Vec::new();
-                build_u_col(k, u_col, &mut denoms, &mut prefix, &mut invs)
-            })?;
+            .try_for_each_init(
+                || (Vec::new(), Vec::new(), Vec::new()),
+                |(denoms, prefix, invs), (k, u_col)| build_u_col(k, u_col, denoms, prefix, invs),
+            )?;
     } else {
         let mut denoms = Vec::new();
         let mut prefix = Vec::new();
@@ -767,18 +815,12 @@ struct SecularScratch<const N: usize> {
     invs: Vec<F<N>>,
     invs2: Vec<F<N>>,
     low2_delta: Vec<F<2>>,
-    low2_denoms: Vec<F<2>>,
-    low2_prefix: Vec<F<2>>,
     low2_invs: Vec<F<2>>,
     low2_invs2: Vec<F<2>>,
     low4_delta: Vec<F<4>>,
-    low4_denoms: Vec<F<4>>,
-    low4_prefix: Vec<F<4>>,
     low4_invs: Vec<F<4>>,
     low4_invs2: Vec<F<4>>,
     low8_delta: Vec<F<8>>,
-    low8_denoms: Vec<F<8>>,
-    low8_prefix: Vec<F<8>>,
     low8_invs: Vec<F<8>>,
     low8_invs2: Vec<F<8>>,
 }
@@ -791,26 +833,41 @@ impl<const N: usize> SecularScratch<N> {
         Self {
             delta: vec![F::zero(); r],
             delta_f64: vec![0.0; r],
-            denoms: vec![F::zero(); r],
-            prefix: vec![F::zero(); r],
+            denoms: vec![F::zero(); if N > 16 { r } else { 0 }],
+            prefix: vec![F::zero(); if N > 16 { r } else { 0 }],
             invs: vec![F::zero(); r],
             invs2: vec![F::zero(); r],
             low2_delta: vec![F::zero(); r2],
-            low2_denoms: vec![F::zero(); r2],
-            low2_prefix: vec![F::zero(); r2],
             low2_invs: vec![F::zero(); r2],
             low2_invs2: vec![F::zero(); r2],
             low4_delta: vec![F::zero(); r4],
-            low4_denoms: vec![F::zero(); r4],
-            low4_prefix: vec![F::zero(); r4],
             low4_invs: vec![F::zero(); r4],
             low4_invs2: vec![F::zero(); r4],
             low8_delta: vec![F::zero(); r8],
-            low8_denoms: vec![F::zero(); r8],
-            low8_prefix: vec![F::zero(); r8],
             low8_invs: vec![F::zero(); r8],
             low8_invs2: vec![F::zero(); r8],
         }
+    }
+
+    #[inline]
+    fn shifted_inverses(&mut self, tau: F<N>) -> Result<(), ()> {
+        for (j, &delta) in self.delta.iter().enumerate() {
+            let d = delta - tau;
+            if d == F::zero() {
+                return Err(());
+            }
+            if N <= 16 {
+                self.invs[j] = d.recip();
+            } else {
+                self.denoms[j] = d;
+            }
+        }
+        if N > 16 && !batch_recip(&self.denoms, &mut self.prefix, &mut self.invs) {
+            for (out, &d) in self.invs.iter_mut().zip(&self.denoms) {
+                *out = d.recip();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -875,8 +932,6 @@ fn warm_start_mp<const M: usize, const H: usize>(
     mut hi: F<M>,
     mut tau: F<M>,
     iters: usize,
-    denoms: &mut [F<M>],
-    prefix: &mut [F<M>],
     invs: &mut [F<M>],
     invs2: &mut [F<M>],
     h_invs2: &mut [F<H>],
@@ -889,29 +944,18 @@ fn warm_start_mp<const M: usize, const H: usize>(
     let four = two + two;
     let half = two.recip();
     for _ in 0..iters {
-        if M <= 16 {
-            for j in 0..r {
-                let d = delta[j] - tau;
-                if d == F::zero() || !d.is_finite() {
-                    return None;
-                }
-                let inv = d.recip();
-                if !inv.is_finite() {
-                    return None;
-                }
-                invs[j] = inv;
-            }
-        } else {
-            for j in 0..r {
-                let d = delta[j] - tau;
-                if d == F::zero() || !d.is_finite() {
-                    return None;
-                }
-                denoms[j] = d;
-            }
-            if !batch_recip(denoms, prefix, invs) {
+        // Warm starts only use M = 2, 4 or 8. Their direct reciprocal
+        // path consumes a difference immediately and stores no prefixes.
+        for j in 0..r {
+            let d = delta[j] - tau;
+            if d == F::zero() || !d.is_finite() {
                 return None;
             }
+            let inv = d.recip();
+            if !inv.is_finite() {
+                return None;
+            }
+            invs[j] = inv;
         }
         if k + 1 == r {
             let psi = rho * F::dot_slices(z2, invs);
@@ -1206,8 +1250,6 @@ fn solve_secular_root<const N: usize>(
                 hi.to_precision::<2>(),
                 tau.to_precision::<2>(),
                 1,
-                &mut sc.low2_denoms,
-                &mut sc.low2_prefix,
                 &mut sc.low2_invs,
                 &mut sc.low2_invs2,
                 &mut empty_h,
@@ -1235,8 +1277,6 @@ fn solve_secular_root<const N: usize>(
                 hi.to_precision::<4>(),
                 tau.to_precision::<4>(),
                 1,
-                &mut sc.low4_denoms,
-                &mut sc.low4_prefix,
                 &mut sc.low4_invs,
                 &mut sc.low4_invs2,
                 &mut sc.low2_invs2,
@@ -1264,8 +1304,6 @@ fn solve_secular_root<const N: usize>(
                 hi.to_precision::<8>(),
                 tau.to_precision::<8>(),
                 1,
-                &mut sc.low8_denoms,
-                &mut sc.low8_prefix,
                 &mut sc.low8_invs,
                 &mut sc.low8_invs2,
                 &mut sc.low4_invs2,
@@ -1279,29 +1317,7 @@ fn solve_secular_root<const N: usize>(
         }
 
         for iter in 0..max_iter {
-            if N <= 16 {
-                for j in 0..r {
-                    let denom = sc.delta[j] - tau;
-                    if denom == F::zero() {
-                        return Err(());
-                    }
-                    sc.invs[j] = denom.recip();
-                }
-            } else {
-                for j in 0..r {
-                    let denom = sc.delta[j] - tau;
-                    if denom == F::zero() {
-                        return Err(());
-                    }
-                    sc.denoms[j] = denom;
-                }
-                let ok_batch = batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs);
-                if !ok_batch {
-                    for j in 0..r {
-                        sc.invs[j] = sc.denoms[j].recip();
-                    }
-                }
-            }
+            sc.shifted_inverses(tau)?;
             let psi = rho * F::dot_slices(z2, &sc.invs);
             let fval = F::one() + psi;
             if !fval.is_finite() {
@@ -1393,6 +1409,8 @@ fn solve_secular_root<const N: usize>(
             val_f64 >= 0.0
         } else {
             let mid = d[k] + gap * half;
+            // Only this rare midpoint fallback needs denominators at N <= 16.
+            sc.denoms.resize(r, F::zero());
             for j in 0..r {
                 sc.denoms[j] = d[j] - mid;
             }
@@ -1445,8 +1463,6 @@ fn solve_secular_root<const N: usize>(
             hi.to_precision::<2>(),
             tau.to_precision::<2>(),
             1,
-            &mut sc.low2_denoms,
-            &mut sc.low2_prefix,
             &mut sc.low2_invs,
             &mut sc.low2_invs2,
             &mut empty_h,
@@ -1474,8 +1490,6 @@ fn solve_secular_root<const N: usize>(
             hi.to_precision::<4>(),
             tau.to_precision::<4>(),
             1,
-            &mut sc.low4_denoms,
-            &mut sc.low4_prefix,
             &mut sc.low4_invs,
             &mut sc.low4_invs2,
             &mut sc.low2_invs2,
@@ -1503,8 +1517,6 @@ fn solve_secular_root<const N: usize>(
             hi.to_precision::<8>(),
             tau.to_precision::<8>(),
             1,
-            &mut sc.low8_denoms,
-            &mut sc.low8_prefix,
             &mut sc.low8_invs,
             &mut sc.low8_invs2,
             &mut sc.low4_invs2,
@@ -1518,29 +1530,7 @@ fn solve_secular_root<const N: usize>(
     }
 
     for iter in 0..max_iter {
-        if N <= 16 {
-            for j in 0..r {
-                let denom = sc.delta[j] - tau;
-                if denom == F::zero() {
-                    return Err(());
-                }
-                sc.invs[j] = denom.recip();
-            }
-        } else {
-            for j in 0..r {
-                let denom = sc.delta[j] - tau;
-                if denom == F::zero() {
-                    return Err(());
-                }
-                sc.denoms[j] = denom;
-            }
-            let ok_batch = batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs);
-            if !ok_batch {
-                for j in 0..r {
-                    sc.invs[j] = sc.denoms[j].recip();
-                }
-            }
-        }
+        sc.shifted_inverses(tau)?;
         let psi = rho * F::dot_slices(&z2[..=k], &sc.invs[..=k]);
         let phi = rho * F::dot_slices(&z2[k + 1..r], &sc.invs[k + 1..r]);
         let fval = F::one() + psi + phi;

@@ -48,44 +48,7 @@ impl PanelResidues {
         };
         let mut store_a = Vec::new();
         let av = av_raw.compact(&mut store_a, &Split::Serial);
-        let (lo_a, hi_a) = av.exponent_range()?;
-        if lo_a == i64::MAX {
-            return None;
-        }
-        let da = hi_a - lo_a;
-        if da > MAX_SPREAD {
-            return None;
-        }
-        let k_max = rows.max(cols);
-        let p_bits = F::<N>::PRECISION_BITS as f64;
-        let needed = 2.0 * p_bits + (da + db_budget) as f64 + (k_max.max(1) as f64).log2() + 3.0;
-        let plan = Plan::new(k_max, needed)?;
-        if plan.bits > CACHE_MAX_BITS {
-            return None;
-        }
-        let count = plan.count();
-        let residues = CachedResidues::from_view(
-            av,
-            &lo_a.into(),
-            da,
-            &plan,
-            0..count,
-            &Split::Serial,
-            None,
-        );
-        Some(Self {
-            rows,
-            cols,
-            ld: av.ld,
-            prime_stride: av.len(),
-            lo_a,
-            db_budget,
-            plan,
-            residues,
-            v_res: Vec::new(),
-            y_acc: Vec::new(),
-            prod: Vec::new(),
-        })
+        Self::encode(av, rows, cols, db_budget, false)
     }
 
     /// Symmetric specialization of [`Self::new`] for an `m × m` symmetric
@@ -114,7 +77,17 @@ impl PanelResidues {
             cols: 1,
             ld: tri,
         };
-        let (lo_a, hi_a) = av_tri.exponent_range()?;
+        Self::encode(av_tri, m, m, db_budget, true)
+    }
+
+    fn encode<const N: usize>(
+        av: View<'_, N>,
+        rows: usize,
+        cols: usize,
+        db_budget: i64,
+        symmetric: bool,
+    ) -> Option<Self> {
+        let (lo_a, hi_a) = av.exponent_range()?;
         if lo_a == i64::MAX {
             return None;
         }
@@ -122,28 +95,38 @@ impl PanelResidues {
         if da > MAX_SPREAD {
             return None;
         }
+        let k_max = rows.max(cols);
         let p_bits = F::<N>::PRECISION_BITS as f64;
-        let needed = 2.0 * p_bits + (da + db_budget) as f64 + (m.max(1) as f64).log2() + 3.0;
-        let plan = Plan::new(m, needed)?;
+        let needed = 2.0 * p_bits + (da + db_budget) as f64 + (k_max.max(1) as f64).log2() + 3.0;
+        let plan = Plan::new(k_max, needed)?;
         if plan.bits > CACHE_MAX_BITS {
             return None;
         }
         let count = plan.count();
-        let tri_residues = CachedResidues::from_view(
-            av_tri,
+        let (ld, prime_stride) = if symmetric {
+            (rows, rows * cols)
+        } else {
+            (av.ld, av.len())
+        };
+        let storage =
+            symmetric.then(|| CachedResidues::with_capacity(plan.bits, count * prime_stride));
+        let mut residues = CachedResidues::from_view(
+            av,
             &lo_a.into(),
             da,
             &plan,
             0..count,
             &Split::Serial,
-            None,
+            storage,
         );
-        let residues = tri_residues.expand_symmetric_upper(m, count);
+        if symmetric {
+            residues.expand_symmetric_upper(rows, count);
+        }
         Some(Self {
-            rows: m,
-            cols: m,
-            ld: m,
-            prime_stride: m * m,
+            rows,
+            cols,
+            ld,
+            prime_stride,
             lo_a,
             db_budget,
             plan,

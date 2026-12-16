@@ -1033,17 +1033,19 @@ impl Store {
 }
 
 impl CachedResidues {
+    pub(super) fn with_capacity(bits: u32, len: usize) -> Self {
+        if bits <= 24 {
+            Self::Narrow(Vec::with_capacity(len), Vec::with_capacity(len))
+        } else {
+            Self::Wide(Vec::with_capacity(len))
+        }
+    }
+
     /// `len` residues of `bits`-bit primes (in `reusable` when given),
     /// written by `fill` through the raw store; `fill` writes every entry,
     /// so nothing is cleared first.
     pub(super) fn filled(bits: u32, len: usize, reusable: Option<Self>, fill: impl FnOnce(Store)) -> Self {
-        let mut stored = reusable.unwrap_or_else(|| {
-            if bits <= 24 {
-                Self::Narrow(Vec::with_capacity(len), Vec::with_capacity(len))
-            } else {
-                Self::Wide(Vec::with_capacity(len))
-            }
-        });
+        let mut stored = reusable.unwrap_or_else(|| Self::with_capacity(bits, len));
         fill(match &mut stored {
             Self::Narrow(lo, hi) => Store::Narrow(lo.as_mut_ptr(), hi.as_mut_ptr()),
             Self::Wide(w) => Store::Wide(w.as_mut_ptr()),
@@ -1065,6 +1067,38 @@ impl CachedResidues {
         }
     }
 
+    /// Expand the packed upper triangle inside the final prime-major
+    /// allocation. Walk primes and columns backwards, since each column
+    /// moves to the right. Mirror only after that prime has been unpacked.
+    pub(super) fn expand_symmetric_upper(&mut self, m: usize, count: usize) {
+        fn expand<T: Copy + Default>(data: &mut Vec<T>, m: usize, count: usize) {
+            let tri = m * (m + 1) / 2;
+            let sq = m * m;
+            debug_assert_eq!(data.len(), count * tri);
+            data.resize(count * sq, T::default());
+            for q in (0..count).rev() {
+                let dst = q * sq;
+                for j in (0..m).rev() {
+                    let src = q * tri + j * (j + 1) / 2;
+                    data.copy_within(src..src + j + 1, dst + j * m);
+                }
+                let square = &mut data[dst..dst + sq];
+                for j in 0..m {
+                    for i in 0..j {
+                        square[j + i * m] = square[i + j * m];
+                    }
+                }
+            }
+        }
+        match self {
+            Self::Narrow(lo, hi) => {
+                expand(lo, m, count);
+                expand(hi, m, count);
+            }
+            Self::Wide(w) => expand(w, m, count),
+        }
+    }
+
     /// Every prime's residues of `x` (prime-major, each prime's entries in
     /// the view's layout; in `reusable` when given) over `split`'s ways by
     /// whole panels, a block of each way's entries at a time: the block's
@@ -1072,61 +1106,6 @@ impl CachedResidues {
     /// operand is written, read back and unmapped (BFSS L13 t5: 4 GB per
     /// leaf Y). Each residue is its entry's exact chunk sum reduced once,
     /// so blocks and ways do not change the store.
-    /// Expand prime-major packed upper-triangle residues (`count × m*(m+1)/2`,
-    /// column-major `i <= j`) into full symmetric column-major `count × m²`.
-    pub(super) fn expand_symmetric_upper(&self, m: usize, count: usize) -> Self {
-        let tri = m * (m + 1) / 2;
-        let sq = m * m;
-        let bits = match self {
-            Self::Narrow(_, _) => 24,
-            Self::Wide(_) => 25,
-        };
-        Self::filled(bits, count * sq, None, |store| match (self, store) {
-            (Self::Narrow(src_lo, src_hi), Store::Narrow(dst_lo, dst_hi)) => {
-                debug_assert_eq!(src_lo.len(), count * tri);
-                debug_assert_eq!(src_hi.len(), count * tri);
-                for q in 0..count {
-                    // SAFETY: `q < count`, `src` has `count * tri`, `dst` has `count * sq`.
-                    unsafe {
-                        let s_lo = src_lo.as_ptr().add(q * tri);
-                        let s_hi = src_hi.as_ptr().add(q * tri);
-                        let d_lo = dst_lo.add(q * sq);
-                        let d_hi = dst_hi.add(q * sq);
-                        let mut idx = 0usize;
-                        for j in 0..m {
-                            std::ptr::copy_nonoverlapping(s_lo.add(idx), d_lo.add(j * m), j + 1);
-                            std::ptr::copy_nonoverlapping(s_hi.add(idx), d_hi.add(j * m), j + 1);
-                            for i in 0..j {
-                                *d_lo.add(j + i * m) = *s_lo.add(idx + i);
-                                *d_hi.add(j + i * m) = *s_hi.add(idx + i);
-                            }
-                            idx += j + 1;
-                        }
-                    }
-                }
-            }
-            (Self::Wide(src_w), Store::Wide(dst_w)) => {
-                debug_assert_eq!(src_w.len(), count * tri);
-                for q in 0..count {
-                    // SAFETY: `q < count`, `src` has `count * tri`, `dst` has `count * sq`.
-                    unsafe {
-                        let s_w = src_w.as_ptr().add(q * tri);
-                        let d_w = dst_w.add(q * sq);
-                        let mut idx = 0usize;
-                        for j in 0..m {
-                            std::ptr::copy_nonoverlapping(s_w.add(idx), d_w.add(j * m), j + 1);
-                            for i in 0..j {
-                                *d_w.add(j + i * m) = *s_w.add(idx + i);
-                            }
-                            idx += j + 1;
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
-        })
-    }
-
     pub(super) fn from_view<const N: usize>(
         x: View<'_, N>,
         lo: &Windows,
