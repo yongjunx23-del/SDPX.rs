@@ -6,5 +6,5 @@
   "tol_infeas_rel": "1e-30",
   "tol_ktratio": "1e-30",
   "max_iter": 500,
-  "find_dual_feasible": true
+  "find_dual_feasible": false
 }
