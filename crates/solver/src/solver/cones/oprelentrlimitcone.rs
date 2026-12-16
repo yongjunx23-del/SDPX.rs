@@ -1552,7 +1552,7 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
     }
 
     /// y = Hs x = N·D·Nᵀx.
-    fn hs_prod(&self, y: &mut [T], x: &[T]) {
+    pub(in crate::solver) fn hs_prod(&self, y: &mut [T], x: &[T]) {
         struct LimitHsScratch<T> {
             oh: Vec<T>,
             oa: Vec<T>,

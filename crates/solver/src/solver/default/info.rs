@@ -511,7 +511,7 @@ where
             && self.pinf_cert_ratio < tol_infeas_rel
     }
 
-    fn is_dual_infeasible(
+    pub(in crate::solver) fn is_dual_infeasible(
         &self,
         _residuals: &DefaultResiduals<T>,
         tol_infeas_abs: T,

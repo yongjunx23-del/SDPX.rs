@@ -492,7 +492,7 @@ fn block_forward_abs_matches_materialized<T: FloatT>() {
     )
     .unwrap();
     let x = vec![c::<T>(7), c(1), c(1), c(2), c(-1), c(3), c(-3)];
-    let (scale, got) = op.block_forward_abs(0, &x);
+    let got = op.block_forward_abs(0, &x);
 
     let materialized = op.materialize();
     let mut expected = vec![T::zero(); rows];
@@ -503,13 +503,31 @@ fn block_forward_abs_matches_materialized<T: FloatT>() {
     }
     assert!(expected.iter().all(|&v| v > T::zero()));
     for (&actual, &want) in got.iter().zip(&expected) {
-        let actual = scale * T::from_f64(actual).unwrap();
-        let bound = c::<T>(64) * T::from_f64(f64::EPSILON).unwrap() * want;
+        let bound = c::<T>(64) * T::epsilon() * want;
         assert!(
             (actual - want).abs() <= bound,
             "actual={actual}, expected={want}"
         );
     }
+}
+
+#[test]
+fn block_forward_abs_keeps_a_small_row_at_target_precision() {
+    let one = Bits256::one();
+    let tiny = (one + one).powi(-1100);
+    let block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![-one, tiny],
+        weights: vec![-one],
+    };
+    let op = SampledOperator::new(CscMatrix::zeros((3, 1)), vec![block]).unwrap();
+    let got = op.block_forward_abs(0, &[-one]);
+    assert_eq!(got[0], one);
+    assert_eq!(got[2], tiny * tiny);
 }
 
 #[test]

@@ -34,8 +34,6 @@ pub struct DefaultKKTSystem<T> {
     fixed_tau: bool,
     // The constant column's HSD terms, kept until the next factorization.
     const_terms: Option<HsdTerms<T>>,
-    // The next affine step takes prepared cone bounds.
-    prepared_affine: bool,
     // Operator relative entropy rows of A and a row plan over the cone
     // workers, built at the first solve that takes their Δs from AΔx.
     ore_rows: Option<(Vec<usize>, SparseParallel)>,
@@ -121,7 +119,6 @@ where
             pre2: (Vec::new(), Vec::new()),
             fixed_tau: false,
             const_terms: None,
-            prepared_affine: false,
             ore_rows: None,
             linear_plan: None,
             f64_retained_needed: None,
@@ -186,10 +183,6 @@ where
         }
     }
 
-    pub(crate) fn set_prepared_affine(&mut self, prepared: bool) {
-        self.prepared_affine = prepared;
-    }
-
     pub(crate) fn update_affine(
         &mut self,
         data: &DefaultProblemData<T>,
@@ -214,7 +207,6 @@ where
                     let (rhs_x, rhs_z) = self.batch_rhs[width..].split_at_mut(n);
                     rhs_x.copy_from_slice(&rhs.x);
                     rhs_z.waxpby(T::one(), &variables.s, -T::one(), &rhs.z);
-                    self.kktsolver.skip_refinement(0, self.prepared_affine);
                     let ok = self.kktsolver.solve_many(
                         n,
                         &self.batch_rhs[width..],
@@ -245,7 +237,6 @@ where
                 self.batch_rhs[n..width].copy_from_slice(&data.b);
                 self.batch_rhs[width..width + n].copy_from_slice(&rhs.x);
                 self.batch_rhs[width + n..].waxpby(T::one(), &variables.s, -T::one(), &rhs.z);
-                self.kktsolver.skip_refinement(1, self.prepared_affine);
                 let ok =
                     self.kktsolver
                         .solve_many(n, &self.batch_rhs, &mut self.batch_out, 2, settings);

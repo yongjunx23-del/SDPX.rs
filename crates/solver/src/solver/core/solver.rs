@@ -726,6 +726,18 @@ impl<T: FloatT> Solver<T> {
             self.info.status = SolverStatus::CallbackTerminated;
             return Flow::Stop;
         }
+        if state.iter == 0
+            && self.data.m == 0
+            && self.data.P.nnz() == 0
+            && self.info.is_dual_infeasible(
+                &self.residuals,
+                self.settings.tol_infeas_abs,
+                self.settings.tol_infeas_rel,
+            )
+        {
+            self.info.status = SolverStatus::DualInfeasible;
+            return Flow::Stop;
+        }
         let is_done = self
             .info
             .check_termination(&self.residuals, &self.settings, state.iter);
@@ -827,8 +839,6 @@ impl<T: FloatT> Solver<T> {
             .affine_step_rhs(&self.residuals, &self.variables, &self.cones);
         }}
         let mut ok: bool;
-        // Matches the prepared affine step length below.
-        self.kktsystem.set_prepared_affine(state.iter > 1);
         timeit! {"kkt update"; {
             ok = self.kktsystem.update_affine(&self.data, &self.cones, &self.step_rhs, &self.variables, &self.settings);
         }}
@@ -1194,6 +1204,19 @@ impl<T: FloatT> Solver<T> {
 
     /// Find an initial condition.
     fn default_start(&mut self) {
+        // For an unconstrained linear objective, K = 0 has no solution
+        // for a nonzero cost RHS. Start with its exact recession ray so
+        // the ordinary original-coordinate certificate can check it.
+        if self.data.m == 0 && self.data.P.nnz() == 0 {
+            self.variables.unit_initialization(&self.cones);
+            let norm = self.data.q.norm_inf();
+            if norm > T::zero() {
+                for (x, &q) in self.variables.x.iter_mut().zip(&self.data.q) {
+                    *x = -q / norm;
+                }
+            }
+            return;
+        }
         let mut dual_start = false;
         if self.cones.is_symmetric() {
             // set all scalings to identity (or zero for the zero cone)

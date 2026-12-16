@@ -183,7 +183,7 @@ pub struct DirectLDLKKTSolver<T> {
     /// Certified mixed-precision `f64` block-Cholesky preconditioner for high-precision dense KKT.
     pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond<T>>,
     /// True while `mixed_precond` holds the active factor and full-precision `ldlsolver.refactor` is deferred.
-    pub(super) mixed_active: bool,
+    pub(in crate::solver::kkt) mixed_active: bool,
     /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
     deferred_shift: Option<T>,
 }
@@ -567,10 +567,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             if !self.mixed_active || flags.iter().all(|ok| *ok) {
                 return flags;
             }
-            let timer = crate::receipt::start();
-            let promoted = self.promote_to_full_precision();
-            crate::receipt::finish("ir.promote", timer);
-            if !promoted {
+            if !self.promote_if_mixed() {
                 return vec![false; cols];
             }
         }
@@ -904,6 +901,18 @@ where
         }
 
         is_success
+    }
+
+    /// An eliminated system can pass the reduced check yet fail after
+    /// recovery. Allow exactly the same one-way promotion for that RHS.
+    pub(crate) fn promote_if_mixed(&mut self) -> bool {
+        if !self.mixed_active {
+            return false;
+        }
+        let timer = crate::receipt::start();
+        let ok = self.promote_to_full_precision();
+        crate::receipt::finish("ir.promote", timer);
+        ok
     }
 
     /// Materialize the deferred full-precision factorization when mixed-precision

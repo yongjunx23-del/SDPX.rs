@@ -239,9 +239,6 @@ pub(crate) struct CondensedKKTSolver<T: FloatT> {
     candidate: Vec<T>,
     /// Continue stalled outer refinements with GMRES-IR (`refine_further`).
     gmres_continuation: bool,
-    /// `solve_many` column left unrefined, and whether its step bounds are
-    /// prepared (`skip_refinement`).
-    unrefined: Option<(usize, bool)>,
     batch_rhs: Vec<T>,
     batch_out: Vec<T>,
     batch_mats: Vec<Matrix<T>>,
@@ -260,9 +257,6 @@ pub(crate) struct CondensedKKTSolver<T: FloatT> {
     // Rows holding sampled linear entries outside zero blocks (cached):
     // the aligned prepare republishes their scaled values.
     linear_scaled_rows: Option<Vec<usize>>,
-    // |A| of the ordinary (non-sampled) rows in binary64 units of its largest
-    // entry, for the zero-cone rounding floor (`at_floor`); built on first use.
-    linear_abs: std::sync::OnceLock<(T, Vec<f64>)>,
     retained_rhs: Vec<T>,
     pool: Option<Arc<rayon::ThreadPool>>,
     parallel_assembly: bool,
@@ -722,7 +716,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             error: vec![T::zero(); n + m],
             candidate: vec![T::zero(); n + m],
             gmres_continuation: false,
-            unrefined: None,
             batch_rhs: Vec::new(),
             batch_out: Vec::new(),
             batch_mats: Vec::new(),
@@ -736,7 +729,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             workh: vec![T::zero(); m],
             workh_partial: false,
             linear_scaled_rows: None,
-            linear_abs: Default::default(),
             retained_rhs: vec![T::zero(); nr],
             pool,
             parallel_assembly,
@@ -1739,12 +1731,22 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
         }
         crate::algebra::add_assign(ez, &self.workh);
-        // Matrix-free ORE rows hold by construction: recovery defines
-        // `z_k = Hs⁻¹ (A_k x - b_k)`; refinement corrects `x` alone.
+        // The matrix-free ORE equation is stored in inverse-Hessian
+        // coordinates. Check Hs⁻¹(bz − Ax) + z there, even after adding
+        // a correction, without ever building the dense Hs.
         for block in &self.blocks {
             if let Scaling::OreElim(o) = &block.scaling {
                 if o.cone.matrix_free() {
-                    ez[block.rows.clone()].fill(T::zero());
+                    let r = block.rows.clone();
+                    if T::IS_MPFR {
+                        let scratch = &mut self.workh[r.clone()];
+                        o.cone.hess_mul(scratch, &ez[r.clone()]);
+                        ez[r.clone()].copy_from_slice(&z[r]);
+                        crate::algebra::add_assign(&mut ez[block.rows.clone()], scratch);
+                        scratch.fill(T::zero());
+                    } else {
+                        ez[r].fill(T::zero());
+                    }
                 }
             }
         }

@@ -520,60 +520,21 @@ impl<T: FloatT> SampledOperator<T> {
         Some(jobs)
     }
 
-    /// `Σ_p |A[row,p] x[p]|` over the rows of `block` (from its `row_start`),
-    /// in binary64 units of the returned scale (the block's largest |w·x|
-    /// times its largest |q|²); terms that underflow there drop out.
-    pub(crate) fn block_forward_abs(&self, block: usize, x: &[T]) -> (T, Vec<f64>) {
-        let b = &self.blocks[block];
-        let (h, kmax) = (b.basis_rows, b.basis_cols);
-        let mut acc = vec![0f64; b.row_count()];
-        let wx: Vec<T> = (0..b.column_count())
-            .map(|c| (b.weights[c] * x[b.column_start + c]).abs())
+    /// |A| |x| for this block. Use the ordinary forward kernel at T
+    /// precision with nonnegative factors and no signed basis cache.
+    pub(crate) fn block_forward_abs(&self, block: usize, x: &[T]) -> Vec<T> {
+        let mut b = self.blocks[block].clone();
+        let mut out = vec![T::zero(); b.row_count()];
+        for v in b.basis.iter_mut().chain(&mut b.weights) {
+            *v = v.abs();
+        }
+        let values: Vec<T> = x[b.column_start..b.column_start + b.column_count()]
+            .iter()
+            .map(|v| v.abs())
             .collect();
-        let amax = wx.iter().fold(T::zero(), |m, &v| T::max(m, v));
-        let qmax = b.basis.iter().fold(T::zero(), |m, &v| T::max(m, v.abs()));
-        if kmax == 0 || amax == T::zero() || qmax == T::zero() {
-            return (T::zero(), acc);
-        }
-        let f = |v: T| v.to_f64().unwrap_or(0.0);
-        let a: Vec<f64> = wx.iter().map(|&v| f(v / amax)).collect();
-        let q: Vec<f64> = b.basis.iter().map(|&v| f(v.abs() / qmax)).collect();
-        let mut panel = vec![0f64; h * kmax];
-        let mut m_rs = vec![0f64; h * h];
-        let mut p = 0;
-        for s in 0..b.dim {
-            for r in 0..=s {
-                for k in 0..kmax {
-                    let ak = a[p + k];
-                    let src = &q[k * h..(k + 1) * h];
-                    let dst = &mut panel[k * h..(k + 1) * h];
-                    for (d, &qv) in dst.iter_mut().zip(src) {
-                        *d = ak * qv;
-                    }
-                }
-                crate::algebra::gemm_f64_ab(
-                    b'N', b'T', h, h, kmax, 1.0, &panel, h, &q, h, 0.0, &mut m_rs, h,
-                );
-                if r == s {
-                    for j in 0..h {
-                        let base = triangular_number(s * h + j) + r * h;
-                        for i in 0..j {
-                            acc[base + i] += m_rs[i + j * h] * std::f64::consts::SQRT_2;
-                        }
-                        acc[base + j] += m_rs[j + j * h];
-                    }
-                } else {
-                    for j in 0..h {
-                        let base = triangular_number(s * h + j) + r * h;
-                        for i in 0..h {
-                            acc[base + i] += m_rs[i + j * h] * std::f64::consts::FRAC_1_SQRT_2;
-                        }
-                    }
-                }
-                p += kmax;
-            }
-        }
-        (amax * qmax * qmax, acc)
+        b.column_start = 0;
+        SampledBlockWorkspace::forward_cached(&b, &values, T::one(), None, |i, term| out[i] = term);
+        out
     }
 }
 
@@ -669,6 +630,16 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
         b: &SampledBlock<T>,
         x: &[T],
         alpha: T,
+        store: impl FnMut(usize, T),
+    ) {
+        Self::forward_cached(b, x, alpha, self.q_fwd_cache.as_mut(), store);
+    }
+
+    fn forward_cached(
+        b: &SampledBlock<T>,
+        x: &[T],
+        alpha: T,
+        mut cache: Option<&mut ResidueCache>,
         mut store: impl FnMut(usize, T),
     ) {
         let h = b.basis_rows;
@@ -701,7 +672,7 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                         inv_sqrt2,
                         square,
                         panel,
-                        self.q_fwd_cache.as_mut(),
+                        cache.as_deref_mut(),
                         &mut store,
                     );
                 }

@@ -1871,7 +1871,7 @@ impl<T: FloatT> OpRelEntropyCone<T> {
     }
 
     /// y = Hs x = N·D·Nᵀx.
-    fn hs_prod(&self, y: &mut [T], x: &[T]) {
+    pub(in crate::solver) fn hs_prod(&self, y: &mut [T], x: &[T]) {
         let n = self.n;
         let m = triangular_number(n);
         let nn = n * n;
