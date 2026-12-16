@@ -184,9 +184,8 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             (self.work1, self.work2) = (e, dx);
             return None;
         }
-        let mut target: Vec<T> = (0..cols)
-            .map(|c| self.mixed_target(tol[c], &x[column(c)], four))
-            .collect();
+        let mut target = vec![T::zero(); cols];
+        self.mixed_targets(&tol, x, &all, four, &mut target);
         if target.iter().any(|t| !t.is_finite()) {
             (self.work1, self.work2) = (e, dx);
             return None;
@@ -206,8 +205,10 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             Vec::new()
         };
         let mut step = 0usize;
+        let mut act = Vec::with_capacity(cols);
         while step < max_steps && active.iter().any(|&a| a) {
-            let act: Vec<usize> = (0..cols).filter(|&c| active[c]).collect();
+            act.clear();
+            act.extend((0..cols).filter(|&c| active[c]));
             step += 1;
             self.counters.linear_solves += act.len() as u64;
             self.counters.refinements += act.len() as u64;
@@ -284,8 +285,8 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                         break;
                     }
                     // w = K * z_buf via exact residual with rhs = None (returns -K*z).
-                    let mut z_neg = z_buf.clone();
-                    let wnorm = self.refine_residual(&mut w_buf, None, &mut z_neg, &[0], 1)[0];
+                    // The exact row path restores its input before returning.
+                    let wnorm = self.refine_residual(&mut w_buf, None, &mut z_buf, &[0], 1)[0];
                     if !wnorm.is_finite() {
                         break;
                     }
@@ -311,7 +312,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                     if trial.is_finite() && trial < norme[c] {
                         x[r.clone()].copy_from_slice(&dx[r.clone()]);
                         norme[c] = trial;
-                        target[c] = self.mixed_target(tol[c], &x[r], four);
+                        self.mixed_targets(&tol, x, &[c], four, &mut target);
                     }
                 }
             }
@@ -329,10 +330,10 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             .collect();
         if !need_cert.is_empty() {
             let cert = self.refine_residual(&mut e, Some(b), x, &need_cert, cols);
+            self.mixed_targets(&tol, x, &need_cert, four, &mut target);
             let mut polish = Vec::new();
             for &c in &need_cert {
                 norme[c] = cert[c];
-                target[c] = self.mixed_target(tol[c], &x[column(c)], four);
                 if norme[c].is_finite() && target[c].is_finite() && norme[c] > target[c] {
                     polish.push(c);
                 }
@@ -359,7 +360,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                             let r = column(c);
                             x[r.clone()].copy_from_slice(&dx[r.clone()]);
                             norme[c] = recert[c];
-                            target[c] = self.mixed_target(tol[c], &x[r], four);
+                            self.mixed_targets(&tol, x, &[c], four, &mut target);
                         }
                     }
                 }
@@ -594,22 +595,28 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         ok
     }
 
-    /// Compute a finite mixed-precision acceptance target `max(tol, mult * floor)`.
-    /// Returns `NaN` if either `tol` or the rounding floor is non-finite so the
-    /// caller never accepts a non-finite error threshold and falls back cleanly.
-    fn mixed_target(&mut self, tol: T, x_col: &[T], mult: T) -> T {
-        if !tol.is_finite() {
-            return T::nan();
+    /// Recompute each target from its current iterate. The usual IPM pair
+    /// shares a matrix scan, never a norm, threshold or acceptance decision.
+    fn mixed_targets(&mut self, tol: &[T], x: &[T], cols: &[usize], mult: T, target: &mut [T]) {
+        let full = self.KKT.n;
+        let col = |c: usize| &x[c * full..(c + 1) * full];
+        let mut set = |c: usize, floor: T| {
+            let scaled = floor * mult;
+            target[c] = if tol[c].is_finite() && floor.is_finite() && scaled.is_finite() {
+                T::max(tol[c], scaled)
+            } else {
+                T::nan()
+            };
+        };
+        if let &[a, b] = cols {
+            let [u, v] = self.rounding_floors([col(a), col(b)]);
+            set(a, u);
+            set(b, v);
+        } else {
+            for &c in cols {
+                set(c, self.rounding_floor(col(c)));
+            }
         }
-        let floor = self.rounding_floor(x_col);
-        if !floor.is_finite() {
-            return T::nan();
-        }
-        let scaled = floor * mult;
-        if !scaled.is_finite() {
-            return T::nan();
-        }
-        T::max(tol, scaled)
     }
 
     /// `4u·‖|K||x|‖∞`: the residual level below which rounding the refined `x`
@@ -617,6 +624,10 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// maximum to `T` before multiplying by `4` (avoiding `f64::MAX / 4` overflow),
     /// falling back to exact `T`-precision accumulation when binary64 overflows.
     fn rounding_floor(&mut self, x: &[T]) -> T {
+        self.rounding_floors([x])[0]
+    }
+
+    fn rounding_floors<const C: usize>(&mut self, xs: [&[T]; C]) -> [T; C] {
         let kkt = &self.KKT;
         let abs = self.abs_kkt.get_or_insert_with(|| {
             kkt.nzval
@@ -624,49 +635,66 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 .map(|v| v.to_f64().unwrap_or(f64::INFINITY).abs())
                 .collect()
         });
-        let xa: Vec<f64> = x
-            .iter()
-            .map(|v| v.to_f64().unwrap_or(f64::INFINITY).abs())
-            .collect();
-        let mut acc = vec![0.0f64; kkt.n];
-        for j in 0..kkt.n {
-            for p in kkt.colptr[j]..kkt.colptr[j + 1] {
-                let i = kkt.rowval[p];
-                acc[i] += abs[p] * xa[j];
-                if i != j {
-                    acc[j] += abs[p] * xa[i];
-                }
-            }
-        }
-        let max = acc.into_iter().fold(0.0f64, f64::max);
-        let four: T = (4.0).as_T();
-        let max_t = if max.is_finite() {
-            T::from_f64(max).unwrap()
-        } else {
-            // Recompute || |K| |x| ||_inf in working precision `T` for extreme exponents.
-            let mut acc_t = vec![T::zero(); kkt.n];
-            for j in 0..kkt.n {
-                let xj = x[j].abs();
-                for p in kkt.colptr[j]..kkt.colptr[j + 1] {
-                    let i = kkt.rowval[p];
-                    let aij = kkt.nzval[p].abs();
-                    acc_t[i] += aij * xj;
-                    if i != j {
-                        acc_t[j] += aij * x[i].abs();
+        let maxima = crate::algebra::scratch::with_scratch(
+            |(xa, acc): &mut (Vec<[f64; C]>, Vec<[f64; C]>)| {
+                xa.clear();
+                xa.extend(
+                    (0..kkt.n).map(|j| xs.map(|x| x[j].to_f64().unwrap_or(f64::INFINITY).abs())),
+                );
+                acc.clear();
+                acc.resize(kkt.n, [0.0; C]);
+                // Each accumulator sees exactly the original (j, p) order.
+                for j in 0..kkt.n {
+                    for p in kkt.colptr[j]..kkt.colptr[j + 1] {
+                        let i = kkt.rowval[p];
+                        for c in 0..C {
+                            acc[i][c] += abs[p] * xa[j][c];
+                            if i != j {
+                                acc[j][c] += abs[p] * xa[i][c];
+                            }
+                        }
                     }
                 }
+                let mut maxima = [0.0f64; C];
+                for row in acc.iter() {
+                    for c in 0..C {
+                        maxima[c] = maxima[c].max(row[c]);
+                    }
+                }
+                maxima
+            },
+        );
+        std::array::from_fn(|c| {
+            let (max, x) = (maxima[c], xs[c]);
+            let four: T = (4.0).as_T();
+            let max_t = if max.is_finite() {
+                T::from_f64(max).unwrap()
+            } else {
+                // Recompute || |K| |x| ||_inf in working precision `T` for extreme exponents.
+                let mut acc_t = vec![T::zero(); kkt.n];
+                for j in 0..kkt.n {
+                    let xj = x[j].abs();
+                    for p in kkt.colptr[j]..kkt.colptr[j + 1] {
+                        let i = kkt.rowval[p];
+                        let aij = kkt.nzval[p].abs();
+                        acc_t[i] += aij * xj;
+                        if i != j {
+                            acc_t[j] += aij * x[i].abs();
+                        }
+                    }
+                }
+                acc_t.into_iter().fold(T::zero(), T::max)
+            };
+            if !max_t.is_finite() {
+                return T::nan();
             }
-            acc_t.into_iter().fold(T::zero(), T::max)
-        };
-        if !max_t.is_finite() {
-            return T::nan();
-        }
-        let floor = (max_t * four) * T::epsilon();
-        if floor.is_finite() {
-            floor
-        } else {
-            T::nan()
-        }
+            let floor = (max_t * four) * T::epsilon();
+            if floor.is_finite() {
+                floor
+            } else {
+                T::nan()
+            }
+        })
     }
 
     /// `e = b − K·x` (or `−K·x` when `b` is `None`) and its infinity norm for
@@ -1261,6 +1289,16 @@ mod tests {
             let mut x_probe = vec![T::zero(); n];
             x_probe[0] = bv;
             let floor = solver.rounding_floor(&x_probe);
+            let second = vec![two; n];
+            let second_floor = solver.rounding_floor(&second);
+            assert_eq!(
+                solver.rounding_floors([&x_probe, &second]),
+                [floor, second_floor]
+            );
+            assert_eq!(
+                solver.rounding_floors([&second, &x_probe]),
+                [second_floor, floor]
+            );
             assert!(
                 floor.is_finite() && floor > T::zero(),
                 "rounding_floor must be finite and positive for extreme exponent {bv}, got {floor}"
