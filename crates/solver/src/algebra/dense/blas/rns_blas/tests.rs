@@ -1491,6 +1491,22 @@ fn syrk_rows_upper_shared_parallel_matches_serial() {
 }
 
 #[test]
+fn streamed_slot_limit_applies_to_the_first_and_later_windows() {
+    let split = Split::Serial;
+    let entries = [(0i128, 64usize)];
+    // A 2x2 triangle needs 3 * (ceil((64+192)/64)+2) = 18 slots.
+    let make = |limit| ChunkedSlots::new(2, entries.into_iter(), &split, limit);
+    assert!(make(17).is_none());
+    let mut exact = make(18).unwrap();
+    assert!(exact.widen([(-64, 64)].into_iter(), &split).is_none());
+    // The failed growth must leave the first window usable.
+    assert!(exact.widen(entries.into_iter(), &split).is_some());
+    let mut extra = make(21).unwrap();
+    assert!(extra.widen([(-64, 64)].into_iter(), &split).is_some());
+    assert!(extra.widen([(64, 64)].into_iter(), &split).is_none());
+}
+
+#[test]
 fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
     // Four exponent groups in flight. A non-aligned off-diagonal
     // rectangle is cut into tiles, including a final one-column tail.
@@ -1506,7 +1522,7 @@ fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
         .unwrap();
     for height in [k, 401] {
         let mut actual = vec![F::zero(); m * m];
-        assert!(syrk_panels(m, &mut actual, Some(&pool), |push| b
+        assert!(syrk_panels(m, &mut actual, Some(&pool), 0, |push| b
             .chunks(height * m)
             .all(push)));
         for j in 0..m {

@@ -2043,6 +2043,7 @@ pub(super) struct ChunkedSlots {
     base: i64,
     base128: i128,
     slots_per: usize,
+    max_slots: usize,
     chunks: Vec<Mutex<Vec<i128>>>,
 }
 
@@ -2051,8 +2052,9 @@ impl ChunkedSlots {
 
     /// Allocate chunked slots for an `m × m` packed upper triangle spanning
     /// `groups`, where each item is `(group_base_exp, plan_total_bits)`.
-    /// Returns `None` if exponents overflow or exceed `SLOT_BUDGET`.
-    pub(super) fn new<I>(m: usize, groups: I, split: &Split<'_>) -> Option<Self>
+    /// Returns `None` if exponents overflow or exceed the same budget used
+    /// by subsequent windows.
+    pub(super) fn new<I>(m: usize, groups: I, split: &Split<'_>, max_slots: usize) -> Option<Self>
     where
         I: Iterator<Item = (i128, usize)> + Clone,
     {
@@ -2060,7 +2062,7 @@ impl ChunkedSlots {
         let base = i64::try_from(base128).ok()?;
         let slots_per = Self::width(base128, groups)?;
         let outputs = m * (m + 1) / 2;
-        if slots_per.saturating_mul(outputs) > SLOT_BUDGET {
+        if slots_per.saturating_mul(outputs) > max_slots {
             return None;
         }
         let n_chunks = outputs.div_ceil(Self::CHUNK_SIZE);
@@ -2080,6 +2082,7 @@ impl ChunkedSlots {
             base,
             base128,
             slots_per,
+            max_slots,
             chunks,
         })
     }
@@ -2108,7 +2111,7 @@ impl ChunkedSlots {
         if width == old {
             return Some(());
         }
-        if width.saturating_mul(self.outputs) > SLOT_BUDGET {
+        if width.saturating_mul(self.outputs) > self.max_slots {
             return None;
         }
         self.base = i64::try_from(origin).ok()?;

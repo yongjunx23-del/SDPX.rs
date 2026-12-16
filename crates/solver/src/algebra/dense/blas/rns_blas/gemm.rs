@@ -1059,6 +1059,7 @@ pub(crate) fn gemm_blocks_upper<const N: usize>(
             )
         }),
         &split,
+        SLOT_BUDGET,
     ) else {
         crate::receipt::finish("rns.block_gemm", timer);
         return false;
@@ -1155,7 +1156,7 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     if m == 0 {
         return true;
     }
-    syrk_panels(m, out, pool, |push| push(b))
+    syrk_panels(m, out, pool, 0, |push| push(b))
 }
 
 /// Feed consecutive row panels into one integer accumulator. A window
@@ -1164,11 +1165,15 @@ pub(crate) fn syrk_panels<const N: usize>(
     m: usize,
     out: &mut [F<N>],
     pool: Option<&rayon::ThreadPool>,
+    saved_bytes: usize,
     generate: impl FnOnce(&mut dyn FnMut(&[F<N>]) -> bool) -> bool,
 ) -> bool {
     let timer = crate::receipt::start();
     let mut acc = None;
-    let ok = generate(&mut |rows| accumulate_rows(m, rows, pool, &mut acc));
+    // The exact accumulator can use the memory saved by streaming the
+    // operand. Wider windows must obey the same limit as the first one.
+    let max_slots = SLOT_BUDGET.saturating_add(saved_bytes / std::mem::size_of::<i128>());
+    let ok = generate(&mut |rows| accumulate_rows(m, rows, pool, &mut acc, max_slots));
     if ok {
         if let Some(slots) = acc {
             slots.finish(out, &split_plan(pool, u128::MAX));
@@ -1195,6 +1200,7 @@ fn accumulate_rows<const N: usize>(
     b: &[F<N>],
     pool: Option<&rayon::ThreadPool>,
     acc: &mut Option<ChunkedSlots>,
+    max_slots: usize,
 ) -> bool {
     debug_assert!(m > 0 && b.len() % m == 0);
     let k = b.len() / m;
@@ -1295,7 +1301,7 @@ fn accumulate_rows<const N: usize>(
             return false;
         }
     } else {
-        *acc = ChunkedSlots::new(m, bounds, &split);
+        *acc = ChunkedSlots::new(m, bounds, &split, max_slots);
     }
     let Some(slots) = acc.as_ref() else {
         return false;

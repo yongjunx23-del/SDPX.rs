@@ -548,7 +548,11 @@ impl<const N: usize> XgemmScalar for F<N> {
             return false;
         }
         let rows = panel.len() / m;
-        super::rns_blas::syrk_panels(m, c, pool, |push| {
+        let saved = k
+            .saturating_mul(m)
+            .saturating_sub(panel.len())
+            .saturating_mul(std::mem::size_of::<Self>());
+        super::rns_blas::syrk_panels(m, c, pool, saved, |push| {
             let mut start = 0;
             while start < k {
                 let tile = &mut panel[..rows.min(k - start) * m];

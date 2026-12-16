@@ -1325,6 +1325,7 @@ impl<T: FloatT> EliminatedRows<T> {
             let panel = &mut soc.b_rows;
             self.gram_work
                 .add_upper(k_soc, soc.sharded, &self.out, schur, pool, |dst| {
+                    let panel_len = panel.len();
                     if streamed {
                         if T::xsyrk_row_panels_exact(d, k_soc, panel, dst, pool, &mut fill) {
                             return;
@@ -1336,6 +1337,12 @@ impl<T: FloatT> EliminatedRows<T> {
                     fill(0, panel);
                     if T::IS_MPFR {
                         exact_gram_upper(d, k_soc, panel, GramLayout::Rows, None, dst, pool, None);
+                        // Exponent ranges depend on the current scaling. One
+                        // exceptional step must not disable future streaming.
+                        if streamed {
+                            panel.truncate(panel_len);
+                            panel.shrink_to_fit();
+                        }
                     } else {
                         // Row-major B is column-major Bᵀ.
                         let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
