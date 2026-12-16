@@ -2058,13 +2058,7 @@ impl ChunkedSlots {
     {
         let base128 = groups.clone().map(|(e, _)| e).min().unwrap_or(0);
         let base = i64::try_from(base128).ok()?;
-        let mut top = 0usize;
-        for (exp, bits) in groups {
-            let shift = usize::try_from(exp - base128).ok()?;
-            let g_top = shift.checked_add(bits)?.checked_add(192)?;
-            top = top.max(g_top);
-        }
-        let slots_per = top.div_ceil(64) + 2;
+        let slots_per = Self::width(base128, groups)?;
         let outputs = m * (m + 1) / 2;
         if slots_per.saturating_mul(outputs) > SLOT_BUDGET {
             return None;
@@ -2084,6 +2078,50 @@ impl ChunkedSlots {
             slots_per,
             chunks,
         })
+    }
+
+    fn width(base: i128, groups: impl Iterator<Item = (i128, usize)>) -> Option<usize> {
+        let mut top = 0;
+        for (exp, bits) in groups {
+            let shift = usize::try_from(exp - base).ok()?;
+            top = top.max(shift.checked_add(bits)?.checked_add(192)?);
+        }
+        Some(top.div_ceil(64) + 2)
+    }
+
+    /// Make room for another panel without rounding earlier contributions.
+    /// Lower the origin by whole words so existing signed slots just move.
+    /// No worker has access between panel calls.
+    pub(super) fn widen<I>(&mut self, groups: I) -> Option<()>
+    where
+        I: Iterator<Item = (i128, usize)> + Clone,
+    {
+        let lo = groups.clone().map(|(e, _)| e).min()?.min(self.base128);
+        let pad = usize::try_from(self.base128 - lo).ok()?.div_ceil(64);
+        let origin = self.base128 - 64 * pad as i128;
+        let old = self.slots_per;
+        let width = Self::width(origin, groups)?.max(old.checked_add(pad)?);
+        if width == old {
+            return Some(());
+        }
+        if width.saturating_mul(self.outputs) > SLOT_BUDGET {
+            return None;
+        }
+        self.base = i64::try_from(origin).ok()?;
+        self.base128 = origin;
+        self.slots_per = width;
+        for chunk in &mut self.chunks {
+            let slots = chunk.get_mut().unwrap();
+            let count = slots.len() / old;
+            slots.resize(count * width, 0);
+            for i in (0..count).rev() {
+                let at = i * width;
+                slots.copy_within(i * old..(i + 1) * old, at + pad);
+                slots[at..at + pad].fill(0);
+                slots[at + pad + old..at + width].fill(0);
+            }
+        }
+        Some(())
     }
 
     /// Reconstruct one output chunk `c` from per-prime `i32` residues into

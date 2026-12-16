@@ -269,7 +269,7 @@ pub(super) struct SocPanel<T> {
     pub(super) uniform_dim: Option<usize>,
     /// Row-major `k × d` copy of constant A rows (filled on first assembly).
     pub(super) a_rows: Vec<T>,
-    /// Row-major `k × d` workspace for `B_k = W_k⁻¹A_k`.
+    /// Reusable, block-aligned window of the scaled rows `B = W⁻¹A`.
     pub(super) b_rows: Vec<T>,
     pub(super) filled: bool,
     /// True when blocks are distributed across MPI ranks (`world.size() > 1`).
@@ -955,12 +955,24 @@ impl<T: FloatT> EliminatedRows<T> {
             } else {
                 Vec::new()
             };
+            // Uniform cones can be scaled a panel at a time. Keep small
+            // operands contiguous to avoid the cost of extra CRT windows.
+            let panel_rows = match uniform_dim {
+                Some(dim)
+                    if T::IS_MPFR
+                        && T::residue_gram_applies(d, k_soc, false)
+                        && k_soc * d >= (32 << 20) / std::mem::size_of::<T>() =>
+                {
+                    k_soc.min(dim * 512)
+                }
+                _ => k_soc,
+            };
             SocPanel {
                 blocks: soc_blocks,
                 k: k_soc,
                 uniform_dim,
                 a_rows: vec![T::zero(); k_soc * d],
-                b_rows: vec![T::zero(); k_soc * d],
+                b_rows: vec![T::zero(); panel_rows * d],
                 filled: false,
                 sharded: soc_sharded,
                 block_row_offsets,
@@ -1214,7 +1226,6 @@ impl<T: FloatT> EliminatedRows<T> {
                 }
                 soc.filled = true;
             }
-            let scale_timer = crate::receipt::start();
             let sqrt2 = T::SQRT_2();
             let run_one =
                 |(blk, (a_blk, b_blk)): (&SocPanelBlock<T>, (&[T], &mut [T]))| match blk.kind {
@@ -1237,72 +1248,72 @@ impl<T: FloatT> EliminatedRows<T> {
                         scale_psd2_panel_block(blk, rinv, sqrt2, a_blk, b_blk, d);
                     }
                 };
-            if let Some(dim) = soc.uniform_dim {
-                let stride = dim * d;
-                match pool.filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) => pool.install(|| {
-                        soc.blocks
-                            .par_iter()
-                            .zip(
-                                soc.a_rows
-                                    .par_chunks_exact(stride)
-                                    .zip(soc.b_rows.par_chunks_exact_mut(stride)),
-                            )
-                            .for_each(run_one);
-                    }),
-                    None => soc
-                        .blocks
-                        .iter()
-                        .zip(
-                            soc.a_rows
-                                .chunks_exact(stride)
-                                .zip(soc.b_rows.chunks_exact_mut(stride)),
-                        )
-                        .for_each(run_one),
-                }
-            } else {
-                let mut a_rest = soc.a_rows.as_slice();
-                let mut b_rest = soc.b_rows.as_mut_slice();
-                let mut items: Vec<(&SocPanelBlock<T>, (&[T], &mut [T]))> =
-                    Vec::with_capacity(soc.blocks.len());
-                for blk in &soc.blocks {
-                    let len = blk.dim * d;
-                    let (a_blk, at) = a_rest.split_at(len);
-                    let (b_blk, bt) = std::mem::take(&mut b_rest).split_at_mut(len);
-                    a_rest = at;
-                    b_rest = bt;
-                    items.push((blk, (a_blk, b_blk)));
-                }
-                match pool.filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) => pool.install(|| items.into_par_iter().for_each(run_one)),
-                    None => items.into_iter().for_each(run_one),
-                }
-            }
-            crate::receipt::finish("elim.soc_scale", scale_timer);
             let k_soc = soc.k;
+            let input = &soc.a_rows;
+            let descriptors = &soc.blocks;
+            let uniform_dim = soc.uniform_dim;
+            let mut fill = |row: usize, dst: &mut [T]| {
+                let timer = crate::receipt::start();
+                let a = &input[row * d..row * d + dst.len()];
+                if let Some(dim) = uniform_dim {
+                    let stride = dim * d;
+                    let desc = &descriptors[row / dim..row / dim + dst.len() / stride];
+                    match pool.filter(|p| p.current_num_threads() > 1) {
+                        Some(pool) => pool.install(|| {
+                            desc.par_iter()
+                                .zip(
+                                    a.par_chunks_exact(stride)
+                                        .zip(dst.par_chunks_exact_mut(stride)),
+                                )
+                                .for_each(run_one);
+                        }),
+                        None => desc
+                            .iter()
+                            .zip(a.chunks_exact(stride).zip(dst.chunks_exact_mut(stride)))
+                            .for_each(run_one),
+                    }
+                } else {
+                    // Different block heights use the original full panel.
+                    let (mut a_rest, mut b_rest) = (a, dst);
+                    let mut items = Vec::with_capacity(descriptors.len());
+                    for blk in descriptors {
+                        let len = blk.dim * d;
+                        let (a_blk, at) = a_rest.split_at(len);
+                        let (b_blk, bt) = b_rest.split_at_mut(len);
+                        a_rest = at;
+                        b_rest = bt;
+                        items.push((blk, (a_blk, b_blk)));
+                    }
+                    match pool.filter(|p| p.current_num_threads() > 1) {
+                        Some(pool) => pool.install(|| items.into_par_iter().for_each(run_one)),
+                        None => items.into_iter().for_each(run_one),
+                    }
+                }
+                crate::receipt::finish("elim.soc_scale", timer);
+            };
+            let panel = &mut soc.b_rows;
             self.gram_work
                 .add_upper(k_soc, soc.sharded, &self.out, schur, pool, |dst| {
+                    if panel.len() < input.len() {
+                        if T::xsyrk_row_panels_exact(d, k_soc, panel, dst, pool, &mut fill) {
+                            return;
+                        }
+                        // Out-of-range exponents: reconstruct the operand for
+                        // the existing exact fallback, never add rounded tiles.
+                        panel.resize(input.len(), T::zero());
+                    }
+                    fill(0, panel);
                     if T::IS_MPFR {
-                        exact_gram_upper(
-                            d,
-                            k_soc,
-                            &soc.b_rows,
-                            GramLayout::Rows,
-                            None,
-                            dst,
-                            pool,
-                            None,
-                        );
+                        exact_gram_upper(d, k_soc, panel, GramLayout::Rows, None, dst, pool, None);
                     } else {
-                        // `soc.b_rows` is row-major `k × d`, which is column-major `d × k` (`Bᵀ`),
-                        // so `BᵀB = M·Mᵀ` via `xsyrk('U', 'N', d, k, ...)` with zero copy/transpose.
+                        // Row-major B is column-major Bᵀ.
                         let tile = pool.map_or(1, |p| d.div_ceil(p.current_num_threads()).max(1));
                         crate::algebra::syrk_upper_dispatch(
                             b'N',
                             d,
                             k_soc,
                             T::one(),
-                            &soc.b_rows,
+                            panel,
                             d,
                             dst,
                             pool,

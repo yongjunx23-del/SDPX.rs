@@ -1345,6 +1345,59 @@ fn two_cover_congruence_matches_full() {
 }
 
 #[test]
+fn syrk_panels_accumulate_before_rounding_and_expand_both_ends() {
+    use super::super::XgemmScalar;
+    let (m, k) = (29, 123);
+    let mut rng = Lcg(0xaab1_8267_5498_dbed);
+    let mut a = random::<4>(&mut rng, m * k, 9);
+    // An empty first panel, then large and tiny values that require the
+    // signed accumulator to grow in both directions. The final panel is short.
+    for (i, row) in a.chunks_exact_mut(m).enumerate() {
+        if i < 25 {
+            row.fill(F::zero());
+        } else {
+            let shift = [0, 0, -257, 191, -311][i / 25];
+            for v in row {
+                *v = v.scale_pow2(shift);
+            }
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let marker = F::<4>::from_f64(3.25).unwrap();
+    for lanes in [None, Some(&pool)] {
+        let mut dst = vec![marker; m * m];
+        let mut panel = vec![F::<4>::zero(); m * 25];
+        let mut next = 0;
+        assert!(F::<4>::xsyrk_row_panels_exact(
+            m,
+            k,
+            &mut panel,
+            &mut dst,
+            lanes,
+            &mut |row, b| {
+                assert_eq!(row, next);
+                next += b.len() / m;
+                b.copy_from_slice(&a[row * m..next * m]);
+            }
+        ));
+        assert_eq!(next, k);
+        for j in 0..m {
+            for i in 0..m {
+                let want = if i > j {
+                    marker
+                } else {
+                    F::<4>::dot_fma((0..k).map(|r| (&a[r * m + i], &a[r * m + j])))
+                };
+                assert_eq!(dst[i + j * m].exact_encode(), want.exact_encode());
+            }
+        }
+    }
+}
+
+#[test]
 fn syrk_rows_upper_matches_exact_dots_serial_and_pooled() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     let mut rng = Lcg(0x51a7_128);

@@ -1154,13 +1154,41 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     if m == 0 {
         return true;
     }
-    if k == 0 {
-        for j in 0..m {
-            out[j * m..j * m + j + 1].fill(F::zero());
-        }
-        return true;
-    }
+    syrk_panels(m, out, pool, |push| push(b))
+}
+
+/// Feed consecutive row panels into one integer accumulator. A window
+/// failure leaves the caller free to rebuild the unrounded full operand.
+pub(crate) fn syrk_panels<const N: usize>(
+    m: usize,
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+    generate: impl FnOnce(&mut dyn FnMut(&[F<N>]) -> bool) -> bool,
+) -> bool {
     let timer = crate::receipt::start();
+    let mut acc = None;
+    let ok = generate(&mut |rows| accumulate_rows(m, rows, pool, &mut acc));
+    if ok {
+        if let Some(slots) = acc {
+            slots.finish(out, &split_plan(pool, u128::MAX));
+        } else {
+            for j in 0..m {
+                out[j * m..j * m + j + 1].fill(F::zero());
+            }
+        }
+    }
+    crate::receipt::finish("rns.syrk_rows", timer);
+    ok
+}
+
+fn accumulate_rows<const N: usize>(
+    m: usize,
+    b: &[F<N>],
+    pool: Option<&rayon::ThreadPool>,
+    acc: &mut Option<ChunkedSlots>,
+) -> bool {
+    debug_assert!(m > 0 && b.len() % m == 0);
+    let k = b.len() / m;
     let split = split_plan(pool, u128::MAX);
     let scan_row = |row: &[F<N>]| -> Option<[i64; 2]> {
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
@@ -1175,15 +1203,10 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
         Split::Ways(_) => b.par_chunks_exact(m).map(scan_row).collect(),
     };
     let Some(windows) = windows else {
-        crate::receipt::finish("rns.syrk_rows", timer);
         return false;
     };
     let mut ids: Vec<usize> = (0..k).filter(|&r| windows[r][0] <= windows[r][1]).collect();
     if ids.is_empty() {
-        for j in 0..m {
-            out[j * m..j * m + j + 1].fill(F::zero());
-        }
-        crate::receipt::finish("rns.syrk_rows", timer);
         return true;
     }
     ids.sort_unstable_by_key(|&r| (windows[r][0], r));
@@ -1203,7 +1226,11 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     // in shared-parallel mode, groups execute one at a time across all workers, so
     // larger 256-row groups cut CRT passes 3× and keep GEMM inner dimension full.
     let est_primes = (2.0 * precision / 27.0).ceil() as usize;
-    let likely_shared = total_ways > 1 && est_primes.saturating_mul(outputs) > TILED_PROD_LIMIT;
+    // A short, wide panel exposes too few independent groups for a large
+    // pool. Split its prime products across workers instead of idling them.
+    let by_prime = m >= 96 && total_ways >= 8 && k < total_ways.saturating_mul(64);
+    let likely_shared =
+        by_prime || (total_ways > 1 && est_primes.saturating_mul(outputs) > TILED_PROD_LIMIT);
     let max_group_rows = if likely_shared {
         256
     } else {
@@ -1235,12 +1262,10 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
         let kr = end - pos;
         let spread = hi - lo;
         if spread > MAX_SPREAD {
-            crate::receipt::finish("rns.syrk_rows", timer);
             return false;
         }
         let needed = 2.0 * (precision + spread as f64) + (kr as f64).log2() + 3.0;
         let Some(plan) = Plan::new(kr, needed) else {
-            crate::receipt::finish("rns.syrk_rows", timer);
             return false;
         };
         let chunk = &ids[pos..end];
@@ -1258,16 +1283,20 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
         });
     }
     groups.sort_by(|x, y| y.cost.total_cmp(&x.cost));
-    let Some(slots) = ChunkedSlots::new(
-        m,
-        groups.iter().map(|g| {
-            (
-                2i128 * g.lo as i128,
-                g.plan.count().saturating_mul(g.plan.bits as usize),
-            )
-        }),
-    ) else {
-        crate::receipt::finish("rns.syrk_rows", timer);
+    let bounds = groups.iter().map(|g| {
+        (
+            2i128 * g.lo as i128,
+            g.plan.count().saturating_mul(g.plan.bits as usize),
+        )
+    });
+    if let Some(slots) = acc {
+        if slots.widen(bounds).is_none() {
+            return false;
+        }
+    } else {
+        *acc = ChunkedSlots::new(m, bounds);
+    }
+    let Some(slots) = acc.as_ref() else {
         return false;
     };
     let mut tiles = Vec::new();
@@ -1311,7 +1340,8 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     // `TILED_PROD_LIMIT` (where the per-worker path would otherwise allocate
     // 64 full `CrtAccumulator`s = 15–30 GiB on 64 cores at `m >= 750`, 512-bit).
     // For smaller `m`, the zero-barrier per-worker `prod_i32` path is fastest.
-    let shared_parallel = total_ways > 1 && max_count.saturating_mul(outputs) > TILED_PROD_LIMIT;
+    let shared_parallel =
+        by_prime || (total_ways > 1 && max_count.saturating_mul(outputs) > TILED_PROD_LIMIT);
     if shared_parallel {
         let mut prod_i32: Vec<i32> = Vec::new();
         let mut br: Vec<f64> = Vec::new();
@@ -1453,8 +1483,6 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
                 &split,
             );
         }
-        slots.finish(out, &split);
-        crate::receipt::finish("rns.syrk_rows", timer);
         return true;
     }
     let ways = total_ways.min(groups.len()).max(1);
@@ -1565,8 +1593,6 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
         );
     };
     run_ways(&split, ways, build);
-    slots.finish(out, &split);
-    crate::receipt::finish("rns.syrk_rows", timer);
     true
 }
 

@@ -536,6 +536,26 @@ impl<const N: usize> XgemmScalar for F<N> {
         // cost far more per term than residue products already at 128 bits.
         Self::residue_gram_applies(m, rows, false) && super::rns_blas::gemm_blocks_upper(m, blocks, c, pool)
     }
+    fn xsyrk_row_panels_exact(
+        m: usize,
+        k: usize,
+        panel: &mut [Self],
+        c: &mut [Self],
+        pool: Option<&rayon::ThreadPool>,
+        fill: &mut dyn FnMut(usize, &mut [Self]),
+    ) -> bool {
+        if !Self::residue_gram_applies(m, k, false) || m == 0 || panel.len() < m {
+            return false;
+        }
+        let rows = panel.len() / m;
+        super::rns_blas::syrk_panels(m, c, pool, |push| {
+            (0..k).step_by(rows).all(|start| {
+                let tile = &mut panel[..rows.min(k - start) * m];
+                fill(start, tile);
+                push(tile)
+            })
+        })
+    }
     fn xsyrk_rows_upper_exact(
         m: usize,
         k: usize,
