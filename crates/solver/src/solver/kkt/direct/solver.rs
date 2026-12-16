@@ -1173,6 +1173,85 @@ mod parallel_residual_tests {
     use super::*;
     use crate::solver::core::ScalingStrategy;
 
+    fn certify_positive_separator<T: FloatT>() {
+        use crate::solver::kkt::ldl::{
+            arrow::tests::{check_shared_solves, shared_kkt, shared_rhs},
+            qdldl::QDLDLDirectLDLSolver,
+        };
+        let (k, signs, _) = shared_kkt::<T>(4, 88, 32, 64);
+        let (n, m) = (384, 64);
+        let end = k.colptr[n];
+        let p = CscMatrix::new(
+            n,
+            n,
+            k.colptr[..=n].to_vec(),
+            k.rowval[..end].to_vec(),
+            k.nzval[..end].to_vec(),
+        );
+        let (mut row, mut col, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for j in n..k.n {
+            for q in k.colptr[j]..k.colptr[j + 1] - 1 {
+                row.push(j - n);
+                col.push(k.rowval[q]);
+                vals.push(k.nzval[q]);
+            }
+        }
+        let a = CscMatrix::new_from_triplets(m, n, row, col, vals);
+        let cones = CompositeCone::new(&[SupportedConeT::ZeroConeT(m)]);
+        let mut settings = CoreSettings::<T>::default();
+        settings.static_regularization_enable = true;
+        settings.iterative_refinement_enable = true;
+        settings.iterative_refinement_abstol = T::epsilon();
+        settings.iterative_refinement_reltol = T::epsilon() * T::from_i32(4).unwrap();
+        let mut solver = DirectLDLKKTSolver::new(&p, &a, &cones, m, n, &settings);
+        assert_eq!(solver.KKT.rowval, k.rowval);
+        assert_eq!(solver.KKT.colptr, k.colptr);
+        solver.KKT.nzval.copy_from_slice(&k.nzval);
+        solver.ldlsolver.update_prefix(&k.nzval);
+        let mut qd = QDLDLDirectLDLSolver::new(&k, &signs, &settings, None);
+        assert!(qd.refactor(&k));
+        let b = shared_rhs(k.n, 3);
+        let mut reference = vec![T::zero(); b.len()];
+        qd.solve_many(&k, &mut reference, &mut b.clone(), 3);
+        for threads in [1, 2] {
+            let pool = (threads == 2).then(|| {
+                std::sync::Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(2)
+                        .build()
+                        .unwrap(),
+                )
+            });
+            solver.set_factor_pool(pool.clone());
+            solver.set_residual_pool(pool);
+            // Force the *numeric* Arrow factor here. A successful binary64
+            // preconditioner would otherwise skip it entirely at 128 bits.
+            let mut factor = settings.clone();
+            factor.iterative_refinement_enable = false;
+            assert!(solver.factor_with_shift(&factor, Some(T::from_f64(1. / 1048576.).unwrap())));
+            assert!(!solver.mixed_active);
+            assert_eq!(solver.linear_solver_info().name, "arrow");
+            assert_eq!(solver.KKT.nzval, k.nzval);
+            let mut x = vec![T::zero(); b.len()];
+            assert!(solver
+                .solve_many(n, &b, &mut x, 3, &settings)
+                .into_iter()
+                .all(|ok| ok));
+            check_shared_solves(&k, &b, &x, &reference);
+            solver.setrhs(&b[..n], &b[n..k.n]);
+            let (u, v) = x[..k.n].split_at_mut(n);
+            assert!(solver.solve(Some(u), Some(v), &settings));
+            assert_eq!(solver.linear_solver_info().name, "arrow");
+            check_shared_solves(&k, &b, &x, &reference);
+        }
+    }
+
+    #[test]
+    fn positive_separator_direct_residual() {
+        certify_positive_separator::<f64>();
+        certify_positive_separator::<sdpx_arithmetic::Bits128>();
+    }
+
     #[test]
     fn phase_api_sparse_shift_restores_signed_diagonal() {
         let p = CscMatrix::<f64>::zeros((0, 0));

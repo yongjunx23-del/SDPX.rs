@@ -99,232 +99,362 @@ fn twins<T: FloatT>(
     }
 }
 
-/// One bit per original negative border column. OR all the members' rows:
-/// neither a repeated edge nor two different twins double count a column.
-fn masks<T: FloatT>(
-    k: &CscMatrix<T>,
-    owner: &[usize],
-    local: &[usize],
-    nodes: usize,
-    t: usize,
-) -> Vec<u64> {
-    let words = t.div_ceil(64);
-    let mut masks = vec![0; nodes * words];
-    if t != 0 {
-        for_each_coupling(k, owner, |v, id| {
-            let col = local[id];
-            masks[v * words + col / 64] |= 1 << (col % 64);
-        });
+/// Actual distinct external ids. In the common [+...+, -...-] order all
+/// hits on one column are consecutive within a node. Interleaved signs can
+/// revisit a column, so sort and deduplicate only the unordered lists.
+fn external<T: FloatT>(k: &CscMatrix<T>, owner: &[usize], count: usize) -> Vec<Vec<usize>> {
+    let mut columns = vec![Vec::new(); count];
+    for_each_coupling(k, owner, |v, id| {
+        let row = &mut columns[v];
+        if row.last() != Some(&id) {
+            row.push(id);
+        }
+    });
+    for row in &mut columns {
+        if !row.is_sorted() {
+            row.sort_unstable();
+            row.dedup();
+        }
     }
-    masks
+    columns
 }
 
-fn degree(mask: &[u64]) -> usize {
-    mask.iter().map(|x| x.count_ones() as usize).sum()
+const NONE: usize = usize::MAX;
+
+/// Iterative low-link DFS, also used with one hub absent to expose
+/// two-vertex cuts. A child whose subtree cannot reach above its parent
+/// separates that subtree. Rank by the weight on opposite sides of the
+/// split; promotion cost and actual border unions are evaluated separately.
+fn cuts(nodes: &[Node], skip: usize, limit: usize) -> Vec<usize> {
+    let n = nodes.len();
+    let mut order = vec![NONE; n];
+    let mut low = vec![0; n];
+    let mut size = vec![0; n];
+    let mut stack = Vec::new();
+    let mut parts = Vec::new();
+    let mut rank = vec![0u128; n];
+    let mut clock = 0;
+    for root in 0..n {
+        if root == skip || order[root] != NONE || nodes[root].edges.is_empty() {
+            continue;
+        }
+        stack.push((root, 0));
+        while let Some(&mut (v, ref mut next)) = stack.last_mut() {
+            if *next == 0 {
+                order[v] = clock;
+                low[v] = clock;
+                clock += 1;
+                size[v] = nodes[v].ids.len();
+            }
+            if let Some(&w) = nodes[v].edges.get(*next) {
+                *next += 1;
+                if w == skip {
+                    continue;
+                }
+                if order[w] == NONE {
+                    stack.push((w, 0));
+                } else {
+                    // Including the parent is harmless: equality is a cut.
+                    low[v] = low[v].min(order[w]);
+                }
+            } else {
+                stack.pop();
+                if let Some(&(parent, _)) = stack.last() {
+                    low[parent] = low[parent].min(low[v]);
+                    size[parent] += size[v];
+                    if low[v] >= order[parent] {
+                        parts.push((parent, size[v]));
+                    }
+                }
+            }
+        }
+        for (p, child) in parts.drain(..) {
+            let rest = size[root] - nodes[p].ids.len() - child;
+            rank[p] += child as u128 * rest as u128;
+        }
+    }
+    let mut ids: Vec<_> = (0..n).filter(|&v| rank[v] != 0).collect();
+    let key = |&v: &usize| (std::cmp::Reverse(rank[v]), nodes[v].ids.len(), v);
+    if ids.len() > limit {
+        ids.select_nth_unstable_by_key(limit, key);
+        ids.truncate(limit);
+    }
+    ids.sort_unstable_by_key(key);
+    ids
+}
+
+/// No graph walk per original vertex. At most seven low-link passes and
+/// 64 cost passes on the quotient. Preserve degree prefixes for larger cuts,
+/// but first consider genuine cuts on their own, without unrelated hubs.
+fn proposals(nodes: &[Node], limits: &[usize]) -> Vec<Vec<usize>> {
+    let mut hubs = Vec::new();
+    for (v, node) in nodes.iter().enumerate() {
+        if node.edges.len() >= 2 && node.ids.len() <= limits[node.component] {
+            let degree: usize = node.edges.iter().map(|&i| nodes[i].ids.len()).sum();
+            hubs.push((std::cmp::Reverse(degree), node.ids.len(), v));
+        }
+    }
+    hubs.sort_unstable();
+    let pivots = cuts(nodes, NONE, 12);
+    let mut trials: Vec<_> = pivots.iter().map(|&v| vec![v]).collect();
+    for &(_, _, v) in hubs.iter().filter(|h| !pivots.contains(&h.2)).take(6) {
+        for w in cuts(nodes, v, 3) {
+            if nodes[v].component == nodes[w].component && !pivots.contains(&w) {
+                trials.push(vec![v, w]);
+            }
+        }
+    }
+    for len in 2..=pivots.len() {
+        trials.push(pivots[..len].to_vec());
+    }
+    let mut left = limits.to_vec();
+    let mut prefix = Vec::new();
+    for (_, weight, v) in hubs {
+        let cap = &mut left[nodes[v].component];
+        if weight <= *cap {
+            *cap -= weight;
+            prefix.push(v);
+            if prefix.len() > 1 || !pivots.contains(&v) {
+                trials.push(prefix.clone());
+            }
+            if trials.len() == 64 {
+                break;
+            }
+        }
+    }
+    trials
+}
+
+struct Search<'a> {
+    nodes: &'a [Node],
+    external: &'a [Vec<usize>],
+    seen: Vec<usize>,
+    stack: Vec<usize>,
+}
+
+impl Search<'_> {
+    /// Use global ids as stamps, so a negative neighbor counts once across
+    /// all twins and a promoted supernode counts exactly its member count.
+    fn measure(&mut self, removed: &[bool], labels: &mut [usize]) -> Cost {
+        self.seen.fill(NONE);
+        labels.fill(NONE);
+        let mut cost = Cost::default();
+        for v in 0..self.nodes.len() {
+            if removed[v] || labels[v] != NONE {
+                continue;
+            }
+            let label = cost.leaves;
+            let (mut g, mut q) = (0, 0);
+            self.stack.push(v);
+            labels[v] = label;
+            while let Some(i) = self.stack.pop() {
+                g += self.nodes[i].ids.len();
+                for &id in &self.external[i] {
+                    if self.seen[id] != label {
+                        self.seen[id] = label;
+                        q += 1;
+                    }
+                }
+                for &j in &self.nodes[i].edges {
+                    if removed[j] {
+                        let id = self.nodes[j].ids[0];
+                        if self.seen[id] != label {
+                            self.seen[id] = label;
+                            q += self.nodes[j].ids.len();
+                        }
+                    } else if labels[j] == NONE {
+                        labels[j] = label;
+                        self.stack.push(j);
+                    }
+                }
+            }
+            cost.add(g, q);
+        }
+        cost
+    }
+}
+
+fn sparse_component(g: &[usize], entries: &[usize]) -> bool {
+    let m = g.len() as u128;
+    g.len() >= MIN_COMPONENT
+        && 4 * g.iter().map(|&i| entries[i] as u128).sum::<u128>() < m * (m + 1)
+}
+
+/// AMD reports divisions and multiply-subtract pairs. Allow up to twice
+/// its real arithmetic count for the dense kernels. Cauchy gives a cheap
+/// lower bound from the stored off-diagonal entries alone.
+fn beats_sparse<T: FloatT>(k: &CscMatrix<T>, work3: u128, amd: &mut Option<AmdOrdering>) -> bool {
+    let off = k.nnz().saturating_sub(k.n) as u128;
+    if work3 * k.n as u128 <= 6 * off * off {
+        return true;
+    }
+    let info = &amd.get_or_insert_with(|| super::super::amd_order(k)).2;
+    work3 <= 6 * (info.n_div as u128 + 2 * info.n_mult_subs_ldl as u128)
 }
 
 pub(super) fn choose<T: FloatT>(
     k: &CscMatrix<T>,
-    groups: Vec<Vec<usize>>,
-    trunk: Vec<usize>,
+    mut groups: Vec<Vec<usize>>,
+    mut trunk: Vec<usize>,
     entries: &[usize],
     ldl_nnz: usize,
     amd: &mut Option<AmdOrdering>,
 ) -> Option<Plan> {
     let t0 = trunk.len();
-    let mut leaf3 = 0;
-    let mut search = false;
-    let mut eligible = Vec::with_capacity(groups.len());
-    for g in &groups {
-        let m = g.len() as u128;
-        leaf3 += m.pow(3);
-        let sparse = g.len() >= MIN_COMPONENT
-            && 4 * g.iter().map(|&i| entries[i] as u128).sum::<u128>() < m * (m + 1);
-        search |= sparse;
-        eligible.push(sparse);
-    }
+    let leaf3: u128 = groups.iter().map(|g| (g.len() as u128).pow(3)).sum();
+    let search = groups.iter().any(|g| sparse_component(g, entries));
     let single =
         groups.len() == 1 && ArrowLDLSolver::<T>::dense_leaf(groups[0].len(), entries.iter().sum());
-    // Promotion only increases t and decreases the sum of leaf cubes.
-    // Avoid a rectangular allocation on an impossible orientation.
+    let fits = |cells, amd: &mut Option<AmdOrdering>| {
+        ArrowLDLSolver::<T>::fits(k, cells, ldl_nnz)
+            || (T::IS_MPFR
+                && ldl_nnz == 0
+                && ArrowLDLSolver::<T>::fits(
+                    k,
+                    cells,
+                    amd.get_or_insert_with(|| super::super::amd_order(k)).2.lnz,
+                ))
+    };
+    // Promotion can only increase t and decrease the sum of leaf cubes.
     if groups.is_empty()
         || (groups.len() == 1 && !single && !search)
         || (t0 as u128).pow(3) > 24 * leaf3
-        || !ArrowLDLSolver::<T>::fits(k, 4 * (t0 as u128).pow(2) + 8 * k.n as u128, ldl_nnz)
+        || !fits(4 * (t0 as u128).pow(2) + 8 * k.n as u128, amd)
     {
         return None;
     }
-    let mut local = vec![usize::MAX; k.n];
-    let mut nodes = Vec::with_capacity(groups.len());
-    let mut limits = Vec::with_capacity(groups.len());
-    for (c, (g, split)) in groups.into_iter().zip(eligible).enumerate() {
-        limits.push(g.len() * 3 / 5);
-        if split {
-            for (i, &id) in g.iter().enumerate() {
-                local[id] = i;
+    let feasible = |cost: Cost, t: usize, amd: &mut Option<AmdOrdering>| {
+        (cost.leaves >= 2 || single)
+            && (T::IS_MPFR || t == 0 || cost.leaf3 > cost.leaves as u128)
+            && (t as u128).pow(3) <= 24 * cost.leaf3
+            && fits(cost.cells(k.n, t), amd)
+    };
+    let mut owner = vec![NONE; k.n];
+    let cost = if !search {
+        // The usual disconnected or single dense case: keep the original
+        // groups. No quotient, graph labeling or groups × border bitmap.
+        for (v, group) in groups.iter().enumerate() {
+            for &id in group {
+                owner[id] = v;
             }
-            twins(k, &g, c, &local, &mut nodes);
-        } else {
-            nodes.push(Node {
-                ids: g,
-                component: c,
-                edges: Vec::new(),
-            });
         }
-    }
-    let mut owner = vec![usize::MAX; k.n];
-    for (v, node) in nodes.iter().enumerate() {
-        for &id in &node.ids {
-            owner[id] = v;
-        }
-    }
-    for (i, &id) in trunk.iter().enumerate() {
-        local[id] = i;
-    }
-    let external = masks(k, &owner, &local, nodes.len(), t0);
-    let words = t0.div_ceil(64);
-
-    // Label one candidate in quotient space. The promoted neighbors are
-    // distinct weighted supernodes. Negative neighbors are original columns.
-    let mut stack = Vec::new();
-    let mut seen = vec![usize::MAX; nodes.len()];
-    let mut cols = vec![0; words];
-    let mut measure = |removed: &[bool], labels: &mut [usize]| {
-        seen.fill(usize::MAX);
-        labels.fill(usize::MAX);
         let mut cost = Cost::default();
-        for v in 0..nodes.len() {
-            if removed[v] || labels[v] != usize::MAX {
-                continue;
-            }
-            let label = cost.leaves;
-            let (mut g, mut q) = (0, 0);
-            cols.fill(0);
-            stack.push(v);
-            labels[v] = label;
-            while let Some(i) = stack.pop() {
-                g += nodes[i].ids.len();
-                for (d, &x) in cols.iter_mut().zip(&external[i * words..(i + 1) * words]) {
-                    *d |= x;
-                }
-                for &j in &nodes[i].edges {
-                    if removed[j] {
-                        if seen[j] != label {
-                            seen[j] = label;
-                            q += nodes[j].ids.len();
-                        }
-                    } else if labels[j] == usize::MAX {
-                        labels[j] = label;
-                        stack.push(j);
-                    }
-                }
-            }
-            cost.add(g, q + degree(&cols));
+        for (group, cols) in groups.iter().zip(external(k, &owner, groups.len())) {
+            cost.add(group.len(), cols.len());
+        }
+        if !feasible(cost, t0, amd) {
+            return None;
         }
         cost
-    };
-    let mut removed = vec![false; nodes.len()];
-    let mut labels = vec![usize::MAX; nodes.len()];
-    let base = measure(&removed, &mut labels);
-    let mut best = (base, t0);
-    let mut best_labels = labels.clone();
-    let mut t = t0;
-    let mut candidates = Vec::new();
-    for (v, node) in nodes.iter().enumerate() {
-        if node.edges.len() >= 2 {
-            let neighbors: usize = node.edges.iter().map(|&i| nodes[i].ids.len()).sum();
-            candidates.push((std::cmp::Reverse(neighbors), node.ids.len(), v));
-        }
-    }
-    // Prefer large external neighborhoods and light separators. Cross a
-    // plateau when several shared nodes must leave before the graph splits.
-    // Bound full graph walks on uncompressed meshes and sparse chains.
-    candidates.sort_unstable();
-    let mut steps = 0;
-    for (_, size, v) in candidates {
-        let c = nodes[v].component;
-        if size > limits[c]
-            || nodes[v]
-                .edges
-                .iter()
-                .filter(|&&j| !removed[j])
-                .take(2)
-                .count()
-                < 2
-        {
-            continue;
-        }
-        removed[v] = true;
-        limits[c] -= size;
-        t += size;
-        let score = measure(&removed, &mut labels);
-        if (t as u128).pow(3) > 24 * score.leaf3 {
-            break;
-        }
-        if score.leaves > base.leaves
-            && score.work3(t) < best.0.work3(best.1)
-            && ArrowLDLSolver::<T>::fits(k, score.cells(k.n, t), ldl_nnz)
-        {
-            best = (score, t);
-            best_labels.copy_from_slice(&labels);
-        }
-        steps += 1;
-        if steps == 64 {
-            break;
-        }
-    }
-    let (mut cost, mut t) = best;
-    if t > t0 {
-        // AMD counts multiply/subtract pairs. Dense leaf kernels can absorb
-        // up to twice that work. Avoid AMD if even the Cauchy lower bound on
-        // sum of squared sparse column counts is sufficient.
-        let work3 = cost.work3(t);
-        let off = k.nnz().saturating_sub(k.n) as u128;
-        let dense_win = 5 * work3 < 3 * (k.n as u128).pow(3);
-        let mut sparse_win = || {
-            let info = &amd.get_or_insert_with(|| super::super::amd_order(k)).2;
-            work3 <= 12 * (info.n_div as u128 + info.n_mult_subs_ldl as u128)
-        };
-        if !dense_win || (work3 * k.n as u128 > 6 * off * off && !sparse_win()) {
-            cost = measure(&vec![false; nodes.len()], &mut best_labels);
-            t = t0;
-        }
-    }
-    let cells = cost.cells(k.n, t);
-    let work3 = cost.work3(t);
-    let mut groups = vec![Vec::new(); cost.leaves];
-    let mut trunk = trunk;
-    // Ascending original ids keep each leaf's local CSC row order.
-    for (id, v) in owner.iter_mut().enumerate() {
-        if *v != usize::MAX {
-            *v = best_labels[*v];
-            if *v == usize::MAX {
-                trunk.push(id);
+    } else {
+        let mut nodes = Vec::with_capacity(groups.len());
+        let mut limits = Vec::with_capacity(groups.len());
+        for (component, g) in groups.into_iter().enumerate() {
+            limits.push(g.len() * 3 / 5);
+            if sparse_component(&g, entries) {
+                for (i, &id) in g.iter().enumerate() {
+                    owner[id] = i;
+                }
+                twins(k, &g, component, &owner, &mut nodes);
             } else {
-                groups[*v].push(id);
+                nodes.push(Node {
+                    ids: g,
+                    component,
+                    edges: Vec::new(),
+                });
             }
         }
-    }
-    trunk.sort_unstable();
-    debug_assert_eq!(trunk.len(), t);
-    let eligible = (groups.len() >= 2 || single)
-        && ArrowLDLSolver::<T>::fits(k, cells, ldl_nnz)
-        && (T::IS_MPFR || t == 0 || groups.iter().any(|g| g.len() > 1));
+        for (v, node) in nodes.iter().enumerate() {
+            for &id in &node.ids {
+                owner[id] = v;
+            }
+        }
+        let external = external(k, &owner, nodes.len());
+        let mut graph = Search {
+            nodes: &nodes,
+            external: &external,
+            seen: vec![NONE; k.n],
+            stack: Vec::new(),
+        };
+        let mut removed = vec![false; nodes.len()];
+        let mut labels = vec![NONE; nodes.len()];
+        let base = graph.measure(&removed, &mut labels);
+        // An infeasible baseline must never veto a feasible cut.
+        let mut best = feasible(base, t0, amd).then_some((base, t0));
+        let mut best_labels = labels.clone();
+        for trial in proposals(&nodes, &limits) {
+            let mut t = t0;
+            let mut valid = true;
+            for &v in &trial {
+                let left = &mut limits[nodes[v].component];
+                let weight = nodes[v].ids.len();
+                if weight > *left {
+                    valid = false;
+                    break;
+                }
+                *left -= weight;
+                removed[v] = true;
+                t += weight;
+            }
+            if valid {
+                let score = graph.measure(&removed, &mut labels);
+                let work3 = score.work3(t);
+                if score.leaves > base.leaves
+                    && best.is_none_or(|(c, b)| work3 < c.work3(b))
+                    && 5 * work3 < 3 * (k.n as u128).pow(3)
+                    && feasible(score, t, amd)
+                    && beats_sparse(k, work3, amd)
+                {
+                    best = Some((score, t));
+                    best_labels.copy_from_slice(&labels);
+                }
+            }
+            for v in trial {
+                if std::mem::take(&mut removed[v]) {
+                    limits[nodes[v].component] += nodes[v].ids.len();
+                }
+            }
+        }
+        let (cost, t) = best?;
+        groups = vec![Vec::new(); cost.leaves];
+        for (id, v) in owner.iter_mut().enumerate() {
+            if *v != NONE {
+                *v = best_labels[*v];
+                if *v == NONE {
+                    trunk.push(id);
+                } else {
+                    groups[*v].push(id);
+                }
+            }
+        }
+        // The old component minimum may itself have moved to the trunk.
+        groups.sort_unstable_by_key(|g| g[0]);
+        trunk.sort_unstable();
+        debug_assert_eq!(trunk.len(), t);
+        cost
+    };
+    let t = trunk.len();
+    let work3 = cost.work3(t);
     if crate::receipt::profile_requested() {
+        let cells = cost.cells(k.n, t);
         let mut sizes: Vec<_> = groups.iter().map(Vec::len).collect();
         sizes.sort_unstable();
         let mut coupling = 0usize;
         for_each_coupling(k, &owner, |_, _| coupling += 1);
         eprintln!(
-            "GROUP_STATS n={} components={} leaf_min={} leaf_med={} leaf_max={} border={t} pos_border={} coupling_nnz={coupling} dense_mib={:.1} kkt_nnz={} ldl_nnz={ldl_nnz} leaf_work={} border_work={} coupled_work={} total_work={} eligible={eligible}",
+            "GROUP_STATS n={} components={} leaf_min={} leaf_med={} leaf_max={} border={t} pos_border={} coupling_nnz={coupling} dense_mib={:.1} kkt_nnz={} ldl_nnz={ldl_nnz} leaf_work={} border_work={} coupled_work={} total_work={} eligible=true",
             k.n, groups.len(), sizes[0], sizes[sizes.len()/2], sizes[sizes.len()-1], t-t0,
             cells as f64 * std::mem::size_of::<T>() as f64 / 1048576., k.nnz(),
             cost.leaf3/3, (t as u128).pow(3)/3, cost.coupling, work3/3
         );
     }
-    eligible.then_some(Plan {
+    Some(Plan {
         groups,
         trunk,
         work3,
     })
 }
+
+#[cfg(test)]
+#[path = "separator_tests.rs"]
+mod tests;

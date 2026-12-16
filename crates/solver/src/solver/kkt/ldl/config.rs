@@ -145,13 +145,11 @@ impl<const N: usize> LDLConfiguration for MpFloat<N> {
         settings: &CoreSettings<Self>,
         mut amd: Option<super::AmdOrdering>,
     ) -> BoxedDirectLDLSolver<Self> {
-        let ordered = amd.is_some();
         if let Some(solver) = try_arrow(matrix, signs, settings, &mut amd, false) {
             return solver;
         }
-        // No arrow fits the stored KKT's storage bound: QDLDL's own AMD
-        // ordering, which the QDLDL fallback needs anyway, gives its factor
-        // size for a second storage test.
+        // The arrow planner already retried the storage bound with AMD
+        // fill when necessary. Reuse that ordering for all remaining paths.
         let info = &amd.get_or_insert_with(|| super::amd_order(matrix)).2;
         if crate::receipt::profile_requested() {
             eprintln!(
@@ -161,11 +159,6 @@ impl<const N: usize> LDLConfiguration for MpFloat<N> {
                 (info.n_div + info.n_mult_subs_ldl) as f64
             );
         }
-        if !ordered {
-            if let Some(solver) = try_arrow(matrix, signs, settings, &mut amd, false) {
-                return solver;
-            }
-        }
         // No arrow structure: promote to one pooled dense leaf when serial
         // QDLDL would cost more, then to an elimination-tree arrow (its trunk
         // as border), otherwise fall back to QDLDL.
@@ -174,9 +167,8 @@ impl<const N: usize> LDLConfiguration for MpFloat<N> {
         {
             return Box::new(solver);
         }
-        if let Some(solver) = amd
-            .as_ref()
-            .and_then(|o| super::arrow::ArrowLDLSolver::try_etree(matrix, signs, settings, o))
+        if let Some(solver) =
+            super::arrow::ArrowLDLSolver::try_etree(matrix, signs, settings, &mut amd)
         {
             return Box::new(solver);
         }

@@ -255,6 +255,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     /// negative border. Returns `None` when the shape is not exploitable, so the
     /// caller transparently keeps QDLDL. `ldl_nnz` is the sparse LDL factor
     /// size of `k` (0 when unknown); see [`ARROW_MAX_BYTES`].
+    #[cfg(test)]
     pub fn try_new(
         k: &CscMatrix<T>,
         signs: &[i8],
@@ -265,11 +266,6 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         Some(Self::from_plan(k, signs.to_vec(), settings, plan, None))
     }
 
-    /// Dense work estimate of the arrow of `signs`; `None` when ineligible.
-    pub fn work(k: &CscMatrix<T>, signs: &[i8], ldl_nnz: usize) -> Option<u128> {
-        Self::plan(k, signs, ldl_nnz, &mut None).map(|p| p.work3 / 3)
-    }
-
     pub(super) fn from_plan(
         k: &CscMatrix<T>,
         signs: Vec<i8>,
@@ -277,6 +273,15 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         plan: Plan,
         perm: Option<Vec<usize>>,
     ) -> Self {
+        if crate::receipt::profile_requested() {
+            let pos = plan.trunk.iter().filter(|&&i| signs[i] > 0).count();
+            eprintln!(
+                "ARROW_SELECTED leaves={} border={} pos_border={pos} work3={}",
+                plan.groups.len(),
+                plan.trunk.len(),
+                plan.work3
+            );
+        }
         let mut solver = Self::from_groups(k, signs, settings, plan.groups, plan.trunk, false);
         solver.fallback_perm = perm;
         solver
@@ -377,6 +382,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     /// the primal variables the border. LDLᵀ of −K is that of K with D
     /// negated, so values and right-hand sides change sign exactly. A failed
     /// factor falls back to QDLDL in `perm` (the caller's ordering of K).
+    #[cfg(test)]
     pub fn try_negated(
         k: &CscMatrix<T>,
         signs: &[i8],
@@ -448,9 +454,9 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         k: &CscMatrix<T>,
         signs: &[i8],
         settings: &CoreSettings<T>,
-        amd: &super::AmdOrdering,
+        amd: &mut Option<super::AmdOrdering>,
     ) -> Option<Self> {
-        let (perm, iperm, info) = amd;
+        let (perm, iperm, info) = amd.as_ref()?;
         let workers = crate::solver::core::worker_budget(settings.max_threads as usize);
         if workers < 2 {
             return None;
@@ -464,11 +470,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         for (j, _) in in_trunk.iter().enumerate().filter(|(_, &t)| t) {
             pseudo[perm[j]] = -1;
         }
-        let plan = Self::plan(k, &pseudo, info.lnz, &mut None)?;
-        let work = plan.work3 as f64 / 3.;
-        let sparse = (info.n_div + info.n_mult_subs_ldl) as f64;
-        let admitted = 2. * work <= sparse * workers as f64;
+        // Preserve the historical etree threshold in AMD pair units.
+        // The plan stores three times the work, including fractional thirds.
+        let sparse = info.n_div as u128 + info.n_mult_subs_ldl as u128;
+        let plan = Self::plan(k, &pseudo, info.lnz, amd)?;
+        let admitted = 2 * plan.work3 <= 3 * sparse * workers as u128;
         if crate::receipt::profile_requested() {
+            let work = plan.work3 as f64 / 3.;
             eprintln!(
                 "ETREE_ARROW n={} trunk={} leaves={} work={work} sparse_flops={sparse:.3e} workers={workers} admitted={admitted}",
                 k.n,
@@ -484,7 +492,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             signs.to_vec(),
             settings,
             plan,
-            Some(perm.clone()),
+            Some(amd.as_ref()?.0.clone()),
         ))
     }
 
@@ -1258,7 +1266,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     }
 }
 
-/// [`ArrowLDLSolver::try_negated`]: an arrow factor of −K solving K x = b.
+/// An arrow factor of −K solving K x = b.
 pub struct Negated<T: FloatT> {
     inner: ArrowLDLSolver<T>,
 }
@@ -1466,6 +1474,9 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
             // As after a failed fallback, no older factor stays in use.
             self.fallback = None;
             return false;
+        }
+        if !self.use_arrow && crate::receipt::profile_requested() {
+            eprintln!("ARROW_FALLBACK n={} negated={}", self.n, self.negated);
         }
         self.use_arrow || self.factor_fallback(kkt)
     }
@@ -1702,4 +1713,4 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

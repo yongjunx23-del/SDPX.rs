@@ -778,3 +778,4 @@ fn arrow_reload_clears_staged_rows() {
     assert_eq!(solves[0], solves[1]);
 }
 include!("storage_tests.rs");
+include!("positive_tests.rs");
