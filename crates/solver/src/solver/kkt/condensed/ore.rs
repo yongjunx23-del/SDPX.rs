@@ -217,7 +217,8 @@ impl<T: FloatT> OreElimBlock<T> {
                 z_col[m..m3].copy_from_slice(&v[m..m3]);
             });
         };
-        match pool.filter(|p| p.current_num_threads() > 1 && d >= 4) {
+        let small = d <= 16 && m3 <= 64;
+        match pool.filter(|p| !small && p.current_num_threads() > 1 && d >= 4) {
             Some(pool) => pool.install(|| {
                 self.z_mat
                     .par_chunks_exact_mut(m3)
@@ -229,6 +230,25 @@ impl<T: FloatT> OreElimBlock<T> {
                 .chunks_exact_mut(m3)
                 .enumerate()
                 .for_each(transform_col),
+        }
+
+        // A tiny factored panel fits in L1. Transform just the active
+        // (X,Y) columns, then scatter the upper triangle directly. Ascending
+        // i leaves every unread tail of the in-place L^T product intact.
+        if small {
+            for &c in &self.xy_cols {
+                let v = &mut self.z_mat[c * m3 + m..(c + 1) * m3];
+                for i in 0..m2 {
+                    v[i] = T::dot_slices(&s0l[i * m2 + i..(i + 1) * m2], &v[i..]);
+                }
+            }
+            let col = |j: usize| &self.z_mat[j * m3..(j + 1) * m3];
+            for b in 0..d {
+                for a in 0..=b {
+                    schur[self.schur_pos(b, a)] += mu * T::dot_slices(col(a), col(b));
+                }
+            }
+            return;
         }
 
         // Stage 2: U = L₀ᵀ · B_xy on columns touching (X, Y) only.

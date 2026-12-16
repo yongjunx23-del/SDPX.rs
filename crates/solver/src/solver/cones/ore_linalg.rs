@@ -180,16 +180,8 @@ pub(super) fn gemm_jobs<T: FloatT>(n: usize, jobs: &mut [(bool, bool, &[T], &[T]
         n.div_ceil(ways.div_ceil(jobs.len())).max(GEMM_TILE).min(n)
     };
     let tiles = n.div_ceil(len);
-    let outs: Vec<Out<T>> = jobs.iter_mut().map(|j| Out(j.4.as_mut_ptr())).collect();
-    let ins: Vec<(bool, bool, &[T], &[T])> = jobs.iter().map(|j| (j.0, j.1, j.2, j.3)).collect();
-    let run = |item: usize| {
-        let ((ta, tb, a, b), c0) = (ins[item / tiles], item % tiles * len);
-        let cols = len.min(n - c0);
-        let (ni, t) = (n as i32, |x: bool| if x { b'T' } else { b'N' });
-        // SAFETY: this item alone owns columns `[c0, c0 + cols)` of its output.
-        let out =
-            unsafe { std::slice::from_raw_parts_mut(outs[item / tiles].0.add(c0 * n), cols * n) };
-        let b = &b[if tb { c0 } else { c0 * n }..];
+    let (ni, t) = (n as i32, |x: bool| if x { b'T' } else { b'N' });
+    let mul = |ta, tb, a: &[T], b: &[T], out: &mut [T], cols: usize| {
         T::xgemm(
             t(ta),
             t(tb),
@@ -206,11 +198,25 @@ pub(super) fn gemm_jobs<T: FloatT>(n: usize, jobs: &mut [(bool, bool, &[T], &[T]
             ni,
         );
     };
+    // Most calls are a single small product. The unsplit paths need
+    // neither the pointer arrays nor shared access to mutable outputs.
     if tiles == 1 && (ways <= 1 || jobs.len() == 1) {
-        (0..jobs.len()).for_each(run);
-    } else {
-        items::<T>(jobs.len() * tiles, work, run);
+        for (ta, tb, a, b, c) in jobs {
+            mul(*ta, *tb, a, b, &mut c[..n * n], n);
+        }
+        return;
     }
+    let outs: Vec<Out<T>> = jobs.iter_mut().map(|j| Out(j.4.as_mut_ptr())).collect();
+    let ins: Vec<(bool, bool, &[T], &[T])> = jobs.iter().map(|j| (j.0, j.1, j.2, j.3)).collect();
+    items::<T>(jobs.len() * tiles, work, |item| {
+        let ((ta, tb, a, b), c0) = (ins[item / tiles], item % tiles * len);
+        let cols = len.min(n - c0);
+        // SAFETY: this item alone owns columns `[c0, c0 + cols)` of its output.
+        let out =
+            unsafe { std::slice::from_raw_parts_mut(outs[item / tiles].0.add(c0 * n), cols * n) };
+        let b = &b[if tb { c0 } else { c0 * n }..];
+        mul(ta, tb, a, b, out, cols);
+    });
 }
 
 pub(super) fn gemm<T: FloatT>(ta: bool, tb: bool, n: usize, a: &[T], b: &[T], c: &mut [T]) {

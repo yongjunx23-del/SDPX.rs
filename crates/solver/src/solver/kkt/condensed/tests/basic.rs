@@ -992,6 +992,8 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
 fn condensed_ore_elim_matches_exact_kkt_f64() {
     ore_elim_matches_exact_kkt::<f64>(4, false);
     ore_elim_matches_exact_kkt::<f64>(6, true);
+    // 3m > 64, so the original BLAS path is exercised as well.
+    ore_elim_matches_exact_kkt::<f64>(7, true);
 }
 
 #[test]
