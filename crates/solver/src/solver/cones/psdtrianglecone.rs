@@ -109,11 +109,7 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
             Some(i) => sets[..=i].rotate_right(1),
             None => {
                 sets.insert(0, PsdWork::new(n));
-                let budget = if !T::IS_MPFR {
-                    F64_WORK_BYTES / std::mem::size_of::<T>()
-                } else {
-                    0
-                };
+                let budget = F64_WORK_BYTES / std::mem::size_of::<T>().max(1);
                 // Most recent first; the current set is always kept.
                 let mut used = 0;
                 let keep = sets

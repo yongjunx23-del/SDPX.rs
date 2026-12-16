@@ -64,8 +64,23 @@ pub(crate) fn exact_gram_upper<T: FloatT>(
             },
             (None, GramLayout::Rows) => T::xsyrk_rows_upper_exact(d, k, a, gram, pool),
             (None, GramLayout::Columns) => {
-                let rows = transpose(a, k, d);
-                T::xsyrk_rows_upper_exact(d, k, &rows, gram, pool)
+                T::xgemm_upper_exact(
+                    b'T',
+                    b'N',
+                    d,
+                    d,
+                    k,
+                    a,
+                    k,
+                    a,
+                    k,
+                    &mut gram[..d * d],
+                    pool,
+                    cache,
+                ) || {
+                    let rows = transpose(a, k, d);
+                    T::xsyrk_rows_upper_exact(d, k, &rows, gram, pool)
+                }
             }
         };
         if done {

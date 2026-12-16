@@ -50,15 +50,14 @@ fn vec_norm<T: Scalar>(v: &[T]) -> T {
     sum.sqrt()
 }
 
-/// Cholesky factorization `A = L L^T` in place (lower triangle, row-major).
-/// Returns `(min_rel_pivot, lambda_min_lb)` where `lambda_min_lb` is a
-/// conservative lower bound on `lambda_min(A)` computed via scaled `||L^{-1}||_F`.
-/// Returns `None` if any entry is non-finite or any pivot is non-positive/non-finite.
-pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
-    if n == 0 || a.len() != n * n {
-        return None;
-    }
-    if !a.iter().all(|v| v.is_finite()) {
+/// Factor scaled `A_hat = (1/scale) * A = L_hat L_hat^T` (lower triangle, row-major)
+/// and evaluate `(scale, L_hat, min_rel_pivot, ||L_hat^{-1}||_F^2)`.
+fn scaled_cholesky_with_inv_frob_sq<T: Scalar>(
+    a: &[T],
+    n: usize,
+    symmetrize: bool,
+) -> Option<(T, Vec<T>, T, T)> {
+    if n == 0 || a.len() != n * n || !a.iter().all(|v| v.is_finite()) {
         return None;
     }
     let scale = (0..n).fold(T::zero(), |m, i| m.max(a[i * n + i].abs()));
@@ -70,13 +69,19 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
         return None;
     }
 
-    // Factor scaled matrix A_hat = (1/scale) * A = L_hat L_hat^T.
     let mut l = vec![T::zero(); n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            // Symmetrize input defensively.
-            let half = T::one() / T::from_usize(2).unwrap();
-            l[i * n + j] = (a[i * n + j] + a[j * n + i]) * half * inv_scale;
+    if symmetrize {
+        let half_inv_scale = (T::one() / T::from_usize(2).unwrap()) * inv_scale;
+        for i in 0..n {
+            for j in 0..=i {
+                l[i * n + j] = (a[i * n + j] + a[j * n + i]) * half_inv_scale;
+            }
+        }
+    } else {
+        for i in 0..n {
+            for j in 0..=i {
+                l[i * n + j] = a[i * n + j] * inv_scale;
+            }
         }
     }
 
@@ -109,17 +114,16 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
     }
 
     // Compute ||L_hat^{-1}||_F^2 by forward solving L_hat X = I_n.
+    // Column `c` writes `col[c..n]` in increasing row order and only reads `col[c..i]`.
     let mut inv_frob_sq = T::zero();
     let mut col = vec![T::zero(); n];
     for c in 0..n {
-        for v in &mut col {
-            *v = T::zero();
-        }
-        col[c] = T::one() / l[c * n + c];
-        if !col[c].is_finite() {
+        let diag_inv = T::one() / l[c * n + c];
+        if !diag_inv.is_finite() {
             return None;
         }
-        inv_frob_sq += col[c] * col[c];
+        col[c] = diag_inv;
+        inv_frob_sq += diag_inv * diag_inv;
         for i in c + 1..n {
             let mut s = T::zero();
             for k in c..i {
@@ -136,6 +140,16 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
     if !(inv_frob_sq > T::zero()) || !inv_frob_sq.is_finite() {
         return None;
     }
+    Some((scale, l, min_rel_pivot, inv_frob_sq))
+}
+
+/// Cholesky factorization `A = L L^T` in place (lower triangle, row-major).
+/// Returns `(min_rel_pivot, lambda_min_lb)` where `lambda_min_lb` is a
+/// conservative lower bound on `lambda_min(A)` computed via scaled `||L^{-1}||_F`.
+/// Returns `None` if any entry is non-finite or any pivot is non-positive/non-finite.
+pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
+    let (scale, _l, min_rel_pivot, inv_frob_sq) =
+        scaled_cholesky_with_inv_frob_sq(a, n, true)?;
 
     // lambda_min(A_hat) = 1 / ||L_hat^{-1}||_2^2 >= 1 / ||L_hat^{-1}||_F^2.
     // Subtract a conservative Cholesky backward-error allowance 4*n^2*eps.
@@ -156,70 +170,8 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
 /// Factor SPD sample Gram `G` (scaled by its max diagonal) and return
 /// `(scale, L_hat, ||L_G^{-1}||_F)`.
 fn factor_sample_gram<T: Scalar>(g: &[T], np: usize) -> Option<(T, Vec<T>, T)> {
-    if np == 0 || g.len() != np * np || !g.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let scale = (0..np).fold(T::zero(), |m, i| m.max(g[i * np + i].abs()));
-    if !(scale > T::zero()) || !scale.is_finite() {
-        return None;
-    }
-    let inv_scale = T::one() / scale;
-    let mut l = vec![T::zero(); np * np];
-    for i in 0..np {
-        for j in 0..=i {
-            l[i * np + j] = g[i * np + j] * inv_scale;
-        }
-    }
-    for j in 0..np {
-        let mut d = l[j * np + j];
-        for k in 0..j {
-            d -= l[j * np + k] * l[j * np + k];
-        }
-        if !(d > T::zero()) || !d.is_finite() {
-            return None;
-        }
-        let sq = d.sqrt();
-        if !(sq > T::zero()) || !sq.is_finite() {
-            return None;
-        }
-        l[j * np + j] = sq;
-        for i in j + 1..np {
-            let mut v = l[i * np + j];
-            for k in 0..j {
-                v -= l[i * np + k] * l[j * np + k];
-            }
-            let val = v / sq;
-            if !val.is_finite() {
-                return None;
-            }
-            l[i * np + j] = val;
-        }
-    }
-    // Compute ||L_hat^{-1}||_F so ||L_G^{-1}||_F = ||L_hat^{-1}||_F / sqrt(scale).
-    let mut inv_frob_sq = T::zero();
-    let mut col = vec![T::zero(); np];
-    for c in 0..np {
-        for v in &mut col {
-            *v = T::zero();
-        }
-        col[c] = T::one() / l[c * np + c];
-        if !col[c].is_finite() {
-            return None;
-        }
-        inv_frob_sq += col[c] * col[c];
-        for i in c + 1..np {
-            let mut s = T::zero();
-            for k in c..i {
-                s += l[i * np + k] * col[k];
-            }
-            let x = -s / l[i * np + i];
-            if !x.is_finite() {
-                return None;
-            }
-            col[i] = x;
-            inv_frob_sq += x * x;
-        }
-    }
+    let (scale, l, _min_rel_pivot, inv_frob_sq) =
+        scaled_cholesky_with_inv_frob_sq(g, np, false)?;
     let inv_frob = (inv_frob_sq / scale).sqrt();
     if !inv_frob.is_finite() {
         return None;
