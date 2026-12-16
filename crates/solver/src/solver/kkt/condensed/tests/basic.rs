@@ -1377,6 +1377,57 @@ fn tall_orthant_only_condenses_for_supported_shapes() {
 }
 
 #[test]
+fn tall_orthant_uses_the_structural_union_not_row_density() {
+    fn check<T: FloatT>(n: usize) {
+        let m = 8 * n;
+        let groups = n / 8;
+        let p = CscMatrix::<T>::zeros((n, n));
+        let cones = CompositeCone::new(&[SupportedConeT::NonnegativeConeT(m)]);
+        let s = CoreSettings::default();
+        // Same row degrees: clique vs a ring of mutually adjacent groups.
+        let make = |clique: bool| {
+            let mut ptr = vec![0];
+            let mut row = Vec::new();
+            for j in 0..n {
+                for i in 0..m {
+                    let (a, b) = (i % groups, i / groups % groups);
+                    let second = if clique || a == b {
+                        b
+                    } else {
+                        (a + 1) % groups
+                    };
+                    if j / 8 == a || j / 8 == second {
+                        row.push(i);
+                    }
+                }
+                ptr.push(row.len());
+            }
+            let values = vec![T::zero(); row.len()];
+            CscMatrix::new(m, n, ptr, row, values)
+        };
+        let (clique, ring) = (make(true), make(false));
+        assert_eq!(clique.nnz(), ring.nnz());
+        assert_eq!(prefer_condensed(&p, &clique, &cones, &s), T::IS_MPFR);
+        assert!(!prefer_condensed(&p, &ring, &cones, &s));
+        assert!(!prefer_condensed(
+            &CscMatrix::identity(n),
+            &clique,
+            &cones,
+            &s
+        ));
+        let pinned = CoreSettings {
+            direct_solve_method: "qdldl".into(),
+            ..s
+        };
+        assert!(!prefer_condensed(&p, &clique, &cones, &pinned));
+    }
+    check::<f64>(64);
+    check::<sdpx_arithmetic::Bits128>(64);
+    check::<sdpx_arithmetic::Bits256>(80);
+    check::<sdpx_arithmetic::Bits512>(128);
+}
+
+#[test]
 fn packing_a_nearly_dense_schur_preserves_the_missing_pair() {
     let n = 128;
     let rows = triangular_number(4);

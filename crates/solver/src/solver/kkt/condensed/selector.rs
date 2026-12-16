@@ -280,6 +280,50 @@ pub(super) fn schur_degrees<T: FloatT>(
     (degrees, orthant_degrees, border)
 }
 
+/// For tall LPs a sparse A can still induce a full Schur triangle.
+/// Prove the clique by taking the union of the rows touching each column.
+/// Limit the scan to small primal systems with enough work per row to
+/// amortize the dense solve. No numeric data or trial factor is needed.
+fn orthant_clique<T: FloatT>(a: &CscMatrix<T>) -> bool {
+    if !(64..=u128::BITS as usize).contains(&a.n)
+        || a.nnz() / a.m < 8
+        || a.nnz() > u32::MAX as usize
+    {
+        return false;
+    }
+    let budget = parallel_assembly_budget_bytes() as u128;
+    if (a.n * std::mem::size_of::<T>()) as u128 * a.m as u128 > budget {
+        return false;
+    }
+    let mut rows = vec![0u128; a.m];
+    for j in 0..a.n {
+        for &i in &a.rowval[a.colptr[j]..a.colptr[j + 1]] {
+            rows[i] |= 1u128 << j;
+        }
+    }
+    // Account for the sparse product plan and its sort workspace, even
+    // when the alternative fixed-coefficient dense panel would fit.
+    let mut terms = 0u128;
+    for mask in &rows {
+        let d = mask.count_ones() as u128;
+        if d == 0 {
+            return false;
+        }
+        terms += d * (d + 1) / 2;
+    }
+    if 2 * terms * std::mem::size_of::<(usize, u32, u32)>() as u128 > budget {
+        return false;
+    }
+    let full = u128::MAX >> (128 - a.n);
+    (0..a.n).all(|j| {
+        let mut seen = 0;
+        a.rowval[a.colptr[j]..a.colptr[j + 1]].iter().any(|&i| {
+            seen |= rows[i];
+            seen == full
+        })
+    })
+}
+
 /// Conservative storage selection, independent of numerical coefficients.
 pub(super) fn auto_plan<T: FloatT>(
     P: &CscMatrix<T>,
@@ -334,29 +378,26 @@ pub(super) fn auto_plan<T: FloatT>(
             }
         }
     }
-    // Tall dense orthants can share the fixed-coefficient Gram path. Restrict
-    // this to small primal systems. A banded graph needs a sparse fill test.
-    let tall_lp = T::precision_bits() == 256
-        && settings.direct_solve_method == "auto"
-        && (24..=64).contains(&A.n)
-        && A.m >= 8 * A.n
-        && cones
-            .iter()
-            .all(|c| matches!(c, SupportedCone::NonnegativeCone(_)));
-    // Wide-precision tall-dense SOCPs with P = 0 and no retained rows
-    // condense directly to a small dense n × n Schur complement via cached
-    // orthant congruences and row-major exact SYRK over the eliminated SOCs.
+    // Tall orthants and short SOCs use the same reduced primal system.
     if T::IS_MPFR
         && retained == 0
         && P.nnz() == 0
-        && (elim_soc > 0 || tall_lp)
-        && A.n > 0
-        && A.n <= 2048
+        && (1..=2048).contains(&A.n)
         && A.m >= 512
         && A.m >= 4 * A.n
-        && (A.nnz() as u128) * 2 >= (A.m as u128) * (A.n as u128)
     {
-        return (true, None);
+        let half = (A.nnz() as u128) * 2 >= (A.m as u128) * (A.n as u128);
+        let tall_lp = settings.direct_solve_method == "auto"
+            && (24..=128).contains(&A.n)
+            && A.m >= 8 * A.n
+            && cones
+                .iter()
+                .all(|c| matches!(c, SupportedCone::NonnegativeCone(_)));
+        if (elim_soc > 0 && half)
+            || (tall_lp && ((T::precision_bits() == 256 && A.n <= 64 && half) || orthant_clique(A)))
+        {
+            return (true, None);
+        }
     }
     if A.n == 0 || (psd < 256 && (ore_elim < 30 || A.n > 4096)) {
         return (false, None);
