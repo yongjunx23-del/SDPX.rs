@@ -303,6 +303,9 @@ impl DenseBlockSolver {
 
 #[cfg(test)]
 const TILE: usize = 64;
+// Retain parallel factorization. Use the one-worker kernels for small
+// single/paired solves, Y products and packed residuals at all worker counts.
+const SERIAL_RHS_MAX: usize = 1024;
 
 /// Tile width of the pooled Cholesky. Depends only on `n` (never on worker
 /// count), and every tile operation is one BLAS call, so factors are bitwise
@@ -1425,11 +1428,9 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             0.
         };
         let tile = tile_size(n);
-        if let Some(pool) = self
-            .pool
-            .as_deref()
-            .filter(|p| p.current_num_threads() > 1 && n >= 2 * tile)
-        {
+        if let Some(pool) = self.pool.as_deref().filter(|p| {
+            self.n.max(self.m) > SERIAL_RHS_MAX && p.current_num_threads() > 1 && n >= 2 * tile
+        }) {
             if beta == 0.0 {
                 out[..n].fill(0.0);
             }
@@ -1570,7 +1571,10 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
         x.copy_from_slice(b);
         let (u, v) = x.split_at_mut(self.n);
         let (n, m) = (self.n as i32, self.m as i32);
-        let pool_trsv = self.pool.as_deref().filter(|p| p.current_num_threads() > 1);
+        let pool_trsv = self
+            .pool
+            .as_deref()
+            .filter(|p| self.n.max(self.m) > SERIAL_RHS_MAX && p.current_num_threads() > 1);
         let pool_y = pool_trsv.filter(|_| self.y.len() >= 1 << 16);
         unsafe {
             let tile_n = tile_size(self.n);
@@ -1641,7 +1645,10 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             }
         }
         let (n, m, nrhs) = (nu as i32, mu as i32, ncols as i32);
-        let pool_trsm = self.pool.as_deref().filter(|p| p.current_num_threads() > 1);
+        let pool_trsm = self
+            .pool
+            .as_deref()
+            .filter(|p| (ncols > 2 || nu.max(mu) > SERIAL_RHS_MAX) && p.current_num_threads() > 1);
         let pool = pool_trsm.filter(|_| self.y.len() >= 1 << 16);
         let tile_n = tile_size(nu);
         let tile_m = tile_size(mu);
@@ -1854,16 +1861,26 @@ mod tests {
                         .unwrap(),
                 )));
             }
-            assert!(s.factor_dense(&k));
-            (s.h, s.y, s.s)
+            assert!(s.refactor(&k) && s.use_dense);
+            let mut b: Vec<f64> = (0..2 * total).map(|i| (i as f64 - 37.) / 31.).collect();
+            let mut x = vec![0.; 2 * total];
+            s.solve_many(&k, &mut x, &mut b, 2);
+            let mut u = vec![0.; total];
+            let mut r = vec![0.; total];
+            s.solve(&k, &mut u, &mut b[..total]);
+            assert!(s.residual(&k, &mut r, Some(&b[..total]), &u).unwrap() < 1e-10);
+            (s.h, s.y, s.s, x, u, r)
         };
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        let (h1, y1, s1) = run(1);
+        let (h1, y1, s1, x1, u1, r1) = run(1);
         for threads in [2, 5] {
-            let (h, y, s) = run(threads);
+            let (h, y, s, x, u, r) = run(threads);
             assert_eq!(bits(&h1), bits(&h));
             assert_eq!(bits(&y1), bits(&y));
             assert_eq!(bits(&s1), bits(&s));
+            assert_eq!(bits(&x1), bits(&x));
+            assert_eq!(bits(&u1), bits(&u));
+            assert_eq!(bits(&r1), bits(&r));
         }
     }
 

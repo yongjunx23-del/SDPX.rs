@@ -11,7 +11,9 @@
 //! couples through all of its rows. This covers standard-form problems
 //! (`Ax = b`, `x ∈ K` with identity cone rows) as well as small mixed
 //! orthant/SOC layouts. MPFR forms the border Schur complement exactly
-//! (residue products, rounded once). Binary64 admits the layout only when its
+//! (residue products or short exact dots, rounded once). Sparse MPFR
+//! orthants can keep the AMD factor if its pivots are cone-first and its
+//! flop count is far smaller than the dense border. Binary64 admits the layout only when its
 //! dense work beats the sparse LDL ([`CONE_FLOP_RATIO`]) and runs each
 //! coupling class as stacked BLAS panels ([`ConePanels`]). The caller still
 //! owns static shifts, their escalation, and refinement against the original
@@ -223,12 +225,26 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         {
             return None;
         }
-        if !T::IS_MPFR
+        // Limit the MPFR test to a sparse orthant border and diagonal P.
+        // With zero primal pivots, only admit an AMD order eliminating
+        // every negative cone row before x. Keep the order for the fallback.
+        let sparse_lp = T::IS_MPFR
+            && t == n
+            && k.colptr[n] == n
+            && schur < (t as u128).pow(2)
+            && cones
+                .iter()
+                .all(|c| matches!(c, SupportedCone::NonnegativeCone(_)))
+            && amd.get_or_init(|| crate::solver::kkt::ldl::amd_order(k)).0[..a.m]
+                .iter()
+                .all(|&i| i >= n);
+        if (!T::IS_MPFR || sparse_lp)
             && !dense_border_pays(
                 k,
                 "LOCAL_CONES",
                 schur as f64 + (t as f64).powi(3) / 3.0,
-                CONE_FLOP_RATIO,
+                // Require a wide margin for MPFR, independent of the worker count.
+                if sparse_lp { 8.0 } else { CONE_FLOP_RATIO },
                 amd,
             )
         {
@@ -590,19 +606,28 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let t = self.trunk.len();
         let leaves = &self.leaves;
         debug_assert!(T::IS_MPFR && self.ranks.is_none());
-        let blocks: Vec<_> = leaves
-            .iter()
-            .filter(|leaf| !leaf.y.is_empty())
-            .map(|leaf| {
-                (
-                    &leaf.y[..],
-                    &leaf.factor.dinv[leaf.coupling_start..],
-                    &leaf.coupled[..],
-                )
-            })
-            .collect();
+        // A CRT per short coupling class costs more than one exact dot per
+        // entry. Count actual coupled suffix rows, not full leaf sizes.
+        let mut rows = 0;
+        let short = leaves.iter().filter(|l| !l.y.is_empty()).all(|l| {
+            rows += l.ids.len() - l.coupling_start;
+            l.coupled.len() <= 24 && rows <= 8 * self.classes.len()
+        });
         // Upper ZᵀY selects the same products as lower YᵀZ below.
-        if T::xgemm_blocks_upper_exact(t, &blocks, &mut self.tf.l, self.pool.as_deref()) {
+        if !short && {
+            let blocks: Vec<_> = leaves
+                .iter()
+                .filter(|leaf| !leaf.y.is_empty())
+                .map(|leaf| {
+                    (
+                        &leaf.y[..],
+                        &leaf.factor.dinv[leaf.coupling_start..],
+                        &leaf.coupled[..],
+                    )
+                })
+                .collect();
+            T::xgemm_blocks_upper_exact(t, &blocks, &mut self.tf.l, self.pool.as_deref())
+        } {
             for j in 0..t {
                 for i in 0..=j {
                     let value = self.c[i + j * t] - self.tf.l[i + j * t];
@@ -617,43 +642,70 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // Use the leaf's structurally nonzero coupling suffix.
         // MPFR's dot uses exact accumulation rounded once; each entry has the
         // same leaf/coordinate order at every thread count. No parallel sum.
-        // Z = D⁻¹Y is not stored at MPFR; form it for this fallback only.
-        let z: Vec<Vec<T>> = leaves
-            .iter()
-            .map(|leaf| {
-                let (start, width) = (leaf.coupling_start, leaf.ids.len() - leaf.coupling_start);
-                leaf.y
-                    .iter()
-                    .enumerate()
-                    .map(|(e, &y)| y * leaf.factor.dinv[start + e % width])
-                    .collect()
-            })
-            .collect();
         let classes = &self.classes;
-        let column = |(j, values): (usize, &mut [T])| {
-            for (i, value) in values.iter_mut().enumerate().skip(j) {
-                *value -= T::dot_fma(
-                    classes
+        crate::algebra::scratch::with_scratch(|(offsets, z): &mut (Vec<usize>, Vec<T>)| {
+            // Pack Z = D⁻¹Y once, with one offset per leaf. Reuse the buffers
+            // on refactors and keep the same rounded products as the RNS path.
+            offsets.clear();
+            z.clear();
+            offsets.reserve(leaves.len());
+            z.reserve(leaves.iter().map(|leaf| leaf.y.len()).sum());
+            for leaf in leaves {
+                offsets.push(z.len());
+                let start = leaf.coupling_start;
+                let width = leaf.ids.len() - start;
+                z.extend(
+                    leaf.y
                         .iter()
-                        .filter(|c| c.position[i] != usize::MAX && c.position[j] != usize::MAX)
-                        .flat_map(|class| {
-                            let (pi, pj) = (class.position[i], class.position[j]);
-                            let z = &z;
-                            class.leaves.iter().flat_map(move |&l| {
-                                let leaf = &leaves[l];
-                                let width = leaf.ids.len() - leaf.coupling_start;
-                                (0..width)
-                                    .map(move |r| (&leaf.y[r + pi * width], &z[l][r + pj * width]))
-                            })
-                        }),
+                        .enumerate()
+                        .map(|(e, &y)| y * leaf.factor.dinv[start + e % width]),
                 );
             }
-        };
-        if let Some(pool) = &self.pool {
-            pool.install(|| self.tf.l.par_chunks_mut(t).enumerate().for_each(column));
-        } else {
-            self.tf.l.chunks_mut(t).enumerate().for_each(column);
-        }
+            let (z, offsets) = (&z[..], &offsets[..]);
+            let column = |active: &mut Vec<usize>, (j, values): (usize, &mut [T])| {
+                active.clear();
+                active.extend(
+                    classes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, c)| (c.position[j] != usize::MAX).then_some(k)),
+                );
+                for (i, value) in values.iter_mut().enumerate().skip(j) {
+                    *value -= T::dot_fma(
+                        active
+                            .iter()
+                            .map(|&k| &classes[k])
+                            .filter(|class| class.position[i] != usize::MAX)
+                            .flat_map(|class| {
+                                let (pi, pj) = (class.position[i], class.position[j]);
+                                class.leaves.iter().flat_map(move |&l| {
+                                    let leaf = &leaves[l];
+                                    let width = leaf.ids.len() - leaf.coupling_start;
+                                    (0..width).map(move |r| {
+                                        (&leaf.y[r + pi * width], &z[offsets[l] + r + pj * width])
+                                    })
+                                })
+                            }),
+                    );
+                }
+            };
+            if let Some(pool) = &self.pool {
+                pool.install(|| {
+                    self.tf
+                        .l
+                        .par_chunks_mut(t)
+                        .enumerate()
+                        .for_each_init(Vec::new, column)
+                });
+            } else {
+                let mut active = Vec::new();
+                self.tf
+                    .l
+                    .chunks_mut(t)
+                    .enumerate()
+                    .for_each(|col| column(&mut active, col));
+            }
+        });
         for j in 0..t {
             for i in j + 1..t {
                 self.tf.l[j + i * t] = self.tf.l[i + j * t];

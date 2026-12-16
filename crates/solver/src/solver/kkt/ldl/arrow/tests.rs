@@ -2,6 +2,75 @@ use super::*;
 use num_traits::{FromPrimitive, ToPrimitive, Zero};
 
 #[test]
+fn sparse_orthant_order_and_short_schur_products() {
+    use crate::solver::cones::{CompositeCone, SupportedConeT};
+    use num_traits::One;
+    type F = sdpx_arithmetic::Bits256;
+    let (n, m) = (64, 256);
+    let cones = CompositeCone::new(&[SupportedConeT::NonnegativeConeT(m)]);
+    let settings = CoreSettings::<F>::default();
+    let signs: Vec<i8> = (0..n + m).map(|i| if i < n { 1 } else { -1 }).collect();
+    let mut rows = Vec::new();
+    let mut cols = Vec::new();
+    let mut expected = vec![F::zero(); n * n];
+    for j in 0..n {
+        expected[j * n + j] = F::one();
+    }
+    for r in 0..m {
+        // Two copies of every edge of a width-two cyclic band.
+        let pair = [r / 4, (r / 4 + 1 + (r / 2) % 2) % n];
+        for i in pair {
+            rows.push(r);
+            cols.push(i);
+            for j in pair {
+                expected[i + j * n] += F::one();
+            }
+        }
+    }
+    let a = CscMatrix::new_from_triplets(m, n, rows.clone(), cols.clone(), vec![F::one(); 2 * m]);
+    let mut ii: Vec<_> = (0..n + m).collect();
+    let mut jj = ii.clone();
+    ii.extend(cols);
+    jj.extend(rows.iter().map(|&r| n + r));
+    let mut values: Vec<_> = signs.iter().map(|&s| F::from_i8(s).unwrap()).collect();
+    values.resize(ii.len(), F::one());
+    let k = CscMatrix::new_from_triplets(n + m, n + m, ii, jj, values);
+    let amd = std::cell::OnceCell::new();
+    assert!(ArrowLDLSolver::try_local_cones(&k, &signs, &a, &cones, &settings, &amd).is_none());
+    assert!(amd.get().unwrap().0[..m].iter().all(|&i| i >= n));
+
+    // Exercise the local route independently. Its Schur is I + AᵀA.
+    let mut solver = ArrowLDLSolver::from_groups(
+        &k,
+        &signs,
+        &settings,
+        (n..n + m).map(|i| vec![i]).collect(),
+        (0..n).collect(),
+        true,
+    );
+    let mut regularized = 0;
+    for leaf in &mut solver.leaves {
+        // A singleton keeps its raw coupling row in Y and has no B rows.
+        leaf.refactor(None, &mut regularized, false, false, None)
+            .unwrap();
+        assert!(leaf.b.is_empty());
+        assert_eq!(leaf.y, [F::one(); 2]);
+        assert_eq!(leaf.factor.dinv[0], -F::one());
+    }
+    assert_eq!(regularized, 0);
+    solver.assemble_local_schur();
+    assert_eq!(solver.tf.l, expected);
+    solver.pool = Some(Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    ));
+    solver.assemble_local_schur();
+    assert_eq!(solver.tf.l, expected);
+}
+
+#[test]
 fn blocked_sweeps_match_serial_sweeps() {
     type T = sdpx_arithmetic::Bits256;
     let n = 200;

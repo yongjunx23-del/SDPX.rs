@@ -595,8 +595,8 @@ impl<T: FloatT> DenseLeaf<T> {
                         ldc: usize| {
             // Native BLAS (`dgemm`) wins decisively on medium/large slabs;
             // only tiny trailing slabs (<= 64³) contend on OpenBLAS's lock.
-            let use_micro = split
-                && !cfg!(target_os = "macos")
+            // Use the same arithmetic kernel in both scheduling modes.
+            let use_micro = !cfg!(target_os = "macos")
                 && (rows as u128) * (cb as u128) * (k as u128) <= (64u128 * 64 * 64);
             if use_micro {
                 crate::algebra::gemm_f64_ab(
