@@ -116,7 +116,8 @@ where
             ],
         };
         let summary = ResidualSummary::compute(owner, pool.as_deref());
-        let sampled_data_norm = data.sampled_input && T::epsilon() < (1e-20).as_T();
+        let data_norm =
+            (data.sampled_input || data.boost_input.is_some()) && T::epsilon() < (1e-20).as_T();
         self.update_from_summary(
             &summary,
             variables.τ,
@@ -124,7 +125,7 @@ where
             T::recip(eq.c),
             normb,
             normq,
-            sampled_data_norm,
+            data_norm,
         );
 
         // solve time so far (includes setup)
@@ -145,7 +146,7 @@ where
         cinv: T,
         normb: T,
         normq: T,
-        sampled_data_norm: bool,
+        data_norm: bool,
     ) {
         let τinv = T::recip(tau);
         // primal and dual costs. dot products are invariant w.r.t
@@ -210,7 +211,9 @@ where
         // by the problem data (`max(1, normb)`, `max(1, normq)`) matches SDPB's residual
         // semantics and prevents premature stopping on infeasible objective plateaus.
         // General problems keep Clarabel's upstream relative normalization.
-        if sampled_data_norm {
+        // A light-cone boost can likewise produce a dual of size 2^(2p)
+        // at shift p. Its norm must not mask lost stationarity on recovery.
+        if data_norm {
             self.res_primal = rz_ns * τinv / T::max(T::one(), normb);
             self.res_dual = rx_ns * τinv * cinv / T::max(T::one(), normq);
         } else {

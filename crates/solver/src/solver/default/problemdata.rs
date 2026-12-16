@@ -68,9 +68,10 @@ impl<T: FloatT> BoostInput<T> {
     pub(crate) fn measure(&self, v: &DefaultVariables<T>, info: &mut DefaultInfo<T>) -> bool {
         let (x, s, z) = (&v.x, &v.s, &v.z);
         let (zero, one) = (T::zero(), T::one());
-        let nx = x.norm();
-        let sp = self.b.norm_inf() + nx + s.norm();
-        let sd = self.q.norm_inf() + nx + z.norm();
+        // Keep the same data units used to terminate boosted solves.
+        // In particular, recovered z can be many orders larger than q.
+        let sp = self.b.norm_inf();
+        let sd = self.q.norm_inf();
         if !sp.is_finite() || !sd.is_finite() {
             return false;
         }

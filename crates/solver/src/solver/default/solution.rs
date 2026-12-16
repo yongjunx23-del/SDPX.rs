@@ -70,7 +70,14 @@ where
         // unscale the variables to get a solution
         // to the internal problem as we solved it
         variables.unscale(data, is_infeasible);
+        self.lift_unscaled(data, variables);
+    }
 
+    pub(crate) fn lift_unscaled(
+        &mut self,
+        data: &DefaultProblemData<T>,
+        variables: &DefaultVariables<T>,
+    ) {
         if let Some(ref presolver) = data.presolver {
             presolver.reverse_presolve(self, variables);
         } else {

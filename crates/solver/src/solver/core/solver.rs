@@ -1122,15 +1122,14 @@ impl<T: FloatT> Solver<T> {
         sz.abs() < self.settings.tol_gap_abs || sz.abs() / scale < self.settings.tol_gap_rel
     }
 
-    /// At an extreme Q3 boost the two leading dual entries can round to
-    /// opposite values while the transverse entry is nonzero. Increasing
-    /// the leading entry by one ulp could change b'z by many orders of
-    /// magnitude. A strictly interior slack has only one complementary
-    /// multiplier, zero. Try that witness and require a fresh full solve
-    /// certificate. Keep the interior IPM iterate in step_lhs for restarts.
+    /// Two opposite leading entries can round to equality while a
+    /// transverse entry remains nonzero. One ulp on the leading entry
+    /// can cost more than the entire gap. Keep the interior iterate for
+    /// restarts. Try the inactive witness first, then the complementary
+    /// axial rays if removing the whole multiplier breaks stationarity.
     fn certify_boosted_solution(&mut self, timers: &Timers) -> bool {
         let margin = |v: &[T]| T::dot_slices(&[v[0], -v[1], -v[2]], v);
-        let mut inactive = Vec::new();
+        let mut collapsed = Vec::new();
         let mut valid = true;
         for boost in &self.data.equilibration.soc3_boosts {
             let rows = boost.r0..boost.r0 + 3;
@@ -1142,9 +1141,8 @@ impl<T: FloatT> Solver<T> {
             if z[0] >= T::zero() && dual >= T::zero() && dual.is_finite() {
                 continue;
             }
-            let old = &self.step_lhs.z[rows.clone()];
-            if !(slack > T::zero()
-                && z[0] > T::zero()
+            let old = &self.step_lhs.z[rows];
+            if !(z[0] > T::zero()
                 && z[boost.axis as usize] == if boost.sign_pos { -z[0] } else { z[0] }
                 && z.is_finite()
                 && dual < T::zero()
@@ -1154,22 +1152,57 @@ impl<T: FloatT> Solver<T> {
                 valid = false;
                 break;
             }
-            inactive.push(rows);
+            collapsed.push(*boost);
         }
         if !crate::mpi::all_succeeded(valid) {
             return false;
         }
-        let recover = !crate::mpi::all_succeeded(inactive.is_empty());
-        if recover {
+        if crate::mpi::all_succeeded(collapsed.is_empty()) {
+            return self.check_boost_witness();
+        }
+        for axial in [false, true] {
             self.variables.copy_from(&self.step_lhs);
-            for rows in &inactive {
-                self.variables.z[rows.clone()].fill(T::zero());
+            for b in &collapsed {
+                let z = &mut self.variables.z[b.r0..b.r0 + 3];
+                if axial {
+                    z[3 - b.axis as usize] = T::zero();
+                } else {
+                    z.fill(T::zero());
+                }
             }
             self.refresh_residuals(timers);
-            self.solution
-                .post_process(&self.data, &mut self.variables, &self.info);
+            self.variables.unscale(&self.data, false);
+            if axial {
+                // A boost leaves the axial rays invariant. Express them in
+                // the original units: even a single outward ulp in s[0]
+                // multiplied by z[0] can otherwise swamp complementarity.
+                for b in &collapsed {
+                    let s = &mut self.variables.s[b.r0..b.r0 + 3];
+                    let axis = b.axis as usize;
+                    s[axis] = if b.sign_pos { s[0] } else { -s[0] };
+                    s[3 - axis] = T::zero();
+                }
+            }
+            self.solution.lift_unscaled(&self.data, &self.variables);
+            let ok = self.check_boost_witness();
+            if crate::receipt::profile_requested() {
+                eprintln!(
+                    "Q3_RECOVERY blocks={} axial={axial} certified={ok}",
+                    collapsed.len()
+                );
+            }
+            if ok {
+                return true;
+            }
         }
+        self.variables.copy_from(&self.step_lhs);
+        self.refresh_residuals(timers);
+        self.solution
+            .post_process(&self.data, &mut self.variables, &self.info);
+        false
+    }
 
+    fn check_boost_witness(&mut self) -> bool {
         let settings = &self.settings;
         let passes = |info: &DefaultInfo<T>| {
             info.is_solved(
@@ -1185,21 +1218,12 @@ impl<T: FloatT> Solver<T> {
         self.solution.obj_val_dual = self.info.cost_dual;
         self.solution.r_prim = self.info.res_primal;
         self.solution.r_dual = self.info.res_dual;
-        let ok = scaled_ok
-            && measured
-            && passes(&self.info)
-            && self.complementarity_ok(self.solution.s.dot(&self.solution.z));
-        let ok = crate::mpi::all_succeeded(ok);
-        if crate::receipt::profile_requested() {
-            eprintln!("Q3_RECOVERY blocks={} certified={ok}", inactive.len());
-        }
-        if recover && !ok {
-            self.variables.copy_from(&self.step_lhs);
-            self.refresh_residuals(timers);
-            self.solution
-                .post_process(&self.data, &mut self.variables, &self.info);
-        }
-        ok
+        crate::mpi::all_succeeded(
+            scaled_ok
+                && measured
+                && passes(&self.info)
+                && self.complementarity_ok(self.solution.s.dot(&self.solution.z)),
+        )
     }
 
     /// Find an initial condition.

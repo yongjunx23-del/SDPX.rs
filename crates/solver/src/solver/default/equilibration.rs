@@ -671,6 +671,51 @@ mod tests {
     }
 
     #[test]
+    fn extreme_q3_keeps_the_essential_axial_multiplier() {
+        // min x, w = 1 and (1, 1 - e*x, e*w) in Q3. The dual axis
+        // scales as 1/e. Dropping it leaves a stationarity error of one.
+        type F = sdpx_arithmetic::Bits256;
+        let (one, zero) = (F::one(), F::zero());
+        let e = one.scale_pow2(-400);
+        let q = [one, zero];
+        for (axis, sign) in [(1, one), (2, -one)] {
+            let tr = 3 - axis;
+            let mut b = [one, zero, zero, one];
+            b[axis] = sign;
+            let mut a = CscMatrix::<F>::zeros((4, 2));
+            a.set_entry((axis, 0), e * sign);
+            a.set_entry((tr, 1), -e);
+            a.set_entry((3, 1), one);
+            let cones = [SecondOrderConeT(3), ZeroConeT(1)];
+            let settings = DefaultSettings {
+                presolve_enable: false,
+                verbose: false,
+                ..Default::default()
+            };
+            let mut solver =
+                DefaultSolver::new(&CscMatrix::zeros((2, 2)), &q, &a, &b, &cones, settings)
+                    .unwrap();
+            solver.solve();
+            let sol = &solver.solution;
+            assert_eq!(sol.status, SolverStatus::Solved);
+            let tol = solver.settings.tol_feas;
+            assert!((e * sol.z[0] - one).abs() < tol);
+            assert_eq!(sol.z[axis], -sign * sol.z[0]);
+            assert_eq!(sol.z[tr], zero);
+            assert_eq!(sol.s[tr], zero);
+            let mut rd = q.to_vec();
+            a.t().gemv(&mut rd, &sol.z, one, one);
+            let mut rp = sol.s.clone();
+            a.gemv(&mut rp, &sol.x, one, one);
+            assert!(rd.iter().all(|v| v.abs() < tol));
+            assert!(rp.iter().zip(b).all(|(&s, rhs)| (s - rhs).abs() < tol));
+            assert!(F::dot_slices(&sol.s, &sol.z).abs() < solver.settings.tol_gap_abs);
+            // The restart vector must still be the original interior point.
+            assert!(solver.step_lhs.z[0] > zero);
+        }
+    }
+
+    #[test]
     fn extreme_q3_certifies_the_returned_dual_and_rejects_an_essential_multiplier() {
         fn run<const N: usize>(transverse: i64, expect: SolverStatus) {
             use sdpx_arithmetic::MpFloat;
