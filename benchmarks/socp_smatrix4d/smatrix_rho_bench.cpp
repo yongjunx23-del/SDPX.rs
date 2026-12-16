@@ -530,8 +530,7 @@ struct QrResult {
 };
 
 void solve_rt_rhs(int n, mpfr_prec_t prec, const std::vector<Mp> &R,
-                  const std::vector<Mp> &src, std::vector<Mp> &dst) {
-    dst.assign(n, Mp(prec));
+                  const Mp *src, Mp *dst) {
     mpfr_t acc, tmp;
     mpfr_inits2(prec, acc, tmp, (mpfr_ptr)0);
     for (int i = 0; i < n; ++i) {
@@ -632,6 +631,30 @@ QrResult qr_precondition(const Problem &src, int threads = 0) {
         min_diag = std::min(min_diag, mpfr_get_d(diag.v, MPFR_RNDN));
     }
 
+    // Forming Q from I - V T Vᵀ is backward stable in matrix norm, but
+    // absolute roundoff can replace a near-threshold row entirely. A later
+    // Lorentz boost magnifies that error. Restore such rows from the original
+    // amplitudes in the same basis, by solving Rᵀ qᵢ = aᵢ at guard precision.
+    int restored = 0;
+    #pragma omp parallel for schedule(dynamic, 1) reduction(+:restored)
+    for (int r = 0; r < rows; ++r) {
+        const size_t off = static_cast<size_t>(r / 2) * n;
+        const Mp *raw = (r % 2 ? src.disc_im : src.disc_re).data() + off;
+        Mp *q = &entry(0, r);
+        bool small = true;
+        for (int j = 0; j < n; ++j) {
+            if (!mpfr_zero_p(q[j].v) && mpfr_get_exp(q[j].v) > -(prec / 3)) {
+                small = false;
+                break;
+            }
+        }
+        if (small) {
+            solve_rt_rhs(n, prec, R, raw, q);
+            ++restored;
+        }
+    }
+    std::printf("QR_ROWS restored=%d\n", restored);
+
     // Spot-check orthogonality
     double max_orth = 0.0;
     std::vector<int> probe_cols;
@@ -651,8 +674,10 @@ QrResult qr_precondition(const Problem &src, int threads = 0) {
         }
     }
 
-    solve_rt_rhs(n, prec, R, src.c_obj, dst.c_obj);
-    solve_rt_rhs(n, prec, R, src.c2_obj, dst.c2_obj);
+    dst.c_obj.assign(n, Mp(prec));
+    dst.c2_obj.assign(n, Mp(prec));
+    solve_rt_rhs(n, prec, R, src.c_obj.data(), dst.c_obj.data());
+    solve_rt_rhs(n, prec, R, src.c2_obj.data(), dst.c2_obj.data());
     mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
     out.qr = std::move(dst);
     out.R = std::move(R);
@@ -681,59 +706,118 @@ void write_scone_file(const Problem &prob, const std::string &path) {
 
 struct AuditMetrics {
     bool ok = false;
-    Mp neg_c0, c2, disc_viol;
-    explicit AuditMetrics(mpfr_prec_t prec = 768) : neg_c0(prec), c2(prec), disc_viol(prec) {
-        mpfr_set_nan(neg_c0.v);
-        mpfr_set_nan(c2.v);
-        mpfr_set_nan(disc_viol.v);
+    Mp neg_c0, c2, disc_viol, rp, rd, gap, comp;
+    explicit AuditMetrics(mpfr_prec_t prec = 768)
+        : neg_c0(prec), c2(prec), disc_viol(prec), rp(prec), rd(prec), gap(prec), comp(prec) {
+        for (auto *p : {&neg_c0, &c2, &disc_viol, &rp, &rd, &gap, &comp}) mpfr_set_nan(p->v);
     }
-    bool passes(double feas_tol) const {
+
+    bool passes(const char *feas_tol, const char *gap_tol) const {
         if (!ok) return false;
-        Mp limit(mpfr_get_prec(disc_viol.v));
-        mpfr_set_str(limit.v, "1e-8", 10, MPFR_RNDN);
-        if (1e4 * feas_tol > 1e-8) mpfr_set_d(limit.v, 1e4 * feas_tol, MPFR_RNDN);
-        return mpfr_cmp(disc_viol.v, limit.v) <= 0;
+        Mp feas(mpfr_get_prec(rd.v)), limit(mpfr_get_prec(rd.v));
+        mpfr_set_str(feas.v, feas_tol, 10, MPFR_RNDN);
+        mpfr_set_str(limit.v, gap_tol, 10, MPFR_RNDN);
+        return mpfr_lessequal_p(disc_viol.v, feas.v) && mpfr_lessequal_p(rp.v, feas.v)
+            && mpfr_lessequal_p(rd.v, feas.v) && mpfr_lessequal_p(gap.v, limit.v)
+            && mpfr_lessequal_p(comp.v, limit.v);
     }
 };
 
-AuditMetrics audit_problem(const Problem &p, const std::vector<Mp> &x_sol) {
-    AuditMetrics m(p.prec);
-    const int n = p.n_var;
-    if (static_cast<int>(x_sol.size()) != n || !p.n_disc) return m;
-    for (const auto &x : x_sol) if (!mpfr_number_p(x.v)) return m;
-
-    auto dot = [&](Mp &out, const Mp *a) {
-        Mp product(p.prec);
-        mpfr_set_zero(out.v, 1);
-        for (int j = 0; j < n; ++j) {
-            mpfr_mul(product.v, a[j].v, x_sol[j].v, MPFR_RNDN);
-            mpfr_add(out.v, out.v, product.v, MPFR_RNDN);
-        }
+// Independently check the returned x, z, s against full-precision input.
+// An absolute disc violation alone is inconclusive on tiny high-spin rows:
+// a near-zero v can carry a multiplier many orders larger than the data.
+AuditMetrics audit_problem(const Problem &p, const std::vector<Mp> &x,
+                           const Mp *z, const Mp *s, double theta, double gamma) {
+    const int n = p.n_var, count = p.n_disc;
+    const auto g = p.prec;
+    const auto rnd = MPFR_RNDN;
+    AuditMetrics a(g);
+    if (static_cast<int>(x.size()) != n || count == 0) return a;
+    auto dot = [&](Mp &out, const Mp *row) {
+        Mp acc(g);
+        for (int j = 0; j < n; ++j) mpfr_fma(acc.v, row[j].v, x[j].v, acc.v, rnd);
+        mpfr_set(out.v, acc.v, rnd);
     };
-    dot(m.neg_c0, p.c_obj.data());
-    dot(m.c2, p.c2_obj.data());
-    if (!mpfr_number_p(m.neg_c0.v) || !mpfr_number_p(m.c2.v)) return m;
-
-    // Compare violations and the acceptance threshold at guard precision,
-    // including negative values too small for a binary64 diagnostic.
-    std::vector<Mp> violations(p.n_disc, Mp(p.prec));
-    #pragma omp parallel for schedule(static)
-    for (int d = 0; d < p.n_disc; ++d) {
+    dot(a.neg_c0, p.c_obj.data());
+    dot(a.c2, p.c2_obj.data());
+    std::vector<Mp> disc(count, Mp(g)), primal(count, Mp(g)), station(n, Mp(g));
+    int bad = 0;
+    #pragma omp parallel for schedule(static) reduction(|:bad)
+    for (int d = 0; d < count; ++d) {
         const size_t off = static_cast<size_t>(d) * n;
-        Mp re(p.prec), im(p.prec), sum(p.prec);
-        dot(re, p.disc_re.data() + off);
-        dot(im, p.disc_im.data() + off);
-        mpfr_fmma(sum.v, re.v, re.v, im.v, im.v, MPFR_RNDN);
-        mpfr_mul_2ui(im.v, im.v, 1, MPFR_RNDN);
-        mpfr_sub(violations[d].v, sum.v, im.v, MPFR_RNDN);
+        Mp u(g), v(g), t(g);
+        dot(u, p.disc_re.data() + off);
+        dot(v, p.disc_im.data() + off);
+        const Mp *slack = s + 3 * d;
+        auto add_square = [&]() { mpfr_fma(primal[d].v, t.v, t.v, primal[d].v, rnd); };
+        mpfr_sub_ui(t.v, slack[0].v, 1, rnd);
+        add_square();
+        mpfr_sub_ui(t.v, slack[1].v, 1, rnd);
+        mpfr_add(t.v, t.v, v.v, rnd);
+        add_square();
+        mpfr_sub(t.v, slack[2].v, u.v, rnd);
+        add_square();
+        mpfr_fmma(t.v, u.v, u.v, v.v, v.v, rnd);
+        mpfr_mul_2ui(v.v, v.v, 1, rnd);
+        mpfr_sub(disc[d].v, t.v, v.v, rnd);
+        for (const Mp *w : {slack, z + 3 * d}) {
+            mpfr_fmms(t.v, w[0].v, w[0].v, w[1].v, w[1].v, rnd);
+            mpfr_fms(t.v, w[2].v, w[2].v, t.v, rnd);
+            bad |= mpfr_sgn(w[0].v) < 0 || !mpfr_number_p(t.v) || mpfr_sgn(t.v) > 0;
+        }
     }
-    mpfr_set_inf(m.disc_viol.v, -1);
-    for (const auto &v : violations) {
-        if (!mpfr_number_p(v.v)) return m;
-        mpfr_max(m.disc_viol.v, m.disc_viol.v, v.v, MPFR_RNDN);
+    Mp ct(g), st(g), obj(g), dual(g), norm(g), t(g);
+    mpfr_set_d(ct.v, std::cos(theta), rnd);
+    mpfr_set_d(st.v, gamma * std::sin(theta), rnd);
+    mpfr_fmms(obj.v, ct.v, a.neg_c0.v, st.v, a.c2.v, rnd);
+    mpfr_set_ui(norm.v, 1, rnd);
+    for (int j = 0; j < n; ++j) {
+        mpfr_fmms(station[j].v, st.v, p.c2_obj[j].v, ct.v, p.c_obj[j].v, rnd);
+        mpfr_abs(t.v, station[j].v, rnd);
+        mpfr_max(norm.v, norm.v, t.v, rnd);
     }
-    m.ok = true;
-    return m;
+    #pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; ++j) {
+        Mp product(g);
+        for (int d = 0; d < count; ++d) {
+            const size_t k = static_cast<size_t>(d) * n + j;
+            mpfr_fmms(product.v, p.disc_im[k].v, z[3*d+1].v, p.disc_re[k].v, z[3*d+2].v, rnd);
+            mpfr_add(station[j].v, station[j].v, product.v, rnd);
+        }
+    }
+    mpfr_set_zero(a.rp.v, 1);
+    mpfr_set_zero(a.rd.v, 1);
+    mpfr_set_inf(a.disc_viol.v, -1);
+    for (const auto &r : station) mpfr_fma(a.rd.v, r.v, r.v, a.rd.v, rnd);
+    for (int d = 0; d < count; ++d) {
+        if (!mpfr_number_p(disc[d].v)) return a;
+        mpfr_max(a.disc_viol.v, a.disc_viol.v, disc[d].v, rnd);
+        mpfr_add(a.rp.v, a.rp.v, primal[d].v, rnd);
+        mpfr_add(t.v, z[3*d].v, z[3*d+1].v, rnd);
+        mpfr_add(dual.v, dual.v, t.v, rnd);
+    }
+    mpfr_sqrt(a.rp.v, a.rp.v, rnd);
+    mpfr_sqrt(a.rd.v, a.rd.v, rnd);
+    mpfr_div(a.rd.v, a.rd.v, norm.v, rnd);
+    std::vector<mpfr_ptr> sp(3*count), zp(3*count);
+    for (int i = 0; i < 3*count; ++i) {
+        sp[i] = const_cast<mpfr_ptr>(s[i].v);
+        zp[i] = const_cast<mpfr_ptr>(z[i].v);
+    }
+    mpfr_dot(a.comp.v, sp.data(), zp.data(), sp.size(), rnd);
+    mpfr_sub(a.gap.v, obj.v, dual.v, rnd);
+    mpfr_abs(t.v, obj.v, rnd);
+    mpfr_abs(norm.v, dual.v, rnd);
+    mpfr_min(norm.v, norm.v, t.v, rnd);
+    if (mpfr_cmp_ui(norm.v, 1) < 0) mpfr_set_ui(norm.v, 1, rnd);
+    for (Mp *r : {&a.gap, &a.comp}) {
+        mpfr_abs(r->v, r->v, rnd);
+        mpfr_div(r->v, r->v, norm.v, rnd);
+    }
+    a.ok = !bad && mpfr_number_p(obj.v) && mpfr_number_p(dual.v)
+        && mpfr_number_p(a.rp.v) && mpfr_number_p(a.rd.v)
+        && mpfr_number_p(a.gap.v) && mpfr_number_p(a.comp.v);
+    return a;
 }
 
 bool recover_raw_solution(const Problem &raw_prob, const std::vector<Mp> &qr_R,
@@ -843,6 +927,31 @@ PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta
     return pk;
 }
 
+bool audit_wire(sdpx_handle *solver, const PackedProblem &pk, const Problem &prob,
+                const Problem *raw, const std::vector<Mp> *r, double theta, double gamma,
+                AuditMetrics &qr_check, AuditMetrics &raw_check) {
+    uint64_t len = 0;
+    const size_t count = static_cast<size_t>(pk.n) + 2 * pk.m;
+    if (sdpx_result_wire(solver, nullptr, 0, &len) != 0 || len < count * pk.elem_bytes) return false;
+    std::vector<uint8_t> out(len);
+    if (sdpx_result_wire(solver, out.data(), len, &len) != 0) return false;
+    std::vector<Mp> x(pk.n, Mp(prob.prec)), zs(2 * pk.m, Mp(prob.prec));
+    for (size_t j = 0; j < count; ++j) {
+        auto &v = j < x.size() ? x[j] : zs[j - x.size()];
+        if (!decode_mpfr_wire(out.data() + j * pk.elem_bytes, 64 * pk.n_limbs, pk.n_limbs, v.v)
+            || !mpfr_number_p(v.v)) return false;
+    }
+    qr_check = audit_problem(prob, x, zs.data(), zs.data() + pk.m, theta, gamma);
+    if (raw && r) {
+        std::vector<Mp> alpha;
+        if (!recover_raw_solution(*raw, *r, x, alpha)) return false;
+        raw_check = audit_problem(*raw, alpha, zs.data(), zs.data() + pk.m, theta, gamma);
+    } else {
+        raw_check = qr_check;
+    }
+    return true;
+}
+
 int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
                       double gap_tol, double feas_tol, int max_iter, const std::string &tag,
                       const Problem *raw_prob = nullptr, const std::vector<Mp> *qr_R = nullptr) {
@@ -894,39 +1003,12 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     if (solve_err != 0) err_reason = "solve_failed";
     else if (info_err != 0) err_reason = "info_failed";
 
-    uint64_t wire_req = 0;
-    if (solve_err == 0 && info_err == 0 &&
-        sdpx_result_wire(solver, nullptr, 0, &wire_req) == 0 &&
-        wire_req >= static_cast<uint64_t>(pk.n) * pk.elem_bytes) {
-        std::vector<uint8_t> wout(wire_req);
-        if (sdpx_result_wire(solver, wout.data(), wire_req, &wire_req) == 0) {
-            std::vector<Mp> x_sol(pk.n, Mp(prob.prec));
-            bool all_finite = true;
-            for (int j = 0; j < pk.n; ++j) {
-                if (!decode_mpfr_wire(wout.data() + static_cast<size_t>(j) * pk.elem_bytes,
-                                      prec_bits, pk.n_limbs, x_sol[j].v)) {
-                    all_finite = false;
-                }
-            }
-            if (all_finite) {
-                wire_ok = true;
-                qr_audit = audit_problem(prob, x_sol);
-                if (raw_prob && qr_R) {
-                    std::vector<Mp> alpha;
-                    if (recover_raw_solution(*raw_prob, *qr_R, x_sol, alpha)) {
-                        raw_audit = audit_problem(*raw_prob, alpha);
-                    }
-                } else {
-                    raw_audit = qr_audit;
-                }
-            } else {
-                err_reason = "nonfinite_wire";
-            }
-        }
+    if (solve_err == 0 && info_err == 0) {
+        wire_ok = audit_wire(solver, pk, prob, raw_prob, qr_R, 0.0, 0.0, qr_audit, raw_audit);
+        if (!wire_ok) err_reason = "invalid_wire";
     }
-
     const bool status_ok = res.status == 1;
-    const bool audit_ok = wire_ok && qr_audit.passes(feas_tol) && raw_audit.passes(feas_tol);
+    const bool audit_ok = wire_ok && qr_audit.passes(feas_str, gap_str) && raw_audit.passes(feas_str, gap_str);
     if (err_reason == "ok" && !status_ok) err_reason = "status_not_solved";
     else if (err_reason == "ok" && !audit_ok) err_reason = "audit_failed";
 
@@ -935,14 +1017,17 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     mpfr_printf("SDPX_RHO tag=%s prec=%d n_var=%d n_disc=%d status=%u iters=%u audit_ok=%d err_reason=%s "
                 "pack_s=%.4f prep_s=%.4f solve_s=%.4f neg_c0=%.12f neg_c0_dual=%.12f "
                 "raw_neg_c0=%.12Rf raw_c2=%.12Rf pres=%.3e dres=%.3e gap_rel=%.3e "
-                "qr_dv=%.15Re raw_dv=%.15Re peak_rss_mib=%.1f raw_obj_guard=%.50Rg\n",
+                "qr_dv=%.15Re raw_dv=%.15Re peak_rss_mib=%.1f raw_obj_guard=%.50Rg "
+                "raw_rp=%.8Re raw_rd=%.8Re raw_gap=%.8Re raw_comp=%.8Re qr_ok=%d raw_ok=%d\n",
                 tag.c_str(), prec_bits, pk.n, prob.n_disc, res.status, res.iterations,
                 audit_ok ? 1 : 0, err_reason.c_str(),
                 elapsed_sec(t0, t1), elapsed_sec(t1, t2), elapsed_sec(t2, t3),
                 -res.objective, -res.dual_objective,
                 raw_audit.neg_c0.v, raw_audit.c2.v,
                 res.primal_residual, res.dual_residual, res.gap_rel,
-                qr_audit.disc_viol.v, raw_audit.disc_viol.v, hwm, raw_audit.neg_c0.v);
+                qr_audit.disc_viol.v, raw_audit.disc_viol.v, hwm, raw_audit.neg_c0.v,
+                raw_audit.rp.v, raw_audit.rd.v, raw_audit.gap.v, raw_audit.comp.v,
+                qr_audit.passes(feas_str, gap_str), raw_audit.passes(feas_str, gap_str));
     std::fflush(stdout);
     sdpx_destroy(solver);
     return (solve_err == 0 && info_err == 0 && status_ok && audit_ok) ? 0 : 1;
@@ -973,24 +1058,6 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
     settings.tol_feas = feas_str;
     settings.verbose = 0;
 
-    auto extract_audit = [&](sdpx_handle *h) -> AuditMetrics {
-        AuditMetrics out;
-        uint64_t req = 0;
-        if (sdpx_result_wire(h, nullptr, 0, &req) != 0 || req < static_cast<uint64_t>(pk.n) * pk.elem_bytes) return out;
-        std::vector<uint8_t> wout(req);
-        if (sdpx_result_wire(h, wout.data(), req, &req) != 0) return out;
-        std::vector<Mp> x_sol(pk.n, Mp(prob.prec));
-        for (int j = 0; j < pk.n; ++j) {
-            if (!decode_mpfr_wire(wout.data() + static_cast<size_t>(j) * pk.elem_bytes, prec_bits, pk.n_limbs, x_sol[j].v)) return out;
-        }
-        if (raw_prob && qr_R) {
-            std::vector<Mp> alpha;
-            if (!recover_raw_solution(*raw_prob, *qr_R, x_sol, alpha)) return out;
-            return audit_problem(*raw_prob, alpha);
-        }
-        return audit_problem(prob, x_sol);
-    };
-
     std::printf("=== WARM_SCAN tag=%s prec=%d n_angles=%d step_deg=%.2f gamma=%.2f ===\n",
                 tag.c_str(), prec_bits, n_angles, step_deg, gamma);
     double warm_tot_s = 0.0, cold_tot_s = 0.0;
@@ -1000,15 +1067,17 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
     auto record = [&](sdpx_handle *h, int rc, const char *phase, int k, double deg, double dt) {
         sdpx_info inf{};
         const bool have_info = sdpx_get_info(h, &inf) == 0;
-        AuditMetrics am = extract_audit(h);
-        const bool pass = rc == 0 && have_info && inf.status == 1 && am.passes(feas_tol);
+        AuditMetrics qr, am;
+        const bool valid = audit_wire(h, pk, prob, raw_prob, qr_R, deg * M_PI / 180.0, gamma, qr, am);
+        const bool pass = rc == 0 && have_info && inf.status == 1 && valid &&
+                          qr.passes(feas_str, gap_str) && am.passes(feas_str, gap_str);
         scan_ok &= pass;
         mpfr_printf("SCAN_%s k=%d deg=%.1f rc=%d status=%u iters=%u solve_s=%.4f obj=%.12f "
                     "neg_c0=%.12Rf c2=%.12Rf gap_rel=%.3e raw_dv=%.15Re audit_ok=%d "
-                    "pres=%.3e dres=%.3e\n",
+                    "pres=%.3e dres=%.3e raw_rp=%.8Re raw_rd=%.8Re raw_gap=%.8Re raw_comp=%.8Re\n",
                     phase, k, deg, rc, inf.status, inf.iterations, dt, -inf.objective,
                     am.neg_c0.v, am.c2.v, inf.gap_rel, am.disc_viol.v, pass ? 1 : 0,
-                    inf.primal_residual, inf.dual_residual);
+                    inf.primal_residual, inf.dual_residual, am.rp.v, am.rd.v, am.gap.v, am.comp.v);
         std::fflush(stdout);
         return static_cast<int>(inf.iterations);
     };
