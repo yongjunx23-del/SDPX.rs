@@ -111,6 +111,10 @@ int32_t sdpx_set_restart(sdpx_handle *handle, const char *path);
  * Supports dst==src (after sdpx_update for 2D angle scans) and dst!=src with
  * identical structure or newly appended cones (cutting-plane / active-set). */
 int32_t sdpx_warm_start_from(sdpx_handle *dst, sdpx_handle *src);
+/* LP / SOCP only. Copy an original-coordinate primal start, shift slacks to
+ * the interior and initialize the dual in working precision. Replaces any
+ * existing restart on success. Clear with sdpx_set_restart(handle, NULL). */
+int32_t sdpx_set_initial_primal(sdpx_handle *handle, const sdpx_scalars *x);
 /* Extra Gondzio corrections per step. 0 disables, UINT32_MAX restores automatic selection. */
 int32_t sdpx_set_max_correctors(sdpx_handle *handle, uint32_t limit);
 int32_t sdpx_solve(sdpx_handle *handle);

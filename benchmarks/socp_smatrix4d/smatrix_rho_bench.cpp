@@ -982,9 +982,23 @@ std::string qr_feasibility(const Problem &p, const std::vector<Mp> *r,
     return buf;
 }
 
+// The free amplitude is on the boundary of each disc. The solver applies
+// its interior shift after presolve, boosts and equilibration.
+bool start_at_origin(sdpx_handle *h, const PackedProblem &pk) {
+    std::vector<uint8_t> x(static_cast<size_t>(pk.n) * pk.elem_bytes);
+    Mp zero(pk.n_limbs * 64);
+    for (int j = 0; j < pk.n; ++j)
+        encode_mpfr_wire(zero.v, pk.n_limbs * 64, pk.n_limbs, x.data() + j * pk.elem_bytes);
+    sdpx_scalars point{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n),
+                       nullptr, reinterpret_cast<const char *const *>(x.data())};
+    if (sdpx_set_initial_primal(h, &point) == 0) return true;
+    std::fprintf(stderr, "failed to initialize the primal point\n");
+    return false;
+}
+
 int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
                       double gap_tol, double feas_tol, int max_iter, const std::string &tag,
-                      const Problem *raw_prob = nullptr, const std::vector<Mp> *qr_R = nullptr) {
+                      bool primal_start, const Problem *raw_prob = nullptr, const std::vector<Mp> *qr_R = nullptr) {
     auto t0 = Clock::now();
     PackedProblem pk = pack_sdpx_problem(prob, prec_bits);
 
@@ -1015,6 +1029,10 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     int32_t prep_err = sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &solver);
     if (prep_err != 0 || !solver) {
         std::fprintf(stderr, "sdpx_prepare failed: tag=%s prec=%d err=%d\n", tag.c_str(), prec_bits, prep_err);
+        return 1;
+    }
+    if (primal_start && !start_at_origin(solver, pk)) {
+        sdpx_destroy(solver);
         return 1;
     }
     // sdpx_prepare owns its copies. The warm/cold scan, in contrast,
@@ -1066,7 +1084,7 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
 
 int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vector<Mp> *qr_R,
                   int prec_bits, int threads, double gap_tol, double feas_tol, int max_iter,
-                  int n_angles, double step_deg, double gamma, const std::string &tag) {
+                  int n_angles, double step_deg, double gamma, const std::string &tag, bool primal_start) {
     PackedProblem pk = pack_sdpx_problem(prob, prec_bits, 0.0, gamma);
     sdpx_scalars empty_sc{2, static_cast<uint32_t>(pk.elem_bytes), 0, nullptr, nullptr};
     sdpx_csc P_csc{static_cast<uint64_t>(pk.n), static_cast<uint64_t>(pk.n), 0, pk.p_colptr.data(), nullptr, empty_sc};
@@ -1123,6 +1141,10 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
             return 1;
         }
     }
+    if (primal_start && !start_at_origin(h_warm, pk)) {
+        sdpx_destroy(h_warm);
+        return 1;
+    }
     for (int k = 0; k < n_angles; ++k) {
         double deg = k * step_deg;
         double rad = deg * M_PI / 180.0;
@@ -1151,6 +1173,10 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
         sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
         sdpx_handle *h_cold = nullptr;
         if (sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &h_cold) != 0) return 1;
+        if (primal_start && !start_at_origin(h_cold, pk)) {
+            sdpx_destroy(h_cold);
+            return 1;
+        }
         auto ts0 = Clock::now();
         int32_t src = sdpx_solve(h_cold);
         auto ts1 = Clock::now();
@@ -1175,6 +1201,7 @@ int main(int argc, char **argv) {
     int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
     int prec = 256, guard_prec = 768, threads = 64, use_qr = 1, max_iter = 250;
     int warm_scan = 0, scan_angles = 6;
+    bool primal_start = false;
     double gap_tol = 1e-12, feas_tol = -1.0, scan_step = 3.0, scan_gamma = 10.0;
     std::string tag = "rho", dump_raw = "", dump_qr = "", precs_csv = "";
 
@@ -1195,6 +1222,7 @@ int main(int argc, char **argv) {
         else if (a == "--tag" && i + 1 < argc) tag = argv[++i];
         else if (a == "--dump-raw" && i + 1 < argc) dump_raw = argv[++i];
         else if (a == "--dump-qr" && i + 1 < argc) dump_qr = argv[++i];
+        else if (a == "--primal-start" && i + 1 < argc) primal_start = std::atoi(argv[++i]) != 0;
         else if (a == "--warm-scan" && i + 1 < argc) warm_scan = std::atoi(argv[++i]);
         else if (a == "--scan-angles" && i + 1 < argc) scan_angles = std::atoi(argv[++i]);
         else if (a == "--scan-step" && i + 1 < argc) scan_step = std::atof(argv[++i]);
@@ -1249,12 +1277,12 @@ int main(int argc, char **argv) {
             int p = prec_list.empty() ? 256 : prec_list[0];
             double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
             return run_warm_scan(qres.qr, &prob, &qres.R, p, threads, gap_tol, ft, max_iter,
-                                 scan_angles, scan_step, scan_gamma, tag);
+                                 scan_angles, scan_step, scan_gamma, tag, primal_start);
         }
         for (int p : prec_list) {
             double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
             std::string t = (prec_list.size() > 1) ? (tag + "_p" + std::to_string(p)) : tag;
-            if (solve_sdpx_single(qres.qr, p, threads, gap_tol, ft, max_iter, t, &prob, &qres.R) != 0) {
+            if (solve_sdpx_single(qres.qr, p, threads, gap_tol, ft, max_iter, t, primal_start, &prob, &qres.R) != 0) {
                 any_fail = 1;
             }
         }
@@ -1265,12 +1293,12 @@ int main(int argc, char **argv) {
         int p = prec_list.empty() ? 256 : prec_list[0];
         double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
         return run_warm_scan(prob, nullptr, nullptr, p, threads, gap_tol, ft, max_iter,
-                             scan_angles, scan_step, scan_gamma, tag);
+                             scan_angles, scan_step, scan_gamma, tag, primal_start);
     }
     for (int p : prec_list) {
         double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
         std::string t = (prec_list.size() > 1) ? (tag + "_p" + std::to_string(p)) : tag;
-        if (solve_sdpx_single(prob, p, threads, gap_tol, ft, max_iter, t) != 0) {
+        if (solve_sdpx_single(prob, p, threads, gap_tol, ft, max_iter, t, primal_start) != 0) {
             any_fail = 1;
         }
     }

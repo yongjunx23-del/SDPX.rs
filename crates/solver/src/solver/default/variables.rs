@@ -97,6 +97,79 @@ where
         )
     }
 
+    /// Pull a primal guess in original coordinates into the scaled problem.
+    /// Keep the affine slack wherever possible and move boundary blocks
+    /// strictly inside before forming their Jordan inverses.
+    pub(crate) fn from_primal(data: &DefaultProblemData<T>, x: &[T]) -> std::io::Result<Self> {
+        use crate::solver::SupportedConeT::*;
+        let bad = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+        let keep = data
+            .presolver
+            .as_ref()
+            .and_then(|p| p.keep_columns.as_deref());
+        if x.len() != keep.map_or(data.n, <[bool]>::len) || !x.is_finite() {
+            return Err(bad("expected one finite value per original variable"));
+        }
+        if data.sampled_input
+            || !data
+                .cones
+                .iter()
+                .all(|c| matches!(c, ZeroConeT(_) | NonnegativeConeT(_) | SecondOrderConeT(_)))
+        {
+            return Err(bad(
+                "primal starts support equality, nonnegative and second-order cones",
+            ));
+        }
+        let mut v = Self::new(data.n, data.m);
+        let (one, zero) = (T::one(), T::zero());
+        let retained = x
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| keep.is_none_or(|k| k[*j]));
+        for ((xi, &di), (_, &x0)) in v.x.iter_mut().zip(&data.equilibration.dinv).zip(retained) {
+            *xi = di * x0;
+        }
+        v.s.copy_from_slice(&data.b);
+        if v.x.iter().any(|&a| a != zero) {
+            data.A.gemv(&mut v.s, &v.x, -one, one);
+        }
+        if !v.s.is_finite() {
+            return Err(bad("nonfinite affine slack at the supplied primal point"));
+        }
+        let mut offset = 0;
+        for cone in &data.cones {
+            let end = offset + cone.nvars();
+            let s = &mut v.s[offset..end];
+            let z = &mut v.z[offset..end];
+            offset = end;
+            match cone {
+                ZeroConeT(_) => s.fill(zero),
+                NonnegativeConeT(_) => {
+                    for (si, zi) in s.iter_mut().zip(z) {
+                        *si = T::max(*si, one);
+                        *zi = si.recip();
+                    }
+                }
+                SecondOrderConeT(_) => {
+                    let r = s[1..].norm();
+                    s[0] = T::max(s[0], r + T::max(one, r) / (4.0).as_T());
+                    // (s0, -s_tail) / (s0² - r²) without squaring s0.
+                    z[0] = (s[0] - r).recip() / (one + r / s[0]);
+                    for i in 1..s.len() {
+                        z[i] = -(s[i] / s[0]) * z[0];
+                    }
+                    if !(s[0] > r && z[0] > z[1..].norm()) {
+                        return Err(bad(
+                            "cannot form an interior primal-dual pair at this scale",
+                        ));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(v)
+    }
+
     /// Capture an in-memory checkpoint snapshot of this internal iterate.
     pub(crate) fn snapshot_checkpoint(
         &self,

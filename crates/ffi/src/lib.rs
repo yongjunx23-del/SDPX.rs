@@ -466,6 +466,11 @@ impl<T: Scalar> Typed<T> {
             solved: false,
         })
     }
+    unsafe fn set_initial_primal(&mut self, x: &Scalars) -> Result<()> {
+        self.solver
+            .set_initial_primal(&scalars(x)?)
+            .map_err(|e| invalid(e.to_string()))
+    }
     fn set_max_correctors(&mut self, limit: u32) -> Result<()> {
         let mut settings = self.solver.settings().clone();
         settings.max_centrality_correctors = (limit != u32::MAX).then_some(limit);
@@ -945,6 +950,13 @@ pub unsafe extern "C" fn sdpx_qr_factor_wire(
             1024 => qr_factor_wire_mpfr::<16>(max_threads, m, n, a_col_major_inout, r_col_major_out),
             _ => Err((2, format!("unsupported QR wire precision {precision_bits} (expected 128, 256, 512, 768, or 1024)"))),
         }
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_set_initial_primal(h: *mut Handle, x: *const Scalars) -> i32 {
+    boundary(|| {
+        let x = reference(x)?;
+        operate(h, |e| dispatch!(e, s, s.set_initial_primal(x)))
     })
 }
 #[no_mangle]

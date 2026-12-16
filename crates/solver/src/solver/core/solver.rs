@@ -224,6 +224,18 @@ impl<T: FloatT> Solver<T> {
         self.callbacks.checkpoint.restart = None;
     }
 
+    /// Configure an infeasible-start HSD iterate from original primal
+    /// coordinates of an LP or SOCP. The affine slacks are shifted into the
+    /// interior, their duals are Jordan inverses, and τ = κ = 1. Presolved
+    /// fixed columns take the values implied by the problem. This replaces
+    /// a configured restart only on success. Clear with [`Self::clear_restart`].
+    pub fn set_initial_primal(&mut self, x: &[T]) -> std::io::Result<()> {
+        let v = DefaultVariables::from_primal(&self.data, x)?;
+        let point = v.snapshot_checkpoint(&self.data, 0, self.data.checkpoint_identity())?;
+        self.set_restart_checkpoint(point);
+        Ok(())
+    }
+
     /// Clear any configured file or in-memory restart so the next `solve` uses
     /// the default starting point.
     pub fn clear_restart(&mut self) {

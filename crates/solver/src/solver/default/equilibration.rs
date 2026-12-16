@@ -318,6 +318,44 @@ mod tests {
     use sdpx_arithmetic::Scalar;
 
     #[test]
+    fn primal_start_presolves_and_centers_a_boundary_disc() {
+        fn check<T: FloatT>() {
+            use crate::solver::default::DefaultVariables;
+            let (z, u) = (T::zero(), T::one());
+            // x0 = 1, (1, 1-x1, x1) in Q3. The supplied x1 = 0
+            // is feasible but is on the boundary.
+            let a = CscMatrix::new(4, 2, vec![0, 1, 3], vec![0, 2, 3], vec![u, u, -u]);
+            let mut solver = DefaultSolver::new(
+                &CscMatrix::zeros((2, 2)),
+                &[z, -u],
+                &a,
+                &[u, u, u, z],
+                &[ZeroConeT(1), SecondOrderConeT(3)],
+                DefaultSettings::default(),
+            )
+            .unwrap();
+            assert_eq!(solver.data.n, 1);
+            let point = DefaultVariables::from_primal(&solver.data, &[z, z]).unwrap();
+            assert_eq!((point.τ, point.κ), (u, u));
+            assert!(point.s[0] > point.s[1..].norm());
+            assert!(point.z[0] > point.z[1..].norm());
+            assert!((point.s.dot(&point.z) - u).abs() < T::epsilon() * (32.0).as_T());
+            let point = DefaultVariables::from_primal(&solver.data, &[z, u]).unwrap();
+            assert_eq!(point.x, solver.data.equilibration.dinv);
+            solver.set_initial_primal(&[z, z]).unwrap();
+            assert!(solver.set_initial_primal(&[u]).is_err());
+            assert!(solver.check_restart().is_ok());
+            solver.solve();
+            assert_eq!(solver.solution.status, SolverStatus::Solved);
+            for &x in &solver.solution.x {
+                assert!((x - u).abs() < solver.settings.tol_feas.sqrt());
+            }
+        }
+        check::<f64>();
+        check::<sdpx_arithmetic::Bits256>();
+    }
+
+    #[test]
     fn soc3_auto_boost_solves_extreme_unitarity_disc_bits256() {
         type F = sdpx_arithmetic::Bits256;
         let eps_scale = F::from_f64(1.0).unwrap().scale_pow2(-130); // ~7.3e-40

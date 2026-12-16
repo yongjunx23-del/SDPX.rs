@@ -391,6 +391,31 @@ fn zero_time_limit_returns_max_time() {
     }
 }
 #[test]
+fn ffi_initial_primal_is_copied_checked_and_clearable() {
+    unsafe {
+        for bits in [53, 256] {
+            let mut cfg = defaults();
+            cfg.precision_bits = bits;
+            let h = lp_settings(cfg);
+            let mut guess = [0.0];
+            assert_eq!(sdpx_set_initial_primal(h, &arr(&guess)), 0);
+            guess[0] = f64::NAN;
+            assert_ne!(sdpx_set_initial_primal(h, &arr(&guess)), 0);
+            assert_ne!(sdpx_set_initial_primal(h, &arr(&[])), 0);
+            assert_ne!(sdpx_set_initial_primal(h, ptr::null()), 0);
+            assert_eq!(sdpx_solve(h), 0);
+            let mut info = std::mem::MaybeUninit::uninit();
+            assert_eq!(sdpx_get_info(h, info.as_mut_ptr()), 0);
+            let info = info.assume_init();
+            assert_eq!(info.status, 1);
+            assert!((info.objective - 1.0).abs() < 1e-7);
+            assert_eq!(sdpx_set_restart(h, ptr::null()), 0);
+            assert_eq!(sdpx_destroy(h), 0);
+        }
+    }
+}
+
+#[test]
 fn corrector_budget_is_updatable_without_rebuilding() {
     unsafe {
         let h = lp_settings(defaults());
