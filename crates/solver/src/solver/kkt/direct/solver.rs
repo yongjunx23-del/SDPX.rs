@@ -554,7 +554,10 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             crate::receipt::finish("trsv", timer);
             let flags = if !applied {
                 vec![false; cols]
-            } else if T::IS_MPFR || settings.iterative_refinement_enable {
+            } else if T::IS_MPFR
+                || settings.iterative_refinement_enable
+                || self.ldlsolver.requires_residual_check()
+            {
                 let timer = crate::receipt::start();
                 let flags = self.refine(x, b, cols, settings);
                 crate::receipt::finish("ir", timer);

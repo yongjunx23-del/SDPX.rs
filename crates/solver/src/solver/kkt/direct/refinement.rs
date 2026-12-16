@@ -346,11 +346,11 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         ok
     }
 
-    /// An MPFR direction needs a finite, explicit residual for the current
+    /// MPFR and shifted dense directions need an explicit residual for the current
     /// iterate. Only compute the rounding floor when the configured tolerance
     /// is exceeded. A failed Float64 trial can never pass this gate.
     fn certify(&self, ok: &mut [bool], x: &[T], norme: &[T], tol: &[T]) {
-        if !T::IS_MPFR {
+        if !T::IS_MPFR && !self.ldlsolver.requires_residual_check() {
             return;
         }
         let n = self.KKT.n;

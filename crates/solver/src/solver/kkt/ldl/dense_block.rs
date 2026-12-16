@@ -22,6 +22,7 @@ pub(super) struct DenseBlockSolver {
     s: Vec<f64>,
     fallback: Option<BoxedDirectLDLSolver<f64>>,
     use_dense: bool,
+    retry_shift: f64,
     packed_leading: bool,
     large: bool,
     spread_done: bool,
@@ -101,6 +102,7 @@ impl DenseBlockSolver {
             s: vec![0.; m * m],
             fallback: None,
             use_dense: false,
+            retry_shift: 0.,
             packed_leading: k.colptr[n] == n * (n + 1) / 2,
             large: large_factor(n, m),
             spread_done: false,
@@ -111,7 +113,7 @@ impl DenseBlockSolver {
         }
     }
 
-    fn factor_dense(&mut self, k: &CscMatrix<f64>) -> bool {
+    fn factor_dense(&mut self, k: &CscMatrix<f64>, extra_reg: f64) -> bool {
         let (n, m) = (self.n, self.m);
         // Every blocked kernel runs the same tiles whatever the worker count
         // (a single-worker pool when there is no pool), so the factor does
@@ -133,6 +135,9 @@ impl DenseBlockSolver {
                     col[k.rowval[p]] = k.nzval[p];
                 }
             }
+            if extra_reg != 0. {
+                col[j] += extra_reg;
+            }
             col.iter().all(|x| x.is_finite())
         };
         let border = |(j, (y, s)): (usize, (&mut [f64], &mut [f64]))| {
@@ -150,7 +155,11 @@ impl DenseBlockSolver {
                     s[i - n] = -v
                 }
             }
-            true
+            // S starts at -K22, so both Cholesky factors get a positive shift.
+            if extra_reg != 0. {
+                s[j] += extra_reg;
+            }
+            s[j].is_finite()
         };
         let filled = blocked.install(|| {
             self.h.par_chunks_mut(n).enumerate().all(primal)
@@ -292,6 +301,45 @@ impl DenseBlockSolver {
         }
     }
 
+    // The shift belongs to this factor only. Each attempt rebuilds H, Y and
+    // S from the same CSC; refinement must certify the unshifted equations.
+    fn retry_dense(&mut self, k: &CscMatrix<f64>) -> bool {
+        let cfg = &self.settings;
+        if !cfg.iterative_refinement_enable
+            || cfg.iterative_refinement_max_iter == 0
+            || !(cfg.static_regularization_enable || cfg.dynamic_regularization_enable)
+            || !k.nzval.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        // Sorted upper CSC, with a possibly implicit zero diagonal.
+        let mut scale = 0_f64;
+        for j in 0..k.n {
+            let end = k.colptr[j + 1];
+            if end > k.colptr[j] && k.rowval[end - 1] == j {
+                scale = scale.max(k.nzval[end - 1].abs());
+            }
+        }
+        let cap = 1e-5 * scale;
+        let mut shift = (10. * cfg.static_regularization_constant.max(1e-8))
+            .max(64. * f64::EPSILON * scale)
+            .min(cap);
+        for _ in 0..3 {
+            if shift == 0. {
+                break;
+            }
+            if self.factor_dense(k, shift) {
+                self.retry_shift = shift;
+                return true;
+            }
+            if shift == cap {
+                break;
+            }
+            shift = (10. * shift).min(cap);
+        }
+        false
+    }
+
     fn factor_fallback(&mut self, k: &CscMatrix<f64>) -> bool {
         if self.fallback.is_none() {
             let solver: BoxedDirectLDLSolver<f64> = Box::new(
@@ -384,7 +432,7 @@ fn serial_pool() -> &'static rayon::ThreadPool {
 /// dimension `lda`) with the dynamic pivot rule: a pivot at or below `eps`
 /// becomes `delta` when it is within rounding of zero relative to the
 /// unfactored diagonal `diag`. A clearly negative pivot (indefinite block)
-/// or a non-finite one fails, leaving the sparse fallback in charge.
+/// or a non-finite one fails this attempt.
 fn potrf_dynamic(
     a: &mut [f64],
     n: usize,
@@ -1558,11 +1606,22 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
         Some(out.norm_inf())
     }
 
+    fn requires_residual_check(&self) -> bool {
+        self.retry_shift != 0.
+    }
+
     fn refactor(&mut self, k: &CscMatrix<f64>) -> bool {
-        self.use_dense = !(self.large && self.fallback.is_some()) && self.factor_dense(k);
-        if !self.use_dense && self.large && self.fallback.is_none() {
-            // Only one large factor may be live. Subsequent refactors use
-            // the sparse backend if dense elimination rejected a pivot.
+        self.retry_shift = 0.;
+        if self.large && self.fallback.is_some() {
+            // Never keep two large factors live. A rejected pivot in a
+            // previous Newton system says nothing about this one.
+            self.fallback = None;
+            self.h = vec![0.; self.n * self.n];
+            self.y = vec![0.; self.n * self.m];
+            self.s = vec![0.; self.m * self.m];
+        }
+        self.use_dense = self.factor_dense(k, 0.) || self.retry_dense(k);
+        if !self.use_dense && self.large {
             self.h = Vec::new();
             self.y = Vec::new();
             self.s = Vec::new();
@@ -1778,6 +1837,124 @@ mod tests {
             assert!((ax[i] - rhs[i]).abs() < 1e-10, "{ax:?} != {rhs:?}");
         }
     }
+    // Exactly SPD as stored: det of the first 3x3 block is
+    // 5*2^-56 - 2^-72 > 0. Rounding a² up in the dynamic kernel makes
+    // its second pivot 2^-40 and its third pivot 1 - (1 + 2^-16)² < 0.
+    fn fragile_spd(n: usize) -> CscMatrix<f64> {
+        let mut k = CscMatrix::zeros((n, n));
+        for j in 0..n {
+            for i in 0..=j {
+                k.rowval.push(i);
+                k.nzval.push(match (i, j) {
+                    (0, 1) => 1. + 3. * 2f64.powi(-28),
+                    (1, 1) => 1. + 6. * 2f64.powi(-28) + 2f64.powi(-40) + 2f64.powi(-52),
+                    (1, 2) => 2f64.powi(-20) + 2f64.powi(-36),
+                    // Force a dynamic replay also on LAPACKs using FMA.
+                    (3, 3) => 2f64.powi(-50),
+                    _ if i == j => 1.,
+                    _ => 0.,
+                });
+            }
+            k.colptr[j + 1] = k.nzval.len();
+        }
+        k
+    }
+
+    #[test]
+    fn dense_retry_certifies_the_original_equation() {
+        use crate::algebra::*;
+        use crate::solver::{
+            cones::CompositeCone,
+            kkt::{direct::DirectLDLKKTSolver, KKTSolver},
+        };
+        let n = 128;
+        let k = fragile_spd(n);
+        let original = k.nzval.clone();
+        let mut cfg = CoreSettings::default();
+        cfg.static_regularization_constant = 0.;
+        cfg.static_regularization_proportional = 0.;
+        let mut s = DenseBlockSolver::new(&k, &vec![1; n], &cfg, n);
+        assert!(!s.factor_dense(&k, 0.));
+        assert!(s.refactor(&k));
+        assert!(s.use_dense && s.fallback.is_none() && s.requires_residual_check());
+        assert_eq!(k.nzval, original);
+
+        let mut expected = vec![1.; n];
+        expected[1] = k.nzval[1];
+        expected[2..4].fill(0.);
+        let mut rhs = vec![0.; n];
+        k.sym(MatrixTriangle::Triu)
+            .symv(&mut rhs, &expected, 1., 0.);
+        let tol =
+            cfg.iterative_refinement_abstol + cfg.iterative_refinement_reltol * rhs.norm_inf();
+        let residual = |x: &[f64]| {
+            let mut r = rhs.clone();
+            k.sym(MatrixTriangle::Triu).symv(&mut r, x, -1., 1.);
+            r.norm_inf()
+        };
+        let mut x = vec![0.; n];
+        s.solve(&k, &mut x, &mut rhs.clone());
+        assert!(residual(&x) > tol);
+        let cones = CompositeCone::new(&[]);
+        let mut direct = DirectLDLKKTSolver::new(&k, &CscMatrix::zeros((0, n)), &cones, 0, n, &cfg);
+        assert!(direct.update(&cones, &cfg));
+        assert_eq!(direct.linear_solver_info().name, "dense_block");
+        direct.setrhs(&rhs, &[]);
+        assert!(direct.solve(Some(&mut x), None, &cfg));
+        assert!(direct.counters().refinements > 0);
+        assert!(residual(&x) <= tol);
+
+        // A finite answer in the nearly null direction is not a certificate.
+        let mut bad = vec![0.; n];
+        bad[3] = 1.;
+        direct.setrhs(&bad, &[]);
+        let saved = x.clone();
+        assert!(!direct.solve(Some(&mut x), None, &cfg));
+        assert_eq!(x, saved);
+    }
+
+    #[test]
+    fn dense_retry_shifts_both_signs_and_rearms_after_sparse_fallback() {
+        // H = I, B = 0, C = fragile_spd. Exercise the large allocation
+        // policy without putting gigabytes in the normal test suite.
+        let mut k = fragile_spd(4);
+        k.colptr.insert(0, 0);
+        for c in &mut k.colptr[1..] {
+            *c += 1;
+        }
+        for i in &mut k.rowval {
+            *i += 1;
+        }
+        for a in &mut k.nzval {
+            *a = -*a;
+        }
+        k.rowval.insert(0, 0);
+        k.nzval.insert(0, 1.);
+        k.m += 1;
+        k.n += 1;
+        let mut s = DenseBlockSolver::new(&k, &[1, -1, -1, -1, -1], &CoreSettings::default(), 1);
+        s.large = true;
+        assert!(!s.factor_dense(&k, 0.));
+        assert!(s.refactor(&k) && s.use_dense && s.fallback.is_none());
+        assert!(s.retry_shift > 0.);
+        assert_eq!(s.s[0], (1. + s.retry_shift).sqrt());
+        assert_eq!(s.h[0], s.s[0]);
+        // A genuinely indefinite leading block must exhaust the cap.
+        k.nzval[0] = -4.;
+        assert!(s.refactor(&k));
+        assert!(!s.use_dense && s.fallback.is_some() && !s.requires_residual_check());
+        assert!(s.h.is_empty() && s.y.is_empty() && s.s.is_empty() && s.tiles.is_empty());
+        k.nzval[0] = 1.;
+        for j in 1..k.n {
+            let end = k.colptr[j + 1];
+            k.nzval[k.colptr[j]..end - 1].fill(0.);
+            k.nzval[end - 1] = -1.;
+        }
+        assert!(s.refactor(&k) && s.use_dense && s.fallback.is_none());
+        assert!(!s.requires_residual_check());
+        assert_eq!((s.h[0], s.s[0]), (1., 1.));
+    }
+
     #[test]
     fn dense_block_updates_and_fallback() {
         let mut k = CscMatrix::new(
@@ -1798,7 +1975,7 @@ mod tests {
         // H indefinite but full K invertible: sparse fallback and later recovery.
         k.nzval[0] = -4.;
         s.update_values(&[0], &[-4.]);
-        assert!(!s.factor_dense(&k));
+        assert!(!s.factor_dense(&k, 0.));
         assert!(s.refactor(&k));
         assert!(!s.use_dense);
         k.nzval[0] = 5.;
@@ -1965,14 +2142,14 @@ mod tests {
         let k = CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![1e-30]);
         let settings = CoreSettings::default();
         let mut s = DenseBlockSolver::new(&k, &[1], &settings, 1);
-        assert!(s.factor_dense(&k));
+        assert!(s.factor_dense(&k, 0.));
         assert_eq!(s.h[0], settings.dynamic_regularization_delta.sqrt());
         // Without the rule it is still rejected.
         let mut off = settings.clone();
         off.dynamic_regularization_enable = false;
         let k = CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![-1e-30]);
         let mut s = DenseBlockSolver::new(&k, &[1], &off, 1);
-        assert!(!s.factor_dense(&k));
+        assert!(!s.factor_dense(&k, 0.));
     }
 
     #[test]

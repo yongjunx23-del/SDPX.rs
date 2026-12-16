@@ -62,6 +62,10 @@ pub trait DirectLDLSolver<T: FloatT>: HasLinearSolverInfo {
         None
     }
     fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool;
+    /// A factor-only perturbation must never bypass the original-system test.
+    fn requires_residual_check(&self) -> bool {
+        false
+    }
     /// Share the solver thread pool with factorisation/solve kernels that
     /// support it.  Solvers without a parallel path ignore the pool.
     fn set_pool(&mut self, _pool: Option<std::sync::Arc<rayon::ThreadPool>>) {}
