@@ -823,7 +823,7 @@ impl SparseParallel {
     /// nnz ≥ 4m, every row) is one exact accumulation including the incoming
     /// y for alpha = ±1, rounded once; other outputs use the rounded chain.
     #[allow(clippy::too_many_arguments)]
-    fn output<T: FloatT>(
+    pub(crate) fn output<T: FloatT>(
         &self,
         a: &CscMatrix<T>,
         transpose: bool,

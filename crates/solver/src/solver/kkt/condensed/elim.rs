@@ -1426,7 +1426,7 @@ impl<T: FloatT> EliminatedRows<T> {
         }
         let one = T::one();
         let zero = T::zero();
-        let eval_row = |yr: &mut T, row: &[T]| {
+        let scale_y = |yr: &mut T| {
             if beta == zero {
                 *yr = zero;
             } else if beta == -one {
@@ -1434,165 +1434,129 @@ impl<T: FloatT> EliminatedRows<T> {
             } else if beta != one {
                 *yr *= beta;
             }
+        };
+        let eval_row = |yr: &mut T, row: &[T]| {
+            scale_y(yr);
             if alpha == zero {
                 return;
             }
             if beta == zero && alpha == one {
                 let s = T::dot_slices(row, x);
-                // Preserve exact `+0.0` sign when all terms cancel (matching `wide_output(0, ...)`).
                 *yr = if s.is_zero() { zero } else { s };
             } else {
                 *yr = crate::algebra::wide_output(*yr, row.iter().zip(x), alpha, one);
             }
         };
-        let scale_zero_row = |yr: &mut T| {
-            if beta == zero {
-                *yr = zero;
-            } else if beta == -one {
-                *yr = -*yr;
-            } else if beta != one {
-                *yr *= beta;
+        let pool = pool.filter(|p| p.current_num_threads() > 1);
+        if soc.non_panel_rows.is_empty()
+            && soc.k == y.len()
+            && soc.block_global_starts == soc.block_row_offsets
+        {
+            let work = |(yr, row): (&mut T, &[T])| eval_row(yr, row);
+            match pool {
+                Some(p) => p.install(|| {
+                    y.par_iter_mut()
+                        .zip(soc.a_rows.par_chunks_exact(d))
+                        .with_min_len(16)
+                        .for_each(work)
+                }),
+                None => y.iter_mut().zip(soc.a_rows.chunks_exact(d)).for_each(work),
             }
-        };
-        let eval_rank2_pair = |y0: &mut T, y1: &mut T, row1: &[T], rho: T| {
-            scale_zero_row(y0);
-            scale_zero_row(y1);
-            if alpha == zero {
-                return;
-            }
-            if rho == zero {
-                if beta == zero && alpha == one {
-                    let s = T::dot_slices(row1, x);
-                    *y1 = if s.is_zero() { zero } else { s };
-                } else {
-                    *y1 = crate::algebra::wide_output(*y1, row1.iter().zip(x), alpha, one);
-                }
-            } else if rho == one {
-                *y0 = crate::algebra::wide_output(*y0, row1.iter().zip(x), alpha, one);
-                *y1 = crate::algebra::wide_output(*y1, row1.iter().zip(x), alpha, one);
-            } else {
-                // rho == -one (guaranteed exact by try_forward_gemv guard below)
-                *y0 = crate::algebra::wide_output(*y0, row1.iter().zip(x), -alpha, one);
-                *y1 = crate::algebra::wide_output(*y1, row1.iter().zip(x), alpha, one);
-            }
-        };
-        // Only use the compressed forward path when every Soc3Rank2 block is
-        // bitwise exact (rho == 0 or exact ±1). Near-proportional general rho
-        // stays in Schur assembly only; forward products read original CSC `a`.
-        if soc.blocks.iter().any(|b| {
-            b.kind == PanelBlockKind::Soc3Rank2 && b.rho != zero && b.rho != one && b.rho != -one
-        }) {
+            return true;
+        }
+        // A general rho is a numerical rank test for the Gram only. Keep
+        // evaluating that first row from the exact CSC values, but don't
+        // discard the contiguous layout of the other rows in this panel.
+        if plan.is_none()
+            && soc
+                .blocks
+                .iter()
+                .any(|b| b.kind == PanelBlockKind::Soc3Rank2 && b.rho != zero && b.rho.abs() != one)
+        {
             return false;
         }
-        let has_rank2 = soc
-            .blocks
-            .iter()
-            .any(|b| b.kind == PanelBlockKind::Soc3Rank2);
-        if soc.non_panel_rows.is_empty() && !has_rank2 && soc.k == y.len() {
-            // Fast check: blocks in exact row order covering 0..m contiguously.
-            let contiguous = soc
-                .block_global_starts
-                .iter()
-                .zip(&soc.block_row_offsets)
-                .all(|(&g, &off)| g == off);
-            if contiguous {
-                let a_rows = &soc.a_rows;
-                let work = |(yr, row): (&mut T, &[T])| eval_row(yr, row);
-                match pool.filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) => pool.install(|| {
-                        y.par_iter_mut()
-                            .zip(a_rows.par_chunks_exact(d))
-                            .with_min_len(64)
-                            .for_each(work);
-                    }),
-                    None => y.iter_mut().zip(a_rows.chunks_exact(d)).for_each(work),
+        let run = |(i, mut dst): (usize, &mut [T])| {
+            let blk = &soc.blocks[i];
+            let off = soc.block_row_offsets[i] * d;
+            let rows = &soc.a_rows[off..off + blk.dim * d];
+            if blk.kind == PanelBlockKind::Soc3Rank2 {
+                let (first, tail) = dst.split_first_mut().unwrap();
+                dst = tail;
+                if blk.rho == zero {
+                    scale_y(first);
+                } else if blk.rho.abs() == one {
+                    if beta == zero && alpha == one {
+                        eval_row(&mut dst[0], &rows[..d]);
+                        *first = if blk.rho == one || dst[0].is_zero() {
+                            dst[0]
+                        } else {
+                            -dst[0]
+                        };
+                        eval_row(&mut dst[1], &rows[d..]);
+                        return;
+                    }
+                    scale_y(first);
+                    if alpha != zero {
+                        let sign = if blk.rho == one { alpha } else { -alpha };
+                        *first =
+                            crate::algebra::wide_output(*first, rows[..d].iter().zip(x), sign, one);
+                    }
+                } else {
+                    plan.unwrap().output(
+                        a,
+                        false,
+                        soc.block_global_starts[i],
+                        first,
+                        x,
+                        alpha,
+                        beta,
+                    );
                 }
-                return true;
             }
-        }
-        if soc.non_panel_rows.is_empty()
-            && has_rank2
-            && soc.uniform_dim == Some(2)
-            && soc.blocks.len() * 3 == y.len()
-        {
-            // Fast path: all blocks are contiguous 2-row compressed Soc3Rank2
-            // cones covering 0..m. Row 0 uses `rho * (a1 . x)` with zero extra dot product.
-            let contiguous = soc
+            for (yr, row) in dst.iter_mut().zip(rows.chunks_exact(d)) {
+                eval_row(yr, row);
+            }
+        };
+        if soc.blocks.len() * 3 == y.len()
+            && soc.non_panel_rows.is_empty()
+            && soc
                 .block_global_starts
                 .iter()
                 .enumerate()
-                .all(|(i, &g)| g == 3 * i);
-            if contiguous {
-                let a_rows = &soc.a_rows;
-                let blocks = &soc.blocks;
-                let work = |((yb, ab), blk): ((&mut [T], &[T]), &SocPanelBlock<T>)| {
-                    let (y0, rest) = yb.split_at_mut(1);
-                    let (y1, y2) = rest.split_at_mut(1);
-                    eval_rank2_pair(&mut y0[0], &mut y1[0], &ab[..d], blk.rho);
-                    eval_row(&mut y2[0], &ab[d..2 * d]);
-                };
-                match pool.filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) => pool.install(|| {
-                        y.par_chunks_exact_mut(3)
-                            .zip(a_rows.par_chunks_exact(2 * d))
-                            .zip(blocks.par_iter())
-                            .with_min_len(32)
-                            .for_each(work);
-                    }),
-                    None => y
-                        .chunks_exact_mut(3)
-                        .zip(a_rows.chunks_exact(2 * d))
-                        .zip(blocks.iter())
-                        .for_each(work),
-                }
-                return true;
-            }
-        }
-        // Mixed panel + non-panel rows (e.g. orthant + SOC/PSD2): build disjoint
-        // row slices for panel blocks, run in parallel, then finish remaining rows.
+                .all(|(i, &g)| g == 3 * i)
         {
-            let mut rest = &mut *y;
-            let mut at = 0usize;
-            let mut items: Vec<(&mut [T], &[T], Option<T>)> = Vec::with_capacity(soc.blocks.len());
-            let mut non_panel_handled = true;
-            for ((blk, &off), &start) in soc
-                .blocks
-                .iter()
-                .zip(&soc.block_row_offsets)
-                .zip(&soc.block_global_starts)
-            {
-                let rank2_rho = (blk.kind == PanelBlockKind::Soc3Rank2).then_some(blk.rho);
-                let y_len = if rank2_rho.is_some() { 3 } else { blk.dim };
-                let a_len = blk.dim;
-                if start < at {
-                    non_panel_handled = false;
-                    break;
-                }
-                let (_, tail) = std::mem::take(&mut rest).split_at_mut(start - at);
-                let (rows_y, tail) = tail.split_at_mut(y_len);
-                rest = tail;
-                at = start + y_len;
-                items.push((rows_y, &soc.a_rows[off * d..(off + a_len) * d], rank2_rho));
+            // Compressed and ordinary three-row blocks can be interleaved.
+            match pool {
+                Some(p) => p.install(|| {
+                    y.par_chunks_exact_mut(3)
+                        .enumerate()
+                        .with_min_len(8)
+                        .for_each(run)
+                }),
+                None => y.chunks_exact_mut(3).enumerate().for_each(run),
             }
-            if !non_panel_handled {
+            return true;
+        }
+        let mut rest = &mut *y;
+        let mut at = 0;
+        let mut items = Vec::with_capacity(soc.blocks.len());
+        for (blk, &start) in soc.blocks.iter().zip(&soc.block_global_starts) {
+            if start < at {
                 return false;
             }
-            let run_blk = |(rows_y, rows_a, rank2_rho): (&mut [T], &[T], Option<T>)| {
-                if let Some(rho) = rank2_rho {
-                    let (y0, rest) = rows_y.split_at_mut(1);
-                    let (y1, y2) = rest.split_at_mut(1);
-                    eval_rank2_pair(&mut y0[0], &mut y1[0], &rows_a[..d], rho);
-                    eval_row(&mut y2[0], &rows_a[d..2 * d]);
-                } else {
-                    for (yr, row) in rows_y.iter_mut().zip(rows_a.chunks_exact(d)) {
-                        eval_row(yr, row);
-                    }
-                }
+            let len = if blk.kind == PanelBlockKind::Soc3Rank2 {
+                3
+            } else {
+                blk.dim
             };
-            match pool.filter(|p| p.current_num_threads() > 1) {
-                Some(pool) => pool.install(|| items.into_par_iter().for_each(run_blk)),
-                None => items.into_iter().for_each(run_blk),
-            }
+            let (dst, tail) = rest[start - at..].split_at_mut(len);
+            at = start + len;
+            rest = tail;
+            items.push(dst);
+        }
+        match pool {
+            Some(p) => p.install(|| items.into_par_iter().enumerate().for_each(run)),
+            None => items.into_iter().enumerate().for_each(run),
         }
         if !soc.non_panel_rows.is_empty() {
             plan.unwrap()
@@ -1601,7 +1565,6 @@ impl<T: FloatT> EliminatedRows<T> {
         true
     }
 
-    /// Parallel row-major transpose GEMV `y = alpha * Aᵀ * x + beta * y` using
     /// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over
     /// the original CSC matrix `a`. Bit-for-bit identical to `a.t().gemv` for
     /// every worker count, avoiding both compressed-panel discrepancies and
@@ -1672,7 +1635,7 @@ pub(super) fn parallel_csc_transpose_gemv<T: FloatT>(
         y.par_iter_mut()
             .enumerate()
             .take(a.n)
-            .with_min_len(4)
+            .with_min_len(a.n.div_ceil(4 * pool.current_num_threads()).clamp(1, 4))
             .for_each(eval_col);
     });
     true

@@ -737,6 +737,7 @@ fn condensed_mixed_original_operator_mpfr128() {
 #[test]
 fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
     use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::Scalar;
     type T = Bits128;
     let (n, count) = (32, 64);
     let kinds = vec![SupportedConeT::SecondOrderConeT(3); count];
@@ -748,10 +749,20 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
             if i % n == j {
                 continue;
             }
-            if i % 2 == 1 {
-                p.set_entry((3 * i, j), T::from_usize(j + 1).unwrap());
+            let one = T::one();
+            let a0 = match i % 8 {
+                0 => T::zero(),
+                // Near proportionality suffices for the Gram but not for
+                // residuals. The first two columns almost cancel below.
+                2 => one / (one + one) + if j == 1 { T::epsilon() } else { T::zero() },
+                4 => one,
+                6 => -one,
+                _ => T::from_usize(j + 1).unwrap(),
+            };
+            if !a0.is_zero() {
+                p.set_entry((3 * i, j), a0);
             }
-            p.set_entry((3 * i + 1, j), T::one());
+            p.set_entry((3 * i + 1, j), one);
             p.set_entry((3 * i + 2, j), T::from_usize(i + j + 1).unwrap());
         }
     }
@@ -772,6 +783,29 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
         assert_eq!(kkt.reduced.kkt_matrix().nzval[..kkt.schur_nnz], reference);
         let panel = kkt.eliminated.as_ref().unwrap().soc_panel.as_ref().unwrap();
         assert_eq!(panel.b_rows.len(), 13 * n);
+    }
+
+    let elim = kkt.eliminated.as_ref().unwrap();
+    let mut plan = crate::algebra::sparse_parallel::SparseParallel::new(&p);
+    plan.configure(&p, cones.thread_pool());
+    let mut x = vec![T::zero(); n];
+    x[0] = T::one();
+    x[1] = -T::one();
+    for (alpha, beta) in [(1, 0), (1, 1), (-1, 1), (3, -2), (0, -1)] {
+        let (alpha, beta) = (T::from_i32(alpha).unwrap(), T::from_i32(beta).unwrap());
+        let mut actual = vec![T::one(); p.m];
+        let mut expected = actual.clone();
+        p.gemv(&mut expected, &x, alpha, beta);
+        assert!(elim.try_forward_gemv(
+            &p,
+            Some(&plan),
+            &mut actual,
+            &x,
+            alpha,
+            beta,
+            cones.thread_pool().as_deref()
+        ));
+        assert_eq!(actual, expected);
     }
 }
 
