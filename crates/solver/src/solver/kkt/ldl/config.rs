@@ -55,18 +55,21 @@ impl LDLConfiguration for f64 {
         settings: &CoreSettings<Self>,
         mut amd: Option<super::AmdOrdering>,
     ) -> BoxedDirectLDLSolver<Self> {
-        // The dense test may order the pattern; the sparse solver
-        // then reuses that ordering.
-        if let Some(solver) =
-            super::dense_block::DenseBlockSolver::try_new(matrix, signs, settings, &mut amd)
-                .map(|s| Box::new(s) as BoxedDirectLDLSolver<f64>)
-                .or_else(|| {
-                    let known = amd.as_ref().map_or(0, |(_, _, info)| info.lnz);
-                    let perm = amd.as_ref().map(|(p, _, _)| p);
-                    try_arrow(matrix, signs, settings, known, perm)
-                })
-        {
-            return solver;
+        use super::dense_block::DenseBlockSolver;
+        let dense = DenseBlockSolver::eligible(matrix, signs, settings, &mut amd);
+        // Don't even walk the graph of a packed leading clique when its
+        // cube alone rules out the flipped orientation.
+        let packed = dense.is_some_and(|n| {
+            matrix.colptr[n] == n * (n + 1) / 2
+                && 5 * (n as u128).pow(3) >= 3 * (matrix.n as u128).pow(3)
+        });
+        if !packed {
+            if let Some(solver) = try_arrow(matrix, signs, settings, &mut amd, dense.is_some()) {
+                return solver;
+            }
+        }
+        if let Some(n) = dense {
+            return Box::new(DenseBlockSolver::new(matrix, signs, settings, n));
         }
         Box::new(QDLDLDirectLDLSolver::new(
             matrix,
@@ -77,32 +80,43 @@ impl LDLConfiguration for f64 {
     }
 }
 
-/// Select the lower-work orientation of `ArrowLDLSolver` (positive vs negated),
-/// always falling back to the alternate orientation if the preferred one is rejected.
+/// Compare symbolic plans, then allocate only the winning orientation.
+/// The flipped signs are moved into the solver. Its source negates K once.
 fn try_arrow<T: FloatT>(
     matrix: &CscMatrix<T>,
     signs: &[i8],
     settings: &CoreSettings<T>,
-    ldl_nnz: usize,
-    perm: Option<&Vec<usize>>,
+    amd: &mut Option<super::AmdOrdering>,
+    dense: bool,
 ) -> Option<BoxedDirectLDLSolver<T>> {
     use super::arrow::ArrowLDLSolver as Arrow;
-    let flipped: Vec<i8> = signs.iter().map(|&s| -s).collect();
-    let negated_first = Arrow::work(matrix, &flipped, ldl_nnz)
-        .is_some_and(|w| Arrow::work(matrix, signs, ldl_nnz).is_none_or(|p| w < p));
-    let negated = || {
-        Arrow::try_negated(matrix, signs, settings, perm.cloned(), ldl_nnz)
-            .map(|a| Box::new(a) as BoxedDirectLDLSolver<T>)
+    let mut plan = |s: &[i8]| {
+        let known = amd.as_ref().map_or(0, |o| o.2.lnz);
+        Arrow::plan(matrix, s, known, amd).filter(|p| !dense || p.beats_dense(matrix.n))
     };
-    let positive = || {
-        Arrow::try_new(matrix, signs, settings, ldl_nnz)
-            .map(|a| Box::new(a) as BoxedDirectLDLSolver<T>)
-    };
-    if negated_first {
-        negated().or_else(positive)
-    } else {
-        positive().or_else(negated)
+    let positive = plan(signs);
+    let flipped = signs
+        .contains(&-1)
+        .then(|| signs.iter().map(|&s| -s).collect::<Vec<_>>());
+    let negative = flipped.as_deref().and_then(plan);
+    if let Some(p) = negative.filter(|p| positive.as_ref().is_none_or(|q| p.work3 < q.work3)) {
+        let inner = Arrow::from_plan(
+            matrix,
+            flipped.unwrap(),
+            settings,
+            p,
+            amd.take().map(|o| o.0),
+        );
+        return Some(Box::new(inner.into_negated()));
     }
+    let p = positive?;
+    Some(Box::new(Arrow::from_plan(
+        matrix,
+        signs.to_vec(),
+        settings,
+        p,
+        amd.take().map(|o| o.0),
+    )))
 }
 
 impl<const N: usize> LDLConfiguration for MpFloat<N> {
@@ -129,21 +143,16 @@ impl<const N: usize> LDLConfiguration for MpFloat<N> {
         matrix: &CscMatrix<Self>,
         signs: &[i8],
         settings: &CoreSettings<Self>,
-        amd: Option<super::AmdOrdering>,
+        mut amd: Option<super::AmdOrdering>,
     ) -> BoxedDirectLDLSolver<Self> {
-        let arrow = |ldl_nnz: usize, perm: Option<&Vec<usize>>| {
-            try_arrow(matrix, signs, settings, ldl_nnz, perm)
-        };
         let ordered = amd.is_some();
-        let known = amd.as_ref().map_or(0, |(_, _, info)| info.lnz);
-        if let Some(solver) = arrow(known, amd.as_ref().map(|(perm, _, _)| perm)) {
+        if let Some(solver) = try_arrow(matrix, signs, settings, &mut amd, false) {
             return solver;
         }
         // No arrow fits the stored KKT's storage bound: QDLDL's own AMD
         // ordering, which the QDLDL fallback needs anyway, gives its factor
         // size for a second storage test.
-        let ordering = amd.unwrap_or_else(|| crate::qdldl::get_amd_ordering(matrix, 1.5));
-        let info = &ordering.2;
+        let info = &amd.get_or_insert_with(|| super::amd_order(matrix)).2;
         if crate::receipt::profile_requested() {
             eprintln!(
                 "MP_LDL n={} lnz={} flops={:.3e}",
@@ -153,14 +162,13 @@ impl<const N: usize> LDLConfiguration for MpFloat<N> {
             );
         }
         if !ordered {
-            if let Some(solver) = arrow(info.lnz, Some(&ordering.0)) {
+            if let Some(solver) = try_arrow(matrix, signs, settings, &mut amd, false) {
                 return solver;
             }
         }
         // No arrow structure: promote to one pooled dense leaf when serial
         // QDLDL would cost more, then to an elimination-tree arrow (its trunk
         // as border), otherwise fall back to QDLDL.
-        let mut amd = Some(ordering);
         if let Some(solver) =
             super::arrow::ArrowLDLSolver::try_dense(matrix, signs, settings, &mut amd)
         {

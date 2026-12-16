@@ -285,7 +285,14 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let mut order: Vec<usize> = (0..t).collect();
         order.sort_by_key(|&p| (signs[trunk[p]] > 0, degree[p], p));
         let trunk = order.into_iter().map(|p| trunk[p]).collect();
-        Some(Self::from_groups(k, signs, settings, groups, trunk, true))
+        Some(Self::from_groups(
+            k,
+            signs.to_vec(),
+            settings,
+            groups,
+            trunk,
+            true,
+        ))
     }
 }
 

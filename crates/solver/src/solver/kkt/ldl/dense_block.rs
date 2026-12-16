@@ -34,12 +34,14 @@ pub(super) struct DenseBlockSolver {
 }
 
 impl DenseBlockSolver {
-    pub(super) fn try_new(
+    /// Look up the leading dimension without allocating H, Y, S or a pool.
+    /// A cheaper multi-leaf arrow can still win after this test.
+    pub(super) fn eligible(
         k: &CscMatrix<f64>,
         signs: &[i8],
         settings: &CoreSettings<f64>,
         amd: &mut Option<super::AmdOrdering>,
-    ) -> Option<Self> {
+    ) -> Option<usize> {
         debug_assert!(k.m == k.n && signs.len() == k.n);
         let n = signs.iter().take_while(|&&s| s == 1).count();
         let m = k.n - n;
@@ -75,10 +77,15 @@ impl DenseBlockSolver {
         {
             return None;
         }
-        Some(Self::new(k, signs, settings, n))
+        Some(n)
     }
 
-    fn new(k: &CscMatrix<f64>, signs: &[i8], settings: &CoreSettings<f64>, n: usize) -> Self {
+    pub(super) fn new(
+        k: &CscMatrix<f64>,
+        signs: &[i8],
+        settings: &CoreSettings<f64>,
+        n: usize,
+    ) -> Self {
         let m = k.n - n;
         // Start the blocked kernels' worker before the solve, so receipts
         // see a multi-threaded process from its first phase.

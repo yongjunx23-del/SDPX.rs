@@ -156,10 +156,12 @@ impl<T: FloatT> Leaf<T> {
                     debug_assert!(local[i] <= lj);
                     unsafe { *l.0.add(local[i] + lj * g) = source.value(q) };
                 } else {
+                    debug_assert_eq!(owner[i], usize::MAX);
                     // Border rows ascend, and each is a coupled column.
                     while coupled[p] < local[i] {
                         p += 1;
                     }
+                    debug_assert_eq!(coupled[p], local[i]);
                     unsafe { *y.0.add(lj + p * g) = source.value(q) };
                 }
             }

@@ -1,10 +1,9 @@
 #![allow(non_snake_case)]
 //! Multi-leaf arrow LDLᵀ solver for quasidefinite KKT systems whose
-//! positive-sign variables decompose into several structurally disconnected
-//! components.  Each component factors as an independent dense leaf while the
-//! negative-sign variables form a small border Schur complement:
+//! positive-sign variables split into independent dense leaves, possibly
+//! after moving shared positive vertices to the negative variables' border:
 //!
-//! K = [diag(H_i)  B_i;  B_iᵀ  C],   H_i ≻ 0,   C ≺ 0.
+//! K = [diag(H_i)  B_i;  B_iᵀ  C],   H_i ≻ 0,   C of mixed signs.
 //!
 //! Compared to the general sparse QDLDL this trades fill-reducing orderings
 //! for dense leaf factorizations that parallelize trivially and reuse the
@@ -25,6 +24,7 @@ use std::sync::{
 mod dense_leaf;
 mod leaf;
 mod local_cones;
+mod separator;
 
 use dense_leaf::*;
 use leaf::*;
@@ -111,17 +111,13 @@ fn f64_scaled<T: FloatT>(order: usize, scale: usize) -> usize {
     }
 }
 
-/// Border positions each group couples to through a stored entry: `owner`
-/// maps leaf ids to groups (`usize::MAX` on the border), `local` border ids
-/// to their positions.
-fn group_couples<T: FloatT>(
+/// Visit each structural coupling as (leaf owner, global border id).
+/// Either endpoint can be the row, including two positive variables.
+fn for_each_coupling<T: FloatT>(
     k: &CscMatrix<T>,
     owner: &[usize],
-    local: &[usize],
-    groups: usize,
-    t: usize,
-) -> Vec<Vec<bool>> {
-    let mut couples = vec![vec![false; t]; groups];
+    mut visit: impl FnMut(usize, usize),
+) {
     // In an upper triangle no column before the first change of side
     // can contain a leaf-to-border edge.
     let prefix = owner
@@ -131,13 +127,38 @@ fn group_couples<T: FloatT>(
     for j in prefix..k.n {
         for &i in &k.rowval[k.colptr[j]..k.colptr[j + 1]] {
             match (owner[i], owner[j]) {
-                (x, usize::MAX) if x != usize::MAX => couples[x][local[j]] = true,
-                (usize::MAX, y) if y != usize::MAX => couples[y][local[i]] = true,
+                (x, usize::MAX) if x != usize::MAX => visit(x, j),
+                (usize::MAX, y) if y != usize::MAX => visit(y, i),
                 _ => {}
             }
         }
     }
+}
+
+fn group_couples<T: FloatT>(
+    k: &CscMatrix<T>,
+    owner: &[usize],
+    local: &[usize],
+    groups: usize,
+    t: usize,
+) -> Vec<Vec<bool>> {
+    let mut couples = vec![vec![false; t]; groups];
+    for_each_coupling(k, owner, |g, id| couples[g][local[id]] = true);
     couples
+}
+
+pub(super) struct Plan {
+    groups: Vec<Vec<usize>>,
+    trunk: Vec<usize>,
+    // Three times the modeled work, preserving thirds exactly for comparison.
+    pub(super) work3: u128,
+}
+
+impl Plan {
+    pub(super) fn beats_dense(&self, n: usize) -> bool {
+        // g³/3 + g²t + gt² + t³/3 = (g + t)³/3.
+        self.groups.len() >= 2 && 5 * self.work3 < 3 * (n as u128).pow(3)
+    }
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -230,9 +251,8 @@ fn column_of(colptr: &[usize], mut j: usize, position: usize) -> usize {
 }
 
 impl<T: FloatT> ArrowLDLSolver<T> {
-    /// Eligibility is structural only: connected components of the
-    /// positive-sign subgraph become leaves, negative-sign variables become
-    /// the border.  Returns `None` when the shape is not exploitable, so the
+    /// Eligibility is structural only. A positive separator may join the
+    /// negative border. Returns `None` when the shape is not exploitable, so the
     /// caller transparently keeps QDLDL. `ldl_nnz` is the sparse LDL factor
     /// size of `k` (0 when unknown); see [`ARROW_MAX_BYTES`].
     pub fn try_new(
@@ -241,13 +261,25 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         settings: &CoreSettings<T>,
         ldl_nnz: usize,
     ) -> Option<Self> {
-        let (groups, trunk, _) = Self::plan(k, signs, ldl_nnz)?;
-        Some(Self::from_groups(k, signs, settings, groups, trunk, false))
+        let plan = Self::plan(k, signs, ldl_nnz, &mut None)?;
+        Some(Self::from_plan(k, signs.to_vec(), settings, plan, None))
     }
 
     /// Dense work estimate of the arrow of `signs`; `None` when ineligible.
     pub fn work(k: &CscMatrix<T>, signs: &[i8], ldl_nnz: usize) -> Option<u128> {
-        Self::plan(k, signs, ldl_nnz).map(|(_, _, work)| work)
+        Self::plan(k, signs, ldl_nnz, &mut None).map(|p| p.work3 / 3)
+    }
+
+    pub(super) fn from_plan(
+        k: &CscMatrix<T>,
+        signs: Vec<i8>,
+        settings: &CoreSettings<T>,
+        plan: Plan,
+        perm: Option<Vec<usize>>,
+    ) -> Self {
+        let mut solver = Self::from_groups(k, signs, settings, plan.groups, plan.trunk, false);
+        solver.fallback_perm = perm;
+        solver
     }
 
     /// Dense values of leaves of sizes `leaves` and a `t`-wide border (per
@@ -285,11 +317,12 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     }
 
     /// [`Self::try_new`]'s leaves, border and dense work estimate.
-    fn plan(
+    pub(super) fn plan(
         k: &CscMatrix<T>,
         signs: &[i8],
         ldl_nnz: usize,
-    ) -> Option<(Vec<Vec<usize>>, Vec<usize>, u128)> {
+        amd: &mut Option<super::AmdOrdering>,
+    ) -> Option<Plan> {
         let n = k.n;
         debug_assert!(k.m == n && signs.len() == n && signs.iter().all(|&s| s == 1 || s == -1));
         if n == 0 {
@@ -299,12 +332,12 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // The KKT is canonical upper CSC. A homogeneous prefix with the
         // maximum entry count is one clique, including stored zeros.
         let prefix = signs.iter().take_while(|&&s| s == signs[0]).count();
-        let mut positive_entries = 0usize;
+        let mut positive_entries = vec![0usize; n];
         let start = if signs[0] < 0 {
             prefix
         } else if k.colptr[prefix] as u128 == prefix as u128 * (prefix as u128 + 1) / 2 {
             parent[..prefix].fill(0);
-            positive_entries = k.colptr[prefix];
+            positive_entries[0] = k.colptr[prefix];
             prefix
         } else {
             0
@@ -316,7 +349,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             for q in k.colptr[j]..k.colptr[j + 1] {
                 let i = k.rowval[q];
                 if signs[i] > 0 {
-                    positive_entries += 1;
+                    positive_entries[j] += 1;
                     let a = find(&mut parent, i);
                     let b = find(&mut parent, j);
                     parent[a] = b;
@@ -336,94 +369,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         }
         let mut groups: Vec<Vec<usize>> = components.into_values().collect();
         groups.sort_by_key(|g| g[0]);
-        let t = trunk.len();
-        let n_pos = (n - t) as u128;
-        // Generic arrows no longer store h, b or C (they read the KKT), but
-        // admission still counts them: the backend choice is unchanged.
-        let (mut cells, mut storage_ok) =
-            Self::storage(k, groups.iter().map(|g| g.len()), t, ldl_nnz);
-        // Dense work estimates: leaf factorizations ~ sum(g^3)/3, coupling
-        // transforms ~ n_pos*t^2/2, trunk factor ~ t^3/3.  Arrow only pays
-        // when real dense leaf blocks exist to amortize that dense
-        // coupling/trunk work; singleton-leaf structures (e.g. a diagonal
-        // positive block in an LP) degenerate to a dense Schur assembly and
-        // lose to sparse QDLDL by an order of magnitude.
-        let leaf_work: u128 = groups.iter().map(|g| (g.len() as u128).pow(3)).sum();
-        let border_work = n_pos * (t as u128).pow(2) + (t as u128).pow(3);
-        let mut work_ok = border_work <= 24 * leaf_work.max(1);
-        // Sparse single components (e.g. a connected LP) stay on the sparse
-        // backend.
-        let leaves_ok = groups.len() >= 2
-            || groups
-                .first()
-                .is_some_and(|g| Self::dense_leaf(g.len(), positive_entries));
-        // Leaves store B and Y over the border columns they couple to, and
-        // their Y solves and Schur products touch only those. A dense leaf's
-        // products over its coupled columns are updates any sparse
-        // elimination of it performs too (fill passes the leaf's coupled set
-        // to each of its rows), so only the dense trunk is at risk, bounded
-        // as above. Wide types, whose sparse alternative is serial scalar
-        // LDL, admit on these sizes when the full-border bound rejects (BFSS
-        // L13 t5: 63 cone leaves over 13156 primal columns, 42% coupled;
-        // QDLDL ran one thread). The returned estimate, which orients the
-        // arrow, keeps the full form.
-        let mut coupled_work = 0u128;
-        if T::IS_MPFR
-            && leaves_ok
-            && (t as u128).pow(3) <= 24 * leaf_work.max(1)
-            && (!work_ok || !storage_ok)
-        {
-            let mut owner = vec![usize::MAX; n];
-            let mut local = vec![0usize; n];
-            for (gi, g) in groups.iter().enumerate() {
-                g.iter().for_each(|&id| owner[id] = gi);
-            }
-            trunk.iter().enumerate().for_each(|(p, &id)| local[id] = p);
-            let couples = group_couples(k, &owner, &local, groups.len(), t);
-            let mut coupled_cells = 0u128;
-            for (g, flags) in groups.iter().zip(&couples) {
-                let (g, q) = (
-                    g.len() as u128,
-                    flags.iter().filter(|&&c| c).count() as u128,
-                );
-                coupled_cells += 2 * g * g + 2 * g * q + 8 * g;
-                coupled_work += g * q * q;
-            }
-            cells = coupled_cells + 4 * (t as u128).pow(2) + 8 * n as u128;
-            storage_ok = Self::fits(k, cells, ldl_nnz);
-            work_ok = true;
-        }
-        if crate::receipt::profile_requested() {
-            // Observation-only grouping stats (plan PR-06): positive-sign
-            // components, leaf size spread, border size, leaf-border coupling
-            // edges and the dense working-set estimate.
-            let mut sizes: Vec<usize> = groups.iter().map(|g| g.len()).collect();
-            sizes.sort_unstable();
-            let coupling = (prefix..n)
-                .flat_map(|j| (k.colptr[j]..k.colptr[j + 1]).map(move |q| (k.rowval[q], j)))
-                .filter(|&(i, j)| signs[i] != signs[j])
-                .count();
-            eprintln!(
-                "GROUP_STATS n={n} components={} leaf_min={} leaf_med={} leaf_max={} border={t} coupling_nnz={coupling} dense_mib={:.1} kkt_nnz={} ldl_nnz={ldl_nnz} leaf_work={leaf_work} border_work={border_work} coupled_work={coupled_work} eligible={}",
-                groups.len(),
-                sizes.first().copied().unwrap_or(0),
-                sizes.get(sizes.len() / 2).copied().unwrap_or(0),
-                sizes.last().copied().unwrap_or(0),
-                cells as f64 * std::mem::size_of::<T>() as f64 / 1048576.0,
-                k.nnz(),
-                leaves_ok && work_ok && storage_ok,
-            );
-        }
-        if !leaves_ok {
-            return None;
-        }
-        if !work_ok {
-            return None;
-        }
-        if !storage_ok {
-            return None;
-        }
-        Some((groups, trunk, leaf_work + border_work))
+        separator::choose(k, groups, trunk, &positive_entries, ldl_nnz, amd)
     }
 
     /// The arrow of −K: dense negative-sign blocks (cone Hessians retained
@@ -440,10 +386,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     ) -> Option<Negated<T>> {
         // A generic arrow reads only the pattern here: refactors negate.
         let signs: Vec<i8> = signs.iter().map(|&s| -s).collect();
-        let mut inner = Self::try_new(k, &signs, settings, ldl_nnz)?;
-        inner.fallback_perm = perm;
-        inner.negated = true;
-        Some(Negated { inner })
+        let plan = Self::plan(k, &signs, ldl_nnz, &mut None)?;
+        Some(Self::from_plan(k, signs, settings, plan, perm).into_negated())
+    }
+
+    pub(super) fn into_negated(mut self) -> Negated<T> {
+        self.negated = true;
+        Negated { inner: self }
     }
 
     /// One dense leaf of every positive-sign variable, the negative-sign
@@ -482,7 +431,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         if !Self::storage(k, [g], t, lnz).1 {
             return None;
         }
-        let mut solver = Self::from_groups(k, signs, settings, vec![leaf], trunk, false);
+        let mut solver = Self::from_groups(k, signs.to_vec(), settings, vec![leaf], trunk, false);
         solver.fallback_perm = amd.as_ref().map(|o| o.0.clone());
         Some(solver)
     }
@@ -515,34 +464,43 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         for (j, _) in in_trunk.iter().enumerate().filter(|(_, &t)| t) {
             pseudo[perm[j]] = -1;
         }
-        let (groups, trunk, work) = Self::plan(k, &pseudo, info.lnz)?;
+        let plan = Self::plan(k, &pseudo, info.lnz, &mut None)?;
+        let work = plan.work3 as f64 / 3.;
         let sparse = (info.n_div + info.n_mult_subs_ldl) as f64;
-        let admitted = 2. * work as f64 <= sparse * workers as f64;
+        let admitted = 2. * work <= sparse * workers as f64;
         if crate::receipt::profile_requested() {
             eprintln!(
                 "ETREE_ARROW n={} trunk={} leaves={} work={work} sparse_flops={sparse:.3e} workers={workers} admitted={admitted}",
                 k.n,
-                trunk.len(),
-                groups.len()
+                plan.trunk.len(),
+                plan.groups.len()
             );
         }
         if !admitted {
             return None;
         }
-        let mut solver = Self::from_groups(k, signs, settings, groups, trunk, false);
-        solver.fallback_perm = Some(perm.clone());
-        Some(solver)
+        Some(Self::from_plan(
+            k,
+            signs.to_vec(),
+            settings,
+            plan,
+            Some(perm.clone()),
+        ))
     }
 
     fn from_groups(
         k: &CscMatrix<T>,
-        signs: &[i8],
+        signs: Vec<i8>,
         settings: &CoreSettings<T>,
         groups: Vec<Vec<usize>>,
         trunk: Vec<usize>,
         local_cones: bool,
     ) -> Self {
         let (n, t) = (k.n, trunk.len());
+        // Local structures keep a sign/degree order and store both triangles.
+        // Generic structures load upper CSC directly into the upper border.
+        debug_assert!(local_cones || trunk.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(local_cones || groups.iter().all(|g| g.windows(2).all(|w| w[0] < w[1])));
         let mut owner = vec![usize::MAX; n];
         let mut local = vec![0usize; n];
         for (gi, g) in groups.iter().enumerate() {
@@ -646,10 +604,10 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let mut solver = Self {
             colptr: k.colptr.clone(),
             rowval: k.rowval.clone(),
-            signs: signs.to_vec(),
+            border_signs: trunk.iter().map(|&i| signs[i]).collect(),
+            signs,
             settings: settings.clone(),
             n,
-            border_signs: trunk.iter().map(|&i| signs[i]).collect(),
             trunk,
             owner,
             local,
@@ -741,6 +699,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             let slot = match (self.owner[i], self.owner[j]) {
                 (x, y) if x == usize::MAX && y == usize::MAX => None,
                 (x, y) if x != usize::MAX && y != usize::MAX => {
+                    debug_assert_eq!(x, y);
                     let g = self.leaves[x].ids.len();
                     Some((x, LeafSlot::H((li + lj * g) as u32, (lj + li * g) as u32)))
                 }
@@ -1036,6 +995,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 for q in kkt.colptr[j]..kkt.colptr[j + 1] {
                     let i = kkt.rowval[q];
                     if owner[i] == usize::MAX {
+                        debug_assert!(local[i] <= c);
                         s[local[i]] = source.value(q);
                     }
                 }

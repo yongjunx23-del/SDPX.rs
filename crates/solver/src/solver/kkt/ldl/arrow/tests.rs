@@ -42,7 +42,7 @@ fn sparse_orthant_order_and_short_schur_products() {
     // Exercise the local route independently. Its Schur is I + AᵀA.
     let mut solver = ArrowLDLSolver::from_groups(
         &k,
-        &signs,
+        signs,
         &settings,
         (n..n + m).map(|i| vec![i]).collect(),
         (0..n).collect(),
