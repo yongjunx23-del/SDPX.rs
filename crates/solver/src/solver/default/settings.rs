@@ -97,6 +97,10 @@ define_default_settings! {
     ///maximum number of iterations
     pub max_iter: u32 = 200,
 
+    /// Limit on extra Gondzio centrality corrections per Newton step.
+    /// None selects the budget from the condensed system. Zero disables them.
+    pub max_centrality_correctors: Option<u32> = None,
+
     ///maximum run time (seconds)
     pub time_limit: f64 = f64::INFINITY,
 

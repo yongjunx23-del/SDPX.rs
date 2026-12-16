@@ -391,6 +391,23 @@ fn zero_time_limit_returns_max_time() {
     }
 }
 #[test]
+fn corrector_budget_is_updatable_without_rebuilding() {
+    unsafe {
+        let h = lp_settings(defaults());
+        for count in [0, 4, 6, u32::MAX] {
+            assert_eq!(sdpx_set_max_correctors(h, count), 0);
+            assert_eq!(sdpx_solve(h), 0);
+            let mut info = std::mem::MaybeUninit::uninit();
+            assert_eq!(sdpx_get_info(h, info.as_mut_ptr()), 0);
+            let info = info.assume_init();
+            assert_eq!(info.status, 1);
+            assert!((info.objective - 1.0).abs() < 1e-7);
+        }
+        assert_eq!(sdpx_destroy(h), 0);
+    }
+}
+
+#[test]
 fn lifecycle_and_update() {
     unsafe {
         // Structural preprocessing can invalidate reusable updates. Keep

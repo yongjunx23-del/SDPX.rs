@@ -47,6 +47,26 @@ impl<T> DefaultKKTSystem<T>
 where
     T: FloatT,
 {
+    /// Estimate assembly/solve cost once per solve. With w active columns
+    /// per row the Gram work grows as w², while a backsolve touches A
+    /// linearly. Keep the original budget on sparse or augmented systems.
+    pub(crate) fn corrector_budget(&self, data: &DefaultProblemData<T>) -> u32 {
+        use crate::solver::SupportedConeT::*;
+        if T::IS_MPFR
+            && self.kktsolver.retained_rows().is_some()
+            && data.m > data.n
+            && data.A.nnz() / data.m >= 384
+            && data
+                .cones
+                .iter()
+                .all(|c| matches!(c, ZeroConeT(_) | NonnegativeConeT(_) | SecondOrderConeT(_)))
+        {
+            4
+        } else {
+            2
+        }
+    }
+
     pub(crate) fn uses_condensed(
         data: &DefaultProblemData<T>,
         cones: &CompositeCone<T>,

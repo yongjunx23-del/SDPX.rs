@@ -466,6 +466,13 @@ impl<T: Scalar> Typed<T> {
             solved: false,
         })
     }
+    fn set_max_correctors(&mut self, limit: u32) -> Result<()> {
+        let mut settings = self.solver.settings().clone();
+        settings.max_centrality_correctors = (limit != u32::MAX).then_some(limit);
+        self.solver
+            .update_settings(settings)
+            .map_err(|e| invalid(e.to_string()))
+    }
     fn set_checkpoint(&mut self, path: Option<&str>, every: u32) -> Result<()> {
         match path {
             Some(p) => self.solver.set_checkpoint(p, every.max(1)),
@@ -939,6 +946,10 @@ pub unsafe extern "C" fn sdpx_qr_factor_wire(
             _ => Err((2, format!("unsupported QR wire precision {precision_bits} (expected 128, 256, 512, 768, or 1024)"))),
         }
     })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_set_max_correctors(h: *mut Handle, limit: u32) -> i32 {
+    boundary(|| operate(h, |e| dispatch!(e, s, s.set_max_correctors(limit))))
 }
 #[no_mangle]
 pub unsafe extern "C" fn sdpx_set_checkpoint(

@@ -111,6 +111,8 @@ int32_t sdpx_set_restart(sdpx_handle *handle, const char *path);
  * Supports dst==src (after sdpx_update for 2D angle scans) and dst!=src with
  * identical structure or newly appended cones (cutting-plane / active-set). */
 int32_t sdpx_warm_start_from(sdpx_handle *dst, sdpx_handle *src);
+/* Extra Gondzio corrections per step. 0 disables, UINT32_MAX restores automatic selection. */
+int32_t sdpx_set_max_correctors(sdpx_handle *handle, uint32_t limit);
 int32_t sdpx_solve(sdpx_handle *handle);
 /* Both q and b required; dimensions fixed. Successful update invalidates result.
  * prepare may change the internal structure when preprocessing is enabled.

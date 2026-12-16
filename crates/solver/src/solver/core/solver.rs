@@ -368,8 +368,13 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             self.callbacks.termination_callback,
             Callback::None
         ));
-        let mut corrector = (self.cones.is_symmetric() && self.cones.has_correctable())
-            .then(|| self.variables.new_like());
+        let corrections = self
+            .settings
+            .max_centrality_correctors
+            .unwrap_or_else(|| self.kktsystem.corrector_budget(&self.data));
+        let mut corrector =
+            (corrections != 0 && self.cones.is_symmetric() && self.cones.has_correctable())
+                .then(|| (self.variables.new_like(), corrections));
         let mut ore_retry = self
             .cones
             .has_free_ore()
@@ -923,14 +928,14 @@ impl<T: FloatT> Solver<T> {
     fn step_length(
         &mut self,
         state: &mut IterationState<T>,
-        corrector: Option<&mut DefaultVariables<T>>,
+        corrector: Option<&mut (DefaultVariables<T>, u32)>,
         ore_retry: Option<&mut (DefaultVariables<T>, DefaultVariables<T>)>,
     ) -> Flow {
         let flow;
         timeit! {"final step len"; {
         state.α = self.get_step_length(StepDirection::Combined, state.scaling);
-        if let Some(corrected) = corrector {
-            self.centrality_correctors(state, corrected);
+        if let Some((corrected, budget)) = corrector {
+            self.centrality_correctors(state, corrected, *budget);
         }
         if let Some((affine, spare)) = ore_retry {
             if state.iter > 1 && state.α < (0.5).as_T() {
@@ -1004,16 +1009,20 @@ impl<T: FloatT> Solver<T> {
         &mut self,
         state: &mut IterationState<T>,
         corrected: &mut DefaultVariables<T>,
+        budget: u32,
     ) {
         // Colombo & Gondzio (2008): aim for a longer step α̃, push the
         // trial complementarity products back into the centrality band
         // and keep the corrected direction only if the step grows by 1%.
         // Each corrector reuses the factorization (one more solve).
-        // A step of at least 0.9 already gains little from another solve.
-        const MAX_CORRECTORS: usize = 2;
-        for _ in 0..MAX_CORRECTORS {
+        let long_step = if budget > 2 {
+            (0.92).as_T()
+        } else {
+            (0.9).as_T()
+        };
+        for _ in 0..budget {
             let α = state.α;
-            if !(α > T::zero() && α < (0.9).as_T()) {
+            if !(α > T::zero() && α < long_step) {
                 return;
             }
             let target = T::min(T::one(), α * (1.5).as_T() + (0.3).as_T());
