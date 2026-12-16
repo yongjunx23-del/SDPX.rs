@@ -1298,6 +1298,14 @@ extern "C" __global__ void ldl_diag_block_f64(
                     dk = s * reg_delta;
                     (*reg_count) += 1ULL;
                 }
+            } else if (has_reg == 4) {
+                // Resilient scaled-delta SPD dynamic regularization: scales floor with orig_diag
+                // so extreme-conditioning pivots (e.g. od ~ 1e12) never overflow L = A / dk.
+                if (!isfinite(dk) || dk <= reg_eps) {
+                    double od = (orig_diag != nullptr && isfinite(orig_diag[p + k])) ? orig_diag[p + k] : 1.0;
+                    dk = fmax(reg_delta, 1.0e-10 * od);
+                    (*reg_count) += 1ULL;
+                }
             } else if (has_reg == 2 || has_reg == 3) {
                 // Exact potrf_dynamic pivot rule from dense_block.rs (has_reg == 2), or
                 // resilient near-singular SPD retry (has_reg == 3, clamping numerical cancellation
@@ -2794,6 +2802,1573 @@ extern "C" __global__ void mpfr_mat_set_identity(
     } else {
         *(i32*)(cp + (size_t)n_limbs * 8) = 2;
         *(i32*)(cp + (size_t)n_limbs * 8 + 4) = 0;
+    }
+}
+
+// ============================================================================
+// PART H: SDPviBe-Inspired 100% Tensor-Core RNS14 Engine
+//         (Encode + 3-Plane Karatsuba Product + CRT ALL on INT8 Tensor Cores;
+//          Zero host sync, zero spread explosion, chunked int16 GramAcc)
+// ============================================================================
+
+__device__ __forceinline__ i32 barrett14_mod(i32 v, i32 m, u32 mu) {
+    i64 q = ((i64)v * (i64)mu) >> 32;
+    i32 r = (i32)((i64)v - q * (i64)m);
+    if (r < 0) r += m;
+    if (r >= m) r -= m;
+    return r;
+}
+
+// H1. Scan max exponent per inner index l in 0..k (for zero-sync k-equilibration).
+//     Grid = (k, 1, 1), Block = (256, 1, 1).
+extern "C" __global__ void rns14_scan_k_max(
+    const u8* __restrict__ mat,
+    i32 n_limbs,
+    i32 outer,
+    i32 k,
+    i32 ld,
+    i32 k_contig,
+    i32* __restrict__ k_max
+) {
+    i32 l = (i32)blockIdx.x;
+    if (l >= k) return;
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    i32 tid = (i32)threadIdx.x;
+    i32 hi = -0x70000000;
+    for (i32 o = tid; o < outer; o += (i32)blockDim.x) {
+        size_t idx = k_contig ? ((size_t)o * ld + l) : ((size_t)l * ld + o);
+        const u8* p = mat + idx * elem_bytes;
+        i32 kind = *(const i32*)(p + (size_t)n_limbs * 8);
+        if (kind == 3 || kind == -3) {
+            i32 e = *(const i32*)(p + (size_t)n_limbs * 8 + 4);
+            if (e > hi) hi = e;
+        }
+    }
+    __shared__ i32 s_hi[256];
+    s_hi[tid] = hi;
+    __syncthreads();
+    for (i32 s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_hi[tid + s] > s_hi[tid]) s_hi[tid] = s_hi[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) k_max[l] = s_hi[0];
+}
+
+// H2. Compute exact power-of-2 k-equilibration shift: k_shift[l] = (k_max_a[l] - k_max_b[l]) >> 1.
+extern "C" __global__ void rns14_compute_k_shift(
+    const i32* __restrict__ k_max_a,
+    const i32* __restrict__ k_max_b,
+    i32 k,
+    i32* __restrict__ k_shift
+) {
+    i32 l = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (l >= k) return;
+    i32 ea = k_max_a[l];
+    i32 eb = k_max_b[l];
+    if (ea > -0x60000000 && eb > -0x60000000) {
+        k_shift[l] = (ea - eb) >> 1;
+    } else {
+        k_shift[l] = 0;
+    }
+}
+
+// H3. Scan max exponent per outer row/col o in 0..outer (with optional k_shift).
+//     Grid = (outer, 1, 1), Block = (256, 1, 1).
+extern "C" __global__ void rns14_scan_max_exp(
+    const u8* __restrict__ mat,
+    i32 n_limbs,
+    i32 outer,
+    i32 k,
+    i32 ld,
+    i32 k_contig,
+    const i32* __restrict__ k_shift,
+    i32 k_sign,
+    i32* __restrict__ emax,
+    i32* __restrict__ bad_flag
+) {
+    i32 o = (i32)blockIdx.x;
+    if (o >= outer) return;
+    size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+    i32 tid = (i32)threadIdx.x;
+    i32 hi = -0x70000000;
+    i32 bad = 0;
+    for (i32 l = tid; l < k; l += (i32)blockDim.x) {
+        size_t idx = k_contig ? ((size_t)o * ld + l) : ((size_t)l * ld + o);
+        const u8* p = mat + idx * elem_bytes;
+        i32 kind = *(const i32*)(p + (size_t)n_limbs * 8);
+        if (kind == 3 || kind == -3) {
+            i32 e = *(const i32*)(p + (size_t)n_limbs * 8 + 4);
+            if (k_shift != nullptr) e += k_sign * k_shift[l];
+            if (e > hi) hi = e;
+        } else if (kind != 2 && kind != -2) {
+            bad = 1;
+        }
+    }
+    if (bad) atomicOr(bad_flag, 1);
+    __shared__ i32 s_hi[256];
+    s_hi[tid] = hi;
+    __syncthreads();
+    for (i32 s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_hi[tid + s] > s_hi[tid]) s_hi[tid] = s_hi[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) emax[o] = s_hi[0];
+}
+
+// H4. Align a k-chunk [k0 .. k0+kc) of MpFloat<n_limbs> into signed bytes X_bytes [NB_pad x E_cnt]
+//     (col-major, column e = o * kc_pad + t) and neg_flags[e] for Stage-1 Tensor-Core Encode!
+extern "C" __global__ void rns14_align_chunk_to_sbytes(
+    const u8* __restrict__ mat,
+    i32 n_limbs,
+    i32 L,
+    i32 NB_pad,
+    i32 outer,
+    i32 outer_pad,
+    i32 k0,
+    i32 kc,
+    i32 kc_pad,
+    i32 ld,
+    i32 k_contig,
+    const i32* __restrict__ emax,
+    const i32* __restrict__ k_shift,
+    i32 k_sign,
+    i8* __restrict__ X_bytes,
+    u8* __restrict__ neg_flags
+) {
+    i32 t = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 o = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (t >= kc_pad || o >= outer_pad) return;
+
+    size_t e = (size_t)o * (size_t)kc_pad + (size_t)t;
+    i8* dst = X_bytes + e * (size_t)NB_pad;
+    i32 NB = 4 * L;
+
+    u32 w[36];
+    for (i32 i = 0; i < L; ++i) w[i] = 0u;
+
+    if (o < outer && t < kc) {
+        i32 top_max = emax[o];
+        if (top_max > -0x60000000) {
+            i32 l = k0 + t;
+            size_t idx = k_contig ? ((size_t)o * ld + l) : ((size_t)l * ld + o);
+            size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+            const u8* p = mat + idx * elem_bytes;
+            i32 kind = *(const i32*)(p + (size_t)n_limbs * 8);
+            if (kind == 3 || kind == -3) {
+                i32 exp = *(const i32*)(p + (size_t)n_limbs * 8 + 4);
+                if (k_shift != nullptr) exp += k_sign * k_shift[l];
+                i32 nbits = 32 * L - 2;
+                i32 guard = nbits - 64 * n_limbs;
+                i32 shift = guard - (top_max - exp);
+
+                const u64* la = (const u64*)p;
+                u32 m32[32];
+                i32 n32 = 2 * n_limbs;
+                for (i32 i = 0; i < n_limbs; ++i) {
+                    u64 lv = la[i];
+                    m32[2 * i] = (u32)(lv & 0xFFFFFFFFULL);
+                    m32[2 * i + 1] = (u32)(lv >> 32);
+                }
+
+                if (shift >= 0) {
+                    i32 sw = shift >> 5;
+                    i32 sb = shift & 31;
+                    for (i32 i = 0; i < n32; ++i) {
+                        u32 v = m32[i];
+                        if (sb == 0) {
+                            if (i + sw < L) w[i + sw] = v;
+                        } else {
+                            if (i + sw < L) w[i + sw] |= (v << sb);
+                            if (i + sw + 1 < L) w[i + sw + 1] |= (v >> (32 - sb));
+                        }
+                    }
+                } else {
+                    i32 r = -shift;
+                    if (r <= 64 * n_limbs) {
+                        i32 rw = r >> 5;
+                        i32 rb = r & 31;
+                        for (i32 i = 0; i < L; ++i) {
+                            u32 lo_v = (i + rw < n32) ? m32[i + rw] : 0u;
+                            u32 hi_v = (i + rw + 1 < n32) ? m32[i + rw + 1] : 0u;
+                            w[i] = (rb == 0) ? lo_v : ((lo_v >> rb) | (hi_v << (32 - rb)));
+                        }
+                        // Round-half-up on bit (r - 1)
+                        i32 r1 = r - 1;
+                        u32 rbit = (m32[r1 >> 5] >> (r1 & 31)) & 1u;
+                        if (rbit) {
+                            u64 carry = 1ULL;
+                            for (i32 i = 0; i < L && carry; ++i) {
+                                u64 s = (u64)w[i] + carry;
+                                w[i] = (u32)s;
+                                carry = s >> 32;
+                            }
+                        }
+                    }
+                }
+
+                if (kind == -3) {
+                    u64 carry = 1ULL;
+                    for (i32 i = 0; i < L; ++i) {
+                        u64 s = (u64)(~w[i]) + carry;
+                        w[i] = (u32)s;
+                        carry = s >> 32;
+                    }
+                }
+            }
+        }
+    }
+
+    neg_flags[e] = (u8)(w[L - 1] >> 31);
+    for (i32 i = 0; i < L; ++i) {
+        u32 v = w[i];
+        dst[4 * i + 0] = (i8)(((v >> 0) & 0xFFu) ^ 0x80u);
+        dst[4 * i + 1] = (i8)(((v >> 8) & 0xFFu) ^ 0x80u);
+        dst[4 * i + 2] = (i8)(((v >> 16) & 0xFFu) ^ 0x80u);
+        dst[4 * i + 3] = (i8)(((v >> 24) & 0xFFu) ^ 0x80u);
+    }
+    for (i32 b = NB; b < NB_pad; ++b) dst[b] = 0;
+}
+
+// H4b. Compile-time compact alignment for N <= 4, L <= 12 (256-bit zero-spill fast path!)
+extern "C" __global__ void rns14_align_chunk_s12(
+    const u8* __restrict__ mat,
+    i32 n_limbs,
+    i32 L,
+    i32 NB_pad,
+    i32 outer,
+    i32 outer_pad,
+    i32 k0,
+    i32 kc,
+    i32 kc_pad,
+    i32 ld,
+    i32 k_contig,
+    const i32* __restrict__ emax,
+    const i32* __restrict__ k_shift,
+    i32 k_sign,
+    i8* __restrict__ X_bytes,
+    u8* __restrict__ neg_flags
+) {
+    i32 t = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 o = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (t >= kc_pad || o >= outer_pad) return;
+
+    size_t e = (size_t)o * (size_t)kc_pad + (size_t)t;
+    i8* dst = X_bytes + e * (size_t)NB_pad;
+    i32 NB = 4 * L;
+
+    u32 w[12];
+    #pragma unroll
+    for (i32 i = 0; i < 12; ++i) w[i] = 0u;
+
+    if (o < outer && t < kc) {
+        i32 top_max = emax[o];
+        if (top_max > -0x60000000) {
+            i32 l = k0 + t;
+            size_t idx = k_contig ? ((size_t)o * ld + l) : ((size_t)l * ld + o);
+            size_t elem_bytes = (size_t)n_limbs * 8 + 8;
+            const u8* p = mat + idx * elem_bytes;
+            i32 kind = *(const i32*)(p + (size_t)n_limbs * 8);
+            if (kind == 3 || kind == -3) {
+                i32 exp = *(const i32*)(p + (size_t)n_limbs * 8 + 4);
+                if (k_shift != nullptr) exp += k_sign * k_shift[l];
+                i32 nbits = 32 * L - 2;
+                i32 guard = nbits - 64 * n_limbs;
+                i32 shift = guard - (top_max - exp);
+
+                const u64* la = (const u64*)p;
+                u32 m32[8];
+                i32 n32 = 2 * n_limbs;
+                #pragma unroll
+                for (i32 i = 0; i < 4; ++i) {
+                    u64 lv = (i < n_limbs) ? la[i] : 0ULL;
+                    m32[2 * i] = (u32)(lv & 0xFFFFFFFFULL);
+                    m32[2 * i + 1] = (u32)(lv >> 32);
+                }
+
+                if (shift >= 0) {
+                    i32 sw = shift >> 5;
+                    i32 sb = shift & 31;
+                    for (i32 i = 0; i < n32; ++i) {
+                        u32 v = m32[i];
+                        if (sb == 0) {
+                            if (i + sw < L) w[i + sw] = v;
+                        } else {
+                            if (i + sw < L) w[i + sw] |= (v << sb);
+                            if (i + sw + 1 < L) w[i + sw + 1] |= (v >> (32 - sb));
+                        }
+                    }
+                } else {
+                    i32 r = -shift;
+                    if (r <= 64 * n_limbs) {
+                        i32 rw = r >> 5;
+                        i32 rb = r & 31;
+                        for (i32 i = 0; i < L; ++i) {
+                            u32 lo_v = (i + rw < n32) ? m32[i + rw] : 0u;
+                            u32 hi_v = (i + rw + 1 < n32) ? m32[i + rw + 1] : 0u;
+                            w[i] = (rb == 0) ? lo_v : ((lo_v >> rb) | (hi_v << (32 - rb)));
+                        }
+                        i32 r1 = r - 1;
+                        u32 rbit = (m32[r1 >> 5] >> (r1 & 31)) & 1u;
+                        if (rbit) {
+                            u64 carry = 1ULL;
+                            for (i32 i = 0; i < L && carry; ++i) {
+                                u64 s = (u64)w[i] + carry;
+                                w[i] = (u32)s;
+                                carry = s >> 32;
+                            }
+                        }
+                    }
+                }
+
+                if (kind == -3) {
+                    u64 carry = 1ULL;
+                    for (i32 i = 0; i < L; ++i) {
+                        u64 s = (u64)(~w[i]) + carry;
+                        w[i] = (u32)s;
+                        carry = s >> 32;
+                    }
+                }
+            }
+        }
+    }
+
+    neg_flags[e] = (u8)(w[L - 1] >> 31);
+    u32* dst32 = (u32*)dst;
+    for (i32 i = 0; i < L; ++i) {
+        dst32[i] = w[i] ^ 0x80808080u;
+    }
+    for (i32 b = NB; b < NB_pad; ++b) dst[b] = 0;
+}
+
+// H5. Coalesced 16x16 shared-memory transpose finalize:
+//     Reads C_enc [(2*n_mod) x E_cnt] coalesced along g, writes planes [3*n_mod, E_cnt] coalesced along e!
+//     Grid = ((n_mod + 15) / 16, (E_cnt + 15) / 16, 1), Block = (16, 16, 1).
+extern "C" __global__ void rns14_finalize_residues(
+    const i32* __restrict__ C_enc,
+    const u8* __restrict__ neg_flags,
+    i32 n_mod,
+    i32 E_cnt,
+    const i32* __restrict__ mods,
+    const u32* __restrict__ barrett,
+    const i32* __restrict__ C1,
+    const i32* __restrict__ C2,
+    i8* __restrict__ planes
+) {
+    i32 tx = (i32)threadIdx.x;
+    i32 ty = (i32)threadIdx.y;
+    i32 g0 = (i32)blockIdx.x * 16;
+    i32 e0 = (i32)blockIdx.y * 16;
+    i32 g = g0 + tx;
+    i32 e = e0 + ty;
+
+    __shared__ i8 s_hi[16][17];
+    __shared__ i8 s_lo[16][17];
+    __shared__ i8 s_sm[16][17];
+
+    if (g < n_mod && e < E_cnt) {
+        size_t col_off = (size_t)e * (size_t)(2 * n_mod);
+        i32 c_hi = C_enc[col_off + g];
+        i32 c_lo = C_enc[col_off + n_mod + g];
+        i32 m = mods[g];
+        u32 mu = barrett[g];
+        i32 v = (c_hi << 7) + c_lo + C1[g] - (neg_flags[e] ? C2[g] : 0);
+        i32 r = barrett14_mod(v, m, mu);
+        if (r > (m >> 1)) r -= m;
+        i32 lo = ((r + 64) & 127) - 64;
+        i32 hi = (r - lo) >> 7;
+        s_hi[tx][ty] = (i8)hi;
+        s_lo[tx][ty] = (i8)lo;
+        s_sm[tx][ty] = (i8)(hi + lo);
+    }
+    __syncthreads();
+
+    i32 e_w = e0 + tx;
+    i32 g_w = g0 + ty;
+    if (e_w < E_cnt && g_w < n_mod) {
+        size_t ps = (size_t)E_cnt;
+        planes[(size_t)g_w * ps + e_w] = s_hi[ty][tx];
+        planes[(size_t)(n_mod + g_w) * ps + e_w] = s_lo[ty][tx];
+        planes[(size_t)(2 * n_mod + g_w) * ps + e_w] = s_sm[ty][tx];
+    }
+}
+
+// H6. Combine 3-plane Karatsuba INT32 GEMM output modulo m_g and accumulate into int16 acc[g, e].
+//     Grid = ((cur_m + 15) / 16, (cur_n + 15) / 16, n_mod), Block = (16, 16, 1).
+extern "C" __global__ void rns14_accum_karatsuba_i16(
+    const i32* __restrict__ C_i32,
+    i32 cur_m,
+    i32 cur_n,
+    i32 cur_mp,
+    i64 plane_stride_c,
+    i32 n_mod,
+    i32 is_first,
+    const i32* __restrict__ mods,
+    const u32* __restrict__ barrett,
+    short* __restrict__ acc
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    i32 g = (i32)blockIdx.z;
+    if (i >= cur_m || j >= cur_n || g >= n_mod) return;
+
+    i32 m = mods[g];
+    u32 mu = barrett[g];
+    size_t idx_c = (size_t)j * (size_t)cur_mp + (size_t)i;
+    i32 P_hh = C_i32[(size_t)g * (size_t)plane_stride_c + idx_c];
+    i32 P_ll = C_i32[(size_t)(n_mod + g) * (size_t)plane_stride_c + idx_c];
+    i32 P_ss = C_i32[(size_t)(2 * n_mod + g) * (size_t)plane_stride_c + idx_c];
+
+    i32 p_hh = barrett14_mod(P_hh, m, mu);
+    i32 p_ll = barrett14_mod(P_ll, m, mu);
+    i32 p_ss = barrett14_mod(P_ss, m, mu);
+    i32 p_mid = p_ss - p_hh - p_ll;
+    i32 val = p_hh * (16384 - m) + (p_mid << 7) + p_ll;
+    i32 r = barrett14_mod(val, m, mu);
+
+    size_t B = (size_t)cur_m * (size_t)cur_n;
+    size_t idx_out = (size_t)j * (size_t)cur_m + (size_t)i;
+    i32 prev = is_first ? 0 : (i32)acc[(size_t)g * B + idx_out];
+    i32 s = prev + r;
+    if (s >= m) s -= m;
+    acc[(size_t)g * B + idx_out] = (short)s;
+}
+
+// H7. Stage-3 CRT Pre-pass: multiply acc[g, e] by inv[g] mod m_g, center, compute exact k_quot[e]
+//     in double, and pack (y_hi, y_lo) into col-major Y_both [n_mod x (2 * B_pad)] for cublasGemmEx!
+//     Grid = ((B_pad + 127) / 128, 1, 1), Block = (128, 1, 1).
+extern "C" __global__ void rns14_crt_pre(
+    const short* __restrict__ acc,
+    i32 B,
+    i32 B_pad,
+    i32 n_mod,
+    const i32* __restrict__ mods,
+    const u32* __restrict__ barrett,
+    const i32* __restrict__ inv,
+    const double* __restrict__ minv_d,
+    i8* __restrict__ Y_both,
+    i32* __restrict__ k_quot
+) {
+    i32 e = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= B_pad) return;
+    size_t col_hi = (size_t)(2 * e) * (size_t)n_mod;
+    size_t col_lo = (size_t)(2 * e + 1) * (size_t)n_mod;
+    if (e >= B) {
+        for (i32 g = 0; g < n_mod; ++g) {
+            Y_both[col_hi + g] = 0;
+            Y_both[col_lo + g] = 0;
+        }
+        return;
+    }
+    double k_acc = 0.0;
+    for (i32 g = 0; g < n_mod; ++g) {
+        i32 r = (i32)acc[(size_t)g * (size_t)B + (size_t)e];
+        i32 m = mods[g];
+        u32 mu = barrett[g];
+        i32 y = barrett14_mod(r * inv[g], m, mu);
+        if (y > (m >> 1)) y -= m;
+        k_acc += (double)y * minv_d[g];
+        i32 yl = ((y + 64) & 127) - 64;
+        i32 yh = (y - yl) >> 7;
+        Y_both[col_hi + g] = (i8)yh;
+        Y_both[col_lo + g] = (i8)yl;
+    }
+    k_quot[e] = (i32)floor(k_acc + 0.5);
+}
+
+// H8. Stage-3 CRT Carry-Propagation & Direct RNE Packing into MpFloat<out_limbs>!
+//     Reads Tensor-Core CRT result Z_both [E_bytes x (2 * B_pad)], subtracts k_quot * Md,
+//     propagates signed base-2^32 carry, normalizes, and writes MpFloat<out_limbs>.
+//     Grid = ((cur_m + 15) / 16, (cur_n + 15) / 16, 1), Block = (16, 16, 1).
+extern "C" __global__ void rns14_crt_carry_to_mpfr(
+    const i32* __restrict__ Z_both,
+    const i32* __restrict__ k_quot,
+    i32 cur_m,
+    i32 cur_n,
+    i32 r0,
+    i32 c0,
+    i32 tri_mode,
+    i32 packed_upper,
+    i32 out_limbs,
+    i32 E_bytes,
+    i32 NBITS,
+    const u8* __restrict__ Md,
+    const i32* __restrict__ emax_a,
+    const i32* __restrict__ emax_b,
+    u8* __restrict__ C_out,
+    i32 ldc
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= cur_m || j >= cur_n) return;
+    i32 gi = r0 + i;
+    i32 gj = c0 + j;
+    if (tri_mode > 0 && gi > gj) return;
+    if (tri_mode < 0 && gi < gj) return;
+
+    size_t elem_bytes = (size_t)out_limbs * 8 + 8;
+    size_t out_idx = packed_upper
+        ? ((size_t)gj * (size_t)(gj + 1) / 2 + (size_t)gi)
+        : ((size_t)gj * (size_t)ldc + (size_t)gi);
+    u8* dst = C_out + out_idx * elem_bytes;
+
+    i32 ea = emax_a[gi];
+    i32 eb = emax_b[gj];
+    if (ea <= -0x60000000 || eb <= -0x60000000) {
+        u64* dl = (u64*)dst;
+        for (i32 t = 0; t < out_limbs; ++t) dl[t] = 0ULL;
+        *(i32*)(dst + (size_t)out_limbs * 8) = 2;
+        *(i32*)(dst + (size_t)out_limbs * 8 + 4) = 0;
+        return;
+    }
+
+    size_t e = (size_t)j * (size_t)cur_m + (size_t)i;
+    const i32* zhi = Z_both + (size_t)(2 * e) * (size_t)E_bytes;
+    const i32* zlo = Z_both + (size_t)(2 * e + 1) * (size_t)E_bytes;
+    i64 kk = (i64)k_quot[e];
+
+    i32 W = E_bytes >> 2;
+    u32 words[80];
+    i64 carry = 0;
+    for (i32 w = 0; w < W; ++w) {
+        i32 j0 = w << 2;
+        i64 d0 = (((i64)zhi[j0 + 0]) << 7) + (i64)zlo[j0 + 0] - kk * (i64)Md[j0 + 0];
+        i64 d1 = (((i64)zhi[j0 + 1]) << 7) + (i64)zlo[j0 + 1] - kk * (i64)Md[j0 + 1];
+        i64 d2 = (((i64)zhi[j0 + 2]) << 7) + (i64)zlo[j0 + 2] - kk * (i64)Md[j0 + 2];
+        i64 d3 = (((i64)zhi[j0 + 3]) << 7) + (i64)zlo[j0 + 3] - kk * (i64)Md[j0 + 3];
+        i64 v = carry + d0 + (d1 << 8) + (d2 << 16) + (d3 << 24);
+        words[w] = (u32)(v & 0xFFFFFFFFULL);
+        carry = v >> 32;
+    }
+
+    bool neg = ((words[W - 1] >> 31) != 0u);
+    if (neg) {
+        u64 c = 1ULL;
+        for (i32 w = 0; w < W; ++w) {
+            u64 s = (u64)(~words[w]) + c;
+            words[w] = (u32)s;
+            c = s >> 32;
+        }
+    }
+
+    i32 W64 = W >> 1;
+    u64 w64[40];
+    i32 top = -1;
+    for (i32 t = 0; t < W64; ++t) {
+        u64 v = (u64)words[2 * t] | ((u64)words[2 * t + 1] << 32);
+        w64[t] = v;
+        if (v != 0ULL) top = t;
+    }
+    if (top < 0) {
+        u64* dl = (u64*)dst;
+        for (i32 t = 0; t < out_limbs; ++t) dl[t] = 0ULL;
+        *(i32*)(dst + (size_t)out_limbs * 8) = 2;
+        *(i32*)(dst + (size_t)out_limbs * 8 + 4) = 0;
+        return;
+    }
+
+    i32 lz = __clzll(w64[top]);
+    i32 top_bit = top * 64 + (63 - lz);
+    i32 out_exp = ea + eb - 2 * NBITS + top_bit + 1;
+
+    u64 out_l[16];
+    i32 total_bits = top_bit + 1;
+    i32 prec_bits = out_limbs * 64;
+    bool round_up = false;
+
+    if (total_bits <= prec_bits) {
+        i32 lsh = prec_bits - total_bits;
+        i32 lw = lsh >> 6;
+        i32 lb = lsh & 63;
+        for (i32 t = 0; t < out_limbs; ++t) {
+            i32 src = t - lw;
+            u64 hi_v = (src >= 0 && src <= top) ? w64[src] : 0ULL;
+            u64 lo_v = (src - 1 >= 0 && src - 1 <= top) ? w64[src - 1] : 0ULL;
+            out_l[t] = (lb == 0) ? hi_v : ((hi_v << lb) | (lo_v >> (64 - lb)));
+        }
+    } else {
+        i32 rsh = total_bits - prec_bits;
+        i32 rw = rsh >> 6;
+        i32 rb = rsh & 63;
+        for (i32 t = 0; t < out_limbs; ++t) {
+            i32 src = t + rw;
+            u64 lo_v = (src <= top) ? w64[src] : 0ULL;
+            u64 hi_v = (src + 1 <= top) ? w64[src + 1] : 0ULL;
+            out_l[t] = (rb == 0) ? lo_v : ((lo_v >> rb) | (hi_v << (64 - rb)));
+        }
+        i32 rbit_idx = rsh - 1;
+        bool rbit = ((w64[rbit_idx >> 6] >> (rbit_idx & 63)) & 1ULL) != 0ULL;
+        if (rbit) {
+            bool sticky = false;
+            i32 sb = rbit_idx & 63;
+            i32 sw = rbit_idx >> 6;
+            if (sb > 0 && (w64[sw] & ((1ULL << sb) - 1ULL)) != 0ULL) sticky = true;
+            for (i32 t = 0; t < sw && !sticky; ++t) {
+                if (w64[t] != 0ULL) sticky = true;
+            }
+            if (sticky || ((out_l[0] & 1ULL) != 0ULL)) round_up = true;
+        }
+    }
+
+    if (round_up) {
+        u64 c = 1ULL;
+        for (i32 t = 0; t < out_limbs && c != 0ULL; ++t) {
+            u64 v = out_l[t] + c;
+            c = (v < out_l[t]) ? 1ULL : 0ULL;
+            out_l[t] = v;
+        }
+        if (c != 0ULL) {
+            for (i32 t = 0; t < out_limbs - 1; ++t) out_l[t] = 0ULL;
+            out_l[out_limbs - 1] = 1ULL << 63;
+            out_exp += 1;
+        }
+    }
+
+    u64* dl = (u64*)dst;
+    for (i32 t = 0; t < out_limbs; ++t) dl[t] = out_l[t];
+    *(i32*)(dst + (size_t)out_limbs * 8) = neg ? -3 : 3;
+    *(i32*)(dst + (size_t)out_limbs * 8 + 4) = out_exp;
+}
+
+// H8b. Compact zero-spill CRT carry kernel for out_limbs <= 4, E_bytes <= 128 (W <= 32, 128/256-bit!)
+extern "C" __global__ void rns14_crt_carry_s32(
+    const i32* __restrict__ Z_both,
+    const i32* __restrict__ k_quot,
+    i32 cur_m,
+    i32 cur_n,
+    i32 r0,
+    i32 c0,
+    i32 tri_mode,
+    i32 packed_upper,
+    i32 out_limbs,
+    i32 E_bytes,
+    i32 NBITS,
+    const u8* __restrict__ Md,
+    const i32* __restrict__ emax_a,
+    const i32* __restrict__ emax_b,
+    u8* __restrict__ C_out,
+    i32 ldc
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= cur_m || j >= cur_n) return;
+    i32 gi = r0 + i;
+    i32 gj = c0 + j;
+    if (tri_mode > 0 && gi > gj) return;
+    if (tri_mode < 0 && gi < gj) return;
+
+    size_t elem_bytes = (size_t)out_limbs * 8 + 8;
+    size_t out_idx = packed_upper
+        ? ((size_t)gj * (size_t)(gj + 1) / 2 + (size_t)gi)
+        : ((size_t)gj * (size_t)ldc + (size_t)gi);
+    u8* dst = C_out + out_idx * elem_bytes;
+
+    i32 ea = emax_a[gi];
+    i32 eb = emax_b[gj];
+    if (ea <= -0x60000000 || eb <= -0x60000000) {
+        u64* dl = (u64*)dst;
+        for (i32 t = 0; t < out_limbs; ++t) dl[t] = 0ULL;
+        *(i32*)(dst + (size_t)out_limbs * 8) = 2;
+        *(i32*)(dst + (size_t)out_limbs * 8 + 4) = 0;
+        return;
+    }
+
+    size_t e = (size_t)j * (size_t)cur_m + (size_t)i;
+    const i32* zhi = Z_both + (size_t)(2 * e) * (size_t)E_bytes;
+    const i32* zlo = Z_both + (size_t)(2 * e + 1) * (size_t)E_bytes;
+    i64 kk = (i64)k_quot[e];
+
+    i32 W = E_bytes >> 2;
+    u32 words[32];
+    i64 carry = 0;
+    for (i32 w = 0; w < W; ++w) {
+        i32 j0 = w << 2;
+        i64 d0 = (((i64)zhi[j0 + 0]) << 7) + (i64)zlo[j0 + 0] - kk * (i64)Md[j0 + 0];
+        i64 d1 = (((i64)zhi[j0 + 1]) << 7) + (i64)zlo[j0 + 1] - kk * (i64)Md[j0 + 1];
+        i64 d2 = (((i64)zhi[j0 + 2]) << 7) + (i64)zlo[j0 + 2] - kk * (i64)Md[j0 + 2];
+        i64 d3 = (((i64)zhi[j0 + 3]) << 7) + (i64)zlo[j0 + 3] - kk * (i64)Md[j0 + 3];
+        i64 v = carry + d0 + (d1 << 8) + (d2 << 16) + (d3 << 24);
+        words[w] = (u32)(v & 0xFFFFFFFFULL);
+        carry = v >> 32;
+    }
+
+    bool neg = ((words[W - 1] >> 31) != 0u);
+    if (neg) {
+        u64 c = 1ULL;
+        for (i32 w = 0; w < W; ++w) {
+            u64 s = (u64)(~words[w]) + c;
+            words[w] = (u32)s;
+            c = s >> 32;
+        }
+    }
+
+    i32 W64 = W >> 1;
+    u64 w64[16];
+    i32 top = -1;
+    for (i32 t = 0; t < W64; ++t) {
+        u64 v = (u64)words[2 * t] | ((u64)words[2 * t + 1] << 32);
+        w64[t] = v;
+        if (v != 0ULL) top = t;
+    }
+    if (top < 0) {
+        u64* dl = (u64*)dst;
+        for (i32 t = 0; t < out_limbs; ++t) dl[t] = 0ULL;
+        *(i32*)(dst + (size_t)out_limbs * 8) = 2;
+        *(i32*)(dst + (size_t)out_limbs * 8 + 4) = 0;
+        return;
+    }
+
+    i32 lz = __clzll(w64[top]);
+    i32 top_bit = top * 64 + (63 - lz);
+    i32 out_exp = ea + eb - 2 * NBITS + top_bit + 1;
+
+    u64 out_l[4];
+    i32 total_bits = top_bit + 1;
+    i32 prec_bits = out_limbs * 64;
+    bool round_up = false;
+
+    if (total_bits <= prec_bits) {
+        i32 lsh = prec_bits - total_bits;
+        i32 lw = lsh >> 6;
+        i32 lb = lsh & 63;
+        for (i32 t = 0; t < out_limbs; ++t) {
+            i32 src = t - lw;
+            u64 hi_v = (src >= 0 && src <= top) ? w64[src] : 0ULL;
+            u64 lo_v = (src - 1 >= 0 && src - 1 <= top) ? w64[src - 1] : 0ULL;
+            out_l[t] = (lb == 0) ? hi_v : ((hi_v << lb) | (lo_v >> (64 - lb)));
+        }
+    } else {
+        i32 rsh = total_bits - prec_bits;
+        i32 rw = rsh >> 6;
+        i32 rb = rsh & 63;
+        for (i32 t = 0; t < out_limbs; ++t) {
+            i32 src = t + rw;
+            u64 lo_v = (src <= top) ? w64[src] : 0ULL;
+            u64 hi_v = (src + 1 <= top) ? w64[src + 1] : 0ULL;
+            out_l[t] = (rb == 0) ? lo_v : ((lo_v >> rb) | (hi_v << (64 - rb)));
+        }
+        i32 rbit_idx = rsh - 1;
+        bool rbit = ((w64[rbit_idx >> 6] >> (rbit_idx & 63)) & 1ULL) != 0ULL;
+        if (rbit) {
+            bool sticky = false;
+            i32 sb = rbit_idx & 63;
+            i32 sw = rbit_idx >> 6;
+            if (sb > 0 && (w64[sw] & ((1ULL << sb) - 1ULL)) != 0ULL) sticky = true;
+            for (i32 t = 0; t < sw && !sticky; ++t) {
+                if (w64[t] != 0ULL) sticky = true;
+            }
+            if (sticky || ((out_l[0] & 1ULL) != 0ULL)) round_up = true;
+        }
+    }
+
+    if (round_up) {
+        u64 c = 1ULL;
+        for (i32 t = 0; t < out_limbs && c != 0ULL; ++t) {
+            u64 v = out_l[t] + c;
+            c = (v < out_l[t]) ? 1ULL : 0ULL;
+            out_l[t] = v;
+        }
+        if (c != 0ULL) {
+            for (i32 t = 0; t < out_limbs - 1; ++t) out_l[t] = 0ULL;
+            out_l[out_limbs - 1] = 1ULL << 63;
+            out_exp += 1;
+        }
+    }
+
+    u64* dl = (u64*)dst;
+    for (i32 t = 0; t < out_limbs; ++t) dl[t] = out_l[t];
+    *(i32*)(dst + (size_t)out_limbs * 8) = neg ? -3 : 3;
+    *(i32*)(dst + (size_t)out_limbs * 8 + 4) = out_exp;
+}
+
+// ============================================================================
+// PART I & J: Compile-Time Register-Resident MpVal<N> Arithmetic (N = 2,4,8,16)
+//             Zero Local-Memory Spills for SocPanel Scale/GEMV, Small GEMM,
+//             256-Thread Parallel Cholesky, LowerInv & TRSM Tiles!
+// ============================================================================
+
+template<int N>
+struct MpVal {
+    u64 l[N];
+    i32 kind;
+    i32 exp;
+};
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_zero() {
+    MpVal<N> r;
+    #pragma unroll
+    for (int t = 0; t < N; ++t) r.l[t] = 0ULL;
+    r.kind = 2;
+    r.exp = 0;
+    return r;
+}
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_one() {
+    MpVal<N> r;
+    #pragma unroll
+    for (int t = 0; t < N - 1; ++t) r.l[t] = 0ULL;
+    r.l[N - 1] = 1ULL << 63;
+    r.kind = 3;
+    r.exp = 1;
+    return r;
+}
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_from_double_scaled(double val, i32 extra_exp) {
+    u64 bits = __double_as_longlong(val);
+    i32 neg = (i32)(bits >> 63);
+    i32 bexp = (i32)((bits >> 52) & 0x7FFULL);
+    u64 frac = bits & ((1ULL << 52) - 1ULL);
+    if (bexp == 0 || bexp == 0x7FF) return mp_zero<N>();
+    MpVal<N> r;
+    #pragma unroll
+    for (int t = 0; t < N - 1; ++t) r.l[t] = 0ULL;
+    r.l[N - 1] = (1ULL << 63) | (frac << 11);
+    r.kind = neg ? -3 : 3;
+    r.exp = (bexp - 1023) + 1 + extra_exp;
+    return r;
+}
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_mul(const MpVal<N>& a, const MpVal<N>& b) {
+    if ((a.kind != 3 && a.kind != -3) || (b.kind != 3 && b.kind != -3)) return mp_zero<N>();
+    i32 neg = ((a.kind < 0) ^ (b.kind < 0)) ? 1 : 0;
+    u64 prod[2 * N];
+    #pragma unroll
+    for (int t = 0; t < 2 * N; ++t) prod[t] = 0ULL;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        u64 ai = a.l[i];
+        u64 carry = 0ULL;
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            u64 bj = b.l[j];
+            u64 lo = ai * bj;
+            u64 hi = __umul64hi(ai, bj);
+            u64 s1 = prod[i + j] + lo;
+            u64 c1 = (s1 < lo) ? 1ULL : 0ULL;
+            u64 s2 = s1 + carry;
+            u64 c2 = (s2 < carry) ? 1ULL : 0ULL;
+            prod[i + j] = s2;
+            carry = hi + c1 + c2;
+        }
+        prod[i + N] = carry;
+    }
+    MpVal<N> r;
+    bool rbit, sticky = false;
+    if ((prod[2 * N - 1] >> 63) != 0ULL) {
+        r.exp = a.exp + b.exp;
+        #pragma unroll
+        for (int t = 0; t < N; ++t) r.l[t] = prod[N + t];
+        rbit = ((prod[N - 1] >> 63) & 1ULL) != 0ULL;
+        sticky = (prod[N - 1] & ((1ULL << 63) - 1ULL)) != 0ULL;
+    } else {
+        r.exp = a.exp + b.exp - 1;
+        #pragma unroll
+        for (int t = 0; t < N; ++t) r.l[t] = (prod[N + t] << 1) | (prod[N + t - 1] >> 63);
+        rbit = ((prod[N - 1] >> 62) & 1ULL) != 0ULL;
+        sticky = (prod[N - 1] & ((1ULL << 62) - 1ULL)) != 0ULL;
+    }
+    #pragma unroll
+    for (int t = 0; t < N - 1; ++t) {
+        if (prod[t] != 0ULL) sticky = true;
+    }
+    if (rbit && (sticky || ((r.l[0] & 1ULL) != 0ULL))) {
+        u64 c = 1ULL;
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            u64 v = r.l[t] + c;
+            c = (v < r.l[t]) ? 1ULL : 0ULL;
+            r.l[t] = v;
+        }
+        if (c != 0ULL) {
+            #pragma unroll
+            for (int t = 0; t < N - 1; ++t) r.l[t] = 0ULL;
+            r.l[N - 1] = 1ULL << 63;
+            r.exp += 1;
+        }
+    }
+    r.kind = neg ? -3 : 3;
+    return r;
+}
+
+template<int N, int ACC>
+__device__ __forceinline__ MpVal<ACC> mp_mul_wide(const MpVal<N>& a, const MpVal<N>& b) {
+    if ((a.kind != 3 && a.kind != -3) || (b.kind != 3 && b.kind != -3)) return mp_zero<ACC>();
+    i32 neg = ((a.kind < 0) ^ (b.kind < 0)) ? 1 : 0;
+    u64 prod[2 * N];
+    #pragma unroll
+    for (int t = 0; t < 2 * N; ++t) prod[t] = 0ULL;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        u64 ai = a.l[i];
+        u64 carry = 0ULL;
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            u64 bj = b.l[j];
+            u64 lo = ai * bj;
+            u64 hi = __umul64hi(ai, bj);
+            u64 s1 = prod[i + j] + lo;
+            u64 c1 = (s1 < lo) ? 1ULL : 0ULL;
+            u64 s2 = s1 + carry;
+            u64 c2 = (s2 < carry) ? 1ULL : 0ULL;
+            prod[i + j] = s2;
+            carry = hi + c1 + c2;
+        }
+        prod[i + N] = carry;
+    }
+    MpVal<ACC> r;
+    constexpr int SHIFT = 2 * N - ACC;
+    if ((prod[2 * N - 1] >> 63) != 0ULL) {
+        r.exp = a.exp + b.exp;
+        #pragma unroll
+        for (int t = 0; t < ACC; ++t) r.l[t] = prod[SHIFT + t];
+    } else {
+        r.exp = a.exp + b.exp - 1;
+        #pragma unroll
+        for (int t = 0; t < ACC; ++t) {
+            u64 hi_v = prod[SHIFT + t];
+            u64 lo_v = (SHIFT + t > 0) ? prod[SHIFT + t - 1] : 0ULL;
+            r.l[t] = (hi_v << 1) | (lo_v >> 63);
+        }
+    }
+    r.kind = neg ? -3 : 3;
+    return r;
+}
+
+template<int SRC, int DST>
+__device__ __forceinline__ MpVal<DST> mp_round(const MpVal<SRC>& s) {
+    if (s.kind != 3 && s.kind != -3) return mp_zero<DST>();
+    MpVal<DST> r;
+    r.exp = s.exp;
+    r.kind = s.kind;
+    constexpr int DROP = SRC - DST;
+    #pragma unroll
+    for (int t = 0; t < DST; ++t) r.l[t] = s.l[t + DROP];
+    if constexpr (DROP > 0) {
+        bool rbit = ((s.l[DROP - 1] >> 63) & 1ULL) != 0ULL;
+        bool sticky = (s.l[DROP - 1] & ((1ULL << 63) - 1ULL)) != 0ULL;
+        #pragma unroll
+        for (int t = 0; t < DROP - 1; ++t) {
+            if (s.l[t] != 0ULL) sticky = true;
+        }
+        if (rbit && (sticky || ((r.l[0] & 1ULL) != 0ULL))) {
+            u64 c = 1ULL;
+            #pragma unroll
+            for (int t = 0; t < DST; ++t) {
+                u64 v = r.l[t] + c;
+                c = (v < r.l[t]) ? 1ULL : 0ULL;
+                r.l[t] = v;
+            }
+            if (c != 0ULL) {
+                #pragma unroll
+                for (int t = 0; t < DST - 1; ++t) r.l[t] = 0ULL;
+                r.l[DST - 1] = 1ULL << 63;
+                r.exp += 1;
+            }
+        }
+    }
+    return r;
+}
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_add_sub(const MpVal<N>& a, const MpVal<N>& b_in, i32 flip_b) {
+    MpVal<N> b = b_in;
+    bool a_nz = (a.kind == 3 || a.kind == -3);
+    bool b_nz = (b.kind == 3 || b.kind == -3);
+    if (b_nz && flip_b) b.kind = -b.kind;
+    if (!a_nz && !b_nz) return mp_zero<N>();
+    if (!a_nz) return b;
+    if (!b_nz) return a;
+
+    bool a_lt_b = false;
+    if (a.exp != b.exp) {
+        a_lt_b = (a.exp < b.exp);
+    } else {
+        #pragma unroll
+        for (int t = N - 1; t >= 0; --t) {
+            if (a.l[t] != b.l[t]) { a_lt_b = (a.l[t] < b.l[t]); break; }
+        }
+    }
+    const MpVal<N>& hi = a_lt_b ? b : a;
+    const MpVal<N>& lo = a_lt_b ? a : b;
+    i32 diff = hi.exp - lo.exp;
+    bool same_sign = (hi.kind == lo.kind);
+    if (diff >= N * 64 + 3) return hi;
+
+    u64 B_ext[N + 1];
+    i32 qw = diff >> 6;
+    i32 rb = diff & 63;
+    auto get_b = [&](i32 idx) -> u64 { return (idx >= 0 && idx < N) ? lo.l[idx] : 0ULL; };
+    #pragma unroll
+    for (int t = 0; t <= N; ++t) {
+        u64 lo_w = get_b(t - 1 + qw);
+        u64 hi_w = get_b(t + qw);
+        B_ext[t] = (rb == 0) ? lo_w : ((lo_w >> rb) | (hi_w << (64 - rb)));
+    }
+    bool sticky = false;
+    if (diff > 64) {
+        i32 drop_b = diff - 64;
+        i32 dq = drop_b >> 6;
+        i32 dr = drop_b & 63;
+        if (dr > 0 && (get_b(dq) & ((1ULL << dr) - 1ULL)) != 0ULL) sticky = true;
+        for (i32 t = 0; t < dq && !sticky; ++t) {
+            if (get_b(t) != 0ULL) sticky = true;
+        }
+    }
+
+    MpVal<N> r;
+    r.exp = hi.exp;
+    r.kind = hi.kind;
+    bool rbit = false;
+
+    if (same_sign) {
+        u64 S[N + 1];
+        S[0] = B_ext[0];
+        u64 carry = 0ULL;
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            u64 s1 = hi.l[t] + B_ext[t + 1];
+            u64 c1 = (s1 < hi.l[t]) ? 1ULL : 0ULL;
+            u64 s2 = s1 + carry;
+            u64 c2 = (s2 < carry) ? 1ULL : 0ULL;
+            S[t + 1] = s2;
+            carry = c1 + c2;
+        }
+        if (carry != 0ULL) {
+            r.exp = hi.exp + 1;
+            #pragma unroll
+            for (int t = 0; t < N - 1; ++t) r.l[t] = (S[t + 1] >> 1) | (S[t + 2] << 63);
+            r.l[N - 1] = (S[N] >> 1) | (1ULL << 63);
+            rbit = (S[1] & 1ULL) != 0ULL;
+            if (S[0] != 0ULL) sticky = true;
+        } else {
+            #pragma unroll
+            for (int t = 0; t < N; ++t) r.l[t] = S[t + 1];
+            rbit = ((S[0] >> 63) & 1ULL) != 0ULL;
+            if ((S[0] & ((1ULL << 63) - 1ULL)) != 0ULL) sticky = true;
+        }
+    } else {
+        u64 D[N + 1];
+        u64 borrow = sticky ? 1ULL : 0ULL;
+        {
+            u64 d1 = 0ULL - B_ext[0];
+            u64 b1 = (B_ext[0] != 0ULL) ? 1ULL : 0ULL;
+            u64 d2 = d1 - borrow;
+            u64 b2 = (d1 < borrow) ? 1ULL : 0ULL;
+            D[0] = d2;
+            borrow = b1 + b2;
+        }
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            u64 av = hi.l[t], bv = B_ext[t + 1];
+            u64 d1 = av - bv;
+            u64 b1 = (av < bv) ? 1ULL : 0ULL;
+            u64 d2 = d1 - borrow;
+            u64 b2 = (d1 < borrow) ? 1ULL : 0ULL;
+            D[t + 1] = d2;
+            borrow = b1 + b2;
+        }
+        i32 top = N;
+        while (top >= 0 && D[top] == 0ULL) --top;
+        if (top < 0 && !sticky) return mp_zero<N>();
+        i32 lz = __clzll(D[top]);
+        i32 lsh = (N - top) * 64 + lz;
+        r.exp = hi.exp - lsh;
+        if (lsh == 0) {
+            #pragma unroll
+            for (int t = 0; t < N; ++t) r.l[t] = D[t + 1];
+            rbit = ((D[0] >> 63) & 1ULL) != 0ULL;
+            if ((D[0] & ((1ULL << 63) - 1ULL)) != 0ULL) sticky = true;
+        } else if (lsh < 64) {
+            #pragma unroll
+            for (int t = 0; t < N; ++t) r.l[t] = (D[t + 1] << lsh) | (D[t] >> (64 - lsh));
+            u64 rem = D[0] << lsh;
+            rbit = ((rem >> 63) & 1ULL) != 0ULL;
+            if ((rem & ((1ULL << 63) - 1ULL)) != 0ULL) sticky = true;
+        } else {
+            i32 lw = lsh >> 6;
+            i32 lb2 = lsh & 63;
+            auto get_d = [&](i32 idx) -> u64 { return (idx >= 0 && idx <= N) ? D[idx] : 0ULL; };
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                i32 src = t + 1 - lw;
+                r.l[t] = (lb2 == 0) ? get_d(src) : ((get_d(src) << lb2) | (get_d(src - 1) >> (64 - lb2)));
+            }
+            rbit = false; sticky = false;
+        }
+    }
+
+    if (rbit && (sticky || ((r.l[0] & 1ULL) != 0ULL))) {
+        u64 c = 1ULL;
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            u64 v = r.l[t] + c;
+            c = (v < r.l[t]) ? 1ULL : 0ULL;
+            r.l[t] = v;
+        }
+        if (c != 0ULL) {
+            #pragma unroll
+            for (int t = 0; t < N - 1; ++t) r.l[t] = 0ULL;
+            r.l[N - 1] = 1ULL << 63;
+            r.exp += 1;
+        }
+    }
+    return r;
+}
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_recip(const MpVal<N>& a) {
+    if (a.kind != 3 && a.kind != -3) return mp_zero<N>();
+    double mant = (double)a.l[N - 1] * 5.4210108624275221700372640043497e-20;
+    if (a.kind < 0) mant = -mant;
+    MpVal<N> x = mp_from_double_scaled<N>(1.0 / mant, -a.exp);
+    MpVal<N> two = mp_one<N>();
+    two.exp = 2;
+    constexpr int ITERS = (N <= 2) ? 2 : ((N <= 4) ? 3 : ((N <= 8) ? 4 : 5));
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        MpVal<N> t = mp_mul<N>(a, x);
+        MpVal<N> e = mp_add_sub<N>(two, t, 1);
+        x = mp_mul<N>(x, e);
+    }
+    return x;
+}
+
+template<int N>
+__device__ __forceinline__ MpVal<N> mp_rsqrt(const MpVal<N>& a) {
+    if (a.kind != 3) return mp_zero<N>();
+    double mant = (double)a.l[N - 1] * 5.4210108624275221700372640043497e-20;
+    i32 q = a.exp >> 1;
+    double m2 = (a.exp & 1) ? (2.0 * mant) : mant;
+    MpVal<N> x = mp_from_double_scaled<N>(1.0 / sqrt(m2), -q);
+    MpVal<N> c15 = mp_zero<N>();
+    c15.l[N - 1] = 3ULL << 62; c15.kind = 3; c15.exp = 1;
+    constexpr int ITERS = (N <= 2) ? 2 : ((N <= 4) ? 3 : ((N <= 8) ? 4 : 5));
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        MpVal<N> x2 = mp_mul<N>(x, x);
+        MpVal<N> ax2 = mp_mul<N>(a, x2);
+        if (ax2.kind == 3 || ax2.kind == -3) ax2.exp -= 1;
+        MpVal<N> diff = mp_add_sub<N>(c15, ax2, 1);
+        x = mp_mul<N>(x, diff);
+    }
+    return x;
+}
+
+// --- Templated Kernels ---
+
+template<int N>
+__device__ void soc_scale_rows_impl(
+    i32 n_blocks, i32 d,
+    const i32* __restrict__ row_off,
+    const i32* __restrict__ blk_dim,
+    const i32* __restrict__ mat_off,
+    const MpVal<N>* __restrict__ d_M,
+    const MpVal<N>* __restrict__ d_A,
+    MpVal<N>* __restrict__ d_B
+) {
+    i32 c = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 b = (i32)blockIdx.y;
+    if (b >= n_blocks || c >= d) return;
+    i32 r0 = row_off[b];
+    i32 dim = blk_dim[b];
+    i32 m0 = mat_off[b];
+    for (i32 r = 0; r < dim; ++r) {
+        MpVal<N> acc = mp_mul<N>(d_M[m0 + r * dim], d_A[(size_t)r0 * d + c]);
+        for (i32 p = 1; p < dim; ++p) {
+            MpVal<N> mv = d_M[m0 + r * dim + p];
+            MpVal<N> av = d_A[(size_t)(r0 + p) * d + c];
+            if ((mv.kind == 3 || mv.kind == -3) && (av.kind == 3 || av.kind == -3)) {
+                acc = mp_add_sub<N>(acc, mp_mul<N>(mv, av), 0);
+            }
+        }
+        d_B[(size_t)(r0 + r) * d + c] = acc;
+    }
+}
+
+template<int N, int ACC>
+__device__ void soc_gemv_n_impl(
+    i32 k, i32 d,
+    const MpVal<N>* __restrict__ d_A,
+    const MpVal<N>* __restrict__ d_x,
+    MpVal<N>* __restrict__ d_y
+) {
+    i32 lane = (i32)threadIdx.x;
+    i32 warp = (i32)threadIdx.y;
+    i32 r = (i32)blockIdx.x * 4 + warp;
+
+    MpVal<ACC> acc = mp_zero<ACC>();
+    if (r < k) {
+        const MpVal<N>* row_ptr = d_A + (size_t)r * (size_t)d;
+        for (i32 c = lane; c < d; c += 32) {
+            MpVal<N> av = row_ptr[c];
+            MpVal<N> xv = d_x[c];
+            if ((av.kind == 3 || av.kind == -3) && (xv.kind == 3 || xv.kind == -3)) {
+                acc = mp_add_sub<ACC>(acc, mp_mul_wide<N, ACC>(av, xv), 0);
+            }
+        }
+    }
+
+    __shared__ MpVal<ACC> s_red[4][32];
+    s_red[warp][lane] = acc;
+    __syncthreads();
+    for (i32 s = 16; s > 0; s >>= 1) {
+        if (lane < s && r < k) {
+            s_red[warp][lane] = mp_add_sub<ACC>(s_red[warp][lane], s_red[warp][lane + s], 0);
+        }
+        __syncthreads();
+    }
+    if (lane == 0 && r < k) {
+        d_y[r] = mp_round<ACC, N>(s_red[warp][0]);
+    }
+}
+
+template<int N, int ACC>
+__device__ void soc_gemv_t_part_impl(
+    i32 k, i32 d, i32 n_chunks,
+    const MpVal<N>* __restrict__ d_A,
+    const MpVal<N>* __restrict__ d_x,
+    MpVal<ACC>* __restrict__ d_part
+) {
+    i32 tx = (i32)threadIdx.x;
+    i32 ty = (i32)threadIdx.y;
+    i32 c = (i32)blockIdx.x * 32 + tx;
+    i32 ch = (i32)blockIdx.y;
+    i32 r_start = (i32)(((i64)k * ch) / n_chunks);
+    i32 r_end = (i32)(((i64)k * (ch + 1)) / n_chunks);
+
+    MpVal<ACC> acc = mp_zero<ACC>();
+    if (c < d) {
+        for (i32 r = r_start + ty; r < r_end; r += 8) {
+            MpVal<N> xv = d_x[r];
+            if (xv.kind == 3 || xv.kind == -3) {
+                MpVal<N> av = d_A[(size_t)r * (size_t)d + (size_t)c];
+                if (av.kind == 3 || av.kind == -3) {
+                    acc = mp_add_sub<ACC>(acc, mp_mul_wide<N, ACC>(av, xv), 0);
+                }
+            }
+        }
+    }
+    __shared__ MpVal<ACC> s_red[8][32];
+    s_red[ty][tx] = acc;
+    __syncthreads();
+    for (i32 s = 4; s > 0; s >>= 1) {
+        if (ty < s && c < d) {
+            s_red[ty][tx] = mp_add_sub<ACC>(s_red[ty][tx], s_red[ty + s][tx], 0);
+        }
+        __syncthreads();
+    }
+    if (ty == 0 && c < d) {
+        d_part[(size_t)ch * (size_t)d + (size_t)c] = s_red[0][tx];
+    }
+}
+
+template<int N, int ACC>
+__device__ void soc_gemv_t_reduce_impl(
+    i32 d, i32 n_chunks,
+    const MpVal<ACC>* __restrict__ d_part,
+    MpVal<N>* __restrict__ d_y
+) {
+    i32 c = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= d) return;
+    MpVal<ACC> acc = d_part[c];
+    for (i32 ch = 1; ch < n_chunks; ++ch) {
+        acc = mp_add_sub<ACC>(acc, d_part[(size_t)ch * (size_t)d + (size_t)c], 0);
+    }
+    d_y[c] = mp_round<ACC, N>(acc);
+}
+
+// Fast single-launch small MPFR GEMM: C = op(A) * op(B) (bypassing 17-op RNS14 on small recursion leaves!)
+// Grid = ((m + 15) / 16, (n + 15) / 16, 1), Block = (16, 16, 1).
+template<int N>
+__device__ void gemm_small_impl(
+    i32 m, i32 n, i32 k, i32 ta_t, i32 tb_t, i32 tri_mode,
+    const MpVal<N>* __restrict__ A, i32 lda,
+    const MpVal<N>* __restrict__ B, i32 ldb,
+    MpVal<N>* __restrict__ C, i32 ldc
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= m || j >= n) return;
+    if (tri_mode > 0 && i > j) return;
+    if (tri_mode < 0 && i < j) return;
+
+    MpVal<N> acc = mp_zero<N>();
+    for (i32 l = 0; l < k; ++l) {
+        MpVal<N> av = ta_t ? A[(size_t)i * lda + l] : A[(size_t)l * lda + i];
+        MpVal<N> bv = tb_t ? B[(size_t)l * ldb + j] : B[(size_t)j * ldb + l];
+        if ((av.kind == 3 || av.kind == -3) && (bv.kind == 3 || bv.kind == -3)) {
+            acc = mp_add_sub<N>(acc, mp_mul<N>(av, bv), 0);
+        }
+    }
+    C[(size_t)j * ldc + i] = acc;
+}
+
+// 256-thread parallel b x b (b <= 32) lower Cholesky tile!
+// Grid = (1, 1, 1), Block = (256, 1, 1).
+template<int N>
+__device__ void chol_tile_32_impl(
+    i32 b, i32 ld,
+    MpVal<N>* __restrict__ d_A,
+    i32* __restrict__ d_fail
+) {
+    if (*d_fail) return;
+    i32 tid = (i32)threadIdx.x;
+    __shared__ MpVal<N> s_inv;
+    __shared__ MpVal<N> s_col[32];
+    __shared__ i32 s_bad;
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+
+    for (i32 j = 0; j < b; ++j) {
+        if (tid == 0) {
+            MpVal<N> dj = d_A[(size_t)j * ld + j];
+            if (dj.kind != 3) {
+                s_bad = 1;
+                *d_fail = 1;
+            } else {
+                MpVal<N> inv_l = mp_rsqrt<N>(dj);
+                d_A[(size_t)j * ld + j] = mp_mul<N>(dj, inv_l);
+                s_inv = inv_l;
+            }
+        }
+        __syncthreads();
+        if (s_bad) return;
+
+        if (tid > j && tid < b) {
+            MpVal<N> lij = mp_mul<N>(d_A[(size_t)j * ld + tid], s_inv);
+            d_A[(size_t)j * ld + tid] = lij;
+            s_col[tid] = lij;
+        }
+        __syncthreads();
+
+        i32 rem = b - (j + 1);
+        for (i32 idx = tid; idx < rem * rem; idx += (i32)blockDim.x) {
+            i32 r = (j + 1) + (idx % rem);
+            i32 k = (j + 1) + (idx / rem);
+            if (r >= k) {
+                MpVal<N> cur = d_A[(size_t)k * ld + r];
+                d_A[(size_t)k * ld + r] = mp_add_sub<N>(cur, mp_mul<N>(s_col[r], s_col[k]), 1);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int N>
+__device__ void trinv_tile_32_impl(
+    i32 b, i32 ldL,
+    const MpVal<N>* __restrict__ d_L,
+    i32 ldX,
+    MpVal<N>* __restrict__ d_X
+) {
+    i32 tid = (i32)threadIdx.x;
+    __shared__ MpVal<N> s_inv[32];
+    if (tid < b) {
+        MpVal<N> inv_v = mp_recip<N>(d_L[(size_t)tid * ldL + tid]);
+        s_inv[tid] = inv_v;
+        d_X[(size_t)tid * ldX + tid] = inv_v;
+        for (i32 i = 0; i < tid; ++i) d_X[(size_t)tid * ldX + i] = mp_zero<N>();
+    }
+    __syncthreads();
+
+    if (tid < b) {
+        i32 col = tid;
+        for (i32 i = col + 1; i < b; ++i) {
+            MpVal<N> sum = mp_zero<N>();
+            for (i32 k = col; k < i; ++k) {
+                sum = mp_add_sub<N>(sum, mp_mul<N>(d_L[(size_t)k * ldL + i], d_X[(size_t)col * ldX + k]), 0);
+            }
+            MpVal<N> out_v = mp_mul<N>(sum, s_inv[i]);
+            if (out_v.kind == 3 || out_v.kind == -3) out_v.kind = -out_v.kind;
+            d_X[(size_t)col * ldX + i] = out_v;
+        }
+    }
+}
+
+template<int N>
+__device__ void trsv_right_tile_impl(
+    i32 m, i32 b, i32 ldL,
+    const MpVal<N>* __restrict__ d_L,
+    i32 ldB,
+    MpVal<N>* __restrict__ d_B,
+    i32 unit_diag
+) {
+    i32 tid = (i32)threadIdx.x;
+    i32 r = (i32)(blockIdx.x * blockDim.x + tid);
+    __shared__ MpVal<N> s_inv[32];
+    if (!unit_diag && tid < b) {
+        s_inv[tid] = mp_recip<N>(d_L[(size_t)tid * ldL + tid]);
+    }
+    __syncthreads();
+    if (r >= m) return;
+    for (i32 j = 0; j < b; ++j) {
+        MpVal<N> acc = d_B[(size_t)j * ldB + r];
+        for (i32 k = 0; k < j; ++k) {
+            acc = mp_add_sub<N>(acc, mp_mul<N>(d_B[(size_t)k * ldB + r], d_L[(size_t)k * ldL + j]), 1);
+        }
+        d_B[(size_t)j * ldB + r] = unit_diag ? acc : mp_mul<N>(acc, s_inv[j]);
+    }
+}
+
+template<int N>
+__device__ void trsv_left_tile_impl(
+    i32 b, i32 nrhs, i32 ldL,
+    const MpVal<N>* __restrict__ d_L,
+    i32 ldB,
+    MpVal<N>* __restrict__ d_B,
+    i32 trans_l, i32 unit_diag
+) {
+    i32 tid = (i32)threadIdx.x;
+    i32 c = (i32)(blockIdx.x * blockDim.x + tid);
+    __shared__ MpVal<N> s_inv[32];
+    if (!unit_diag && tid < b) {
+        s_inv[tid] = mp_recip<N>(d_L[(size_t)tid * ldL + tid]);
+    }
+    __syncthreads();
+    if (c >= nrhs) return;
+    if (!trans_l) {
+        for (i32 i = 0; i < b; ++i) {
+            MpVal<N> acc = d_B[(size_t)c * ldB + i];
+            for (i32 k = 0; k < i; ++k) {
+                acc = mp_add_sub<N>(acc, mp_mul<N>(d_L[(size_t)k * ldL + i], d_B[(size_t)c * ldB + k]), 1);
+            }
+            d_B[(size_t)c * ldB + i] = unit_diag ? acc : mp_mul<N>(acc, s_inv[i]);
+        }
+    } else {
+        for (i32 i = b - 1; i >= 0; --i) {
+            MpVal<N> acc = d_B[(size_t)c * ldB + i];
+            for (i32 k = i + 1; k < b; ++k) {
+                acc = mp_add_sub<N>(acc, mp_mul<N>(d_L[(size_t)i * ldL + k], d_B[(size_t)c * ldB + k]), 1);
+            }
+            d_B[(size_t)c * ldB + i] = unit_diag ? acc : mp_mul<N>(acc, s_inv[i]);
+        }
+    }
+}
+
+#define SDPX_INST_MPFR_KERNELS(N, ACC) \
+extern "C" __global__ void mpfr_soc_scale_rows_n##N( \
+    i32 nb, i32 d, const i32* ro, const i32* bd, const i32* mo, \
+    const u8* M, const u8* A, u8* B) { \
+    soc_scale_rows_impl<N>(nb, d, ro, bd, mo, (const MpVal<N>*)M, (const MpVal<N>*)A, (MpVal<N>*)B); \
+} \
+extern "C" __global__ void mpfr_soc_gemv_n_##N( \
+    i32 k, i32 d, const u8* A, const u8* x, u8* y) { \
+    soc_gemv_n_impl<N, ACC>(k, d, (const MpVal<N>*)A, (const MpVal<N>*)x, (MpVal<N>*)y); \
+} \
+extern "C" __global__ void mpfr_soc_gemv_t_part_##N( \
+    i32 k, i32 d, i32 nc, const u8* A, const u8* x, u8* part) { \
+    soc_gemv_t_part_impl<N, ACC>(k, d, nc, (const MpVal<N>*)A, (const MpVal<N>*)x, (MpVal<ACC>*)part); \
+} \
+extern "C" __global__ void mpfr_soc_gemv_t_reduce_##N( \
+    i32 d, i32 nc, const u8* part, u8* y) { \
+    soc_gemv_t_reduce_impl<N, ACC>(d, nc, (const MpVal<ACC>*)part, (MpVal<N>*)y); \
+} \
+extern "C" __global__ void mpfr_gemm_small_##N( \
+    i32 m, i32 n, i32 k, i32 ta_t, i32 tb_t, i32 tri, \
+    const u8* A, i32 lda, const u8* B, i32 ldb, u8* C, i32 ldc) { \
+    gemm_small_impl<N>(m, n, k, ta_t, tb_t, tri, (const MpVal<N>*)A, lda, (const MpVal<N>*)B, ldb, (MpVal<N>*)C, ldc); \
+} \
+extern "C" __global__ void mpfr_chol_tile_32_##N(i32 b, i32 ld, u8* A, i32* fail) { \
+    chol_tile_32_impl<N>(b, ld, (MpVal<N>*)A, fail); \
+} \
+extern "C" __global__ void mpfr_trinv_tile_32_##N(i32 b, i32 ldL, const u8* L, i32 ldX, u8* X) { \
+    trinv_tile_32_impl<N>(b, ldL, (const MpVal<N>*)L, ldX, (MpVal<N>*)X); \
+} \
+extern "C" __global__ void mpfr_trsv_right_tile_##N(i32 m, i32 b, i32 ldL, const u8* L, i32 ldB, u8* B, i32 ud) { \
+    trsv_right_tile_impl<N>(m, b, ldL, (const MpVal<N>*)L, ldB, (MpVal<N>*)B, ud); \
+} \
+extern "C" __global__ void mpfr_trsv_left_tile_##N(i32 b, i32 nrhs, i32 ldL, const u8* L, i32 ldB, u8* B, i32 tl, i32 ud) { \
+    trsv_left_tile_impl<N>(b, nrhs, ldL, (const MpVal<N>*)L, ldB, (MpVal<N>*)B, tl, ud); \
+}
+
+SDPX_INST_MPFR_KERNELS(2, 4)
+SDPX_INST_MPFR_KERNELS(4, 8)
+SDPX_INST_MPFR_KERNELS(8, 16)
+SDPX_INST_MPFR_KERNELS(16, 16)
+
+// J5a. Convert Cholesky factor L_chol -> unit-lower L_unit + dinv[j] = 1/L_chol[j,j]^2 (diagonal step).
+extern "C" __global__ void mpfr_chol_to_ldl_diag(
+    i32 n_limbs,
+    i32 n,
+    i32 ld,
+    u8* __restrict__ d_L,
+    u8* __restrict__ d_inv_l,
+    u8* __restrict__ d_dinv
+) {
+    i32 j = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (j >= n) return;
+    size_t eb = (size_t)n_limbs * 8 + 8;
+    u8* ljj = d_L + ((size_t)j * ld + j) * eb;
+    u8* inv_p = d_inv_l + (size_t)j * eb;
+    u8* dinv_p = d_dinv + (size_t)j * eb;
+    if (n_limbs == 2) {
+        MpVal<2> iv = mp_recip<2>(*(const MpVal<2>*)ljj);
+        *(MpVal<2>*)inv_p = iv;
+        *(MpVal<2>*)dinv_p = mp_mul<2>(iv, iv);
+        *(MpVal<2>*)ljj = mp_one<2>();
+    } else if (n_limbs == 4) {
+        MpVal<4> iv = mp_recip<4>(*(const MpVal<4>*)ljj);
+        *(MpVal<4>*)inv_p = iv;
+        *(MpVal<4>*)dinv_p = mp_mul<4>(iv, iv);
+        *(MpVal<4>*)ljj = mp_one<4>();
+    } else if (n_limbs == 8) {
+        MpVal<8> iv = mp_recip<8>(*(const MpVal<8>*)ljj);
+        *(MpVal<8>*)inv_p = iv;
+        *(MpVal<8>*)dinv_p = mp_mul<8>(iv, iv);
+        *(MpVal<8>*)ljj = mp_one<8>();
+    } else {
+        MpVal<16> iv = mp_recip<16>(*(const MpVal<16>*)ljj);
+        *(MpVal<16>*)inv_p = iv;
+        *(MpVal<16>*)dinv_p = mp_mul<16>(iv, iv);
+        *(MpVal<16>*)ljj = mp_one<16>();
+    }
+}
+
+// J5b. Scale strict lower triangle of L_chol by d_inv_l[j] -> unit-lower L_unit.
+extern "C" __global__ void mpfr_chol_to_ldl_scale(
+    i32 n_limbs,
+    i32 n,
+    i32 ld,
+    u8* __restrict__ d_L,
+    const u8* __restrict__ d_inv_l
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= n || j >= n || i <= j) return;
+    size_t eb = (size_t)n_limbs * 8 + 8;
+    u8* lij = d_L + ((size_t)j * ld + i) * eb;
+    const u8* inv_p = d_inv_l + (size_t)j * eb;
+    if (n_limbs == 2) *(MpVal<2>*)lij = mp_mul<2>(*(const MpVal<2>*)lij, *(const MpVal<2>*)inv_p);
+    else if (n_limbs == 4) *(MpVal<4>*)lij = mp_mul<4>(*(const MpVal<4>*)lij, *(const MpVal<4>*)inv_p);
+    else if (n_limbs == 8) *(MpVal<8>*)lij = mp_mul<8>(*(const MpVal<8>*)lij, *(const MpVal<8>*)inv_p);
+    else *(MpVal<16>*)lij = mp_mul<16>(*(const MpVal<16>*)lij, *(const MpVal<16>*)inv_p);
+}
+
+// J6. Zero strict upper triangle (mode == 0) or mirror upper -> lower (mode == 1) in MpFloat<n_limbs>.
+extern "C" __global__ void mpfr_tri_fixup(
+    i32 n_limbs,
+    i32 n,
+    i32 ld,
+    i32 mode,
+    u8* __restrict__ d_A
+) {
+    i32 i = (i32)(blockIdx.x * blockDim.x + threadIdx.x);
+    i32 j = (i32)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i >= n || j >= n || i >= j) return;
+    size_t eb = (size_t)n_limbs * 8 + 8;
+    if (mode == 0) {
+        mpfr_set_zero<16>(n_limbs, d_A + ((size_t)j * ld + i) * eb);
+    } else {
+        const u64* src = (const u64*)(d_A + ((size_t)j * ld + i) * eb);
+        u64* dst = (u64*)(d_A + ((size_t)i * ld + j) * eb);
+        for (i32 t = 0; t <= n_limbs; ++t) dst[t] = src[t];
     }
 }
 )CUDA";

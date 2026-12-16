@@ -1678,6 +1678,32 @@ impl<T: FloatT> EliminatedRows<T> {
                 .zip(&soc.block_row_offsets)
                 .all(|(&g, &off)| g == off);
             if contiguous {
+                #[cfg(feature = "cuda")]
+                if alpha != zero {
+                    if let Some(gp) = soc.gpu_panel.as_ref() {
+                        let ok = crate::algebra::scratch::with_scratch(|tmp: &mut Vec<T>| {
+                            tmp.resize(soc.k, zero);
+                            // SAFETY: GpuSocPanel was created with verified T == MpFloat<n_limbs>.
+                            if unsafe { gp.gemv_raw(false, x, &mut tmp[..soc.k]) } {
+                                for (yr, &v) in y.iter_mut().zip(&tmp[..soc.k]) {
+                                    if beta == zero {
+                                        let s = if alpha == one { v } else { alpha * v };
+                                        *yr = if s.is_zero() { zero } else { s };
+                                    } else {
+                                        scale_zero_row(yr);
+                                        *yr = crate::algebra::fast_fma(alpha, v, *yr);
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
                 let a_rows = &soc.a_rows;
                 let work = |(yr, row): (&mut T, &[T])| eval_row(yr, row);
                 match pool.filter(|p| p.current_num_threads() > 1) {
@@ -1705,6 +1731,70 @@ impl<T: FloatT> EliminatedRows<T> {
                 .enumerate()
                 .all(|(i, &g)| g == 3 * i);
             if contiguous {
+                #[cfg(feature = "cuda")]
+                if alpha != zero {
+                    if let Some(gp) = soc.gpu_panel.as_ref() {
+                        let ok = crate::algebra::scratch::with_scratch(|tmp: &mut Vec<T>| {
+                            tmp.resize(soc.k, zero);
+                            // SAFETY: GpuSocPanel was created with verified T == MpFloat<n_limbs>.
+                            if unsafe { gp.gemv_raw(false, x, &mut tmp[..soc.k]) } {
+                                for ((yb, tv), blk) in y
+                                    .chunks_exact_mut(3)
+                                    .zip(tmp[..soc.k].chunks_exact(2))
+                                    .zip(&soc.blocks)
+                                {
+                                    let (v1, v2) = (tv[0], tv[1]);
+                                    scale_zero_row(&mut yb[0]);
+                                    scale_zero_row(&mut yb[1]);
+                                    scale_zero_row(&mut yb[2]);
+                                    let av1 = if alpha == one {
+                                        v1
+                                    } else if alpha == -one {
+                                        -v1
+                                    } else {
+                                        alpha * v1
+                                    };
+                                    let av2 = if alpha == one {
+                                        v2
+                                    } else if alpha == -one {
+                                        -v2
+                                    } else {
+                                        alpha * v2
+                                    };
+                                    if blk.rho == one {
+                                        yb[0] = if beta == zero {
+                                            if av1.is_zero() { zero } else { av1 }
+                                        } else {
+                                            yb[0] + av1
+                                        };
+                                    } else if blk.rho == -one {
+                                        yb[0] = if beta == zero {
+                                            if av1.is_zero() { zero } else { -av1 }
+                                        } else {
+                                            yb[0] - av1
+                                        };
+                                    }
+                                    yb[1] = if beta == zero {
+                                        if av1.is_zero() { zero } else { av1 }
+                                    } else {
+                                        yb[1] + av1
+                                    };
+                                    yb[2] = if beta == zero {
+                                        if av2.is_zero() { zero } else { av2 }
+                                    } else {
+                                        yb[2] + av2
+                                    };
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
                 let a_rows = &soc.a_rows;
                 let blocks = &soc.blocks;
                 let work = |((yb, ab), blk): ((&mut [T], &[T]), &SocPanelBlock<T>)| {
@@ -1798,6 +1888,102 @@ impl<T: FloatT> EliminatedRows<T> {
         beta: T,
         pool: Option<&rayon::ThreadPool>,
     ) -> bool {
+        #[cfg(feature = "cuda")]
+        if T::IS_MPFR {
+            if let Some(soc) = self.soc_panel.as_ref() {
+                if let Some(gp) = soc.gpu_panel.as_ref() {
+                    let d = self.dense.len();
+                    let zero = T::zero();
+                    let one = T::one();
+                    let ok_panel = soc.filled
+                        && !soc.sharded
+                        && soc.k > 0
+                        && d == y.len()
+                        && soc.non_panel_rows.is_empty()
+                        && self.dense.iter().enumerate().all(|(i, &c)| i == c)
+                        && !soc.blocks.iter().any(|b| {
+                            b.kind == PanelBlockKind::Soc3Rank2
+                                && b.rho != zero
+                                && b.rho != one
+                                && b.rho != -one
+                        });
+                    if ok_panel && alpha != zero {
+                        let has_rank2 = soc
+                            .blocks
+                            .iter()
+                            .any(|b| b.kind == PanelBlockKind::Soc3Rank2);
+                        let ok = crate::algebra::scratch::with_scratch(
+                            |(x_comp, tmp): &mut (Vec<T>, Vec<T>)| {
+                                tmp.resize(d, zero);
+                                let mut ran = false;
+                                if !has_rank2
+                                    && soc.k == x.len()
+                                    && soc
+                                        .block_global_starts
+                                        .iter()
+                                        .zip(&soc.block_row_offsets)
+                                        .all(|(&g, &off)| g == off)
+                                {
+                                    // SAFETY: GpuSocPanel was created with verified T == MpFloat<n_limbs>.
+                                    ran = unsafe { gp.gemv_raw(true, x, &mut tmp[..d]) };
+                                } else if has_rank2
+                                    && soc.uniform_dim == Some(2)
+                                    && soc.blocks.len() * 3 == x.len()
+                                    && soc
+                                        .block_global_starts
+                                        .iter()
+                                        .enumerate()
+                                        .all(|(i, &g)| g == 3 * i)
+                                {
+                                    x_comp.resize(soc.k, zero);
+                                    for ((xc, xb), blk) in x_comp[..soc.k]
+                                        .chunks_exact_mut(2)
+                                        .zip(x.chunks_exact(3))
+                                        .zip(&soc.blocks)
+                                    {
+                                        xc[0] = if blk.rho == zero {
+                                            xb[1]
+                                        } else if blk.rho == one {
+                                            xb[0] + xb[1]
+                                        } else {
+                                            xb[1] - xb[0]
+                                        };
+                                        xc[1] = xb[2];
+                                    }
+                                    // SAFETY: GpuSocPanel was created with verified T == MpFloat<n_limbs>.
+                                    ran = unsafe { gp.gemv_raw(true, &x_comp[..soc.k], &mut tmp[..d]) };
+                                }
+                                if ran {
+                                    for (yj, &v) in y.iter_mut().zip(&tmp[..d]) {
+                                        if beta == zero {
+                                            let s = if alpha == one {
+                                                v
+                                            } else if alpha == -one {
+                                                -v
+                                            } else {
+                                                alpha * v
+                                            };
+                                            *yj = if s.is_zero() { zero } else { s };
+                                        } else {
+                                            if beta == -one {
+                                                *yj = -*yj;
+                                            } else if beta != one {
+                                                *yj *= beta;
+                                            }
+                                            *yj = crate::algebra::fast_fma(alpha, v, *yj);
+                                        }
+                                    }
+                                }
+                                ran
+                            },
+                        );
+                        if ok {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         parallel_csc_transpose_gemv(a, y, x, alpha, beta, pool)
     }
 }

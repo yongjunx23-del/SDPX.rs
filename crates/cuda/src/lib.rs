@@ -347,6 +347,54 @@ extern "C" {
         m_blocks_host: *const c_void,
         gram_upper_col_major: *mut c_void,
     ) -> i32;
+    fn sdpx_cuda_soc_panel_gemv(
+        ctx: *mut SdpxCudaCtx,
+        sp: *mut SdpxCudaSocPanel,
+        trans: i32,
+        x_host: *const c_void,
+        y_host: *mut c_void,
+    ) -> i32;
+
+    fn sdpx_cuda_mpfr_cholesky(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        n: i32,
+        a_inout: *mut c_void,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_lower_inv(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        n: i32,
+        l_host: *const c_void,
+        li_out: *mut c_void,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_spd_inverse(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        n: i32,
+        l_host: *const c_void,
+        inv_out: *mut c_void,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_leaf_ldl_spd(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        n: i32,
+        ld: i32,
+        l_inout: *mut c_void,
+        dinv_out: *mut c_void,
+    ) -> i32;
+    fn sdpx_cuda_mpfr_trsm_lower(
+        ctx: *mut SdpxCudaCtx,
+        n_limbs: i32,
+        n: i32,
+        nrhs: i32,
+        l_host: *const c_void,
+        ld_l: i32,
+        b_inout: *mut c_void,
+        ld_b: i32,
+        trans_l: i32,
+        unit_diag: i32,
+    ) -> i32;
 
     fn sdpx_cuda_mpfr_mat_create(
         ctx: *mut SdpxCudaCtx,
@@ -521,10 +569,10 @@ impl Drop for GpuResidueCache {
 /// scaling down with precision since higher limbs do quadratically more arithmetic per element.
 pub const fn min_mpfr_work(n_limbs: usize) -> usize {
     match n_limbs {
-        0..=2 => 1 << 22,
-        3..=4 => 1 << 21,
-        5..=8 => 1 << 19,
-        9..=16 => 1 << 17,
+        0..=2 => 1 << 21,
+        3..=4 => 1 << 20,
+        5..=8 => 1 << 18,
+        9..=16 => 1 << 16,
         _ => 1 << 15,
     }
 }
@@ -1049,7 +1097,7 @@ impl GpuDenseBlock {
         };
         let y_ptr = if self.m > 0 { y_nm.as_ptr() } else { std::ptr::null() };
         let s_ptr = if self.m > 0 { s_upper.as_ptr() } else { std::ptr::null() };
-        unsafe {
+        let ok = unsafe {
             sdpx_cuda_db_factor_preloaded(
                 guard.0,
                 self.ptr,
@@ -1060,7 +1108,12 @@ impl GpuDenseBlock {
                 eps,
                 delta,
             ) != 0
+        };
+        if !ok && verbose() {
+            let err = unsafe { CStr::from_ptr(sdpx_cuda_last_error(guard.0)) }.to_string_lossy();
+            eprintln!("[sdpx-cuda] db.factor_preloaded failed (n={}, m={}): {err}", self.n, self.m);
         }
+        ok
     }
 
     pub fn download_h_upper(&self, h_upper_col_major: &mut [f64]) -> bool {
@@ -1435,6 +1488,28 @@ impl GpuSocPanel {
             self.ptr,
             m_blocks.as_ptr().cast(),
             gram_upper_col_major.as_mut_ptr().cast(),
+        ) != 0
+    }
+
+    /// Resident GPU exact-accumulated MPFR GEMV directly on `sp->d_A`:
+    /// `trans == false`: `y[0..k] = A * x[0..d]`; `trans == true`: `y[0..d] = A^T * x[0..k]`.
+    ///
+    /// # Safety
+    /// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<self.n_limbs>`.
+    pub unsafe fn gemv_raw<T>(&self, trans: bool, x: &[T], y: &mut [T]) -> bool {
+        debug_assert_eq!(std::mem::size_of::<T>(), self.n_limbs * 8 + 8);
+        let Some(lock) = global_ctx() else {
+            return false;
+        };
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        sdpx_cuda_soc_panel_gemv(
+            guard.0,
+            self.ptr,
+            i32::from(trans),
+            x.as_ptr().cast(),
+            y.as_mut_ptr().cast(),
         ) != 0
     }
 
@@ -1834,4 +1909,149 @@ impl Drop for GpuMpfrMat {
             self.ptr = std::ptr::null_mut();
         }
     }
+}
+
+/// 100% VRAM-resident recursive GPU MPFR Cholesky `A = L * L^T` (strict upper zeroed).
+/// Returns `Some(true)` on SPD success, `Some(false)` if a non-SPD pivot was detected,
+/// or `None` if GPU is unavailable/errored (caller falls back to CPU).
+///
+/// # Safety
+/// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<n_limbs>`.
+pub unsafe fn mpfr_cholesky_raw<T>(n_limbs: usize, n: usize, a_inout: &mut [T]) -> Option<bool> {
+    if n_limbs == 0 || n_limbs > 16 || n == 0 || a_inout.len() < n * n {
+        return None;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), n_limbs * 8 + 8);
+    let lock = global_ctx()?;
+    let guard = lock.lock().ok()?;
+    let rc = sdpx_cuda_mpfr_cholesky(guard.0, n_limbs as i32, n as i32, a_inout.as_mut_ptr().cast());
+    match rc {
+        1 => Some(true),
+        -1 => Some(false),
+        _ => None,
+    }
+}
+
+/// 100% VRAM-resident recursive GPU MPFR lower-triangular inverse `li = L^{-1}`.
+///
+/// # Safety
+/// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<n_limbs>`.
+pub unsafe fn mpfr_lower_inv_raw<T>(n_limbs: usize, n: usize, l_host: &[T], li_out: &mut [T]) -> bool {
+    if n_limbs == 0 || n_limbs > 16 || n == 0 || l_host.len() < n * n || li_out.len() < n * n {
+        return false;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), n_limbs * 8 + 8);
+    let Some(lock) = global_ctx() else {
+        return false;
+    };
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    sdpx_cuda_mpfr_lower_inv(
+        guard.0,
+        n_limbs as i32,
+        n as i32,
+        l_host.as_ptr().cast(),
+        li_out.as_mut_ptr().cast(),
+    ) != 0
+}
+
+/// Fused 100% VRAM-resident GPU MPFR SPD inverse `inv_out = L^{-T} * L^{-1}` (symmetric mirrored).
+///
+/// # Safety
+/// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<n_limbs>`.
+pub unsafe fn mpfr_spd_inverse_raw<T>(
+    n_limbs: usize,
+    n: usize,
+    l_host: &[T],
+    inv_out: &mut [T],
+) -> bool {
+    if n_limbs == 0 || n_limbs > 16 || n == 0 || l_host.len() < n * n || inv_out.len() < n * n {
+        return false;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), n_limbs * 8 + 8);
+    let Some(lock) = global_ctx() else {
+        return false;
+    };
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    sdpx_cuda_mpfr_spd_inverse(
+        guard.0,
+        n_limbs as i32,
+        n as i32,
+        l_host.as_ptr().cast(),
+        inv_out.as_mut_ptr().cast(),
+    ) != 0
+}
+
+/// 100% VRAM-resident SPD Arrow DenseLeaf LDL^T (`A = L_u D L_u^T`, strict upper untouched).
+///
+/// # Safety
+/// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<n_limbs>`.
+pub unsafe fn mpfr_leaf_ldl_spd_raw<T>(
+    n_limbs: usize,
+    n: usize,
+    ld: usize,
+    l_inout: &mut [T],
+    dinv_out: &mut [T],
+) -> bool {
+    if n_limbs == 0 || n_limbs > 16 || n == 0 || ld < n || dinv_out.len() < n {
+        return false;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), n_limbs * 8 + 8);
+    let Some(lock) = global_ctx() else {
+        return false;
+    };
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    sdpx_cuda_mpfr_leaf_ldl_spd(
+        guard.0,
+        n_limbs as i32,
+        n as i32,
+        ld as i32,
+        l_inout.as_mut_ptr().cast(),
+        dinv_out.as_mut_ptr().cast(),
+    ) != 0
+}
+
+/// 100% VRAM-resident recursive GPU MPFR left lower-triangular solve `op(L) * X = B`.
+///
+/// # Safety
+/// Caller guarantees `T` has the exact `#[repr(C)]` layout of `MpFloat<n_limbs>`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mpfr_trsm_lower_raw<T>(
+    n_limbs: usize,
+    n: usize,
+    nrhs: usize,
+    l_host: &[T],
+    ld_l: usize,
+    b_inout: &mut [T],
+    ld_b: usize,
+    trans_l: bool,
+    unit_diag: bool,
+) -> bool {
+    if n_limbs == 0 || n_limbs > 16 || n == 0 || nrhs == 0 || ld_l < n || ld_b < n {
+        return false;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), n_limbs * 8 + 8);
+    let Some(lock) = global_ctx() else {
+        return false;
+    };
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    sdpx_cuda_mpfr_trsm_lower(
+        guard.0,
+        n_limbs as i32,
+        n as i32,
+        nrhs as i32,
+        l_host.as_ptr().cast(),
+        ld_l as i32,
+        b_inout.as_mut_ptr().cast(),
+        ld_b as i32,
+        i32::from(trans_l),
+        i32::from(unit_diag),
+    ) != 0
 }

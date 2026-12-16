@@ -442,141 +442,44 @@ pub(super) fn lower_inverse<T: FloatT>(n: usize, l: &[T], li: &mut [T]) {
     lower_inverse_dots(n, l, n, li, n);
 }
 
-/// Optimization F (Part 1): Device-resident blocked MPFR Cholesky (`S_0 = L_0 L_0^T`) in VRAM.
+/// SDPviBe-inspired 100% VRAM-resident recursive MPFR Cholesky (`S_0 = L_0 L_0^T`).
 #[cfg(feature = "cuda")]
 fn try_cholesky_blocked_gpu<T: FloatT>(n: usize, a: &mut [T]) -> Option<bool> {
-    if !T::IS_MPFR || n < 1024 {
+    if !T::IS_MPFR || n < 192 {
         return None;
     }
     let n_limbs = T::precision_bits() / 64;
-    if n_limbs < 4
+    if n_limbs < 2
         || n_limbs > 16
         || std::mem::size_of::<T>() != n_limbs * 8 + 8
-        || n.saturating_mul(n).saturating_mul(n) < sdpx_cuda::min_mpfr_work(n_limbs) * 4
         || !sdpx_cuda::available()
     {
         return None;
     }
     // SAFETY: verified T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
-    let mut gm = unsafe { sdpx_cuda::GpuMpfrMat::new_raw(n_limbs, n, n) }?;
-    if !unsafe { gm.upload_rect_raw(0, 0, n, n, a, n) } {
-        return None;
+    let ok = unsafe { sdpx_cuda::mpfr_cholesky_raw(n_limbs, n, a) }?;
+    if !ok {
+        return Some(false);
     }
-    let panel_b = 256usize;
-    let mut p = 0usize;
-    while p < n {
-        let b = panel_b.min(n - p);
-        let pe = p + b;
-        let rem = n - pe;
-
-        if p > 0 && !unsafe { gm.download_rect_raw(p, p, n - p, b, &mut a[p * n + p..], n) } {
-            return None;
-        }
-        if !cholesky_rec(b, &mut a[p * n + p..], n) {
-            return Some(false);
-        }
-        if rem > 0 {
-            let l11: Vec<T> = (0..b * b).map(|e| a[p + (e % b) + (p + e / b) * n]).collect();
-            solve_lower_t(rem, b, &l11, b, &mut a[p * n + pe..], n);
-            let gpu_ok = if rem >= 64 {
-                unsafe {
-                    gm.schur_sub_lower_raw(pe, rem, b, &a[p * n + pe..], n, &a[p * n + pe..], n)
-                }
-            } else {
-                false
-            };
-            if !gpu_ok {
-                if !unsafe { gm.download_rect_raw(pe, pe, rem, rem, &mut a[pe * n + pe..], n) } {
-                    return None;
-                }
-                let (left, right) = a.split_at_mut(pe * n);
-                let l21 = &left[p * n + pe..];
-                let mut s = vec![T::zero(); rem * rem];
-                product((b'N', b'T'), (rem, rem, b), (l21, n), (l21, n), &mut s);
-                for j in 0..rem {
-                    for i in j..rem {
-                        right[pe + i + j * n] -= s[i + j * rem];
-                    }
-                }
-                return Some(cholesky_rec(rem, &mut right[pe..], n));
-            }
-        }
-        p = pe;
-    }
-    Some(true)
+    Some((0..n).all(|i| a[i + i * n].is_finite() && a[i + i * n] > T::zero()))
 }
 
-/// Optimization F (Part 2): Bottom-up device-resident blocked MPFR lower triangular inverse (`L_0^{-1}`).
+/// SDPviBe-inspired 100% VRAM-resident recursive MPFR lower triangular inverse (`L_0^{-1}`).
 #[cfg(feature = "cuda")]
 fn try_lower_inverse_gpu<T: FloatT>(n: usize, l: &[T], li: &mut [T]) -> bool {
-    if !T::IS_MPFR || n < 512 {
+    if !T::IS_MPFR || n < 192 {
         return false;
     }
     let n_limbs = T::precision_bits() / 64;
-    if n_limbs < 4
+    if n_limbs < 2
         || n_limbs > 16
-        || (n < 768 && n_limbs < 8)
         || std::mem::size_of::<T>() != n_limbs * 8 + 8
-        || n.saturating_mul(n).saturating_mul(n) < sdpx_cuda::min_mpfr_work(n_limbs) * 4
         || !sdpx_cuda::available()
     {
         return false;
     }
     // SAFETY: verified T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
-    let Some(mut mat_l) = (unsafe { sdpx_cuda::GpuMpfrMat::new_raw(n_limbs, n, n) }) else {
-        return false;
-    };
-    let Some(mut mat_x) = (unsafe { sdpx_cuda::GpuMpfrMat::new_raw(n_limbs, n, n) }) else {
-        return false;
-    };
-    if !unsafe { mat_l.upload_rect_raw(0, 0, n, n, l, n) } {
-        return false;
-    }
-
-    // 1. Invert each B = 128 diagonal block on CPU and upload into mat_x.
-    let b0 = 128usize;
-    let n_blks = n.div_ceil(b0);
-    let li_out = Out(li.as_mut_ptr());
-    items::<T>(n_blks, n_blks * b0 * b0 * b0 / 6, |bi| {
-        let li_out = &li_out;
-        let k0 = bi * b0;
-        let bk = b0.min(n - k0);
-        // SAFETY: diagonal blocks [k0..k0+bk, k0..k0+bk] are strictly disjoint.
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(li_out.0.add(k0 * n + k0), (bk - 1) * n + bk)
-        };
-        lower_inverse_rec(bk, &l[k0 * n + k0..], n, dst, n);
-    });
-    for bi in 0..n_blks {
-        let k0 = bi * b0;
-        let bk = b0.min(n - k0);
-        if !unsafe { mat_x.upload_rect_raw(k0, k0, bk, bk, &li[k0 * n + k0..], n) } {
-            return false;
-        }
-    }
-
-    // 2. Bottom-up power-of-2 doubling: X21 = -X22 * (L21 * X11) entirely in VRAM!
-    let mut step = b0;
-    while step < n {
-        let mut k0 = 0usize;
-        while k0 + step < n {
-            let n1 = step;
-            let n2 = step.min(n - (k0 + step));
-            if !sdpx_cuda::GpuMpfrMat::lower_inv_step(&mat_l, &mut mat_x, k0, n1, n2) {
-                li.fill(T::zero());
-                return false;
-            }
-            k0 += 2 * step;
-        }
-        step *= 2;
-    }
-
-    // 3. Single D2H download of completed L^{-1}.
-    if !unsafe { mat_x.download_rect_raw(0, 0, n, n, li, n) } {
-        li.fill(T::zero());
-        return false;
-    }
-    true
+    unsafe { sdpx_cuda::mpfr_lower_inv_raw(n_limbs, n, l, li) }
 }
 
 fn lower_inverse_dots<T: FloatT>(n: usize, l: &[T], ldl: usize, li: &mut [T], ldli: usize) {
@@ -678,6 +581,21 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
         }
         mirror(&mut l);
         return finite(&l).then_some(l);
+    }
+    #[cfg(feature = "cuda")]
+    if T::IS_MPFR && n >= 192 {
+        let n_limbs = T::precision_bits() / 64;
+        if n_limbs >= 2
+            && n_limbs <= 16
+            && std::mem::size_of::<T>() == n_limbs * 8 + 8
+            && sdpx_cuda::available()
+        {
+            let mut out = zeros::<T>(n * n);
+            // SAFETY: verified T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
+            if unsafe { sdpx_cuda::mpfr_spd_inverse_raw(n_limbs, n, &l, &mut out) } {
+                return finite(&out).then_some(out);
+            }
+        }
     }
     let mut li = zeros::<T>(n * n);
     lower_inverse(n, &l, &mut li);

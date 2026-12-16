@@ -216,6 +216,33 @@ impl<T: FloatT> Leaf<T> {
         // large leaves use fixed 32-column BLAS-3 `dtrsm` panels (identical
         // panel boundaries serially and in parallel -> bitwise invariant).
         let rows = T::IS_MPFR;
+        #[cfg(feature = "cuda")]
+        if rows && width >= 384 && self.coupled.len() >= 64 {
+            let n_limbs = T::precision_bits() / 64;
+            if n_limbs >= 2
+                && n_limbs <= 16
+                && std::mem::size_of::<T>() == n_limbs * 8 + 8
+                && sdpx_cuda::available()
+            {
+                // SAFETY: verified T::IS_MPFR && size_of::<T>() == n_limbs * 8 + 8.
+                if unsafe {
+                    sdpx_cuda::mpfr_trsm_lower_raw(
+                        n_limbs,
+                        width,
+                        self.coupled.len(),
+                        &self.factor.l[start + start * g..],
+                        g,
+                        &mut self.y,
+                        width,
+                        false,
+                        true,
+                    )
+                } {
+                    crate::receipt::finish("arrow.leaf_y", timer);
+                    return Ok(());
+                }
+            }
+        }
         if rows {
             self.factor.stage_rows(start);
         }
@@ -652,6 +679,121 @@ fn subtract_batched<T: FloatT, P: Sync>(
     }
 }
 
+/// True when multiple densely coupled MPFR leaves should be stacked into one
+/// single GPU `RNS14` symmetric `GramAcc` (`W_all^T W_all`) instead of per-leaf
+/// GPU calls that contend on the global CUDA context mutex and repeat CRT/D2H.
+pub(super) fn can_stack_gpu_contributions<T: FloatT>(leaves: &[Leaf<T>], t: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        if !T::IS_MPFR || leaves.len() < 4 || t < 128 || !sdpx_cuda::available() {
+            return false;
+        }
+        let total_rows: usize = leaves.iter().map(|l| l.ids.len() - l.coupling_start).sum();
+        let total_coupled: usize = leaves
+            .iter()
+            .map(|l| (l.ids.len() - l.coupling_start) * l.coupled.len())
+            .sum();
+        let mat_bytes = total_rows
+            .saturating_mul(t)
+            .saturating_mul(std::mem::size_of::<T>());
+        total_rows >= 256
+            && 2 * total_coupled >= total_rows * t
+            && mat_bytes <= (1 << 30)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (leaves, t);
+        false
+    }
+}
+
+/// Stack all SPD leaves into one `(k_tot × t)` matrix `W_all = diag(sqrt(dinv)) Y`
+/// and subtract `W_all^T W_all` from the upper triangle of `s` via a single
+/// symmetric `RNS14` Tensor-Core `GramAcc` call.
+#[cfg(feature = "cuda")]
+fn subtract_stacked_gpu_leaves<T: FloatT>(
+    leaves: &[Leaf<T>],
+    s: &mut [T],
+    t: usize,
+    pool: Option<&rayon::ThreadPool>,
+) -> bool {
+    if !leaves.iter().all(|l| {
+        l.factor.dinv[l.coupling_start..]
+            .iter()
+            .all(|d| *d > T::zero())
+    }) {
+        return false;
+    }
+    let mut offsets = Vec::with_capacity(leaves.len());
+    let mut k_tot = 0usize;
+    for l in leaves {
+        offsets.push(k_tot);
+        k_tot += l.ids.len() - l.coupling_start;
+    }
+    if k_tot == 0 {
+        return true;
+    }
+    let mut w_all = vec![T::zero(); k_tot * t];
+    let w_base = super::Base(w_all.as_mut_ptr());
+    let w_ref = &w_base;
+    let fill_leaf = |(idx, leaf): (usize, &Leaf<T>)| {
+        let start = leaf.coupling_start;
+        let w = leaf.ids.len() - start;
+        if w == 0 {
+            return;
+        }
+        let r0 = offsets[idx];
+        let scales: Vec<T> = leaf.factor.dinv[start..].iter().map(|d| d.sqrt()).collect();
+        for (c, &j) in leaf.coupled.iter().enumerate() {
+            let src = &leaf.y[c * w..(c + 1) * w];
+            // SAFETY: each leaf owns disjoint row range `[r0..r0+w)` within every column `j`.
+            let dst = unsafe {
+                let p = { w_ref }.0;
+                std::slice::from_raw_parts_mut(p.add(j * k_tot + r0), w)
+            };
+            for i in 0..w {
+                dst[i] = src[i] * scales[i];
+            }
+        }
+    };
+    match pool {
+        Some(p) => p.install(|| leaves.par_iter().enumerate().for_each(fill_leaf)),
+        None => leaves.iter().enumerate().for_each(fill_leaf),
+    }
+
+    let mut product = vec![T::zero(); triangular_number(t)];
+    let timer = crate::receipt::start();
+    let ok = T::xgemm_upper_exact(
+        b'T',
+        b'N',
+        t,
+        t,
+        k_tot,
+        &w_all,
+        k_tot,
+        &w_all,
+        k_tot,
+        &mut product,
+        pool,
+        None,
+    );
+    crate::receipt::finish("arrow.stacked_gpu_contribution", timer);
+    if !ok {
+        return false;
+    }
+    let sub_col = |(c, scol): (usize, &mut [T])| {
+        let base = triangular_number(c);
+        for r in 0..=c {
+            scol[r] -= product[base + r];
+        }
+    };
+    match pool {
+        Some(p) => p.install(|| s.par_chunks_mut(t).enumerate().for_each(sub_col)),
+        None => s.chunks_mut(t).enumerate().for_each(sub_col),
+    }
+    true
+}
+
 pub(super) fn subtract_contributions<T: FloatT>(
     leaves: &mut [Leaf<T>],
     s: &mut [T],
@@ -760,6 +902,12 @@ pub(super) fn subtract_contributions<T: FloatT>(
         let coupled: usize = leaves.iter().map(|l| l.coupled.len()).sum();
         if 2 * coupled >= leaves.len() * t {
             return subtract_scalar_leaves(leaves, s, t, pool);
+        }
+    }
+    #[cfg(feature = "cuda")]
+    if can_stack_gpu_contributions(leaves, t) && leaves.iter().all(|l| l.product.is_empty()) {
+        if subtract_stacked_gpu_leaves(leaves, s, t, pool) {
+            return;
         }
     }
     // Wide-precision residue products: each entry rounds its exact sum once.

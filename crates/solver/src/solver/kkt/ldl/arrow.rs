@@ -878,7 +878,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             // Wide products wait for `subtract_contributions`, which gives
             // them every worker.
             let mut admitted = vec![false; owned.len()];
-            if !self.local_cones {
+            if !self.local_cones && !can_stack_gpu_contributions(&self.leaves[owned.clone()], t) {
                 let leaves = &self.leaves[owned.clone()];
                 let mut eligible: Vec<usize> = (0..leaves.len())
                     .filter(|&k| residue_contribution(&leaves[k]))

@@ -391,6 +391,65 @@ int32_t sdpx_cuda_soc_panel_eval_gram(
     const void* m_blocks_host,
     void* gram_upper_col_major
 );
+// Resident GPU SocPanel exact-accumulated MPFR GEMV directly on sp->d_A [k x d]:
+//   trans == 0: y_host[0..k] = A * x_host[0..d]
+//   trans != 0: y_host[0..d] = A^T * x_host[0..k]
+int32_t sdpx_cuda_soc_panel_gemv(
+    SdpxCudaCtx* ctx,
+    SdpxCudaSocPanel* sp,
+    int32_t trans,
+    const void* x_host,
+    void* y_host
+);
+
+// SDPviBe-inspired 100% VRAM-resident recursive MPFR linear algebra (RNS14 Tensor Cores + 32x32 tiles)
+// 1. In-place lower Cholesky A = L * L^T (n x n col-major, strict upper zeroed).
+//    Returns: 1 = SPD success, -1 = non-SPD pivot detected, 0 = GPU error/fallback.
+int32_t sdpx_cuda_mpfr_cholesky(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t n,
+    void* a_inout
+);
+// 2. Lower-triangular inverse X = L^{-1} (n x n col-major, strict upper zeroed).
+int32_t sdpx_cuda_mpfr_lower_inv(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t n,
+    const void* l_host,
+    void* li_out
+);
+// 3. Fused SPD inverse from lower Cholesky factor: inv_out = L^{-T} * L^{-1} (symmetric n x n, full).
+int32_t sdpx_cuda_mpfr_spd_inverse(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t n,
+    const void* l_host,
+    void* inv_out
+);
+// 4. SPD Arrow DenseLeaf LDL^T in VRAM: Cholesky -> unit-lower L & dinv = 1/c^2 (writes lower only).
+//    Returns: 1 = success, 0 = fallback to CPU (non-SPD pivot needing regularization or error).
+int32_t sdpx_cuda_mpfr_leaf_ldl_spd(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t n,
+    int32_t ld,
+    void* l_inout,
+    void* dinv_out
+);
+// 5. Left lower-triangular solve op(L) * X = B in-place in b_inout (n x nrhs col-major).
+int32_t sdpx_cuda_mpfr_trsm_lower(
+    SdpxCudaCtx* ctx,
+    int32_t n_limbs,
+    int32_t n,
+    int32_t nrhs,
+    const void* l_host,
+    int32_t ld_l,
+    void* b_inout,
+    int32_t ld_b,
+    int32_t trans_l,
+    int32_t unit_diag
+);
 
 // Optimizations D, E, F: Device-Resident MPFR Matrix for Blocked QR, LDL^T, Cholesky & Lower Inverse
 SdpxCudaMpfrMat* sdpx_cuda_mpfr_mat_create(
