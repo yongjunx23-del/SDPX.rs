@@ -73,10 +73,20 @@ where
         path: &std::path::Path,
         iter: u32,
     ) -> std::io::Result<()> {
+        self.write_checkpoint_with_id(data, path, iter, data.checkpoint_identity())
+    }
+
+    pub(crate) fn write_checkpoint_with_id(
+        &self,
+        data: &DefaultProblemData<T>,
+        path: &std::path::Path,
+        iter: u32,
+        id: checkpoint::Identity,
+    ) -> std::io::Result<()> {
         let eq = &data.equilibration;
         checkpoint::write(
             path,
-            data.checkpoint_identity(),
+            id,
             iter,
             data.presolver.is_some(),
             &data.cones,
@@ -92,7 +102,7 @@ where
         &self,
         data: &DefaultProblemData<T>,
         iter: u32,
-        values_hash: u64,
+        id: checkpoint::Identity,
     ) -> std::io::Result<Checkpoint<T>> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         let eq = &data.equilibration;
@@ -115,10 +125,9 @@ where
                 "iterate or scaling contains nonfinite/nonpositive entries",
             ));
         }
-        let id = data.checkpoint_identity();
         Ok(Checkpoint {
             structure: id.structure,
-            values: values_hash,
+            values: id.values,
             iter,
             presolved: data.presolver.is_some(),
             cones: Some(data.cones.clone()),
@@ -255,6 +264,8 @@ where
             && m_old == m
             && ck.structure == id.structure
             && ck.values == id.values
+            && ck.soc3_boosts == eq.soc3_boosts
+            && ck.lin_shifts == eq.lin_shifts
             && ck.c == eq.c
             && ck.d == eq.d
             && ck.e == eq.e;
@@ -266,7 +277,6 @@ where
             self.x.copy_from_slice(&ck.x);
             self.s.copy_from_slice(&ck.s);
             self.z.copy_from_slice(&ck.z);
-            remap_automorphisms(&mut self.s, &mut self.z, m);
             self.τ = ck.tau;
             self.κ = ck.kappa;
             self.fixed_tau = false;

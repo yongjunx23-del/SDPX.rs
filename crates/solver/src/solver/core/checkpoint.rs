@@ -6,6 +6,8 @@
 //! internal cone descriptors so `--restart` (and in-memory warm starts) can
 //! also initialize newly appended cones for cutting-plane / active-set loops,
 //! while remaining backward-compatible with reading `SDPXCKP2` files.
+//! Version 4 stores the row maps with the boosted iterate so a restart
+//! need not pass through a nearly singular inverse transform.
 use crate::algebra::FloatT;
 use crate::solver::SupportedConeT;
 use std::io::{self, Error, ErrorKind};
@@ -75,7 +77,7 @@ pub struct Checkpoint<T> {
     pub(crate) values: u64,
     pub(crate) iter: u32,
     pub(crate) presolved: bool,
-    /// Internal cone descriptors when written by `SDPXCKP3` or in-memory
+    /// Internal cone descriptors when written by `SDPXCKP3`, `SDPXCKP4` or in-memory
     /// snapshot; `None` only for legacy `SDPXCKP2` files.
     pub(crate) cones: Option<Vec<SupportedConeT<T>>>,
     pub(crate) tau: T,
@@ -86,10 +88,8 @@ pub struct Checkpoint<T> {
     pub(crate) z: Vec<T>,
     pub(crate) d: Vec<T>,
     pub(crate) e: Vec<T>,
-    /// Exact internal row automorphisms (`Soc3Boost` and homogeneous `R_+` power-of-two
-    /// shifts) active when this in-memory snapshot was captured. Empty for on-disk files,
-    /// which store unboosted `(s, z)`. Storing boosted `(s, z)` alongside the boost metadata
-    /// avoids catastrophic `1 +/- 2^{-2p}` cancellation when `2p > precision_bits`.
+    /// Row automorphisms active for this in-memory or V4 iterate. V2 and
+    /// V3 files store unboosted `(s, z)` and have no row maps.
     pub(crate) soc3_boosts: Vec<crate::solver::default::Soc3Boost>,
     pub(crate) lin_shifts: Vec<(usize, i64)>,
 }
@@ -218,6 +218,7 @@ fn decode_cones<T: FloatT>(
     bytes: &[u8],
     cursor: &mut usize,
     size: usize,
+    m: usize,
 ) -> io::Result<Vec<SupportedConeT<T>>> {
     if bytes.len().saturating_sub(*cursor) < 8 {
         return Err(bad("truncated checkpoint cone count"));
@@ -246,6 +247,9 @@ fn decode_cones<T: FloatT>(
         if aux != 0 && kind != 6 && kind != 8 {
             return Err(bad("nonzero checkpoint cone aux field"));
         }
+        if dim > m || aux as usize > m || (kind == 8 && aux as usize > dim) {
+            return Err(bad("invalid checkpoint cone dimensions"));
+        }
         let cone = match kind {
             0 => SupportedConeT::ZeroConeT(dim),
             1 => SupportedConeT::NonnegativeConeT(dim),
@@ -254,6 +258,9 @@ fn decode_cones<T: FloatT>(
             4 if dim == 3 => SupportedConeT::ExponentialConeT(),
             5 if dim == 3 => SupportedConeT::PowerConeT(read_scalar(bytes, cursor, size)?),
             6 => {
+                if aux as usize > bytes.len().saturating_sub(*cursor) / size {
+                    return Err(bad("truncated checkpoint genpower exponents"));
+                }
                 let mut alpha = Vec::with_capacity(aux as usize);
                 for _ in 0..aux {
                     alpha.push(read_scalar(bytes, cursor, size)?);
@@ -294,8 +301,15 @@ pub(crate) fn match_cones<T: FloatT>(
             "checkpoint has more constraint rows m than the target problem",
         ));
     }
-    // Exact structure match works for both legacy v2 and v3 checkpoints (even if presolved).
+    // A legacy V2 checkpoint has no descriptors to compare.
     if ck.structure == target_structure && m_old == target_m {
+        if ck
+            .cones
+            .as_deref()
+            .is_some_and(|cones| cones != target_cones)
+        {
+            return Err(bad("checkpoint descriptors disagree with its structure"));
+        }
         return Ok(ConeMatch::SameCones);
     }
     let Some(old_cones) = ck.cones.as_deref() else {
@@ -383,10 +397,11 @@ fn encode_automorphisms(
     }
 }
 
-fn decode_automorphisms(
+fn decode_automorphisms<T: FloatT>(
     bytes: &[u8],
     cursor: &mut usize,
     ck_m: usize,
+    cones: &[SupportedConeT<T>],
 ) -> io::Result<(Vec<crate::solver::default::Soc3Boost>, Vec<(usize, i64)>)> {
     if bytes.len().saturating_sub(*cursor) < 8 {
         return Err(bad("truncated checkpoint boost count"));
@@ -446,11 +461,42 @@ fn decode_automorphisms(
         .map_err(|_| bad("checkpoint lin_shift row overflow"))?;
         let sh = i64::from_le_bytes(bytes[*cursor + 8..*cursor + 16].try_into().unwrap());
         *cursor += 16;
-        if row >= ck_m || prev_row.is_some_and(|p| row <= p) || !(-4096..=4096).contains(&sh) {
+        // The writer uses minus the stored MPFR exponent (an i32).
+        if row >= ck_m
+            || prev_row.is_some_and(|p| row <= p)
+            || sh
+                .checked_neg()
+                .and_then(|e| i32::try_from(e).ok())
+                .is_none()
+        {
             return Err(bad("invalid lin_shift record in checkpoint trailer"));
         }
         prev_row = Some(row);
         lin.push((row, sh));
+    }
+    // Both lists are sorted. Validate the coordinates in one pass before
+    // letting a restart transform even one row of the iterate.
+    let (mut si, mut li, mut start) = (0, 0, 0usize);
+    for cone in cones {
+        let end = start
+            .checked_add(cone.nvars())
+            .ok_or_else(|| bad("checkpoint row overflow"))?;
+        if soc.get(si).is_some_and(|b| b.r0 < end) {
+            if soc[si].r0 != start || !matches!(cone, SupportedConeT::SecondOrderConeT(3)) {
+                return Err(bad("checkpoint boost does not start at a Q_3 block"));
+            }
+            si += 1;
+        }
+        while lin.get(li).is_some_and(|&(row, _)| row < end) {
+            if !matches!(cone, SupportedConeT::NonnegativeConeT(_)) {
+                return Err(bad("checkpoint row shift is outside a nonnegative cone"));
+            }
+            li += 1;
+        }
+        start = end;
+    }
+    if start != ck_m || si != soc.len() || li != lin.len() {
+        return Err(bad("checkpoint row maps do not match cone dimensions"));
     }
     Ok((soc, lin))
 }
@@ -544,7 +590,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         .checked_add(scalar_bytes)
         .ok_or_else(|| bad("length overflow"))?;
     if version >= 3 {
-        if bytes.len() < scalars_end + 9 {
+        if bytes.len().saturating_sub(scalars_end) < 9 {
             return Err(bad("checkpoint has the wrong length"));
         }
     } else if bytes.len() != scalars_end {
@@ -583,9 +629,9 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
             return Err(bad("invalid presolved flag in checkpoint trailer"));
         }
         cursor += 1;
-        let cones = decode_cones::<T>(&bytes, &mut cursor, size)?;
+        let cones = decode_cones::<T>(&bytes, &mut cursor, size, ck_m)?;
         let (soc, lin) = if version == 4 {
-            decode_automorphisms(&bytes, &mut cursor, ck_m)?
+            decode_automorphisms(&bytes, &mut cursor, ck_m, &cones)?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -613,4 +659,74 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         soc3_boosts,
         lin_shifts,
     })
+}
+
+#[test]
+fn row_map_wire_roundtrip_and_legacy_read() {
+    use crate::solver::default::Soc3Boost;
+    use num_traits::One;
+    type T = sdpx_arithmetic::Bits256;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("row.ckpt");
+    let cones = [
+        SupportedConeT::SecondOrderConeT(3),
+        SupportedConeT::NonnegativeConeT(2),
+    ];
+    let one = T::one();
+    let rows = [one; 5];
+    let cols = [one];
+    let id = Identity {
+        structure: 31,
+        values: 9,
+    };
+    let write_maps = |soc: &[Soc3Boost], lin: &[(usize, i64)]| {
+        write(
+            &path,
+            id,
+            17,
+            false,
+            &cones,
+            [one; 3],
+            [&cols, &rows, &rows, &cols, &rows],
+            soc,
+            lin,
+        )
+        .unwrap();
+        std::fs::read(&path).unwrap()
+    };
+    let mut legacy = write_maps(&[], &[]);
+    assert_eq!(&legacy[..8], MAGIC_V3);
+    assert_eq!(
+        read::<T>(&path, 1, 5).unwrap().cones.as_deref(),
+        Some(&cones[..])
+    );
+    legacy.truncate(HEADER + 20 * wire_size::<T>().unwrap());
+    legacy[..8].copy_from_slice(MAGIC_V2);
+    std::fs::write(&path, &legacy).unwrap();
+    assert!(read::<T>(&path, 1, 5).unwrap().cones.is_none());
+    let b = Soc3Boost {
+        r0: 0,
+        axis: 2,
+        sign_pos: false,
+        shift: 200,
+    };
+    let shifts = [(3, 6000), (4, -5000)];
+    let bytes = write_maps(&[b], &shifts);
+    assert_eq!(&bytes[..8], MAGIC_V4);
+    let ck = read::<T>(&path, 1, 5).unwrap();
+    assert_eq!(ck.soc3_boosts, [b]);
+    assert_eq!(ck.lin_shifts, shifts);
+    // A row in bounds can still be in the wrong cone.
+    for (boost, lin) in [
+        (Soc3Boost { r0: 1, ..b }, shifts),
+        (Soc3Boost { axis: 0, ..b }, shifts),
+        (b, [(2, 1), (3, 1)]),
+        (b, [(3, 1), (3, 1)]),
+        (b, [(3, i64::MIN), (4, 1)]),
+    ] {
+        write_maps(&[boost], &lin);
+        assert!(read::<T>(&path, 1, 5).is_err());
+    }
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(read::<T>(&path, 1, 5).is_err());
 }

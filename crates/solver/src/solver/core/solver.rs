@@ -1,4 +1,5 @@
 use super::callbacks::{Callback, SolverCallbacks, TerminationCallback};
+use super::checkpoint::Identity;
 use super::homogenize::{FixedTauSwitch, TauChase, CHASE_START_SCALE};
 use super::SettingsError;
 use crate::algebra::*;
@@ -148,9 +149,9 @@ pub struct Solver<T: FloatT> {
     pub(crate) prescaled: Option<(bool, ScalingStrategy)>,
     /// Optional in-memory warm-start checkpoint (zero-disk warm start for FFI/Rust).
     pub(crate) restart_checkpoint: Option<Box<crate::solver::core::Checkpoint<T>>>,
-    /// `(iter, values_hash)` of the pre-unscale internal iterate preserved in
+    /// `(iter, identity)` of the pre-unscale internal iterate preserved in
     /// `self.step_lhs` at the end of the last `solve()`.
-    pub(crate) last_iterate_meta: Option<(u32, u64)>,
+    pub(crate) last_iterate_meta: Option<(u32, Identity)>,
     /// Well-centered mid-solve checkpoint (`1e-6 <= gap_rel <= 1e-2`) captured
     /// before the solver dives deep onto the cone boundary, used automatically
     /// for nearby-parameter hot starts (`q` / `b` updates) to avoid boundary
@@ -233,14 +234,13 @@ impl<T: FloatT> Solver<T> {
     /// Snapshot the last solved internal iterate as an in-memory [`Checkpoint`]
     /// for zero-disk warm starting of another (or updated) solver instance.
     pub fn snapshot_checkpoint(&self) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
-        let Some((iter, values_hash)) = self.last_iterate_meta else {
+        let Some((iter, id)) = self.last_iterate_meta else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "solver has no valid solved internal iterate to snapshot",
             ));
         };
-        self.step_lhs
-            .snapshot_checkpoint(&self.data, iter, values_hash)
+        self.step_lhs.snapshot_checkpoint(&self.data, iter, id)
     }
 
     /// Write the centered mid-solve warm-start snapshot (if captured before
@@ -251,7 +251,8 @@ impl<T: FloatT> Solver<T> {
         if let Some(ref centered) = self.centered_warm_snapshot {
             centered.write_file(path, &self.data.cones)
         } else {
-            self.snapshot_checkpoint()?.write_file(path, &self.data.cones)
+            self.snapshot_checkpoint()?
+                .write_file(path, &self.data.cones)
         }
     }
 
@@ -262,7 +263,7 @@ impl<T: FloatT> Solver<T> {
     ) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
         let same_values = self
             .last_iterate_meta
-            .is_some_and(|(_, h)| h == target_values);
+            .is_some_and(|(_, id)| id.values == target_values);
         let deep_boundary = self.info.gap_rel.is_finite() && self.info.gap_rel < (1e-10).as_T();
         if same_structure && !same_values && deep_boundary {
             if let Some(ref centered) = self.centered_warm_snapshot {
@@ -374,6 +375,8 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             .has_free_ore()
             .then(|| (self.variables.new_like(), self.variables.new_like()));
 
+        // Problem coefficients are fixed within this solve. Never reuse across updates.
+        let mut snapshot_id = None;
         timeit! {"solve"; {
         self.start_tau = None;
         self.chase_sides = None;
@@ -411,11 +414,8 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 && self.info.res_primal <= (1e-3).as_T()
                 && self.info.res_dual <= (1e-3).as_T()
             {
-                if let Ok(snap) = self.variables.snapshot_checkpoint(
-                    &self.data,
-                    state.iter,
-                    self.data.checkpoint_identity().values,
-                ) {
+                let id = *snapshot_id.get_or_insert_with(|| self.data.checkpoint_identity());
+                if let Ok(snap) = self.variables.snapshot_checkpoint(&self.data, state.iter, id) {
                     self.centered_warm_snapshot = Some(Box::new(snap));
                 }
             }
@@ -431,7 +431,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 // The iteration limit can coincide with a scheduled checkpoint.
                 // Save the advanced iterate before finish() picks the best point.
                 if self.info.status == SolverStatus::MaxIterations && state.α > T::zero() {
-                    self.write_checkpoint(state.iter);
+                    self.write_checkpoint(state.iter, &mut snapshot_id, false);
                 }
                 break;
             }
@@ -501,7 +501,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 // μ now counts the cones only.
                 state.μ = self.variables.calc_mu(&self.residuals, &self.cones);
             }
-            self.write_checkpoint(state.iter);
+            self.write_checkpoint(state.iter, &mut snapshot_id, false);
             if !self.scale(&state) {
                 break;
             }
@@ -586,7 +586,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             self.info.print_status(&self.settings).unwrap();
         }
         timeit! {"post-process"; {
-            self.finish(&timers);
+            self.finish(&timers, snapshot_id);
         }}
         timers.stop_solve();
         self.info.finalize(&mut timers);
@@ -751,42 +751,27 @@ impl<T: FloatT> Solver<T> {
         }
     }
 
-    /// Write the accepted iterate when a checkpoint is due.
-    fn write_checkpoint(&mut self, iter: u32) {
-        // The iterate has passed the progress checks: it is accepted.
+    /// Reuse this solve's identity for periodic, final and centered checkpoints.
+    /// Final writes run before unscaling and only for valid homogeneous iterates.
+    fn write_checkpoint(&mut self, iter: u32, id: &mut Option<Identity>, final_write: bool) {
         let Some(path) = self.callbacks.checkpoint.path.as_deref() else {
             return;
         };
-        if iter > 0 && iter % self.callbacks.checkpoint.every.max(1) == 0 && crate::mpi::is_root() {
-            if let Err(e) = self.variables.write_checkpoint(&self.data, path, iter) {
-                eprintln!("checkpoint {}: {e}", path.display());
-            } else {
-                self.last_checkpoint_iter = Some(iter);
-            }
-        }
-    }
-
-    /// Write the final accepted iterate at the end of `solve()` (before unscaling)
-    /// when `--checkpoint` is set and this iteration was not already written.
-    fn write_checkpoint_final(&mut self, iter: u32) {
-        let Some(path) = self.callbacks.checkpoint.path.as_deref() else {
-            return;
+        let due = if final_write {
+            self.last_checkpoint_iter != Some(iter)
+                && !matches!(
+                    self.info.status,
+                    SolverStatus::NumericalError | SolverStatus::Unsolved
+                )
+        } else {
+            iter > 0 && iter % self.callbacks.checkpoint.every.max(1) == 0
         };
-        if self.last_checkpoint_iter == Some(iter) || !crate::mpi::is_root() {
-            return;
-        }
-        if matches!(
-            self.info.status,
-            SolverStatus::NumericalError | SolverStatus::Unsolved
-        ) {
-            return;
-        }
-        if self.variables.τ > T::zero()
-            && self.variables.κ > T::zero()
-            && self.variables.τ.is_finite()
-            && self.variables.κ.is_finite()
-        {
-            if let Err(e) = self.variables.write_checkpoint(&self.data, path, iter) {
+        if due && crate::mpi::is_root() {
+            let id = *id.get_or_insert_with(|| self.data.checkpoint_identity());
+            if let Err(e) = self
+                .variables
+                .write_checkpoint_with_id(&self.data, path, iter, id)
+            {
                 eprintln!("checkpoint {}: {e}", path.display());
             } else {
                 self.last_checkpoint_iter = Some(iter);
@@ -1057,7 +1042,7 @@ impl<T: FloatT> Solver<T> {
     }
 
     /// Status refinement and solution extraction after the main loop.
-    fn finish(&mut self, timers: &Timers) {
+    fn finish(&mut self, timers: &Timers, mut snapshot_id: Option<Identity>) {
         self.info
             .set_linear_solver_info(self.kktsystem.linear_solver_info());
         if self.info.status == SolverStatus::InsufficientProgress {
@@ -1082,10 +1067,10 @@ impl<T: FloatT> Solver<T> {
             && self.variables.κ.is_finite()
         {
             self.step_lhs.copy_from(&self.variables);
-            self.last_iterate_meta =
-                Some((self.info.iterations, self.data.checkpoint_identity().values));
+            let id = *snapshot_id.get_or_insert_with(|| self.data.checkpoint_identity());
+            self.last_iterate_meta = Some((self.info.iterations, id));
+            self.write_checkpoint(self.info.iterations, &mut snapshot_id, true);
         }
-        self.write_checkpoint_final(self.info.iterations);
         self.solution
             .post_process(&self.data, &mut self.variables, &self.info);
         crate::algebra::scratch::trim_all_caches(self.cones.thread_pool().as_deref());

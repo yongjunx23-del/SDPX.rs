@@ -148,6 +148,43 @@ fn ruiz_qp_accuracy_mpfr256() {
 }
 
 #[test]
+fn checkpoint_identity_belongs_to_the_solved_iterate() {
+    use crate::solver::core::IPSolver;
+    let mut solver = DefaultSolver::new(
+        &CscMatrix::identity(2),
+        &[1., -2.],
+        &CscMatrix::identity(2),
+        &[2., 3.],
+        &[SupportedConeT::NonnegativeConeT(2)],
+        settings::<f64>(),
+    )
+    .unwrap();
+    let path = tempfile::tempdir().unwrap();
+    let file = path.path().join("reuse.ckpt");
+    solver.set_checkpoint(&file, 1);
+    for k in 0..3 {
+        let before = solver.data.checkpoint_identity();
+        solver.solve();
+        assert_eq!(solver.solution.status, SolverStatus::Solved);
+        let disk = crate::solver::core::checkpoint::read::<f64>(&file, 2, 2).unwrap();
+        assert_eq!(
+            (disk.structure, disk.values),
+            (before.structure, before.values)
+        );
+        solver.update_q(&vec![k as f64 + 2., -2.]).unwrap();
+        solver.update_b(&vec![3., 4. + k as f64]).unwrap();
+        let snap = solver.snapshot_checkpoint().unwrap();
+        assert_ne!(before.values, solver.data.checkpoint_identity().values);
+        assert_eq!(
+            (snap.structure, snap.values),
+            (before.structure, before.values)
+        );
+        solver.set_restart_checkpoint(snap);
+        solver.check_restart().unwrap();
+    }
+}
+
+#[test]
 fn updated_q_b_refresh_original_normalizers() {
     let mut settings = settings::<f64>();
     settings.equilibrate_enable = true;
