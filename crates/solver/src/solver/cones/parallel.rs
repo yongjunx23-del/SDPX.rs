@@ -203,13 +203,17 @@ impl ConeThreading {
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
                             }
-                            done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            if has_board {
+                                done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
                         } else {
                             let count = batch.len();
                             for (_, cone, rows, _) in batch.drain(..).rev() {
                                 ok &= cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy);
                             }
-                            done.fetch_add(count, std::sync::atomic::Ordering::Release);
+                            if has_board {
+                                done.fetch_add(count, std::sync::atomic::Ordering::Release);
+                            }
                         }
                     }
                     // Out of cones: help the running cones' posted items (SVD

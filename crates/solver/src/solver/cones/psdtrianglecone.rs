@@ -98,10 +98,8 @@ impl<T: FloatT> PsdWork<T> {
 
 /// Run `f` with this thread's scratch for a cone of order `n`. A set serves
 /// only its own order, so the Cholesky factors' upper triangles start at zero
-/// exactly as in a newly constructed cone. Binary64 threads keep recently
-/// used sets of other orders within [`F64_WORK_BYTES`] (alternating orders,
-/// e.g. varying PSD blocks, otherwise rebuilt every set on every call: SDP_hinf1
-/// rebuilt ~400 sets per solve); MPFR threads keep one set.
+/// exactly as in a newly constructed cone. Keep recent orders in both
+/// binary64 and MPFR, using the scalar size in the workspace estimate.
 fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R {
     crate::algebra::scratch::with_scratch(|sets: &mut Vec<PsdWork<T>>| {
         match sets.iter().position(|w| w.n == n) {
@@ -109,7 +107,7 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
             Some(i) => sets[..=i].rotate_right(1),
             None => {
                 sets.insert(0, PsdWork::new(n));
-                let budget = F64_WORK_BYTES / std::mem::size_of::<T>().max(1);
+                let budget = WORK_BYTES / std::mem::size_of::<T>();
                 // Most recent first; the current set is always kept.
                 let mut used = 0;
                 let keep = sets
@@ -126,8 +124,8 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
     })
 }
 
-/// Per-thread bytes of binary64 cone scratch kept across cone orders.
-const F64_WORK_BYTES: usize = 8 << 20;
+/// Estimated bytes of dense cone scratch retained per thread and scalar type.
+const WORK_BYTES: usize = 8 << 20;
 
 pub struct PSDTriangleCone<T> {
     pub(crate) n: usize,                  // matrix dimension, i.e. matrix is n × n

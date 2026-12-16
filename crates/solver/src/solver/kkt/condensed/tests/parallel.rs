@@ -259,9 +259,12 @@ fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
         assert!(serial.update(&serial_cones, &settings));
         assert!(pooled.update(&pooled_cones, &settings));
         assert!(serial.pool.is_none());
+        // Four or five PSD descriptors and one unit of non-PSD work.
+        let cap = if overlap_fallback { 8 } else { 7 };
+        let expected = if T::IS_MPFR { width.min(cap) } else { width };
         assert_eq!(
             pooled.pool.as_ref().map_or(1, |p| p.current_num_threads()),
-            width
+            expected
         );
         if let Some(pool) = pooled_cones.thread_pool() {
             assert!(Arc::ptr_eq(&pool, pooled.pool.as_ref().unwrap()));
@@ -665,13 +668,22 @@ fn scaling_partitions_follow_cost_and_cover_zero_work() {
 }
 
 fn dominant_sparse_psd<T: FloatT>() {
+    sparse_fixture::<T>(false);
+    if T::IS_MPFR {
+        // Also exercise an all-sparse, internally scheduled block.
+        sparse_fixture::<T>(true);
+    }
+}
+fn sparse_fixture<T: FloatT>(singleton: bool) {
     // The block dimension must clear the precision-scaled sparse-column
     // threshold so the sparse pair path stays exercised at Float64 too.
     let kinds = [SupportedConeT::PSDTriangleConeT(64)];
     let mut serial_cones = CompositeCone::new(&kinds);
     let mut pooled_cones = CompositeCone::new(&kinds);
     pooled_cones.configure_threads(8).unwrap();
-    assert_eq!(pooled_cones.cone_threads(), 8);
+    // One PSD of order 64 is one unit, with ceil(1.25) workers.
+    let cap = if T::IS_MPFR { 2 } else { 8 };
+    assert_eq!(pooled_cones.cone_threads(), cap);
     serial_cones.set_identity_scaling();
     pooled_cones.set_identity_scaling();
     let m = serial_cones.numel();
@@ -680,10 +692,15 @@ fn dominant_sparse_psd<T: FloatT>() {
     let mut rowval = Vec::new();
     let mut nzval = Vec::new();
     for j in 0..n {
-        for i in 0..4 {
-            // Repeated, overlapping supports ensure nonzero multi-term sums.
-            rowval.push(i * 16 + j % 13);
-            nzval.push(num::<T>((j + i) % 11 + 1) / num::<T>(16));
+        if singleton {
+            rowval.push(j);
+            nzval.push(num::<T>(j % 11 + 1) / num::<T>(16));
+        } else {
+            for i in 0..4 {
+                // Repeated, overlapping supports ensure nonzero multi-term sums.
+                rowval.push(i * 16 + j % 13);
+                nzval.push(num::<T>((j + i) % 11 + 1) / num::<T>(16));
+            }
         }
         colptr.push(nzval.len());
     }
@@ -698,10 +715,15 @@ fn dominant_sparse_psd<T: FloatT>() {
     let mut pooled = CondensedKKTSolver::new(&p, &a, &kinds, &pooled_cones, &settings);
     for workers in [2, 4, 8, 1, 4] {
         pooled_cones.configure_threads(workers).unwrap();
+        let workers = workers.min(cap);
+        assert_eq!(pooled_cones.cone_threads(), workers);
         assert!(serial.update(&serial_cones, &settings));
         assert!(pooled.update(&pooled_cones, &settings));
         assert_eq!(pooled.plan_threads, workers);
-        assert_eq!(pooled.inner_schur, workers > 1);
+        // The MPFR pair test selects 5 sparse columns on the original
+        // fixture. Their predicted work is 1920/72604, below the 3/4 gate.
+        let all_sparse = !T::IS_MPFR || singleton;
+        assert_eq!(pooled.inner_schur, all_sparse && workers > 1);
         assert_eq!(pooled.parallel_assembly, workers > 1);
         assert_eq!(pooled.scaling_lanes, vec![0]);
         assert_eq!(
@@ -711,7 +733,14 @@ fn dominant_sparse_psd<T: FloatT>() {
         let Scaling::Psd(block) = &pooled.blocks[0].scaling else {
             unreachable!()
         };
-        assert!(block.columns.iter().all(|c| c.sparse));
+        if all_sparse {
+            assert!(block.columns.iter().all(|c| c.sparse));
+        } else {
+            assert_eq!(block.columns.len(), 64);
+            for (j, col) in block.columns.iter().enumerate() {
+                assert_eq!(col.sparse, j < 5);
+            }
+        }
         assert_eq!(block.sparse_column_lanes.len(), workers);
         let plan_pointer = block.sparse_column_lanes.as_ptr();
         let output_pointer = block.schur_values.as_ptr();
@@ -826,6 +855,13 @@ fn dominant_sampled_pool_mode<T: FloatT>(external: bool, blocks: usize) {
             assert!(pooled_cones.thread_pool().is_none());
             assert_shared_pool(&pooled, &shared);
         }
+        // External pools are uncapped. The internal fixture has one 48x48 PSD.
+        let workers = if T::IS_MPFR && !external {
+            assert_eq!(blocks, 1);
+            workers.min(2)
+        } else {
+            workers
+        };
         assert_eq!(pooled.plan_threads, workers);
         assert_eq!(
             pooled.inner_sampled,
@@ -1365,6 +1401,8 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
         );
         // Two fully overlapping cliques can exceed the original contribution
         // cap; operator tiling still applies when assembly stays serial.
+        let exact = || psd_impl::POOLED_EXACT.load(std::sync::atomic::Ordering::Relaxed);
+        let exact_before = exact();
         let before = wide_pool_tiles();
         let mut scaled = vec![T::zero(); a.m];
         let mut expected = scaled.clone();
@@ -1390,7 +1428,11 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
         // the tiled RHS width. MPFR retains its exact per-column sweep.
         assert_eq!(scaled, expected);
         if width > blocks {
-            assert!(wide_pool_tiles() > before);
+            assert!(pooled.scaling_tiles > 1);
+            let exact_calls = exact() - exact_before;
+            let tiled_calls = wide_pool_tiles() - before;
+            // Other tests can increment these process-wide counters too.
+            assert!(tiled_calls > 0 || (T::IS_MPFR && exact_calls >= blocks));
         }
         let mut xp = xs.clone();
         let mut zp = zs.clone();

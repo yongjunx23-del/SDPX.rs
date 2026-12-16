@@ -11,6 +11,12 @@ use super::*;
 pub(crate) static POOLED_CONGRUENCE_TILES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+// Count successful residue congruences given a multi-worker pool.
+// This does not assert that the residue product itself used multiple workers.
+#[cfg(test)]
+pub(super) static POOLED_EXACT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 // Test-only proof that the chunk-parallel dense transform actually ran. The
 // serial and pooled assemblies are compared bitwise; that comparison is
 // worthless if the pooled call silently kept one lane.
@@ -77,6 +83,10 @@ fn congruence_sym<T: FloatT>(
     cache_a: &mut ResidueCache,
 ) {
     if congruence_exact_sym(c, a, transpose_a, x, gemm.map(|(p, _)| p), Some(cache_a)) {
+        #[cfg(test)]
+        if gemm.is_some_and(|(pool, _)| pool.current_num_threads() > 1) {
+            POOLED_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         return;
     }
     if transpose_a {

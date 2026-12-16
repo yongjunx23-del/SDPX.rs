@@ -1018,10 +1018,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let timer = crate::receipt::start();
         let pool = self.pool.clone();
         let schur = self.reduced.kkt_matrix_mut();
-        match pool.as_deref().filter(|p| p.current_num_threads() > 1) {
+        // A single chunk cannot use another worker.
+        const ZERO_CHUNK: usize = 8192;
+        match pool
+            .as_deref()
+            .filter(|p| self.schur_nnz > ZERO_CHUNK && p.current_num_threads() > 1)
+        {
             Some(pool) => pool.install(|| {
                 schur.nzval[..self.schur_nnz]
-                    .par_chunks_mut(8192)
+                    .par_chunks_mut(ZERO_CHUNK)
                     .for_each(|chunk| chunk.fill(T::zero()))
             }),
             None => schur.nzval[..self.schur_nnz].fill(T::zero()),

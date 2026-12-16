@@ -473,7 +473,9 @@ fn psd_steps<T: FloatT>() {
     let mut saved_pointer = None;
     for width in [1, 8, 2, 4, 1, 8] {
         pooled.configure_threads(width).unwrap();
-        assert_eq!(pooled.cone_threads(), width);
+        // Three PSD descriptors plus the non-PSD work give ceil(4 * 1.25).
+        let expected = if T::IS_MPFR { width.min(5) } else { width };
+        assert_eq!(pooled.cone_threads(), expected);
         if width > 1 {
             let threading = pooled.threading.as_ref().unwrap();
             assert!(threading.sym_step_lanes.len() >= 2);
