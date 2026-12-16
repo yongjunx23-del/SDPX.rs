@@ -37,71 +37,47 @@ impl Soc3Boost {
     /// coordinates `(v0 + σ vk, v0 - σ vk)`, avoiding cancellation at arbitrary `shift`.
     #[inline]
     pub fn apply_forward<T: FloatT>(&self, v: &mut [T]) {
-        let p = self.shift as i64;
-        let half = T::from_f64(0.5).unwrap();
-        let r0 = self.r0;
-        let rk = r0 + self.axis as usize;
-        let rj = r0 + (3 - self.axis) as usize;
-        let v0 = v[r0];
-        let vk = v[rk];
-        let vj = v[rj];
-        let svk = if self.sign_pos { vk } else { -vk };
-        let vp = v0 + svk;
-        let vm = (v0 - svk).scale_pow2(2 * p);
-        v[r0] = half * (vp + vm);
-        let new_svk = half * (vp - vm);
-        v[rk] = if self.sign_pos { new_svk } else { -new_svk };
-        v[rj] = vj.scale_pow2(p);
+        self.apply_delta(v, i64::from(self.shift));
     }
 
     /// Apply `L^{-1} = g^{-1} L(-σ)` in-place to the 3 rows `(r0, r0+1, r0+2)` of `v`
     /// in light-cone coordinates `(v0 + σ vk, (v0 - σ vk) * 2^(-2p))`.
     #[inline]
     pub fn apply_inverse<T: FloatT>(&self, v: &mut [T]) {
-        let p = self.shift as i64;
-        let half = T::from_f64(0.5).unwrap();
-        let r0 = self.r0;
-        let rk = r0 + self.axis as usize;
-        let rj = r0 + (3 - self.axis) as usize;
-        let v0 = v[r0];
-        let vk = v[rk];
-        let vj = v[rj];
-        let svk = if self.sign_pos { vk } else { -vk };
-        let vp = v0 + svk;
-        let vm = (v0 - svk).scale_pow2(-2 * p);
-        v[r0] = half * (vp + vm);
-        let new_svk = half * (vp - vm);
-        v[rk] = if self.sign_pos { new_svk } else { -new_svk };
-        v[rj] = vj.scale_pow2(-p);
+        self.apply_delta(v, -i64::from(self.shift));
     }
 
-    /// Apply `L^{-1}` in-place to a `Q_3` slack block `(r0..r0+3)`, preserving
-    /// exact `Q_3` cone membership (`s0 >= sqrt(s1^2 + s2^2)`) when `2 * shift`
-    /// exceeds working precision and `vp +/- vm` rounds `s0` and `|sk|` together
-    /// while `sj = vj * 2^(-shift)` remains nonzero.
+    /// Inverting a large boost can round the two leading components to
+    /// the same magnitude. Round the returned slack's time component up
+    /// by at most one ulp if necessary. Never project an exterior input
+    /// or change the linear inverse used for residuals and certificates.
     #[inline]
     pub fn apply_inverse_cone<T: FloatT>(&self, v: &mut [T]) {
-        let r0 = self.r0;
-        let rk = r0 + self.axis as usize;
-        let rj = r0 + (3 - self.axis) as usize;
-        let (v0, vk, vj) = (v[r0], v[rk], v[rj]);
-        let was_inside =
-            v0 >= T::zero() && T::dot_slices(&[v0, -vk, -vj], &[v0, vk, vj]) >= T::zero();
-        self.apply_inverse(v);
-        if was_inside {
-            let (mut u0, uk, uj) = (v[r0], v[rk], v[rj]);
-            if u0 < T::zero() || T::dot_slices(&[u0, -uk, -uj], &[u0, uk, uj]) < T::zero() {
-                let mut rad = T::dot_slices(&[uk, uj], &[uk, uj]).sqrt();
-                while T::dot_slices(&[rad, -uk, -uj], &[rad, uk, uj]) < T::zero() {
-                    let step = rad.abs().max(uj.abs()) * T::epsilon();
-                    if !(step > T::zero()) {
-                        break;
-                    }
-                    rad += step;
-                }
-                if rad > u0 {
-                    u0 = rad;
-                    v[r0] = u0;
+        self.apply_delta_cone(v, -i64::from(self.shift));
+    }
+
+    // Outward rounding is for returned cone points only. The forward
+    // transform of a multiplier can lose its entire light-cone component:
+    // leave that case to the solver's complementary-witness check.
+    fn apply_delta_cone<T: FloatT>(&self, v: &mut [T], delta: i64) {
+        let r = self.r0;
+        let (t, x, y) = (v[r], v[r + 1], v[r + 2]);
+        self.apply_delta(v, delta);
+        let (u, a, b) = (v[r], v[r + 1], v[r + 2]);
+        if delta > 0 && u == v[r + self.axis as usize].abs() {
+            return;
+        }
+        let margin = |h: T, i: T, j: T| T::dot_slices(&[h, -i, -j], &[h, i, j]);
+        if u > T::zero()
+            && u.is_finite()
+            && margin(u, a, b) < T::zero()
+            && t >= T::zero()
+            && margin(t, x, y) >= T::zero()
+        {
+            if let Some((_, e)) = u.frexp_f64() {
+                let next = u + T::one().scale_pow2(e - T::precision_bits() as i64);
+                if next.is_finite() && margin(next, a, b) >= T::zero() {
+                    v[r] = next;
                 }
             }
         }
@@ -189,8 +165,16 @@ where
     /// Apply forward `L` to all boosted `Q_3` blocks and shifted `R_+` rows in `v`.
     #[inline]
     pub fn apply_row_boost(&self, v: &mut [T]) {
+        self.apply_forward_rows(v, false);
+    }
+
+    pub(super) fn apply_forward_rows(&self, v: &mut [T], cone_point: bool) {
         for boost in &self.soc3_boosts {
-            boost.apply_forward(v);
+            if cone_point {
+                boost.apply_delta_cone(v, i64::from(boost.shift));
+            } else {
+                boost.apply_forward(v);
+            }
         }
         for &(row, shift) in &self.lin_shifts {
             if row < v.len() {
@@ -236,8 +220,7 @@ where
         limit: usize,
     ) {
         let src_soc = &src_soc_all[..src_soc_all.partition_point(|b| b.r0 + 3 <= limit)];
-        let dst_soc =
-            &self.soc3_boosts[..self.soc3_boosts.partition_point(|b| b.r0 + 3 <= limit)];
+        let dst_soc = &self.soc3_boosts[..self.soc3_boosts.partition_point(|b| b.r0 + 3 <= limit)];
         if src_soc != dst_soc {
             let (mut i, mut j) = (0, 0);
             while i < src_soc.len() || j < dst_soc.len() {
@@ -373,7 +356,11 @@ mod tests {
         let b = vec![one, one, zero, one, one, zero, zero, zero];
         let p = CscMatrix::<F>::zeros((2, 2));
         let q = vec![-one, -one];
-        let cones = vec![SecondOrderConeT(3), SecondOrderConeT(3), NonnegativeConeT(2)];
+        let cones = vec![
+            SecondOrderConeT(3),
+            SecondOrderConeT(3),
+            NonnegativeConeT(2),
+        ];
         let mut settings = DefaultSettings::<F>::default();
         settings.verbose = false;
         let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
@@ -393,12 +380,18 @@ mod tests {
         let err1 = (solver.solution.x[1] - want_x1).abs().to_f64().unwrap();
         // On a smooth circle boundary, O(tol_gap) objective error gives O(sqrt(tol_gap)) coordinate error.
         assert!(err_obj < 1e-35, "err_obj={err_obj:.3e}");
-        assert!(err0 < 1e-18 && err1 < 1e-18, "err0={err0:.3e} err1={err1:.3e}");
+        assert!(
+            err0 < 1e-18 && err1 < 1e-18,
+            "err0={err0:.3e} err1={err1:.3e}"
+        );
         // Verify unscaled primal & dual feasibility on the original unboosted (A, b, q).
         let mut ax_s = vec![zero; 8];
         a.gemv(&mut ax_s, &solver.solution.x, one, zero);
         for i in 0..8 {
-            let r = (ax_s[i] + solver.solution.s[i] - b[i]).abs().to_f64().unwrap();
+            let r = (ax_s[i] + solver.solution.s[i] - b[i])
+                .abs()
+                .to_f64()
+                .unwrap();
             assert!(r < 1e-30, "unscaled primal residual row {i}: {r:.3e}");
         }
         let mut atz_q = q.clone();
@@ -421,6 +414,157 @@ mod tests {
             (s2.solution.obj_val - want_obj).abs().to_f64().unwrap() < 1e-35,
             "warm-started boosted solve diverged"
         );
+    }
+
+    #[test]
+    fn inverse_slack_rounds_up_once_only_for_interior_data() {
+        type F = sdpx_arithmetic::Bits256;
+        let boost = Soc3Boost {
+            r0: 0,
+            axis: 1,
+            sign_pos: true,
+            shift: 200,
+        };
+        let (one, zero) = (F::one(), F::zero());
+        let half = one.scale_pow2(-1);
+        let mut s = [one, zero, half];
+        let mut linear = s;
+        boost.apply_inverse(&mut linear);
+        boost.apply_inverse_cone(&mut s);
+        assert_eq!(s[0] - linear[0], one.scale_pow2(-256));
+        assert_eq!(s[1..], linear[1..]);
+        assert!(F::dot_slices(&[s[0], -s[1], -s[2]], &s) >= zero);
+        let mut exterior = [one, zero, one + one];
+        let mut expected = exterior;
+        boost.apply_inverse(&mut expected);
+        boost.apply_inverse_cone(&mut exterior);
+        assert_eq!(exterior, expected);
+    }
+
+    #[test]
+    fn dual_rounding_repairs_one_ulp_but_not_a_lost_light_coordinate() {
+        type F = sdpx_arithmetic::Bits256;
+        let one = F::one();
+        let two = one + one;
+        let src = [
+            two + one.scale_pow2(-3),
+            one.scale_pow2(-3),
+            two + one.scale_pow2(-4),
+        ];
+        let margin = |v: &[F; 3]| F::dot_slices(&[v[0], -v[1], -v[2]], v);
+        assert!(margin(&src) > F::zero());
+        for shift in [127, 200] {
+            let boost = Soc3Boost {
+                r0: 0,
+                axis: 1,
+                sign_pos: true,
+                shift,
+            };
+            let mut linear = src;
+            let mut rounded = src;
+            boost.apply_forward(&mut linear);
+            boost.apply_delta_cone(&mut rounded, i64::from(shift));
+            assert!(margin(&linear) < F::zero());
+            if shift == 127 {
+                assert_eq!(rounded[0] - linear[0], one.scale_pow2(-1));
+                assert_eq!(rounded[1..], linear[1..]);
+                assert!(margin(&rounded) >= F::zero());
+            } else {
+                assert_eq!(linear[0], -linear[1]);
+                assert_eq!(rounded, linear);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_partial_updates_do_not_invert_extreme_boosts() {
+        type F = sdpx_arithmetic::Bits256;
+        let (one, zero) = (F::one(), F::zero());
+        let a = CscMatrix::from(&[
+            [zero],
+            [zero],
+            [one.scale_pow2(-400)],
+            [one.scale_pow2(-20)],
+        ]);
+        let p = CscMatrix::identity(1);
+        let cones = [SecondOrderConeT(3), NonnegativeConeT(1)];
+        let settings = DefaultSettings::<F> {
+            presolve_enable: false,
+            verbose: false,
+            ..Default::default()
+        };
+        let make = |axis| {
+            DefaultSolver::new(
+                &p,
+                &[-one],
+                &a,
+                &[one, zero, axis, zero],
+                &cones,
+                settings.clone(),
+            )
+            .unwrap()
+        };
+        let near = make(-one + one.scale_pow2(-160));
+        assert!(near.data.equilibration.soc3_boosts.is_empty());
+        let mut solver = make(-one);
+        assert!(solver.data.equilibration.soc3_boosts[0].shift > 190);
+        assert!(!solver.data.equilibration.lin_shifts.is_empty());
+        let mut raw = vec![one, zero, -one, zero];
+        for (i, x) in [
+            (2, zero),
+            (1, one.scale_pow2(-220)),
+            (2, -one),
+            (3, one + one),
+            (1, zero),
+        ] {
+            raw[i] = x;
+            solver.update_b(&(vec![i], vec![x])).unwrap();
+            let eq = &solver.data.equilibration;
+            let mut expected = raw.clone();
+            eq.apply_row_boost(&mut expected);
+            expected.hadamard(&eq.e);
+            assert_eq!(solver.data.b, expected);
+            assert_eq!(solver.data.get_normb(), raw.norm_inf());
+        }
+        let before = solver.data.b.clone();
+        assert!(solver.update_b(&(vec![0, 4], vec![zero, one])).is_err());
+        assert_eq!(solver.data.b, before);
+        assert_eq!(solver.data.boost_input.as_ref().unwrap().b, raw);
+        solver.update_q(&(vec![0], vec![-one - one])).unwrap();
+        assert_eq!(solver.data.boost_input.as_ref().unwrap().q, [-one - one]);
+
+        #[cfg(feature = "serde")]
+        {
+            use crate::solver::{JsonProblem, SolverJSONReadWrite};
+            use std::io::Seek;
+            let mut file = tempfile::tempfile().unwrap();
+            solver.save_to_file(&mut file).unwrap();
+            file.rewind().unwrap();
+            let saved = JsonProblem::<F>::read(file).unwrap();
+            assert_eq!(saved.P, p);
+            assert_eq!(saved.A, a);
+            assert_eq!(saved.q, [-one - one]);
+            assert_eq!(saved.b, raw);
+        }
+
+        // After a partial update L(1, 0, 0) rounds to an exact boundary
+        // ray. Its inverse is feasible in Q3, but violates Ax + s = b.
+        solver.update_b(&[one, zero, zero, zero][..]).unwrap();
+        let mut v = solver.variables.copy_of();
+        v.x.fill(zero);
+        v.z.fill(zero);
+        v.s.copy_from_slice(&[one, zero, zero, zero]);
+        let eq = &solver.data.equilibration;
+        eq.apply_row_boost(&mut v.s);
+        eq.apply_row_unboost_cone(&mut v.s);
+        assert!(solver
+            .data
+            .boost_input
+            .as_ref()
+            .unwrap()
+            .measure(&v, &mut solver.info));
+        assert!(solver.info.res_primal > one.scale_pow2(-3));
+        assert_eq!(solver.info.gap_abs, zero);
     }
 
     #[test]
@@ -455,7 +599,12 @@ mod tests {
         settings.presolve_enable = false;
         let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
         assert!(
-            solver.data.equilibration.soc3_boosts.iter().any(|b| b.shift >= 190),
+            solver
+                .data
+                .equilibration
+                .soc3_boosts
+                .iter()
+                .any(|b| b.shift >= 190),
             "expected extreme shift >= 190 on 2^(-400) cone"
         );
         solver.solve();
@@ -494,6 +643,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ckpt_path = dir.path().join("extreme_boost.ckpt");
         solver.write_warm_checkpoint(&ckpt_path).unwrap();
+        assert_eq!(&std::fs::read(&ckpt_path).unwrap()[..8], b"SDPXCKP4");
 
         let c2 = F::from_f64(0.5).unwrap();
         let q3 = vec![-one, -c2];
@@ -510,8 +660,90 @@ mod tests {
         assert_eq!(s_disk.solution.status, SolverStatus::Solved);
         // max (x0 + 0.5 x1) on (x0 - 1)^2 + x1^2 <= 1 -> -(1 + sqrt(1.25))
         let want_disk = -(one + F::from_f64(1.25).unwrap().sqrt());
-        let err_disk = (s_disk.solution.obj_val - want_disk).abs().to_f64().unwrap();
-        assert!(err_disk < 1e-35, "disk warm-checkpoint extreme-boost err={err_disk:.3e}");
+        let err_disk = (s_disk.solution.obj_val - want_disk)
+            .abs()
+            .to_f64()
+            .unwrap();
+        assert!(
+            err_disk < 1e-35,
+            "disk warm-checkpoint extreme-boost err={err_disk:.3e}"
+        );
+    }
+
+    #[test]
+    fn extreme_q3_certifies_the_returned_dual_and_rejects_an_essential_multiplier() {
+        fn run<const N: usize>(transverse: i64, expect: SolverStatus) {
+            use sdpx_arithmetic::MpFloat;
+            let (one, zero) = (MpFloat::<N>::one(), MpFloat::<N>::zero());
+            let cones = [
+                SecondOrderConeT(3),
+                SecondOrderConeT(3),
+                NonnegativeConeT(2),
+            ];
+            let a = CscMatrix::new(
+                8,
+                2,
+                vec![0, 3, 6],
+                vec![1, 4, 6, 2, 5, 7],
+                vec![
+                    one,
+                    one.scale_pow2(-400),
+                    -one.scale_pow2(-20),
+                    -one,
+                    -one.scale_pow2(transverse),
+                    one,
+                ],
+            );
+            let p = CscMatrix::zeros((2, 2));
+            let q = [-one, -one];
+            let b = [one, one, zero, one, one, zero, zero, one + one];
+            let settings = DefaultSettings {
+                verbose: false,
+                ..Default::default()
+            };
+            let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
+            solver.solve();
+            let sol = &solver.solution;
+            assert_eq!(sol.status, expect);
+            assert_eq!(solver.info.status, expect);
+            if expect != SolverStatus::Solved {
+                return;
+            }
+            for v in [&sol.s, &sol.z] {
+                for c in v[..6].chunks_exact(3) {
+                    assert!(c[0] >= zero && MpFloat::dot_slices(&[c[0], -c[1], -c[2]], c) >= zero);
+                }
+            }
+            let mut rd = q.to_vec();
+            a.t().gemv(&mut rd, &sol.z, one, one);
+            let mut rp = sol.s.clone();
+            a.gemv(&mut rp, &sol.x, one, one);
+            let tol = solver.settings.tol_feas;
+            assert!(rd.iter().all(|v| v.abs() < tol));
+            assert!(rp.iter().zip(b).all(|(&s, rhs)| (s - rhs).abs() < tol));
+            assert_eq!(sol.obj_val_dual, -MpFloat::dot_slices(&b, &sol.z));
+            assert!(
+                (sol.obj_val - sol.obj_val_dual).abs() / sol.obj_val.abs()
+                    < solver.settings.tol_gap_rel
+            );
+            let sz = MpFloat::dot_slices(&sol.s, &sol.z).abs();
+            assert!(
+                sz < solver.settings.tol_gap_abs
+                    || sz / sol.obj_val.abs() < solver.settings.tol_gap_rel
+            );
+            if N == 4 {
+                assert!(sol.z[3..6].iter().all(|&v| v == zero));
+                // Checkpoint retains the interior iterate, not a zeroed block.
+                assert!(solver.step_lhs.z[3] > zero);
+                assert!(MpFloat::dot_slices(&sol.s, &sol.z).abs() < solver.settings.tol_gap_abs);
+            }
+        }
+        run::<4>(-200, SolverStatus::Solved);
+        // At 512 bits the affine gap passes one iteration before s'z.
+        run::<8>(-200, SolverStatus::Solved);
+        run::<4>(-198, SolverStatus::NumericalError);
+        run::<8>(-198, SolverStatus::NumericalError);
+        run::<16>(-198, SolverStatus::Solved);
     }
 
     #[test]
@@ -537,7 +769,11 @@ mod tests {
         a.set_entry((6, 0), -one);
         a.set_entry((7, 1), one);
         let b = vec![one, one, zero, one, one, zero, zero, two];
-        let cones = vec![SecondOrderConeT(3), SecondOrderConeT(3), NonnegativeConeT(2)];
+        let cones = vec![
+            SecondOrderConeT(3),
+            SecondOrderConeT(3),
+            NonnegativeConeT(2),
+        ];
         let mut settings = DefaultSettings::<F>::default();
         settings.verbose = false;
         settings.presolve_enable = false;

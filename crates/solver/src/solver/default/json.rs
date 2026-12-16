@@ -400,28 +400,28 @@ where
                 "sampled solver export cannot preserve original factors; use JsonProblem::write before constructing the solver",
             ));
         }
+        // The inverse of an extreme row boost need not be representable.
+        // Reuse the same original data that certifies the returned point.
+        let raw = self.data.boost_input.as_ref();
         let mut json_data = JsonProblem {
-            P: self.data.P.clone(),
-            q: self.data.q.clone(),
-            A: self.data.A.clone(),
-            b: self.data.b.clone(),
+            P: raw.map_or(&self.data.P, |d| &d.P).clone(),
+            q: raw.map_or(&self.data.q, |d| &d.q).clone(),
+            A: raw.map_or(&self.data.A, |d| &d.A).clone(),
+            b: raw.map_or(&self.data.b, |d| &d.b).clone(),
             cones: self.data.cones.clone(),
             settings: self.settings.clone(),
             sampled: Vec::new(),
         };
 
-        // restore scaling to original
-        let dinv = &self.data.equilibration.dinv;
-        let einv = &self.data.equilibration.einv;
-        let c = &self.data.equilibration.c;
-
-        json_data.P.lrscale(dinv, dinv);
-        json_data.q.hadamard(dinv);
-        json_data.P.scale(c.recip());
-        json_data.q.scale(c.recip());
-
-        json_data.A.lrscale(einv, dinv);
-        json_data.b.hadamard(einv);
+        if raw.is_none() {
+            let eq = &self.data.equilibration;
+            json_data.P.lrscale(&eq.dinv, &eq.dinv);
+            json_data.q.hadamard(&eq.dinv);
+            json_data.P.scale(eq.c.recip());
+            json_data.q.scale(eq.c.recip());
+            json_data.A.lrscale(&eq.einv, &eq.dinv);
+            json_data.b.hadamard(&eq.einv);
+        }
 
         // sanitize settings to remove values that
         // can't be serialized, i.e. infs

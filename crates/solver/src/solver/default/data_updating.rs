@@ -43,9 +43,18 @@ where
         let d = &self.data.equilibration.d;
         let c = self.data.equilibration.c;
         data.update_vector(&mut self.data.q, d, Some(c))?;
-        if let Some((jump_q, _, _)) = &mut self.data.jump {
-            let ones = vec![T::one(); jump_q.len()];
-            data.update_vector(jump_q, &ones, None)?;
+        let unscaled_q = self
+            .data
+            .boost_input
+            .as_mut()
+            .map(|raw| &mut raw.q)
+            .or_else(|| self.data.jump.as_mut().map(|(q, _, _)| q));
+        if let Some(raw) = unscaled_q {
+            crate::algebra::scratch::with_scratch(|unit: &mut Vec<T>| {
+                unit.clear();
+                unit.resize(raw.len(), T::one());
+                data.update_vector(raw, unit, None)
+            })?;
         }
 
         // flush unscaled norm. Will be recalculated during solve
@@ -61,69 +70,44 @@ where
     ) -> Result<(), DataUpdateError> {
         self.check_data_update_allowed()?;
         let eq = &self.data.equilibration;
-        if !eq.has_row_automorphisms() {
-            data.update_vector(&mut self.data.b, &eq.e, None)?;
-        } else {
-            let m = self.data.b.len();
-            // Probe touched indices without modifying `self.data.b`: for every scalar
-            // `v` (finite, +-inf, or NaN), `v * 0` is either `+-0` or `NaN`, never `1`.
-            let zeros = vec![T::zero(); m];
-            let mut touched = vec![T::one(); m];
-            data.update_vector(&mut touched, &zeros, None)?;
-            if touched.iter().any(|&t| !(t == T::one())) {
-                let ones = vec![T::one(); m];
-                let mut raw = vec![T::zero(); m];
-                data.update_vector(&mut raw, &ones, None)?;
-                let is_touched = |r: usize| !(touched[r] == T::one());
-
-                let mut special = vec![false; m];
-                for boost in &eq.soc3_boosts {
-                    let r0 = boost.r0;
-                    special[r0] = true;
-                    special[r0 + 1] = true;
-                    special[r0 + 2] = true;
-                    let (t0, t1, t2) = (is_touched(r0), is_touched(r0 + 1), is_touched(r0 + 2));
-                    if !(t0 || t1 || t2) {
-                        continue;
-                    }
-                    let local_boost = crate::solver::default::Soc3Boost { r0: 0, ..*boost };
-                    let mut blk = if t0 && t1 && t2 {
-                        [raw[r0], raw[r0 + 1], raw[r0 + 2]]
+        if let Some(input) = self.data.boost_input.as_mut() {
+            let raw = &mut input.b;
+            // A large Q3 boost can make the inverse unrecoverable at the
+            // working precision. Apply the user's update once in original
+            // coordinates. Keep every unchanged scaled block bit for bit.
+            let b = &mut self.data.b;
+            crate::algebra::scratch::with_scratch(|(next, unit): &mut (Vec<T>, Vec<T>)| {
+                next.clone_from(raw);
+                unit.clear();
+                unit.resize(raw.len(), T::one());
+                data.update_vector(next, unit, None)?;
+                let mut soc = eq.soc3_boosts.iter().peekable();
+                let mut lin = eq.lin_shifts.iter().peekable();
+                let mut i = 0;
+                while i < raw.len() {
+                    if let Some(boost) = soc.next_if(|s| s.r0 == i) {
+                        let rows = i..i + 3;
+                        if raw[rows.clone()] != next[rows.clone()] {
+                            b[rows.clone()].copy_from_slice(&next[rows.clone()]);
+                            boost.apply_forward(b);
+                            b[rows.clone()].hadamard(&eq.e[rows]);
+                        }
+                        i += 3;
                     } else {
-                        let mut cur = [
-                            self.data.b[r0] * eq.einv[r0],
-                            self.data.b[r0 + 1] * eq.einv[r0 + 1],
-                            self.data.b[r0 + 2] * eq.einv[r0 + 2],
-                        ];
-                        local_boost.apply_inverse(&mut cur);
-                        if t0 {
-                            cur[0] = raw[r0];
+                        let shift = lin.next_if(|&&(r, _)| r == i);
+                        if raw[i] != next[i] {
+                            b[i] =
+                                shift.map_or(next[i], |&(_, sh)| next[i].scale_pow2(sh)) * eq.e[i];
                         }
-                        if t1 {
-                            cur[1] = raw[r0 + 1];
-                        }
-                        if t2 {
-                            cur[2] = raw[r0 + 2];
-                        }
-                        cur
-                    };
-                    local_boost.apply_forward(&mut blk);
-                    self.data.b[r0] = blk[0] * eq.e[r0];
-                    self.data.b[r0 + 1] = blk[1] * eq.e[r0 + 1];
-                    self.data.b[r0 + 2] = blk[2] * eq.e[r0 + 2];
-                }
-                for &(r, sh) in &eq.lin_shifts {
-                    special[r] = true;
-                    if is_touched(r) {
-                        self.data.b[r] = raw[r].scale_pow2(sh) * eq.e[r];
+                        i += 1;
                     }
                 }
-                for r in 0..m {
-                    if !special[r] && is_touched(r) {
-                        self.data.b[r] = raw[r] * eq.e[r];
-                    }
-                }
-            }
+                std::mem::swap(raw, next);
+                Ok::<_, SparseFormatError>(())
+            })?;
+        } else {
+            debug_assert!(!eq.has_row_automorphisms());
+            data.update_vector(&mut self.data.b, &eq.e, None)?;
         }
 
         // flush unscaled norm. Will be recalculated during solve

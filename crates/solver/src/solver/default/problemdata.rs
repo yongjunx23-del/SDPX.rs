@@ -26,6 +26,8 @@ pub struct DefaultProblemData<T> {
     pub(crate) sampled_input: bool,
     /// The vector b in the constraints
     pub b: Vec<T>,
+    /// Retain the pre-boost problem only when a Q3 transformation was used.
+    pub(crate) boost_input: Option<Box<BoostInput<T>>>,
     /// Vector of cones in the problem
     pub cones: Vec<SupportedConeT<T>>,
     /// Number of variables
@@ -50,6 +52,51 @@ pub struct DefaultProblemData<T> {
         Vec<SupportedConeT<T>>,
         std::sync::Arc<SampledOperator<T>>,
     )>,
+}
+
+pub(crate) struct BoostInput<T> {
+    pub(super) A: CscMatrix<T>,
+    pub(super) P: CscMatrix<T>,
+    pub(super) q: Vec<T>,
+    pub(super) b: Vec<T>,
+}
+
+impl<T: FloatT> BoostInput<T> {
+    /// Check the actual unscaled point. A large boost can round away a
+    /// light-cone component even if the *scaled* residual is exactly zero.
+    /// Coordinates here are after presolve, before both L and Ruiz.
+    pub(crate) fn measure(&self, v: &DefaultVariables<T>, info: &mut DefaultInfo<T>) -> bool {
+        let (x, s, z) = (&v.x, &v.s, &v.z);
+        let (zero, one) = (T::zero(), T::one());
+        let nx = x.norm();
+        let sp = self.b.norm_inf() + nx + s.norm();
+        let sd = self.q.norm_inf() + nx + z.norm();
+        if !sp.is_finite() || !sd.is_finite() {
+            return false;
+        }
+        crate::algebra::scratch::with_scratch(|r: &mut Vec<T>| {
+            r.clone_from(s);
+            self.A.gemv(r, x, one, one);
+            r.axpby(-one, &self.b, one);
+            info.res_primal = r.norm() / T::max(one, sp);
+
+            r.resize(x.len(), zero);
+            let quad = if self.P.nnz() == 0 {
+                r.fill(zero);
+                zero
+            } else {
+                self.P.sym_up().symv(r, x, one, zero);
+                x.dot(r) / (one + one)
+            };
+            r.axpby(one, &self.q, one);
+            self.A.t().gemv(r, z, one, one);
+            info.res_dual = r.norm() / T::max(one, sd);
+            info.cost_primal = self.q.dot(x) + quad + info.objective_offset;
+            info.cost_dual = -self.b.dot(z) - quad + info.objective_offset;
+            info.update_gaps();
+            info.cost_primal.is_finite() && info.cost_dual.is_finite()
+        })
+    }
 }
 
 impl<T> DefaultProblemData<T>
@@ -235,8 +282,11 @@ where
             A: A_new,
             sampled_matrix_stats: None,
             sampled: None,
-            sampled_input: false,
+            // install_sampled runs *after* equilibration. A boost on the
+            // temporary CSC would be lost when installing its linear rows.
+            sampled_input: sampled.is_some(),
             b: b_new,
+            boost_input: None,
             cones: cones_new,
             n,
             m,
@@ -292,7 +342,10 @@ where
         if let Some(norm) = self.normb {
             norm
         } else {
-            let norm = self.equilibration.unscaled_primal_row_norm_inf(&self.b);
+            let norm = self.boost_input.as_ref().map_or_else(
+                || self.equilibration.unscaled_primal_row_norm_inf(&self.b),
+                |raw| raw.b.norm_inf(),
+            );
             self.normb = Some(norm);
             norm
         }
@@ -579,8 +632,8 @@ where
     /// Detect light-cone-aligned `Q_3` cones whose apex row is constant
     /// (`A[r0, :] == 0`, `b[r0] > 0`, `b[r0 + axis] == ±b[r0]`, `b[r0 + other] == 0`)
     /// with tiny spatial row norm `‖A[r0+1..r0+3, :]‖_∞ ≪ b[r0]`, and apply an
-    /// exact power-of-two `SO^+(1,1)` Lorentz boost `L` (`g = 2^(2p)`, `2p <= prec - 64`)
-    /// to `(A, b)`. This balances `s_0 ± s_axis` without rounding error and keeps
+    /// power-of-two Lorentz boost `L` (`g = 2^(2p)`) to `(A, b)`.
+    /// This balances `s_0 ± s_axis` at the working precision and keeps
     /// `A[r0, :]` proportional to `A[r0 + axis, :]` for automatic 2-row compression.
     fn apply_soc3_lorentz_boosts(
         &mut self,
@@ -588,14 +641,15 @@ where
         pool: Option<&rayon::ThreadPool>,
     ) {
         if !T::IS_MPFR
-            || self.sampled.is_some()
+            || self.sampled_input
             || std::env::var("SDPX_SOC3_AUTO_BOOST").as_deref() == Ok("0")
         {
             return;
         }
-        let has_soc3 = cones.iter().zip(&cones.rng_cones).any(|(cone, rng)| {
-            matches!(cone, SupportedCone::SecondOrderCone(_)) && rng.len() == 3
-        });
+        let has_soc3 = cones
+            .iter()
+            .zip(&cones.rng_cones)
+            .any(|(cone, rng)| matches!(cone, SupportedCone::SecondOrderCone(_)) && rng.len() == 3);
         if !has_soc3 {
             return;
         }
@@ -607,7 +661,6 @@ where
         let mut row_max = vec![T::zero(); self.m];
         kkt_col_norms_pooled(&self.P, &self.A, &mut dwork, &mut row_max, pool);
 
-        let tol_eq = T::from_f64(1e-12).unwrap();
         let mut boosts: Vec<Soc3Boost> = Vec::new();
         for (cone, rng) in cones.iter().zip(&cones.rng_cones) {
             if !matches!(cone, SupportedCone::SecondOrderCone(_)) || rng.len() != 3 {
@@ -620,9 +673,9 @@ where
             }
             let b1 = self.b[r0 + 1];
             let b2 = self.b[r0 + 2];
-            let axis = if b2.is_zero() && (b1.abs() - b0).abs() <= b0 * tol_eq {
+            let axis = if b2.is_zero() && b1.abs() == b0 {
                 1u8
-            } else if b1.is_zero() && (b2.abs() - b0).abs() <= b0 * tol_eq {
+            } else if b1.is_zero() && b2.abs() == b0 {
                 2u8
             } else {
                 continue;
@@ -692,11 +745,6 @@ where
             }
         }
 
-        // Apply `L` to `b` in place.
-        for boost in &boosts {
-            boost.apply_forward(&mut self.b);
-        }
-
         // Map spatial rows of boosted cones to `(boost_idx, is_axis)` and rebuild `A`
         // column-by-column in parallel while preserving strictly sorted row indices.
         const NONE: usize = usize::MAX;
@@ -724,65 +772,103 @@ where
 
         let (m, n) = self.A.size();
         let (colptr, rowval, nzval) = (&self.A.colptr, &self.A.rowval, &self.A.nzval);
-        let build_col = |j: usize| -> (Vec<usize>, Vec<T>) {
-            let start = colptr[j];
-            let end = colptr[j + 1];
-            let mut r_out = Vec::with_capacity((end - start) * 3 / 2 + 4);
-            let mut v_out = Vec::with_capacity((end - start) * 3 / 2 + 4);
-            for p in start..end {
+        // The axial coefficient creates an apex entry. In sorted CSC it
+        // follows the apex (possibly stored as zero) by at most two slots.
+        // Place it before the transverse entry when the axis is 2.
+        let apex = |p: usize, first: usize, boost: &Soc3Boost| {
+            let back = usize::from(boost.axis == 2 && p > first && rowval[p - 1] == boost.r0 + 1);
+            let stored = p - back > first && rowval[p - back - 1] == boost.r0;
+            (back, stored)
+        };
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0);
+        let mut nnz = 0;
+        for j in 0..n {
+            let first = colptr[j];
+            nnz += colptr[j + 1] - first;
+            for p in first..colptr[j + 1] {
                 let row = rowval[p];
-                let val = nzval[p];
-                let bidx = row_to_boost[row];
-                if bidx == NONE {
-                    let sh = row_lin_shift[row];
-                    r_out.push(row);
-                    v_out.push(if sh != 0 { val.scale_pow2(sh) } else { val });
-                    continue;
-                }
-                let boost = &boosts[bidx];
-                let (c0, ck, cj) = coeffs[bidx];
-                if row == boost.r0 + boost.axis as usize {
-                    let v0 = c0 * val;
-                    let vk = ck * val;
-                    if boost.axis == 2 && r_out.last() == Some(&(boost.r0 + 1)) {
-                        // Keep strictly sorted order: `r0 < r0+1 < r0+2`.
-                        let prev_r = r_out.pop().unwrap();
-                        let prev_v = v_out.pop().unwrap();
-                        r_out.push(boost.r0);
-                        v_out.push(v0);
-                        r_out.push(prev_r);
-                        v_out.push(prev_v);
-                    } else {
-                        r_out.push(boost.r0);
-                        v_out.push(v0);
+                if let Some(boost) = boosts.get(row_to_boost[row]) {
+                    if row == boost.r0 + boost.axis as usize && !apex(p, first, boost).1 {
+                        nnz += 1;
                     }
-                    r_out.push(row);
-                    v_out.push(vk);
-                } else {
-                    r_out.push(row);
-                    v_out.push(cj * val);
                 }
             }
-            (r_out, v_out)
-        };
-        let cols: Vec<(Vec<usize>, Vec<T>)> = match pool {
-            Some(p) if p.current_num_threads() > 1 && n >= 8 => {
-                use rayon::prelude::*;
-                p.install(|| (0..n).into_par_iter().map(build_col).collect())
-            }
-            _ => (0..n).map(build_col).collect(),
-        };
-        let total_nnz: usize = cols.iter().map(|(r, _)| r.len()).sum();
-        let mut new_colptr = Vec::with_capacity(n + 1);
-        let mut new_rowval = Vec::with_capacity(total_nnz);
-        let mut new_nzval = Vec::with_capacity(total_nnz);
-        new_colptr.push(0);
-        for (r_col, v_col) in cols {
-            new_rowval.extend_from_slice(&r_col);
-            new_nzval.extend_from_slice(&v_col);
-            new_colptr.push(new_rowval.len());
+            offsets.push(nnz);
         }
-        self.A = CscMatrix::new(m, n, new_colptr, new_rowval, new_nzval);
+        let mut rows = vec![0; nnz];
+        let mut values = vec![T::zero(); nnz];
+        let fill = |(start, end, rows, values): (usize, usize, &mut [usize], &mut [T])| {
+            let mut out = 0;
+            for j in start..end {
+                let first = colptr[j];
+                for p in first..colptr[j + 1] {
+                    let (row, val) = (rowval[p], nzval[p]);
+                    let idx = row_to_boost[row];
+                    let value = if idx == NONE {
+                        let sh = row_lin_shift[row];
+                        if sh == 0 {
+                            val
+                        } else {
+                            val.scale_pow2(sh)
+                        }
+                    } else {
+                        let boost = &boosts[idx];
+                        let (c0, ck, cj) = coeffs[idx];
+                        if row == boost.r0 + boost.axis as usize {
+                            let (back, stored) = apex(p, first, boost);
+                            let at = out - back;
+                            if stored {
+                                values[at - 1] = c0 * val;
+                            } else {
+                                if back != 0 {
+                                    rows[out] = rows[at];
+                                    values[out] = values[at];
+                                }
+                                rows[at] = boost.r0;
+                                values[at] = c0 * val;
+                                out += 1;
+                            }
+                            ck * val
+                        } else {
+                            cj * val
+                        }
+                    };
+                    rows[out] = row;
+                    values[out] = value;
+                    out += 1;
+                }
+            }
+            debug_assert_eq!(out, rows.len());
+        };
+        // Disjoint contiguous column ranges. No per-column buffers or
+        // concatenation pass. Avoid waking the pool for small matrices.
+        if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && n >= 8 && nnz >= 8192) {
+            use rayon::prelude::*;
+            let width = n.div_ceil((2 * pool.current_num_threads()).min(nnz / 4096));
+            let mut jobs = Vec::with_capacity(n.div_ceil(width));
+            let (mut r, mut v) = (&mut rows[..], &mut values[..]);
+            for start in (0..n).step_by(width) {
+                let end = (start + width).min(n);
+                let count = offsets[end] - offsets[start];
+                let (r0, r1) = r.split_at_mut(count);
+                let (v0, v1) = v.split_at_mut(count);
+                jobs.push((start, end, r0, v0));
+                (r, v) = (r1, v1);
+            }
+            pool.install(|| jobs.into_par_iter().for_each(fill));
+        } else {
+            fill((0, n, &mut rows, &mut values));
+        }
+        // L b = b on every selected block and b = 0 on shifted orthant
+        // rows. Move the old CSC directly into the final certificate.
+        let boosted = CscMatrix::new(m, n, offsets, rows, values);
+        self.boost_input = Some(Box::new(BoostInput {
+            A: std::mem::replace(&mut self.A, boosted),
+            P: self.P.clone(),
+            q: self.q.clone(),
+            b: self.b.clone(),
+        }));
         self.equilibration.soc3_boosts = boosts;
         self.equilibration.lin_shifts = lin_shifts;
     }
@@ -1008,6 +1094,106 @@ where
 #[cfg(test)]
 mod start_tau_tests {
     use super::*;
+
+    #[test]
+    fn sampled_input_skips_boost_before_operator_installation() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+        let (one, zero) = (F::one(), F::zero());
+        let a = CscMatrix::from(&[
+            [zero],
+            [one.scale_pow2(-80)],
+            [zero],
+            [zero],
+            [zero],
+            [zero],
+        ]);
+        let block = SampledBlock {
+            row_start: 3,
+            column_start: 0,
+            dim: 1,
+            basis_rows: 2,
+            basis_cols: 1,
+            basis: vec![one, one],
+            weights: vec![one],
+        };
+        let cones = [
+            SupportedConeT::SecondOrderConeT(3),
+            SupportedConeT::PSDTriangleConeT(2),
+        ];
+        let solver = DefaultSolver::new_sampled(
+            &CscMatrix::zeros((1, 1)),
+            &[-one],
+            &a,
+            &[one, one, zero, one, zero, one],
+            &cones,
+            vec![block],
+            DefaultSettings {
+                verbose: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(solver.data.sampled_input);
+        assert!(solver.data.boost_input.is_none());
+        assert!(!solver.data.equilibration.has_row_automorphisms());
+    }
+
+    #[test]
+    fn q3_boost_reuses_stored_apex_zeros_and_preserves_csc_order() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+        use SupportedConeT::*;
+        let (one, zero) = (F::one(), F::zero());
+        let n = 1321;
+        let cones = [
+            SecondOrderConeT(3),
+            SecondOrderConeT(3),
+            NonnegativeConeT(1),
+        ];
+        let b = [one, one, zero, one, zero, -one, zero];
+        let (x, y) = (one.scale_pow2(-80), one.scale_pow2(-40));
+        let mut ptr = vec![0];
+        let mut rows = Vec::new();
+        let mut nz = Vec::new();
+        let column = |j: usize| [zero, x, if j % 3 == 0 { zero } else { y }, zero, y, -x, x];
+        for j in 0..n {
+            for (i, v) in column(j).into_iter().enumerate() {
+                // Alternate between stored and absent apex rows.
+                if v != zero || (i + j) % 2 == 0 {
+                    rows.push(i);
+                    nz.push(v);
+                }
+            }
+            ptr.push(nz.len());
+        }
+        let a = CscMatrix::new(7, n, ptr, rows, nz);
+        let p = CscMatrix::zeros((n, n));
+        let settings = DefaultSettings {
+            presolve_enable: false,
+            ..Default::default()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for pool in [None, Some(&pool)] {
+            let mut data = DefaultProblemData::new(&p, &vec![one; n], &a, &b, &cones, &settings);
+            data.apply_soc3_lorentz_boosts(&CompositeCone::new(&cones), pool);
+            assert_eq!(data.equilibration.soc3_boosts.len(), 2);
+            assert!(data.A.nnz() >= 8192);
+            assert!(data.A.check_format().is_ok());
+            for j in 0..n {
+                let mut expected = column(j);
+                data.equilibration.apply_row_boost(&mut expected);
+                let mut actual = [zero; 7];
+                for k in data.A.colptr[j]..data.A.colptr[j + 1] {
+                    actual[data.A.rowval[k]] = data.A.nzval[k];
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     fn tau_for(scale: f64) -> f64 {
         // One well-scaled column and one scaled by `scale`.

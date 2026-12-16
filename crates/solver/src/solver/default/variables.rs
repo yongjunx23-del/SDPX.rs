@@ -1036,8 +1036,12 @@ where
         self.z.hadamard(e).scale(scaleinv * cinv);
         self.s.hadamard(einv).scale(scaleinv);
         if eq.has_row_automorphisms() {
-            eq.apply_row_boost(&mut self.z);
-            eq.apply_row_unboost_cone(&mut self.s);
+            eq.apply_forward_rows(&mut self.z, !is_infeasible);
+            if is_infeasible {
+                eq.apply_row_unboost(&mut self.s);
+            } else {
+                eq.apply_row_unboost_cone(&mut self.s);
+            }
         }
 
         self.τ *= scaleinv;

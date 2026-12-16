@@ -218,16 +218,17 @@ where
             self.res_dual = rx_ns * τinv * cinv / T::max(T::one(), normq + normx + normz);
         }
 
-        // absolute and relative gaps
+        self.update_gaps();
+        self.ktratio = kappa * τinv;
+    }
+
+    pub(crate) fn update_gaps(&mut self) {
         self.gap_abs = T::abs(self.cost_primal - self.cost_dual);
         self.gap_rel = self.gap_abs
             / T::max(
                 T::one(),
                 T::min(T::abs(self.cost_primal), T::abs(self.cost_dual)),
             );
-
-        // κ/τ ratio (scaled)
-        self.ktratio = kappa * τinv;
     }
 }
 
@@ -490,7 +491,7 @@ where
         }
     }
 
-    fn is_solved(&self, tol_gap_abs: T, tol_gap_rel: T, tol_feas: T) -> bool {
+    pub(crate) fn is_solved(&self, tol_gap_abs: T, tol_gap_rel: T, tol_feas: T) -> bool {
         ((self.gap_abs < tol_gap_abs) || (self.gap_rel < tol_gap_rel))
             && (self.res_primal < tol_feas)
             && (self.res_dual < tol_feas)

@@ -741,6 +741,22 @@ impl<T: FloatT> Solver<T> {
             self.info.status = SolverStatus::DualFeasible;
             return Flow::Stop;
         }
+        // On boosted Q3 problems the final check also bounds s'z. At a
+        // nonzero affine residual this can slightly exceed the objective
+        // gap. Use the existing homogeneous dot to continue the IPM while
+        // there is budget, without repeatedly unscaling the whole point.
+        if self.info.status == SolverStatus::Solved
+            && self.data.boost_input.is_some()
+            && state.iter < self.settings.max_iter
+            && self.info.solve_time <= self.settings.time_limit
+        {
+            let tau_inv = T::recip(self.variables.τ);
+            let sz = self.residuals.products.sz * tau_inv * tau_inv / self.data.equilibration.c;
+            if !self.complementarity_ok(sz) {
+                self.info.status = SolverStatus::Unsolved;
+                return Flow::Proceed;
+            }
+        }
         // Slow progress may continue under another scaling strategy.
         match self.strategy_checkpoint_insufficient_progress(state.scaling) {
             StrategyCheckpoint::NoUpdate | StrategyCheckpoint::Fail => Flow::Stop,
@@ -1041,6 +1057,19 @@ impl<T: FloatT> Solver<T> {
         }
     }
 
+    fn refresh_residuals(&mut self, timers: &Timers) {
+        let pool = self.cones.thread_pool();
+        self.residuals
+            .update_with_pool(&self.variables, &self.data, pool.clone());
+        self.info.update_with_pool(
+            &mut self.data,
+            &self.variables,
+            &self.residuals,
+            timers,
+            pool,
+        );
+    }
+
     /// Status refinement and solution extraction after the main loop.
     fn finish(&mut self, timers: &Timers, mut snapshot_id: Option<Identity>) {
         self.info
@@ -1048,15 +1077,7 @@ impl<T: FloatT> Solver<T> {
         if self.info.status == SolverStatus::InsufficientProgress {
             // Rollback restored the iterate; recompute its residuals and
             // infeasibility products before the reduced convergence test.
-            self.residuals
-                .update_with_pool(&self.variables, &self.data, self.cones.thread_pool());
-            self.info.update_with_pool(
-                &mut self.data,
-                &self.variables,
-                &self.residuals,
-                timers,
-                self.cones.thread_pool(),
-            );
+            self.refresh_residuals(timers);
         }
         self.info.post_process(&self.residuals, &self.settings);
         // Preserve the pre-unscale internal iterate for zero-disk warm starts
@@ -1073,7 +1094,102 @@ impl<T: FloatT> Solver<T> {
         }
         self.solution
             .post_process(&self.data, &mut self.variables, &self.info);
+        if self.info.status == SolverStatus::Solved
+            && !self.data.equilibration.soc3_boosts.is_empty()
+            && !self.certify_boosted_solution(timers)
+        {
+            self.info.status = SolverStatus::NumericalError;
+            self.solution.status = SolverStatus::NumericalError;
+        }
         crate::algebra::scratch::trim_all_caches(self.cones.thread_pool().as_deref());
+    }
+
+    fn complementarity_ok(&self, sz: T) -> bool {
+        let scale = T::max(
+            T::one(),
+            T::min(self.info.cost_primal.abs(), self.info.cost_dual.abs()),
+        );
+        sz.abs() < self.settings.tol_gap_abs || sz.abs() / scale < self.settings.tol_gap_rel
+    }
+
+    /// At an extreme Q3 boost the two leading dual entries can round to
+    /// opposite values while the transverse entry is nonzero. Increasing
+    /// the leading entry by one ulp could change b'z by many orders of
+    /// magnitude. A strictly interior slack has only one complementary
+    /// multiplier, zero. Try that witness and require a fresh full solve
+    /// certificate. Keep the interior IPM iterate in step_lhs for restarts.
+    fn certify_boosted_solution(&mut self, timers: &Timers) -> bool {
+        let margin = |v: &[T]| T::dot_slices(&[v[0], -v[1], -v[2]], v);
+        let mut inactive = Vec::new();
+        let mut valid = true;
+        for boost in &self.data.equilibration.soc3_boosts {
+            let rows = boost.r0..boost.r0 + 3;
+            let s = &self.variables.s[rows.clone()];
+            let z = &self.variables.z[rows.clone()];
+            let slack = margin(s);
+            valid &= s[0] >= T::zero() && slack >= T::zero() && slack.is_finite();
+            let dual = margin(z);
+            if z[0] >= T::zero() && dual >= T::zero() && dual.is_finite() {
+                continue;
+            }
+            let old = &self.step_lhs.z[rows.clone()];
+            if !(slack > T::zero()
+                && z[0] > T::zero()
+                && z[boost.axis as usize] == if boost.sign_pos { -z[0] } else { z[0] }
+                && z.is_finite()
+                && dual < T::zero()
+                && old[0] > T::zero()
+                && margin(old) >= T::zero())
+            {
+                valid = false;
+                break;
+            }
+            inactive.push(rows);
+        }
+        if !crate::mpi::all_succeeded(valid) {
+            return false;
+        }
+        let recover = !crate::mpi::all_succeeded(inactive.is_empty());
+        if recover {
+            self.variables.copy_from(&self.step_lhs);
+            for rows in &inactive {
+                self.variables.z[rows.clone()].fill(T::zero());
+            }
+            self.refresh_residuals(timers);
+            self.solution
+                .post_process(&self.data, &mut self.variables, &self.info);
+        }
+
+        let settings = &self.settings;
+        let passes = |info: &DefaultInfo<T>| {
+            info.is_solved(
+                settings.tol_gap_abs,
+                settings.tol_gap_rel,
+                settings.tol_feas,
+            )
+        };
+        let scaled_ok = passes(&self.info);
+        let raw = self.data.boost_input.as_ref().unwrap();
+        let measured = raw.measure(&self.variables, &mut self.info);
+        self.solution.obj_val = self.info.cost_primal;
+        self.solution.obj_val_dual = self.info.cost_dual;
+        self.solution.r_prim = self.info.res_primal;
+        self.solution.r_dual = self.info.res_dual;
+        let ok = scaled_ok
+            && measured
+            && passes(&self.info)
+            && self.complementarity_ok(self.solution.s.dot(&self.solution.z));
+        let ok = crate::mpi::all_succeeded(ok);
+        if crate::receipt::profile_requested() {
+            eprintln!("Q3_RECOVERY blocks={} certified={ok}", inactive.len());
+        }
+        if recover && !ok {
+            self.variables.copy_from(&self.step_lhs);
+            self.refresh_residuals(timers);
+            self.solution
+                .post_process(&self.data, &mut self.variables, &self.info);
+        }
+        ok
     }
 
     /// Find an initial condition.
