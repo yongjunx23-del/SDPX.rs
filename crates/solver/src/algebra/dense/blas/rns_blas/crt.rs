@@ -2052,7 +2052,7 @@ impl ChunkedSlots {
     /// Allocate chunked slots for an `m × m` packed upper triangle spanning
     /// `groups`, where each item is `(group_base_exp, plan_total_bits)`.
     /// Returns `None` if exponents overflow or exceed `SLOT_BUDGET`.
-    pub(super) fn new<I>(m: usize, groups: I) -> Option<Self>
+    pub(super) fn new<I>(m: usize, groups: I, split: &Split<'_>) -> Option<Self>
     where
         I: Iterator<Item = (i128, usize)> + Clone,
     {
@@ -2064,12 +2064,16 @@ impl ChunkedSlots {
             return None;
         }
         let n_chunks = outputs.div_ceil(Self::CHUNK_SIZE);
-        let chunks = (0..n_chunks)
-            .map(|c| {
-                let count = Self::CHUNK_SIZE.min(outputs - c * Self::CHUNK_SIZE);
-                Mutex::new(vec![0i128; count * slots_per])
-            })
-            .collect();
+        let alloc = |c: usize| {
+            let count = Self::CHUNK_SIZE.min(outputs - c * Self::CHUNK_SIZE);
+            Mutex::new(vec![0i128; count * slots_per])
+        };
+        let chunks = match split {
+            Split::Pool(p) if n_chunks >= 64 => {
+                p.install(|| (0..n_chunks).into_par_iter().map(alloc).collect())
+            }
+            _ => (0..n_chunks).map(alloc).collect(),
+        };
         Some(Self {
             m,
             outputs,
@@ -2092,7 +2096,7 @@ impl ChunkedSlots {
     /// Make room for another panel without rounding earlier contributions.
     /// Lower the origin by whole words so existing signed slots just move.
     /// No worker has access between panel calls.
-    pub(super) fn widen<I>(&mut self, groups: I) -> Option<()>
+    pub(super) fn widen<I>(&mut self, groups: I, split: &Split<'_>) -> Option<()>
     where
         I: Iterator<Item = (i128, usize)> + Clone,
     {
@@ -2110,9 +2114,10 @@ impl ChunkedSlots {
         self.base = i64::try_from(origin).ok()?;
         self.base128 = origin;
         self.slots_per = width;
-        for chunk in &mut self.chunks {
+        let expand = |chunk: &mut Mutex<Vec<i128>>| {
             let slots = chunk.get_mut().unwrap();
             let count = slots.len() / old;
+            slots.reserve_exact(count * (width - old));
             slots.resize(count * width, 0);
             for i in (0..count).rev() {
                 let at = i * width;
@@ -2120,6 +2125,12 @@ impl ChunkedSlots {
                 slots[at..at + pad].fill(0);
                 slots[at + pad + old..at + width].fill(0);
             }
+        };
+        match split {
+            Split::Pool(p) if self.chunks.len() >= 64 => {
+                p.install(|| self.chunks.par_iter_mut().for_each(expand))
+            }
+            _ => self.chunks.iter_mut().for_each(expand),
         }
         Some(())
     }

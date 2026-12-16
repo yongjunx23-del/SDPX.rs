@@ -1058,6 +1058,7 @@ pub(crate) fn gemm_blocks_upper<const N: usize>(
                 g.plan.count().saturating_mul(g.plan.bits as usize),
             )
         }),
+        &split,
     ) else {
         crate::receipt::finish("rns.block_gemm", timer);
         return false;
@@ -1227,7 +1228,7 @@ fn accumulate_rows<const N: usize>(
     // and small inner products. Share each cache-sized group among a few
     // workers, with independent groups in flight on the same pool.
     let est_primes = (2.0 * precision / 27.0).ceil() as usize;
-    let wide_pool = matches!(split, Split::Pool(_)) && total_ways >= 32;
+    let wide_pool = matches!(split, Split::Pool(_)) && (total_ways >= 16 || m >= 384);
     let by_prime = m >= 96 && total_ways >= 8 && (wide_pool || k < total_ways.saturating_mul(64));
     let likely_shared =
         by_prime || (total_ways > 1 && est_primes.saturating_mul(outputs) > TILED_PROD_LIMIT);
@@ -1290,11 +1291,11 @@ fn accumulate_rows<const N: usize>(
         )
     });
     if let Some(slots) = acc {
-        if slots.widen(bounds).is_none() {
+        if slots.widen(bounds, &split).is_none() {
             return false;
         }
     } else {
-        *acc = ChunkedSlots::new(m, bounds);
+        *acc = ChunkedSlots::new(m, bounds, &split);
     }
     let Some(slots) = acc.as_ref() else {
         return false;
@@ -1341,7 +1342,7 @@ fn accumulate_rows<const N: usize>(
         // budget over all teams. Nested board callers keep their grant.
         let teams = if matches!(split, Split::Pool(_)) {
             let budget = total_ways.saturating_mul(TILED_PROD_LIMIT);
-            (total_ways / 4)
+            (total_ways / 2)
                 .min(groups.len())
                 .min(budget / table.max(1))
                 .max(1)
@@ -1352,9 +1353,24 @@ fn accumulate_rows<const N: usize>(
         let sub = Split::Ways(total_ways.div_ceil(teams));
         let team = if teams == 1 { &split } else { &sub };
         let tiles = split_upper_tiles(tiles);
-        run_ways(&split, teams, |_| {
-            row_products(m, b, &groups, &next, &tiles, slots, team);
-        });
+        let run = |buf: &mut RowBuffers| {
+            row_products(m, b, &groups, &next, &tiles, slots, team, buf);
+        };
+        if let Split::Pool(p) = &split {
+            // The caller owns the team scratch across windows and IPM
+            // steps. Worker-local copies would eventually pin one large
+            // table on every stealing worker.
+            crate::algebra::scratch::with_scratch(|work: &mut Vec<RowBuffers>| {
+                work.resize_with(teams, RowBuffers::default);
+                if teams == 1 {
+                    run(&mut work[0]);
+                } else {
+                    p.install(|| work.par_iter_mut().for_each(run));
+                }
+            });
+        } else {
+            run(&mut RowBuffers::default());
+        }
         return true;
     }
     let ways = total_ways.min(groups.len()).max(1);
@@ -1487,8 +1503,16 @@ fn split_upper_tiles(
     parts
 }
 
+#[derive(Default)]
+struct RowBuffers {
+    digits: Vec<f64>,
+    residues: Vec<f64>,
+    product: Vec<i32>,
+}
+
 /// A team owns one residue table, reused across row groups. Exact signed
 /// CRT sums commute, so only the chunk updates need to synchronize.
+#[allow(clippy::too_many_arguments)]
 fn row_products<const N: usize>(
     m: usize,
     b: &[F<N>],
@@ -1497,21 +1521,27 @@ fn row_products<const N: usize>(
     tiles: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
     slots: &ChunkedSlots,
     split: &Split<'_>,
+    buffers: &mut RowBuffers,
 ) {
     let total_ways = split_ways(split);
     let outputs = m * (m + 1) / 2;
     let largest_tile = tiles[0].0.len() * tiles[0].1.len();
-    let mut prod_i32: Vec<i32> = Vec::new();
-    let mut br: Vec<f64> = Vec::new();
+    let RowBuffers {
+        digits,
+        residues: br,
+        product: prod_i32,
+    } = buffers;
     let col_blocks = m.div_ceil(PANEL);
     let n_tiles = tiles.len();
     while let Some(group) = groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
         let (kr, plan) = (group.rows.len(), &group.plan);
         let len = kr * m;
-        let mut cb = ChunkMatrix::new::<N>(len, group.spread, plan, split);
-        let cb_chunks = cb.chunks;
-        let cb_width = cb.width;
-        let cb_ptr = SendValues(cb.e.as_mut_ptr());
+        let (cb_chunks, cb_width) = ChunkMatrix::layout::<N>(group.spread, plan);
+        let digit_len = len.next_multiple_of(PANEL) * cb_chunks;
+        if digits.len() < digit_len {
+            *digits = vec![0.0; digit_len];
+        }
+        let cb_ptr = SendValues(digits.as_mut_ptr());
         let fill_ways = total_ways.min(col_blocks).max(1);
         run_ways(split, fill_ways, |w| {
             let b0 = w * col_blocks / fill_ways;
@@ -1525,10 +1555,12 @@ fn row_products<const N: usize>(
                 let e_end = r1.div_ceil(PANEL) * PANEL * cb_chunks;
                 // SAFETY: `j0` is a multiple of `PANEL` (hence `r0` is a multiple of `PANEL`),
                 // and `j1` is either a multiple of `PANEL` or `m`, so each block `blk` owns
-                // a strictly disjoint panel range `[e_start, e_end)` of `cb.e`.
+                // a strictly disjoint panel range `[e_start, e_end)` of `digits`.
                 let blk_e = unsafe {
                     std::slice::from_raw_parts_mut(cb_ptr.get().add(e_start), e_end - e_start)
                 };
+                // Zero only the panel about to receive sparse digits.
+                blk_e.fill(0.0);
                 for (i, &r) in group.rows.iter().enumerate() {
                     let row = &b[r * m..r * m + j1];
                     for j in j0..j1 {
@@ -1545,19 +1577,20 @@ fn row_products<const N: usize>(
             }
         });
         debug_assert!(kr <= plan.k_chunk);
-        let wb = weights(plan, cb.width, cb.chunks);
+        let wb = weights(plan, cb_width, cb_chunks);
         let count = plan.count();
         let prod_len = count * outputs;
         if prod_i32.len() < prod_len {
-            prod_i32 = vec![0; prod_len];
+            *prod_i32 = vec![0; prod_len];
         }
         let prod_ptr = SendValues(prod_i32.as_mut_ptr());
         let res_ways = total_ways.min(len.div_ceil(PANEL)).max(1);
-        for q0 in (0..count).step_by(STREAM_GROUP) {
-            let q1 = (q0 + STREAM_GROUP).min(count);
+        let batch = stream_group_cap(len);
+        for q0 in (0..count).step_by(batch) {
+            let q1 = (q0 + batch).min(count);
             let g_cnt = q1 - q0;
             if br.len() < g_cnt * len {
-                br = vec![0.0; g_cnt * len];
+                *br = vec![0.0; g_cnt * len];
             }
             let br_ptr = SendValues(br.as_mut_ptr());
             run_ways(split, res_ways, |w| {
@@ -1567,25 +1600,24 @@ fn row_products<const N: usize>(
                 }
                 // Each worker owns the same disjoint panel interval of
                 // every prime. Emit each residue once into its final slice.
-                panel_residues_with_weights(
-                    cb.rows(r0, r1),
-                    plan,
-                    &wb,
-                    q0,
-                    q1,
-                    |qi, offset, values| {
-                        debug_assert!(qi < g_cnt && offset + values.len() <= r1 - r0);
-                        // SAFETY: [r0, r1) is exclusive to this worker, and
-                        // values is a temporary independent of the output.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                values.as_ptr(),
-                                br_ptr.get().add(qi * len + r0 + offset),
-                                values.len(),
-                            );
-                        }
-                    },
-                );
+                let view = ChunkView {
+                    e: &digits[r0 * cb_chunks..r1.next_multiple_of(PANEL) * cb_chunks],
+                    len: r1 - r0,
+                    chunks: cb_chunks,
+                    width: cb_width,
+                };
+                panel_residues_with_weights(view, plan, &wb, q0, q1, |qi, offset, values| {
+                    debug_assert!(qi < g_cnt && offset + values.len() <= r1 - r0);
+                    // SAFETY: [r0, r1) is exclusive to this worker, and
+                    // values is a temporary independent of the output.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            values.as_ptr(),
+                            br_ptr.get().add(qi * len + r0 + offset),
+                            values.len(),
+                        );
+                    }
+                });
             });
             let total_jobs = g_cnt * n_tiles;
             let next_job = std::sync::atomic::AtomicUsize::new(0);

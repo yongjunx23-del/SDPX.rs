@@ -232,7 +232,7 @@ pub(super) fn panel_rows(len: usize, ways: usize, w: usize) -> (usize, usize) {
 }
 
 impl ChunkMatrix {
-    pub(super) fn new<const N: usize>(len: usize, spread: i64, plan: &Plan, split: &Split<'_>) -> Self {
+    pub(super) fn layout<const N: usize>(spread: i64, plan: &Plan) -> (usize, u32) {
         let int_bits = F::<N>::PRECISION_BITS as i64 + spread;
         let mut width = 30u32;
         let chunks = loop {
@@ -244,6 +244,16 @@ impl ChunkMatrix {
             }
             width -= 1;
         };
+        (chunks, width)
+    }
+
+    pub(super) fn new<const N: usize>(
+        len: usize,
+        spread: i64,
+        plan: &Plan,
+        split: &Split<'_>,
+    ) -> Self {
+        let (chunks, width) = Self::layout::<N>(spread, plan);
         Self {
             e: take_zeroed(len.div_ceil(PANEL) * PANEL * chunks, split, false),
             chunks,

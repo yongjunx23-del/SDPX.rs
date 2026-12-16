@@ -964,7 +964,7 @@ impl<T: FloatT> EliminatedRows<T> {
             {
                 let max_dim = soc_blocks.iter().map(|b| b.dim).max().unwrap_or(0);
                 let threads = pool.map_or(1, |p| p.current_num_threads());
-                let rows = (96 * threads).max(1024);
+                let rows = (96 * threads).max(6144);
                 let cap = rows
                     .min((384 << 20) / std::mem::size_of::<T>() / d)
                     .max(max_dim);
