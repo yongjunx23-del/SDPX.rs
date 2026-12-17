@@ -2170,7 +2170,13 @@ impl ChunkedSlots {
         frac: &mut [f64],
         delta: &mut Vec<i128>,
     ) {
-        let (chunks, width) = (crt.chunks, self.slots_per);
+        // A single group only touches the words spanned by its CRT
+        // digits. The accumulator can be far wider after other panels.
+        let chunks = crt.chunks;
+        let start = shift / 64;
+        let bit = shift % 64;
+        let width = (bit + chunks * crt.width as usize) / 64 + 2;
+        debug_assert!(start + width <= self.slots_per);
         let outputs = self.outputs;
         let o0 = c * Self::CHUNK_SIZE;
         let o1 = (o0 + Self::CHUNK_SIZE).min(outputs);
@@ -2180,23 +2186,38 @@ impl ChunkedSlots {
         let count = o1 - o0;
         delta.resize(Self::CHUNK_SIZE * width, 0);
         let buf = &mut delta[..count * width];
-        buf.fill(0);
+
         for t0 in (o0..o1).step_by(CRT_TILE) {
             let t = (o1 - t0).min(CRT_TILE);
             eval_crt_tile(plan, crt, ProdSlice::I32(prod), outputs, &[], t0, t, local, frac, y);
             for i in 0..t {
                 let dest = &mut buf[(t0 - o0 + i) * width..(t0 - o0 + i + 1) * width];
                 let digits = &y[i * chunks..(i + 1) * chunks];
-                for (l, &d) in digits.iter().enumerate() {
-                    if d != 0.0 {
-                        add_shifted(dest, d as i64, shift + l * crt.width as usize);
+                // These integer-valued digits are below 2^53. Summing up to
+                // 64 per word, each shifted by at most 63, fits into i128.
+                let (mut at, mut bits, mut total) = (0, bit, 0i128);
+                for &d in digits {
+                    total += (d as i64 as i128) << bits;
+                    bits += crt.width as usize;
+                    if bits >= 64 {
+                        dest[at] = total as u64 as i128;
+                        total >>= 64;
+                        at += 1;
+                        bits -= 64;
                     }
                 }
+                dest[at] = total as u64 as i128;
+                dest[at + 1] = total >> 64;
             }
         }
         let mut guard = self.chunks[c].lock().unwrap();
-        for (dst, &d) in guard.iter_mut().zip(buf.iter()) {
-            *dst += d;
+        for (out, row) in guard
+            .chunks_exact_mut(self.slots_per)
+            .zip(buf.chunks_exact(width))
+        {
+            for (d, &v) in out[start..start + width].iter_mut().zip(row) {
+                *d += v;
+            }
         }
     }
 

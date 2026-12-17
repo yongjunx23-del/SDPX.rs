@@ -1254,32 +1254,53 @@ fn accumulate_rows<const N: usize>(
             .div_ceil(total_ways.saturating_mul(2))
             .clamp(64, 256)
     };
-    let mut groups = Vec::with_capacity(ids.len().div_ceil(max_group_rows));
-    let mut pos = 0;
-    while pos < ids.len() {
-        let r0 = ids[pos];
-        let (mut lo, mut hi) = (windows[r0][0], windows[r0][1]);
-        let mut end = pos + 1;
-        let limit = (pos + max_group_rows).min(ids.len());
-        while end < limit {
-            let w = windows[ids[end]];
-            let nlo = lo.min(w[0]);
-            let nhi = hi.max(w[1]);
-            let cur_spread = hi.saturating_sub(lo);
-            let new_spread = nhi.saturating_sub(nlo);
-            let max_spread_cap = if N <= 2 { 64 } else { 192 };
-            let spread_step = if N <= 2 { 32 } else { 64 };
-            if new_spread > max_spread_cap && new_spread > cur_spread.saturating_add(spread_step) {
+    // Price the whole exponent band, including residue reconstruction.
+    // An extreme leading row must not set the prime count of all later rows.
+    // Rows are sorted by the low exponent; track the other endpoint as the
+    // candidate grows. Eight-row cuts retain contiguous microkernel strips;
+    // an exponent jump may also end a group early.
+    let nrows = ids.len();
+    let mut best = vec![(u64::MAX, 0usize); nrows + 1];
+    best[nrows] = (0, nrows);
+    for pos in (0..nrows).rev() {
+        let [lo, mut hi] = windows[ids[pos]];
+        if pos % 8 != 0 {
+            let [a, b] = windows[ids[pos - 1]];
+            if lo - a < 32 && (hi - b).abs() < 32 {
+                continue;
+            }
+        }
+        for end in pos + 1..=nrows.min(pos + max_group_rows) {
+            hi = hi.max(windows[ids[end - 1]][1]);
+            if hi - lo > MAX_SPREAD {
                 break;
             }
-            (lo, hi) = (nlo, nhi);
-            end += 1;
+            if best[end].0 == u64::MAX {
+                continue;
+            }
+            let depth = end - pos;
+            let bits = 2 * (F::<N>::PRECISION_BITS as u64 + (hi - lo) as u64)
+                + ceil_log2(depth) as u64
+                + 3;
+            let primes = bits.div_ceil(prime_bits(depth) as u64);
+            // One k-deep product per prime, followed by a roughly square
+            // prime-to-limb transform and the reduction of its digits.
+            let cost = best[end].0 + primes * (depth as u64 + primes + 32);
+            if cost <= best[pos].0 {
+                best[pos] = (cost, end);
+            }
         }
+    }
+    if best[0].0 == u64::MAX {
+        return false;
+    }
+    let mut groups = Vec::with_capacity(nrows.div_ceil(max_group_rows));
+    let mut pos = 0;
+    while pos < nrows {
+        let end = best[pos].1;
         let kr = end - pos;
-        let spread = hi - lo;
-        if spread > MAX_SPREAD {
-            return false;
-        }
+        let lo = windows[ids[pos]][0];
+        let spread = ids[pos..end].iter().map(|&r| windows[r][1]).max().unwrap() - lo;
         let needed = 2.0 * (precision + spread as f64) + (kr as f64).log2() + 3.0;
         let Some(plan) = Plan::new(kr, needed) else {
             return false;

@@ -1535,6 +1535,49 @@ fn syrk_rows_upper_shared_parallel_matches_serial() {
 }
 
 #[test]
+fn shifted_crt_groups_preserve_cancellation_across_windows() {
+    // The two large off-diagonal contributions cancel exactly. Both the
+    // low-word shift and the signed high carry matter for the remaining rows.
+    let (m, k) = (25, 313);
+    let mut rng = Lcg(0x40a6_5d9d);
+    let mut b = random::<8>(&mut rng, k * m, 11);
+    for (r, row) in b.chunks_mut(m).enumerate() {
+        let e = match r {
+            0 | 312 => 701,
+            1..=83 => 0,
+            84..=200 => -293,
+            _ => -126,
+        };
+        for x in row {
+            *x = x.scale_pow2(e);
+        }
+    }
+    for j in 0..m {
+        b[(k - 1) * m + j] = if j % 2 == 0 { b[j] } else { -b[j] };
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let sentinel = F::<8>::from_f64(7.25).unwrap();
+    let mut out = vec![sentinel; m * m];
+    // Partial columns force the tiled residue path even on a small input.
+    assert!(syrk_panels(m, 2..m, &mut out, Some(&pool), 0, |push| {
+        b.chunks(87 * m).all(push)
+    }));
+    for j in 0..m {
+        for i in 0..m {
+            let expected = if j < 2 || i > j {
+                sentinel
+            } else {
+                F::dot_fma((0..k).map(|r| (&b[r * m + i], &b[r * m + j])))
+            };
+            assert_eq!(out[j * m + i], expected, "({i}, {j})");
+        }
+    }
+}
+
+#[test]
 fn streamed_slot_limit_applies_to_the_first_and_later_windows() {
     let split = Split::Serial;
     let entries = [(0i128, 64usize)];
