@@ -1336,20 +1336,6 @@ fn accumulate_rows<const N: usize>(
     let Some(slots) = acc.as_ref() else {
         return false;
     };
-    let mut tiles = Vec::new();
-    upper_blocks(0..columns.end, &mut tiles);
-    if partial {
-        // Retain only this rank's part of each rectangular or diagonal tile.
-        tiles.retain_mut(|(_, cc)| {
-            cc.start = cc.start.max(columns.start);
-            cc.start < cc.end
-        });
-    }
-    let largest_tile = tiles
-        .iter()
-        .map(|(rr, cc)| rr.len() * cc.len())
-        .max()
-        .unwrap_or(0);
     // Run upper-triangle SYRK tiles for prime `q` and pass each tile's `(rr, cc, tile_buf)`
     // to `store`. Shared between the tiled-`i32` and streamed-`f64` paths.
     fn run_upper_tiles(
@@ -1398,7 +1384,7 @@ fn accumulate_rows<const N: usize>(
         // exponent band can grow a different table to peak size each step.
         let next = std::sync::atomic::AtomicUsize::new(teams);
         let share = groups.iter().map(|g| g.cost).sum::<f64>() / total_ways as f64;
-        let tiles = split_upper_tiles(tiles);
+        let tiles = row_group_tiles(columns);
         let run = |(i, buf): (usize, &mut RowBuffers)| {
             let rest = std::iter::from_fn(|| {
                 groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
@@ -1434,6 +1420,20 @@ fn accumulate_rows<const N: usize>(
         }
         return true;
     }
+    let mut tiles = Vec::new();
+    upper_blocks(0..columns.end, &mut tiles);
+    if partial {
+        // Retain only this rank's part of each rectangular or diagonal tile.
+        tiles.retain_mut(|(_, cc)| {
+            cc.start = cc.start.max(columns.start);
+            cc.start < cc.end
+        });
+    }
+    let largest_tile = tiles
+        .iter()
+        .map(|(rr, cc)| rr.len() * cc.len())
+        .max()
+        .unwrap_or(0);
     let ways = total_ways.min(groups.len()).max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let build = |worker_id: usize| {
@@ -1545,23 +1545,29 @@ fn accumulate_rows<const N: usize>(
     true
 }
 
-/// Bound the largest task without changing the diagonal leaf layout.
-/// Off-diagonal rectangles are strictly above the diagonal.
-fn split_upper_tiles(
-    tiles: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+/// Tile the actual column range of this rank. Full rectangles are
+/// multiples of the 12×4 FMA kernel. Only a narrow strip on the diagonal
+/// computes any entries below it; the caller discards those entries.
+pub(super) fn row_group_tiles(
+    columns: std::ops::Range<usize>,
 ) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    const SIDE: usize = 128;
-    let mut parts = Vec::with_capacity(tiles.len());
-    for (rr, cc) in tiles {
-        for j in cc.clone().step_by(SIDE) {
-            for i in rr.clone().step_by(SIDE) {
-                debug_assert!(i <= j);
-                parts.push((i..(i + SIDE).min(rr.end), j..(j + SIDE).min(cc.end)));
-            }
+    const ROWS: usize = 144;
+    const COLS: usize = 128;
+    const DIAGONAL: usize = 32;
+    let mut tiles = Vec::new();
+    for j in columns.clone().step_by(COLS) {
+        let end = (j + COLS).min(columns.end);
+        for i in (0..j).step_by(ROWS) {
+            tiles.push((i..(i + ROWS).min(j), j..end));
+        }
+        for k in (j..end).step_by(DIAGONAL) {
+            let last = (k + DIAGONAL).min(end);
+            tiles.push((j..last, k..last));
         }
     }
-    parts.sort_unstable_by_key(|(r, c)| std::cmp::Reverse(r.len() * c.len()));
-    parts
+    // The leading tile also sets the size of each worker's scratch.
+    tiles.sort_unstable_by_key(|(r, c)| std::cmp::Reverse(r.len() * c.len()));
+    tiles
 }
 
 #[derive(Default)]
@@ -1719,7 +1725,7 @@ fn row_product<const N: usize>(
                 for (jc, col) in cc.clone().enumerate() {
                     let end = rr.end.min(col + 1);
                     let offset = base_q + col * (col + 1) / 2 - first;
-                    // SAFETY: `upper_blocks` partitions upper triangle into disjoint `(rr, cc)` tiles.
+                    // SAFETY: Each (prime, upper entry) belongs to one row-group tile.
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(
                             prod_ptr.get().add(offset + rr.start),

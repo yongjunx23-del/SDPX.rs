@@ -1594,6 +1594,30 @@ fn streamed_slot_limit_applies_to_the_first_and_later_windows() {
 }
 
 #[test]
+fn row_group_tiles_partition_non_aligned_rank_ranges() {
+    for cols in [0..0, 0..1, 7..39, 31..163, 143..371, 733..1089] {
+        let tiles = row_group_tiles(cols.clone());
+        let mut seen = vec![false; cols.end * (cols.end + 1) / 2];
+        let mut max_area = usize::MAX;
+        for (r, c) in tiles {
+            assert!(!r.is_empty() && !c.is_empty());
+            assert!(r.start <= c.start && c.start >= cols.start && c.end <= cols.end);
+            let area = r.len() * c.len();
+            assert!(area <= max_area);
+            max_area = area;
+            for j in c {
+                for i in r.start..r.end.min(j + 1) {
+                    assert!(!std::mem::replace(&mut seen[j * (j + 1) / 2 + i], true));
+                }
+            }
+        }
+        let first = cols.start * (cols.start + 1) / 2;
+        assert!(seen[..first].iter().all(|&b| !b));
+        assert!(seen[first..].iter().all(|&b| b));
+    }
+}
+
+#[test]
 fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
     // Four exponent groups in flight. A non-aligned off-diagonal
     // rectangle is cut into tiles, including a final one-column tail.
