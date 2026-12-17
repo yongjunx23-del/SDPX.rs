@@ -902,10 +902,17 @@ impl<T: FloatT> EliminatedRows<T> {
         let world = crate::mpi::World::get().filter(|w| w.size() > 1);
         let split = match world.filter(|w| soc_blocks.len() >= w.size().saturating_mul(2)) {
             Some(w) if T::IS_MPFR && dense.len() >= w.size() => {
-                // Balance triangle entries, not columns. Reducing pieces
-                // rounded on separate ranks changes the Newton system.
+                // Each owner converts the prefix through its final column
+                // to residues, then accumulates its complete triangle columns.
+                // Budget roughly one 128-column tile per encoded input.
                 let cost: Vec<u64> = (1..=dense.len() as u64).collect();
-                GramSplit::Columns(crate::mpi::cost_ranges(&cost, w.size()))
+                let k = soc_blocks.iter().map(|b| b.dim).sum();
+                let prefix = if T::residue_gram_applies(dense.len(), k, false) {
+                    128
+                } else {
+                    0
+                };
+                GramSplit::Columns(crate::mpi::cost_ranges_with_prefix(&cost, w.size(), prefix))
             }
             Some(w) => {
                 let costs: Vec<u64> = soc_blocks.iter().map(|b| b.dim as u64).collect();

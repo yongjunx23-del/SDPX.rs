@@ -1356,29 +1356,48 @@ pub(crate) fn ranges(count: usize, size: usize) -> Vec<(usize, usize)> {
 /// Never leaves a rank empty when `costs.len() >= size`. Deterministic for a
 /// fixed cost array — every rank computes the identical partition.
 pub(crate) fn cost_ranges(costs: &[u64], size: usize) -> Vec<(usize, usize)> {
+    cost_ranges_with_prefix(costs, size, 0)
+}
+
+/// Consecutive owners may have to read every input up to their last
+/// output. The cost of `[a, b)` is `sum(costs[a..b]) + b * prefix`.
+/// Extending a range can only increase the cost, so the same greedy
+/// feasibility test finds the minimum possible maximum over all owners.
+pub(crate) fn cost_ranges_with_prefix(
+    costs: &[u64],
+    size: usize,
+    prefix: u64,
+) -> Vec<(usize, usize)> {
     let n = costs.len();
     let size = size.max(1);
-    let total: u128 = costs
-        .iter()
-        .fold(0u128, |s, &c| s.saturating_add(c as u128));
-    if total == 0 || size == 1 || n <= size {
+    if size == 1 || n <= size {
         return ranges(n, size);
     }
-    let max_item = costs.iter().copied().max().unwrap_or(0) as u128;
+    let prefix = prefix as u128;
+    let start = |i: usize| i as u128 * prefix;
+    let item = |i: usize| costs[i] as u128 + prefix;
+    let total = (0..n).fold(0u128, |s, i| s.saturating_add(item(i)));
+    if total == 0 {
+        return ranges(n, size);
+    }
+    let max_item = (0..n)
+        .map(|i| start(i).saturating_add(item(i)))
+        .max()
+        .unwrap_or(0);
     let avg = total.div_ceil(size as u128);
     let mut lo = max_item.max(avg);
     let mut hi = total;
     let feasible = |cap: u128| -> bool {
         let mut parts = 1usize;
         let mut acc = 0u128;
-        for &c in costs {
-            let c = c as u128;
+        for i in 0..n {
+            let c = item(i);
             if acc.saturating_add(c) > cap {
                 parts += 1;
                 if parts > size {
                     return false;
                 }
-                acc = c;
+                acc = start(i).saturating_add(c);
             } else {
                 acc = acc.saturating_add(c);
             }
@@ -1400,9 +1419,9 @@ pub(crate) fn cost_ranges(costs: &[u64], size: usize) -> Vec<(usize, usize)> {
         let remaining_ranks = size - 1 - rank;
         let max_end = n - remaining_ranks;
         let mut end = begin + 1;
-        let mut acc = costs[begin] as u128;
-        while end < max_end && acc.saturating_add(costs[end] as u128) <= cap {
-            acc = acc.saturating_add(costs[end] as u128);
+        let mut acc = start(begin).saturating_add(item(begin));
+        while end < max_end && acc.saturating_add(item(end)) <= cap {
+            acc = acc.saturating_add(item(end));
             end += 1;
         }
         out.push((begin, end - begin));
@@ -1464,6 +1483,52 @@ mod tests {
         assert_eq!(r, [(0, 3), (3, 3)]);
         // Degenerate: all-zero costs split by count.
         assert_eq!(cost_ranges(&[0; 6], 3), [(0, 2), (2, 2), (4, 2)]);
+    }
+
+    #[test]
+    fn column_owners_minimize_work_including_the_input_prefix() {
+        // Enumerate every cut of short panels, including flat, highly
+        // unbalanced and overflow-prone costs.
+        for costs in [
+            (1..=12).collect::<Vec<_>>(),
+            vec![0; 8],
+            vec![0, 2, 1000, 1, 0, 1, 8, 9],
+            vec![u64::MAX, 1, 3, u64::MAX, 8],
+        ] {
+            let n = costs.len();
+            for prefix in [0, 1, 128, u64::MAX] {
+                let cost = |a: usize, b: usize| {
+                    costs[a..b].iter().map(|&x| x as u128).sum::<u128>()
+                        + b as u128 * prefix as u128
+                };
+                let mut best = vec![u128::MAX; n + 1];
+                for mask in 0..1usize << (n - 1) {
+                    let (mut a, mut peak) = (0, 0);
+                    for b in 1..=n {
+                        if b == n || mask & (1 << (b - 1)) != 0 {
+                            peak = peak.max(cost(a, b));
+                            a = b;
+                        }
+                    }
+                    let i = mask.count_ones() as usize + 1;
+                    best[i] = best[i].min(peak);
+                }
+                for (owners, &expected) in best.iter().enumerate().skip(1) {
+                    let parts = cost_ranges_with_prefix(&costs, owners, prefix);
+                    assert_eq!(parts.len(), owners);
+                    let (mut pos, mut peak) = (0, 0);
+                    for (begin, len) in parts {
+                        assert_eq!(begin, pos);
+                        assert!(len > 0);
+                        pos += len;
+                        peak = peak.max(cost(begin, pos));
+                    }
+                    assert_eq!((pos, peak), (n, expected));
+                }
+            }
+        }
+        assert_eq!(cost_ranges_with_prefix(&[], 2, 128), [(0, 0), (0, 0)]);
+        assert_eq!(cost_ranges_with_prefix(&[1], 2, 8), [(0, 1), (1, 0)]);
     }
 
     #[test]
