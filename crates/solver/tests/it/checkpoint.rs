@@ -69,6 +69,31 @@ fn restart_from_checkpoint_solves() {
 }
 
 #[test]
+fn exact_continuation_keeps_the_next_corrector() {
+    let (p, q, a, b, cones) = lp();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("iterate.ckpt");
+    let next = checkpointed(&q, &dir.path().join("next.ckpt"), 1, 3);
+    let first = checkpointed(&q, &file, 1, 2);
+    assert_eq!(first.solution.status, SolverStatus::MaxIterations);
+    for in_memory in [false, true] {
+        let mut settings = tight();
+        settings.max_iter = 1;
+        let mut resumed = DefaultSolver::new(&p, &q, &a, &b, &cones, settings).unwrap();
+        if in_memory {
+            resumed.set_restart_checkpoint(first.snapshot_checkpoint().unwrap());
+        } else {
+            resumed.set_restart(&file);
+        }
+        resumed.solve();
+        assert_eq!(resumed.solution.iterations, 1);
+        assert_eq!(resumed.solution.x, next.solution.x);
+        assert_eq!(resumed.solution.s, next.solution.s);
+        assert_eq!(resumed.solution.z, next.solution.z);
+    }
+}
+
+#[test]
 fn hot_start_from_nearby_problem() {
     let (p, q, a, b, cones) = lp();
     let dir = tempfile::tempdir().unwrap();

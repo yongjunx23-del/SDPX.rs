@@ -231,20 +231,6 @@ where
         self.apply_checkpoint(data, &mut cones, None, &ck)
     }
 
-    /// Read and apply a checkpoint file using the solver's existing `CompositeCone`
-    /// and `DefaultResiduals` workspace.
-    pub(crate) fn read_checkpoint_with_cones(
-        &mut self,
-        data: &DefaultProblemData<T>,
-        cones: &mut CompositeCone<T>,
-        residuals: Option<&mut DefaultResiduals<T>>,
-        path: &std::path::Path,
-    ) -> std::io::Result<bool> {
-        let (n, m) = (self.x.len(), self.s.len());
-        let ck = checkpoint::read::<T>(path, n, m)?;
-        self.apply_checkpoint(data, cones, residuals, &ck)
-    }
-
     /// Validate that `ck` is structurally and numerically compatible with `data`
     /// without mutating solver state or computing residuals.
     pub(crate) fn validate_checkpoint(

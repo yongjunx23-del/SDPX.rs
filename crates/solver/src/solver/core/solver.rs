@@ -401,7 +401,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.centered_warm_snapshot = None;
         self.last_checkpoint_iter = None;
         timeit! {"default start"; {
-            self.start_point();
+            state.continuation = self.start_point();
         }}
         timeit! {"IP iteration"; {
         'attempts: loop {
@@ -625,6 +625,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
 /// Scalars carried from one interior-point iteration to the next.
 struct IterationState<T> {
     iter: u32,
+    continuation: bool,
     μ: T,
     σ: T,
     α: T,
@@ -635,6 +636,7 @@ impl<T: FloatT> IterationState<T> {
     fn new(primal_dual: bool) -> Self {
         Self {
             iter: 0,
+            continuation: false,
             μ: T::zero(),
             σ: T::one(),
             α: T::zero(),
@@ -664,27 +666,26 @@ impl Flow {
 }
 
 impl<T: FloatT> Solver<T> {
-    /// Initial point: a configured restart (in-memory or file) or the default start.
-    fn start_point(&mut self) {
-        if let Some(ckpt) = self.restart_checkpoint.as_deref() {
-            self.variables
-                .apply_checkpoint(&self.data, &mut self.cones, Some(&mut self.residuals), ckpt)
-                .unwrap_or_else(|e| panic!("in-memory warm start failed: {e}"));
-            return;
-        }
-        if let Some(path) = self.callbacks.checkpoint.restart.clone() {
-            // validated by `check_restart`; the same file is read on every rank
-            self.variables
-                .read_checkpoint_with_cones(
-                    &self.data,
-                    &mut self.cones,
-                    Some(&mut self.residuals),
-                    &path,
-                )
+    /// Only an accepted iterate of this exact model and scaling has
+    /// already taken its (damped) first corrector. Keep the iteration
+    /// budget and counters local to the new invocation.
+    fn start_point(&mut self) -> bool {
+        let from_file;
+        let ckpt = if let Some(ckpt) = self.restart_checkpoint.as_deref() {
+            ckpt
+        } else if let Some(path) = self.callbacks.checkpoint.restart.as_deref() {
+            from_file = super::checkpoint::read(path, self.data.n, self.data.m)
                 .unwrap_or_else(|e| panic!("restart from {}: {e}", path.display()));
-            return;
-        }
-        self.default_start();
+            &from_file
+        } else {
+            self.default_start();
+            return false;
+        };
+        let exact = self
+            .variables
+            .apply_checkpoint(&self.data, &mut self.cones, Some(&mut self.residuals), ckpt)
+            .unwrap_or_else(|e| panic!("warm start failed: {e}"));
+        exact && ckpt.iter != 0
     }
 
     /// Residuals, μ and convergence measures of the current iterate.
@@ -889,9 +890,9 @@ impl<T: FloatT> Solver<T> {
             if let Some(affine) = ore_affine {
                 affine.copy_from(&self.step_lhs);
             }
-            let iter = state.iter;
+            let full_corrector = state.iter > 1 || state.continuation;
             timeit! {"affine step len"; {
-            state.α = if iter > 1 {
+            state.α = if full_corrector {
                 self.variables.prepare_affine_step_length(&mut self.step_lhs, &mut self.cones, &self.settings)
             } else {
                 self.get_step_length(StepDirection::Affine, state.scaling)
@@ -899,7 +900,7 @@ impl<T: FloatT> Solver<T> {
             }}
             state.σ = self.centering_parameter(state.α);
             timeit! {"combined rhs"; {
-            if iter > 1 {
+            if full_corrector {
                 self.step_rhs.combined_step_rhs_prepared(&self.residuals, &self.variables,
                     &mut self.cones, &mut self.step_lhs, state.σ, state.μ);
             } else {
