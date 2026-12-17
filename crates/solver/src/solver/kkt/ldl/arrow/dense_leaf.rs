@@ -557,8 +557,45 @@ impl<T: FloatT> DenseLeaf<T> {
         Ok(())
     }
 
+    /// Finish L below a factored sub-panel. Each task owns a strip across
+    /// all panel columns, so it needs no per-pivot barrier. Keep both the
+    /// multiplication and the FMA order identical to the serial loop.
+    fn solve_panel_tail(&mut self, start: usize, end: usize, pivots: &[f64]) {
+        const ROWS: usize = 256;
+        let n = self.n;
+        let width = end - start;
+        let mut strips: Vec<Vec<&mut [T]>> = (0..(n - end).div_ceil(ROWS))
+            .map(|_| Vec::with_capacity(width))
+            .collect();
+        let mut upper = vec![T::zero(); width * width];
+        for (k, col) in self.l[start * n..end * n].chunks_exact_mut(n).enumerate() {
+            let dk = T::from_f64(pivots[k]).unwrap();
+            for j in k + 1..width {
+                upper[k * width + j] = col[start + j] * dk;
+            }
+            for (strip, rows) in strips.iter_mut().zip(col[end..].chunks_mut(ROWS)) {
+                strip.push(rows);
+            }
+        }
+        let inv = &self.dinv[start..end];
+        strips.into_par_iter().for_each(|mut strip| {
+            for k in 0..width {
+                let (done, rest) = strip.split_at_mut(k + 1);
+                let src = &mut done[k];
+                for y in src.iter_mut() {
+                    *y *= inv[k];
+                }
+                for (dst, &v) in rest.iter_mut().zip(&upper[k * width + k + 1..]) {
+                    for (x, &y) in dst.iter_mut().zip(src.iter()) {
+                        *x = crate::algebra::fast_fma(-y, v, *x);
+                    }
+                }
+            }
+        });
+    }
+
     /// Binary64 BLAS-3 two-level panel LDLᵀ factorization: factors outer panels
-    /// of `OUTER = 256` columns (for `n >= 1024`, else `64`) using `SUB = 32`
+    /// of `OUTER = 256` columns (for `n >= 4096`, else `64`) using `SUB = 32`
     /// inner sub-panels + parallel BLAS-3 intra-panel updates, then applies the
     /// trailing rank-`b` Schur update via fixed `SLAB = 128`-column slabs.
     /// Compared to a 64-wide single-level panel, `OUTER = 256` cuts DRAM passes
@@ -632,18 +669,21 @@ impl<T: FloatT> DenseLeaf<T> {
                 let mut q0 = p;
                 while q0 < pe {
                     let q1 = (q0 + SUB).min(pe);
+                    // Only the diagonal tile depends on the next pivot. The
+                    // rows below it are independent triangular solves.
+                    let last = if split && n - q1 > 1024 { q1 } else { n };
                     for k in q0..q1 {
                         let s = T::from_i8(signs[if signs.len() == 1 { 0 } else { k }]).unwrap();
                         let dk = Self::pivot(self.l[k + k * n], s, reg, regularize_count)?;
                         d[k] = dk.to_f64().unwrap();
                         self.dinv[k] = T::one() / dk;
                         self.l[k + k * n] = T::one();
-                        for i in k + 1..n {
+                        for i in k + 1..last {
                             self.l[i + k * n] *= self.dinv[k];
                         }
                         for j in k + 1..q1 {
                             let v = self.l[j + k * n] * dk;
-                            for i in j..n {
+                            for i in j..last {
                                 self.l[i + j * n] = crate::algebra::fast_fma(
                                     -self.l[i + k * n],
                                     v,
@@ -651,6 +691,9 @@ impl<T: FloatT> DenseLeaf<T> {
                                 );
                             }
                         }
+                    }
+                    if last < n {
+                        self.solve_panel_tail(q0, q1, &d[q0..q1]);
                     }
                     if q1 < pe {
                         let sb = q1 - q0;

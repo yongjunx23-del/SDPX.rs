@@ -505,6 +505,43 @@ fn arrow_single_dense_leaf() {
     }
 }
 #[test]
+fn wide_f64_panel_tail_matches_serial_with_signed_pivots() {
+    let n = 1157; // multiple panels and a partial row strip
+    let signs: Vec<i8> = (0..n).map(|j| if j % 5 == 0 { -1 } else { 1 }).collect();
+    let mut a = vec![0.0; n * n];
+    for (j, col) in a.chunks_mut(n).enumerate() {
+        col[j] = if j == 0 {
+            0.0
+        } else {
+            4.0 * f64::from(signs[j])
+        };
+        for (i, value) in col.iter_mut().enumerate().skip(j + 1) {
+            *value = (((13 * i + 37 * j) % 23) as f64 - 11.0) / 8192.0;
+        }
+    }
+    let reg = Some((1e-16, 0.5));
+    let mut serial = DenseLeaf::new(n, LEAF_BLOCK);
+    let mut pooled = DenseLeaf::new(n, LEAF_BLOCK);
+    let (mut a_count, mut b_count) = (0, 0);
+    serial
+        .factor_signed(&a, &signs, reg, &mut a_count, false)
+        .unwrap();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| pooled.factor_signed(&a, &signs, reg, &mut b_count, true))
+        .unwrap();
+    assert_eq!((a_count, b_count), (1, 1));
+    assert!(serial
+        .l
+        .iter()
+        .zip(&pooled.l)
+        .all(|(x, y)| x.to_bits() == y.to_bits()));
+    assert_eq!(serial.dinv, pooled.dinv);
+}
+
+#[test]
 fn arrow_split_factor_f64() {
     split_factor_parity::<f64>();
 }
