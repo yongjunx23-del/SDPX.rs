@@ -244,6 +244,15 @@ fn check_signed_and_local<T: FloatT>(mpi: Option<crate::MpiContext>) {
         let mut qd = QDLDLDirectLDLSolver::new(&k, &revsign, &settings, None);
         assert!(qd.refactor(&k));
         qd.solve_many(&k, &mut reference, &mut b.clone(), cols);
+        let serial = mpi.map(|_| {
+            let mut local = ArrowLDLSolver::try_negated(&k, &revsign, &settings, None, 0).unwrap();
+            assert!(local.inner.ranks.is_none() && local.refactor(&k));
+            let mut batch = vec![T::zero(); b.len()];
+            let mut first = vec![T::zero(); k.n];
+            local.solve_many(&k, &mut batch, &mut b.clone(), cols);
+            local.solve(&k, &mut first, &mut b[..k.n].to_vec());
+            (batch, first)
+        });
         for a in [&mut neg as &mut dyn DirectLDLSolver<T>, &mut *auto] {
             let mut rhs = b.clone();
             assert!(a.refactor(&k));
@@ -251,7 +260,13 @@ fn check_signed_and_local<T: FloatT>(mpi: Option<crate::MpiContext>) {
             a.solve_many(&k, &mut x, &mut rhs, cols);
             assert_eq!(rhs, b);
             check_shared_solves(&k, &b, &x, &reference);
+            if let Some((batch, _)) = &serial {
+                assert_eq!(&x, batch);
+            }
             a.solve(&k, &mut x[..k.n], &mut rhs[..k.n]);
+            if let Some((_, first)) = &serial {
+                assert_eq!(&x[..k.n], &first[..]);
+            }
             assert_eq!(rhs, b);
             check_shared_solves(&k, &b[..k.n], &x[..k.n], &reference[..k.n]);
         }
@@ -346,6 +361,7 @@ fn positive_separator_mpi() {
     }
     independent::<f64>(world);
     independent::<Bits128>(world);
+    world.finish();
 }
 
 // A zero first separator pivot is nonsingular together with its neighbor.
