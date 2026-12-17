@@ -792,6 +792,43 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
         assert_eq!(panel.b_rows.len(), 13 * n);
     }
 
+    // Force a tiny window before the first update. Rank-two blocks read A
+    // directly, while the interleaved full SOC blocks reuse worker scratch.
+    let mut direct =
+        CondensedKKTSolver::new(&CscMatrix::identity(n), &p, &kinds, &cones, &settings);
+    assert_eq!(direct.schur_nnz, triangular_number(n));
+    direct.eliminated = Some(EliminatedRows::new(
+        &direct.blocks,
+        &direct.A.nzval,
+        |i, j| triangular_number(j) + i,
+        None,
+    ));
+    let panel = direct
+        .eliminated
+        .as_mut()
+        .unwrap()
+        .soc_panel
+        .as_mut()
+        .unwrap();
+    panel.a_rows.clear();
+    panel.b_rows = vec![T::infinity(); 13 * n];
+    for _ in 0..2 {
+        assert!(direct.update(&cones, &settings));
+        assert_eq!(
+            direct.reduced.kkt_matrix().nzval[..direct.schur_nnz],
+            reference
+        );
+        let panel = direct
+            .eliminated
+            .as_ref()
+            .unwrap()
+            .soc_panel
+            .as_ref()
+            .unwrap();
+        assert!(panel.a_rows.is_empty());
+        assert_eq!(panel.b_rows.len(), 13 * n);
+    }
+
     // A near-dependence is valid for the Gram but not for checking a
     // Newton direction. Poison the compressed rows after factorization.
     assert!(kkt.exact_forward());

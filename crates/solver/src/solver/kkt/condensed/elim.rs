@@ -281,15 +281,31 @@ pub(super) struct SocPanelBlock<T> {
     /// Panel column slot of each local column (`None` after fill when every
     /// `0..d` panel column is active).
     pub(super) col_slots: Option<Vec<u32>>,
-    /// A-matrix value indices (`dim × width`, row-major); released after fill.
+    /// A-matrix value indices (`dim × width`, row-major). Keep these instead
+    /// of a matrix copy when a streamed rank-two panel reads A directly.
     pub(super) positions: Vec<usize>,
+}
+
+impl<T: FloatT> SocPanelBlock<T> {
+    /// Expand the active columns only. Scratch may contain a different block.
+    fn gather(&self, a: &[T], dst: &mut [T], d: usize) {
+        let slots = self.col_slots.as_ref().unwrap();
+        for (row, indices) in dst
+            .chunks_exact_mut(d)
+            .zip(self.positions.chunks_exact(self.width))
+        {
+            for (&col, &q) in slots.iter().zip(indices) {
+                row[col as usize] = if q == usize::MAX { T::zero() } else { a[q] };
+            }
+        }
+    }
 }
 
 pub(super) struct SocPanel<T> {
     pub(super) blocks: Vec<SocPanelBlock<T>>,
     pub(super) k: usize,
     pub(super) uniform_dim: Option<usize>,
-    /// Row-major `k × d` copy of constant A rows (filled on first assembly).
+    /// Row-major `k × d` cache, empty for direct indexed panel reads.
     pub(super) a_rows: Vec<T>,
     /// Reusable, block-aligned window of the scaled rows `B = W⁻¹A`.
     pub(super) b_rows: Vec<T>,
@@ -403,23 +419,27 @@ pub(super) fn scale_soc3_rank2_panel_block<T: FloatT>(
     let s01 = l01 * inv;
     let s11 = l11 * inv;
 
-    let (a1, a2) = a_blk.split_at(d);
     let (b0, b1) = b_blk.split_at_mut(d);
-    let mut apply_col = |c_idx: usize| {
-        let v1 = a1[c_idx];
-        let v2 = a2[c_idx];
-        b0[c_idx] = crate::algebra::fast_fma(s01, v2, s00 * v1);
-        b1[c_idx] = s11 * v2;
+    let mut apply_col = |j: usize, v1: T, v2: T| {
+        b0[j] = crate::algebra::fast_fma(s01, v2, s00 * v1);
+        b1[j] = s11 * v2;
     };
-    match &blk.col_slots {
-        None => {
-            for c_idx in 0..d {
-                apply_col(c_idx);
-            }
+    if !blk.positions.is_empty() {
+        let at = |p: usize| if p == usize::MAX { T::zero() } else { a_blk[p] };
+        let (p1, p2) = blk.positions.split_at(blk.width);
+        for ((&j, &i1), &i2) in blk.col_slots.as_ref().unwrap().iter().zip(p1).zip(p2) {
+            apply_col(j as usize, at(i1), at(i2));
         }
-        Some(slots) => {
-            for &s in slots {
-                apply_col(s as usize);
+    } else {
+        let (a1, a2) = a_blk.split_at(d);
+        if let Some(slots) = &blk.col_slots {
+            for &slot in slots {
+                let j = slot as usize;
+                apply_col(j, a1[j], a2[j]);
+            }
+        } else {
+            for j in 0..d {
+                apply_col(j, a1[j], a2[j]);
             }
         }
     }
@@ -995,11 +1015,14 @@ impl<T: FloatT> EliminatedRows<T> {
                 pool.and_then(|p| crate::algebra::scratch::spread_vec(len, |_| T::zero(), p))
                     .unwrap_or_else(|| vec![T::zero(); len])
             };
+            // Stream both operands. Keep indices into the original CSC
+            // instead of a second MPFR copy of every coefficient.
+            let indexed = panel_rows < k_soc;
             SocPanel {
                 blocks: soc_blocks,
                 k: k_soc,
                 uniform_dim,
-                a_rows: panel(k_soc),
+                a_rows: if indexed { Vec::new() } else { panel(k_soc) },
                 b_rows: panel(panel_rows),
                 filled: false,
                 split,
@@ -1227,7 +1250,7 @@ impl<T: FloatT> EliminatedRows<T> {
         let timer = crate::receipt::start();
         if let Some(soc) = self.soc_panel.as_mut() {
             let d = self.dense.len();
-            if !soc.filled {
+            if !soc.filled && !soc.a_rows.is_empty() {
                 let mut rest = soc.a_rows.as_mut_slice();
                 let mut pairs: Vec<(&mut SocPanelBlock<T>, &mut [T])> =
                     Vec::with_capacity(soc.blocks.len());
@@ -1237,19 +1260,10 @@ impl<T: FloatT> EliminatedRows<T> {
                     pairs.push((blk, a_blk));
                 }
                 let fill_blk = |(blk, a_blk): (&mut SocPanelBlock<T>, &mut [T])| {
-                    let all_dense = {
-                        let slots = blk.col_slots.as_ref().unwrap();
-                        for r in 0..blk.dim {
-                            let row = &mut a_blk[r * d..(r + 1) * d];
-                            let pos = &blk.positions[r * blk.width..(r + 1) * blk.width];
-                            for (c, &q) in pos.iter().enumerate() {
-                                if q != usize::MAX {
-                                    row[slots[c] as usize] = a[q];
-                                }
-                            }
-                        }
-                        blk.width == d && slots.iter().enumerate().all(|(i, &s)| s as usize == i)
-                    };
+                    blk.gather(a, a_blk, d);
+                    let slots = blk.col_slots.as_ref().unwrap();
+                    let all_dense =
+                        blk.width == d && slots.iter().enumerate().all(|(i, &s)| s as usize == i);
                     blk.positions = Vec::new();
                     if all_dense {
                         blk.col_slots = None;
@@ -1262,10 +1276,10 @@ impl<T: FloatT> EliminatedRows<T> {
                 soc.filled = true;
             }
             let sqrt2 = T::SQRT_2();
-            let streamed = soc.b_rows.len() < soc.a_rows.len();
-            let run_one = |(blk, (a_blk, b_blk)): (&SocPanelBlock<T>, (&[T], &mut [T]))| {
+            let streamed = soc.b_rows.len() < soc.k * d;
+            let scale = |blk: &SocPanelBlock<T>, a_blk: &[T], b_blk: &mut [T]| {
                 // The previous tile may have stored a different set of columns.
-                if streamed && blk.col_slots.is_some() {
+                if streamed && blk.width < d {
                     b_blk.fill(T::zero());
                 }
                 match blk.kind {
@@ -1294,26 +1308,37 @@ impl<T: FloatT> EliminatedRows<T> {
             let descriptors = &soc.blocks;
             let uniform_dim = soc.uniform_dim;
             let offsets = &soc.block_row_offsets;
+            let run_one = |(i, out): (usize, &mut [T])| {
+                let blk = &descriptors[i];
+                if !input.is_empty() {
+                    let start = offsets[i] * d;
+                    scale(blk, &input[start..start + out.len()], out);
+                } else if blk.kind == PanelBlockKind::Soc3Rank2 {
+                    scale(blk, a, out);
+                } else {
+                    crate::algebra::scratch::with_scratch(|tmp: &mut Vec<T>| {
+                        tmp.resize(out.len(), T::zero());
+                        blk.gather(a, tmp, d);
+                        scale(blk, tmp, out);
+                    });
+                }
+            };
             let mut fill = |row: usize, dst: &mut [T]| {
                 let mut used = dst.len();
                 let timer = crate::receipt::start();
-                let a = &input[row * d..row * d + dst.len()];
                 if let Some(dim) = uniform_dim {
                     let stride = dim * d;
-                    let desc = &descriptors[row / dim..row / dim + dst.len() / stride];
+                    let fill_block = |(i, out): (usize, &mut [T])| run_one((row / dim + i, out));
                     match pool.filter(|p| p.current_num_threads() > 1) {
                         Some(pool) => pool.install(|| {
-                            desc.par_iter()
-                                .zip(
-                                    a.par_chunks_exact(stride)
-                                        .zip(dst.par_chunks_exact_mut(stride)),
-                                )
-                                .for_each(run_one);
+                            dst.par_chunks_exact_mut(stride)
+                                .enumerate()
+                                .for_each(fill_block);
                         }),
-                        None => desc
-                            .iter()
-                            .zip(a.chunks_exact(stride).zip(dst.chunks_exact_mut(stride)))
-                            .for_each(run_one),
+                        None => dst
+                            .chunks_exact_mut(stride)
+                            .enumerate()
+                            .for_each(fill_block),
                     }
                 } else {
                     let first = if row == 0 {
@@ -1321,18 +1346,16 @@ impl<T: FloatT> EliminatedRows<T> {
                     } else {
                         offsets.binary_search(&row).unwrap()
                     };
-                    let (mut a_rest, mut b_rest) = (a, dst);
+                    let mut b_rest = dst;
                     let mut items = Vec::with_capacity(descriptors.len().min(used / d));
-                    for blk in &descriptors[first..] {
+                    for (i, blk) in descriptors.iter().enumerate().skip(first) {
                         let len = blk.dim * d;
                         if len > b_rest.len() {
                             break;
                         }
-                        let (a_blk, at) = a_rest.split_at(len);
-                        let (b_blk, bt) = b_rest.split_at_mut(len);
-                        a_rest = at;
-                        b_rest = bt;
-                        items.push((blk, (a_blk, b_blk)));
+                        let (b_blk, tail) = b_rest.split_at_mut(len);
+                        b_rest = tail;
+                        items.push((i, b_blk));
                     }
                     used -= b_rest.len();
                     match pool.filter(|p| p.current_num_threads() > 1) {
@@ -1361,7 +1384,7 @@ impl<T: FloatT> EliminatedRows<T> {
                         }
                         // Out-of-range exponents: reconstruct the operand for
                         // the existing exact fallback, never add rounded tiles.
-                        panel.resize(input.len(), T::zero());
+                        panel.resize(k_soc * d, T::zero());
                     }
                     fill(0, panel);
                     if T::IS_MPFR {
@@ -1867,6 +1890,21 @@ mod soc3_rank2_tests {
                 positions: Vec::new(),
             };
             scale_soc3_rank2_panel_block(&blk_r2, &w, eta, &a_r2, &mut b_r2, d);
+
+            // Reordered CSC slots and an implicit zero in each source row.
+            let mut indexed = blk_r2;
+            indexed.col_slots = Some(vec![2, 0, 3, 1]);
+            indexed.positions = vec![2, 0, usize::MAX, 1, d + 2, usize::MAX, d + 3, d + 1];
+            let mut direct = vec![T::infinity(); 2 * d];
+            scale_soc3_rank2_panel_block(&indexed, &w, eta, &a_r2, &mut direct, d);
+            let mut cached = vec![T::infinity(); 2 * d];
+            indexed.gather(&a_r2, &mut cached, d);
+            indexed.positions.clear();
+            let mut expected = vec![T::zero(); 2 * d];
+            scale_soc3_rank2_panel_block(&indexed, &w, eta, &cached, &mut expected, d);
+            assert_eq!(direct, expected);
+            assert_eq!(cached[3], T::zero());
+            assert_eq!(cached[d], T::zero());
 
             // Compare Gram matrices B_full^T B_full vs B_r2^T B_r2
             let tol = T::epsilon() * (1e3).as_T();
