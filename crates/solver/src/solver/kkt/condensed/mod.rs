@@ -1365,12 +1365,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     }
 
     /// Match the single-rounding CSC row rule in `SparseParallel::output`.
-    /// A single local pass produces both the eliminated and residual RHS.
+    /// Local and rank-owned rows both include the RHS in the same dot.
     fn exact_forward(&self) -> bool {
         T::IS_MPFR
             && self.eliminated.is_some()
             && self.sampled.is_none()
-            && self.mpi_world().is_none()
             && self.A.nnz() >= 4 * self.A.m
     }
 

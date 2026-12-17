@@ -1374,6 +1374,7 @@ fn syrk_panels_accumulate_before_rounding_and_expand_both_ends() {
         assert!(F::<4>::xsyrk_row_panels_exact(
             m,
             k,
+            0..m,
             &mut panel,
             &mut dst,
             lanes,
@@ -1394,6 +1395,49 @@ fn syrk_panels_accumulate_before_rounding_and_expand_both_ends() {
                     F::<4>::dot_fma((0..k).map(|r| (&a[r * m + i], &a[r * m + j])))
                 };
                 assert_eq!(dst[i + j * m].exact_encode(), want.exact_encode());
+            }
+        }
+    }
+}
+
+#[test]
+fn syrk_column_owners_round_once_and_leave_other_columns_untouched() {
+    let (m, k) = (137, 163);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let mut rng = Lcg(0x44a2_94be_292a_9f82);
+    let mut a = random::<4>(&mut rng, m * k, 16);
+    for (r, row) in a.chunks_exact_mut(m).enumerate() {
+        if r < 29 {
+            row.fill(F::zero());
+        } else {
+            for v in row {
+                *v = v.scale_pow2([0, 0, -213, 175, 27, -254][r / 29]);
+            }
+        }
+    }
+    let marker = F::<4>::from_f64(3.25).unwrap();
+    let mut expected = vec![marker; m * m];
+    for j in 0..m {
+        for i in 0..=j {
+            expected[i + j * m] = F::<4>::dot_fma((0..k).map(|r| (&a[r * m + i], &a[r * m + j])));
+        }
+    }
+    for lanes in [None, Some(&pool)] {
+        for cols in [0..0, 0..1, 1..66, 66..111, 111..m] {
+            let mut dst = vec![marker; m * m];
+            assert!(syrk_panels(m, cols.clone(), &mut dst, lanes, 0, |push| {
+                a.chunks(m * 29).all(push)
+            }));
+            for j in 0..m {
+                let range = j * m..(j + 1) * m;
+                if cols.contains(&j) {
+                    assert_eq!(dst[range.clone()], expected[range]);
+                } else {
+                    assert!(dst[range].iter().all(|x| *x == marker));
+                }
             }
         }
     }
@@ -1523,7 +1567,7 @@ fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
     // Shrink the active team count and grow it again on the next call.
     for height in [k, 401, k] {
         let mut actual = vec![F::zero(); m * m];
-        assert!(syrk_panels(m, &mut actual, Some(&pool), 0, |push| b
+        assert!(syrk_panels(m, 0..m, &mut actual, Some(&pool), 0, |push| b
             .chunks(height * m)
             .all(push)));
         for j in 0..m {

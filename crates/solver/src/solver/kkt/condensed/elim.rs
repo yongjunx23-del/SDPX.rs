@@ -133,6 +133,13 @@ pub(super) struct GramWorkspace<T> {
     total_tri: Vec<T>,
 }
 
+enum GramSplit {
+    Local,
+    Rows,
+    // Complete columns of BᵀB. Every output sees all rows and rounds once.
+    Columns(Vec<(usize, usize)>),
+}
+
 impl<T: FloatT> GramWorkspace<T> {
     fn new(d: usize, need_gram: bool, need_mpi: bool) -> Self {
         let gram = if d > 0 && need_gram {
@@ -149,18 +156,19 @@ impl<T: FloatT> GramWorkspace<T> {
     }
 
     /// Compute one upper-triangle Gram contribution into the shared scratch
-    /// matrix and immediately scatter-add it into `schur` (with ordered MPI
-    /// reduction iff `sharded` is true).
+    /// matrix and scatter-add it into `schur`. Gather column owners or
+    /// reduce row owners before adding this contribution.
     fn add_upper(
         &mut self,
         k: usize,
-        sharded: bool,
+        split: &GramSplit,
         out: &[usize],
         schur: &mut [T],
         pool: Option<&rayon::ThreadPool>,
         write: impl FnOnce(&mut [T]),
     ) {
         let d = self.gram.ncols();
+        let sharded = matches!(split, GramSplit::Rows);
         if d == 0 {
             if sharded {
                 scatter_upper_gram(
@@ -180,6 +188,20 @@ impl<T: FloatT> GramWorkspace<T> {
             self.gram.data_mut().fill(T::zero());
         } else {
             write(self.gram.data_mut());
+        }
+        if let GramSplit::Columns(parts) = split {
+            let world = crate::mpi::World::get().unwrap();
+            let offsets: Vec<_> = (0..=d).map(triangular_number).collect();
+            let (j0, n) = parts[world.rank()];
+            world.gather_blocks(parts, &offsets, &mut self.total_tri, |local| {
+                for j in j0..j0 + n {
+                    local.extend_from_slice(&self.gram.data()[j * d..j * d + j + 1]);
+                }
+            });
+            for (&index, &value) in out.iter().zip(&self.total_tri) {
+                schur[index] += value;
+            }
+            return;
         }
         let mpi = sharded.then_some((
             self.local_tri.as_mut_slice(),
@@ -272,8 +294,7 @@ pub(super) struct SocPanel<T> {
     /// Reusable, block-aligned window of the scaled rows `B = W⁻¹A`.
     pub(super) b_rows: Vec<T>,
     pub(super) filled: bool,
-    /// True when blocks are distributed across MPI ranks (`world.size() > 1`).
-    pub(super) sharded: bool,
+    split: GramSplit,
     /// Offset of each block in the unscaled panel, in rows.
     pub(super) block_row_offsets: Vec<usize>,
 }
@@ -859,12 +880,22 @@ impl<T: FloatT> EliminatedRows<T> {
             sources = kept;
         }
         let world = crate::mpi::World::get().filter(|w| w.size() > 1);
-        let soc_sharded = world.is_some_and(|w| soc_blocks.len() >= w.size().saturating_mul(2));
-        if let Some(w) = world.filter(|_| soc_sharded) {
-            let costs: Vec<u64> = soc_blocks.iter().map(|b| b.dim as u64).collect();
-            let (b0, blen) = crate::mpi::cost_ranges(&costs, w.size())[w.rank()];
-            soc_blocks = soc_blocks.into_iter().skip(b0).take(blen).collect();
-        }
+        let split = match world.filter(|w| soc_blocks.len() >= w.size().saturating_mul(2)) {
+            Some(w) if T::IS_MPFR && dense.len() >= w.size() => {
+                // Balance triangle entries, not columns. Reducing pieces
+                // rounded on separate ranks changes the Newton system.
+                let cost: Vec<u64> = (1..=dense.len() as u64).collect();
+                GramSplit::Columns(crate::mpi::cost_ranges(&cost, w.size()))
+            }
+            Some(w) => {
+                let costs: Vec<u64> = soc_blocks.iter().map(|b| b.dim as u64).collect();
+                let (b0, blen) = crate::mpi::cost_ranges(&costs, w.size())[w.rank()];
+                soc_blocks = soc_blocks.into_iter().skip(b0).take(blen).collect();
+                GramSplit::Rows
+            }
+            None => GramSplit::Local,
+        };
+        let soc_sharded = matches!(split, GramSplit::Rows);
         let k_soc: usize = soc_blocks.iter().map(|b| b.dim).sum();
         let fixed_row: Vec<bool> = (0..rows.len())
             .map(|i| T::IS_MPFR && panel_only[i] && orthant_of[i].is_some())
@@ -971,7 +1002,7 @@ impl<T: FloatT> EliminatedRows<T> {
                 a_rows: panel(k_soc),
                 b_rows: panel(panel_rows),
                 filled: false,
-                sharded: soc_sharded,
+                split,
                 block_row_offsets,
             }
         });
@@ -1169,8 +1200,17 @@ impl<T: FloatT> EliminatedRows<T> {
                 *v = inv * inv;
             }
             let k = fixed.weights.len();
-            self.gram_work
-                .add_upper(k, fixed.sharded, &self.out, schur, pool, |dst| {
+            self.gram_work.add_upper(
+                k,
+                if fixed.sharded {
+                    &GramSplit::Rows
+                } else {
+                    &GramSplit::Local
+                },
+                &self.out,
+                schur,
+                pool,
+                |dst| {
                     exact_gram_upper(
                         d,
                         k,
@@ -1305,10 +1345,18 @@ impl<T: FloatT> EliminatedRows<T> {
             };
             let panel = &mut soc.b_rows;
             self.gram_work
-                .add_upper(k_soc, soc.sharded, &self.out, schur, pool, |dst| {
+                .add_upper(k_soc, &soc.split, &self.out, schur, pool, |dst| {
                     let panel_len = panel.len();
-                    if streamed {
-                        if T::xsyrk_row_panels_exact(d, k_soc, panel, dst, pool, &mut fill) {
+                    let columns = match &soc.split {
+                        GramSplit::Columns(parts) => {
+                            let (j0, n) = parts[crate::mpi::World::get().unwrap().rank()];
+                            j0..j0 + n
+                        }
+                        _ => 0..d,
+                    };
+                    if streamed || columns.len() < d {
+                        if T::xsyrk_row_panels_exact(d, k_soc, columns, panel, dst, pool, &mut fill)
+                        {
                             return;
                         }
                         // Out-of-range exponents: reconstruct the operand for
@@ -1353,7 +1401,7 @@ impl<T: FloatT> EliminatedRows<T> {
             let k = self.panel.nrows();
             let panel_data = self.panel.data();
             self.gram_work
-                .add_upper(k, false, &self.out, schur, pool, |dst| {
+                .add_upper(k, &GramSplit::Local, &self.out, schur, pool, |dst| {
                     if T::IS_MPFR {
                         exact_gram_upper(
                             d,
@@ -1980,7 +2028,7 @@ mod soc3_rank2_tests {
             // 1. Fixed: A_f = [[1, 2], [0, 1]] (col-major: [1, 0, 2, 1]), D = [4, 1] -> (4, 8, 17).
             let a_f = vec![c(1), c(0), c(2), c(1)];
             let w_f = vec![c(4), c(1)];
-            work.add_upper(2, false, &out, &mut schur, None, |dst| {
+            work.add_upper(2, &GramSplit::Local, &out, &mut schur, None, |dst| {
                 if T::IS_MPFR {
                     exact_gram_upper(d, 2, &a_f, GramLayout::Columns, Some(&w_f), dst, None, None);
                 } else {
@@ -1999,7 +2047,7 @@ mod soc3_rank2_tests {
             // 2. SOC: B = [[1, -1], [2, 0]] (row-major: [1, -1, 2, 0]) -> (5, -1, 1).
             let b_rows = vec![c(1), c(-1), c(2), c(0)];
             work.gram.data_mut()[1] = c(-88888);
-            work.add_upper(2, false, &out, &mut schur, None, |dst| {
+            work.add_upper(2, &GramSplit::Local, &out, &mut schur, None, |dst| {
                 if T::IS_MPFR {
                     exact_gram_upper(d, 2, &b_rows, GramLayout::Rows, None, dst, None, None);
                 } else {
@@ -2010,7 +2058,7 @@ mod soc3_rank2_tests {
 
             // 3. Ordinary panel: P = [[1, 3]] (col-major: [1, 3]) -> (1, 3, 9).
             let p_cols = vec![c(1), c(3)];
-            work.add_upper(1, false, &out, &mut schur, None, |dst| {
+            work.add_upper(1, &GramSplit::Local, &out, &mut schur, None, |dst| {
                 if T::IS_MPFR {
                     exact_gram_upper(d, 1, &p_cols, GramLayout::Columns, None, dst, None, None);
                 } else {
@@ -2020,7 +2068,7 @@ mod soc3_rank2_tests {
             assert_eq!((schur[1], schur[4], schur[6]), (c(110), c(210), c(327)));
 
             // 4. Subsequent k = 0 call must leave Schur unchanged (no stale residual from panel).
-            work.add_upper(0, false, &out, &mut schur, None, |_| {
+            work.add_upper(0, &GramSplit::Local, &out, &mut schur, None, |_| {
                 panic!("write closure must not be called when k == 0");
             });
             assert_eq!((schur[1], schur[4], schur[6]), (c(110), c(210), c(327)));

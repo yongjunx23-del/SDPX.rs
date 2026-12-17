@@ -539,6 +539,7 @@ impl<const N: usize> XgemmScalar for F<N> {
     fn xsyrk_row_panels_exact(
         m: usize,
         k: usize,
+        columns: std::ops::Range<usize>,
         panel: &mut [Self],
         c: &mut [Self],
         pool: Option<&rayon::ThreadPool>,
@@ -552,7 +553,7 @@ impl<const N: usize> XgemmScalar for F<N> {
             .saturating_mul(m)
             .saturating_sub(panel.len())
             .saturating_mul(std::mem::size_of::<Self>());
-        super::rns_blas::syrk_panels(m, c, pool, saved, |push| {
+        super::rns_blas::syrk_panels(m, columns, c, pool, saved, |push| {
             let mut start = 0;
             while start < k {
                 let tile = &mut panel[..rows.min(k - start) * m];

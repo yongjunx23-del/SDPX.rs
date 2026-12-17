@@ -2039,7 +2039,9 @@ pub(super) fn packed_entry(o: usize) -> (usize, usize) {
 /// and each output holds signed 64-bit-aligned partial sums relative to `base`.
 pub(super) struct ChunkedSlots {
     m: usize,
-    outputs: usize,
+    // The packed residue table only covers these complete output columns.
+    pub(super) columns: std::ops::Range<usize>,
+    pub(super) outputs: usize,
     base: i64,
     base128: i128,
     slots_per: usize,
@@ -2058,10 +2060,24 @@ impl ChunkedSlots {
     where
         I: Iterator<Item = (i128, usize)> + Clone,
     {
+        Self::for_columns(m, 0..m, groups, split, max_slots)
+    }
+
+    pub(super) fn for_columns<I>(
+        m: usize,
+        columns: std::ops::Range<usize>,
+        groups: I,
+        split: &Split<'_>,
+        max_slots: usize,
+    ) -> Option<Self>
+    where
+        I: Iterator<Item = (i128, usize)> + Clone,
+    {
+        assert!(columns.start <= columns.end && columns.end <= m);
         let base128 = groups.clone().map(|(e, _)| e).min().unwrap_or(0);
         let base = i64::try_from(base128).ok()?;
         let slots_per = Self::width(base128, groups)?;
-        let outputs = m * (m + 1) / 2;
+        let outputs = columns.end * (columns.end + 1) / 2 - columns.start * (columns.start + 1) / 2;
         if slots_per.saturating_mul(outputs) > max_slots {
             return None;
         }
@@ -2078,6 +2094,7 @@ impl ChunkedSlots {
         };
         Some(Self {
             m,
+            columns,
             outputs,
             base,
             base128,
@@ -2303,12 +2320,13 @@ impl ChunkedSlots {
         emit: &(dyn Fn(usize, usize, bool, &[u64]) + Sync),
     ) {
         let (outputs, slots_per) = (self.outputs, self.slots_per);
+        let first = self.columns.start * (self.columns.start + 1) / 2;
         let round_chunk = |(ci, mutex): (usize, Mutex<Vec<i128>>)| {
             let slots = mutex.into_inner().unwrap();
             let o0 = ci * Self::CHUNK_SIZE;
             let o1 = (o0 + Self::CHUNK_SIZE).min(outputs);
             let mut mag = Vec::with_capacity(slots_per);
-            let (mut row, mut col) = packed_entry(o0);
+            let (mut row, mut col) = packed_entry(first + o0);
             for o in o0..o1 {
                 let local = o - o0;
                 let negative = pack_slots(&slots[local * slots_per..(local + 1) * slots_per], &mut mag);
@@ -2334,7 +2352,7 @@ impl ChunkedSlots {
                     let slots = chunks[ci].lock().unwrap();
                     let o0 = ci * Self::CHUNK_SIZE;
                     let o1 = (o0 + Self::CHUNK_SIZE).min(outputs);
-                    let (mut row, mut col) = packed_entry(o0);
+                    let (mut row, mut col) = packed_entry(first + o0);
                     for o in o0..o1 {
                         let local = o - o0;
                         let negative =

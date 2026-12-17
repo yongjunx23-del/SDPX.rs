@@ -1156,29 +1156,35 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     if m == 0 {
         return true;
     }
-    syrk_panels(m, out, pool, 0, |push| push(b))
+    syrk_panels(m, 0..m, out, pool, 0, |push| push(b))
 }
 
 /// Feed consecutive row panels into one integer accumulator. A window
 /// failure leaves the caller free to rebuild the unrounded full operand.
 pub(crate) fn syrk_panels<const N: usize>(
     m: usize,
+    columns: std::ops::Range<usize>,
     out: &mut [F<N>],
     pool: Option<&rayon::ThreadPool>,
     saved_bytes: usize,
     generate: impl FnOnce(&mut dyn FnMut(&[F<N>]) -> bool) -> bool,
 ) -> bool {
+    assert!(columns.start <= columns.end && columns.end <= m);
+    if columns.is_empty() {
+        return true;
+    }
     let timer = crate::receipt::start();
     let mut acc = None;
     // The exact accumulator can use the memory saved by streaming the
     // operand. Wider windows must obey the same limit as the first one.
     let max_slots = SLOT_BUDGET.saturating_add(saved_bytes / std::mem::size_of::<i128>());
-    let ok = generate(&mut |rows| accumulate_rows(m, rows, pool, &mut acc, max_slots));
+    let ok =
+        generate(&mut |rows| accumulate_rows(m, columns.clone(), rows, pool, &mut acc, max_slots));
     if ok {
         if let Some(slots) = acc {
             slots.finish(out, &split_plan(pool, u128::MAX));
         } else {
-            for j in 0..m {
+            for j in columns {
                 out[j * m..j * m + j + 1].fill(F::zero());
             }
         }
@@ -1197,6 +1203,7 @@ struct RowGroup {
 
 fn accumulate_rows<const N: usize>(
     m: usize,
+    columns: std::ops::Range<usize>,
     b: &[F<N>],
     pool: Option<&rayon::ThreadPool>,
     acc: &mut Option<ChunkedSlots>,
@@ -1227,7 +1234,7 @@ fn accumulate_rows<const N: usize>(
     ids.sort_unstable_by_key(|&r| (windows[r][0], r));
     let precision = F::<N>::PRECISION_BITS as f64;
     let cols_f = m as f64;
-    let outputs = m * (m + 1) / 2;
+    let outputs = columns.end * (columns.end + 1) / 2 - columns.start * (columns.start + 1) / 2;
     let total_ways = split_ways(&split).max(1);
     const TILED_PROD_LIMIT: usize = 8 << 20;
     // A wide pool should not have to choose between too few row groups
@@ -1235,7 +1242,9 @@ fn accumulate_rows<const N: usize>(
     // workers, with independent groups in flight on the same pool.
     let est_primes = (2.0 * precision / 27.0).ceil() as usize;
     let wide_pool = matches!(split, Split::Pool(_)) && (total_ways >= 16 || m >= 384);
-    let by_prime = m >= 96 && total_ways >= 8 && (wide_pool || k < total_ways.saturating_mul(64));
+    let partial = columns.len() != m;
+    let by_prime =
+        partial || (m >= 96 && total_ways >= 8 && (wide_pool || k < total_ways.saturating_mul(64)));
     let likely_shared =
         by_prime || (total_ways > 1 && est_primes.saturating_mul(outputs) > TILED_PROD_LIMIT);
     let max_group_rows = if likely_shared {
@@ -1301,13 +1310,20 @@ fn accumulate_rows<const N: usize>(
             return false;
         }
     } else {
-        *acc = ChunkedSlots::new(m, bounds, &split, max_slots);
+        *acc = ChunkedSlots::for_columns(m, columns.clone(), bounds, &split, max_slots);
     }
     let Some(slots) = acc.as_ref() else {
         return false;
     };
     let mut tiles = Vec::new();
-    upper_blocks(0..m, &mut tiles);
+    upper_blocks(0..columns.end, &mut tiles);
+    if partial {
+        // Retain only this rank's part of each rectangular or diagonal tile.
+        tiles.retain_mut(|(_, cc)| {
+            cc.start = cc.start.max(columns.start);
+            cc.start < cc.end
+        });
+    }
     let largest_tile = tiles
         .iter()
         .map(|(rr, cc)| rr.len() * cc.len())
@@ -1537,7 +1553,7 @@ struct RowBuffers {
 /// A team owns one residue table, reused across row groups. Exact signed
 /// CRT sums commute, so only the chunk updates need to synchronize.
 fn row_product<const N: usize>(
-    m: usize,
+    stride: usize,
     b: &[F<N>],
     group: &RowGroup,
     tiles: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
@@ -1546,7 +1562,9 @@ fn row_product<const N: usize>(
     buffers: &mut RowBuffers,
 ) {
     let total_ways = split_ways(split);
-    let outputs = m * (m + 1) / 2;
+    let m = slots.columns.end;
+    let first = slots.columns.start * (slots.columns.start + 1) / 2;
+    let outputs = slots.outputs;
     let largest_tile = tiles[0].0.len() * tiles[0].1.len();
     let RowBuffers {
         digits,
@@ -1583,7 +1601,7 @@ fn row_product<const N: usize>(
             // Zero only the panel about to receive sparse digits.
             blk_e.fill(0.0);
             for (i, &r) in group.rows.iter().enumerate() {
-                let row = &b[r * m..r * m + j1];
+                let row = &b[r * stride..r * stride + j1];
                 for j in j0..j1 {
                     let b0_slot = chunk_slot(j * kr + i, cb_chunks);
                     fill_chunk(
@@ -1679,7 +1697,7 @@ fn row_product<const N: usize>(
                 let base_q = q * outputs;
                 for (jc, col) in cc.clone().enumerate() {
                     let end = rr.end.min(col + 1);
-                    let offset = base_q + col * (col + 1) / 2;
+                    let offset = base_q + col * (col + 1) / 2 - first;
                     // SAFETY: `upper_blocks` partitions upper triangle into disjoint `(rr, cc)` tiles.
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(
