@@ -1,6 +1,63 @@
 use super::*;
 use num_traits::FromPrimitive;
 
+#[test]
+fn balanced_reduction_matches_integers_across_simd_tails() {
+    for bits in [MIN_PRIME_BITS, prime_bits(512), MAX_PRIME_BITS] {
+        let p = primes(bits)[0] as i64;
+        let half = p / 2;
+        let balanced = |v: i64| (v + half).rem_euclid(p) - half;
+        let end = (1_i64 << 53) - 1;
+        let near = end - end % p - p;
+        let cases = [
+            0,
+            1,
+            -1,
+            half,
+            half + 1,
+            -half,
+            -half - 1,
+            p,
+            -p,
+            near + half,
+            near + half + 1,
+            -near - half,
+            -near - half - 1,
+            end,
+            -end,
+        ];
+        let src: Vec<_> = cases.iter().cycle().take(41).map(|&x| x as f64).collect();
+        for n in 0..=40 {
+            for overwrite in [false, true] {
+                let mut dst = [i32::MIN; 42];
+                for (i, v) in dst[1..=n].iter_mut().enumerate() {
+                    *v = if i % 2 == 0 {
+                        half as i32
+                    } else {
+                        -half as i32
+                    };
+                }
+                let mut expected = dst;
+                for i in 1..=n {
+                    let prev = if overwrite { 0 } else { dst[i] as i64 };
+                    expected[i] = balanced(prev + src[i] as i64) as i32;
+                }
+                reduce_to_i32(
+                    &mut dst[1..=n],
+                    &src[1..=n],
+                    p as f64,
+                    1.0 / p as f64,
+                    overwrite,
+                );
+                assert_eq!(
+                    dst, expected,
+                    "bits={bits} length={n} overwrite={overwrite}"
+                );
+            }
+        }
+    }
+}
+
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> f64 {

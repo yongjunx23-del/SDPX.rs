@@ -418,7 +418,37 @@ unsafe fn reduce_to_i32_raw(dst: *mut i32, src: &[f64], p: f64, pinv: f64, overw
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn wide(dst: *mut i32, src: &[f64], p: f64, pinv: f64, overwrite: bool) {
-            unsafe { body::<true>(dst, src, p, pinv, overwrite) };
+            use std::arch::x86_64::*;
+            let vp = _mm256_set1_pd(p);
+            let vi = _mm256_set1_pd(pinv);
+            let hi = _mm256_set1_pd(0.5 * p);
+            let lo = _mm256_set1_pd(-0.5 * p);
+            let mut i = 0;
+            while i + 4 <= src.len() {
+                // SAFETY: four source and destination entries remain. The
+                // caller initialized the destination only for accumulation.
+                let v = unsafe { _mm256_loadu_pd(src.as_ptr().add(i)) };
+                let q = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                    _mm256_mul_pd(v, vi),
+                );
+                let r = _mm256_fnmadd_pd(q, vp, v);
+                let sub = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(r, hi), vp);
+                let add = _mm256_and_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(r, lo), vp);
+                let mut s = _mm256_add_pd(_mm256_sub_pd(r, sub), add);
+                let out = unsafe { dst.add(i).cast() };
+                if !overwrite {
+                    let old = _mm256_cvtepi32_pd(unsafe { _mm_loadu_si128(out) });
+                    s = _mm256_add_pd(s, old);
+                    let sub = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(s, hi), vp);
+                    let add = _mm256_and_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(s, lo), vp);
+                    s = _mm256_add_pd(_mm256_sub_pd(s, sub), add);
+                }
+                unsafe { _mm_storeu_si128(out, _mm256_cvttpd_epi32(s)) };
+                i += 4;
+            }
+            if i < src.len() {
+                unsafe { body::<true>(dst.add(i), &src[i..], p, pinv, overwrite) };
+            }
         }
         // SAFETY: CPU supports AVX2 and FMA and caller guarantees `dst` validity.
         return unsafe { wide(dst, src, p, pinv, overwrite) };
