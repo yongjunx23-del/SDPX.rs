@@ -274,11 +274,8 @@ pub(super) struct SocPanel<T> {
     pub(super) filled: bool,
     /// True when blocks are distributed across MPI ranks (`world.size() > 1`).
     pub(super) sharded: bool,
-    /// Row offset inside `a_rows` and global row start of each block (for
-    /// contiguous `A*x`), plus sorted global row indices not covered by this panel.
+    /// Offset of each block in the unscaled panel, in rows.
     pub(super) block_row_offsets: Vec<usize>,
-    pub(super) block_global_starts: Vec<usize>,
-    pub(super) non_panel_rows: Vec<usize>,
 }
 
 #[inline]
@@ -661,11 +658,9 @@ impl<T: FloatT> EliminatedRows<T> {
         // pair `out` scatters is a structural Schur entry.
         let threshold = (narrow / 2 + 1).max(16);
         let mut dense: Vec<usize> = (0..n).filter(|&j| count[j] >= threshold).collect();
-        // Zero-fill clique completion: if a few remaining columns (e.g., an
-        // l=0 constant column in S-matrix bootstrap) co-occur in narrow rows
-        // with EVERY column already in `dense`, adding them preserves the
-        // structural Schur clique with zero fill-in while keeping 100% of
-        // blocks inside `soc_panel` and enabling `d == n` row-major GEMVs.
+        // Complete the clique only with columns that co-occur with every
+        // dense column. This puts more whole blocks in the Gram panel
+        // without introducing any new structural Schur entries.
         if !dense.is_empty() && dense.len() < n {
             let mut in_dense = vec![false; n];
             for &j in &dense {
@@ -938,23 +933,11 @@ impl<T: FloatT> EliminatedRows<T> {
                 .map(|(_, dim)| dim);
             let d = dense.len();
             let mut block_row_offsets = Vec::with_capacity(soc_blocks.len());
-            let mut block_global_starts = Vec::with_capacity(soc_blocks.len());
             let mut off = 0usize;
             for blk in &soc_blocks {
                 block_row_offsets.push(off);
-                block_global_starts.push(blocks[blk.block].rows.start);
                 off += blk.dim;
             }
-            let total_rows = blocks.last().map_or(0, |b| b.rows.end);
-            let non_panel_rows = if !soc_sharded && total_rows > 0 {
-                let mut covered = vec![false; total_rows];
-                for blk in &soc_blocks {
-                    covered[blocks[blk.block].rows.clone()].fill(true);
-                }
-                (0..total_rows).filter(|&r| !covered[r]).collect()
-            } else {
-                Vec::new()
-            };
             // A wide pool needs several independent row groups per
             // window. Balance the windows so the last one is not a tiny,
             // serial tail. Never split an individual cone across windows.
@@ -990,8 +973,6 @@ impl<T: FloatT> EliminatedRows<T> {
                 filled: false,
                 sharded: soc_sharded,
                 block_row_offsets,
-                block_global_starts,
-                non_panel_rows,
             }
         });
         let need_gram = fixed.is_some() || soc_panel.is_some() || k > 0;
@@ -1413,194 +1394,6 @@ impl<T: FloatT> EliminatedRows<T> {
         crate::receipt::finish("elim.plan", timer);
     }
 
-    /// Contiguous row-major MPFR `y = alpha·A·x + beta·y` reusing `soc_panel.a_rows`
-    /// when all `n` columns are in the dense panel and `A` uses exact row sums.
-    /// Eliminates CSC column-stride cache/TLB misses on tall-dense Q4/PSD2 matrices
-    /// while matching `SparseParallel::output` bitwise.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_forward_gemv(
-        &self,
-        a: &CscMatrix<T>,
-        plan: Option<&crate::algebra::sparse_parallel::SparseParallel>,
-        y: &mut [T],
-        x: &[T],
-        alpha: T,
-        beta: T,
-        pool: Option<&rayon::ThreadPool>,
-    ) -> bool {
-        if !T::IS_MPFR || a.nnz() < 4 * a.m {
-            return false;
-        }
-        let Some(soc) = self.soc_panel.as_ref() else {
-            return false;
-        };
-        let d = self.dense.len();
-        if !soc.filled
-            || soc.sharded
-            || soc.k == 0
-            || d != x.len()
-            || !self.dense.iter().enumerate().all(|(i, &c)| i == c)
-            || (!soc.non_panel_rows.is_empty() && plan.is_none())
-        {
-            return false;
-        }
-        let one = T::one();
-        let zero = T::zero();
-        let scale_y = |yr: &mut T| {
-            if beta == zero {
-                *yr = zero;
-            } else if beta == -one {
-                *yr = -*yr;
-            } else if beta != one {
-                *yr *= beta;
-            }
-        };
-        let eval_row = |yr: &mut T, row: &[T]| {
-            scale_y(yr);
-            if alpha == zero {
-                return;
-            }
-            if beta == zero && alpha == one {
-                let s = T::dot_slices(row, x);
-                *yr = if s.is_zero() { zero } else { s };
-            } else {
-                *yr = crate::algebra::wide_output(*yr, row.iter().zip(x), alpha, one);
-            }
-        };
-        let pool = pool.filter(|p| p.current_num_threads() > 1);
-        if soc.non_panel_rows.is_empty()
-            && soc.k == y.len()
-            && soc.block_global_starts == soc.block_row_offsets
-        {
-            let work = |(yr, row): (&mut T, &[T])| eval_row(yr, row);
-            match pool {
-                Some(p) => p.install(|| {
-                    y.par_iter_mut()
-                        .zip(soc.a_rows.par_chunks_exact(d))
-                        .with_min_len(16)
-                        .for_each(work)
-                }),
-                None => y.iter_mut().zip(soc.a_rows.chunks_exact(d)).for_each(work),
-            }
-            return true;
-        }
-        // A general rho is a numerical rank test for the Gram only. Keep
-        // evaluating that first row from the exact CSC values, but don't
-        // discard the contiguous layout of the other rows in this panel.
-        if plan.is_none()
-            && soc
-                .blocks
-                .iter()
-                .any(|b| b.kind == PanelBlockKind::Soc3Rank2 && b.rho != zero && b.rho.abs() != one)
-        {
-            return false;
-        }
-        let run = |(i, mut dst): (usize, &mut [T])| {
-            let blk = &soc.blocks[i];
-            let off = soc.block_row_offsets[i] * d;
-            let rows = &soc.a_rows[off..off + blk.dim * d];
-            if blk.kind == PanelBlockKind::Soc3Rank2 {
-                let (first, tail) = dst.split_first_mut().unwrap();
-                dst = tail;
-                if blk.rho == zero {
-                    scale_y(first);
-                } else if blk.rho.abs() == one {
-                    if beta == zero && alpha == one {
-                        eval_row(&mut dst[0], &rows[..d]);
-                        *first = if blk.rho == one || dst[0].is_zero() {
-                            dst[0]
-                        } else {
-                            -dst[0]
-                        };
-                        eval_row(&mut dst[1], &rows[d..]);
-                        return;
-                    }
-                    scale_y(first);
-                    if alpha != zero {
-                        let sign = if blk.rho == one { alpha } else { -alpha };
-                        *first =
-                            crate::algebra::wide_output(*first, rows[..d].iter().zip(x), sign, one);
-                    }
-                } else {
-                    plan.unwrap().output(
-                        a,
-                        false,
-                        soc.block_global_starts[i],
-                        first,
-                        x,
-                        alpha,
-                        beta,
-                    );
-                }
-            }
-            for (yr, row) in dst.iter_mut().zip(rows.chunks_exact(d)) {
-                eval_row(yr, row);
-            }
-        };
-        if soc.blocks.len() * 3 == y.len()
-            && soc.non_panel_rows.is_empty()
-            && soc
-                .block_global_starts
-                .iter()
-                .enumerate()
-                .all(|(i, &g)| g == 3 * i)
-        {
-            // Compressed and ordinary three-row blocks can be interleaved.
-            match pool {
-                Some(p) => p.install(|| {
-                    y.par_chunks_exact_mut(3)
-                        .enumerate()
-                        .with_min_len(8)
-                        .for_each(run)
-                }),
-                None => y.chunks_exact_mut(3).enumerate().for_each(run),
-            }
-            return true;
-        }
-        let mut rest = &mut *y;
-        let mut at = 0;
-        let mut items = Vec::with_capacity(soc.blocks.len());
-        for (blk, &start) in soc.blocks.iter().zip(&soc.block_global_starts) {
-            if start < at {
-                return false;
-            }
-            let len = if blk.kind == PanelBlockKind::Soc3Rank2 {
-                3
-            } else {
-                blk.dim
-            };
-            let (dst, tail) = rest[start - at..].split_at_mut(len);
-            at = start + len;
-            rest = tail;
-            items.push(dst);
-        }
-        match pool {
-            Some(p) => p.install(|| items.into_par_iter().enumerate().for_each(run)),
-            None => items.into_iter().enumerate().for_each(run),
-        }
-        if !soc.non_panel_rows.is_empty() {
-            plan.unwrap()
-                .forward_rows_local(a, &soc.non_panel_rows, y, x, alpha, beta);
-        }
-        true
-    }
-
-    /// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over
-    /// the original CSC matrix `a`. Bit-for-bit identical to `a.t().gemv` for
-    /// every worker count, avoiding both compressed-panel discrepancies and
-    /// worker-dependent chunk reductions.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_transpose_gemv(
-        &self,
-        a: &CscMatrix<T>,
-        y: &mut [T],
-        x: &[T],
-        alpha: T,
-        beta: T,
-        pool: Option<&rayon::ThreadPool>,
-    ) -> bool {
-        parallel_csc_transpose_gemv(a, y, x, alpha, beta, pool)
-    }
 }
 
 /// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over

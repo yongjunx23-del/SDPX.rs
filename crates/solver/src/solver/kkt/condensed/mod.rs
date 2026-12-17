@@ -754,24 +754,19 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         plan: Option<&crate::algebra::sparse_parallel::SparseParallel>,
         a: &CscMatrix<T>,
         panel: Option<&DenseColumns<T>>,
-        eliminated: Option<&EliminatedRows<T>>,
-        pool: Option<&rayon::ThreadPool>,
+        transpose_pool: Option<&rayon::ThreadPool>,
         transpose: bool,
         y: &mut [T],
         x: &[T],
         alpha: T,
         beta: T,
     ) {
-        if world.is_none() {
-            if let Some(elim) = eliminated {
-                if !transpose {
-                    if elim.try_forward_gemv(a, plan, y, x, alpha, beta, pool) {
-                        return;
-                    }
-                } else if elim.try_transpose_gemv(a, y, x, alpha, beta, pool) {
-                    return;
-                }
-            }
+        if transpose
+            && world.is_none()
+            && transpose_pool.is_some()
+            && parallel_csc_transpose_gemv(a, y, x, alpha, beta, transpose_pool)
+        {
+            return;
         }
         if let (None, Some(panel)) = (world, panel) {
             panel.gemv(transpose, y, x, alpha, beta);
@@ -1354,8 +1349,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 self.sparse_products.as_ref(),
                 &self.A,
                 self.a_panel.as_ref(),
-                self.eliminated.as_ref(),
-                self.pool.as_deref(),
+                self.pool.as_deref().filter(|_| self.eliminated.is_some()),
                 true,
                 &mut self.workx,
                 &self.workz,
@@ -1370,9 +1364,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::receipt::finish("prepare_rhs", phase_timer);
     }
 
-    /// `skip_zero`: the caller supplies zero-cone duals and never reuses
-    /// `workz` on those rows, so their A·x is not formed.
+    /// Match the single-rounding CSC row rule in `SparseParallel::output`.
+    /// A single local pass produces both the eliminated and residual RHS.
+    fn exact_forward(&self) -> bool {
+        T::IS_MPFR
+            && self.eliminated.is_some()
+            && self.sampled.is_none()
+            && self.mpi_world().is_none()
+            && self.A.nnz() >= 4 * self.A.m
+    }
+
     fn recover_rhs(&mut self, out: &mut [T], rhs: &[T]) -> bool {
+        let exact = self.exact_forward();
         let phase_timer = crate::receipt::start();
         let bz = &rhs[self.n..];
         let (x, z) = out.split_at_mut(self.n);
@@ -1415,22 +1418,27 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
         } else {
             let timer = crate::receipt::start();
+            // Wide CSC rows round the entire dot including -bz just once.
+            // A compressed Schur panel may only approximate a dependent
+            // row. Use the original coefficients for both recovery and IR.
+            if exact {
+                copy_pooled(&mut self.workz, bz, self.pool.as_deref());
+            }
             Self::sparse_gemv(
                 self.mpi_world(),
                 self.sparse_products.as_ref(),
                 &self.A,
                 self.a_panel.as_ref(),
-                self.eliminated.as_ref(),
-                self.pool.as_deref(),
+                None,
                 false,
                 &mut self.workz,
                 x,
                 T::one(),
-                T::zero(),
+                if exact { -T::one() } else { T::zero() },
             );
             crate::receipt::finish("recover_rhs.gemv", timer);
         }
-        if !fused {
+        if !fused && !exact {
             let sub = |(v, b): (&mut [T], &[T])| v.iter_mut().zip(b).for_each(|(v, &b)| *v -= b);
             match self.pool.as_deref() {
                 Some(pool) => pool.install(|| match crate::algebra::row_chunk::<T>(bz.len()) {
@@ -1508,10 +1516,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         solution: &[T],
         reuse_forward: bool,
     ) -> T {
-        // Never reuse a forward product computed through the compressed
-        // elimination panel when certifying a refinement residual: always
-        // evaluate both A^T z and A x against the original matrix A.
-        let reuse_forward = reuse_forward && !self.fused_sampled() && self.eliminated.is_none();
+        // A correction or a Krylov trial always requests a fresh product.
+        let reuse_forward = reuse_forward
+            && !self.fused_sampled()
+            && (self.eliminated.is_none() || self.exact_forward());
         // Aligned partitions: forward and scaling fill only this rank's rows
         // of ez, exchanged once at the end instead of twice.
         let aligned = if self.fused_sampled() {
@@ -1655,7 +1663,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     A,
                     a_panel.as_ref(),
                     None,
-                    pool.as_deref(),
                     true,
                     ex,
                     z,
@@ -1669,7 +1676,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         A,
                         a_panel.as_ref(),
                         None,
-                        pool.as_deref(),
                         false,
                         ez,
                         x,

@@ -785,28 +785,30 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
         assert_eq!(panel.b_rows.len(), 13 * n);
     }
 
-    let elim = kkt.eliminated.as_ref().unwrap();
-    let mut plan = crate::algebra::sparse_parallel::SparseParallel::new(&p);
-    plan.configure(&p, cones.thread_pool());
-    let mut x = vec![T::zero(); n];
-    x[0] = T::one();
-    x[1] = -T::one();
-    for (alpha, beta) in [(1, 0), (1, 1), (-1, 1), (3, -2), (0, -1)] {
-        let (alpha, beta) = (T::from_i32(alpha).unwrap(), T::from_i32(beta).unwrap());
-        let mut actual = vec![T::one(); p.m];
-        let mut expected = actual.clone();
-        p.gemv(&mut expected, &x, alpha, beta);
-        assert!(elim.try_forward_gemv(
-            &p,
-            Some(&plan),
-            &mut actual,
-            &x,
-            alpha,
-            beta,
-            cones.thread_pool().as_deref()
-        ));
-        assert_eq!(actual, expected);
-    }
+    // A near-dependence is valid for the Gram but not for checking a
+    // Newton direction. Poison the compressed rows after factorization.
+    assert!(kkt.exact_forward());
+    let panel = kkt.eliminated.as_mut().unwrap().soc_panel.as_mut().unwrap();
+    panel.a_rows.fill(T::infinity());
+    let mut point = vec![T::zero(); n + p.m];
+    point[0] = T::one();
+    point[1] = -T::one();
+    let mut rhs = vec![T::one(); point.len()];
+    rhs[n + 6] = T::zero();
+    let mut expected = rhs[n..].to_vec();
+    p.gemv(&mut expected, &point[..n], T::one(), -T::one());
+    assert!(!expected[6].is_zero());
+    assert!(kkt.recover_rhs(&mut point, &rhs));
+    assert_eq!(kkt.workz, expected);
+    let mut reused = vec![T::zero(); rhs.len()];
+    let mut fresh = reused.clone();
+    assert!(kkt.residual(&mut reused, &rhs, &point, true).is_finite());
+    assert!(kkt.residual(&mut fresh, &rhs, &point, false).is_finite());
+    assert_eq!(reused, fresh);
+    point[1] = T::one();
+    kkt.workz.fill(T::infinity());
+    assert!(kkt.residual(&mut fresh, &rhs, &point, false).is_finite());
+    assert_ne!(reused, fresh);
 }
 
 #[test]
