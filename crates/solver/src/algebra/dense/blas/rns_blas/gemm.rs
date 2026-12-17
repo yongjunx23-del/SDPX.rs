@@ -1606,7 +1606,10 @@ fn row_product<const N: usize>(
     }
     let prod_ptr = SendValues(prod_i32.as_mut_ptr());
     let res_ways = total_ways.min(len.div_ceil(PANEL)).max(1);
-    let batch = stream_group_cap(len);
+    // This buffer is shared, unlike the private operand stream. Let a
+    // multi-worker team use two workers' scratch budgets (one 16 MiB CCX):
+    // fewer encode / multiply barriers without scaling the table with cores.
+    let batch = stream_group_cap(len.div_ceil(total_ways.min(2)));
     for q0 in (0..count).step_by(batch) {
         let q1 = (q0 + batch).min(count);
         let g_cnt = q1 - q0;
