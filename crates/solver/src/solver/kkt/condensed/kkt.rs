@@ -1368,35 +1368,31 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             for &n in &gram_lens {
                 offsets.push(offsets.last().unwrap() + n);
             }
-            let gather_ranges: Vec<(usize, usize)> =
-                crate::mpi::cost_ranges(&block_costs, world.size())
-                    .iter()
-                    .map(|&(b0, len)| (offsets[b0], offsets[b0 + len] - offsets[b0]))
-                    .collect();
-            let (g0, g1) = (offsets[owned_range.start], offsets[owned_range.end]);
-            let mut local = Vec::with_capacity(g1 - g0);
-            for i in owned_range.clone() {
-                if let Scaling::Psd(p) = &self.blocks[i].scaling {
-                    if let Some(s) = &p.sampled {
-                        s.work.pack_gram(&mut local);
+            let mut all = Vec::new();
+            let parts = crate::mpi::cost_ranges(&block_costs, world.size());
+            world.gather_blocks(&parts, &offsets, &mut all, |local| {
+                for block in &self.blocks[owned_range.clone()] {
+                    if let Scaling::Psd(p) = &block.scaling {
+                        if let Some(s) = &p.sampled {
+                            s.work.pack_gram(local);
+                        }
                     }
                 }
-            }
-            debug_assert_eq!(local.len(), g1 - g0);
-            let mut all = vec![T::zero(); *offsets.last().unwrap()];
-            world.gather_slice(&local, &gather_ranges, &mut all);
-            for (i, block) in self.blocks.iter_mut().enumerate() {
-                let n = gram_lens[i];
-                if n == 0 {
-                    continue;
+            });
+            let unpack = |(i, block): (usize, &mut Block<T>)| {
+                if gram_lens[i] > 0 && !owned_range.contains(&i) {
+                    if let Scaling::Psd(p) = &mut block.scaling {
+                        p.sampled
+                            .as_mut()
+                            .unwrap()
+                            .work
+                            .set_gram(&all[offsets[i]..offsets[i + 1]]);
+                    }
                 }
-                if let Scaling::Psd(p) = &mut block.scaling {
-                    p.sampled
-                        .as_mut()
-                        .unwrap()
-                        .work
-                        .set_gram(&all[offsets[i]..offsets[i] + n]);
-                }
+            };
+            match pool {
+                Some(p) => p.install(|| self.blocks.par_iter_mut().enumerate().for_each(unpack)),
+                None => self.blocks.iter_mut().enumerate().for_each(unpack),
             }
         }
         crate::receipt::finish("sync", sync_timer);

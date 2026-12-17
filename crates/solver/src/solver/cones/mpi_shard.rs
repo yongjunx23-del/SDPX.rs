@@ -57,46 +57,6 @@ impl<T: FloatT> CompositeCone<T> {
             .filter(|_| self.cones.iter().any(|c| Self::scaling_state_len(c) > 0))
     }
 
-    /// Allgather packed per-cone fields over `world`. `widths[i]` is
-    /// cone `i`'s field count in `T` elements (zero for cones that carry
-    /// no exchanged state); `blocks` is the shared per-rank cone partition
-    /// (see [`Self::mpi_blocks`]); `fields` holds `(index, data)` pairs for
-    /// this rank's owned cones in cone order. Returns every cone's
-    /// fields concatenated in cone order, bitwise identical on all ranks.
-    fn gather_fields(
-        world: crate::mpi::World,
-        ncones: usize,
-        widths: &[usize],
-        blocks: &[(usize, usize)],
-        fields: &[(usize, Vec<T>)],
-    ) -> Vec<T> {
-        let mut offsets = Vec::with_capacity(ncones + 1);
-        offsets.push(0usize);
-        for &w in widths {
-            offsets.push(offsets.last().unwrap() + w);
-        }
-        let gather_ranges: Vec<(usize, usize)> = blocks
-            .iter()
-            .map(|&(b0, len)| (offsets[b0], offsets[b0 + len] - offsets[b0]))
-            .collect();
-        let owned = blocks[world.rank()];
-        let (g0, g1) = (offsets[owned.0], offsets[owned.0 + owned.1]);
-        let mut local = Vec::with_capacity(g1 - g0);
-        for &(i, ref data) in fields {
-            if !(owned.0..owned.0 + owned.1).contains(&i) || widths[i] == 0 {
-                continue;
-            }
-            debug_assert_eq!(data.len(), widths[i]);
-            local.extend_from_slice(data);
-        }
-        debug_assert_eq!(local.len(), g1 - g0);
-        let mut all = vec![T::zero(); *offsets.last().unwrap()];
-        world.gather_slice(&local, &gather_ranges, &mut all);
-        all
-    }
-
-    /// Prefix offsets matching `gather_fields`' layout, so callers can
-    /// locate cone `i`'s fields inside the returned buffer.
     fn field_offsets(widths: &[usize]) -> Vec<usize> {
         let mut offsets = Vec::with_capacity(widths.len() + 1);
         offsets.push(0usize);
@@ -219,21 +179,31 @@ impl<T: FloatT> CompositeCone<T> {
             return false;
         }
         let lens: Vec<usize> = self.cones.iter().map(Self::scaling_state_len).collect();
-        let fields: Vec<(usize, Vec<T>)> = owned
-            .clone()
-            .map(|i| {
-                let mut data = Vec::with_capacity(lens[i]);
-                Self::pack_scaling_state(&self.cones[i], &mut data);
-                (i, data)
-            })
-            .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &lens, &blocks, &fields);
         let offsets = Self::field_offsets(&lens);
-        for (i, cone) in self.cones.iter_mut().enumerate() {
-            if lens[i] > 0 && !owned.contains(&i) {
-                Self::unpack_scaling_state(cone, &all[offsets[i]..offsets[i] + lens[i]]);
+        let all = &mut self.mpi_state;
+        let timer = crate::receipt::start();
+        world.gather_blocks(&blocks, &offsets, all, |local| {
+            for i in owned.clone() {
+                Self::pack_scaling_state(&self.cones[i], local);
             }
+        });
+        crate::receipt::finish("mpi.scale_exchange", timer);
+        // Reconstruct G = R R' and the inverse square roots on the cone
+        // pool. Doing every remote SYRK on the MPI thread serializes the
+        // entire end of a distributed scaling phase.
+        let timer = crate::receipt::start();
+        let unpack = |(i, cone): (usize, &mut SupportedCone<T>)| {
+            if lens[i] > 0 && !owned.contains(&i) {
+                Self::unpack_scaling_state(cone, &all[offsets[i]..offsets[i + 1]]);
+            }
+        };
+        match &self.threading {
+            Some(t) => t
+                .pool
+                .install(|| self.cones.par_iter_mut().enumerate().for_each(unpack)),
+            None => self.cones.iter_mut().enumerate().for_each(unpack),
         }
+        crate::receipt::finish("mpi.scale_restore", timer);
         // Share measured costs periodically (steps 0, 1, 2, then every 8th
         // iteration) to avoid a per-iteration timing allgatherv once balanced.
         // Never gate this collective on process-local SDPX_PROFILE env state.
@@ -307,8 +277,16 @@ impl<T: FloatT> CompositeCone<T> {
                 }
             })
             .collect();
-        let all = Self::gather_fields(world, self.cones.len(), &widths, &blocks, &results);
         let offsets = Self::field_offsets(&widths);
+        let mut all = Vec::new();
+        world.gather_blocks(&blocks, &offsets, &mut all, |local| {
+            for (i, data) in &results {
+                if widths[*i] > 0 {
+                    debug_assert_eq!(data.len(), widths[*i]);
+                    local.extend_from_slice(data);
+                }
+            }
+        });
         (results, all, widths, offsets)
     }
 

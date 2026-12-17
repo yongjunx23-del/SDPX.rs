@@ -760,6 +760,30 @@ impl World {
         std::process::abort();
     }
 
+    /// Concatenate variable-width blocks once, directly in their receive slots.
+    /// The owner appends exactly its blocks to the supplied prefix.
+    pub(crate) fn gather_blocks<T: Scalar>(
+        &self,
+        blocks: &[(usize, usize)],
+        offsets: &[usize],
+        out: &mut Vec<T>,
+        pack: impl FnOnce(&mut Vec<T>),
+    ) {
+        let ranges: Vec<_> = blocks
+            .iter()
+            .map(|&(first, n)| (offsets[first], offsets[first + n] - offsets[first]))
+            .collect();
+        let (lo, len) = ranges[self.rank()];
+        let total = *offsets.last().unwrap();
+        out.truncate(lo);
+        out.reserve(total - out.len());
+        out.resize(lo, T::zero());
+        pack(out);
+        assert_eq!(out.len(), lo + len);
+        out.resize(total, T::zero());
+        self.gather_subslice(out, lo..lo + len, &ranges);
+    }
+
     /// Gather `segment` in rank order, leaving gaps in `out` untouched.
     pub(crate) fn gather_slice<T: Scalar>(
         &self,

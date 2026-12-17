@@ -42,6 +42,8 @@ pub struct CompositeCone<T: FloatT = f64> {
     // rank partition balances it once available.
     mpi_costs: Option<Vec<u64>>,
     mpi_cost_step: u32,
+    // Owner-packed scaling exchange. Empty outside distributed PSD solves.
+    mpi_state: Vec<T>,
 }
 
 impl<T> CompositeCone<T>
@@ -113,6 +115,7 @@ where
             psd_predecessors,
             mpi_costs: None,
             mpi_cost_step: 0,
+            mpi_state: Vec::new(),
         }
     }
 
