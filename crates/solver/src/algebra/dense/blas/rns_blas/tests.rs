@@ -1520,7 +1520,8 @@ fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
         .num_threads(16)
         .build()
         .unwrap();
-    for height in [k, 401] {
+    // Shrink the active team count and grow it again on the next call.
+    for height in [k, 401, k] {
         let mut actual = vec![F::zero(); m * m];
         assert!(syrk_panels(m, &mut actual, Some(&pool), 0, |push| b
             .chunks(height * m)
