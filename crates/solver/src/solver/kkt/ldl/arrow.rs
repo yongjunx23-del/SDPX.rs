@@ -1002,6 +1002,12 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
             return false;
         }
+        // Independent components have no border to assemble or reduce.
+        // All ranks have already agreed on the leaf factors, even those
+        // without a local leaf. In particular the triangle stride cannot be 0.
+        if t == 0 {
+            return true;
+        }
         if self.ranks.as_ref().is_some_and(|r| !r.is_root()) {
             self.tf.l.fill(T::zero());
         } else if let Some(source) = source {
