@@ -272,10 +272,10 @@ impl DenseBlockSolver {
                 ranges.last_mut().unwrap().1 += (m % RHS_PANEL) * n;
                 let (first, count) = ranges[w.rank()];
                 let own = first..first + count;
-                solve_tiles::<true>(tiles, n, &mut self.y[own.clone()], blocked);
+                solve_border_rows(tiles, n, &mut self.y[own.clone()], blocked);
                 w.gather_subslice(&mut self.y, own, &ranges);
             } else {
-                solve_tiles::<true>(tiles, n, &mut self.y, blocked);
+                solve_border_rows(tiles, n, &mut self.y, blocked);
             }
         } else {
             match pool {
@@ -522,7 +522,7 @@ fn packed_fits(n: usize, m: usize, nnz: usize, workers: usize, implicit: bool) -
     let s = m as u128;
     let tile = tile_size(n.max(m)) as u128;
     let factors = if n >= m {
-        h * (h + tile) / 2 + h * s + s * s + s * (s + tile) / 2
+        h * (h + tile) / 2 + h * s + s * s + s * (s + tile) / 2 + h * s.min(BORDER_STRIPE as u128)
     } else {
         h * h + h * s + s * s + s * (s + tile) / 2
     };
@@ -985,6 +985,77 @@ fn exchange_panel(
 }
 
 const RHS_PANEL: usize = 64;
+const BORDER_STRIPE: usize = 16 * RHS_PANEL;
+
+/// Pack a bounded stripe of a wide equality RHS by tile rows. In one wave
+/// the workers share the solved row and own disjoint output rectangles.
+/// Keep the diagonal solve panel shape and the pivot update order.
+fn solve_border_rows(u: &[Vec<Vec<f64>>], n: usize, rhs: &mut [f64], pool: &rayon::ThreadPool) {
+    if pool.current_num_threads() == 1 || rhs.len() / n <= 4 {
+        return solve_tiles::<true>(u, n, rhs, pool);
+    }
+    let tile = tile_size(n);
+    let mut buffer = vec![0.; rhs.len().min(n * BORDER_STRIPE)];
+    pool.install(|| {
+        for stripe in rhs.chunks_mut(n * BORDER_STRIPE) {
+            let cols = stripe.len() / n;
+            let block = tile * cols;
+            let rows = &mut buffer[..stripe.len()];
+            rows.par_chunks_mut(block).enumerate().for_each(|(j, row)| {
+                let m = row.len() / cols;
+                for (dst, src) in row.chunks_mut(m).zip(stripe.chunks(n)) {
+                    dst.copy_from_slice(&src[j * tile..][..m]);
+                }
+            });
+            for k in 0..n.div_ceil(tile) {
+                let d = tile.min(n - k * tile);
+                let (solved, rest) = rows[k * block..].split_at_mut(d * cols);
+                solved.par_chunks_mut(d * RHS_PANEL).for_each(|x| unsafe {
+                    blas::dtrsm(
+                        b'L',
+                        b'U',
+                        b'T',
+                        b'N',
+                        d as i32,
+                        (x.len() / d) as i32,
+                        1.,
+                        &u[k][k],
+                        d as i32,
+                        x,
+                        d as i32,
+                    );
+                });
+                let solved = &*solved;
+                rest.par_chunks_mut(block).enumerate().for_each(|(r, row)| {
+                    let m = row.len() / cols;
+                    let a = &u[k + 1 + r][k];
+                    row.par_chunks_mut(m * RHS_PANEL)
+                        .enumerate()
+                        .for_each(|(part, dst)| {
+                            let count = dst.len() / m;
+                            let src = &solved[part * RHS_PANEL * d..];
+                            if count == 1 {
+                                unsafe {
+                                    blas::dgemv(
+                                        b'T', d as i32, m as i32, -1., a, d as i32, src, 1, 1.,
+                                        dst, 1,
+                                    );
+                                }
+                            } else {
+                                tile_gemm_sub(m, count, d, a, d, src, d, dst, m);
+                            }
+                        });
+                });
+            }
+            stripe.par_chunks_mut(n).enumerate().for_each(|(c, dst)| {
+                for (out, row) in dst.chunks_mut(tile).zip(rows.chunks(block)) {
+                    let m = out.len();
+                    out.copy_from_slice(&row[c * m..][..m]);
+                }
+            });
+        }
+    });
+}
 
 /// Solve U' X = B or U X = B without unpacking U. With a narrow RHS the
 /// workers update disjoint row blocks, with a wide border they own panels
@@ -2480,6 +2551,12 @@ mod tests {
         };
         let mut serial = make();
         let mut shared = make();
+        shared.set_pool(Some(Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        )));
         shared.set_world(mpi);
         assert!(serial.factor_dense(&k, 0.) && shared.factor_dense(&k, 0.));
         assert_eq!(serial.h_tiles, shared.h_tiles);
@@ -2499,6 +2576,27 @@ mod tests {
         assert!(shared.factor_dense(&k, 0.));
         assert_eq!(serial.h_tiles, shared.h_tiles);
         mpi.finish();
+    }
+
+    #[test]
+    fn striped_border_matches_panel_order_including_short_tails() {
+        let n = 197;
+        let t = tile_size(n);
+        let (k, _) = dense_fixture(n, 0);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut tiles = Vec::new();
+        pack_upper_tiles(&k.nzval, n, t, &pool, &mut tiles);
+        assert!(cholesky_tiles(n, t, &pool, &mut tiles, None, None));
+        for m in [1, 4, 5, RHS_PANEL, RHS_PANEL + 1, BORDER_STRIPE + 7] {
+            let mut a: Vec<f64> = (0..n * m).map(|j| (j % 179) as f64 / 17.).collect();
+            let mut b = a.clone();
+            solve_tiles::<true>(&tiles, n, &mut a, &pool);
+            solve_border_rows(&tiles, n, &mut b, &pool);
+            assert!(a == b, "different border solve at {m} columns");
+        }
     }
 
     #[test]
