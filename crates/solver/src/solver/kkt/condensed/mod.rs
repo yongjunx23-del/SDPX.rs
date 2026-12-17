@@ -1691,16 +1691,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let mut scaling = || {
             let __t = std::time::Instant::now();
             if let (Some(w), Some(((y0, y1), _))) = (aligned, &rows) {
-                let local = scale_owned(
+                scale_owned_into(
                     w,
                     pool,
                     *scaling_tiles,
                     blocks,
+                    &mut workh[*y0..*y1],
                     &z[*y0..*y1],
                     ScalingAction::Apply(false),
                 );
-                workh.fill(T::zero());
-                workh[*y0..*y1].copy_from_slice(&local);
             } else {
                 apply_scaling_pool_with_world(
                     world,
@@ -1727,7 +1726,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 scaling();
             }
         }
-        crate::algebra::add_assign(ez, &self.workh);
+        // Only owned rows will be published below. The remaining scratch
+        // entries are invalid until scaled_solution gathers them.
+        if let Some(((a, b), _)) = &rows {
+            crate::algebra::add_assign(&mut ez[*a..*b], &self.workh[*a..*b]);
+        } else {
+            crate::algebra::add_assign(ez, &self.workh);
+        }
         // The matrix-free ORE equation is stored in inverse-Hessian
         // coordinates. Check Hs⁻¹(bz − Ax) + z there, even after adding
         // a correction, without ever building the dense Hs.

@@ -320,8 +320,7 @@ pub(super) fn assign_ways<T>(blocks: &mut [Block<T>], action: usize, workers: us
 
 /// Choose the dispatch granularity of the lane-parallel block phases.
 ///
-/// Lanes are dispatch units, not workers. `split_scaling` walks them as a
-/// `rayon::join` tree whose leaves are work-stolen, so a finer partition lets a
+/// Lanes are dispatch units, not workers. A finer partition lets a
 /// wide pool approach the LPT bound of the same cost array: on a 22-block
 /// uniform input the worker-count partition leaves a 1.31x lane imbalance at
 /// eight workers, while one lane per block reaches 1.09x. Candidate lane counts
@@ -570,56 +569,22 @@ pub(super) fn scale_owned_into<T: FloatT>(
     let gemm = pool.as_ref().map(|pool| (pool.as_ref(), tiles.max(1)));
     let (b0, len) = scaling_parts(blocks, world.size())[world.rank()];
     let owned = &mut blocks[b0..b0 + len];
-    // One lane per owned block keeps block-level parallelism inside the
-    // rank; a serial block walk would leave the pool idle between the
-    // per-block GEMM tiles.
     let timer = crate::receipt::start();
     if let Some(pool) = pool.as_ref().filter(|_| owned.len() > 1) {
-        let lanes: Vec<usize> = (0..owned.len()).collect();
-        pool.install(|| split_scaling(owned, out, x, action, &lanes, gemm));
+        let workers = pool.current_num_threads();
+        // Run the same measured queue as local solves. PSD / ORE blocks
+        // get independent jobs; group adjacent linear-cost rows into lanes.
+        let stride = owned.len().div_ceil(4 * workers);
+        let lanes: Vec<usize> = (0..owned.len()).step_by(stride).collect();
+        assign_ways(owned, action_index(&action), workers);
+        pool.install(|| {
+            let jobs = scaling_jobs(owned, &lanes, out, x, action, gemm);
+            crate::algebra::run_queue(jobs, workers);
+        });
     } else {
         apply_blocks(owned, out, x, action, gemm);
     }
     crate::receipt::finish("scale.local", timer);
-}
-
-/// Scale this rank's blocks of `x` (its row span) without exchanging:
-/// returns the rank's output segment.
-pub(super) fn scale_owned<T: FloatT>(
-    world: crate::mpi::World,
-    pool: &Option<Arc<rayon::ThreadPool>>,
-    tiles: usize,
-    blocks: &mut [Block<T>],
-    x: &[T],
-    action: ScalingAction<'_, T>,
-) -> Vec<T> {
-    let mut local = vec![T::zero(); x.len()];
-    scale_owned_into(world, pool, tiles, blocks, &mut local, x, action);
-    local
-}
-
-pub(super) fn split_scaling<T: FloatT>(
-    blocks: &mut [Block<T>],
-    y: &mut [T],
-    x: &[T],
-    action: ScalingAction<'_, T>,
-    lanes: &[usize],
-    gemm: Option<(&rayon::ThreadPool, usize)>,
-) {
-    if lanes.len() <= 1 {
-        apply_blocks(blocks, y, x, action, gemm);
-        return;
-    }
-    let mid = lanes.len() / 2;
-    let block = lanes[mid] - lanes[0];
-    let row = blocks[block].rows.start - blocks[0].rows.start;
-    let (left, right) = blocks.split_at_mut(block);
-    let (yl, yr) = y.split_at_mut(row);
-    let (xl, xr) = x.split_at(row);
-    rayon::join(
-        || split_scaling(left, yl, xl, action, &lanes[..mid], gemm),
-        || split_scaling(right, yr, xr, action, &lanes[mid..], gemm),
-    );
 }
 
 /// One pooled scaling pass as jobs for [`run_queue`], one per block, each
