@@ -24,11 +24,16 @@ cargo build --release -p sdpx-ffi
 ```
 
 - **C++ zero-copy FFI benchmarks** (`lp_eft`, `socp_smatrix4d`, `sdp_matrix_quartic`):
-  link against `target/release/libsdpx` with `-Iinclude -Ltarget/release -lsdpx -lmpfr -lgmp -lm`.
-  For the 4D scalar $S$-matrix SOCP benchmark (`smatrix_rho_bench.cpp`):
+  link against `libsdpx` and Cargo's bundled MPFR and GMP. The 4D scalar
+  S-matrix benchmark sends the original unitarity rows to SDPX by default.
+  Use `--qr 1` or `--dump-qr PATH` to compare with external QR. Both routes
+  audit the returned point against the original rows.
   ```sh
-  g++ -O3 -std=c++17 -fopenmp -Iinclude benchmarks/socp_smatrix4d/smatrix_rho_bench.cpp \
-      -Ltarget/release -Wl,-rpath,'$ORIGIN/target/release' -lsdpx -lmpfr -lgmp -lm -o smatrix_rho_bench
+  mpfr=$(find target/release/build -path '*/gmp-mpfr-sys-*/out/lib/libmpfr.a' -print -quit)
+  test -n "$mpfr" || exit 1
+  gmp=${mpfr%/lib/libmpfr.a}
+  g++ -O3 -std=c++17 -fopenmp -Iinclude -I"$gmp/include" benchmarks/socp_smatrix4d/smatrix_rho_bench.cpp \
+      -Ltarget/release -Wl,-rpath,'$ORIGIN/target/release' -lsdpx "$mpfr" "$gmp/lib/libgmp.a" -lm -o smatrix_rho_bench
   ./smatrix_rho_bench --nmax 28 --lcut 12 --ngrid 300 --prec 256 --threads 64 --warm-scan 1
   ```
 - **3D $\mathrm{SU}(2)$ Lattice Yang–Mills** (`sdp_su2_lym`):

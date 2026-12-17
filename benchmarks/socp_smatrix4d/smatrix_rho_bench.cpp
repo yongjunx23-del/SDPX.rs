@@ -15,8 +15,8 @@
 //       l in {0, 2, 4, ..., L_cut} U {L_cut + 4, L_cut + 8, ..., 3 * L_cut}
 //     (|L| = L_cut + 1 spins, N_disc = N_grid * (L_cut + 1) Q_3 cones, 0 linear rows).
 //   - Geometric-panel w = sqrt(4 - t) Gauss-Legendre quadrature in high guard precision.
-//   - Built-in SDPX.rs RNS-BLAS Blocked Householder QR (sdpx_qr_factor_wire) and
-//     automatic internal light-cone Q_3 Lorentz boosting (--boost 0 by default).
+//   - Original coordinates by default, with SDPX's internal Q_3 Lorentz boosts.
+//     --qr 1 enables the optional blocked Householder QR comparison.
 //   - Optional 2D (-c_0, c_2) warm-start boundary scan (--warm-scan 1).
 
 #include <algorithm>
@@ -1199,7 +1199,7 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
 
 int main(int argc, char **argv) {
     int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
-    int prec = 256, guard_prec = 768, threads = 64, use_qr = 1, max_iter = 250;
+    int prec = 256, guard_prec = 768, threads = 64, use_qr = 0, max_iter = 250;
     int warm_scan = 0, scan_angles = 6;
     bool primal_start = false;
     double gap_tol = 1e-12, feas_tol = -1.0, scan_step = 3.0, scan_gamma = 10.0;
@@ -1262,7 +1262,7 @@ int main(int argc, char **argv) {
     if (!dump_raw.empty()) write_scone_file(prob, dump_raw);
 
     int any_fail = 0;
-    if (use_qr) {
+    if (use_qr || !dump_qr.empty()) {
         auto tq0 = Clock::now();
         QrResult qres = qr_precondition(prob, threads);
         auto tq1 = Clock::now();
