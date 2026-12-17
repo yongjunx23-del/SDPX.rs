@@ -22,6 +22,7 @@ pub(super) struct DenseBlockSolver {
     h: Vec<f64>,
     // Keep large packed primal factors in their native Cholesky tiles.
     h_tiles: Option<UpperTiles>,
+    world: Option<crate::mpi::World>,
     y: Vec<f64>,
     s: Vec<f64>,
     fallback: Option<BoxedDirectLDLSolver<f64>>,
@@ -96,6 +97,7 @@ impl DenseBlockSolver {
             m,
             h: if compact { Vec::new() } else { vec![0.; n * n] },
             h_tiles: compact.then(Vec::new),
+            world: None,
             y: vec![0.; n * m],
             s: vec![0.; m * m],
             fallback: None,
@@ -169,18 +171,22 @@ impl DenseBlockSolver {
                         .enumerate()
                         .all(border))
         });
-        if !filled {
+        if !self.world.map_or(filled, |w| w.all_true(filled)) {
             return false;
         }
         let rule = self.pivot_rule();
+        let timer = crate::receipt::start();
         if let Some(tiles) = &mut self.h_tiles {
             let tile = tile_size(n);
             pack_shifted_upper(&k.nzval[..k.colptr[n]], n, tile, blocked, tiles, extra_reg);
-            if !cholesky_tiles(n, tile, blocked, tiles, rule) {
+            crate::receipt::finish("dense.pack", timer);
+            let diag_time = crate::receipt::start();
+            if !cholesky_tiles(n, tile, blocked, tiles, rule, self.world) {
                 return false;
             }
+            crate::receipt::finish("dense.cholesky", diag_time);
             let eps = rule.map_or(0., |(eps, _)| eps);
-            if !blocked.install(|| {
+            let valid = blocked.install(|| {
                 tiles.par_iter().enumerate().all(|(j, column)| {
                     let w = tile.min(n - j * tile);
                     (0..w).all(|i| {
@@ -188,7 +194,8 @@ impl DenseBlockSolver {
                         d > 0. && (rule.is_none() || d * d > eps)
                     }) && column.iter().flatten().all(|v| v.is_finite())
                 })
-            }) {
+            });
+            if !self.world.map_or(valid, |w| w.all_true(valid)) {
                 return false;
             }
         } else if !factor_block(&mut self.h, n, blocked, &mut self.tiles, rule)
@@ -199,6 +206,7 @@ impl DenseBlockSolver {
         if m == 0 {
             return true;
         }
+        let timer = crate::receipt::start();
         // Columns of Y are independent right-hand sides, solved in fixed
         // tile-column chunks (split across the pool when there is one).
         let h = &self.h;
@@ -219,13 +227,30 @@ impl DenseBlockSolver {
             );
         };
         if let Some(tiles) = &self.h_tiles {
-            solve_tiles::<true>(tiles, n, &mut self.y, blocked);
+            if let Some(w) = self.world.filter(|w| m / RHS_PANEL >= w.size()) {
+                // Preserve each BLAS call's full panel shape, even when a
+                // short final panel would otherwise become a vector solve.
+                let mut ranges = crate::mpi::ranges(m / RHS_PANEL, w.size());
+                for (offset, len) in &mut ranges {
+                    *offset *= n * RHS_PANEL;
+                    *len *= n * RHS_PANEL;
+                }
+                ranges.last_mut().unwrap().1 += (m % RHS_PANEL) * n;
+                let (first, count) = ranges[w.rank()];
+                let own = first..first + count;
+                solve_tiles::<true>(tiles, n, &mut self.y[own.clone()], blocked);
+                w.gather_subslice(&mut self.y, own, &ranges);
+            } else {
+                solve_tiles::<true>(tiles, n, &mut self.y, blocked);
+            }
         } else {
             match pool {
                 Some(pool) => pool.install(|| self.y.par_chunks_mut(tile_m * n).for_each(trsm)),
                 None => self.y.chunks_mut(tile_m * n).for_each(trsm),
             }
         }
+        crate::receipt::finish("dense.border_y", timer);
+        let timer = crate::receipt::start();
         // S += Y'Y: 2D tile x tile upper blocks are independent and balanced.
         if m >= 2 * tile_m {
             let p = m.div_ceil(tile_m);
@@ -277,6 +302,7 @@ impl DenseBlockSolver {
                 return false;
             }
         }
+        crate::receipt::finish("dense.border_s", timer);
         let y_ok = match pool {
             Some(pool) => pool.install(|| {
                 self.y
@@ -328,8 +354,11 @@ impl DenseBlockSolver {
         if !cfg.iterative_refinement_enable
             || cfg.iterative_refinement_max_iter == 0
             || !(cfg.static_regularization_enable || cfg.dynamic_regularization_enable)
-            || !k.nzval.iter().all(|v| v.is_finite())
         {
+            return false;
+        }
+        let finite = k.nzval.iter().all(|v| v.is_finite());
+        if !self.world.map_or(finite, |w| w.all_true(finite)) {
             return false;
         }
         // Sorted upper CSC, with a possibly implicit zero diagonal.
@@ -703,7 +732,7 @@ fn tiled_potrf_from_tiles(
     let p = n.div_ceil(tile);
     let size = |b: usize| tile.min(n - b * tile);
     let tiles = &mut tiles[..p];
-    if !cholesky_tiles(n, tile, pool, tiles, rule) {
+    if !cholesky_tiles(n, tile, pool, tiles, rule, None) {
         return false;
     }
     pool.install(|| {
@@ -729,6 +758,7 @@ fn cholesky_tiles(
     pool: &rayon::ThreadPool,
     tiles: &mut [Vec<Vec<f64>>],
     rule: Option<(f64, f64)>,
+    world: Option<crate::mpi::World>,
 ) -> bool {
     let p = n.div_ceil(tile);
     let size = |b: usize| tile.min(n - b * tile);
@@ -745,66 +775,138 @@ fn cholesky_tiles(
     } else {
         Vec::new()
     };
-    pool.install(|| {
+    // A tile stays on one rank throughout its updates. Every diagonal is
+    // replicated, with the same SYRK and pivot order as the local factor.
+    let mut exchange = Vec::new();
+    let (rank, ranks) = world.map_or((0, 1), |w| (w.rank(), w.size()));
+    let mut factor = || {
         for k in 0..p {
             let kk = size(k) as i32;
-            if !potrf_tile(
+            let good = potrf_tile(
                 &mut tiles[k][k],
                 kk as usize,
                 rule,
                 &diag[k * tile..],
                 &mut saved,
-            ) {
+            );
+            if !world.map_or(good, |w| w.all_true(good)) {
                 return false;
             }
             // Panel row k: U_kk' X = A_kj for every later block column.
             let (done, rest) = tiles.split_at_mut(k + 1);
             let diag = &done[k][k];
-            rest.par_iter_mut().enumerate().for_each(|(r, column)| {
-                let cj = size(k + 1 + r) as i32;
-                unsafe {
-                    blas::dtrsm(
-                        b'L',
-                        b'U',
-                        b'T',
-                        b'N',
-                        kk,
-                        cj,
-                        1.,
-                        diag,
-                        kk,
-                        &mut column[k],
-                        kk,
-                    )
-                };
+            pool.install(|| {
+                rest.par_iter_mut().enumerate().for_each(|(r, column)| {
+                    if ranks > 1 && (2 * k + 1 + r) % ranks != rank {
+                        return;
+                    }
+                    let cj = size(k + 1 + r) as i32;
+                    unsafe {
+                        blas::dtrsm(
+                            b'L',
+                            b'U',
+                            b'T',
+                            b'N',
+                            kk,
+                            cj,
+                            1.,
+                            diag,
+                            kk,
+                            &mut column[k],
+                            kk,
+                        )
+                    };
+                })
             });
             // Trailing update A_ij -= A_ki' A_kj, k < i <= j.
-            let panel: Vec<Vec<f64>> = rest.iter_mut().map(|c| std::mem::take(&mut c[k])).collect();
-            rest.par_iter_mut().enumerate().for_each(|(r, column)| {
-                let j = k + 1 + r;
-                let cj = size(j) as i32;
-                let akj = &panel[r];
-                column[k + 1..=j]
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(s, tile)| {
-                        let i = k + 1 + s;
-                        let ri = size(i) as i32;
-                        if i == j {
-                            unsafe { blas::dsyrk(b'U', b'T', cj, kk, -1., akj, kk, 1., tile, cj) };
-                        } else {
-                            let (ri, cj, kk) = (ri as usize, cj as usize, kk as usize);
-                            tile_gemm_sub(ri, cj, kk, &panel[s], kk, akj, kk, tile, ri);
-                        }
-                    });
+            let mut panel: Vec<Vec<f64>> =
+                rest.iter_mut().map(|c| std::mem::take(&mut c[k])).collect();
+            if let Some(w) = world.filter(|_| !panel.is_empty()) {
+                exchange_panel(k, tile, &mut panel, &mut exchange, w, pool);
+            }
+            pool.install(|| {
+                rest.par_iter_mut().enumerate().for_each(|(r, column)| {
+                    let j = k + 1 + r;
+                    let cj = size(j) as i32;
+                    let akj = &panel[r];
+                    column[k + 1..=j]
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(s, tile)| {
+                            let i = k + 1 + s;
+                            let ri = size(i) as i32;
+                            if i == j {
+                                unsafe {
+                                    blas::dsyrk(b'U', b'T', cj, kk, -1., akj, kk, 1., tile, cj)
+                                };
+                            } else if ranks == 1 || (i + j) % ranks == rank {
+                                let (ri, cj, kk) = (ri as usize, cj as usize, kk as usize);
+                                tile_gemm_sub(ri, cj, kk, &panel[s], kk, akj, kk, tile, ri);
+                            }
+                        });
+                });
             });
             for (column, tile) in rest.iter_mut().zip(panel) {
                 column[k] = tile;
             }
         }
         true
-    })
+    };
+    // Collectives must run on the solver's MPI thread.
+    if world.is_some() {
+        factor()
+    } else {
+        pool.install(factor)
+    }
 }
+
+// Allgather the newly solved row in rank order. Only the last tile may
+// be narrow. Keep the same U on every rank for subsequent triangular solves.
+fn exchange_panel(
+    k: usize,
+    tile: usize,
+    panel: &mut [Vec<f64>],
+    buffer: &mut Vec<f64>,
+    world: crate::mpi::World,
+    pool: &rayon::ThreadPool,
+) {
+    let (rank, ranks) = (world.rank(), world.size());
+    let first = |r| (r + ranks - (2 * k + 1) % ranks) % ranks;
+    let mut ranges = Vec::with_capacity(ranks);
+    let mut total = 0;
+    for r in 0..ranks {
+        let n = (first(r)..panel.len())
+            .step_by(ranks)
+            .map(|i| panel[i].len())
+            .sum();
+        ranges.push((total, n));
+        total += n;
+    }
+    buffer.resize(total, 0.);
+    let (start, len) = ranges[rank];
+    let width = tile * tile;
+    pool.install(|| {
+        buffer[start..start + len]
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(j, dst)| {
+                dst.copy_from_slice(&panel[first(rank) + j * ranks]);
+            });
+    });
+    world.gather_subslice(buffer, start..start + len, &ranges);
+    pool.install(|| {
+        panel.par_iter_mut().enumerate().for_each(|(j, dst)| {
+            let owner = (2 * k + 1 + j) % ranks;
+            if owner != rank {
+                let start = ranges[owner].0 + (j / ranks) * width;
+                let n = dst.len();
+                dst.copy_from_slice(&buffer[start..][..n]);
+            }
+        });
+    });
+}
+
+const RHS_PANEL: usize = 64;
 
 /// Solve U' X = B or U X = B without unpacking U. With a narrow RHS the
 /// workers update disjoint row blocks, with a wide border they own panels
@@ -817,7 +919,7 @@ fn solve_tiles<const TRANS: bool>(
 ) {
     let tile = tile_size(n);
     let p = n.div_ceil(tile);
-    let width = if rhs.len() / n <= 4 { 1 } else { 64 };
+    let width = if rhs.len() / n <= 4 { 1 } else { RHS_PANEL };
     let op = if TRANS { b'T' } else { b'N' };
     pool.install(|| {
         rhs.par_chunks_mut(n * width).for_each(|x| {
@@ -1626,6 +1728,12 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
     fn update_prefix(&mut self, _values: &[f64]) {}
 
     fn scale_values(&mut self, _indices: &[usize], _scale: f64) {}
+    fn set_world(&mut self, world: crate::MpiContext) {
+        self.world = world
+            .world()
+            .filter(|w| self.h_tiles.is_some() && w.size() > 1);
+    }
+
     fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
         if let Some(solver) = &mut self.fallback {
             solver.set_pool(pool.clone());
@@ -2238,11 +2346,7 @@ mod tests {
         fresh.solve(&k, &mut x2, &mut b2);
         assert_eq!(x, x2);
     }
-    #[test]
-    fn dense_block_factor_is_thread_invariant() {
-        // Leading block above the tiling threshold and a border above it too:
-        // with and without a pool the factor runs the same tiles.
-        let (n, m) = (2 * TILE + 9, 2 * TILE + 3);
+    fn dense_fixture(n: usize, m: usize) -> (CscMatrix<f64>, Vec<i8>) {
         let mut seed = 0x2545f4914f6cdd1du64;
         let mut next = || {
             seed ^= seed << 13;
@@ -2272,6 +2376,53 @@ mod tests {
         }
         let k = CscMatrix::new_from_triplets(total, total, rows, cols, vals);
         let signs: Vec<i8> = (0..total).map(|i| if i < n { 1 } else { -1 }).collect();
+        (k, signs)
+    }
+
+    #[test]
+    #[ignore = "launch on at least two MPI ranks"]
+    fn mpi_probe_two_rank_dense_panels() {
+        let mpi = crate::MpiContext::initialize();
+        assert!(mpi.size() >= 2);
+        // More ranks than trailing tiles, a short last tile and a short last RHS panel.
+        let (n, m) = (1024 + 5, mpi.size() * RHS_PANEL + 3);
+        let (mut k, signs) = dense_fixture(n, m);
+        let make = || {
+            let mut s = DenseBlockSolver::new(&k, &signs, &CoreSettings::default(), n);
+            s.h = Vec::new();
+            s.h_tiles = Some(Vec::new());
+            s
+        };
+        let mut serial = make();
+        let mut shared = make();
+        shared.set_world(mpi);
+        assert!(serial.factor_dense(&k, 0.) && shared.factor_dense(&k, 0.));
+        assert_eq!(serial.h_tiles, shared.h_tiles);
+        assert_eq!(serial.y, shared.y);
+        assert_eq!(serial.s, shared.s);
+        // A locally rejected input must not strand the other ranks in a panel exchange.
+        let pos = k.colptr[n];
+        let value = k.nzval[pos];
+        if mpi.rank() == 0 {
+            k.nzval[pos] = f64::NAN;
+        }
+        assert!(!shared.factor_dense(&k, 0.));
+        k.nzval[pos] = value;
+        k.nzval[0] = -1.;
+        assert!(!shared.factor_dense(&k, 0.));
+        k.nzval[0] = n as f64;
+        assert!(shared.factor_dense(&k, 0.));
+        assert_eq!(serial.h_tiles, shared.h_tiles);
+        mpi.finish();
+    }
+
+    #[test]
+    fn dense_block_factor_is_thread_invariant() {
+        // Leading block above the tiling threshold and a border above it too:
+        // with and without a pool the factor runs the same tiles.
+        let (n, m) = (2 * TILE + 9, 2 * TILE + 3);
+        let total = n + m;
+        let (k, signs) = dense_fixture(n, m);
         let settings = CoreSettings::default();
         let run = |threads: usize, compact: bool| {
             let mut s = DenseBlockSolver::new(&k, &signs, &settings, n);
