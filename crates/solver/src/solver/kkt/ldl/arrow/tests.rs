@@ -355,6 +355,10 @@ fn recursive_leaf_factor_mpfr128() {
     recursive_leaf_factor::<sdpx_arithmetic::Bits128>();
 }
 #[test]
+fn recursive_leaf_factor_mpfr1024() {
+    recursive_leaf_factor::<sdpx_arithmetic::Bits1024>();
+}
+#[test]
 fn border_retry_restores_in_place() {
     border_retry::<sdpx_arithmetic::Bits128>();
 }

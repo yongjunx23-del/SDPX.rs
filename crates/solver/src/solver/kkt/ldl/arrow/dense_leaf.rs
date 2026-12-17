@@ -1142,7 +1142,14 @@ impl<T: FloatT> DenseLeaf<T> {
         use sdpx_arithmetic::inner_parallel as ip;
         let (n, width) = (self.n, self.n - start);
         let (r0, r1) = (rows.start, rows.end);
-        if r1 - r0 <= rec_base::<T>() {
+        // Unlike factorization, each split reuses the same factor across
+        // an entire RHS panel. The narrower base pays on wide products.
+        let base = if T::precision_bits() >= 1024 {
+            32
+        } else {
+            rec_base::<T>()
+        };
+        if r1 - r0 <= base {
             let solve = |column: &mut [T]| {
                 for i in r0..r1 {
                     let r = i + start;

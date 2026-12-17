@@ -49,12 +49,15 @@ const FACTOR_PANEL: usize = 8;
 /// Precision-aware cutoffs: at <= 256 bits keep the measured 256/128 crossover
 /// (so 128-bit `[m, 2m]` ORE leaves and 256-bit `n = 120` leaves stay on
 /// parallel exact dots without 3-level micro-GEMM recursion); at >= 512 bits
-/// RNS-BLAS wins earlier (`160/64`).
+/// RNS-BLAS wins earlier. At 1024 bits, start the rank updates at
+/// order 64 and use smaller diagonal dot blocks for multi-RHS sweeps.
 #[cfg(test)]
 const REC_FACTOR_MIN: usize = 256;
 #[inline]
 pub(super) fn rec_factor_min<T: FloatT>() -> usize {
-    if T::precision_bits() >= 512 {
+    if T::precision_bits() >= 1024 {
+        64
+    } else if T::precision_bits() >= 512 {
         160
     } else {
         256
@@ -871,7 +874,15 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 .map(|(l, _)| product_work(l))
                 .sum();
             let share = products / threads as f64;
-            let ways = |l: &Leaf<T>| if product_work(l) >= share { threads } else { 1 };
+            // At wide precision the number of independent residue primes
+            // also makes below-average leaves worth helping on the tail.
+            let ways = |l: &Leaf<T>| {
+                if T::precision_bits() >= 1024 || product_work(l) >= share {
+                    threads
+                } else {
+                    1
+                }
+            };
             // Counts are diagnostic only; no per-leaf counter buffer is needed.
             let count = AtomicUsize::new(0);
             // Lanes serve a leaf that splits its factor (a straggler, whose

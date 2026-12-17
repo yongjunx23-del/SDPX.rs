@@ -575,7 +575,15 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
     scratch: &mut [F<N>],
 ) {
     let mut start_k = 0usize;
-    let min_blocked_n = if N <= 4 { 112 } else if N <= 8 { 80 } else { 48 };
+    // At intermediate precision small panels spend more time building
+    // the two correction products than the direct reflector updates.
+    let min_blocked_n = if N <= 4 {
+        112
+    } else if N <= 8 {
+        128
+    } else {
+        48
+    };
     if n >= min_blocked_n {
         let nb_max = if n >= 80 { 24 } else { 16 };
         let mut x_mat = vec![F::zero(); m * nb_max];
