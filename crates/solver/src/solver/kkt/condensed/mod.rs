@@ -1133,7 +1133,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     }
 
     pub(crate) fn fused_sampled(&self) -> bool {
-        self.sampled.is_some() && self.mpi_world().is_none()
+        self.sampled.is_some()
     }
 
     /// Under MPI, align the sampled products' rank partition with the
@@ -1268,29 +1268,69 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         &self.workh
     }
 
+    /// Each inverse adjoint is small compared with the PSD row span.
+    /// Gather the compact terms, then add overlapping columns in block
+    /// order so distributed and local condensation round identically.
+    fn add_sampled_adjoints(&mut self) {
+        fn sampled<T>(b: &Block<T>) -> Option<&SampledPsd<T>> {
+            match &b.scaling {
+                Scaling::Psd(p) => p.sampled.as_ref(),
+                _ => None,
+            }
+        }
+        let mut all = Vec::new();
+        let world = self.mpi_world();
+        if let Some(w) = world {
+            let owners = scaling_parts(&self.blocks, w.size());
+            let mut offsets = Vec::with_capacity(self.blocks.len() + 1);
+            offsets.push(0);
+            for block in &self.blocks {
+                let len = sampled(block).map_or(0, |s| s.operator.blocks()[s.block].column_count());
+                offsets.push(offsets.last().unwrap() + len);
+            }
+            let (i, n) = owners[w.rank()];
+            w.gather_blocks(&owners, &offsets, &mut all, |local| {
+                for s in self.blocks[i..i + n].iter().filter_map(sampled) {
+                    local.extend_from_slice(&s.adjoint);
+                }
+            });
+        }
+        let mut remote = all.as_slice();
+        for s in self.blocks.iter().filter_map(sampled) {
+            let block = &s.operator.blocks()[s.block];
+            let terms = if world.is_some() {
+                let (terms, rest) = remote.split_at(block.column_count());
+                remote = rest;
+                terms
+            } else {
+                &s.adjoint[..]
+            };
+            for (dst, &v) in self.workx[block.column_start..].iter_mut().zip(terms) {
+                *dst += v;
+            }
+        }
+    }
+
     fn prepare_rhs(&mut self, rhs: &[T]) {
         let phase_timer = crate::receipt::start();
         let (bx, bz) = rhs.split_at(self.n);
         let fused = self.fused_sampled();
         let block_timer = crate::receipt::start();
-        let aligned = if fused {
-            None
-        } else {
-            self.align_sampled_parts()
-        };
+        let aligned = self.align_sampled_parts();
         if let Some(world) = aligned {
-            // The sampled adjoint below reads only this rank's block rows.
+            // The transformed basis and condensed RHS stay with the owner.
+            // Only rows referenced by the linear adjoint need publishing.
             let ((y0, y1), _) = rank_rows(&self.blocks, world);
-            let local = scale_owned(
+            self.workz.fill(T::zero());
+            scale_owned_into(
                 world,
                 &self.pool,
                 self.scaling_tiles,
                 &mut self.blocks,
+                &mut self.workz[y0..y1],
                 &bz[y0..y1],
-                ScalingAction::Apply(true),
+                ScalingAction::Condense,
             );
-            self.workz.fill(T::zero());
-            self.workz[y0..y1].copy_from_slice(&local);
             self.republish_linear_rows(world);
         } else {
             apply_block_pool_with_world(
@@ -1323,25 +1363,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 self.pool.as_ref(),
                 "sampled.linear.prepare",
             );
-            for block in &self.blocks {
-                if let Scaling::Psd(p) = &block.scaling {
-                    if let Some(s) = &p.sampled {
-                        let start = s.operator.blocks()[s.block].column_start;
-                        for (dst, &v) in self.workx[start..].iter_mut().zip(&s.adjoint) {
-                            *dst += v;
-                        }
-                    }
-                }
-            }
-        } else if let Some((operator, work)) = &mut self.sampled {
-            operator.apply_transpose_with_pool(
-                &mut self.workx,
-                &self.workz,
-                T::one(),
-                T::one(),
-                work,
-                self.pool.as_ref(),
-            );
+            self.add_sampled_adjoints();
         } else {
             let timer = crate::receipt::start();
             Self::sparse_gemv(
@@ -1379,7 +1401,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let bz = &rhs[self.n..];
         let (x, z) = out.split_at_mut(self.n);
         let fused = self.fused_sampled();
-        let aligned = !fused && self.align_sampled_parts().is_some();
         if fused {
             // `L x - bz` feeds only blocks recovered from `workz`; sampled PSD,
             // zero and retained rows never read it (and the fused residual
@@ -1393,27 +1414,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 _ => false,
             }) {
                 self.recover_linear(x, bz);
-            }
-        } else if let Some((operator, work)) = &mut self.sampled {
-            // Aligned: only this rank's rows are needed by its scaling.
-            if aligned {
-                operator.apply_owned_with_pool(
-                    &mut self.workz,
-                    x,
-                    T::one(),
-                    T::zero(),
-                    work,
-                    self.pool.as_ref(),
-                );
-            } else {
-                operator.apply_with_pool(
-                    &mut self.workz,
-                    x,
-                    T::one(),
-                    T::zero(),
-                    work,
-                    self.pool.as_ref(),
-                );
             }
         } else {
             let timer = crate::receipt::start();
@@ -1521,11 +1521,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             && (self.eliminated.is_none() || self.exact_forward());
         // Aligned partitions: forward and scaling fill only this rank's rows
         // of ez, exchanged once at the end instead of twice.
-        let aligned = if self.fused_sampled() {
-            None
-        } else {
-            self.align_sampled_parts()
-        };
+        let aligned = self.align_sampled_parts();
         let rows = aligned.map(|w| rank_rows(&self.blocks, w));
         let (x, z) = solution.split_at(self.n);
         let (ex, ez) = out.split_at_mut(self.n);

@@ -34,9 +34,8 @@ impl<T: FloatT> HasLinearSolverInfo for CondensedKKTSolver<T> {
 impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
     fn set_sampled_operator(&mut self, operator: Arc<SampledOperator<T>>) {
         self.matching_psd = None;
-        // Fused sampled solves condense and recover through Rinv and apply H
-        // through G; only the MPI path's inverse application reads Ginv.
-        let fused = self.mpi_world().is_none();
+        // Condense and recover through Rinv and apply H through G. The
+        // rank that updates the basis also consumes both inverse products.
         let sparse_schur = self.schur_nnz != triangular_number(self.n);
         for (bi, sampled_block) in operator.blocks().iter().enumerate() {
             if let Some(block) = self
@@ -114,11 +113,9 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
                     p.mpfr_a_ready = false;
                     p.mpfr_v_blk = Vec::new();
                     p.mpfr_gram = Vec::new();
-                    if fused {
-                        p.mat3c = Matrix::zeros(p.Rinv.size());
-                        p.Ginv = Matrix::zeros((0, 0));
-                        p.ginv_cache = ResidueCache::default();
-                    }
+                    p.mat3c = Matrix::zeros(p.Rinv.size());
+                    p.Ginv = Matrix::zeros((0, 0));
+                    p.ginv_cache = ResidueCache::default();
                     p.sampled = Some(SampledPsd {
                         work: SampledSchurWorkspace::new(sampled_block),
                         pair_lanes: Vec::new(),
@@ -388,8 +385,8 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
 }
 
 impl<T: FloatT> CondensedKKTSolver<T> {
-    /// Gather column `column`'s recovery pre-images W·z (above binary64,
-    /// single process) when the accepted z is that recovery's: refinement
+    /// Gather column `column`'s recovery pre-images W·z above binary64
+    /// when the accepted z is that recovery's: refinement
     /// made no correction since `corrections`.
     fn keep_preimage(&mut self, column: usize, corrections: u64) {
         if !T::IS_MPFR || !self.fused_sampled() || self.counters.outer_refinements != corrections {
@@ -422,6 +419,21 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         match &self.pool {
             Some(pool) => pool.install(|| parts.into_par_iter().for_each(copy)),
             None => parts.into_iter().for_each(copy),
+        }
+        if let Some(world) = self.mpi_world() {
+            // Recovery and the following step bounds may have different
+            // owners. Only the recovery owner's slice is current.
+            let (_, mut ranges) = rank_rows(&self.blocks, world);
+            for (start, n) in &mut ranges {
+                if *n != 0 {
+                    *start -= offset;
+                }
+            }
+            let (lo, n) = ranges[world.rank()];
+            world.gather_subslice(&mut self.preimages[column], lo..lo + n, &ranges);
+            for (b, valid) in self.blocks.iter().zip(&mut self.preimage_blocks) {
+                *valid = matches!(&b.scaling, Scaling::Psd(p) if p.sampled.is_some());
+            }
         }
         self.preimage_valid[column] = true;
     }
@@ -845,11 +857,9 @@ impl<T: FloatT> LocalRefinement<'_, T> {
     }
 
     fn at_floor(&self, tol: T) -> bool {
-        // Binary64 keeps the upstream rule; MPI ranks would need to agree.
-        if !T::IS_MPFR || crate::mpi::World::get().is_some() {
-            return false;
-        }
-        self.kernel.at_floor(self.error, self.x, self.b, tol)
+        // Use the same per-row roundoff check regardless of rank count.
+        T::IS_MPFR
+            && crate::mpi::all_succeeded(self.kernel.at_floor(self.error, self.x, self.b, tol))
     }
 }
 
@@ -986,6 +996,7 @@ mod mpi_tests {
     fn mpi_probe_two_rank_sampled_rhs() {
         use crate::solver::SampledBlock;
         use num_traits::{FromPrimitive, One, Zero};
+        use sdpx_arithmetic::Scalar;
         type T = sdpx_arithmetic::Bits256;
         let mpi = crate::MpiContext::initialize();
         assert_eq!(mpi.size(), 2);
@@ -1053,6 +1064,26 @@ mod mpi_tests {
             assert!(kkt.solve(Some(x), Some(z), &settings));
             actual.axpby(-T::one(), &point, T::one());
             assert!(actual.norm_inf() < T::from_f64(1e-30).unwrap());
+
+            // Each column must recover its own cached matrix. The two signs
+            // expose a stale second RHS even when both ranks own tiny blocks.
+            let both: Vec<T> = rhs.iter().copied().chain(rhs.iter().map(|v| -*v)).collect();
+            actual.resize(both.len(), T::zero());
+            assert_eq!(
+                kkt.solve_many(n, &both, &mut actual, 2, &settings),
+                [true, true]
+            );
+            for (c, result) in actual.chunks_mut(n + m).enumerate() {
+                let sign = if c == 0 { T::one() } else { -T::one() };
+                if let Some((values, mask)) = kkt.scaled_preimage(c) {
+                    assert!(mask[offset..].iter().all(|&keep| keep));
+                    assert!(values[offset..]
+                        .iter()
+                        .all(|&v| { (v - sign).abs() < T::from_f64(1e-30).unwrap() }));
+                }
+                result.axpby(-sign, &point, T::one());
+                assert!(result.norm_inf() < T::from_f64(1e-30).unwrap());
+            }
         }
         mpi.finish();
     }
@@ -1253,9 +1284,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
             })
             .collect();
+        // Keep transformed basis data on the condensation/recovery owner.
+        let owners = world.map(|w| scaling_parts(&self.blocks, w.size()));
         let owned_range = world
             .map(|w| {
-                let (b0, len) = crate::mpi::cost_ranges(&block_costs, w.size())[w.rank()];
+                let (b0, len) = owners.as_ref().unwrap()[w.rank()];
                 b0..b0 + len
             })
             .unwrap_or(0..self.blocks.len());
@@ -1369,8 +1402,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 offsets.push(offsets.last().unwrap() + n);
             }
             let mut all = Vec::new();
-            let parts = crate::mpi::cost_ranges(&block_costs, world.size());
-            world.gather_blocks(&parts, &offsets, &mut all, |local| {
+            let parts = owners.as_ref().unwrap();
+            world.gather_blocks(parts, &offsets, &mut all, |local| {
                 for block in &self.blocks[owned_range.clone()] {
                     if let Scaling::Psd(p) = &block.scaling {
                         if let Some(s) = &p.sampled {

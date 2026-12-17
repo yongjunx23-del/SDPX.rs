@@ -573,8 +573,8 @@ where
         settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T) {
-        let on = T::IS_MPFR && self.mpi_world().is_none();
-        self.use_offsets(on);
+        // The combined offset and step bounds use the same cone owner.
+        self.use_offsets(T::IS_MPFR);
         self.free_ore_kkt(Some(settings.max_step_fraction));
         let out = self.step_length(dz, ds, z, s, settings, αmax);
         self.free_ore_kkt(None);
@@ -669,8 +669,7 @@ where
     /// cone's next prepared affine or KKT bound consumes it. None clears.
     #[allow(clippy::type_complexity)]
     pub(crate) fn set_scaled_dz(&mut self, dz: Option<(&[T], Option<(T, &[T])>, &[bool])>) {
-        let single = self.mpi_world().is_none();
-        let dz = dz.filter(|(_, _, blocks)| single && blocks.len() == self.cones.len());
+        let dz = dz.filter(|(_, _, blocks)| blocks.len() == self.cones.len());
         let ranges = &self.rng_cones;
         let set = |(i, cone): (usize, &mut SupportedCone<T>)| {
             if let SupportedCone::PSDTriangleCone(c) = cone {
