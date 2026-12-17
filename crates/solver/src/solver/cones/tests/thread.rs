@@ -648,3 +648,42 @@ fn orthant_step_lengths_mpfr256() {
 fn orthant_step_lengths_mpfr512() {
     single_orthant_steps::<sdpx_arithmetic::Bits512>();
 }
+
+#[test]
+fn factored_entropy_trials_follow_the_sequential_cap() {
+    fn check<T: FloatT>() {
+        use SupportedConeT::*;
+        let kinds = [
+            OpRelEntropyConeT(4),
+            NonnegativeConeT(2),
+            OpRelEntropyLimitConeT(5, 2),
+            OpRelEntropyConeT(5),
+        ];
+        let mut serial = CompositeCone::<T>::new(&kinds);
+        let mut pooled = CompositeCone::<T>::new(&kinds);
+        pooled.configure_threads(4).unwrap();
+        assert!(pooled.cone_threads() > 1);
+        let mut s = vec![T::zero(); serial.numel()];
+        let mut z = s.clone();
+        serial.unit_initialization(&mut z, &mut s);
+        for c in [&mut serial, &mut pooled] {
+            assert!(c.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+        }
+        let settings = crate::solver::CoreSettings::default();
+        for rates in [[0, 0, 0, 0], [3, 0, 6, 9], [0, 0, 4, 2], [7, 2, 0, 0]] {
+            let mut ds = s.clone();
+            let mut dz = z.clone();
+            for (rows, rate) in serial.rng_cones.iter().zip(rates) {
+                for i in rows.clone() {
+                    ds[i] *= -T::from_i32(rate).unwrap();
+                    dz[i] *= -T::from_i32(rate).unwrap();
+                }
+            }
+            let a = serial.step_length(&dz, &ds, &z, &s, &settings, T::one());
+            let b = pooled.step_length(&dz, &ds, &z, &s, &settings, T::one());
+            assert!(a.0 > T::zero());
+            assert_eq!(a, b, "rates={rates:?}");
+        }
+    }
+    check::<Bits256>();
+}

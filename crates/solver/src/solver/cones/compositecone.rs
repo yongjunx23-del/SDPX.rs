@@ -231,7 +231,8 @@ where
         α
     }
 
-    /// Nonsymmetric cones backtrack along the common chain α0·stepᵏ. The
+    /// Small sets of factored ORE cones preserve each sequential cap below.
+    /// Other nonsymmetric cones backtrack along the common chain α0·stepᵏ. The
     /// sequential fold (each cone starting from the previous cap) ends at the
     /// smallest per-cone result when membership is monotone along the ray, as
     /// for convex cones. So evaluate every cone from α0 in the pool, take the
@@ -240,7 +241,14 @@ where
     fn nonsym_step_parallel(&mut self, α0: T, args: NonsymStep<'_, T>) -> Option<T> {
         const MIN_CONES: usize = 64;
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1)?;
-        if self.cones.iter().filter(|c| !c.is_symmetric()).count() < MIN_CONES {
+        let count = self.cones.iter().filter(|c| !c.is_symmetric()).count();
+        let few = count < MIN_CONES;
+        if few
+            && (!T::IS_MPFR
+                || count < 2
+                || self.cones.iter().any(|c| !c.is_symmetric() && !c.is_ore())
+                || self.has_free_ore())
+        {
             return None;
         }
         let (dz, ds, z, s, settings) = args;
@@ -258,6 +266,41 @@ where
             );
             T::min(cap, T::min(a, b))
         };
+        if few {
+            // A factored ORE trial may run a dense solve. Try the common
+            // cap concurrently, then apply results in cone order. Once the
+            // cap changes, undo the speculative CG hint and retry at the
+            // actual cap, exactly as in fold_pass.
+            return Some(threading.pool.install(|| {
+                let trials: Vec<_> = cones
+                    .par_iter_mut()
+                    .enumerate()
+                    .filter(|(_, c)| c.is_ore())
+                    .map(|(i, c)| {
+                        let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                        let hint = match c {
+                            SupportedCone::OpRelEntropyCone(o) => *o.trial_hint(),
+                            _ => 0,
+                        };
+                        (i, hint, step_at(i, c, α0))
+                    })
+                    .collect();
+                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                let mut cap = α0;
+                for (i, hint, trial) in trials {
+                    if cap == α0 {
+                        cap = trial;
+                    } else {
+                        let c = &mut cones[i];
+                        if let SupportedCone::OpRelEntropyCone(o) = c {
+                            *o.trial_hint() = hint;
+                        }
+                        cap = step_at(i, c, cap);
+                    }
+                }
+                cap
+            }));
+        }
         let αstar = threading.pool.install(|| {
             cones
                 .par_iter_mut()

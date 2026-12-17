@@ -1768,6 +1768,12 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         self.data.corrector = on;
     }
 
+    /// Only persistent search state for a factored cone. A speculative
+    /// trial must restore this hint if its starting cap changes.
+    pub(super) fn trial_hint(&mut self) -> &mut u32 {
+        &mut self.data.cg
+    }
+
     /// A matrix-free cone's combined search tests exact pairs below `fraction`
     /// of its cap, so the step it certifies can be taken as is.
     pub(crate) fn set_kkt(&mut self, fraction: Option<T>) {
