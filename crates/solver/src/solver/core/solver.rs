@@ -950,9 +950,10 @@ impl<T: FloatT> Solver<T> {
             self.centrality_correctors(state, corrected, *budget);
         }
         if let Some((affine, spare)) = ore_retry {
-            // The dense Hessian normally gives a useful third-order step.
-            // Only pay for a second backsolve when this direction stalls.
-            let threshold = if self.cones.has_free_ore() {
+            // In wide precision even the factored ORE path can lose full
+            // iterations to short third-order steps. Reuse its factor to
+            // try the same correction-free direction as matrix-free ORE.
+            let threshold = if T::IS_MPFR || self.cones.has_free_ore() {
                 (0.5).as_T()
             } else {
                 (1e-4).as_T()
