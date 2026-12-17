@@ -11,6 +11,11 @@ use kkt_assembly::{allocate_kkt_Hsblocks, assemble_kkt_matrix};
 pub use solver::*;
 
 pub trait DirectLDLSolver<T: FloatT>: HasLinearSolverInfo {
+    /// Packed Schur storage owned by the factor. In this case the leading
+    /// CSC block stores only a copy of the diagonal for regularization.
+    fn packed_schur_mut(&mut self) -> Option<(&[usize], &mut [T])> {
+        None
+    }
     fn update_values(&mut self, index: &[usize], values: &[T]);
     /// Synchronize entries at `index` directly from `kkt.nzval` without a
     /// caller-side staging buffer. Backends that read `kkt` at `refactor`

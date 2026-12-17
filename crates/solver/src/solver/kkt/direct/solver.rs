@@ -224,6 +224,26 @@ where
         } else {
             0
         };
+        // For a packed primal with an equality-only border the dense
+        // backend can own all H values. Keep a valid, diagonal-leading CSC
+        // for the shift and border instead of n(n+1)/2 implied row indices.
+        let packed_ctor = if packed_primal != 0
+            && cones
+                .iter()
+                .all(|c| matches!(c, SupportedCone::ZeroCone(_)))
+        {
+            T::packed_schur_solver(n, m, A.nnz(), settings)
+        } else {
+            None
+        };
+        let primal = if packed_ctor.is_some() {
+            KktPrimal::SparseSchur {
+                colptr: (0..=n).collect(),
+                rowval: (0..n).collect(),
+            }
+        } else {
+            primal
+        };
         let (KKT, map) = assemble_kkt_matrix(primal, A, cones, kktshape, pool);
         crate::receipt::memory_mark("kkt assembled");
         let ore = match ore {
@@ -305,6 +325,8 @@ where
         }
         let mut ldlsolver = if KKT.n == 0 {
             Box::new(EmptyDirectLDLSolver) as BoxedDirectLDLSolver<T>
+        } else if let Some(ctor) = packed_ctor {
+            ctor(&KKT, &dsigns, settings, None)
         } else if settings.direct_solve_method == "auto" {
             crate::solver::kkt::ldl::arrow::ArrowLDLSolver::try_local_cones(
                 &KKT, &dsigns, A, cones, settings, &amd,
@@ -316,8 +338,9 @@ where
         };
         ldlsolver.set_pool(cones.thread_pool());
 
-        let packed_residual = ldlsolver.linear_solver_info().name == "dense_block"
-            && KKT.colptr[n] == triangular_number(n);
+        let packed_residual = packed_ctor.is_some()
+            || (ldlsolver.linear_solver_info().name == "dense_block"
+                && KKT.colptr[n] == triangular_number(n));
         // DenseBlockSolver evaluates the packed residual itself. A generic
         // sparse run map would rescan and store part of the same triangle.
         let residual_runs = if !T::IS_MPFR && !packed_residual {
@@ -577,11 +600,16 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         }
     }
 
-    /// The complete-diagonal upper primal block is the KKT's leading prefix.
-    /// Condensed assembly writes that prefix before notifying the backend.
-    pub(crate) fn kkt_matrix_mut(&mut self) -> &mut CscMatrix<T> {
+    /// The condensed Schur lives either in the leading CSC prefix or in
+    /// the dense provider. A packed column j has implicit rows 0..=j.
+    pub(crate) fn schur_mut(&mut self) -> (&[usize], &[usize], &mut [T]) {
         debug_assert_eq!(self.KKTuplo, MatrixTriangle::Triu);
-        &mut self.KKT
+        if let Some((ptr, values)) = self.ldlsolver.packed_schur_mut() {
+            return (ptr, &[], values);
+        }
+        let k = &mut self.KKT;
+        let len = k.colptr[self.n];
+        (&k.colptr[..=self.n], &k.rowval[..len], &mut k.nzval[..len])
     }
 
     pub(crate) fn kkt_matrix(&self) -> &CscMatrix<T> {
@@ -592,7 +620,14 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let PrimalMap::Prefix(len) = self.map.P else {
             unreachable!("condensed primal prefix")
         };
-        self.ldlsolver.update_prefix(&self.KKT.nzval[..len]);
+        if let Some((ptr, values)) = self.ldlsolver.packed_schur_mut() {
+            debug_assert_eq!(len, self.n);
+            for (diag, &end) in zip(&mut self.KKT.nzval[..len], &ptr[1..]) {
+                *diag = values[end - 1];
+            }
+        } else {
+            self.ldlsolver.update_prefix(&self.KKT.nzval[..len]);
+        }
     }
 
     // A condensed system retains some original cones. Read their current

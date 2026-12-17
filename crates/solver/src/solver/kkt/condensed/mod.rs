@@ -683,7 +683,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         reduced.set_world(world);
         reduced.set_factor_pool(pool.clone());
         reduced.set_residual_pool(pool.clone());
-        debug_assert_eq!(reduced.kkt_matrix_mut().colptr[n], count);
+        debug_assert_eq!(reduced.schur_mut().2.len(), count);
         crate::receipt::memory_mark("kkt reduced solver");
         let mut solver = Self {
             matching_psd: None,
@@ -1000,7 +1000,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::receipt::finish("assemble.psd", timer);
         let timer = crate::receipt::start();
         let pool = self.pool.clone();
-        let schur = self.reduced.kkt_matrix_mut();
+        let (colptr, rowval, schur) = self.reduced.schur_mut();
         // A single chunk cannot use another worker.
         const ZERO_CHUNK: usize = 8192;
         match pool
@@ -1008,28 +1008,28 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             .filter(|p| self.schur_nnz > ZERO_CHUNK && p.current_num_threads() > 1)
         {
             Some(pool) => pool.install(|| {
-                schur.nzval[..self.schur_nnz]
+                schur
                     .par_chunks_mut(ZERO_CHUNK)
                     .for_each(|chunk| chunk.fill(T::zero()))
             }),
-            None => schur.nzval[..self.schur_nnz].fill(T::zero()),
+            None => schur.fill(T::zero()),
         }
         // A complete upper Schur stores rows 0..=j in column j: address
         // entries directly instead of searching the column.
         let dense = self.schur_nnz == triangular_number(self.n);
-        let position = |schur: &CscMatrix<T>, i: usize, j: usize| {
+        let position = |i: usize, j: usize| {
             if dense {
-                schur.colptr[j] + i
+                colptr[j] + i
             } else {
-                schur_position(schur, i, j)
+                position_in_column(colptr, rowval, i, j)
             }
         };
         for j in 0..self.n {
             for p in self.P.colptr[j]..self.P.colptr[j + 1] {
                 let i = self.P.rowval[p];
                 if i <= j {
-                    let q = position(schur, i, j);
-                    schur.nzval[q] += self.P.nzval[p];
+                    let q = position(i, j);
+                    schur[q] += self.P.nzval[p];
                 }
             }
         }
@@ -1038,9 +1038,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 Some(pool) => {
                     // Split at whole CSC columns, balancing stored entries.
                     // Each slice has one writer; no per-pair map is duplicated.
-                    let colptr = &schur.colptr[..=self.n];
                     let cells = self.schur_nnz.div_ceil(self.scaling_workers.min(self.n));
-                    let mut values = &mut schur.nzval[..self.schur_nnz];
+                    let mut values = &mut *schur;
                     let mut chunks = Vec::with_capacity(self.scaling_workers);
                     let mut start = 0;
                     while start < self.n {
@@ -1094,11 +1093,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         }
                         psd.compute_schur(&self.A.nzval, |_, _, k, v| {
                             for _ in index..next {
-                                schur.nzval[k] += v;
+                                schur[k] += v;
                             }
                         });
                     } else {
-                        psd.add_schur(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                        psd.add_schur(&self.A.nzval, schur, pool.as_deref());
                     }
                 }
             }
@@ -1108,28 +1107,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let timer = crate::receipt::start();
         // Orthant and eliminated SOC rows form one Gram BᵀB.
         let elim = self.eliminated.get_or_insert_with(|| {
-            EliminatedRows::new(
-                &self.blocks,
-                &self.A.nzval,
-                |i, j| position(schur, i, j),
-                pool.as_deref(),
-            )
+            EliminatedRows::new(&self.blocks, &self.A.nzval, position, pool.as_deref())
         });
-        elim.accumulate(
-            &mut schur.nzval,
-            &self.blocks,
-            &self.A.nzval,
-            pool.as_deref(),
-        );
+        elim.accumulate(schur, &self.blocks, &self.A.nzval, pool.as_deref());
         crate::receipt::finish("assemble.elim", timer);
         let timer = crate::receipt::start();
         for block in &mut self.blocks {
             if let Scaling::OreElim(ore) = &mut block.scaling {
-                ore.add_schur(&self.A.nzval, &mut schur.nzval, pool.as_deref());
+                ore.add_schur(&self.A.nzval, schur, pool.as_deref());
             }
         }
         crate::receipt::finish("assemble.ore", timer);
-        schur.nzval[..self.schur_nnz].is_finite()
+        schur.is_finite()
     }
 
     pub(crate) fn fused_sampled(&self) -> bool {

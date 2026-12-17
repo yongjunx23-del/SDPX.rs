@@ -762,10 +762,15 @@ pub(super) fn split_sampled_columns<T: FloatT>(
     }
 }
 
+#[cfg(test)]
 pub(super) fn schur_position<T>(S: &CscMatrix<T>, i: usize, j: usize) -> usize {
-    let start = S.colptr[j];
+    position_in_column(&S.colptr, &S.rowval, i, j)
+}
+
+pub(super) fn position_in_column(colptr: &[usize], rowval: &[usize], i: usize, j: usize) -> usize {
+    let start = colptr[j];
     start
-        + S.rowval[start..S.colptr[j + 1]]
+        + rowval[start..colptr[j + 1]]
             .binary_search(&i)
             .expect("missing structural Schur entry")
 }

@@ -2423,10 +2423,10 @@ impl<T: FloatT> PsdBlock<T> {
         crate::receipt::finish("schur.sparse", sparse_timer);
     }
 
-    pub(super) fn scatter_schur(&self, S: &mut CscMatrix<T>) {
+    pub(super) fn scatter_schur(&self, values: &mut [T]) {
         for (b, column) in self.columns.iter().enumerate() {
             for (a, left) in self.columns[..=b].iter().enumerate() {
-                S.nzval[column.schur_position(left, a)] +=
+                values[column.schur_position(left, a)] +=
                     self.schur_values[triangular_number(b) + a];
             }
         }

@@ -349,7 +349,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// MPFR and shifted dense directions need an explicit residual for the current
     /// iterate. Only compute the rounding floor when the configured tolerance
     /// is exceeded. A failed Float64 trial can never pass this gate.
-    fn certify(&self, ok: &mut [bool], x: &[T], norme: &[T], tol: &[T]) {
+    fn certify(&mut self, ok: &mut [bool], x: &[T], norme: &[T], tol: &[T]) {
         if !T::IS_MPFR && !self.ldlsolver.requires_residual_check() {
             return;
         }
@@ -366,10 +366,22 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
 
     /// 4 eps(T) ‖ |K| |x| ‖∞. Compute the scale in T, including the
     /// symmetric mirrors, without keeping a binary64 copy of K.
-    fn rounding_floor(&self, x: &[T]) -> T {
+    fn rounding_floor(&mut self, x: &[T]) -> T {
         let kkt = &self.KKT;
         let mut acc = vec![T::zero(); kkt.n];
-        for j in 0..kkt.n {
+        let mut start = 0;
+        if let Some((ptr, values)) = self.ldlsolver.packed_schur_mut() {
+            start = ptr.len() - 1;
+            for j in 0..start {
+                for (i, a) in values[ptr[j]..ptr[j + 1]].iter().enumerate() {
+                    acc[i] += a.abs() * x[j].abs();
+                    if i != j {
+                        acc[j] += a.abs() * x[i].abs();
+                    }
+                }
+            }
+        }
+        for j in start..kkt.n {
             let xj = x[j].abs();
             for p in kkt.colptr[j]..kkt.colptr[j + 1] {
                 let i = kkt.rowval[p];

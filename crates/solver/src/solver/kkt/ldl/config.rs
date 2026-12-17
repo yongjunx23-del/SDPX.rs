@@ -23,6 +23,21 @@ pub trait LDLConfiguration: Sized {
     where
         Self: FloatT;
 
+    /// An implicit upper triangle is supported only by providers which
+    /// factor and certify it without the CSC row indices.
+    #[doc(hidden)]
+    fn packed_schur_solver(
+        _n: usize,
+        _m: usize,
+        _nnz_a: usize,
+        _settings: &CoreSettings<Self>,
+    ) -> Option<LDLConstructor<Self>>
+    where
+        Self: FloatT,
+    {
+        None
+    }
+
     #[doc(hidden)]
     fn auto_ldlsolver(
         matrix: &CscMatrix<Self>,
@@ -35,6 +50,24 @@ pub trait LDLConfiguration: Sized {
 }
 
 impl LDLConfiguration for f64 {
+    fn packed_schur_solver(
+        n: usize,
+        m: usize,
+        nnz_a: usize,
+        settings: &CoreSettings<Self>,
+    ) -> Option<LDLConstructor<Self>> {
+        use super::dense_block::DenseBlockSolver;
+        if settings.direct_solve_method != "auto"
+            || !DenseBlockSolver::implicit_fits(n, m, nnz_a, settings.max_threads as usize)
+        {
+            return None;
+        }
+        Some(|k, signs, settings, _| {
+            let n = signs.iter().take_while(|&&s| s == 1).count();
+            Box::new(DenseBlockSolver::from_upper(k, signs, settings, n, true))
+        })
+    }
+
     fn get_ldlsolver_config(
         settings: &CoreSettings<Self>,
     ) -> (MatrixTriangle, LDLConstructor<Self>) {

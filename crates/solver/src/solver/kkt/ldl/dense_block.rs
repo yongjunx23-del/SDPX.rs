@@ -29,6 +29,9 @@ pub(super) struct DenseBlockSolver {
     use_dense: bool,
     retry_shift: f64,
     packed_leading: bool,
+    // Typical packed columns have row indices 0..=j. The equality-only
+    // condensed path needs neither these indices nor a second value copy.
+    schur: Option<(Vec<usize>, Vec<f64>)>,
     large: bool,
     spread_done: bool,
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -57,7 +60,7 @@ impl DenseBlockSolver {
         let large = large_factor(n, m);
         if large {
             if k.colptr[n] != n * (n + 1) / 2
-                || !packed_fits(n, m, k.nzval.len(), settings.max_threads as usize)
+                || !packed_fits(n, m, k.nzval.len(), settings.max_threads as usize, false)
             {
                 return None;
             }
@@ -84,13 +87,36 @@ impl DenseBlockSolver {
         settings: &CoreSettings<f64>,
         n: usize,
     ) -> Self {
+        Self::from_upper(k, signs, settings, n, false)
+    }
+
+    /// Only bypass the ordinary CSC selection for the same leading clique
+    /// that already rules out flipping into an arrow. Its tail is diagonal.
+    pub(super) fn implicit_fits(n: usize, m: usize, nnz_a: usize, workers: usize) -> bool {
+        n + m <= i32::MAX as usize
+            && large_factor(n, m)
+            && 5 * (n as u128).pow(3) >= 3 * ((n + m) as u128).pow(3)
+            && packed_fits(n, m, n * (n + 1) / 2 + nnz_a + m, workers, true)
+    }
+
+    pub(super) fn from_upper(
+        k: &CscMatrix<f64>,
+        signs: &[i8],
+        settings: &CoreSettings<f64>,
+        n: usize,
+        implicit: bool,
+    ) -> Self {
         let m = k.n - n;
+        let len = n * (n + 1) / 2;
+        let packed_leading = implicit || k.colptr[n] == len;
+        let nnz = if implicit { len + k.nnz() - n } else { k.nnz() };
+        let large = implicit || large_factor(n, m);
         // Start the blocked kernels' worker before the solve, so receipts
         // see a multi-threaded process from its first phase.
         serial_pool();
-        let compact = large_factor(n, m) && n >= m && k.colptr[n] == n * (n + 1) / 2;
+        let compact = large && n >= m && packed_leading;
         Self {
-            nnz: k.nzval.len(),
+            nnz,
             signs: signs.to_vec(),
             settings: settings.clone(),
             n,
@@ -103,8 +129,12 @@ impl DenseBlockSolver {
             fallback: None,
             use_dense: false,
             retry_shift: 0.,
-            packed_leading: k.colptr[n] == n * (n + 1) / 2,
-            large: large_factor(n, m),
+            packed_leading,
+            schur: implicit.then(|| {
+                let ptr = (0..=n).map(|j| j * (j + 1) / 2).collect();
+                (ptr, vec![0.; len])
+            }),
+            large,
             spread_done: false,
             pool: None,
             tiles: Vec::new(),
@@ -178,7 +208,11 @@ impl DenseBlockSolver {
         let timer = crate::receipt::start();
         if let Some(tiles) = &mut self.h_tiles {
             let tile = tile_size(n);
-            pack_shifted_upper(&k.nzval[..k.colptr[n]], n, tile, blocked, tiles, extra_reg);
+            let (values, diagonal) = match &self.schur {
+                Some((_, values)) => (&values[..], Some(&k.nzval[..n])),
+                None => (&k.nzval[..k.colptr[n]], None),
+            };
+            pack_shifted_upper(values, n, tile, blocked, tiles, diagonal, extra_reg);
             crate::receipt::finish("dense.pack", timer);
             let diag_time = crate::receipt::start();
             if !cholesky_tiles(n, tile, blocked, tiles, rule, self.world) {
@@ -357,7 +391,11 @@ impl DenseBlockSolver {
         {
             return false;
         }
-        let finite = k.nzval.iter().all(|v| v.is_finite());
+        let finite = k.nzval.iter().all(|v| v.is_finite())
+            && self
+                .schur
+                .as_ref()
+                .is_none_or(|(_, a)| a.iter().all(|v| v.is_finite()));
         if !self.world.map_or(finite, |w| w.all_true(finite)) {
             return false;
         }
@@ -389,7 +427,38 @@ impl DenseBlockSolver {
         false
     }
 
+    /// QDLDL needs explicit indices only if all dense attempts failed.
+    /// Borrow the packed numeric allocation and restore the unshifted
+    /// diagonal afterwards. The sparse factor owns its permuted entries.
     fn factor_fallback(&mut self, k: &CscMatrix<f64>) -> bool {
+        let Some((mut ptr, mut values)) = self.schur.take() else {
+            return self.factor_csc(k);
+        };
+        let n = self.n;
+        let len = ptr[n];
+        let mut rows = Vec::with_capacity(self.nnz);
+        let mut diag = Vec::with_capacity(n);
+        for j in 0..n {
+            rows.extend(0..=j);
+            diag.push(std::mem::replace(&mut values[ptr[j + 1] - 1], k.nzval[j]));
+        }
+        let tail = k.colptr[n];
+        ptr.extend(k.colptr[n + 1..].iter().map(|&p| len + (p - tail)));
+        rows.extend_from_slice(&k.rowval[tail..]);
+        values.reserve_exact(k.nzval.len() - tail);
+        values.extend_from_slice(&k.nzval[tail..]);
+        let mut full = CscMatrix::new(k.n, k.n, ptr, rows, values);
+        let ok = self.factor_csc(&full);
+        full.colptr.truncate(n + 1);
+        full.nzval.truncate(len);
+        for (d, &end) in diag.into_iter().zip(&full.colptr[1..]) {
+            full.nzval[end - 1] = d;
+        }
+        self.schur = Some((full.colptr, full.nzval));
+        ok
+    }
+
+    fn factor_csc(&mut self, k: &CscMatrix<f64>) -> bool {
         if self.fallback.is_none() {
             let solver: BoxedDirectLDLSolver<f64> = Box::new(
                 super::qdldl::QDLDLDirectLDLSolver::new(k, &self.signs, &self.settings, None),
@@ -439,13 +508,13 @@ pub(in crate::solver::kkt) fn may_pack_primal(
         return m <= 256;
     }
     let nnz = n * (n + 1) / 2 + retained_nnz + m * (m + 1) / 2;
-    packed_fits(n, m, nnz, workers)
+    packed_fits(n, m, nnz, workers, false)
 }
 
 /// Account for both the packed CSC and live factor workspace. A compact
 /// factor needs no n-by-n staging matrix, only its upper tiles (including
 /// each padded diagonal), the border, and the smaller Schur workspace.
-fn packed_fits(n: usize, m: usize, nnz: usize, workers: usize) -> bool {
+fn packed_fits(n: usize, m: usize, nnz: usize, workers: usize, implicit: bool) -> bool {
     if crate::solver::core::worker_budget(workers) < 2 {
         return false;
     }
@@ -457,7 +526,12 @@ fn packed_fits(n: usize, m: usize, nnz: usize, workers: usize) -> bool {
     } else {
         h * h + h * s + s * s + s * (s + tile) / 2
     };
-    let bytes = nnz as u128 * std::mem::size_of::<(usize, f64)>() as u128 + 8 * factors;
+    let mut bytes = nnz as u128 * std::mem::size_of::<(usize, f64)>() as u128 + 8 * factors;
+    if implicit {
+        // One numeric triangle plus a separate diagonal in the border CSC.
+        bytes -= h * (h + 1) / 2 * std::mem::size_of::<usize>() as u128;
+        bytes += h * std::mem::size_of::<(usize, f64)>() as u128;
+    }
     super::super::condensed::effective_memory_bytes()
         .is_some_and(|limit| 8 * bytes <= 7 * limit as u128 && 5 * 8 * factors <= 3 * limit as u128)
 }
@@ -661,7 +735,7 @@ fn pack_upper_tiles(
     pool: &rayon::ThreadPool,
     tiles: &mut Vec<Vec<Vec<f64>>>,
 ) {
-    pack_shifted_upper(a, n, tile, pool, tiles, 0.);
+    pack_shifted_upper(a, n, tile, pool, tiles, None, 0.);
 }
 
 // With a packed source, copy only the stored half of each diagonal tile.
@@ -672,6 +746,7 @@ fn pack_shifted_upper(
     tile: usize,
     pool: &rayon::ThreadPool,
     tiles: &mut UpperTiles,
+    diagonal: Option<&[f64]>,
     shift: f64,
 ) {
     let packed = a.len() == n * (n + 1) / 2;
@@ -696,6 +771,9 @@ fn pack_shifted_upper(
                     dst[..count].copy_from_slice(&a[src..src + count]);
                     if i == j && packed {
                         dst[count..].fill(0.);
+                        if let Some(d) = diagonal {
+                            dst[c] = d[col];
+                        }
                         dst[c] += shift;
                     }
                 }
@@ -1721,6 +1799,11 @@ unsafe fn blocked_trsm<const TRANS: bool>(
 }
 
 impl DirectLDLSolver<f64> for DenseBlockSolver {
+    fn packed_schur_mut(&mut self) -> Option<(&[usize], &mut [f64])> {
+        let (ptr, values) = self.schur.as_mut()?;
+        Some((ptr, values))
+    }
+
     // Refactor reads the caller's complete KKT, including temporary shifts.
     // A dormant sparse fallback is synchronized there before factorization.
     fn update_values(&mut self, _indices: &[usize], _values: &[f64]) {}
@@ -1769,14 +1852,21 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             0.
         };
         let tile = tile_size(n);
-        if let Some(pool) = self.pool.as_deref().filter(|p| {
-            self.n.max(self.m) > SERIAL_RHS_MAX && p.current_num_threads() > 1 && n >= 2 * tile
-        }) {
+        let (cp, nz) = match &self.schur {
+            Some((ptr, values)) => (&ptr[..], &values[..]),
+            None => (&k.colptr[..=n], &k.nzval[..k.colptr[n]]),
+        };
+        // BLAS dspmv uses signed LP64 offsets. The slab kernel uses usize
+        // and must also handle a large packed prefix on a serial solve.
+        let pool = self.pool.as_deref().unwrap_or_else(|| serial_pool());
+        if nz.len() > i32::MAX as usize
+            || (self.n.max(self.m) > SERIAL_RHS_MAX
+                && pool.current_num_threads() > 1
+                && n >= 2 * tile)
+        {
             if beta == 0.0 {
                 out[..n].fill(0.0);
             }
-            let nz = &k.nzval;
-            let cp = &k.colptr;
             #[inline(always)]
             fn residual_slab<const HW_FMA: bool>(
                 r0: usize,
@@ -1865,17 +1955,12 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                     });
             });
         } else {
-            // The parallel slabs have usize offsets. Only the LP64 packed
-            // BLAS fallback is limited to a signed 32-bit element count.
-            if k.colptr[n] > i32::MAX as usize {
-                return None;
-            }
             unsafe {
                 blas::dspmv(
                     b'U',
                     n as i32,
                     -1.,
-                    &k.nzval[..k.colptr[n]],
+                    nz,
                     &point[..n],
                     1,
                     beta,
@@ -1919,7 +2004,7 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             // the symbolic L. If the CSC plus just this part of L cannot
             // fit, let the caller boost regularization using these buffers.
             if self.packed_leading {
-                let entries = k.nzval.len() as u128 + (self.n as u128 * (self.n - 1) as u128) / 2;
+                let entries = self.nnz as u128 + (self.n as u128 * (self.n - 1) as u128) / 2;
                 let bytes = entries * std::mem::size_of::<(usize, f64)>() as u128;
                 if super::super::condensed::effective_memory_bytes()
                     .is_some_and(|limit| bytes > limit as u128)
@@ -2414,6 +2499,61 @@ mod tests {
         assert!(shared.factor_dense(&k, 0.));
         assert_eq!(serial.h_tiles, shared.h_tiles);
         mpi.finish();
+    }
+
+    #[test]
+    fn implicit_rows_preserve_shifts_residuals_and_sparse_recovery() {
+        let (n, m) = (133, 3);
+        let (mut full, signs) = dense_fixture(n, m);
+        // Isolate the pivot so the fallback's small dynamic replacement
+        // cannot itself make the rest of this synthetic system overflow.
+        for j in 1..full.n {
+            full.nzval[full.colptr[j]] = 0.;
+        }
+        let prefix = full.colptr[n];
+        let mut ptr: Vec<_> = (0..=n).collect();
+        ptr.extend(full.colptr[n + 1..].iter().map(|&p| p - prefix + n));
+        let mut rows: Vec<_> = (0..n).collect();
+        rows.extend_from_slice(&full.rowval[prefix..]);
+        let mut values: Vec<_> = (1..=n).map(|j| full.nzval[full.colptr[j] - 1]).collect();
+        values.extend_from_slice(&full.nzval[prefix..]);
+        let mut border = CscMatrix::new(n + m, n + m, ptr, rows, values);
+        let cfg = CoreSettings::default();
+        let mut solver = DenseBlockSolver::from_upper(&border, &signs, &cfg, n, true);
+        let mut reference = DenseBlockSolver::new(&full, &signs, &cfg, n);
+        reference.h_tiles = Some(Vec::new());
+        reference.h.clear();
+        reference.large = true;
+        let original = full.nzval[..prefix].to_vec();
+        let rhs = vec![1.; n + m];
+        for &(shift, dense) in &[(0.01, true), (-200., false), (0., true)] {
+            solver
+                .packed_schur_mut()
+                .unwrap()
+                .1
+                .copy_from_slice(&original);
+            border.nzval[0] = original[0] + shift;
+            full.nzval[0] = border.nzval[0];
+            let expected = reference.refactor(&full);
+            assert_eq!(solver.refactor(&border), expected, "shift={shift}");
+            assert!(expected, "explicit CSC failed at shift={shift}");
+            assert_eq!(solver.use_dense, dense);
+            assert_eq!(reference.use_dense, dense);
+            assert_eq!(solver.fallback.is_none(), dense);
+            assert_eq!(solver.packed_schur_mut().unwrap().1, original);
+            border.nzval[0] = original[0];
+            full.nzval[0] = original[0];
+            let (mut x, mut y) = (vec![0.; n + m], vec![0.; n + m]);
+            solver.solve(&border, &mut x, &mut rhs.clone());
+            reference.solve(&full, &mut y, &mut rhs.clone());
+            assert_eq!(x, y);
+            for b in [Some(&rhs[..]), None] {
+                let (mut r, mut q) = (vec![0.; n + m], vec![0.; n + m]);
+                let norm = solver.residual(&border, &mut r, b, &x).unwrap();
+                assert_eq!(Some(norm), reference.residual(&full, &mut q, b, &x));
+                assert_eq!(r, q);
+            }
+        }
     }
 
     #[test]
