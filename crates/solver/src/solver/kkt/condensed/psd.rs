@@ -793,6 +793,10 @@ fn transform_chunk_body<T: FloatT>(
     //   triangle via fixed 32-column BLAS-3 panels (half the flops, bitwise
     //   invariant across chunk widths and thread counts).
     let upper_only = !T::IS_MPFR && n >= 32;
+    let narrow = |ci: usize| {
+        let k = coefficient_support.get(ci).map_or(0, Vec::len);
+        k > 0 && 3 * k <= n
+    };
     let ld = chunk.len() * n;
     panels.mat2c.resize((ld, n));
     panels.mat3c.resize((ld, n));
@@ -828,14 +832,21 @@ fn transform_chunk_body<T: FloatT>(
                     );
                 });
             } else {
-                coefficient_product(m2c, ld, t * n, ginv, &columns[ci], plan, values);
+                // A narrow congruence reads only the columns in its support.
+                // Every such column is overwritten by the coefficient plan.
+                coefficient_product(
+                    m2c,
+                    ld,
+                    t * n,
+                    ginv,
+                    &columns[ci],
+                    plan,
+                    values,
+                    !narrow(ci),
+                );
             }
         }
     }
-    let narrow = |ci: usize| {
-        let k = coefficient_support.get(ci).map_or(0, Vec::len);
-        k > 0 && 3 * k <= n
-    };
     if upper_only {
         const PANEL: usize = 32;
         let num_panels = n.div_ceil(PANEL);
@@ -1438,13 +1449,20 @@ impl<T: FloatT> PsdBlock<T> {
         values: &[T],
         schur: &mut [T],
         pool: Option<&rayon::ThreadPool>,
+        work: &mut TransformWorkspace<T>,
     ) {
         self.prepare_coefficients(values);
         if self.use_batched_columns() {
             let split = pool.filter(|p| p.current_num_threads() > 1 && self.columns.len() >= 128);
             let mut sink: SchurSink<'_, fn(usize, usize, usize, T), T> =
                 SchurSink::Add(PackedSchur::new(schur));
+            // In-place assembly visits cones in order. Only one transformation
+            // slab is live, even if its columns use the entire worker pool.
+            std::mem::swap(&mut self.dense_vectors, &mut work.0);
+            std::mem::swap(&mut self.transform_lanes, &mut work.1);
             self.compute_schur_dense_dispatch(values, split.is_some(), &mut sink, pool);
+            std::mem::swap(&mut self.dense_vectors, &mut work.0);
+            std::mem::swap(&mut self.transform_lanes, &mut work.1);
             if let Some(pool) = split {
                 let timer = crate::receipt::start();
                 let target = PackedSchur::new(schur);
@@ -1956,6 +1974,7 @@ impl<T: FloatT> PsdBlock<T> {
                 &self.columns[b],
                 &self.axpy_plans[b],
                 values,
+                true,
             );
             pooled_gemm_sym(mat3, &c.product, &self.Ginv, None);
             mat_to_svec(&mut c.vector, &*mat3);
@@ -2028,6 +2047,7 @@ impl<T: FloatT> PsdBlock<T> {
             &self.columns[b],
             &self.axpy_plans[b],
             values,
+            true,
         );
         // A residue product sets up the whole square. Price the competing
         // exact dots by the packed outputs actually read by columns 0..=b,
@@ -2206,14 +2226,24 @@ impl<T: FloatT> PsdBlock<T> {
                 slab_offsets_buf.extend((0..=svec_n).map(|r| r * width));
                 &slab_offsets_buf
             };
-            self.dense_vectors
-                .resize(dense_row_offsets[svec_n], T::zero());
+            // Every active row suffix is overwritten; avoid zero-filling the
+            // same large tail again when consecutive cones differ in size.
+            let needed = dense_row_offsets[svec_n];
+            if self.dense_vectors.len() < needed || !matches!(sink, SchurSink::Add(_)) {
+                self.dense_vectors.resize(needed, T::zero());
+            }
             const CHUNK: usize = 64;
             let n = self.Ginv.nrows();
-            // Bound each Float64 congruence panel to about 2 MiB. Large PSD
-            // blocks otherwise turn a fixed 64-column tile into a cache spill.
+            // Budget 2 MiB per panel. When accumulating in place, the
+            // reusable slab can spend up to 16 MiB per panel to write
+            // a full cache line of adjacent coefficients at a time.
             let pool_threads = pool.map_or(1, |pool| pool.current_num_threads());
-            let max_panel = CHUNK.min((262144 / (n * n)).max(1));
+            let target = if matches!(sink, SchurSink::Add(_)) {
+                (2_097_152 / (n * n)).min(8)
+            } else {
+                1
+            };
+            let max_panel = CHUNK.min((262144 / (n * n)).max(target).max(1));
             let chunk_width = if pool_threads > 1 {
                 max_panel.min(width.div_ceil(pool_threads)).max(1)
             } else {
@@ -2235,7 +2265,7 @@ impl<T: FloatT> PsdBlock<T> {
                     transform_lanes.resize_with(lanes, TransformPanels::default);
                 }
                 let dv = &DenseVectorsPtr(self.dense_vectors.as_mut_ptr());
-                let dense_len = self.dense_vectors.len();
+                let dense_len = needed;
                 #[cfg(target_arch = "x86_64")]
                 let lanes_avx2 =
                     std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
@@ -2292,7 +2322,7 @@ impl<T: FloatT> PsdBlock<T> {
                             .fetch_add(lanes, std::sync::atomic::Ordering::Relaxed);
                         let run_lane = &run_lane;
                         pool.install(|| {
-                            transform_lanes
+                            transform_lanes[..lanes]
                                 .par_iter_mut()
                                 .enumerate()
                                 .for_each(|(lane, panels)| run_lane(lane, panels));

@@ -13,6 +13,7 @@ fn coefficient_product_inner<T: FloatT, const HW_FMA: bool>(
     column: &Column,
     plan: &[(u32, u32, u32)],
     values: &[T],
+    clear_unused: bool,
 ) {
     let inv_sqrt2 = if !T::IS_MPFR
         || plan.iter().any(|&(_, _, eidx)| {
@@ -36,8 +37,10 @@ fn coefficient_product_inner<T: FloatT, const HW_FMA: bool>(
     let mut next = 0;
     for terms in plan.chunk_by(|a, b| a.0 == b.0) {
         let q = terms[0].0 as usize;
-        for z in next..q {
-            output[z * ld + offset..z * ld + offset + n].fill(T::zero());
+        if clear_unused {
+            for z in next..q {
+                output[z * ld + offset..z * ld + offset + n].fill(T::zero());
+            }
         }
         let dst = &mut output[q * ld + offset..q * ld + offset + n];
         let fold = |acc: &mut [T], r0: usize| {
@@ -61,8 +64,10 @@ fn coefficient_product_inner<T: FloatT, const HW_FMA: bool>(
         }
         next = q + 1;
     }
-    for z in next..n {
-        output[z * ld + offset..z * ld + offset + n].fill(T::zero());
+    if clear_unused {
+        for z in next..n {
+            output[z * ld + offset..z * ld + offset + n].fill(T::zero());
+        }
     }
 }
 
@@ -78,8 +83,19 @@ unsafe fn coefficient_product_f64_avx2(
     column: &Column,
     plan: &[(u32, u32, u32)],
     values: &[f64],
+    clear_unused: bool,
 ) {
-    coefficient_product_inner::<f64, true>(output, ld, offset, g_data, n, column, plan, values);
+    coefficient_product_inner::<f64, true>(
+        output,
+        ld,
+        offset,
+        g_data,
+        n,
+        column,
+        plan,
+        values,
+        clear_unused,
+    );
 }
 
 pub(super) fn coefficient_product<T: FloatT>(
@@ -90,6 +106,7 @@ pub(super) fn coefficient_product<T: FloatT>(
     column: &Column,
     plan: &[(u32, u32, u32)],
     values: &[T],
+    clear_unused: bool,
 ) {
     let n = g.nrows();
     let g_data = g.data();
@@ -106,17 +123,57 @@ pub(super) fn coefficient_product<T: FloatT>(
         if crate::algebra::has_avx2_fma() {
             // SAFETY: CPU supports AVX2 and FMA.
             return unsafe {
-                coefficient_product_f64_avx2(out_f, ld, offset, g_f, n, column, plan, val_f)
+                coefficient_product_f64_avx2(
+                    out_f,
+                    ld,
+                    offset,
+                    g_f,
+                    n,
+                    column,
+                    plan,
+                    val_f,
+                    clear_unused,
+                )
             };
         }
         if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
-            coefficient_product_inner::<f64, true>(out_f, ld, offset, g_f, n, column, plan, val_f);
+            coefficient_product_inner::<f64, true>(
+                out_f,
+                ld,
+                offset,
+                g_f,
+                n,
+                column,
+                plan,
+                val_f,
+                clear_unused,
+            );
         } else {
-            coefficient_product_inner::<f64, false>(out_f, ld, offset, g_f, n, column, plan, val_f);
+            coefficient_product_inner::<f64, false>(
+                out_f,
+                ld,
+                offset,
+                g_f,
+                n,
+                column,
+                plan,
+                val_f,
+                clear_unused,
+            );
         }
         return;
     }
-    coefficient_product_inner::<T, false>(output, ld, offset, g_data, n, column, plan, values);
+    coefficient_product_inner::<T, false>(
+        output,
+        ld,
+        offset,
+        g_data,
+        n,
+        column,
+        plan,
+        values,
+        clear_unused,
+    );
 }
 
 pub(super) fn psd_entry<T: FloatT>(G: &Matrix<T>, a: Entry, b: Entry, sqrt2: T) -> T {

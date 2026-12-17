@@ -132,9 +132,16 @@ fn dense_dot_tiles_match_the_serial_store_loop() {
     }
     let mut expected = vec![0.25; triangular_number(count)];
     let mut actual = expected.clone();
-    block.add_schur(&a.nzval, &mut expected, None);
-    block.add_schur(&a.nzval, &mut actual, Some(&pool));
+    block.dense_vectors = Vec::new();
+    block.transform_lanes = Vec::new();
+    let mut work = TransformWorkspace::default();
+    block.add_schur(&a.nzval, &mut expected, None, &mut work);
+    assert!(!work.0.is_empty() && !work.1.is_empty());
+    work.0.fill(f64::NAN);
+    work.0.resize(work.0.len() + 13, f64::NAN);
+    block.add_schur(&a.nzval, &mut actual, Some(&pool), &mut work);
     assert_eq!(actual, expected);
+    assert!(block.dense_vectors.is_empty() && block.transform_lanes.is_empty());
 }
 
 // The chunk-parallel dense transform must reproduce the serial chunk loop bit

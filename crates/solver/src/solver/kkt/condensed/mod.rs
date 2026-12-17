@@ -219,7 +219,12 @@ fn matching_psd_blocks<T: FloatT>(blocks: &[Block<T>], values: &[T]) -> Vec<(usi
     matches
 }
 
+// The in-place assembler visits PSD cones in order. It needs one set
+// of transform vectors and worker panels for the entire solve.
+type TransformWorkspace<T> = (Vec<T>, Vec<TransformPanels<T>>);
+
 pub(crate) struct CondensedKKTSolver<T: FloatT> {
+    transform_workspace: TransformWorkspace<T>,
     matching_psd: Option<Vec<(usize, usize)>>,
     n: usize,
     P: CscMatrix<T>,
@@ -605,11 +610,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let pool = cones.thread_pool();
         // Independent cones keep their publish order, with contribution
         // storage bounded by this process's share of the node allocation.
-        let parallel_assembly = parallel_assembly_allowed(
-            pool.is_some(),
-            assembly_buffer_bytes(&blocks),
-            parallel_assembly_budget_bytes(),
-        );
+        let parallel_assembly = pool.is_some() && Self::buffer_psd(&blocks, n, count);
         let mut position_of = vec![0u32; if pattern.is_none() { 0 } else { n }];
         for block in &mut blocks {
             if let Scaling::Psd(p) = &mut block.scaling {
@@ -686,6 +687,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         debug_assert_eq!(reduced.schur_mut().2.len(), count);
         crate::receipt::memory_mark("kkt reduced solver");
         let mut solver = Self {
+            transform_workspace: Default::default(),
             matching_psd: None,
             n,
             P: P.clone(),
@@ -781,11 +783,21 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
     }
 
+    fn buffer_psd(blocks: &[Block<T>], n: usize, count: usize) -> bool {
+        let mut budget = parallel_assembly_budget_bytes();
+        // For large packed matrices, two more triangles cost as much as
+        // the operator and its factor together. Parallelize within cones
+        // when buffering every contribution would cost even more.
+        if !T::IS_MPFR && n >= 16_384 && count == triangular_number(n) {
+            budget = budget.min(count.saturating_mul(2 * std::mem::size_of::<T>()));
+        }
+        parallel_assembly_allowed(true, assembly_buffer_bytes(blocks), budget)
+    }
+
     /// Setup-only reservation for later use of an external shared pool.
     /// Existing allocations survive pool removal.
     pub(crate) fn prepare_shared_pool(&mut self) {
-        let bytes = assembly_buffer_bytes(&self.blocks);
-        if parallel_assembly_allowed(true, bytes, parallel_assembly_budget_bytes()) {
+        if Self::buffer_psd(&self.blocks, self.n, self.schur_nnz) {
             for block in &mut self.blocks {
                 if let Scaling::Psd(p) = &mut block.scaling {
                     p.schur_values
@@ -1097,7 +1109,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                             }
                         });
                     } else {
-                        psd.add_schur(&self.A.nzval, schur, pool.as_deref());
+                        psd.add_schur(
+                            &self.A.nzval,
+                            schur,
+                            pool.as_deref(),
+                            &mut self.transform_workspace,
+                        );
                     }
                 }
             }
