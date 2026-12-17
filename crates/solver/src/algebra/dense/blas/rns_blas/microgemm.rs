@@ -269,6 +269,78 @@ pub(super) fn gemm_prepacked_crt(
     }
 }
 
+/// Product of two tightly stored residue panels. Read B directly so the
+/// same six contiguous streams serve all eight rows of a register block.
+/// A is the only operand packed here. All products are exact integers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gram_tile_8x6(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    packed: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(m > 0 && n > 0 && k > 0);
+    assert!(m * k <= a.len() && n * k <= b.len() && m * n <= c.len());
+    debug_assert!(packed.len() >= m.next_multiple_of(8) * k);
+    // SAFETY: A is padded to eight rows. For a partial B panel, duplicate
+    // its last valid column and store only the requested rows and columns.
+    unsafe {
+        pack_a_panel_t_avx2::<8>(m, k, a.as_ptr(), k, 0, 0, packed.as_mut_ptr());
+        for start in (0..n).step_by(6) {
+            let cols = (n - start).min(6);
+            for row in (0..m).step_by(8) {
+                let mut pa = packed.as_ptr().add(row * k);
+                let mut pb = b.as_ptr().add(start * k);
+                let mut sums = [_mm256_setzero_pd(); 12];
+                macro_rules! step {
+                    () => {{
+                        let u = _mm256_loadu_pd(pa);
+                        let v = _mm256_loadu_pd(pa.add(4));
+                        for j in 0..6 {
+                            let y = _mm256_broadcast_sd(&*pb.add(j.min(cols - 1) * k));
+                            sums[2 * j] = _mm256_fmadd_pd(u, y, sums[2 * j]);
+                            sums[2 * j + 1] = _mm256_fmadd_pd(v, y, sums[2 * j + 1]);
+                        }
+                        pa = pa.add(8);
+                        pb = pb.add(1);
+                    }};
+                }
+                let mut left = k;
+                while left >= 4 {
+                    step!();
+                    step!();
+                    step!();
+                    step!();
+                    left -= 4;
+                }
+                while left > 0 {
+                    step!();
+                    left -= 1;
+                }
+                let rows = (m - row).min(8);
+                for j in 0..cols {
+                    let dst = c.as_mut_ptr().add((start + j) * m + row);
+                    for r in (0..rows).step_by(4) {
+                        let v = sums[2 * j + r / 4];
+                        if r + 4 <= rows {
+                            _mm256_storeu_pd(dst.add(r), v);
+                        } else {
+                            let mut tail = [0.0; 4];
+                            _mm256_storeu_pd(tail.as_mut_ptr(), v);
+                            std::ptr::copy_nonoverlapping(tail.as_ptr(), dst.add(r), rows - r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Column-major `c = op(a) * op(b)` (or `c +=` when `accumulate`).
 /// Caller has already bounds-checked `a`, `b`, `c` and verified `m > 0, n > 0, k > 0`.
 #[allow(clippy::too_many_arguments)]
@@ -286,6 +358,36 @@ pub(super) fn gemm_f64(
     ldc: usize,
     accumulate: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if ta == b'T'
+        && tb == b'N'
+        && !accumulate
+        && 0 < m
+        && m <= MC
+        && 0 < n
+        && n <= NC
+        && 0 < k
+        && k <= KC
+        && lda == k
+        && ldb == k
+        && ldc == m
+        && crate::algebra::has_avx2_fma()
+        && !crate::algebra::has_avx512f()
+    {
+        let ran = PACK.try_with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return false;
+            };
+            buf.ensure(m.next_multiple_of(8) * k, 0);
+            // SAFETY: local_gemm checked the extents; the three leading
+            // dimensions above imply contiguous storage, and AVX2/FMA was detected.
+            unsafe { gram_tile_8x6(m, n, k, a, b, c, &mut buf.a) };
+            true
+        });
+        if matches!(ran, Ok(true)) {
+            return;
+        }
+    }
     gemm_f64_scaled(ta, tb, m, n, k, 1.0, a, lda, b, ldb, c, ldc, accumulate);
 }
 
@@ -2196,10 +2298,34 @@ mod tests {
     }
 
     #[test]
+    fn tight_transposed_left_panel_including_short_edges() {
+        for (m, n, k) in [
+            (1, 1, 1),
+            (5, 7, 2),
+            (9, 13, 3),
+            (17, 11, 127),
+            (31, 32, 252),
+            (144, 128, 256),
+        ] {
+            let a: Vec<f64> = (0..m * k).map(|i| (i % 953) as f64 - 405.0).collect();
+            let b: Vec<f64> = (0..n * k).map(|i| 537.0 - (i % 719) as f64).collect();
+            let mut c = vec![1234.0; m * n + 1];
+            gemm_f64(b'T', b'N', m, n, k, &a, k, &b, k, &mut c[..m * n], m, false);
+            for j in 0..n {
+                for i in 0..m {
+                    let dot: f64 = (0..k).map(|p| a[i * k + p] * b[j * k + p]).sum();
+                    assert_eq!(c[j * m + i], dot, "{m}×{n}×{k} at ({i},{j})");
+                }
+            }
+            assert_eq!(c[m * n], 1234.0);
+        }
+    }
+
+    #[test]
     fn gemm_prepacked_crt_matches_exact_integer_oracle() {
         let nr = crt_nr();
         for m in [1, 7, 8, 9, 16, 17, 24, 25, 36, 64, 147] {
-            for n in [1, 3, 4, 7, 8, 9, 16, 32] {
+            for n in [1, 3, 4, 7, 8, 9, 16, 32, 127, 128] {
                 for k in [1, 7, 24, 65] {
                     let lda = m + 3;
                     let ldc = m + 2;

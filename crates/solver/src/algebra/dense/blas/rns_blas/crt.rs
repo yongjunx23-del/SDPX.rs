@@ -2187,8 +2187,9 @@ impl ChunkedSlots {
         delta.resize(Self::CHUNK_SIZE * width, 0);
         let buf = &mut delta[..count * width];
 
-        for t0 in (o0..o1).step_by(CRT_TILE) {
-            let t = (o1 - t0).min(CRT_TILE);
+        let tile = frac.len();
+        for t0 in (o0..o1).step_by(tile) {
+            let t = (o1 - t0).min(tile);
             eval_crt_tile(plan, crt, ProdSlice::I32(prod), outputs, &[], t0, t, local, frac, y);
             for i in 0..t {
                 let dest = &mut buf[(t0 - o0 + i) * width..(t0 - o0 + i + 1) * width];
@@ -2273,15 +2274,17 @@ impl ChunkedSlots {
             return;
         }
         let shift = (exp128 - self.base128) as usize;
+        // Reconstruct half a chunk at a time to reuse each prime's table row.
+        const ROW_TILE: usize = 128;
         let crt = crt_constants(plan);
         let (rows, chunks) = (plan.count() + 1, crt.chunks);
         let ways = split_ways(split).min(n_chunks).max(1);
         run_ways(split, ways, |w| {
             let c0 = w * n_chunks / ways;
             let c1 = (w + 1) * n_chunks / ways;
-            let mut local = take_scratch(CRT_TILE * rows);
-            let mut y = take_scratch(CRT_TILE * chunks);
-            let mut frac = take_scratch(CRT_TILE);
+            let mut local = take_scratch(ROW_TILE * rows);
+            let mut y = take_scratch(ROW_TILE * chunks);
+            let mut frac = take_scratch(ROW_TILE);
             let mut delta = Vec::new();
             for c in c0..c1 {
                 self.add_chunk_tiled(
