@@ -161,8 +161,9 @@ impl<T: FloatT> PreparedProblem<T> {
                     .ok()
             })
             .flatten();
-        let A = operator
-            .materialize_checked_pooled(setup_pool.as_ref())
+        let maxima = settings.kkt_form != "augmented" && operator.covers_all_psd(cones);
+        let (A, omitted) = operator
+            .setup_matrix(setup_pool.as_ref(), maxima)
             .map_err(SolverError::SampledInput)?;
         drop(setup_pool);
         crate::receipt::memory_mark("sampled materialized");
@@ -173,7 +174,7 @@ impl<T: FloatT> PreparedProblem<T> {
             b,
             cones,
             settings,
-            Some(operator),
+            Some((operator, omitted)),
         )?;
         // Include factor-input assembly in native setup time as well as the
         // ordinary preparation performed by the shared constructor.
@@ -189,14 +190,14 @@ impl<T: FloatT> PreparedProblem<T> {
         b: std::borrow::Cow<'_, [T]>,
         cones: &[SupportedConeT<T>],
         settings: DefaultSettings<T>,
-        sampled: Option<SampledOperator<T>>,
+        sampled: Option<(SampledOperator<T>, usize)>,
     ) -> Result<Self, SolverError> {
         let mut timers = Timers::default();
         timers.start_setup();
         let solution = DefaultSolution::<T>::new(A.n, A.m);
         let mut data;
         timeit! {"presolve"; {
-            data = DefaultProblemData::<T>::new_cow(P,q,A,b,cones,&settings,sampled.as_ref());
+            data = DefaultProblemData::<T>::new_cow(P,q,A,b,cones,&settings,sampled.as_ref().map(|(op, _)| op));
         }}
         crate::receipt::memory_mark("problem data");
         let mut cones = CompositeCone::<T>::new(&data.cones);
@@ -218,10 +219,10 @@ impl<T: FloatT> PreparedProblem<T> {
         }
         timeit! {"equilibration"; {
             data.equilibrate(&cones,&settings);
-            if let Some(operator) = sampled {
+            if let Some((operator, omitted)) = sampled {
                 let skip_remat = DefaultKKTSystem::uses_condensed(&data, &cones, &settings)
                     && operator.covers_all_psd(&data.cones);
-                data.install_sampled(operator, cones.thread_pool().as_deref(), skip_remat);
+                data.install_sampled(operator, cones.thread_pool().as_deref(), skip_remat, omitted);
             }
         }}
         crate::receipt::memory_mark("equilibrated");

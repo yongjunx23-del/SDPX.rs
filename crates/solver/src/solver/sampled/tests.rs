@@ -69,6 +69,21 @@ fn parity<T: FloatT>() {
             }
             let a = op.materialize();
             assert!(a.check_format().is_ok());
+            let (small, omitted) = op.setup_matrix(None, true).unwrap();
+            assert!(small.check_format().is_ok());
+            assert_eq!(small.nnz() + omitted, a.nnz());
+            for j in 0..n {
+                for b in op.blocks() {
+                    let rows = b.row_start..b.row_start + b.row_count();
+                    let peak = |a: &CscMatrix<T>| {
+                        (a.colptr[j]..a.colptr[j + 1])
+                            .filter(|&i| rows.contains(&a.rowval[i]))
+                            .map(|i| a.nzval[i].abs())
+                            .fold(T::zero(), T::max)
+                    };
+                    assert_eq!(peak(&a), peak(&small));
+                }
+            }
             let x: Vec<T> = (0..n).map(|i| c::<T>(i as i32 - 2) / c(4)).collect();
             let z: Vec<T> = (0..m).map(|i| c::<T>(i as i32 - 3) / c(8)).collect();
             for (alpha, beta) in [
@@ -574,6 +589,19 @@ fn stored_psd_zeros_do_not_invent_primitive_columns() {
     let mut result = vec![0.; 3];
     op.apply(&mut result, &[7., 2., 3.], 1., 0., &mut work);
     assert_eq!(result, vec![0., 24., 12.]);
+}
+
+#[test]
+fn sampled_setup_checks_small_entries_even_when_the_maximum_is_safe() {
+    let mut b = block::<f64>(0, 0, 1);
+    b.weights[0] = 1.0;
+    b.basis[..2].copy_from_slice(&[1.0, 1e-200]);
+    let op =
+        SampledOperator::new(CscMatrix::zeros((b.row_count(), b.column_count())), vec![b]).unwrap();
+    assert_eq!(
+        op.setup_matrix(None, true).unwrap_err(),
+        op.materialize_checked().unwrap_err()
+    );
 }
 
 #[test]

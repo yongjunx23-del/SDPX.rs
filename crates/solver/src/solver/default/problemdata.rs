@@ -322,7 +322,6 @@ where
 
     pub(crate) fn compact_sampled_matrix(&mut self) {
         if let Some(operator) = &self.sampled {
-            self.sampled_matrix_stats = Some((self.A.nzval.norm_inf(), self.A.nnz()));
             self.A = operator.linear().clone();
         }
     }
@@ -365,6 +364,7 @@ where
         mut operator: SampledOperator<T>,
         pool: Option<&rayon::ThreadPool>,
         skip_rematerialize: bool,
+        mut omitted: usize,
     ) {
         self.sampled_input = true;
         if let Some(presolver) = &self.presolver {
@@ -450,13 +450,14 @@ where
         };
         let (d, e) = (&self.equilibration.d, &self.equilibration.e);
         operator.scale_with(d, e, |linear| lrscale_pooled(linear, e, Some(d), pool));
-        // When condensed KKT covers all PSD cones and row scales did not change,
-        // `self.A` already holds the exact sparsity pattern and equilibrated
-        // values until `compact_sampled_matrix` replaces it with `operator.linear`.
+        // The condensed sampled solver only needs PSD column incidence.
+        // Other forms must see real coefficients, including after rescaling.
         if !skip_rematerialize || e_changed {
             self.A = CscMatrix::zeros((0, 0));
             self.A = operator.materialize_pooled(pool);
+            omitted = 0;
         }
+        self.sampled_matrix_stats = Some((self.A.nzval.norm_inf(), self.A.nnz() + omitted));
         self.sampled = Some(std::sync::Arc::new(operator));
     }
 

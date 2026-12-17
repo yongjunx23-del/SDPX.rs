@@ -300,8 +300,7 @@ impl<T: FloatT> SampledOperator<T> {
 
     /// Materialize at T's working precision without changing factor semantics.
     pub fn materialize(&self) -> CscMatrix<T> {
-        self.materialize_impl::<false>(None)
-            .expect("unchecked materialization")
+        self.materialize_pooled(None)
     }
 
     /// True when every PSD cone of `cones` (in row order) is one of this
@@ -324,22 +323,30 @@ impl<T: FloatT> SampledOperator<T> {
 
     /// [`Self::materialize`] with columns assembled on `pool`.
     pub(crate) fn materialize_pooled(&self, pool: Option<&rayon::ThreadPool>) -> CscMatrix<T> {
-        self.materialize_impl::<false>(pool)
+        self.materialize_impl::<false, false>(pool)
             .expect("unchecked materialization")
+            .0
     }
 
     /// Materialize external input while rejecting coefficient range loss.
     pub fn materialize_checked(&self) -> Result<CscMatrix<T>, String> {
-        self.materialize_impl::<true>(None)
+        self.materialize_impl::<true, false>(None).map(|v| v.0)
     }
 
-    /// [`Self::materialize_checked`] with blocks expanded on `pool`. Block
-    /// triplets are concatenated in block order, so the matrix is identical.
-    pub(crate) fn materialize_checked_pooled(
+    /// PSD Ruiz scaling uses one row multiplier per cone. One maximum per
+    /// (block, column) therefore gives the same norms after every pass and
+    /// the same column cliques for symbolic condensation. Never use these
+    /// representatives for products. Count omitted entries for nnz reporting.
+    pub(crate) fn setup_matrix(
         &self,
         pool: Option<&rayon::ThreadPool>,
-    ) -> Result<CscMatrix<T>, String> {
-        self.materialize_impl::<true>(pool)
+        maxima: bool,
+    ) -> Result<(CscMatrix<T>, usize), String> {
+        if maxima {
+            self.materialize_impl::<true, true>(pool)
+        } else {
+            self.materialize_impl::<true, false>(pool)
+        }
     }
 
     /// Build every block's constant `wdiag` table on `pool` ahead of the
@@ -366,10 +373,10 @@ impl<T: FloatT> SampledOperator<T> {
     /// stable row sort and in-order duplicate summation reproduce exactly the
     /// triplet assembly (`CscMatrix::new_from_triplets`) while the peak stays
     /// near the final matrix size instead of several triplet copies.
-    fn materialize_impl<const CHECK: bool>(
+    fn materialize_impl<const CHECK: bool, const MAXIMA: bool>(
         &self,
         pool: Option<&rayon::ThreadPool>,
-    ) -> Result<CscMatrix<T>, String> {
+    ) -> Result<(CscMatrix<T>, usize), String> {
         let (m, n) = (self.linear.m, self.linear.n);
         // owners[c] = (block, sample index p) contributing to column c.
         let mut owners: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
@@ -382,8 +389,13 @@ impl<T: FloatT> SampledOperator<T> {
             for p in 0..triangular_number(b.dim) * b.basis_cols {
                 let (s, r) = level_pair(p / b.basis_cols.max(1));
                 owners[b.column_start + p].push((bi, p));
-                bound[b.column_start + p + 1] += if r == s { triangular_number(h) } else { h * h };
-                let _ = s;
+                bound[b.column_start + p + 1] += if MAXIMA {
+                    1
+                } else if r == s {
+                    triangular_number(h)
+                } else {
+                    h * h
+                };
             }
         }
         for c in 0..n {
@@ -393,7 +405,7 @@ impl<T: FloatT> SampledOperator<T> {
         let mut rowval = vec![0usize; total];
         let mut nzval = vec![T::zero(); total];
         let mut used = vec![0usize; n];
-        {
+        let omitted = {
             let mut slots = Vec::with_capacity(n);
             let (mut rest_r, mut rest_v, mut rest_u) =
                 (&mut rowval[..], &mut nzval[..], &mut used[..]);
@@ -405,17 +417,18 @@ impl<T: FloatT> SampledOperator<T> {
                 (rest_r, rest_v, rest_u) = (tr, tv, tu);
                 slots.push((c, r, v, &mut u[0]));
             }
-            let fill = |(c, rows, vals, used): (usize, &mut [usize], &mut [T], &mut usize)| -> Result<(), String> {
-                *used = self.fill_column::<CHECK>(c, &owners[c], rows, vals)?;
-                Ok(())
+            let fill = |(c, rows, vals, used): (usize, &mut [usize], &mut [T], &mut usize)| -> Result<usize, String> {
+                let (len, skipped) = self.fill_column::<CHECK, MAXIMA>(c, &owners[c], rows, vals)?;
+                *used = len;
+                Ok(skipped)
             };
-            let results: Vec<Result<(), String>> =
+            let results: Vec<Result<usize, String>> =
                 match pool.filter(|p| p.current_num_threads() > 1) {
                     Some(pool) => pool.install(|| slots.into_par_iter().map(fill).collect()),
                     None => slots.into_iter().map(fill).collect(),
                 };
-            results.into_iter().collect::<Result<Vec<()>, String>>()?;
-        }
+            results.into_iter().sum::<Result<usize, String>>()?
+        };
         // Compact each column's used prefix to the front.
         let mut colptr = vec![0usize; n + 1];
         let mut write = 0;
@@ -434,19 +447,20 @@ impl<T: FloatT> SampledOperator<T> {
         nzval.truncate(write);
         rowval.shrink_to_fit();
         nzval.shrink_to_fit();
-        Ok(CscMatrix::new(m, n, colptr, rowval, nzval))
+        Ok((CscMatrix::new(m, n, colptr, rowval, nzval), omitted))
     }
 
     /// Fill one column slot; returns the number of entries kept after
     /// dropping zero sampled values and summing repeated rows in order.
-    fn fill_column<const CHECK: bool>(
+    fn fill_column<const CHECK: bool, const MAXIMA: bool>(
         &self,
         c: usize,
         owners: &[(usize, usize)],
         rows: &mut [usize],
         vals: &mut [T],
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, usize), String> {
         let mut len = 0;
+        let mut skipped = 0;
         for idx in self.linear.colptr[c]..self.linear.colptr[c + 1] {
             rows[len] = self.linear.rowval[idx];
             vals[len] = self.linear.nzval[idx];
@@ -457,6 +471,7 @@ impl<T: FloatT> SampledOperator<T> {
             let h = b.basis_rows;
             let k = p % b.basis_cols;
             let (s, r) = level_pair(p / b.basis_cols);
+            let mut peak = T::zero();
             for j in 0..h {
                 for i in 0..if r == s { j + 1 } else { h } {
                     let row = b.row_start + triangular_number(s * h + j) + r * h + i;
@@ -478,11 +493,22 @@ impl<T: FloatT> SampledOperator<T> {
                         return Err("sampled coefficient overflow or underflow".into());
                     }
                     if value != T::zero() {
-                        rows[len] = row;
-                        vals[len] = value;
-                        len += 1;
+                        if MAXIMA {
+                            peak = T::max(peak, value.abs());
+                            skipped += 1;
+                        } else {
+                            rows[len] = row;
+                            vals[len] = value;
+                            len += 1;
+                        }
                     }
                 }
+            }
+            if MAXIMA && !peak.is_zero() {
+                rows[len] = b.row_start;
+                vals[len] = peak;
+                len += 1;
+                skipped -= 1;
             }
         }
         let rows = &mut rows[..len];
@@ -502,9 +528,9 @@ impl<T: FloatT> SampledOperator<T> {
                     w += 1;
                 }
             }
-            return Ok(w);
+            return Ok((w, skipped));
         }
-        Ok(len)
+        Ok((len, skipped))
     }
 }
 
