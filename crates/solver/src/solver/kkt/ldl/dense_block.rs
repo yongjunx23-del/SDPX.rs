@@ -992,7 +992,7 @@ const BORDER_STRIPE: usize = 16 * RHS_PANEL;
 /// Keep the diagonal solve panel shape and the pivot update order.
 fn solve_border_rows(u: &[Vec<Vec<f64>>], n: usize, rhs: &mut [f64], pool: &rayon::ThreadPool) {
     if pool.current_num_threads() == 1 || rhs.len() / n <= 4 {
-        return solve_tiles::<true>(u, n, rhs, pool);
+        return solve_tiles::<true>(u, n, rhs, pool, None);
     }
     let tile = tile_size(n);
     let mut buffer = vec![0.; rhs.len().min(n * BORDER_STRIPE)];
@@ -1057,6 +1057,74 @@ fn solve_border_rows(u: &[Vec<Vec<f64>>], n: usize, rhs: &mut [f64], pool: &rayo
     });
 }
 
+/// Solve a few RHSs with cyclic row ownership. Broadcast only the newly
+/// solved pivot, after its owner's preceding updates. All ranks receive
+/// the same final RHS and each row retains the local GEMV order.
+fn solve_distributed<const TRANS: bool>(
+    u: &[Vec<Vec<f64>>],
+    n: usize,
+    rhs: &mut [f64],
+    pool: &rayon::ThreadPool,
+    world: crate::mpi::World,
+) {
+    let tile = tile_size(n);
+    let p = n.div_ceil(tile);
+    let op = if TRANS { b'T' } else { b'N' };
+    let (rank, ranks) = (world.rank(), world.size());
+    let mut panel = vec![0.; rhs.len() / n * tile];
+    for step in 0..p {
+        let i = if TRANS { step } else { p - 1 - step };
+        let off = i * tile;
+        let w = tile.min(n - off);
+        let d = w as i32;
+        let root = i % ranks;
+        let active = &mut panel[..w * (rhs.len() / n)];
+        if rank == root {
+            for (src, dst) in rhs.chunks_exact(n).zip(active.chunks_exact_mut(w)) {
+                dst.copy_from_slice(&src[off..off + w]);
+                unsafe {
+                    blas::dtrsm(b'L', b'U', op, b'N', d, 1, 1., &u[i][i], d, dst, d);
+                }
+            }
+        }
+        world.broadcast(root, active);
+        for (x, src) in rhs.chunks_exact_mut(n).zip(active.chunks_exact(w)) {
+            x[off..off + w].copy_from_slice(src);
+        }
+        let (first, end) = if TRANS { (i + 1, p) } else { (0, i) };
+        if first == end {
+            continue;
+        }
+        // MPI stays on the solver thread. Consecutive row groups contain
+        // exactly one tile of this rank each, except for the short tail.
+        let first = first + (rank + ranks - first % ranks) % ranks;
+        if first >= end {
+            continue;
+        }
+        pool.install(|| {
+            rhs.par_chunks_mut(n)
+                .zip(active.par_chunks(w))
+                .for_each(|(x, src)| {
+                    x[first * tile..n.min(end * tile)]
+                        .par_chunks_mut(tile * ranks)
+                        .enumerate()
+                        .for_each(|(idx, group)| {
+                            let j = first + idx * ranks;
+                            let r = tile.min(group.len());
+                            let (a, m, k) = if TRANS {
+                                (&u[j][i], d, r as i32)
+                            } else {
+                                (&u[i][j], r as i32, d)
+                            };
+                            unsafe {
+                                blas::dgemv(op, m, k, -1., a, m, src, 1, 1., &mut group[..r], 1);
+                            }
+                        });
+                });
+        });
+    }
+}
+
 /// Solve U' X = B or U X = B without unpacking U. With a narrow RHS the
 /// workers update disjoint row blocks, with a wide border they own panels
 /// of columns. Each output block sees pivots in the same order.
@@ -1065,7 +1133,11 @@ fn solve_tiles<const TRANS: bool>(
     n: usize,
     rhs: &mut [f64],
     pool: &rayon::ThreadPool,
+    world: Option<crate::mpi::World>,
 ) {
+    if let Some(w) = world.filter(|_| rhs.len() / n <= 4) {
+        return solve_distributed::<TRANS>(u, n, rhs, pool, w);
+    }
     let tile = tile_size(n);
     let p = n.div_ceil(tile);
     let width = if rhs.len() / n <= 4 { 1 } else { RHS_PANEL };
@@ -1930,7 +2002,8 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
         // BLAS dspmv uses signed LP64 offsets. The slab kernel uses usize
         // and must also handle a large packed prefix on a serial solve.
         let pool = self.pool.as_deref().unwrap_or_else(|| serial_pool());
-        if nz.len() > i32::MAX as usize
+        if self.world.is_some()
+            || nz.len() > i32::MAX as usize
             || (self.n.max(self.m) > SERIAL_RHS_MAX
                 && pool.current_num_threads() > 1
                 && n >= 2 * tile)
@@ -2006,12 +2079,18 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             }
             #[cfg(target_arch = "x86_64")]
             let use_avx2 = crate::algebra::has_avx2_fma();
+            // Slabs cover complete output rows. No partial sum crosses ranks.
+            let ranges = self.world.map(|w| crate::mpi::ranges(n, w.size()));
+            let (first, len) = match (self.world, &ranges) {
+                (Some(w), Some(ranges)) => ranges[w.rank()],
+                _ => (0, n),
+            };
             pool.install(|| {
-                out[..n]
+                out[first..first + len]
                     .par_chunks_mut(tile)
                     .enumerate()
                     .for_each(|(ti, slab)| {
-                        let r0 = ti * tile;
+                        let r0 = first + ti * tile;
                         #[cfg(target_arch = "x86_64")]
                         if use_avx2 {
                             // SAFETY: CPU supports AVX2+FMA.
@@ -2025,6 +2104,9 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                         }
                     });
             });
+            if let (Some(w), Some(ranges)) = (self.world, ranges) {
+                w.gather_subslice(&mut out[..n], first..first + len, &ranges);
+            }
         } else {
             unsafe {
                 blas::dspmv(
@@ -2110,7 +2192,13 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
             let tile_n = tile_size(self.n);
             let tile_m = tile_size(self.m);
             if let Some(tiles) = &self.h_tiles {
-                solve_tiles::<true>(tiles, self.n, u, pool_trsv.unwrap_or_else(|| serial_pool()));
+                solve_tiles::<true>(
+                    tiles,
+                    self.n,
+                    u,
+                    pool_trsv.unwrap_or_else(|| serial_pool()),
+                    self.world,
+                );
             } else {
                 blocked_trsv::<true>(self.n, &self.h, u, tile_n, pool_trsv);
             }
@@ -2151,7 +2239,13 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                 }
             }
             if let Some(tiles) = &self.h_tiles {
-                solve_tiles::<false>(tiles, self.n, u, pool_trsv.unwrap_or_else(|| serial_pool()));
+                solve_tiles::<false>(
+                    tiles,
+                    self.n,
+                    u,
+                    pool_trsv.unwrap_or_else(|| serial_pool()),
+                    self.world,
+                );
             } else {
                 blocked_trsv::<false>(self.n, &self.h, u, tile_n, pool_trsv);
             }
@@ -2199,6 +2293,7 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                     self.n,
                     &mut self.many_u,
                     pool_trsm.unwrap_or_else(|| serial_pool()),
+                    self.world,
                 );
             } else {
                 blocked_trsm::<true>(nu, ncols, &self.h, &mut self.many_u, tile_n, pool_trsm);
@@ -2285,6 +2380,7 @@ impl DirectLDLSolver<f64> for DenseBlockSolver {
                     self.n,
                     &mut self.many_u,
                     pool_trsm.unwrap_or_else(|| serial_pool()),
+                    self.world,
                 );
             } else {
                 blocked_trsm::<false>(nu, ncols, &self.h, &mut self.many_u, tile_n, pool_trsm);
@@ -2562,6 +2658,36 @@ mod tests {
         assert_eq!(serial.h_tiles, shared.h_tiles);
         assert_eq!(serial.y, shared.y);
         assert_eq!(serial.s, shared.s);
+        for width in [1, 2, 3, 4] {
+            let mut a: Vec<f64> = (0..n * width)
+                .map(|j| ((j * 7 % 41) as f64 - 15.) / 7.)
+                .collect();
+            let mut b = a.clone();
+            let tiles = shared.h_tiles.as_ref().unwrap();
+            let pool = shared.pool.as_ref().unwrap();
+            solve_tiles::<true>(tiles, n, &mut a, pool, None);
+            solve_tiles::<true>(tiles, n, &mut b, pool, shared.world);
+            assert!(a == b);
+            solve_tiles::<false>(tiles, n, &mut a, pool, None);
+            solve_tiles::<false>(tiles, n, &mut b, pool, shared.world);
+            assert!(a == b);
+        }
+        // A packed residual covers the original matrix, including a
+        // right border. Exercise both r = f - Kx and r = -Kx.
+        serial.set_pool(shared.pool.clone());
+        let x: Vec<_> = (0..n + m)
+            .map(|j| ((j * 17 % 101) as f64 - 31.) / 19.)
+            .collect();
+        let f: Vec<_> = (0..n + m)
+            .map(|j| ((j * 31 % 29) as f64 - 3.) / 7.)
+            .collect();
+        for rhs in [None, Some(f.as_slice())] {
+            let mut a = vec![f64::NAN; n + m];
+            let mut b = a.clone();
+            let norm = serial.residual(&k, &mut a, rhs, &x).unwrap();
+            assert_eq!(Some(norm), shared.residual(&k, &mut b, rhs, &x));
+            assert!(a == b);
+        }
         // A locally rejected input must not strand the other ranks in a panel exchange.
         let pos = k.colptr[n];
         let value = k.nzval[pos];
@@ -2593,7 +2719,7 @@ mod tests {
         for m in [1, 4, 5, RHS_PANEL, RHS_PANEL + 1, BORDER_STRIPE + 7] {
             let mut a: Vec<f64> = (0..n * m).map(|j| (j % 179) as f64 / 17.).collect();
             let mut b = a.clone();
-            solve_tiles::<true>(&tiles, n, &mut a, &pool);
+            solve_tiles::<true>(&tiles, n, &mut a, &pool, None);
             solve_border_rows(&tiles, n, &mut b, &pool);
             assert!(a == b, "different border solve at {m} columns");
         }
