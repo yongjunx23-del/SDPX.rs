@@ -407,6 +407,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         'attempts: loop {
         let mut chase = TauChase::default();
         let mut switch = FixedTauSwitch::default();
+        let mut tried_restoration = false;
         let mut chase_tau = None;
         let mut best_gap = T::infinity();
         let mut last_residual = None;
@@ -537,6 +538,13 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 Flow::Proceed => {}
                 Flow::Retry => continue,
                 Flow::Stop => break,
+            }
+            if !tried_restoration && self.feasibility_lags() {
+                tried_restoration = true;
+                if self.try_feasibility_step() {
+                    state.α = T::one();
+                    state.σ = T::zero();
+                }
             }
             // Keep the previous iterate in case the next one is a dud
             // (the variables are kept by `advance_from` below).
@@ -933,6 +941,66 @@ impl<T: FloatT> Solver<T> {
                 Flow::Stop
             }
         }
+    }
+
+    // If feasibility lags well past the requested gap, the fixed-τ system
+    // can remove both residuals in one backsolve. Keep Δs + H Δz = 0 and
+    // the current factor. The outer loop still checks convergence as usual.
+    fn feasibility_lags(&self) -> bool {
+        if !self.variables.fixed_tau || self.data.P.nnz() != 0 || !self.cones.is_symmetric() {
+            return false;
+        }
+        let margin = T::one() - self.settings.max_step_fraction;
+        let r = T::max(self.info.res_primal, self.info.res_dual);
+        r * margin > self.settings.tol_feas
+            && (self.info.gap_abs < self.settings.tol_gap_abs * margin
+                || self.info.gap_rel < self.settings.tol_gap_rel * margin)
+    }
+
+    fn try_feasibility_step(&mut self) -> bool {
+        let rhs = &mut self.step_rhs;
+        rhs.x.copy_from_slice(&self.residuals.rx);
+        rhs.z.copy_from_slice(&self.residuals.rz);
+        rhs.s.fill(T::zero());
+        rhs.τ = T::zero();
+        rhs.κ = T::zero();
+
+        // The previous point is dead after the iteration's stop/retry checks.
+        // advance_from overwrites it whether or not this trial succeeds.
+        let trial = &mut self.prev_vars;
+        let ok = self.kktsystem.solve(
+            trial,
+            rhs,
+            &self.data,
+            &self.variables,
+            &mut self.cones,
+            StepDirection::Combined,
+            &self.settings,
+        );
+        if !crate::mpi::all_succeeded(ok) {
+            return false;
+        }
+        // A fractional step would leave the residuals in place. Require the
+        // same interior margin as the regular step, on both sides of the cone.
+        let cap = self.settings.max_step_fraction.recip();
+        let (az, as_) = self.cones.step_length(
+            &trial.z,
+            &trial.s,
+            &self.variables.z,
+            &self.variables.s,
+            &self.settings,
+            cap,
+        );
+        let safe = az >= cap
+            && as_ >= cap
+            && trial.x.is_finite()
+            && trial.s.is_finite()
+            && trial.z.is_finite();
+        if !crate::mpi::all_succeeded(safe) {
+            return false;
+        }
+        std::mem::swap(&mut self.step_lhs, trial);
+        true
     }
 
     /// Final step length (with Gondzio centrality correctors and matrix-free
@@ -1518,6 +1586,58 @@ impl<T: FloatT> Solver<T> {
         } else {
             self.info.status = SolverStatus::NumericalError;
             StrategyCheckpoint::Fail
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_tau_restoration_respects_both_cone_bounds() {
+    use crate::solver::{DefaultSolver, SupportedConeT::SecondOrderConeT};
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (z, o) = (F::zero(), F::one());
+    for (cost, accept) in [(o.scale_pow2(-3), true), (o + o, false)] {
+        let mut h = DefaultSolver::new(
+            &CscMatrix::zeros((1, 1)),
+            &[cost],
+            &CscMatrix::new(3, 1, vec![0, 1], vec![1], vec![-o]),
+            &[o, z, z],
+            &[SecondOrderConeT(3)],
+            DefaultSettings {
+                verbose: false,
+                presolve_enable: false,
+                equilibrate_enable: false,
+                ..DefaultSettings::default()
+            },
+        )
+        .unwrap();
+        h.variables.unit_initialization(&h.cones);
+        h.variables.fixed_tau = true;
+        assert!(h
+            .variables
+            .scale_cones(&mut h.cones, o, ScalingStrategy::PrimalDual));
+        h.residuals.update(&h.variables, &h.data);
+        h.step_rhs
+            .affine_step_rhs(&h.residuals, &h.variables, &h.cones);
+        assert!(h.kktsystem.update_affine(
+            &h.data,
+            &h.cones,
+            &h.step_rhs,
+            &h.variables,
+            &h.settings
+        ));
+        h.step_lhs.x[0] = o;
+        assert_eq!(h.try_feasibility_step(), accept);
+        if accept {
+            h.variables.add_step(&h.step_lhs, o);
+            h.residuals.update(&h.variables, &h.data);
+            assert!(h.residuals.rx.norm_inf() < F::from_f64(1e-28).unwrap());
+            assert!(h.residuals.rz.norm_inf() < F::from_f64(1e-28).unwrap());
+            assert_eq!(h.variables.τ, o);
+            assert_eq!(h.variables.κ, o);
+        } else {
+            assert_eq!(h.step_lhs.x[0], o);
         }
     }
 }
