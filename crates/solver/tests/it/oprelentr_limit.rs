@@ -118,20 +118,13 @@ fn solve_ore_n4<T: FloatT>(tol: T, agree: T) {
         let mut solver = DefaultSolver::new(&P, &q, &A, &b, &cones, settings).unwrap();
         solver.solve();
         assert_eq!(solver.solution.status, SolverStatus::Solved, "{form}");
+        assert!(solver.info.res_primal < tol && solver.info.res_dual < tol, "{form}");
         if form == "auto" {
-            if !T::IS_MPFR {
-                assert!(
-                    solver.info.linsolver.name.starts_with("condensed_"),
-                    "auto should select condensed ORE for binary64, got {}",
-                    solver.info.linsolver.name
-                );
-            } else {
-                assert!(
-                    !solver.info.linsolver.name.starts_with("condensed_"),
-                    "auto should select augmented block-diagonal ORE for wide precision, got {}",
-                    solver.info.linsolver.name
-                );
-            }
+            assert!(
+                solver.info.linsolver.name.starts_with("condensed_"),
+                "auto should eliminate the ORE block, got {}",
+                solver.info.linsolver.name
+            );
         }
         costs.push(solver.info.cost_primal);
     }

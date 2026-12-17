@@ -442,10 +442,10 @@ pub(super) fn auto_plan<T: FloatT>(
                 let d = degrees[ci] as u128;
                 let m = triangular_number(c.n) as u128;
                 // Augmented `ore_pattern` densifies N⁻¹A (3m·d) and its leaf
-                // elimination fills the touching d×d clique in L; condensed
-                // stores Z (3m·d) in `OreElimBlock`.
+                // elimination fills the touching d×d clique in L. The factored
+                // condensed path holds Z, an active XY panel and its Gram.
                 augmented_cells += 6 * m * d + d * (d + 1) / 2;
-                factor_cells += 3 * m * d;
+                factor_cells += 5 * m * d + d * d;
             }
         }
     }
