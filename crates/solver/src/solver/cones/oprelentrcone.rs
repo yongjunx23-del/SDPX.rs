@@ -1660,7 +1660,7 @@ pub struct OpRelEntropyConeData<T> {
     cg: u32,
     /// The scaling's oracle at s (g⁽²⁾ built), for the corrector's ∇²f(s).
     at_s: Option<Oracle<T>>,
-    /// Whether a matrix-free combined shift takes the third-order corrector
+    /// Whether the combined shift takes the third-order corrector
     /// (`CompositeCone::ore_corrector`).
     corrector: bool,
     /// The combined search's step fraction (`CompositeCone::kkt_step_length`)
@@ -2068,6 +2068,16 @@ where
     fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
         if self.matrix_free() {
             return self.combined_ds_shift_free(shift, step_s, σμ);
+        }
+        if !self.data.corrector {
+            // First two terms of ore_combined_ds_shift. Avoid building mixed
+            // trial oracles or applying Hs to Δz when retrying a stalled step.
+            self.hs_prod(shift, &self.data.z);
+            let c = T::one() + σμ / self.data.μ;
+            for (o, &s) in shift.iter_mut().zip(&self.data.s) {
+                *o -= c * s;
+            }
+            return;
         }
         let n = self.n;
         let mut hz = std::mem::take(&mut self.data.work);

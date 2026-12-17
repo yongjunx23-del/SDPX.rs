@@ -579,6 +579,10 @@ where
         out
     }
 
+    pub(crate) fn has_ore(&self) -> bool {
+        self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0
+    }
+
     pub(crate) fn has_free_ore(&self) -> bool {
         self.free_ore_ranges().next().is_some()
     }

@@ -587,3 +587,29 @@ fn bench_ore_cones() {
         "ORE-Limit Bits256 (n={ln}, m={lm}, ny={ny}): new={lt_new:.2} ms, s0_mat={lt_s0:.2} ms, chol={lt_chol:.2} ms, upd={lt_upd:.2} ms, 4x_hs={lt_hs4:.2} ms, comb={lt_comb:.2} ms"
     );
 }
+
+#[test]
+fn dense_ore_retry_omits_only_the_third_order_term() {
+    let n = 3;
+    let (s, z) = (point(n, 23), direction(n, 17));
+    let (mut dz, mut ds) = (direction(n, 54), direction(n, 71));
+    let mut cone = OpRelEntropyCone::<f64>::new(n);
+    let (mu, sigma) = (0.7, 0.125);
+    assert!(!cone.matrix_free());
+    assert!(cone.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+    let mut corrected = vec![0.0; s.len()];
+    cone.combined_ds_shift(&mut corrected, &mut dz, &mut ds, sigma * mu);
+    let mut expected = vec![0.0; s.len()];
+    cone.mul_Hs(&mut expected, &z, &mut []);
+    for (v, &si) in expected.iter_mut().zip(&s) {
+        *v -= (1.0 + sigma) * si;
+    }
+    let mut shift = vec![f64::NAN; s.len()];
+    cone.set_corrector(false);
+    cone.combined_ds_shift(&mut shift, &mut dz, &mut ds, sigma * mu);
+    assert_eq!(shift, expected);
+    assert_ne!(shift, corrected);
+    cone.set_corrector(true);
+    cone.combined_ds_shift(&mut shift, &mut dz, &mut ds, sigma * mu);
+    assert_eq!(shift, corrected);
+}

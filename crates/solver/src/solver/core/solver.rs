@@ -389,7 +389,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 .then(|| (self.variables.new_like(), corrections));
         let mut ore_retry = self
             .cones
-            .has_free_ore()
+            .has_ore()
             .then(|| (self.variables.new_like(), self.variables.new_like()));
 
         // Problem coefficients are fixed within this solve. Never reuse across updates.
@@ -950,7 +950,14 @@ impl<T: FloatT> Solver<T> {
             self.centrality_correctors(state, corrected, *budget);
         }
         if let Some((affine, spare)) = ore_retry {
-            if state.iter > 1 && state.α < (0.5).as_T() {
+            // The dense Hessian normally gives a useful third-order step.
+            // Only pay for a second backsolve when this direction stalls.
+            let threshold = if self.cones.has_free_ore() {
+                (0.5).as_T()
+            } else {
+                (1e-4).as_T()
+            };
+            if state.iter > 1 && state.α < threshold {
                 self.retry_without_corrector(state, affine, spare);
             }
         }
@@ -970,7 +977,7 @@ impl<T: FloatT> Solver<T> {
         flow
     }
 
-    /// A short combined step on large matrix-free operator relative entropy
+    /// A short combined step on operator relative entropy
     /// cones can come from the third-order corrector overshooting. Retry the
     /// combined direction without the third-order corrector (reusing the KKT
     /// factorization) and keep it whenever its step length is longer.
