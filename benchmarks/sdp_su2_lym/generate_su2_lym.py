@@ -20,9 +20,10 @@ import itertools
 import json
 import math
 import time
+from array import array
 from collections import defaultdict
 import numpy as np
-from scipy.sparse import csc_matrix
+from scipy.sparse import csc_matrix, eye, issparse
 
 
 def reduce_word(w):
@@ -134,8 +135,8 @@ def sd_equation(loop, pos, D, beta, canon):
     return {k: v for k, v in terms.items() if abs(v) > 1e-14}
 
 
-def generate_paths_by_endpoint(D, half_len):
-    """Enumerate all non-backtracking walks from origin of length <= half_len."""
+def generate_paths_by_endpoint(D, half_len, endpoints=None):
+    """Group non-backtracking walks by endpoint in breadth-first order."""
     steps = []
     for d in range(1, D + 1):
         steps.extend((d, -d))
@@ -143,7 +144,8 @@ def generate_paths_by_endpoint(D, half_len):
     origin = (0,) * D
     by_end[origin].append(())
     frontier = [((), origin)]
-    for _ in range(1, half_len + 1):
+    for length in range(1, half_len + 1):
+        remaining = half_len - length
         nxt = []
         for w, pos in frontier:
             last = w[-1] if w else 0
@@ -154,9 +156,19 @@ def generate_paths_by_endpoint(D, half_len):
                 npos = list(pos)
                 npos[ax] += 1 if s > 0 else -1
                 npos = tuple(npos)
+                keep = endpoints is None or npos in endpoints
+                # Every additional link changes Manhattan distance by one.
+                # Prune only when no requested endpoint can still be reached.
+                if not keep and (not remaining or all(
+                    sum(abs(x - y) for x, y in zip(npos, target)) > remaining
+                    for target in endpoints
+                )):
+                    continue
                 nw = w + (s,)
-                by_end[npos].append(nw)
-                nxt.append((nw, npos))
+                if keep:
+                    by_end[npos].append(nw)
+                if remaining:
+                    nxt.append((nw, npos))
         frontier = nxt
     return by_end
 
@@ -188,7 +200,7 @@ def apply_smap(path, smap):
     return tuple(smap[s] for s in path)
 
 
-def irrep_projectors_from_stabilizer(paths, stab):
+def irrep_projectors_from_stabilizer(paths, stab, *, sparse=False):
     """
     Build real orthogonal symmetry-adapted basis blocks Q_alpha using exact
     irreducible representations for B_3 (|G|=48), D_4 (|G|=8), Z_2 x Z_2 (|G|=4),
@@ -201,7 +213,7 @@ def irrep_projectors_from_stabilizer(paths, stab):
     idx = {p: i for i, p in enumerate(paths)}
     G = len(stab)
     if G == 1:
-        return [np.eye(m)]
+        return [eye(m, format="csr") if sparse else np.eye(m)]
 
     # Build permutation matrices as index arrays: perm_g[i] = index of g(paths[i])
     perms = []
@@ -303,7 +315,7 @@ def irrep_projectors_from_stabilizer(paths, stab):
                 irreps.append((dim, make_oh()))
     else:
         # Fallback: no symmetry reduction for unusual stabilizer order
-        return [np.eye(m)]
+        return [eye(m, format="csr") if sparse else np.eye(m)]
 
     # Verify sum d_alpha^2 == |G|
     assert sum(d * d for d, _ in irreps) == G, f"Irrep dim check failed for G={G}"
@@ -330,13 +342,14 @@ def irrep_projectors_from_stabilizer(paths, stab):
     total_dim = 0
     for dim, d11 in irreps:
         scale = dim / float(G)
-        cols = []
+        # Materialize only the orbit support of each projected column.
+        indptr, indices, data = [0], [], []
+        weights = [scale * d11(mat) for mat in mats]
         for orb in orbits:
             k_orb = len(orb)
             local_idx = {global_i: li for li, global_i in enumerate(orb)}
             P_loc = np.zeros((k_orb, k_orb), dtype=np.float64)
-            for perm, (_, mat) in zip(perms, stab):
-                w = scale * d11(mat)
+            for perm, w in zip(perms, weights):
                 if abs(w) > 1e-14:
                     for li, gi in enumerate(orb):
                         lj = local_idx[perm[gi]]
@@ -350,10 +363,13 @@ def irrep_projectors_from_stabilizer(paths, stab):
                 v[np.abs(v) < 1e-13] = 0.0
                 nrm = np.linalg.norm(v)
                 if nrm > 1e-12:
-                    cols.append(v / nrm)
-        if cols:
-            Q = np.column_stack(cols)
-            blocks.append(Q)
+                    nz = np.flatnonzero(v)
+                    indices.extend(nz)
+                    data.extend(v[nz] / nrm)
+                    indptr.append(len(data))
+        if len(indptr) > 1:
+            Q = csc_matrix((data, indices, indptr), shape=(m, len(indptr) - 1))
+            blocks.append(Q.tocsr() if sparse else Q.toarray(order="C"))
             total_dim += dim * Q.shape[1]
     assert total_dim == m, f"Symmetry block decomposition mismatch: {total_dim} != {m}"
     return blocks
@@ -431,49 +447,97 @@ def exact_facial_reduction(paths, Q_blocks, D, n_samples=25, seed=12345):
     return reduced
 
 
-def filter_independent_sparse_rows(sd_rows, var_idx, tol=1e-10):
-    """Exact sparse incremental Gaussian elimination with partial pivoting."""
-    basis = {}  # pivot_col -> dict {col: val} normalized so basis[piv][piv] == 1.0
-    pivot_order = []  # insertion order for clean forward elimination
-    keep_rows = []
-    keep_rhs = []
-    for eq in sd_rows:
-        rhs = 0.0
-        row = {}
-        for k, v in eq.items():
-            if not k:
-                rhs -= v
-            else:
-                j = var_idx[k]
-                row[j] = row.get(j, 0.0) + v
-        work = {j: v for j, v in row.items() if abs(v) > 1e-14}
-        if not work:
-            continue
-        orig_norm = max(abs(v) for v in work.values())
-        # Eliminate against all existing pivots present in `work`
-        for piv in pivot_order:
-            pv = work.get(piv)
-            if pv is None:
+def independent_rows(rows, rhs):
+    """Find the first independent rows of [A b] using exact binary64 coefficients.
+
+    Eliminate columns in order of increasing support. Each leading index i
+    certifies that row i increases the rank of the first i+1 rows. Column
+    operations preserve all prefix ranks, including inconsistent RHS rows.
+    Only the index set is used; the original rows never get rescaled.
+    """
+    columns = defaultdict(dict)
+    for i, (row, b) in enumerate(zip(rows, rhs)):
+        for j, x in row.items():
+            if x:
+                columns[j][i] = x
+        if b:
+            columns[-1][i] = b
+
+    basis = {}
+    for col in sorted(columns.values(), key=len):
+        # Every finite float has a power-of-two denominator.
+        ratios = [(i, *x.as_integer_ratio()) for i, x in col.items()]
+        scale = max(d for _, _, d in ratios)
+        work = {i: a * (scale // d) for i, a, d in ratios}
+        while work:
+            i = min(work)
+            pivot = basis.get(i)
+            if pivot is None:
+                basis[i] = work
+                break
+            if len(pivot) == 1:
+                del work[i]
                 continue
-            brow = basis[piv]
-            for bj, bv in brow.items():
-                nv = work.get(bj, 0.0) - pv * bv
-                if abs(nv) <= 1e-14 * orig_norm:
-                    work.pop(bj, None)
-                else:
-                    work[bj] = nv
-        if not work:
+            a, b = pivot[i], work[i]
+            g = math.gcd(a, b)
+            a, b = a // g, b // g
+            work = {j: v for j in work.keys() | pivot.keys()
+                    if (v := a * work.get(j, 0) - b * pivot.get(j, 0))}
+            if work:
+                g = math.gcd(*work.values())
+                if g > 1:
+                    work = {j: v // g for j, v in work.items()}
+    return sorted(basis)
+
+
+def filter_independent_sparse_rows(sd_rows, var_idx):
+    rows, rhs = [], []
+    for eq in sd_rows:
+        rows.append({var_idx[k]: float(v) for k, v in eq.items() if k and abs(v) > 1e-14})
+        rhs.append(0.0 - float(eq.get((), 0.0)))
+    keep = independent_rows(rows, rhs)
+    return [rows[i] for i in keep], [rhs[i] for i in keep]
+
+
+def invariant_pairs(paths, perms, canon):
+    """Group unordered path pairs by loop, in first-orbit and group order."""
+    m = len(paths)
+    # Store adjacent low/high indices, not a dictionary key for each pair.
+    code = "H" if m <= 1 << 16 else "I" if m <= 1 << 32 else "Q"
+    by_loop = defaultdict(lambda: array(code))
+    done = bytearray(m)
+    for a, path in enumerate(paths):
+        if done[a]:
             continue
-        # Partial pivoting: pick largest-magnitude remaining entry as new pivot
-        piv = max(work.keys(), key=lambda j: abs(work[j]))
-        pv = work[piv]
-        if abs(pv) > tol * orig_norm:
-            inv_pv = 1.0 / pv
-            basis[piv] = {j: v * inv_pv for j, v in work.items()}
-            pivot_order.append(piv)
-            keep_rows.append({j: float(v) for j, v in row.items() if abs(v) > 1e-14})
-            keep_rhs.append(float(rhs))
-    return keep_rows, keep_rhs
+        # An earlier first-index orbit covered every pair with either
+        # endpoint in that orbit. Within this row, remember stabilizers
+        # and group elements that exchange the two endpoints.
+        seen = done.copy()
+        inverse = inv_word(path)
+        for b, other in enumerate(paths):
+            if seen[b]:
+                continue
+            orbit = {}
+            for perm in perms:
+                i, j = perm[a], perm[b]
+                if i == a:
+                    seen[j] = 1
+                if j == a:
+                    seen[i] = 1
+                pair = (i, j) if i <= j else (j, i)
+                orbit[pair] = None
+            pairs = by_loop[canon.canonical(inverse + other)]
+            for i, j in orbit:
+                pairs.append(i)
+                pairs.append(j)
+        for perm in perms:
+            done[perm[a]] = 1
+    return by_loop
+
+
+def pair_indices(packed):
+    it = iter(packed)
+    return zip(it, it)
 
 
 def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", facial_check=False):
@@ -487,26 +551,15 @@ def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", 
     assert L % 2 == 0 and L >= 4
     half = L // 2
     canon = LoopCanonicalizer(D)
-    by_end = generate_paths_by_endpoint(D, half)
-
-    # Select B_D-distinct representative endpoints
-    if endpoints_mode == "primary":
-        # Primary endpoints: closed loops (0,..,0) and 1-link open paths (0,..,1)
-        # (and 2-link endpoints (0,..,2), (0,..,1,1) if half <= 6)
-        origin = (0,) * D
-        e1 = (0,) * (D - 1) + (1,)
-        endpoints = [origin, e1]
-        if half <= 6:
-            e2 = (0,) * (D - 1) + (2,)
-            e11 = (0,) * (D - 2) + (1, 1)
-            for ep in (e2, e11):
-                if ep in by_end and len(by_end[ep]) > 1:
-                    endpoints.append(ep)
-    elif endpoints_mode == "origin_link":
-        origin = (0,) * D
-        e1 = (0,) * (D - 1) + (1,)
-        endpoints = [origin, e1]
+    if endpoints_mode in ("primary", "origin_link"):
+        endpoints = [(0,) * D, (0,) * (D - 1) + (1,)]
+        if endpoints_mode == "primary" and half <= 6:
+            endpoints.append((0,) * (D - 1) + (2,))
+            if D >= 2:
+                endpoints.append((0,) * (D - 2) + (1, 1))
+        by_end = generate_paths_by_endpoint(D, half, set(endpoints))
     else:
+        by_end = generate_paths_by_endpoint(D, half)
         endpoints = sorted(
             [p for p in by_end if all(p[i] <= p[i + 1] for i in range(D - 1)) and p[0] >= 0 and len(by_end[p]) > 1],
             key=lambda p: (sum(p), p),
@@ -525,42 +578,13 @@ def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", 
         if len(paths) < 2:
             continue
         stab = hypercubic_stabilizer(ep)
-        Q_sym = irrep_projectors_from_stabilizer(paths, stab)
+        Q_sym = irrep_projectors_from_stabilizer(paths, stab, sparse=not facial_check)
         Q_red = exact_facial_reduction(paths, Q_sym, D) if facial_check else Q_sym
         for Q in Q_red:
             block_info.append((ep, Q.shape[1]))
-        inv_paths = [inv_word(p) for p in paths]
-        m = len(paths)
         idx_map = {p: i for i, p in enumerate(paths)}
         perms = [[idx_map[apply_smap(p, smap)] for p in paths] for smap, _ in stab]
-        # Exploit G_x-invariance: M_{g(a), g(b)} == M_{a, b}, so we only call
-        # canon.canonical() for one orbit representative a0 per G_x-orbit!
-        # That cuts canonicalization calls by up to |G_x| (8x for D4, 48x for B3).
-        visited_a = [False] * m
-        orbit_reps = []
-        for a in range(m):
-            if visited_a[a]:
-                continue
-            orbit_reps.append(a)
-            for perm in perms:
-                visited_a[perm[a]] = True
-
-        pair_loop = {}  # (lo, hi) -> canonical loop
-        for a0 in orbit_reps:
-            pa0_inv = inv_paths[a0]
-            for b in range(m):
-                lo0, hi0 = (a0, b) if a0 <= b else (b, a0)
-                if (lo0, hi0) in pair_loop:
-                    continue
-                c = canon.canonical(pa0_inv + paths[b])
-                for perm in perms:
-                    ga, gb = perm[a0], perm[b]
-                    lo, hi = (ga, gb) if ga <= gb else (gb, ga)
-                    pair_loop[(lo, hi)] = c
-
-        pairs_by_loop = defaultdict(list)
-        for pair, c in pair_loop.items():
-            pairs_by_loop[c].append(pair)
+        pairs_by_loop = invariant_pairs(paths, perms, canon)
         for c in pairs_by_loop:
             if c:
                 loop_set.add(c)
@@ -599,9 +623,9 @@ def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", 
     #   ZeroCone:  E x + s_0 = rhs, s_0 = 0  =>  A_0 = E, b_0 = rhs
     #   PSD block: M(x) = M_0 + sum_j x_j M_j >= 0
     #              Write as A_k x + s_k = b_k, s_k >= 0  =>  A_k = -svec(M_j), b_k = svec(M_0)
-    rows_A = []
-    cols_A = []
-    vals_A = []
+    # The loop map is fixed. Drop cached words before allocating triplets.
+    canon.cache.clear()
+    rows_A, cols_A, vals_A = array("q"), array("q"), array("d")
     b_list = []
     cones = []
 
@@ -629,14 +653,19 @@ def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", 
 
             # Precompute sparse nonzero lists per row of Q (each orbit row has O(1) nonzeros!)
             row_nz = []
-            for a in range(m):
-                nz = np.nonzero(np.abs(Q[a]) > 1e-13)[0]
-                row_nz.append([(int(c_i), float(Q[a, c_i])) for c_i in nz])
+            if issparse(Q):
+                for lo, hi in zip(Q.indptr, Q.indptr[1:]):
+                    row_nz.append([(int(j), float(v)) for j, v in
+                                   zip(Q.indices[lo:hi], Q.data[lo:hi]) if abs(v) > 1e-13])
+            else:
+                for a in range(m):
+                    nz = np.nonzero(np.abs(Q[a]) > 1e-13)[0]
+                    row_nz.append([(int(c_i), float(Q[a, c_i])) for c_i in nz])
 
             # Constant part b_k = svec(Q^T M_0 Q)
             M0 = np.zeros((d, d), dtype=np.float64)
             if () in pairs_by_loop:
-                for a, b in pairs_by_loop[()]:
+                for a, b in pair_indices(pairs_by_loop[()]):
                     ra, rb = row_nz[a], row_nz[b]
                     if not ra or not rb:
                         continue
@@ -661,7 +690,7 @@ def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", 
                     continue
                 col_j = var_idx[c]
                 acc = defaultdict(float)
-                for a, b in plist:
+                for a, b in pair_indices(plist):
                     ra, rb = row_nz[a], row_nz[b]
                     if not ra or not rb:
                         continue
@@ -689,6 +718,7 @@ def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", 
 
     m_total = row_offset
     A_csc = csc_matrix((vals_A, (rows_A, cols_A)), shape=(m_total, n), dtype=np.float64)
+    del rows_A, cols_A, vals_A, endpoint_data
     A_csc.sum_duplicates()
     A_csc.sort_indices()
 
