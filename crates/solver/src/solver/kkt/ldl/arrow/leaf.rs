@@ -656,6 +656,7 @@ fn subtract_batched<T: FloatT, P: Sync>(
 
 pub(super) fn subtract_contributions<T: FloatT>(
     leaves: &mut [Leaf<T>],
+    all_scalar: bool,
     s: &mut [T],
     t: usize,
     pool: Option<&rayon::ThreadPool>,
@@ -746,12 +747,7 @@ pub(super) fn subtract_contributions<T: FloatT>(
     // Scalar leaves over a densely coupled border (the singleton subtrees of
     // an elimination-tree arrow): one exact Gram `Yᵀdiag(d⁻¹)Y`, each entry
     // rounded once, replaces a rounded term per leaf and entry.
-    if T::IS_MPFR
-        && leaves.len() > 1
-        && leaves
-            .iter()
-            .all(|l| l.ids.len() == 1 && l.product.is_empty())
-    {
+    if all_scalar && leaves.len() > 1 && leaves.iter().all(|l| l.product.is_empty()) {
         let coupled: usize = leaves.iter().map(|l| l.coupled.len()).sum();
         if 2 * coupled >= leaves.len() * t {
             return subtract_scalar_leaves(leaves, s, t, pool);
@@ -945,9 +941,8 @@ pub(super) fn queued_contribution_columns<T: FloatT>(
 }
 
 /// Generic leaves shared over MPI ranks. Each rank factors and solves one
-/// contiguous, cost-balanced range of leaves; border partial sums are added
-/// in rank order, so one rank reproduces the serial arithmetic exactly and a
-/// fixed rank count is deterministic.
+/// contiguous, cost-balanced range of leaves. Apply the contributions to
+/// the running border in leaf order, independent of rank count.
 pub(super) struct LeafRanks {
     pub(super) world: crate::mpi::World,
     /// `(first leaf, count)` per rank.
@@ -966,15 +961,24 @@ impl LeafRanks {
         self.world.rank() == 0
     }
 
-    /// `out = Σ_ranks local` (equal lengths), added in rank order via
-    /// deterministic reduce-scatter + allgather (`O(2·N)` bandwidth).
-    pub(super) fn sum<T: FloatT>(
-        &self,
-        local: &[T],
-        out: &mut [T],
-        pool: Option<&rayon::ThreadPool>,
+    /// Apply each contiguous leaf range to the preceding rank's accumulator.
+    /// Leaf factors and precomputed Gram products stay parallel.
+    pub(super) fn ordered<T: FloatT>(
+        ranks: Option<&Self>,
+        values: &mut [T],
+        apply_local: impl FnOnce(&mut [T]),
     ) {
-        self.world.allreduce_sum_ordered(local, out, pool);
+        let Some(ranks) = ranks.filter(|_| !values.is_empty()) else {
+            return apply_local(values);
+        };
+        let w = ranks.world;
+        for r in 0..w.rank() {
+            w.broadcast(r, values);
+        }
+        apply_local(values);
+        for r in w.rank()..w.size() {
+            w.broadcast(r, values);
+        }
     }
 
     /// Gather every rank's leaf values (`cols` per leaf entry, in leaf order).

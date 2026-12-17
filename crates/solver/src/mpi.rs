@@ -72,6 +72,7 @@ struct Fns {
     comm_dup: unsafe extern "C" fn(MpiComm, *mut MpiComm) -> c_int,
     comm_split_type: unsafe extern "C" fn(MpiComm, c_int, c_int, MpiInfo, *mut MpiComm) -> c_int,
     comm_free: unsafe extern "C" fn(*mut MpiComm) -> c_int,
+    bcast: unsafe extern "C" fn(*mut c_void, c_int, MpiDatatype, c_int, MpiComm) -> c_int,
     allgatherv: unsafe extern "C" fn(
         *const c_void,
         c_int,
@@ -258,6 +259,7 @@ fn load() -> Option<Fns> {
                 comm_dup: sym!(lib, "MPI_Comm_dup"),
                 comm_split_type: sym!(lib, "MPI_Comm_split_type"),
                 comm_free: sym!(lib, "MPI_Comm_free"),
+                bcast: sym!(lib, "MPI_Bcast"),
                 allgatherv: sym!(lib, "MPI_Allgatherv"),
                 alltoallv: sym!(lib, "MPI_Alltoallv"),
                 allreduce: sym!(lib, "MPI_Allreduce"),
@@ -758,6 +760,40 @@ impl World {
         // implementation returns from it, do not let this rank continue into
         // a mismatched collective.
         std::process::abort();
+    }
+
+    /// Distribute a running sum without rounding a separate partial on each
+    /// rank. Use the portable gather for non-native arithmetic layouts.
+    pub(crate) fn broadcast<T: Scalar>(&self, root: usize, values: &mut [T]) {
+        assert!(root < self.size());
+        let Some((datatype, units)) = self.direct_type::<T>() else {
+            let mut ranges = vec![(0, 0); self.size()];
+            ranges[root].1 = values.len();
+            return self.gather_subslice(values, 0..ranges[self.rank()].1, &ranges);
+        };
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let _guard = CollectiveGuard::enter(self);
+        let timer = crate::receipt::start();
+        for part in values.chunks_mut(c_int::MAX as usize / units) {
+            // SAFETY: same native types and integer bounds as gather_direct.
+            // MPI completes before this slice can be accessed again.
+            let rc = unsafe {
+                (self.fns.bcast)(
+                    part.as_mut_ptr().cast(),
+                    (part.len() * units) as c_int,
+                    datatype,
+                    root as c_int,
+                    self.comm,
+                )
+            };
+            if rc != MPI_SUCCESS {
+                self.abort("MPI_Bcast failed");
+            }
+        }
+        if crate::receipt::profile_requested() {
+            eprintln!("MPI_BYTES bcast {}", std::mem::size_of_val(values));
+        }
+        crate::receipt::finish("mpi.bcast", timer);
     }
 
     /// Concatenate variable-width blocks once, directly in their receive slots.
@@ -1484,6 +1520,15 @@ mod tests {
         in_place[off..off + len].copy_from_slice(segment);
         world.gather_subslice(&mut in_place, off..off + len, &layout);
         assert_eq!(in_place, reference);
+        for w in [world, portable] {
+            let mut values = all_mpfr.clone();
+            if w.rank() == 0 {
+                values.fill(Default::default());
+            }
+            w.broadcast(1, &mut values);
+            assert_eq!(values, all_mpfr);
+            w.broadcast::<Bits768>(0, &mut []);
+        }
         world.gather_slice::<f64>(&[], &[(0, 0), (0, 0)], &mut []);
         world.gather_slice::<Bits768>(&[], &[(0, 0), (0, 0)], &mut []);
         finalize_owned();

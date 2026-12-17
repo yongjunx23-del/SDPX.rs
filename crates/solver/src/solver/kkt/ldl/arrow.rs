@@ -204,9 +204,8 @@ pub struct ArrowLDLSolver<T: FloatT> {
     border_signs: Vec<i8>,
     cone_panels: Option<local_cones::ConePanels<T>>,
     ranks: Option<LeafRanks>,
-    /// Reusable upper-triangle buffers for MPI border reduction (zero per-iter alloc).
-    border_send: Vec<T>,
-    border_recv: Vec<T>,
+    /// Running upper triangle for MPI border assembly.
+    border: Vec<T>,
     /// One plan per index map so large `update_values` calls route leaf
     /// entries in parallel without rebuilding the column map every iteration.
     value_plans: Vec<ValuePlan>,
@@ -641,8 +640,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             classes,
             cone_panels,
             ranks: None,
-            border_send: Vec::new(),
-            border_recv: Vec::new(),
+            border: Vec::new(),
             value_plans: Vec::new(),
         };
         if local_cones {
@@ -729,11 +727,11 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         })
     }
 
-    /// Generic MPFR arrows whose owned leaves are all scalar: each coupling
+    /// Generic MPFR arrows whose leaves are all scalar: each coupling
     /// sum is one exact dot over the leaves (one rounding per border entry
     /// instead of one per leaf).
-    fn scalar_leaves(&self, owned: std::ops::Range<usize>) -> bool {
-        T::IS_MPFR && !self.local_cones && self.leaves[owned].iter().all(|l| l.ids.len() == 1)
+    fn scalar_leaves(&self) -> bool {
+        T::IS_MPFR && !self.local_cones && self.leaves.iter().all(|l| l.ids.len() == 1)
     }
 
     fn reg(&self) -> Option<(T, T)> {
@@ -1045,72 +1043,47 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         if self.local_cones {
             self.assemble_local_schur();
         } else {
-            let timer = crate::receipt::start();
-            subtract_contributions(
-                &mut self.leaves[owned],
-                &mut self.tf.l,
-                t,
-                self.pool.as_deref(),
-            );
-            if self.ranks.is_none() {
-                match &self.pool {
-                    Some(pool) => pool.install(|| mirror_upper(&mut self.tf.l, t, true)),
-                    None => mirror_upper(&mut self.tf.l, t, false),
-                }
-            }
-            crate::receipt::finish("arrow.contribution", timer);
-        }
-        if let Some(ranks) = &self.ranks {
-            let timer = crate::receipt::start();
+            let scalar = self.scalar_leaves();
+            let leaves = &mut self.leaves[owned];
+            let pool = self.pool.as_deref();
             let s = &mut self.tf.l;
-            let tri_len = t * (t + 1) / 2;
-            self.border_send.resize(tri_len, T::zero());
-            self.border_recv.resize(tri_len, T::zero());
-            if let Some(pool) = self.pool.as_deref().filter(|_| t >= 128) {
-                let send_ptr = Base(self.border_send.as_mut_ptr());
-                let send_ref = &send_ptr;
-                let s_ro: &[T] = s;
-                pool.install(|| {
-                    s_ro.par_chunks(t).enumerate().for_each(|(j, s_col)| {
-                        let off = j * (j + 1) / 2;
-                        // SAFETY: disjoint `[off, off + j + 1)` slices per column `j`.
-                        let dst =
-                            unsafe { std::slice::from_raw_parts_mut(send_ref.0.add(off), j + 1) };
-                        dst.copy_from_slice(&s_col[..=j]);
-                    });
-                });
-            } else {
-                for (j, s_col) in s.chunks(t).enumerate() {
-                    let off = j * (j + 1) / 2;
-                    self.border_send[off..off + j + 1].copy_from_slice(&s_col[..=j]);
-                }
-            }
-            ranks.sum(
-                &self.border_send,
-                &mut self.border_recv,
-                self.pool.as_deref(),
-            );
-            let recv: &[T] = &self.border_recv;
-            if let Some(pool) = self.pool.as_deref().filter(|_| t >= 128) {
-                pool.install(|| {
-                    s.par_chunks_mut(t).enumerate().for_each(|(j, s_col)| {
-                        let off = j * (j + 1) / 2;
-                        s_col[..=j].copy_from_slice(&recv[off..off + j + 1]);
-                    });
-                    mirror_upper(s, t, true);
-                });
-            } else {
-                let mut p = 0;
-                for j in 0..t {
-                    for i in 0..=j {
-                        let v = recv[p];
-                        s[i + j * t] = v;
-                        s[j + i * t] = v;
-                        p += 1;
+            let mut apply = |s: &mut [T]| {
+                let timer = crate::receipt::start();
+                subtract_contributions(leaves, scalar, s, t, pool);
+                crate::receipt::finish("arrow.contribution", timer);
+            };
+            if let Some(ranks) = &self.ranks {
+                // The leaf products have already been formed in parallel.
+                // Pass just the triangle, without a separate receive copy.
+                let timer = crate::receipt::start();
+                self.border.resize(triangular_number(t), T::zero());
+                let unpack = |s: &mut [T], packed: &[T]| {
+                    for (j, col) in s.chunks_mut(t).enumerate() {
+                        let start = triangular_number(j);
+                        col[..=j].copy_from_slice(&packed[start..start + j + 1]);
                     }
+                };
+                LeafRanks::ordered(Some(ranks), &mut self.border, |packed| {
+                    if !ranks.is_root() {
+                        unpack(s, packed);
+                    }
+                    apply(s);
+                    for (j, col) in s.chunks(t).enumerate() {
+                        let start = triangular_number(j);
+                        packed[start..start + j + 1].copy_from_slice(&col[..=j]);
+                    }
+                });
+                if ranks.world.rank() + 1 < ranks.world.size() {
+                    unpack(s, &self.border);
                 }
+                crate::receipt::finish("arrow.border_sum", timer);
+            } else {
+                apply(s);
             }
-            crate::receipt::finish("arrow.border_sum", timer);
+            match pool {
+                Some(pool) => pool.install(|| mirror_upper(s, t, true)),
+                None => mirror_upper(s, t, false),
+            }
         }
         self.factor_border()
     }
@@ -1208,11 +1181,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // Local constraint coupling uses one exact MPFR accumulation per output,
         // avoiding thousands of rounded two-term dots. Each output retains
         // the same leaf order at every thread count.
-        let scalar = self.scalar_leaves(owned.clone());
+        let scalar = self.scalar_leaves();
         let leaves = &self.leaves;
         let partial = self.ranks.as_ref().is_some_and(|r| !r.is_root());
         let couple = |(j, v): (usize, &mut T)| {
-            *v = if partial { T::zero() } else { b[self.trunk[j]] };
+            if !partial {
+                *v = b[self.trunk[j]];
+            }
             if self.local_cones {
                 *v -= T::dot_fma(class_terms(&self.classes, leaves, j, |leaf, i| &leaf.v[i]));
             } else if scalar {
@@ -1229,16 +1204,10 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 }
             }
         };
-        match &self.pool {
-            Some(pool) if t > 1 => {
-                pool.install(|| self.tx.par_iter_mut().enumerate().for_each(couple))
-            }
-            _ => self.tx.iter_mut().enumerate().for_each(couple),
-        }
-        if let Some(ranks) = &self.ranks {
-            let local = self.tx.clone();
-            ranks.sum(&local, &mut self.tx, self.pool.as_deref());
-        }
+        LeafRanks::ordered(self.ranks.as_ref(), &mut self.tx, |tx| match &self.pool {
+            Some(pool) if t > 1 => pool.install(|| tx.par_iter_mut().enumerate().for_each(couple)),
+            _ => tx.iter_mut().enumerate().for_each(couple),
+        });
         crate::receipt::finish("arrow.couple", timer);
         let timer = crate::receipt::start();
         self.tf.solve_pooled(&mut self.tx, self.pool.as_deref());
@@ -1546,18 +1515,16 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         crate::receipt::finish("many.first", prof);
         let prof = crate::receipt::start();
         // Use the same coupling accumulation as the single-RHS solve.
-        let scalar = self.scalar_leaves(owned.clone());
+        let scalar = self.scalar_leaves();
         let tx = &mut self.batch_tx;
         let (leaves, trunk) = (&self.leaves, &self.trunk);
         let rhs: &[T] = b;
         let partial = self.ranks.as_ref().is_some_and(|r| !r.is_root());
         let couple = |(j, row): (usize, &mut [T])| {
-            for (c, v) in row.iter_mut().enumerate() {
-                *v = if partial {
-                    T::zero()
-                } else {
-                    rhs[c * n + trunk[j]]
-                };
+            if !partial {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v = rhs[c * n + trunk[j]];
+                }
             }
             if self.local_cones {
                 for (c, v) in row.iter_mut().enumerate() {
@@ -1585,16 +1552,12 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                 }
             }
         };
-        match &self.pool {
+        LeafRanks::ordered(self.ranks.as_ref(), tx, |tx| match &self.pool {
             Some(pool) if t > 1 => {
                 pool.install(|| tx.par_chunks_mut(cols).enumerate().for_each(couple))
             }
             _ => tx.chunks_mut(cols).enumerate().for_each(couple),
-        }
-        if let Some(ranks) = &self.ranks {
-            let local = tx.clone();
-            ranks.sum(&local, tx, self.pool.as_deref());
-        }
+        });
         crate::receipt::finish("many.couple", prof);
         let prof = crate::receipt::start();
         // Fewer trunk columns than workers: each column also splits its
@@ -1687,10 +1650,12 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
     }
 
     fn set_world(&mut self, world: crate::MpiContext) {
-        // Local structures keep their replicated assembly.
+        // Local structures and all-scalar MPFR arrows use a single exact
+        // Gram or dot over every leaf. Keep these operations indivisible.
+        let scalar = self.scalar_leaves() && !self.trunk.is_empty();
         self.ranks = world
             .world()
-            .filter(|w| w.size() > 1 && !self.local_cones)
+            .filter(|w| w.size() > 1 && !self.local_cones && !scalar)
             .map(|world| {
                 let t = self.trunk.len();
                 // Leaf work: contribution g·t²/2, Y = L⁻¹B g²·t/2, factor
