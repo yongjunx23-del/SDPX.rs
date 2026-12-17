@@ -1,4 +1,4 @@
-//! Condensed elimination of binary64 operator relative entropy cones (`Scaling::OreElim`).
+//! Condensed elimination of operator relative entropy cones (`Scaling::OreElim`).
 //!
 //! Because `Hs = N·D·Nᵀ` with `D = μ⁻¹ diag(Ẑ ⊗_s Ẑ, S₀⁻¹)`, `Ẑ = L_Z L_Zᵀ`,
 //! and `S₀ = L₀ L₀ᵀ`, the inverse Hessian factors as
@@ -12,15 +12,15 @@ use super::*;
 
 /// Eliminate matrix-free ORE cones (`matrix_free`: binary64 `n >= 64` or
 /// wide-precision `S₀ > 1 GiB`, any rank configuration) and single-process
-/// binary64 ORE cones (`n >= 4`, via factored `L₀ᵀ` + SYRK).
+/// factored ORE cones (`n >= 4`, via `L₀ᵀ` + SYRK at the working precision).
 pub(super) fn eliminated_ore<T: FloatT>(n: usize) -> bool {
     crate::solver::cones::matrix_free::<T>(n)
-        || (!T::IS_MPFR && n >= 4 && crate::mpi::World::get().is_none())
+        || (n >= 4 && crate::mpi::World::get().is_none())
 }
 
 /// Apply `X[row_off..row_off+m2, :] = L₀ᵀ · X[row_off..row_off+m2, :]` in column chunks
-/// for binary64 `L₀` (`m2 × m2` lower triangular) and `X` (`ldx × ncols`).
-fn apply_dtrmm_chunks<T: FloatT>(
+/// for `L₀` (`m2 × m2` lower triangular) and `X` (`ldx × ncols`).
+fn apply_lt<T: FloatT>(
     s0l: &[T],
     m2: usize,
     buf: &mut [T],
@@ -29,6 +29,21 @@ fn apply_dtrmm_chunks<T: FloatT>(
     ncols: usize,
     pool: Option<&rayon::ThreadPool>,
 ) {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        // Ascending rows overwrite only entries that later dots never read.
+        // Each dot rounds once, independently of the column partition.
+        let column = |x: &mut [T]| {
+            let v = &mut x[row_off..row_off + m2];
+            for i in 0..m2 {
+                v[i] = T::dot_slices(&s0l[i * m2 + i..(i + 1) * m2], &v[i..]);
+            }
+        };
+        match pool.filter(|p| p.current_num_threads() > 1 && ncols > 1) {
+            Some(p) => p.install(|| buf.par_chunks_exact_mut(ldx).for_each(column)),
+            None => buf.chunks_exact_mut(ldx).for_each(column),
+        }
+        return;
+    }
     let tile = pool
         .map(|p| ncols.div_ceil(p.current_num_threads() * 2).clamp(8, 32))
         .unwrap_or(32);
@@ -37,7 +52,7 @@ fn apply_dtrmm_chunks<T: FloatT>(
         if cb == 0 {
             return;
         }
-        // SAFETY: caller verified `TypeId::of::<T>() == TypeId::of::<f64>()`.
+        // SAFETY: checked above that `TypeId::of::<T>() == TypeId::of::<f64>()`.
         unsafe {
             let s0l_f = std::slice::from_raw_parts(s0l.as_ptr() as *const f64, m2 * m2);
             let chunk_f =
@@ -183,10 +198,6 @@ impl<T: FloatT> OreElimBlock<T> {
         if self.cone.matrix_free() {
             return self.add_schur_free(values, schur, pool);
         }
-        assert!(
-            std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>(),
-            "OreElimBlock factored path is only enabled for binary64"
-        );
         let d = self.columns.len();
         let n = self.cone.n;
         let m = triangular_number(n);
@@ -254,14 +265,14 @@ impl<T: FloatT> OreElimBlock<T> {
         // Stage 2: U = L₀ᵀ · B_xy on columns touching (X, Y) only.
         let d_xy = self.xy_cols.len();
         if d_xy == d {
-            apply_dtrmm_chunks(s0l, m2, &mut self.z_mat, m3, m, d, pool);
+            apply_lt(s0l, m2, &mut self.z_mat, m3, m, d, pool);
         } else if d_xy > 0 {
             self.b_xy.resize(m2 * d_xy, T::zero());
             for (k, &c) in self.xy_cols.iter().enumerate() {
                 self.b_xy[k * m2..(k + 1) * m2]
                     .copy_from_slice(&self.z_mat[c * m3 + m..(c + 1) * m3]);
             }
-            apply_dtrmm_chunks(s0l, m2, &mut self.b_xy[..m2 * d_xy], m2, 0, d_xy, pool);
+            apply_lt(s0l, m2, &mut self.b_xy[..m2 * d_xy], m2, 0, d_xy, pool);
         }
 
         // Stage 3: G = μ · Zᵀ Z (upper triangle) and scatter.

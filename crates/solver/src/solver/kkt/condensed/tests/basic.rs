@@ -1028,19 +1028,8 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
         ..CoreSettings::<T>::default()
     };
     let mut kkt = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
-    if !T::IS_MPFR {
-        assert!(
-            matches!(kkt.blocks[0].scaling, Scaling::OreElim(_)),
-            "expected Scaling::OreElim for binary64 n={n_mat}"
-        );
-        assert!(kkt.retained_rows.is_empty());
-    } else {
-        assert!(
-            matches!(kkt.blocks[0].scaling, Scaling::Ore(_)),
-            "expected retained Scaling::Ore for wide-precision n={n_mat}"
-        );
-        assert_eq!(kkt.retained_rows.len(), dim);
-    }
+    assert!(matches!(kkt.blocks[0].scaling, Scaling::OreElim(_)));
+    assert!(kkt.retained_rows.is_empty());
     assert!(kkt.update(&cones, &settings));
     let known: Vec<T> = (0..n_vars + dim + 2)
         .map(|i| ((((i * 13 + 5) % 17) as f64 - 8.0) * 0.125).as_T())
