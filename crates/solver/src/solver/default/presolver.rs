@@ -21,6 +21,7 @@ pub(crate) struct PresolverRowReductionIndex {
 
 #[derive(Debug)]
 struct FreeEquality<T> {
+    row: usize,
     column: usize,
     pivot: T,
     rhs: T,
@@ -44,6 +45,8 @@ pub(crate) struct Presolver<T> {
     // when any were removed, and `objective_offset` is their `Σ q_j x_j`.
     pub(crate) fixed: Vec<FixedColumn<T>>,
     free: Vec<FreeEquality<T>>,
+    // Start of the projected suffix of free and the original input to audit.
+    pub(crate) projection: Option<(usize, Box<UnscaledInput<T>>)>,
     pub(crate) keep_columns: Option<Vec<bool>>,
     pub(crate) objective_offset: T,
 
@@ -126,6 +129,7 @@ where
 
         let mut out = Self {
             free: Vec::new(),
+            projection: None,
             _init_cones: init_cones,
             reduce_map,
             soc_tails,
@@ -238,6 +242,7 @@ where
                 }
             }
             self.free.push(FreeEquality {
+                row: i,
                 column,
                 pivot,
                 rhs: b[i],
@@ -250,6 +255,95 @@ where
                 })
                 .keep_logical[i] = false;
             self.mreduced -= 1;
+        }
+        // Do not turn a previously updatable problem into a presolved
+        // one. This pass only continues an existing free-column reduction.
+        // Retaining the original input for an independent audit must also
+        // be cheap compared with a dense primal triangle.
+        if self.free.is_empty()
+            || !self.fixed.is_empty()
+            || (A.nnz() as u128 + A.n as u128 + A.m as u128) * 16 > (A.n as u128).pow(2)
+            || !self._init_cones.iter().all(|c| {
+                matches!(
+                    c,
+                    SupportedConeT::ZeroConeT(_) | SupportedConeT::PSDTriangleConeT(_)
+                )
+            })
+        {
+            return;
+        }
+        let keep = &mut self.reduce_map.as_mut().unwrap().keep_logical;
+        let columns = self.keep_columns.as_mut().unwrap();
+
+        // A pivot belongs to just one live equality. Its column can be
+        // substituted without fill in any other equality or a second pass.
+        let live = |i: usize| eq[i] != usize::MAX && keep[i];
+        owner.fill(0);
+        for i in (0..A.m).filter(|&i| live(i)) {
+            for &(j, _) in &rows[eq[i]] {
+                owner[j] += 1;
+            }
+        }
+        let mut choices = Vec::new();
+        for i in (0..A.m).filter(|&i| live(i) && b[i] == T::zero()) {
+            let row = &rows[eq[i]];
+            let min_pivot = largest[eq[i]] * T::from_f64(0.25).unwrap();
+            if let Some(&(j, k)) = row
+                .iter()
+                .filter(|&&(j, k)| {
+                    owner[j] == 1
+                        && q[j] == T::zero()
+                        && degree[j] > 1
+                        && A.nzval[k].abs() >= min_pivot
+                        && A.nzval[k].recip().is_finite()
+                })
+                .min_by_key(|&&(j, _)| degree[j])
+            {
+                let fill = (degree[j] - 1).saturating_mul(row.len() - 1);
+                choices.push((fill, i, j, k));
+            }
+        }
+        // Scaled terms are at most four times the original column.
+        let bound = T::from_usize(choices.len() * 4 + 1).unwrap();
+        if choices.is_empty() || !(A.nzval.norm_inf() * bound).is_finite() {
+            return;
+        }
+        // Charge the full outer product before any duplicates cancel.
+        choices.sort_unstable();
+        let first = self.free.len();
+        let mut budget = A.nnz() / 4;
+        for (fill, i, column, k) in choices {
+            if fill > budget {
+                break;
+            }
+            let pivot = A.nzval[k];
+            let rest = rows[eq[i]]
+                .iter()
+                .filter(|&&(j, _)| j != column)
+                .map(|&(j, k)| (j, A.nzval[k]))
+                .collect();
+            budget -= fill;
+            self.free.push(FreeEquality {
+                row: i,
+                column,
+                pivot,
+                rhs: T::zero(),
+                rest,
+            });
+            columns[column] = false;
+            keep[i] = false;
+            self.mreduced -= 1;
+        }
+        if self.free.len() > first {
+            self.projection = Some((
+                first,
+                Box::new(UnscaledInput {
+                    A: A.clone(),
+                    b: b.to_vec(),
+                    q: q.to_vec(),
+                    P: CscMatrix::zeros((A.n, A.n)),
+                }),
+            ));
         }
     }
 
@@ -325,7 +419,11 @@ where
             )
         };
         if let Some(keep) = &self.keep_columns {
-            A = select_columns(&A, keep);
+            let pivots = self
+                .projection
+                .as_ref()
+                .map_or(&[][..], |(i, _)| &self.free[*i..]);
+            A = select_projected(&A, keep, pivots);
         }
         (A, b)
     }
@@ -454,6 +552,16 @@ where
                     self.infbound.as_T()
                 };
                 solution.z[idx] = T::zero();
+            }
+        }
+        if let Some((first, input)) = &self.projection {
+            // Stationarity for a cost-free pivot fixes its equality
+            // multiplier. All other discarded equality multipliers are zero.
+            let A = &input.A;
+            for f in &self.free[*first..] {
+                let range = A.colptr[f.column]..A.colptr[f.column + 1];
+                let sum = T::dot_fma(range.map(|k| (&A.nzval[k], &solution.z[A.rowval[k]])));
+                solution.z[f.row] = -sum / f.pivot;
             }
         }
         for f in &self.fixed {
@@ -645,11 +753,49 @@ fn gather_rows<T: FloatT>(A: &CscMatrix<T>, map: &PresolverRowReductionIndex) ->
 }
 
 pub(super) fn select_columns<T: FloatT>(A: &CscMatrix<T>, keep: &[bool]) -> CscMatrix<T> {
+    select_projected(A, keep, &[])
+}
+
+// For every retained column j, subtract the sparse pivot columns times
+// a_ij / a_ip. Rows have already been reduced, so only PSD entries remain.
+fn select_projected<T: FloatT>(
+    A: &CscMatrix<T>,
+    keep: &[bool],
+    pivots: &[FreeEquality<T>],
+) -> CscMatrix<T> {
+    let mut terms = Vec::new();
+    if !pivots.is_empty() {
+        terms.resize_with(A.n, Vec::new);
+        for f in pivots {
+            for &(j, coefficient) in &f.rest {
+                terms[j].push((f.column, -coefficient / f.pivot));
+            }
+        }
+    }
+    let mut column = Vec::new();
     let mut colptr = vec![0];
     let (mut rowval, mut nzval) = (Vec::new(), Vec::new());
     for (j, _) in keep.iter().enumerate().filter(|(_, &k)| k) {
-        rowval.extend_from_slice(&A.rowval[A.colptr[j]..A.colptr[j + 1]]);
-        nzval.extend_from_slice(&A.nzval[A.colptr[j]..A.colptr[j + 1]]);
+        let span = A.colptr[j]..A.colptr[j + 1];
+        if terms.is_empty() || terms[j].is_empty() {
+            rowval.extend_from_slice(&A.rowval[span.clone()]);
+            nzval.extend_from_slice(&A.nzval[span]);
+        } else {
+            column.clear();
+            column.extend(span.map(|k| (A.rowval[k], A.nzval[k])));
+            for &(p, weight) in &terms[j] {
+                let range = A.colptr[p]..A.colptr[p + 1];
+                column.extend(range.map(|k| (A.rowval[k], weight * A.nzval[k])));
+            }
+            column.sort_by_key(|&(i, _)| i);
+            for run in column.chunk_by(|a, b| a.0 == b.0) {
+                let value = run.iter().fold(T::zero(), |s, &(_, v)| s + v);
+                if value != T::zero() {
+                    rowval.push(run[0].0);
+                    nzval.push(value);
+                }
+            }
+        }
         colptr.push(rowval.len());
     }
     CscMatrix::new(A.m, colptr.len() - 1, colptr, rowval, nzval)
@@ -1467,6 +1613,81 @@ mod reduction_tests {
         assert_eq!(ray.x, [one, -one]);
         assert_eq!(ray.s, [zero, one]);
         assert_eq!(ray.z, [zero, zero]);
+    }
+
+    #[test]
+    fn sparse_equality_projection_lifts_both_sides() {
+        fn check<T: FloatT>() {
+            // Peel x0 + x1 = 3, then substitute x1 = x3 - 2x2 in the
+            // PSD block. Its (0,0) coefficient for x2 must cancel.
+            let n = 128;
+            let (zero, one) = (T::zero(), T::one());
+            let mut colptr = vec![0, 1, 5, 8, 11];
+            colptr.extend(12..n + 8);
+            let mut rows = vec![0, 0, 1, 2, 3, 1, 2, 4, 1, 3, 4];
+            rows.resize(n + 7, 4);
+            let mut values = vec![
+                one,
+                one,
+                one,
+                one,
+                t(3.),
+                t(2.),
+                t(2.),
+                one,
+                -one,
+                -one,
+                one,
+            ];
+            values.resize(n + 7, one);
+            let a = CscMatrix::new(5, n, colptr, rows, values);
+            let p = CscMatrix::zeros((n, n));
+            let mut q = vec![t::<T>(-2.); n];
+            q[..3].copy_from_slice(&[zero, zero, t(-5.)]);
+            let mut b = [t(3.), zero, t(4.), t(2.), t(5.)];
+            let cones = [ZeroConeT(2), PSDTriangleConeT(2)];
+            let pre = Presolver::new(&p, &q, &a, &b, &cones, None);
+            let (first, raw) = pre.projection.as_ref().unwrap();
+            assert_eq!((*first, pre.free.len()), (1, 2));
+            let (mat, rhs, _, _) = pre.presolve(&p, &q, &a, &b, &cones);
+            assert_eq!((mat.m, mat.n), (3, n - 2));
+            assert_eq!(rhs, b[2..]);
+            assert_eq!(mat.colptr[..3], [0, 2, 5]);
+            assert_eq!(mat.rowval[..5], [1, 2, 0, 1, 2]);
+            assert_eq!(mat.nzval[..5], [t(-6.), one, one, t(2.), one]);
+
+            let mut reduced = DefaultVariables::new(n - 2, 3);
+            reduced.x[..2].copy_from_slice(&[one, t(4.)]);
+            reduced.z.copy_from_slice(&[one, t(-0.5), t(2.)]);
+            let mut point = DefaultSolution::new(n, 5);
+            point.status = SolverStatus::Solved;
+            pre.reverse_presolve(&mut point, &reduced);
+            assert_eq!(point.x[..4], [one, t(2.), one, t(4.)]);
+            assert_eq!(point.z, [zero, t(0.5), one, t(-0.5), t(2.)]);
+            let mut info = DefaultInfo::new();
+            assert!(raw.measure_point(&point.x, &point.s, &point.z, &mut info));
+            assert_eq!((info.res_primal, info.res_dual), (zero, zero));
+            assert_eq!((info.cost_primal, info.cost_dual), (t(-13.), t(-13.)));
+            point.z[1] = zero;
+            raw.measure_point(&point.x, &point.s, &point.z, &mut info);
+            assert!(info.res_dual > zero);
+            point.status = SolverStatus::DualInfeasible;
+            pre.reverse_presolve(&mut point, &reduced);
+            assert_eq!(point.x[0], t(-2.));
+
+            // Neither a nonzero RHS nor a costed pivot is eligible.
+            b[1] = one;
+            assert!(Presolver::new(&p, &q, &a, &b, &cones, None)
+                .projection
+                .is_none());
+            b[1] = zero;
+            q[1] = one;
+            assert!(Presolver::new(&p, &q, &a, &b, &cones, None)
+                .projection
+                .is_none());
+        }
+        check::<f64>();
+        check::<sdpx_arithmetic::Bits256>();
     }
 
     #[test]

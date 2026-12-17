@@ -27,7 +27,7 @@ pub struct DefaultProblemData<T> {
     /// The vector b in the constraints
     pub b: Vec<T>,
     /// Retain the pre-boost problem only when a Q3 transformation was used.
-    pub(crate) boost_input: Option<Box<BoostInput<T>>>,
+    pub(crate) boost_input: Option<Box<UnscaledInput<T>>>,
     /// Vector of cones in the problem
     pub cones: Vec<SupportedConeT<T>>,
     /// Number of variables
@@ -54,19 +54,28 @@ pub struct DefaultProblemData<T> {
     )>,
 }
 
-pub(crate) struct BoostInput<T> {
+#[derive(Debug)]
+pub(crate) struct UnscaledInput<T> {
     pub(super) A: CscMatrix<T>,
     pub(super) P: CscMatrix<T>,
     pub(super) q: Vec<T>,
     pub(super) b: Vec<T>,
 }
 
-impl<T: FloatT> BoostInput<T> {
-    /// Check the actual unscaled point. A large boost can round away a
-    /// light-cone component even if the *scaled* residual is exactly zero.
-    /// Coordinates here are after presolve, before both L and Ruiz.
+impl<T: FloatT> UnscaledInput<T> {
+    /// Use the unscaled iterate before undoing presolve for a Q3 boost.
     pub(crate) fn measure(&self, v: &DefaultVariables<T>, info: &mut DefaultInfo<T>) -> bool {
-        let (x, s, z) = (&v.x, &v.s, &v.z);
+        self.measure_point(&v.x, &v.s, &v.z, info)
+    }
+
+    /// Verify the point in the coordinates of the retained problem data.
+    pub(crate) fn measure_point(
+        &self,
+        x: &[T],
+        s: &[T],
+        z: &[T],
+        info: &mut DefaultInfo<T>,
+    ) -> bool {
         let (zero, one) = (T::zero(), T::one());
         // Keep the same data units used to terminate boosted solves.
         // In particular, recovered z can be many orders larger than q.
@@ -76,7 +85,8 @@ impl<T: FloatT> BoostInput<T> {
             return false;
         }
         crate::algebra::scratch::with_scratch(|r: &mut Vec<T>| {
-            r.clone_from(s);
+            r.clear();
+            r.extend_from_slice(s);
             self.A.gemv(r, x, one, one);
             r.axpby(-one, &self.b, one);
             info.res_primal = r.norm() / T::max(one, sp);
@@ -104,6 +114,15 @@ impl<T> DefaultProblemData<T>
 where
     T: FloatT,
 {
+    /// Boosted rows are checked before lifting. Projected equalities are
+    /// checked after lifting, in the full original matrix.
+    pub(crate) fn audit_input(&self) -> Option<&UnscaledInput<T>> {
+        self.boost_input.as_deref().or_else(|| {
+            let (_, input) = self.presolver.as_ref()?.projection.as_ref()?;
+            Some(input.as_ref())
+        })
+    }
+
     /// Checkpoint identity of the internal (presolved, equilibrated) problem.
     pub(crate) fn checkpoint_identity(&self) -> crate::solver::core::checkpoint::Identity {
         use crate::solver::core::checkpoint::{Fnv, Identity};
@@ -895,7 +914,7 @@ where
         // L b = b on every selected block and b = 0 on shifted orthant
         // rows. Move the old CSC directly into the final certificate.
         let boosted = CscMatrix::new(m, n, offsets, rows, values);
-        self.boost_input = Some(Box::new(BoostInput {
+        self.boost_input = Some(Box::new(UnscaledInput {
             A: std::mem::replace(&mut self.A, boosted),
             P: self.P.clone(),
             q: self.q.clone(),

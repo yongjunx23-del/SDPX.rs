@@ -779,12 +779,12 @@ impl<T: FloatT> Solver<T> {
             self.info.status = SolverStatus::DualFeasible;
             return Flow::Stop;
         }
-        // On boosted Q3 problems the final check also bounds s'z. At a
+        // Boosts and equality projection also bound s'z. At a
         // nonzero affine residual this can slightly exceed the objective
         // gap. Use the existing homogeneous dot to continue the IPM while
         // there is budget, without repeatedly unscaling the whole point.
         if self.info.status == SolverStatus::Solved
-            && self.data.boost_input.is_some()
+            && self.data.audit_input().is_some()
             && state.iter < self.settings.max_iter
             && self.info.solve_time <= self.settings.time_limit
         {
@@ -1202,12 +1202,16 @@ impl<T: FloatT> Solver<T> {
         }
         self.solution
             .post_process(&self.data, &mut self.variables, &self.info);
-        if self.info.status == SolverStatus::Solved
-            && !self.data.equilibration.soc3_boosts.is_empty()
-            && !self.certify_boosted_solution(timers)
-        {
-            self.info.status = SolverStatus::NumericalError;
-            self.solution.status = SolverStatus::NumericalError;
+        if self.info.status == SolverStatus::Solved {
+            let ok = if !self.data.equilibration.soc3_boosts.is_empty() {
+                self.certify_boosted_solution(timers)
+            } else {
+                self.data.audit_input().is_none() || self.check_unscaled_witness()
+            };
+            if !ok {
+                self.info.status = SolverStatus::NumericalError;
+                self.solution.status = SolverStatus::NumericalError;
+            }
         }
         if self.info.status == SolverStatus::Solved {
             if let Some(pre) = &self.data.presolver {
@@ -1267,7 +1271,7 @@ impl<T: FloatT> Solver<T> {
             return false;
         }
         if crate::mpi::all_succeeded(collapsed.is_empty()) {
-            return self.check_boost_witness();
+            return self.check_unscaled_witness();
         }
         for axial in [false, true] {
             self.variables.copy_from(&self.step_lhs);
@@ -1293,7 +1297,7 @@ impl<T: FloatT> Solver<T> {
                 }
             }
             self.solution.lift_unscaled(&self.data, &self.variables);
-            let ok = self.check_boost_witness();
+            let ok = self.check_unscaled_witness();
             if crate::receipt::profile_requested() {
                 eprintln!(
                     "Q3_RECOVERY blocks={} axial={axial} certified={ok}",
@@ -1311,7 +1315,7 @@ impl<T: FloatT> Solver<T> {
         false
     }
 
-    fn check_boost_witness(&mut self) -> bool {
+    fn check_unscaled_witness(&mut self) -> bool {
         let settings = &self.settings;
         let passes = |info: &DefaultInfo<T>| {
             info.is_solved(
@@ -1321,8 +1325,15 @@ impl<T: FloatT> Solver<T> {
             )
         };
         let scaled_ok = passes(&self.info);
-        let raw = self.data.boost_input.as_ref().unwrap();
-        let measured = raw.measure(&self.variables, &mut self.info);
+        let Some(raw) = self.data.audit_input() else {
+            return false;
+        };
+        let measured = if self.data.boost_input.is_some() {
+            raw.measure(&self.variables, &mut self.info)
+        } else {
+            let point = &self.solution;
+            raw.measure_point(&point.x, &point.s, &point.z, &mut self.info)
+        };
         self.solution.obj_val = self.info.cost_primal;
         self.solution.obj_val_dual = self.info.cost_dual;
         self.solution.r_prim = self.info.res_primal;
