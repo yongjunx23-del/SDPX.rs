@@ -121,64 +121,63 @@ impl<T: FloatT> CompositeCone<T> {
         z: &[T],
         μ: T,
         scaling_strategy: ScalingStrategy,
+        tail: Option<&crate::algebra::TailJobs<'_>>,
     ) -> bool {
         let blocks = self.mpi_blocks(world);
         let owned = {
             let (b0, len) = blocks[world.rank()];
             b0..b0 + len
         };
-        let rng = &self.rng_cones;
-        let cones = &mut self.cones;
-        let elapsed: Vec<std::sync::atomic::AtomicU64> = (0..cones.len())
-            .map(|_| std::sync::atomic::AtomicU64::new(0))
-            .collect();
-        let update_one =
-            |i: usize, cone: &mut SupportedCone<T>, inner: bool, paired: bool| -> bool {
-                if owned.contains(&i) || Self::scaling_state_len(cone) == 0 {
-                    let _inner = (inner || paired).then(|| {
-                        sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired)
-                    });
-                    let start = std::time::Instant::now();
-                    let ok = cone.update_scaling(
-                        &s[rng[i].clone()],
-                        &z[rng[i].clone()],
-                        μ,
-                        scaling_strategy,
-                    );
+        // Share the same longest-first queue and SVD helpers as local
+        // execution. A fresh cost sample is needed only on refresh steps.
+        let step = self.mpi_cost_step;
+        let refresh_costs = step < 3 || step % 8 == 0;
+        let elapsed: Vec<std::sync::atomic::AtomicU64> = if refresh_costs {
+            (0..self.cones.len()).map(|_| Default::default()).collect()
+        } else {
+            Vec::new()
+        };
+        let lens: Vec<usize> = self.cones.iter().map(Self::scaling_state_len).collect();
+        let skip = |i: usize, _: &std::ops::Range<usize>| lens[i] > 0 && !owned.contains(&i);
+        let queued = self
+            .threading
+            .as_ref()
+            .filter(|t| t.cone_workers > 1)
+            .and_then(|t| {
+                t.update_scaling(
+                    &mut self.cones,
+                    s,
+                    z,
+                    μ,
+                    scaling_strategy,
+                    tail,
+                    skip,
+                    &elapsed,
+                )
+            });
+        let ok = queued.unwrap_or_else(|| {
+            let mut ok = true;
+            for (i, (c, r)) in self.cones.iter_mut().zip(&self.rng_cones).enumerate() {
+                if skip(i, r) {
+                    continue;
+                }
+                let start = refresh_costs.then(std::time::Instant::now);
+                ok &= c.update_scaling(&s[r.clone()], &z[r.clone()], μ, scaling_strategy);
+                if let Some(start) = start {
                     elapsed[i].store(
                         start.elapsed().as_nanos() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                    ok
-                } else {
-                    true
                 }
-            };
-        let (inner, paired) = self
-            .threading
-            .as_ref()
-            .map_or((false, false), |t| (t.inner_parallel, t.paired));
-        let ok = match &self.threading {
-            Some(threading) => threading.pool.install(|| {
-                cones
-                    .par_iter_mut()
-                    .enumerate()
-                    .map(|(i, cone)| update_one(i, cone, inner, paired))
-                    .reduce(|| true, |a, b| a & b)
-            }),
-            None => cones
-                .iter_mut()
-                .enumerate()
-                .map(|(i, cone)| update_one(i, cone, false, false))
-                .fold(true, |a, b| a & b),
-        };
+            }
+            ok
+        });
         // Scaling success must agree on every rank before any collective:
         // a rank that returned early while another gathers would deadlock.
         let failed = world.allreduce_max_f64(if ok { 0.0 } else { 1.0 }) > 0.0;
         if failed {
             return false;
         }
-        let lens: Vec<usize> = self.cones.iter().map(Self::scaling_state_len).collect();
         let offsets = Self::field_offsets(&lens);
         let all = &mut self.mpi_state;
         let timer = crate::receipt::start();
@@ -207,9 +206,7 @@ impl<T: FloatT> CompositeCone<T> {
         // Share measured costs periodically (steps 0, 1, 2, then every 8th
         // iteration) to avoid a per-iteration timing allgatherv once balanced.
         // Never gate this collective on process-local SDPX_PROFILE env state.
-        let step = self.mpi_cost_step;
         self.mpi_cost_step = step.wrapping_add(1);
-        let refresh_costs = step < 3 || step % 8 == 0;
         if refresh_costs {
             let local: Vec<f64> = owned
                 .clone()

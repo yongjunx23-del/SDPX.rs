@@ -86,7 +86,8 @@ impl ConeThreading {
         mu: T,
         strategy: ScalingStrategy,
         tail: Option<&crate::algebra::TailJobs<'_>>,
-        skip: impl Fn(&Range<usize>) -> bool,
+        skip: impl Fn(usize, &Range<usize>) -> bool,
+        measured: &[std::sync::atomic::AtomicU64],
     ) -> Option<bool> {
         let workers = self.pool.current_num_threads();
         if cones.len() < 2
@@ -110,10 +111,11 @@ impl ConeThreading {
         let mut jobs: Vec<_> = cones
             .iter_mut()
             .zip(&self.cone_ways)
-            .filter_map(|(cone, &ways)| {
+            .enumerate()
+            .filter_map(|(i, (cone, &ways))| {
                 let rows = row..row + cone.numel();
                 row = rows.end;
-                (!skip(&rows)).then_some((cone_cost(cone), cone, rows, ways))
+                (!skip(i, &rows)).then_some((cone_cost(cone), cone, rows, ways, measured.get(i)))
             })
             .collect();
         jobs.sort_unstable_by_key(|job| job.0);
@@ -184,7 +186,7 @@ impl ConeThreading {
                             }
                         }
                         if batch.len() == 1 {
-                            let (_, cone, rows, ways) = batch.pop().unwrap();
+                            let (_, cone, rows, ways, clock) = batch.pop().unwrap();
                             let _offer = has_board
                                 .then(sdpx_arithmetic::inner_parallel::board::Offer::enter);
                             let _inner = (self.inner_parallel || self.paired).then(|| {
@@ -193,23 +195,32 @@ impl ConeThreading {
                                     self.paired,
                                 )
                             });
-                            let began = has_board.then(std::time::Instant::now);
+                            let began =
+                                (has_board || clock.is_some()).then(std::time::Instant::now);
                             ok &= crate::algebra::with_split_hint(ways, || {
                                 cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy)
                             });
                             if let Some(began) = began {
-                                slowest.fetch_max(
-                                    began.elapsed().as_nanos() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                let ns = began.elapsed().as_nanos() as u64;
+                                if let Some(clock) = clock {
+                                    clock.store(ns, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                slowest.fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
                             }
                             if has_board {
                                 done.fetch_add(1, std::sync::atomic::Ordering::Release);
                             }
                         } else {
                             let count = batch.len();
-                            for (_, cone, rows, _) in batch.drain(..).rev() {
+                            for (_, cone, rows, _, clock) in batch.drain(..).rev() {
+                                let began = clock.map(|_| std::time::Instant::now());
                                 ok &= cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy);
+                                if let (Some(clock), Some(began)) = (clock, began) {
+                                    clock.store(
+                                        began.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
                             }
                             if has_board {
                                 done.fetch_add(count, std::sync::atomic::Ordering::Release);

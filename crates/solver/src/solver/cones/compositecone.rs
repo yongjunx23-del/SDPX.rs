@@ -941,8 +941,8 @@ where
     }
 
     /// `update_scaling` whose idle cone-queue workers also run `tail`; every
-    /// tail job has run when it returns. Without the cone queue (MPI shards,
-    /// binary64, no PSD cone or one worker) the tail runs first.
+    /// tail job has run when it returns. Without the cone queue the
+    /// remaining jobs run on the shared pool.
     pub(crate) fn update_scaling_with_tail(
         &mut self,
         s: &[T],
@@ -991,19 +991,28 @@ where
             !rows.is_empty() && skip_starts.binary_search(&rows.start).is_ok()
         };
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1);
-        let queued = threading.filter(|_| world.is_none()).and_then(|t| {
-            t.update_scaling(&mut self.cones, s, z, μ, strategy, tail.as_ref(), skip)
-        });
+        let queued = if let Some(world) = world {
+            Some(self.update_scaling_sharded(world, s, z, μ, strategy, tail.as_ref()))
+        } else {
+            threading.and_then(|t| {
+                t.update_scaling(
+                    &mut self.cones,
+                    s,
+                    z,
+                    μ,
+                    strategy,
+                    tail.as_ref(),
+                    |_, rows| skip(rows),
+                    &[],
+                )
+            })
+        };
         if let Some(tail) = tail {
             match self.thread_pool() {
                 Some(pool) => pool.install(|| tail.finish(pool.current_num_threads())),
                 None => tail.finish(1),
             }
         }
-        if let Some(world) = world {
-            return self.update_scaling_sharded(world, s, z, μ, strategy);
-        }
-
         let ok = if let Some(ok) = queued {
             ok
         } else if let Some(ok) = self.dispatch_parallel((), |cone, rows, ()| {
