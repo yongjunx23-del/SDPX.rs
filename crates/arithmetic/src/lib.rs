@@ -454,6 +454,9 @@ const ROUND: mpfr::rnd_t = mpfr::rnd_t::RNDN;
 // The inline representation is deliberately limited to 64-bit GMP builds.
 const _: () = assert!(gmp::NUMB_BITS == 64 && std::mem::size_of::<gmp::limb_t>() == 8);
 
+// The solver's homogeneous MPI exchange uses this padding-free layout.
+// External files and C ABI payloads always use the canonical wire codec.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MpFloat<const N: usize> {
     pub(crate) limbs: [u64; N],

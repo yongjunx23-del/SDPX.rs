@@ -8,9 +8,8 @@
 //! requested through `SDPX_MPI`.
 //!
 //! The shard discipline is rank-ordered block partitioning: every block is
-//! evaluated on exactly one rank with identical arithmetic, partial outputs
-//! are exchanged with `MPI_Allgatherv`, and scalar reductions use `MPI_MAX`
-//! (order-free), so results are bitwise identical for any rank count.
+//! owned outputs are exchanged with `MPI_Allgatherv`. Reduction of rounded
+//! partial sums is deterministic for a fixed partition only.
 
 #![allow(non_snake_case)]
 
@@ -108,6 +107,7 @@ struct Fns {
     max: MpiOp,
     info_null: MpiInfo,
     shared_type: c_int,
+    in_place: *const c_void,
 }
 
 // OpenMPI handles are pointers to exported objects. Do not guess integer
@@ -267,6 +267,8 @@ fn load() -> Option<Fns> {
                 max: handles[3],
                 info_null: handles[4],
                 shared_type,
+                // The two handle ABIs identified above use different MPI_IN_PLACE sentinels.
+                in_place: if shared_type == 0 { 1usize } else { usize::MAX } as *const c_void,
             });
         }
     }
@@ -294,6 +296,20 @@ fn advertised_size() -> usize {
     1
 }
 
+// Only use native storage for the concrete, padding-free types built into
+// this executable. Scalar is open to third-party implementations, so neither
+// IS_MPFR nor a size comparison suffices. Other types retain the wire codec.
+macro_rules! native_mp_types {
+    ([] (53, $float:ident, $f:ty), $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
+        fn native_mp<T: Scalar>() -> bool {
+            use std::any::TypeId;
+            $(const _: () = assert!(std::mem::size_of::<$scalar>() == $bits / 8 + 8);)*
+            false $(|| TypeId::of::<T>() == TypeId::of::<$scalar>())*
+        }
+    };
+}
+sdpx_arithmetic::with_frontend_precisions!(native_mp_types);
+
 /// A live MPI world. The function table and duplicated communicator are
 /// process-global and constant after initialization; collectives are invoked
 /// sequentially from the control thread.
@@ -304,6 +320,7 @@ pub(crate) struct World {
     rank: i32,
     size: i32,
     local_size: i32,
+    native_limbs: bool,
     owns_init: bool,
     init_thread: Option<ThreadId>,
     collective_thread: ThreadId,
@@ -637,7 +654,8 @@ impl World {
                 "MPI_Comm_dup returned an error",
             );
         }
-        let world = Self {
+        let mut world = Self {
+            native_limbs: false,
             fns: Box::leak(Box::new(fns)),
             comm,
             rank,
@@ -659,6 +677,8 @@ impl World {
                 std::process::abort();
             }
         }
+        // A mixed-endian communicator must retain the portable codec.
+        world.native_limbs = world.all_true(cfg!(target_endian = "little"));
         Some(world)
     }
 
@@ -740,25 +760,15 @@ impl World {
         std::process::abort();
     }
 
-    /// Elementwise gather using a direct `MPI_DOUBLE` fast path for `f64` and
-    /// the Scalar wire codec with compact byte packing for MPFR types. Only
-    /// `segment` is sent and only covered `ranges` are written into `out`,
-    /// leaving untouched gaps intact.
+    /// Gather `segment` in rank order, leaving gaps in `out` untouched.
     pub(crate) fn gather_slice<T: Scalar>(
         &self,
         segment: &[T],
         ranges: &[(usize, usize)],
         out: &mut [T],
     ) {
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-            // SAFETY: checked `T == f64`.
-            let seg = unsafe {
-                std::slice::from_raw_parts(segment.as_ptr().cast::<f64>(), segment.len())
-            };
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f64>(), out.len())
-            };
-            self.gather_f64(seg, ranges, dst);
+        if let Some(ty) = self.direct_type::<T>() {
+            self.gather_direct(Some(segment), ranges, out, ty);
             return;
         }
         let rank = self.rank as usize;
@@ -790,23 +800,13 @@ impl World {
         local: std::ops::Range<usize>,
         ranges: &[(usize, usize)],
     ) {
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-            thread_local! {
-                static F64_SEND: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+        if let Some(ty) = self.direct_type::<T>() {
+            let (dst, n) = ranges[self.rank()];
+            assert_eq!(local.len(), n);
+            if n != 0 && dst != local.start {
+                buf.copy_within(local, dst);
             }
-            // SAFETY: checked `T == f64`.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<f64>(), buf.len())
-            };
-            F64_SEND.with(|cell| {
-                let mut send = cell.borrow_mut();
-                send.clear();
-                send.extend_from_slice(&dst[local.clone()]);
-                self.gather_f64(&send, ranges, dst);
-                if send.capacity() * std::mem::size_of::<f64>() > (64 << 20) {
-                    *send = Vec::new();
-                }
-            });
+            self.gather_direct(None, ranges, buf, ty);
             return;
         }
         let len = local.len();
@@ -825,57 +825,81 @@ impl World {
         );
     }
 
-    fn gather_f64(&self, segment: &[f64], ranges: &[(usize, usize)], out: &mut [f64]) {
-        debug_assert_eq!(
-            std::thread::current().id(),
-            self.collective_thread,
-            "MPI collective called from a non-control thread"
-        );
-        let _guard = CollectiveGuard::enter(self);
-        let size = self.size as usize;
-        let rank = self.rank as usize;
-        debug_assert_eq!(ranges.len(), size);
-        debug_assert_eq!(segment.len(), ranges[rank].1);
-        if out.is_empty() {
-            return;
-        }
-        let send_count = c_int::try_from(segment.len())
-            .unwrap_or_else(|_| self.abort("local MPI element count exceeds INT_MAX"));
-        let mut lens = Vec::with_capacity(size);
-        let mut displs = Vec::with_capacity(size);
-        for &(offset, length) in ranges {
-            debug_assert!(offset + length <= out.len());
-            lens.push(
-                c_int::try_from(length)
-                    .unwrap_or_else(|_| self.abort("MPI gather length exceeds INT_MAX")),
-            );
-            displs.push(
-                c_int::try_from(offset)
-                    .unwrap_or_else(|_| self.abort("MPI gather offset exceeds INT_MAX")),
-            );
-        }
-        let empty_send = 0.0f64;
-        let send_buffer = if segment.is_empty() {
-            &empty_send as *const f64
+    /// True when MPI can receive directly into the result without a wire
+    /// buffer. Only homogeneous jobs on the same ABI send native MP limbs.
+    fn direct_type<T: Scalar>(&self) -> Option<(MpiDatatype, usize)> {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+            Some((self.fns.double, 1))
+        } else if self.native_limbs && native_mp::<T>() {
+            Some((self.fns.byte, std::mem::size_of::<T>()))
         } else {
-            segment.as_ptr()
-        };
-        let timer = crate::receipt::start();
-        let rc = unsafe {
-            (self.fns.allgatherv)(
-                send_buffer.cast(),
-                send_count,
-                self.fns.double,
-                out.as_mut_ptr().cast(),
-                lens.as_ptr(),
-                displs.as_ptr(),
-                self.fns.double,
-                self.comm,
-            )
-        };
-        crate::receipt::finish("mpi.gather", timer);
-        if rc != MPI_SUCCESS {
-            self.abort("MPI_Allgatherv failed");
+            None
+        }
+    }
+
+    fn gather_direct<T: Scalar>(
+        &self,
+        segment: Option<&[T]>,
+        ranges: &[(usize, usize)],
+        out: &mut [T],
+        (datatype, units): (MpiDatatype, usize),
+    ) {
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let _guard = CollectiveGuard::enter(self);
+        assert_eq!(ranges.len(), self.size());
+        let rank = self.rank();
+        let (mine, count) = ranges[rank];
+        if let Some(segment) = segment {
+            assert_eq!(segment.len(), count);
+        }
+        for &(offset, length) in ranges {
+            assert!(offset <= out.len() && length <= out.len() - offset);
+        }
+        let mut lens = vec![0; self.size()];
+        let mut displs = vec![0; self.size()];
+        // Keep every collective within the MPI-3 count/displacement limit.
+        let capacity = c_int::MAX as usize / units;
+        for (k, dst) in out.chunks_mut(capacity).enumerate() {
+            let start = k * capacity;
+            for (r, &(off, len)) in ranges.iter().enumerate() {
+                let lo = off.saturating_sub(start).min(dst.len());
+                let hi = (off + len).saturating_sub(start).min(dst.len());
+                lens[r] = ((hi - lo) * units) as c_int;
+                displs[r] = (lo * units) as c_int;
+            }
+            let empty = 0.0f64;
+            let send = match segment {
+                None => self.fns.in_place,
+                Some(_) if lens[rank] == 0 => (&empty as *const f64).cast(),
+                Some(src) => src[start.saturating_sub(mine)..].as_ptr().cast(),
+            };
+            if crate::receipt::profile_requested() {
+                let bytes = lens.iter().map(|&v| v as usize).sum::<usize>()
+                    * (std::mem::size_of::<T>() / units);
+                eprintln!("MPI_BYTES gather {bytes}");
+            }
+            let timer = crate::receipt::start();
+            // SAFETY: Only f64 and repr(C) MpFloat<N> (N initialized u64
+            // limbs, then two i32, no padding) enter here. The send slice is
+            // disjoint or the local result is already in its exact receive
+            // slot. Each disjoint intersection is inside dst. Allgatherv
+            // blocks until the original typed values have been delivered.
+            let rc = unsafe {
+                (self.fns.allgatherv)(
+                    send,
+                    lens[rank],
+                    datatype,
+                    dst.as_mut_ptr().cast(),
+                    lens.as_ptr(),
+                    displs.as_ptr(),
+                    datatype,
+                    self.comm,
+                )
+            };
+            crate::receipt::finish("mpi.gather", timer);
+            if rc != MPI_SUCCESS {
+                self.abort("MPI_Allgatherv failed");
+            }
         }
     }
 
@@ -1413,6 +1437,29 @@ mod tests {
         let mut all_mpfr = vec![Bits768::zero(); 3];
         world.gather_slice(&local_mpfr, &mpfr_layout, &mut all_mpfr);
         assert_eq!(all_mpfr, expected_mpfr);
+        // Exercise native receives, gaps, an empty sender, and the same
+        // operation in place. Also force the portable codec for comparison.
+        use sdpx_arithmetic::Bits1024 as F;
+        let pair = [
+            "1.25".parse::<F>().unwrap(),
+            "3.4567890123456789e-231".parse().unwrap(),
+        ];
+        let layout = [(1, 0), (2, 2)];
+        let (off, len) = layout[world.rank()];
+        let mut received = [F::zero(); 5];
+        let segment = &pair[..len];
+        world.gather_slice(segment, &layout, &mut received);
+        let mut portable = world;
+        portable.native_limbs = false;
+        let mut reference = [F::zero(); 5];
+        portable.gather_slice(segment, &layout, &mut reference);
+        assert_eq!(received, reference);
+        assert_eq!(&received[2..4], &pair);
+        assert_eq!(received[4], F::zero());
+        let mut in_place = [F::zero(); 5];
+        in_place[off..off + len].copy_from_slice(segment);
+        world.gather_subslice(&mut in_place, off..off + len, &layout);
+        assert_eq!(in_place, reference);
         world.gather_slice::<f64>(&[], &[(0, 0), (0, 0)], &mut []);
         world.gather_slice::<Bits768>(&[], &[(0, 0), (0, 0)], &mut []);
         finalize_owned();
