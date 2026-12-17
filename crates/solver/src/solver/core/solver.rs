@@ -1295,12 +1295,14 @@ impl<T: FloatT> Solver<T> {
                 && self.start_tau.is_none()
                 && self.settings.initial_tau == T::one()
                 && !self.has_restart()
-                && self.variables.slack_dual_scale() > (CHASE_START_SCALE).as_T()
             {
-                // Only the primal starts at this scale; the dual keeps
-                // its shifted KKT start (below).
-                dual_start = true;
-                self.start_tau = Some(TauChase::restart_tau(T::one()));
+                self.start_tau = if self.variables.slack_dual_scale() > (CHASE_START_SCALE).as_T() {
+                    Some(TauChase::restart_tau(T::one()))
+                } else {
+                    self.data.disc_start_tau(self.settings.tol_gap_rel)
+                };
+                // Keep the shifted KKT dual in its original scale.
+                dual_start = self.start_tau.is_some();
             }
             // fix up (z,s) so that they are in the cone
             let timer = crate::receipt::start();

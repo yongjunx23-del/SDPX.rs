@@ -137,6 +137,8 @@ define_default_settings! {
     ///1e10 trigger; ising11, Λ19-rs and gravity256 unchanged). Binary64
     ///keeps it off. Before the data-scaled τ₀ rule, Λ19 showed the signature
     ///at iteration 71 and lost 45 iterations to the restart (2026-10-08).
+    ///For strongly boosted affine discs, also scale the primal KKT start
+    ///by a bounded power of two derived from the requested relative gap.
     pub auto_start_scale: bool = !is_primitive::<T>(),
 
     ///enter a fixed-τ end phase once the embedding has settled on τ > 0

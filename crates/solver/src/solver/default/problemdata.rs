@@ -497,6 +497,31 @@ where
         unit_start_tau(self.equilibration.d.iter().copied().fold(T::one(), T::max))
     }
 
+    /// For a product of affine discs the KKT start can look well-scaled
+    /// *after* a Lorentz boost even when a light-cone coordinate was below
+    /// working epsilon. Give the primal side headroom before the first step.
+    /// Round down to a power of two and reserve at least 3/4 of the bits.
+    pub(crate) fn disc_start_tau(&self, gap: T) -> Option<T> {
+        if !T::IS_MPFR || self.P.nnz() != 0 || !(gap > T::zero() && gap < T::one()) {
+            return None;
+        }
+        let bits = T::precision_bits() as i64;
+        if !self
+            .equilibration
+            .soc3_boosts
+            .iter()
+            .any(|b| 2 * i64::from(b.shift) >= bits)
+            || !self
+                .cones
+                .iter()
+                .all(|k| matches!(k, SupportedConeT::SecondOrderConeT(3)))
+        {
+            return None;
+        }
+        let (_, e) = gap.frexp_f64()?;
+        Some(T::one().scale_pow2((e - 1).max(-bits / 4)))
+    }
+
     pub(crate) fn equilibrate(&mut self, cones: &CompositeCone<T>, settings: &DefaultSettings<T>) {
         let data = self;
 
@@ -1194,6 +1219,41 @@ mod start_tau_tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn disc_start_requires_a_wide_boost_and_clamps_the_power() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+        let (one, zero) = (F::one(), F::zero());
+        let p = CscMatrix::zeros((1, 1));
+        let a = CscMatrix::new(
+            3,
+            1,
+            vec![0, 2],
+            vec![1, 2],
+            vec![one.scale_pow2(-401), one.scale_pow2(-201)],
+        );
+        let cones = [SupportedConeT::SecondOrderConeT(3)];
+        let mut data = DefaultProblemData::new(
+            &p,
+            &[one],
+            &a,
+            &[one, one, zero],
+            &cones,
+            &DefaultSettings::default(),
+        );
+        let gap: F = "1e-12".parse().unwrap();
+        assert!(data.disc_start_tau(gap).is_none());
+        data.apply_soc3_lorentz_boosts(&CompositeCone::new(&cones), None);
+        assert_eq!(data.disc_start_tau(gap), Some(one.scale_pow2(-40)));
+        assert_eq!(
+            data.disc_start_tau(one.scale_pow2(-200)),
+            Some(one.scale_pow2(-64))
+        );
+        assert!(data.disc_start_tau(zero).is_none());
+        data.cones.push(SupportedConeT::NonnegativeConeT(1));
+        assert!(data.disc_start_tau(gap).is_none());
     }
 
     fn tau_for(scale: f64) -> f64 {
