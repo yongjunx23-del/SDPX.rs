@@ -302,11 +302,22 @@ fn cholesky_rec<T: FloatT>(n: usize, a: &mut [T], ld: usize) -> bool {
         return cholesky_dots(n, a, ld);
     }
     let (n1, n2) = (n / 2, n - n / 2);
+    factor_panel(n1, n2, n1, a, ld) && factor_trailing(n1, n2, a, ld)
+}
+
+// Factor the leading n1 rows and solve the n2 rows starting at offset.
+// An independent panel in between is structurally zero.
+fn factor_panel<T: FloatT>(n1: usize, n2: usize, offset: usize, a: &mut [T], ld: usize) -> bool {
     if !cholesky_rec(n1, a, ld) {
         return false;
     }
     let l11: Vec<T> = (0..n1 * n1).map(|e| a[e % n1 + e / n1 * ld]).collect();
-    solve_lower_t(n2, n1, &l11, n1, &mut a[n1..], ld);
+    solve_lower_t(n2, n1, &l11, n1, &mut a[offset..], ld);
+    true
+}
+
+fn factor_trailing<T: FloatT>(n1: usize, n2: usize, a: &mut [T], ld: usize) -> bool {
+    let n = n1 + n2;
     let (left, right) = a.split_at_mut(n1 * ld);
     let l21 = &left[n1..];
     // packed (j, i), j ≤ i, is the Schur term (i, j)
@@ -771,6 +782,58 @@ fn mirror_lower<T: FloatT>(n: usize, a: &mut [T]) {
             a[j * n + i] = a[i * n + j];
         }
     }
+}
+
+/// An S₀ entry couples two unordered pairs only if they share an index.
+/// Split the spectrum in half. Eliminate pairs internal to either half
+/// independently, then update the common cross-pair block once.
+pub(super) fn spectral_order<T: FloatT>(n: usize) -> Vec<usize> {
+    let a = n / 2;
+    if !T::IS_MPFR || a * (a + 1) < BASE {
+        return Vec::new();
+    }
+    let m = n * (n + 1) / 2;
+    let mut order = Vec::with_capacity(2 * m);
+    for side in [0, 2, 1] {
+        for start in [0, m] {
+            for j in 0..n {
+                for i in 0..=j {
+                    if usize::from(i >= a) + usize::from(j >= a) == side {
+                        order.push(start + tri(i, j));
+                    }
+                }
+            }
+        }
+    }
+    order
+}
+
+pub(super) fn spectral_cholesky<T: FloatT>(n: usize, matrix: &mut [T]) -> bool {
+    use sdpx_arithmetic::inner_parallel as ip;
+    let (a, b) = (n / 2, n - n / 2);
+    let (p, q) = (a * (a + 1), b * (b + 1));
+    let (k, m) = (p + q, 2 * a * b);
+    let d = k + m;
+    debug_assert!(d >= DOT_PANEL_MIN && matrix.len() == d * d);
+    let (first, second) = matrix[..k * d].split_at_mut(p * d);
+    let paired = rayon::current_thread_index().is_some() && tasks::<T>(k * k * m, 2) > 1;
+    let (inner, pairs, hint) = (ip::active(), ip::paired(), crate::algebra::split_hint());
+    let panel = |cols, offset, block: &mut [T]| {
+        let _guard = ip::Guard::enter_levels(inner, pairs);
+        crate::algebra::with_split_hint(if paired { hint.div_ceil(2) } else { hint }, || {
+            factor_panel(cols, m, offset, block, d)
+        })
+    };
+    let (left, right) = join_if(
+        paired,
+        || panel(p, k, first),
+        || panel(q, q, &mut second[p..]),
+    );
+    if !left || !right || !factor_trailing(k, m, matrix, d) {
+        return false;
+    }
+    mirror_lower(d, matrix);
+    true
 }
 
 /// Store the rows of a large S₀ factor in its otherwise unused upper

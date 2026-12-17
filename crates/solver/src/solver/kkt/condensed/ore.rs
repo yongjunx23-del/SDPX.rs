@@ -209,7 +209,8 @@ impl<T: FloatT> OreElimBlock<T> {
         self.z_mat.resize(m3 * d, T::zero());
 
         let cone = &self.cone;
-        let (rows, _lzi, s0l, mu) = cone.condensed_factors();
+        let (rows, factor, mu) = cone.condensed_factors();
+        let s0l = &factor.lower;
         let ptr = &self.ptr;
         let nz = &self.nz;
         let a_pos = &self.a_pos;
@@ -225,7 +226,7 @@ impl<T: FloatT> OreElimBlock<T> {
                 }
                 rows.to_eigen_sparse(&mut v[..m3], &nz[span]);
                 cone.factor_t_column(&v[..m], &mut z_col[..m]);
-                z_col[m..m3].copy_from_slice(&v[m..m3]);
+                factor.gather(&v[m..m3], &mut z_col[m..m3]);
             });
         };
         let small = d <= 16 && m3 <= 64;

@@ -177,6 +177,61 @@ fn first_kernels<T: FloatT>(lam: &[T], ln: &[T], g: &[T]) -> (Vec<T>, Vec<T>) {
     (d1, c)
 }
 
+/// S₀ = Pᵀ L Lᵀ P in the eigenbasis. Empty order denotes the identity.
+/// Keep the permutation with its factor, including for the CG preconditioner.
+#[derive(Clone, Default)]
+pub(crate) struct SchurFactor<T> {
+    pub(crate) lower: Vec<T>,
+    order: Vec<usize>,
+}
+
+impl<T: FloatT> SchurFactor<T> {
+    pub(crate) fn gather(&self, input: &[T], out: &mut [T]) {
+        if self.order.is_empty() {
+            out.copy_from_slice(input);
+        } else {
+            for (i, &j) in self.order.iter().enumerate() {
+                out[i] = input[j];
+            }
+        }
+    }
+
+    // Both callers already own two work vectors. The input is disposable.
+    fn transform(&self, input: &mut [T], out: &mut [T], kernel: fn(usize, &[T], &[T], &mut [T])) {
+        if self.order.is_empty() {
+            kernel(input.len(), &self.lower, input, out);
+        } else {
+            self.gather(input, out);
+            kernel(input.len(), &self.lower, out, input);
+            for (i, &j) in self.order.iter().enumerate() {
+                out[j] = input[i];
+            }
+        }
+    }
+
+    fn inverse(self, d: usize) -> Option<Vec<T>> {
+        let mut inv = spd_inverse(d, self.lower)?;
+        if !self.order.is_empty() {
+            let mut tmp = vec![T::zero(); d];
+            for col in inv.chunks_exact_mut(d) {
+                tmp.copy_from_slice(col);
+                for (i, &j) in self.order.iter().enumerate() {
+                    col[j] = tmp[i];
+                }
+            }
+            for row in 0..d {
+                for (i, x) in tmp.iter_mut().enumerate() {
+                    *x = inv[row + d * i];
+                }
+                for (i, &j) in self.order.iter().enumerate() {
+                    inv[row + d * j] = tmp[i];
+                }
+            }
+        }
+        Some(inv)
+    }
+}
+
 /// Barrier oracle at an interior point, in the generalized eigenbasis.
 #[derive(Clone)]
 pub(crate) struct Oracle<T> {
@@ -197,7 +252,7 @@ pub(crate) struct Oracle<T> {
     lz: Vec<T>,
     w: Vec<T>,
     /// Lower Cholesky factor of S₀ (built on demand; None if S₀ is not ≻ 0).
-    s0l: Option<Option<Vec<T>>>,
+    s0l: Option<Option<SchurFactor<T>>>,
     /// f(s) (the tests check the gradient against it)
     #[cfg(test)]
     pub barrier: T,
@@ -881,22 +936,31 @@ impl<T: FloatT> Oracle<T> {
         let m2 = self.n * (self.n + 1);
         let l = self.schur_factor()?;
         let timer = crate::receipt::start();
-        let s0i = spd_inverse(m2, l);
+        let s0i = l.inverse(m2);
         crate::receipt::finish("ore.schur_inverse", timer);
         s0i
     }
 
-    /// Lower Cholesky factor of S₀ (column-major, size 2m).
-    pub(crate) fn schur_factor(&mut self) -> Option<Vec<T>> {
-        let mut s0 = self.schur_matrix_lower();
+    /// Cholesky factor of S₀, with its eigen-coordinate ordering.
+    pub(crate) fn schur_factor(&mut self) -> Option<SchurFactor<T>> {
+        let order = spectral_order::<T>(self.n);
+        let mut lower = self.schur_matrix(&order);
         let timer = crate::receipt::start();
-        let ok = schur_cholesky(2 * triangular_number(self.n), &mut s0);
+        let ok = if order.is_empty() {
+            schur_cholesky(2 * triangular_number(self.n), &mut lower)
+        } else {
+            spectral_cholesky(self.n, &mut lower)
+        };
         crate::receipt::finish("ore.schur_cholesky", timer);
-        ok.then_some(s0)
+        ok.then_some(SchurFactor { lower, order })
     }
 
-    /// Lower triangle of S₀ (column-major, size 2m) from its unit columns in O(n³).
+    /// The limit cone embeds this submatrix in natural svec order.
     pub(super) fn schur_matrix_lower(&mut self) -> Vec<T> {
+        self.schur_matrix(&[])
+    }
+
+    fn schur_matrix(&mut self, order: &[usize]) -> Vec<T> {
         let n = self.n;
         if n == 0 {
             return Vec::new();
@@ -909,11 +973,29 @@ impl<T: FloatT> Oracle<T> {
             (0..n).flat_map(|j| (0..=j).map(move |i| (i, j))).collect();
         let this = &*self;
         pieces::<T>(&mut s0, n * m2, 16 * m2 * n, |piece, cols| {
+            let mut tmp = zeros::<T>(order.len());
             for (c, column) in cols.chunks_exact_mut(m2).enumerate() {
-                let col = piece * n + c;
+                let j = piece * n + c;
+                let col = if order.is_empty() { j } else { order[j] };
                 this.schur_unit_column(col < m, pairs[col % m], column, true);
+                if !order.is_empty() {
+                    tmp.copy_from_slice(column);
+                    for (i, &src) in order.iter().enumerate() {
+                        column[i] = tmp[src];
+                    }
+                }
             }
         });
+        // Evaluate each coefficient in its original orientation. Reordering
+        // moves some entries above the diagonal. Their transposed slots are
+        // still zero, so restore them without a second dense matrix.
+        for (j, &src) in order.iter().enumerate() {
+            for i in j + 1..m2 {
+                if order[i] < src {
+                    s0[i + j * m2] = s0[j + i * m2];
+                }
+            }
+        }
         s0
     }
 
@@ -976,7 +1058,12 @@ impl<T: FloatT> Oracle<T> {
             self.s0l = Some(self.schur_factor());
         }
         let l = self.s0l.as_ref().unwrap().as_ref()?;
-        Some(cholesky_norm(w.len(), l, w))
+        let rhs = if l.order.is_empty() {
+            w
+        } else {
+            l.order.iter().map(|&i| w[i]).collect()
+        };
+        Some(cholesky_norm(rhs.len(), &l.lower, rhs))
     }
 
     /// `ok(⟨z, (∇²f)⁻¹z⟩)` for a monotone `ok` (true below a limit), decided
@@ -998,7 +1085,7 @@ impl<T: FloatT> Oracle<T> {
         z: &[T],
         ok: impl Fn(T) -> bool,
         cg: &mut u32,
-        (p0, s0l): (&[T], &[T]),
+        (p0, s0l): (&[T], &SchurFactor<T>),
     ) -> bool {
         let (t, w, b) = self.dual_parts(z);
         let upper = w.iter().zip(&b).fold(t, |a, (&w, &b)| a + b * w * w);
@@ -1013,7 +1100,7 @@ impl<T: FloatT> Oracle<T> {
         // than CG, whereas at `n >= 20` (`2m >= 420`) a few preconditioned CG
         // steps (`dtrsv` + stacked `4n×n×n` GEMM) avoid the O(n⁶) factorization.
         let budget = if !T::IS_MPFR {
-            if n >= 20 && !s0l.is_empty() {
+            if n >= 20 && !s0l.lower.is_empty() {
                 ((m2.pow(3) / 120) / (26 * n.pow(3) + m2 * m2))
                     .clamp(2, 8)
                     .checked_shr(*cg)
@@ -1050,7 +1137,7 @@ impl<T: FloatT> Oracle<T> {
         if guarded < lower && !ok(guarded) {
             return false;
         }
-        if s0l.is_empty() {
+        if s0l.lower.is_empty() {
             return self.dual_ok_free(t, &w, &b, ok);
         }
         if budget == 0 || self.s0l.is_some() {
@@ -1136,7 +1223,7 @@ impl<T: FloatT> Oracle<T> {
                     congruence(n, nm, a, true, tmp, c);
                     svec(n, c, &mut v[part * m..(part + 1) * m]);
                 }
-                cholesky_solve(m2, s0l, v, out);
+                s0l.transform(v, out, cholesky_solve);
                 for part in 0..2 {
                     smat(n, &out[part * m..(part + 1) * m], a);
                     congruence(n, nm, a, false, tmp, c);
@@ -1652,7 +1739,7 @@ pub struct OpRelEntropyConeData<T> {
     p: Vec<T>,
     zh: Vec<T>,
     lzi: Vec<T>,
-    s0l: Vec<T>,
+    s0l: SchurFactor<T>,
     s0i: LazyInverse<T>,
     work: Vec<T>,
     /// Dual tests CG left open since it last decided one or the scaling
@@ -1688,7 +1775,7 @@ impl<T: FloatT> OpRelEntropyCone<T> {
                 p: Vec::new(),
                 zh: Vec::new(),
                 lzi: Vec::new(),
-                s0l: Vec::new(),
+                s0l: SchurFactor::default(),
                 s0i: LazyInverse::default(),
                 work: vec![T::zero(); d],
                 cg: 0,
@@ -1817,7 +1904,8 @@ impl<T: FloatT> OpRelEntropyCone<T> {
                 congruence(n, &data.lzi, &b[..nn], true, &mut tmp[..nn], &mut a[..nn]);
                 svec(n, &a[..nn], &mut y[..m]);
                 u.resize(m2, T::zero());
-                cholesky_apply(m2, &data.s0l, &y[m..3 * m], &mut u[..m2]);
+                data.s0l
+                    .transform(&mut y[m..3 * m], &mut u[..m2], cholesky_apply);
                 y[m..3 * m].copy_from_slice(&u[..m2]);
                 let mu = data.μ;
                 for v in &mut y[..3 * m] {
@@ -1828,9 +1916,9 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         rows.from_eigen(&mut y[..3 * m]);
     }
 
-    /// Scaling data needed by condensed ORE Schur assembly: `(rows, lzi, s0l, μ)`.
-    pub(crate) fn condensed_factors(&self) -> (&OpRelEntropyRows<T>, &[T], &[T], T) {
-        (&self.data.rows, &self.data.lzi, &self.data.s0l, self.data.μ)
+    /// Scaling data for the condensed ORE Schur product.
+    pub(crate) fn condensed_factors(&self) -> (&OpRelEntropyRows<T>, &SchurFactor<T>, T) {
+        (&self.data.rows, &self.data.s0l, self.data.μ)
     }
 
     /// Transform a column of the T-block in eigen coordinates by `L_Z⁻¹ · smat(v) · L_Z⁻ᵀ`
@@ -1900,9 +1988,12 @@ impl<T: FloatT> OpRelEntropyCone<T> {
                 congruence(n, &data.zh, &a[..nn], false, &mut tmp[..nn], &mut b[..nn]);
                 let inv = data.μ.recip();
                 svec(n, &b[..nn], &mut y[..m]);
-                let m2 = 2 * m;
-                debug_assert!(!data.s0l.is_empty(), "a matrix-free cone has no Hs product");
-                cholesky_solve(m2, &data.s0l, &v[m..3 * m], &mut y[m..3 * m]);
+                debug_assert!(
+                    !data.s0l.lower.is_empty(),
+                    "a matrix-free cone has no Hs product"
+                );
+                data.s0l
+                    .transform(&mut v[m..3 * m], &mut y[m..3 * m], cholesky_solve);
                 y[..3 * m].iter_mut().for_each(|t| *t *= inv);
                 for i in 0..m {
                     y[i] += rows.dc[i] * y[m + i] + rows.dk[i] * y[2 * m + i];
@@ -1999,7 +2090,7 @@ where
         // Nothing reads the previous factor or oracle while they are rebuilt
         // (a failed update ends the solve), and they would otherwise coexist
         // with the new factor's buffers.
-        self.data.s0l = Vec::new();
+        self.data.s0l = SchurFactor::default();
         self.data.s0i = LazyInverse::default();
         self.data.at_s = None;
         let Some(mut oracle) = Oracle::new(self.n, s) else {
@@ -2007,7 +2098,7 @@ where
         };
         let s0l = if self.matrix_free() {
             oracle.ensure_d2();
-            Vec::new()
+            SchurFactor::default()
         } else {
             let Some(s0l) = oracle.schur_factor() else {
                 return false;
@@ -2056,7 +2147,7 @@ where
         let m2 = 2 * triangular_number(self.n);
         let s0i = self.data.s0i.0.get_or_init(|| {
             let timer = crate::receipt::start();
-            let inv = spd_inverse(m2, self.data.s0l.clone()).unwrap_or_default();
+            let inv = self.data.s0l.clone().inverse(m2).unwrap_or_default();
             crate::receipt::finish("ore.schur_inverse", timer);
             inv
         });

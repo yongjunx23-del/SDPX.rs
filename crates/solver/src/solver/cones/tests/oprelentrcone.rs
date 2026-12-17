@@ -52,6 +52,59 @@ fn verify_triangular_products(n: usize) {
     assert!((serial.2 - F::dot_slices(&x, &inv_x)).abs() < tol);
 }
 
+#[test]
+fn spectral_separator_solves_the_original_schur_system() {
+    use num_traits::Zero;
+    use sdpx_arithmetic::{inner_parallel::Guard, Bits256 as F, Scalar};
+    let n = 17; // unequal independent panels
+    let d = n * (n + 1);
+    let mut s = point(n, 55);
+    for part in s.chunks_exact_mut(d / 2) {
+        for j in 0..n {
+            for i in 0..j {
+                part[tri(i, j)] *= 0.125;
+            }
+        }
+    }
+    let s: Vec<F> = s.iter().map(|&x| x.as_T()).collect();
+    let mut oracle = Oracle::new(n, &s).unwrap();
+    let mut a = oracle.schur_matrix_lower();
+    for j in 0..d {
+        for i in 0..j {
+            a[i + j * d] = a[j + i * d];
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let factor = pool.install(|| {
+        let _guard = Guard::enter();
+        oracle.schur_factor().unwrap()
+    });
+    assert_eq!(factor.order.len(), d);
+    let x: Vec<F> = (0..d)
+        .map(|i| (i as f64 / d as f64 - 0.25).as_T())
+        .collect();
+    let b: Vec<_> = a
+        .chunks_exact(d)
+        .map(|col| F::dot_slices(col, &x))
+        .collect();
+    let mut out = vec![F::zero(); d];
+    let tol: F = "1e-68".parse().unwrap();
+    let close = |a: &[F], b: &[F]| assert!(a.iter().zip(b).all(|(&x, &y)| (x - y).abs() < tol));
+    factor.transform(&mut x.clone(), &mut out, cholesky_apply);
+    close(&b, &out);
+    factor.transform(&mut b.clone(), &mut out, cholesky_solve);
+    close(&x, &out);
+    let q = oracle.schur_norm(b.clone()).unwrap();
+    assert!((q - F::dot_slices(&x, &b)).abs() < tol);
+    let inv = factor.inverse(d).unwrap();
+    for (col, &val) in inv.chunks_exact(d).zip(&x) {
+        assert!((F::dot_slices(col, &b) - val).abs() < tol);
+    }
+}
+
 // Deterministic interior point: X, Y = I + small symmetric perturbations,
 // T = D(X, Y) + margin·I (built through the oracle's own Ẑ shift).
 fn point(n: usize, seed: u64) -> Vec<f64> {
@@ -215,7 +268,7 @@ fn dual_bound_is_upper_and_tight_on_central_path() {
             for limit in [q * (1.0 - 1e-7), q * (1.0 + 1e-7)] {
                 let mut trial = Oracle::new(n, &s).unwrap();
                 assert_eq!(
-                    trial.dual_ok(&z, |v| v < limit, &mut 0, (&[], &[])),
+                    trial.dual_ok(&z, |v| v < limit, &mut 0, (&[], &SchurFactor::default())),
                     q < limit
                 );
             }
@@ -262,7 +315,12 @@ fn dual_ok_rejects_opposite_diagonal_directions_before_factorization() {
     }
     // X = Y = Z = I. Opposite diagonal components have curvature three.
     let mut oracle = Oracle::<f64>::new(n, &s).unwrap();
-    assert!(!oracle.dual_ok(&z, |q| q < n as f64 / 2.0, &mut 0, (&[], &[])));
+    assert!(!oracle.dual_ok(
+        &z,
+        |q| q < n as f64 / 2.0,
+        &mut 0,
+        (&[], &SchurFactor::default())
+    ));
     assert!(oracle.d2.is_empty() && oracle.s0l.is_none());
 }
 
