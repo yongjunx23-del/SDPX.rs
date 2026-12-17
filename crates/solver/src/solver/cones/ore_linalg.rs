@@ -228,35 +228,23 @@ pub(super) fn gemm<T: FloatT>(ta: bool, tb: bool, n: usize, a: &[T], b: &[T], c:
 /// rounded once (3× faster than potrf's FMA chains at order 72); binary64
 /// keeps LAPACK.
 pub(super) fn cholesky<T: FloatT>(n: usize, a: &mut [T]) -> bool {
-    if !T::IS_MPFR {
-        let mut info = 0;
-        T::xpotrf(b'L', n as i32, a, n as i32, &mut info);
-        if info != 0 {
-            return false;
-        }
-        for j in 0..n {
-            for i in 0..j {
-                a[i + j * n] = T::zero();
-            }
-        }
-        return (0..n).all(|i| a[i + i * n].is_finite() && a[i + i * n] > T::zero());
-    }
-    if n > BASE {
-        if !cholesky_rec(n, a, n) {
-            return false;
-        }
-        for j in 1..n {
-            a[j * n..j * n + j].fill(T::zero());
-        }
-        return true;
-    }
-    if !cholesky_dots(n, a, n) {
+    if !factor_lower(n, a) {
         return false;
     }
     for j in 1..n {
         a[j * n..j * n + j].fill(T::zero());
     }
     true
+}
+
+// Write only the requested triangle. S₀ reuses the other half for row access.
+fn factor_lower<T: FloatT>(n: usize, a: &mut [T]) -> bool {
+    if T::IS_MPFR {
+        return cholesky_rec(n, a, n);
+    }
+    let mut info = 0;
+    T::xpotrf(b'L', n as i32, a, n as i32, &mut info);
+    info == 0 && (0..n).all(|i| a[i + i * n].is_finite() && a[i + i * n] > T::zero())
 }
 
 /// Wide [`cholesky`] of the order-`n` block at `a` (leading dimension `ld`),
@@ -510,13 +498,6 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
         return Some(l);
     }
     let finite = |v: &[T]| v.iter().all(|v| v.is_finite());
-    let mirror = |out: &mut [T]| {
-        for j in 0..n {
-            for i in j + 1..n {
-                out[j + i * n] = out[i + j * n];
-            }
-        }
-    };
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
         // SAFETY: `T` is `f64`, checked by `TypeId`. `dpotri` computes
         // (L L^T)^{-1} in place in the lower triangle using half the flops
@@ -531,7 +512,7 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
         if info != 0 {
             return None;
         }
-        mirror(&mut l);
+        mirror_lower(n, &mut l);
         return finite(&l).then_some(l);
     }
     let mut li = zeros::<T>(n * n);
@@ -552,7 +533,7 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
             &mut out,
             ni,
         );
-        mirror(&mut out);
+        mirror_lower(n, &mut out);
         return finite(&out).then_some(out);
     }
     // One exact symmetric product (residue operands encoded once), else
@@ -580,7 +561,7 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
             oc[i] = T::dot_slices(&li[i + i * n..(i + 1) * n], &li[i + j * n..(j + 1) * n]);
         }
     });
-    mirror(&mut out);
+    mirror_lower(n, &mut out);
     finite(&out).then_some(out)
 }
 
@@ -784,13 +765,26 @@ pub(super) fn congruence<T: FloatT>(
 // Below four panels the direct substitution avoids strided gathers.
 const DOT_PANEL_MIN: usize = 4 * BASE;
 
-#[inline]
-fn row_dot<T: FloatT>(l: &[T], dim: usize, i: usize, x: &[T], first: usize) -> T {
-    T::dot_fma(
-        x.iter()
-            .enumerate()
-            .map(|(j, v)| (&l[(first + j) * dim + i], v)),
-    )
+fn mirror_lower<T: FloatT>(n: usize, a: &mut [T]) {
+    for j in 1..n {
+        for i in 0..j {
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+}
+
+/// Store the rows of a large S₀ factor in its otherwise unused upper
+/// triangle. Panel solves and products then read contiguous exact dots.
+/// Other Cholesky callers still receive a triangular matrix.
+pub(super) fn schur_cholesky<T: FloatT>(n: usize, a: &mut [T]) -> bool {
+    if n < DOT_PANEL_MIN || std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        return cholesky(n, a);
+    }
+    if !factor_lower(n, a) {
+        return false;
+    }
+    mirror_lower(n, a);
+    true
 }
 
 /// L x = b. Only the current panel depends on the preceding pivot.
@@ -807,7 +801,7 @@ fn solve_lower<T: FloatT>(l: &[T], out: &mut [T], mut inverse: Option<&mut [T]>)
         for j in first..end {
             let col = &l[j * dim..];
             if panel && j > first {
-                solved[j] = solved[j] - row_dot(l, dim, j, &solved[first..j], first);
+                solved[j] -= T::dot_slices(&col[first..j], &solved[first..j]);
             }
             let x = if let Some(inv) = inverse.as_deref_mut() {
                 inv[j] = col[j].recip();
@@ -826,14 +820,14 @@ fn solve_lower<T: FloatT>(l: &[T], out: &mut [T], mut inverse: Option<&mut [T]>)
             const ROWS: usize = 16;
             pieces::<T>(tail, ROWS, (end - first) * (dim - end), |k, rows| {
                 for (i, y) in (end + k * ROWS..).zip(rows) {
-                    *y -= row_dot(l, dim, i, &solved[first..end], first);
+                    *y -= T::dot_slices(&l[i * dim + first..i * dim + end], &solved[first..end]);
                 }
             });
         }
     }
 }
 
-/// Solve `L Lᵀ out = v` given lower Cholesky factor `l` (`dim × dim`,
+/// Solve `L Lᵀ out = v` given the [`schur_cholesky`] factor (`dim × dim`,
 /// column-major), without forming `(L Lᵀ)⁻¹`. Uses `blas::dtrsv` for binary64
 /// and exact dots for wide precision.
 pub(super) fn cholesky_solve<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut [T]) {
@@ -881,7 +875,7 @@ pub(super) fn cholesky_solve<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
     });
 }
 
-/// Compute `wᵀ (L Lᵀ)⁻¹ w = ‖L⁻¹ w‖²` given lower Cholesky factor `l`
+/// Compute `wᵀ (L Lᵀ)⁻¹ w = ‖L⁻¹ w‖²` given the [`schur_cholesky`] factor
 /// (`dim × dim`, column-major). Uses `blas::dtrsv` + `ddot` for binary64.
 pub(super) fn cholesky_norm<T: FloatT>(dim: usize, l: &[T], mut w: Vec<T>) -> T {
     if dim == 0 {
@@ -902,7 +896,7 @@ pub(super) fn cholesky_norm<T: FloatT>(dim: usize, l: &[T], mut w: Vec<T>) -> T 
     w[..dim].iter().fold(T::zero(), |q, &x| q + x * x)
 }
 
-/// Apply `out = L Lᵀ v` given lower Cholesky factor `l` (`dim × dim`,
+/// Apply `out = L Lᵀ v` given the [`schur_cholesky`] factor (`dim × dim`,
 /// column-major): `u = Lᵀ v`, `out = L u`. Uses `blas::dtrmv` for binary64
 /// and contiguous `dot_slices` for wide precision.
 pub(super) fn cholesky_apply<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut [T]) {
@@ -940,7 +934,7 @@ pub(super) fn cholesky_apply<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
             let first = k * width;
             if dim >= DOT_PANEL_MIN {
                 for (i, y) in (first..).zip(rows) {
-                    *y = row_dot(l, dim, i, &u[..=i], 0);
+                    *y = T::dot_slices(&l[i * dim..=i * dim + i], &u[..=i]);
                 }
                 return;
             }

@@ -15,11 +15,16 @@ fn verify_triangular_products(n: usize) {
             l[j * n + i] = F::from_f64(if i == j {
                 1.1 + j as f64 / 997.0
             } else {
-                ((17 * i + 23 * j) % 43) as f64 / 1043.0 - 0.021
+                ((17 * i + 23 * j) % 43) as f64 / 10430.0 - 0.0021
             })
             .unwrap();
+            l[i * n + j] = l[j * n + i];
         }
     }
+    // Strictly diagonally dominant input. Check the product against the
+    // original matrix independently of the factor's storage convention.
+    let a = l.clone();
+    assert!(schur_cholesky(n, &mut l));
     let x: Vec<_> = (0..n)
         .map(|i| F::from_f64(i as f64 / 98.3 - 1.0).unwrap())
         .collect();
@@ -38,6 +43,9 @@ fn verify_triangular_products(n: usize) {
         .unwrap();
     assert_eq!(serial, pool.install(run));
     let tol: F = "1e-70".parse().unwrap();
+    for (col, &y) in a.chunks_exact(n).zip(&serial.0) {
+        assert!((F::dot_slices(col, &x) - y).abs() < tol);
+    }
     assert!(serial.1.iter().zip(&x).all(|(&a, &b)| (a - b).abs() < tol));
     let mut inv_x = vec![F::zero(); n];
     cholesky_solve(n, &l, &x, &mut inv_x);

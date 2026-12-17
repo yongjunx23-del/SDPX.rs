@@ -1394,7 +1394,7 @@ impl<T: FloatT> Oracle<T> {
         let mut s0 = self.schur_matrix_lower();
         let ny = self.ny();
         let timer = crate::receipt::start();
-        let ok = cholesky(ny, &mut s0);
+        let ok = schur_cholesky(ny, &mut s0);
         crate::receipt::finish("ore.schur_cholesky", timer);
         ok.then_some(s0)
     }

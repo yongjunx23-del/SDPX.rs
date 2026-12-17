@@ -890,7 +890,7 @@ impl<T: FloatT> Oracle<T> {
     pub(crate) fn schur_factor(&mut self) -> Option<Vec<T>> {
         let mut s0 = self.schur_matrix_lower();
         let timer = crate::receipt::start();
-        let ok = cholesky(2 * triangular_number(self.n), &mut s0);
+        let ok = schur_cholesky(2 * triangular_number(self.n), &mut s0);
         crate::receipt::finish("ore.schur_cholesky", timer);
         ok.then_some(s0)
     }
