@@ -1140,6 +1140,17 @@ impl<T: FloatT> Solver<T> {
             self.info.status = SolverStatus::NumericalError;
             self.solution.status = SolverStatus::NumericalError;
         }
+        if self.info.status == SolverStatus::Solved {
+            if let Some(pre) = &self.data.presolver {
+                let err = pre.lifted_residual(&self.solution.x);
+                self.info.res_primal = T::max(self.info.res_primal, err);
+                self.solution.r_prim = self.info.res_primal;
+                if err >= self.settings.tol_feas {
+                    self.info.status = SolverStatus::NumericalError;
+                    self.solution.status = SolverStatus::NumericalError;
+                }
+            }
+        }
         crate::algebra::scratch::trim_all_caches(self.cones.thread_pool().as_deref());
     }
 

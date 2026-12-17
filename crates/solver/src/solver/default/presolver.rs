@@ -19,6 +19,14 @@ pub(crate) struct PresolverRowReductionIndex {
     row_order: Vec<usize>,
 }
 
+#[derive(Debug)]
+struct FreeEquality<T> {
+    column: usize,
+    pivot: T,
+    rhs: T,
+    rest: Vec<(usize, T)>,
+}
+
 /// Presolver data for the standard solver implementation
 
 #[derive(Debug)]
@@ -35,6 +43,7 @@ pub(crate) struct Presolver<T> {
     // Variables fixed by their only (singleton) row; `keep_columns` is set
     // when any were removed, and `objective_offset` is their `Σ q_j x_j`.
     pub(crate) fixed: Vec<FixedColumn<T>>,
+    free: Vec<FreeEquality<T>>,
     pub(crate) keep_columns: Option<Vec<bool>>,
     pub(crate) objective_offset: T,
 
@@ -115,12 +124,8 @@ where
             objective_offset = T::dot_fma(fixed.iter().map(|f| (&q[f.column], &f.x)));
         }
 
-        if let Some(map) = &mut reduce_map {
-            map.row_order.retain(|&i| map.keep_logical[i]);
-            debug_assert!(map.row_order.is_empty() || map.row_order.len() == mreduced);
-        }
-
-        Self {
+        let mut out = Self {
+            free: Vec::new(),
             _init_cones: init_cones,
             reduce_map,
             soc_tails,
@@ -130,7 +135,143 @@ where
             mfull,
             mreduced,
             infbound,
+        };
+        if P.nnz() == 0 && sampled.is_none() {
+            out.peel_free_equalities(A, b, q);
         }
+        if let Some(map) = &mut out.reduce_map {
+            map.row_order.retain(|&i| map.keep_logical[i]);
+            debug_assert!(map.row_order.is_empty() || map.row_order.len() == out.mreduced);
+        }
+        out
+    }
+
+    // In the absence of quadratic costs, a cost-free variable in one equality
+    // can absorb its entire RHS. Peel without substitution or fill. Its dual
+    // row is zero by stationarity, and any newly empty column can be zero.
+    fn peel_free_equalities(&mut self, A: &CscMatrix<T>, b: &[T], q: &[T]) {
+        if !self
+            ._init_cones
+            .iter()
+            .any(|c| matches!(c, SupportedConeT::ZeroConeT(_)))
+        {
+            return;
+        }
+        let mut eq = vec![usize::MAX; A.m];
+        let (mut start, mut nr) = (0, 0);
+        for c in &self._init_cones {
+            let end = start + c.nvars();
+            if matches!(c, SupportedConeT::ZeroConeT(_)) {
+                for i in start..end {
+                    if self.reduce_map.as_ref().is_none_or(|m| m.keep_logical[i]) {
+                        eq[i] = nr;
+                        nr += 1;
+                    }
+                }
+            }
+            start = end;
+        }
+
+        // As in peel_owned_columns, XOR tracks the sole remaining entry at
+        // degree one. Count non-equality entries too: they must never pivot.
+        let mut degree = vec![0usize; A.n];
+        let mut owner = vec![0usize; A.n];
+        let mut pending = Vec::new();
+        for j in 0..A.n {
+            if q[j] != T::zero() {
+                continue;
+            }
+            for k in A.colptr[j]..A.colptr[j + 1] {
+                if A.nzval[k] != T::zero() {
+                    degree[j] += 1;
+                    owner[j] ^= k;
+                }
+            }
+            if degree[j] == 1 && eq[A.rowval[owner[j]]] != usize::MAX {
+                pending.push(j);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let mut rows = vec![Vec::new(); nr];
+        let mut largest = vec![T::zero(); nr];
+        for j in 0..A.n {
+            for k in A.colptr[j]..A.colptr[j + 1] {
+                let r = eq[A.rowval[k]];
+                if r != usize::MAX && A.nzval[k] != T::zero() {
+                    rows[r].push((j, k));
+                    largest[r] = largest[r].max(A.nzval[k].abs());
+                }
+            }
+        }
+        while let Some(column) = pending.pop() {
+            if degree[column] != 1 {
+                continue;
+            }
+            let p = owner[column];
+            let i = A.rowval[p];
+            let r = eq[i];
+            let pivot = A.nzval[p];
+            // Avoid amplifying weak coefficients when lifting the primal.
+            if r == usize::MAX
+                || pivot.abs() < T::from_f64(0.25).unwrap() * largest[r]
+                || !(b[i] / pivot).is_finite()
+            {
+                continue;
+            }
+            let mut rest = Vec::with_capacity(rows[r].len() - 1);
+            let kept = self.keep_columns.get_or_insert_with(|| vec![true; A.n]);
+            for &(j, k) in &rows[r] {
+                if j != column {
+                    rest.push((j, A.nzval[k]));
+                }
+                if q[j] != T::zero() {
+                    continue;
+                }
+                degree[j] -= 1;
+                owner[j] ^= k;
+                match degree[j] {
+                    0 => kept[j] = false,
+                    1 => pending.push(j),
+                    _ => {}
+                }
+            }
+            self.free.push(FreeEquality {
+                column,
+                pivot,
+                rhs: b[i],
+                rest,
+            });
+            self.reduce_map
+                .get_or_insert_with(|| PresolverRowReductionIndex {
+                    keep_logical: vec![true; A.m],
+                    ..Default::default()
+                })
+                .keep_logical[i] = false;
+            self.mreduced -= 1;
+        }
+    }
+
+    /// Recheck peeled equations after reversing the entire elimination chain.
+    /// Normalize only by the original right hand side, so a large cancelling
+    /// lift cannot hide a loss of feasibility.
+    pub(crate) fn lifted_residual(&self, x: &[T]) -> T {
+        let mut worst = T::zero();
+        for f in &self.free {
+            let sum = T::dot_fma(
+                f.rest
+                    .iter()
+                    .map(|(j, a)| (a, &x[*j]))
+                    .chain(std::iter::once((&f.pivot, &x[f.column]))),
+            );
+            let error = (sum - f.rhs).abs() / T::max(T::one(), f.rhs.abs());
+            if !error.is_finite() {
+                return T::infinity();
+            }
+            worst = T::max(worst, error);
+        }
+        worst
     }
 
     /// true if the presolver has reduced the problem
@@ -269,12 +410,19 @@ where
             Some(keep) => {
                 let mut reduced = variables.x.iter();
                 for (x, &kept) in solution.x.iter_mut().zip(keep) {
-                    if kept {
-                        *x = *reduced.next().unwrap();
-                    }
+                    *x = if kept {
+                        *reduced.next().unwrap()
+                    } else {
+                        T::zero()
+                    };
                 }
                 for f in &self.fixed {
                     solution.x[f.column] = if certificate { T::zero() } else { f.x };
+                }
+                for f in self.free.iter().rev() {
+                    let rhs = if certificate { T::zero() } else { f.rhs };
+                    let sum = T::dot_fma(f.rest.iter().map(|(j, a)| (a, &solution.x[*j])));
+                    solution.x[f.column] = (rhs - sum) / f.pivot;
                 }
             }
         }
@@ -1265,6 +1413,66 @@ mod reduction_tests {
         let mut solver = DefaultSolver::new(P, q, A, b, cones, settings).unwrap();
         solver.solve();
         solver
+    }
+
+    fn free_chain<T: FloatT>() {
+        // Minimize x0 >= 1. Relations x0+2x1=5, x1-x2=3, x2+x3+x4=7
+        // expose three free pivots in reverse order. The last row is a bound.
+        let zero = T::zero();
+        let one = T::one();
+        let a = CscMatrix::new(
+            4,
+            5,
+            vec![0, 2, 4, 6, 7, 8],
+            vec![0, 3, 0, 1, 1, 2, 2, 2],
+            vec![one, -one, t(2.), one, -one, one, one, one],
+        );
+        let b = [t(5.), t(3.), t(7.), -one];
+        let q = [one, zero, zero, zero, zero];
+        let p = CscMatrix::zeros((5, 5));
+        let cones = [ZeroConeT(3), NonnegativeConeT(1)];
+        let s = solve(&p, &q, &a, &b, &cones, true);
+        assert_eq!(s.solution.status, SolverStatus::Solved);
+        assert_eq!((s.data.n, s.data.m), (1, 1));
+        let x = &s.solution.x;
+        let tol = t::<T>(1e-8);
+        assert!((x[0] - one).abs() < tol);
+        assert!((x[0] + t::<T>(2.) * x[1] - b[0]).abs() < tol);
+        assert!((x[1] - x[2] - b[1]).abs() < tol);
+        assert!((x[2] + x[3] + x[4] - b[2]).abs() < tol);
+        assert_eq!(s.solution.z[..3], [zero; 3]);
+        let pre = s.data.presolver.as_ref().unwrap();
+        assert!(pre.lifted_residual(x) < tol);
+        let mut bad = x.clone();
+        bad[3] += one;
+        assert!(pre.lifted_residual(&bad) > tol);
+        bad[3] = T::infinity();
+        assert!(!pre.lifted_residual(&bad).is_finite());
+
+        // For a dual-infeasibility direction the RHS of a lifted row is zero.
+        let presolver = Presolver::new(
+            &CscMatrix::zeros((2, 2)),
+            &[-one, zero],
+            &CscMatrix::new(2, 2, vec![0, 2, 3], vec![0, 1, 0], vec![one, -one, one]),
+            &[t(5.), zero],
+            &[ZeroConeT(1), NonnegativeConeT(1)],
+            None,
+        );
+        let mut reduced = DefaultVariables::new(1, 1);
+        reduced.x[0] = one;
+        reduced.s[0] = one;
+        let mut ray = DefaultSolution::new(2, 2);
+        ray.status = SolverStatus::DualInfeasible;
+        presolver.reverse_presolve(&mut ray, &reduced);
+        assert_eq!(ray.x, [one, -one]);
+        assert_eq!(ray.s, [zero, one]);
+        assert_eq!(ray.z, [zero, zero]);
+    }
+
+    #[test]
+    fn free_equality_lifting() {
+        free_chain::<f64>();
+        free_chain::<sdpx_arithmetic::Bits256>();
     }
 
     #[test]
