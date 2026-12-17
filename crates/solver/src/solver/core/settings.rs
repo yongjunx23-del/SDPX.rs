@@ -8,6 +8,17 @@ use thiserror::Error;
 ///
 pub type CoreSettings<T> = DefaultSettings<T>;
 
+/// Each local process gets a share of the node allocation, capped by
+/// its own address-space and data limits.
+pub(crate) fn rank_memory_bytes(processes: u64) -> Option<u64> {
+    use sdpx_arithmetic::sys::{node_memory_bytes, process_memory_limit_bytes};
+    node_memory_bytes()
+        .map(|bytes| bytes / processes)
+        .into_iter()
+        .chain(process_memory_limit_bytes())
+        .min()
+}
+
 /// One automatic worker budget for setup, cones and factorization. Respect
 /// the process CPU allocation and an optional Rayon environment limit.
 pub(crate) fn worker_budget(requested: usize) -> usize {

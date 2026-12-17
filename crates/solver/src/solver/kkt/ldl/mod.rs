@@ -7,6 +7,17 @@ pub mod qdldl;
 /// AMD permutation, its inverse and the symbolic statistics of one KKT pattern.
 pub(crate) type AmdOrdering = (Vec<usize>, Vec<usize>, amd::Info);
 
+/// A shared layout can use a threaded factor when any rank has workers.
+/// This choice never resizes the local pool or changes explicit widths.
+fn factor_workers(requested: usize) -> usize {
+    if requested == 0 {
+        if let Some(w) = crate::mpi::World::get() {
+            return w.plan_workers;
+        }
+    }
+    crate::solver::core::worker_budget(requested)
+}
+
 /// A sparse factor that still needs half of the dense elimination's
 /// arithmetic saves too little once several workers are available: the
 /// pooled dense kernels use the whole pool, the sparse factors far less of it
@@ -20,7 +31,7 @@ fn dense_factor<T: crate::algebra::FloatT>(
     amd: &mut Option<AmdOrdering>,
     serial: bool,
 ) -> bool {
-    let workers = crate::solver::core::worker_budget(settings.max_threads as usize);
+    let workers = factor_workers(settings.max_threads as usize);
     let fill = k.colptr[k.n] as f64 / ((k.n as f64) * (k.n as f64 + 1.) / 2.);
     if workers < 2 || (!serial && fill < 0.1) {
         return false;

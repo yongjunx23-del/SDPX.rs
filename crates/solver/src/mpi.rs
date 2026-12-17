@@ -321,7 +321,8 @@ pub(crate) struct World {
     comm: MpiComm,
     rank: i32,
     size: i32,
-    local_size: i32,
+    pub(crate) plan_memory: Option<u64>,
+    pub(crate) plan_workers: usize,
     native_limbs: bool,
     owns_init: bool,
     init_thread: Option<ThreadId>,
@@ -662,7 +663,8 @@ impl World {
             comm,
             rank,
             size,
-            local_size,
+            plan_memory: None,
+            plan_workers: 1,
             owns_init,
             init_thread: owns_init.then(|| std::thread::current().id()),
             collective_thread: std::thread::current().id(),
@@ -679,8 +681,10 @@ impl World {
                 std::process::abort();
             }
         }
-        // A mixed-endian communicator must retain the portable codec.
-        world.native_limbs = world.all_true(cfg!(target_endian = "little"));
+        world.agree_resources(
+            crate::solver::core::rank_memory_bytes(local_size as u64),
+            crate::solver::core::worker_budget(0),
+        );
         Some(world)
     }
 
@@ -692,8 +696,29 @@ impl World {
         self.rank as usize
     }
 
-    pub(crate) fn local_size(&self) -> usize {
-        self.local_size as usize
+    // A replicated KKT needs the same structural plan on every rank. A
+    // shared node's limit is already divided by its local rank count.
+    // Send both halves separately so even a byte limit above 2^53 is exact.
+    fn agree_resources(&mut self, bytes: Option<u64>, workers: usize) {
+        let bytes = bytes.unwrap_or(u64::MAX);
+        let local = [
+            (bytes >> 32) as f64,
+            (bytes as u32) as f64,
+            workers as f64,
+            f64::from(cfg!(target_endian = "little") as u8),
+        ];
+        let ranges: Vec<_> = (0..self.size()).map(|r| (4 * r, 4)).collect();
+        let mut all = vec![0.; 4 * self.size()];
+        self.gather_slice(&local, &ranges, &mut all);
+        let mut minimum = u64::MAX;
+        self.plan_workers = 1;
+        self.native_limbs = true;
+        for v in all.chunks_exact(4) {
+            minimum = minimum.min(((v[0] as u64) << 32) | v[1] as u64);
+            self.plan_workers = self.plan_workers.max(v[2] as usize);
+            self.native_limbs &= v[3] == 1.;
+        }
+        self.plan_memory = (minimum != u64::MAX).then_some(minimum);
     }
 
     fn shutdown_owned_inner(&self, source: &str) {
@@ -1458,6 +1483,18 @@ mod tests {
         assert_eq!(world.size(), 2, "probe requires exactly two MPI ranks");
         let context = MpiContext::initialize();
         assert!(context.agree_signature([7; 32]));
+        // Mixed per-process limits, including the low bits of a large
+        // finite limit and a rank for which the OS provides no limit.
+        let mut probe = world;
+        let cap = (1u64 << 56) + 3;
+        let r = world.rank();
+        probe.agree_resources(Some(cap + (1 - r) as u64), 1 + r);
+        assert_eq!(probe.plan_memory, Some(cap));
+        assert_eq!(probe.plan_workers, 2);
+        probe.agree_resources((r == 0).then_some(99), 1);
+        assert_eq!(probe.plan_memory, Some(99));
+        probe.agree_resources(None, 1);
+        assert_eq!(probe.plan_memory, None);
         assert!(!context.agree_signature([world.rank() as u8; 32]));
         assert!(!context.all_succeeded(world.rank() == 0));
         assert!(context.all_succeeded(true));

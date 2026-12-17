@@ -515,7 +515,7 @@ pub(in crate::solver::kkt) fn may_pack_primal(
 /// factor needs no n-by-n staging matrix, only its upper tiles (including
 /// each padded diagonal), the border, and the smaller Schur workspace.
 fn packed_fits(n: usize, m: usize, nnz: usize, workers: usize, implicit: bool) -> bool {
-    if crate::solver::core::worker_budget(workers) < 2 {
+    if super::factor_workers(workers) < 2 {
         return false;
     }
     let h = n as u128;

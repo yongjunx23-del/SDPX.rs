@@ -8,15 +8,11 @@ pub(super) const PARALLEL_ASSEMBLY_FALLBACK_BYTES: usize = 256 << 20;
 /// The node allocation is shared by its local MPI ranks. Process resource
 /// limits apply to this rank alone, including finite limits below the fallback.
 pub(crate) fn effective_memory_bytes() -> Option<u64> {
-    let ranks = crate::mpi::World::get().map_or(1, |w| w.local_size()) as u64;
-    node_memory_bytes()
-        .map(|bytes| bytes / ranks)
-        .into_iter()
-        .chain(process_memory_limit_bytes())
-        .min()
+    match crate::mpi::World::get() {
+        Some(w) => w.plan_memory,
+        None => crate::solver::core::rank_memory_bytes(1),
+    }
 }
-
-pub(super) use sdpx_arithmetic::sys::{node_memory_bytes, process_memory_limit_bytes};
 
 /// Assembly buffer allowance: one eighth of this rank's effective memory.
 /// Cached after the first query; finite limits always override the fallback.

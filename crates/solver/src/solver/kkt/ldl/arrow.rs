@@ -459,7 +459,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         amd: &mut Option<super::AmdOrdering>,
     ) -> Option<Self> {
         let (perm, iperm, info) = amd.as_ref()?;
-        let workers = crate::solver::core::worker_budget(settings.max_threads as usize);
+        let workers = super::factor_workers(settings.max_threads as usize);
         if workers < 2 {
             return None;
         }
