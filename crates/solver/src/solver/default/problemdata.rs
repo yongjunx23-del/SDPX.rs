@@ -494,8 +494,13 @@ where
     /// the slacks balancing it reach that scale (Λ27: max d 7.5e27, final
     /// τ 5.5e-29; Λ19 6.1e25; ising11 2.2). Overshooting the solution scale
     /// costs about one iteration per decade, undershooting about ten.
-    pub(crate) fn unit_start_tau(&self) -> T {
-        unit_start_tau(self.equilibration.d.iter().copied().fold(T::one(), T::max))
+    pub(crate) fn unit_start_tau(&self, disc_gap: Option<T>) -> T {
+        let unit = unit_start_tau(self.equilibration.d.iter().copied().fold(T::one(), T::max));
+        // A rejected primal KKT start still sees the same boosted rows.
+        // Keep any smaller scale already required by equilibration.
+        disc_gap
+            .and_then(|gap| self.disc_start_tau(gap))
+            .map_or(unit, |disc| unit.min(disc))
     }
 
     /// For a product of affine discs the KKT start can look well-scaled
@@ -1248,6 +1253,10 @@ mod start_tau_tests {
         assert!(data.disc_start_tau(gap).is_none());
         data.apply_soc3_lorentz_boosts(&CompositeCone::new(&cones), None);
         assert_eq!(data.disc_start_tau(gap), Some(one.scale_pow2(-40)));
+        assert_eq!(data.unit_start_tau(None), one);
+        assert_eq!(data.unit_start_tau(Some(gap)), one.scale_pow2(-40));
+        data.equilibration.d[0] = one.scale_pow2(50);
+        assert_eq!(data.unit_start_tau(Some(gap)), one.scale_pow2(-50));
         assert_eq!(
             data.disc_start_tau(one.scale_pow2(-200)),
             Some(one.scale_pow2(-64))
@@ -1272,7 +1281,7 @@ mod start_tau_tests {
         let mut data = DefaultProblemData::new(&P, &[1.0, 1.0], &A, &[1.0, 1.0], &cones, &settings);
         let composite = CompositeCone::new(&cones);
         data.equilibrate(&composite, &settings);
-        let tau = data.unit_start_tau();
+        let tau = data.unit_start_tau(None);
         let dmax = data.equilibration.d.iter().copied().fold(1.0, f64::max);
         assert_eq!(tau, f64::min(1.0, 1.0 / dmax));
         tau

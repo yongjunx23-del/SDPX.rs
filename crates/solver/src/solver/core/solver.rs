@@ -1317,7 +1317,9 @@ impl<T: FloatT> Solver<T> {
                     && self.settings.auto_initial_tau
                     && self.settings.initial_tau == T::one()
                 {
-                    let candidate = self.data.unit_start_tau();
+                    let disc_gap = (self.settings.auto_start_scale && !self.has_restart())
+                        .then_some(self.settings.tol_gap_rel);
+                    let candidate = self.data.unit_start_tau(disc_gap);
                     if candidate < T::one() {
                         self.start_tau = Some(candidate);
                     }
