@@ -317,9 +317,10 @@ where
         ldlsolver.set_pool(cones.thread_pool());
 
         let packed_residual = ldlsolver.linear_solver_info().name == "dense_block"
-            && KKT.colptr[n] <= i32::MAX as usize
             && KKT.colptr[n] == triangular_number(n);
-        let residual_runs = if !T::IS_MPFR {
+        // DenseBlockSolver evaluates the packed residual itself. A generic
+        // sparse run map would rescan and store part of the same triangle.
+        let residual_runs = if !T::IS_MPFR && !packed_residual {
             crate::algebra::SymvRuns::new(&KKT)
         } else {
             Default::default()

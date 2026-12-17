@@ -29,6 +29,26 @@ pub(crate) fn parallel_assembly_budget_bytes() -> usize {
     })
 }
 
+/// One clique can prove that padding the remaining entries is cheaper
+/// than storing the offsets of even that clique. Use the same sixfold
+/// allowance as the exact union test, without ever enumerating its pairs.
+fn covers_triangle<T>(n: usize, width: usize) -> bool {
+    let cells = |d: usize| d as u128 * (d as u128 + 1) / 2;
+    let kept = cells(width);
+    let slack = cells(n) - kept;
+    slack * 6 * std::mem::size_of::<(usize, T)>() as u128
+        <= kept * std::mem::size_of::<u32>() as u128
+}
+
+#[test]
+fn clique_packing_accounts_for_offsets_and_padding() {
+    // With f64 CSC, 24 cells of saved offsets pay for six padded entries.
+    assert!(covers_triangle::<f64>(1000, 980));
+    assert!(!covers_triangle::<f64>(1000, 979));
+    assert!(covers_triangle::<f64>(100_000, 100_000));
+    assert!(!covers_triangle::<f64>(100_000, 90_000));
+}
+
 /// A full-column PSD block proves the primal triangle is dense. Otherwise
 /// build the exact union. Stop after counting if a dense layout saves space.
 pub(super) fn sparse_schur_pattern<T: FloatT>(
@@ -38,7 +58,9 @@ pub(super) fn sparse_schur_pattern<T: FloatT>(
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let n = P.n;
     if blocks.iter().any(|b| match &b.scaling {
-        Scaling::Psd(p) => p.columns.len() == n,
+        Scaling::Psd(p) => {
+            p.columns.len() == n || (may_pack && covers_triangle::<T>(n, p.columns.len()))
+        }
         Scaling::OreElim(o) => o.columns.len() == n,
         _ => false,
     }) {
@@ -462,6 +484,28 @@ pub(super) fn auto_plan<T: FloatT>(
     // This is a selection estimate, not a guarantee on symbolic factor fill.
     let r = retained as u128 + retained_aux as u128;
     let reduced_cells = 2 * schur_upper - n + 2 * n * r + r * r;
+    // A dense augmented PSD scaling can exceed the entire allocation
+    // even before factorization. Prefer an admissible packed Schur
+    // triangle to the former six-copy estimate in that case.
+    if !T::IS_MPFR
+        && settings.direct_solve_method == "auto"
+        && cones.iter().all(|c| {
+            matches!(
+                c,
+                SupportedCone::PSDTriangleCone(_) | SupportedCone::ZeroCone(_)
+            )
+        })
+        && cones.iter().zip(&degrees).any(|(c, &d)| {
+            matches!(c, SupportedCone::PSDTriangleCone(psd) if psd.n > 2)
+                && covers_triangle::<T>(A.n, d)
+        })
+        && effective_memory_bytes().is_some_and(|limit| {
+            augmented_cells * std::mem::size_of::<(usize, T)>() as u128 > limit as u128
+        })
+        && super::super::ldl::may_pack_primal(A.n, retained, A.nnz(), settings.max_threads as usize)
+    {
+        return (true, None);
+    }
     if 6 * reduced_cells + factor_cells >= 3 * augmented_cells {
         return (false, None);
     }

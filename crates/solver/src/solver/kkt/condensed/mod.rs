@@ -588,11 +588,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // No extra sparse-expansion coordinates or forced backend.
         let may_pack = !T::IS_MPFR
             && settings.direct_solve_method == "auto"
-            && n >= 128
-            && nr <= 256
-            && nr <= n / 4
-            && (n as u128).pow(2) + n as u128 * nr as u128 + (nr as u128).pow(2)
-                <= 256 * 1024 * 1024
+            && super::ldl::may_pack_primal(n, nr, retained_A.nnz(), settings.max_threads as usize)
             && blocks.iter().all(|b| {
                 matches!(
                     &b.scaling,

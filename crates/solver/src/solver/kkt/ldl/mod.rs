@@ -1,6 +1,7 @@
 pub mod arrow;
 pub mod config;
 mod dense_block;
+pub(super) use dense_block::may_pack_primal;
 pub mod qdldl;
 
 /// AMD permutation, its inverse and the symbolic statistics of one KKT pattern.
