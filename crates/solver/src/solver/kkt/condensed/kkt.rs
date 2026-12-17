@@ -650,7 +650,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
         let normb = self.b.norm_inf();
         let tol =
             settings.iterative_refinement_abstol + settings.iterative_refinement_reltol * normb;
-        let mut norme = self.residual(false, true);
+        let mut norme = self.residual(false, true, Some(tol));
         if !norme.is_finite() || !tol.is_finite() {
             return false;
         }
@@ -667,7 +667,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
                     return false;
                 }
                 crate::algebra::add_assign(self.candidate, self.x);
-                norme = self.residual(true, false);
+                norme = self.residual(true, false, Some(tol));
                 if !norme.is_finite() {
                     return false;
                 }
@@ -758,7 +758,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
             settings.iterative_refinement_abstol + settings.iterative_refinement_reltol * normb;
         let mut norme = match initial_norme {
             Some(n) => n,
-            None => self.residual(false, true),
+            None => self.residual(false, true, None),
         };
         if !norme.is_finite() {
             return false;
@@ -785,7 +785,9 @@ impl<T: FloatT> LocalRefinement<'_, T> {
                 if !self.kernel.solve_raw(&mut z, v, settings) {
                     return false;
                 }
-                let norm = self.kernel.residual_zero_rhs(self.error, &z);
+                let norm = self
+                    .kernel
+                    .refinement_residual(self.error, None, &z, false, None);
                 self.error.negate();
                 self.directions.push(z);
                 if !norm.is_finite() {
@@ -828,7 +830,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
             for (z, &yi) in self.directions.iter().zip(&y) {
                 self.candidate.axpby(yi, z, T::one());
             }
-            let trial = self.residual(true, false);
+            let trial = self.residual(true, false, None);
             if !trial.is_finite() {
                 return false;
             }
@@ -847,12 +849,13 @@ impl<T: FloatT> LocalRefinement<'_, T> {
         true
     }
 
-    fn residual(&mut self, candidate: bool, reuse: bool) -> T {
-        self.kernel.residual(
+    fn residual(&mut self, candidate: bool, reuse: bool, threshold: Option<T>) -> T {
+        self.kernel.refinement_residual(
             self.error,
-            self.b,
+            Some(self.b),
             if candidate { self.candidate } else { self.x },
             reuse && !self.continued,
+            threshold,
         )
     }
 
@@ -1056,7 +1059,21 @@ mod mpi_tests {
             let point = vec![T::one(); n + m];
             let zero = vec![T::zero(); n + m];
             let mut rhs = zero.clone();
-            kkt.residual(&mut rhs, &zero, &point, false);
+            let norm = kkt.residual(&mut rhs, &zero, &point, false);
+            let mut scratch = zero.clone();
+            for threshold in [norm, T::zero()] {
+                let result = kkt.refinement_residual(
+                    &mut scratch,
+                    Some(&zero),
+                    &point,
+                    false,
+                    Some(threshold),
+                );
+                assert_eq!(result, norm);
+                if threshold < norm {
+                    assert_eq!(scratch, rhs);
+                }
+            }
             rhs.negate();
             kkt.setrhs(&rhs[..n], &rhs[n..]);
             let mut actual = zero.clone();

@@ -118,6 +118,15 @@ impl ConeThreading {
                 (!skip(i, &rows)).then_some((cone_cost(cone), cone, rows, ways, measured.get(i)))
             })
             .collect();
+        // Use only this shard in the grain estimate. A global plan can
+        // reserve a core for cones that execute only on a remote rank.
+        let sharded = T::IS_MPFR && jobs.len() < self.cone_ways.len();
+        if sharded {
+            let costs: Vec<_> = jobs.iter().map(|job| job.0 as f64).collect();
+            for (job, ways) in jobs.iter_mut().zip(crate::algebra::planned_ways(&costs, workers)) {
+                job.3 = ways;
+            }
+        }
         jobs.sort_unstable_by_key(|job| job.0);
         // Cones at or below this cost (e.g. PSD(2..4), SOC, orthant) are popped
         // in small batches under a single mutex lock so thousands of tiny cones
@@ -189,10 +198,11 @@ impl ConeThreading {
                             let (_, cone, rows, ways, clock) = batch.pop().unwrap();
                             let _offer = has_board
                                 .then(sdpx_arithmetic::inner_parallel::board::Offer::enter);
-                            let _inner = (self.inner_parallel || self.paired).then(|| {
+                            let extra = sharded && steal && ways > 1;
+                            let _inner = (self.inner_parallel || self.paired || extra).then(|| {
                                 sdpx_arithmetic::inner_parallel::Guard::enter_levels(
-                                    self.inner_parallel,
-                                    self.paired,
+                                    self.inner_parallel || extra,
+                                    self.paired || extra,
                                 )
                             });
                             let began =

@@ -1494,16 +1494,23 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::mpi::all_succeeded(reduced_ok)
     }
 
+    #[cfg(test)]
     fn residual(&mut self, out: &mut [T], rhs: &[T], solution: &[T], reuse_forward: bool) -> T {
-        let timer = crate::receipt::start();
-        let r = self.residual_inner(out, Some(rhs), solution, reuse_forward);
-        crate::receipt::finish("residual", timer);
-        r
+        self.refinement_residual(out, Some(rhs), solution, reuse_forward, None)
     }
 
-    fn residual_zero_rhs(&mut self, out: &mut [T], solution: &[T]) -> T {
+    /// With a threshold, the error vector is scratch if the norm passes.
+    /// A correction, the rounding-floor check and GMRES always see all rows.
+    fn refinement_residual(
+        &mut self,
+        out: &mut [T],
+        rhs: Option<&[T]>,
+        solution: &[T],
+        reuse_forward: bool,
+        threshold: Option<T>,
+    ) -> T {
         let timer = crate::receipt::start();
-        let r = self.residual_inner(out, None, solution, false);
+        let r = self.residual_inner(out, rhs, solution, reuse_forward, threshold);
         crate::receipt::finish("residual", timer);
         r
     }
@@ -1514,6 +1521,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         rhs: Option<&[T]>,
         solution: &[T],
         reuse_forward: bool,
+        threshold: Option<T>,
     ) -> T {
         // A correction or a Krylov trial always requests a fresh product.
         let reuse_forward = reuse_forward
@@ -1552,17 +1560,19 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             a_panel,
             ..
         } = self;
-        // Single process: the linear halves of both sampled products run
-        // first, on the whole pool. Inside the join below the scaling lanes
+        // Run the linear halves first on the whole pool. Inside the join below the scaling lanes
         // hold every other worker, so the linear lanes ran on the calling
         // worker alone (Λ27: the 272k-term adjoint took 11.7 ms median).
         // Each output keeps its operation order (P, linear, then blocks).
         let split = !reuse_forward
-            && world.is_none()
             && pool.as_ref().is_some_and(|p| p.current_num_threads() > 1)
-            && sampled
-                .as_ref()
-                .is_some_and(|(operator, work)| operator.pooled_halves_apply(work, pool.as_ref()));
+            && sampled.as_ref().is_some_and(|(operator, work)| {
+                if world.is_some() {
+                    aligned.is_some() && scaling_lanes.len() > 1 && operator.aligned_jobs(work)
+                } else {
+                    operator.pooled_halves_apply(work, pool.as_ref())
+                }
+            });
         if split {
             let (operator, work) = sampled.as_mut().unwrap();
             P.sym_up().symv(ex, x, -T::one(), T::one());
@@ -1593,7 +1603,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // operation order (the adjoint terms are added in block order after
         // the queue).
         let mut queued = false;
-        if split && aligned.is_none() && scaling_lanes.len() > 1 {
+        if split && scaling_lanes.len() > 1 {
             let pool = pool.as_ref().unwrap();
             let (operator, work) = sampled.as_mut().unwrap();
             let __t = std::time::Instant::now();
@@ -1602,10 +1612,24 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 Some(mut jobs) => {
                     let action = ScalingAction::Apply(false);
                     let workers = (*scaling_workers).min(pool.current_num_threads());
+                    let local_lanes;
+                    let (blocks, lanes, y, x) = match (aligned, &rows) {
+                        (Some(w), Some(((lo, hi), _))) => {
+                            let (i, n) = scaling_parts(blocks, w.size())[w.rank()];
+                            local_lanes = owned_lanes(n, workers);
+                            (
+                                &mut blocks[i..i + n],
+                                &local_lanes[..],
+                                &mut workh[*lo..*hi],
+                                &z[*lo..*hi],
+                            )
+                        }
+                        _ => (&mut blocks[..], &scaling_lanes[..], &mut workh[..], z),
+                    };
                     assign_ways(blocks, action_index(&action), workers);
                     let gemm = Some((pool.as_ref(), (*scaling_tiles).max(1)));
                     pool.install(|| {
-                        jobs.extend(scaling_jobs(blocks, scaling_lanes, workh, z, action, gemm));
+                        jobs.extend(scaling_jobs(blocks, lanes, y, x, action, gemm));
                         crate::algebra::run_queue(jobs, workers);
                     });
                     true
@@ -1752,10 +1776,30 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
             }
         }
+        self.workh_partial = aligned.is_some();
         if let (Some(w), Some(((y0, y1), ranges))) = (aligned, rows) {
+            // Replicated x plus the union of the owned rows is the full
+            // residual. Exchange exact MPFR maxima before shipping PSD rows.
+            if let Some(tol) = threshold.filter(|_| T::IS_MPFR) {
+                let own = &ez[y0..y1];
+                let local = if ex.is_finite() && own.is_finite() {
+                    T::max(ex.norm_inf(), own.norm_inf())
+                } else {
+                    -T::one() // finite sentinel, including for the wire codec
+                };
+                let mut maxima = vec![T::zero(); w.size()];
+                let slots: Vec<_> = (0..w.size()).map(|r| (r, 1)).collect();
+                w.gather_slice(&[local], &slots, &mut maxima);
+                if maxima.iter().any(|&v| v < T::zero()) {
+                    return T::infinity();
+                }
+                let norm = maxima.norm_inf();
+                if norm <= tol {
+                    return norm;
+                }
+            }
             w.gather_subslice(ez, y0..y1, &ranges);
         }
-        self.workh_partial = aligned.is_some();
         if out.is_finite() {
             out.norm_inf()
         } else {

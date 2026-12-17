@@ -556,6 +556,12 @@ pub(super) fn rank_rows<T>(
     (span(&blocks[b0..b0 + len]), ranges)
 }
 
+/// PSD and ORE jobs split individually. Batch adjacent linear-cost rows.
+pub(super) fn owned_lanes(blocks: usize, workers: usize) -> Vec<usize> {
+    let stride = blocks.div_ceil(4 * workers).max(1);
+    (0..blocks).step_by(stride).collect()
+}
+
 /// Scale this rank's blocks of `x` directly into `out` (its row span).
 pub(super) fn scale_owned_into<T: FloatT>(
     world: crate::mpi::World,
@@ -572,10 +578,7 @@ pub(super) fn scale_owned_into<T: FloatT>(
     let timer = crate::receipt::start();
     if let Some(pool) = pool.as_ref().filter(|_| owned.len() > 1) {
         let workers = pool.current_num_threads();
-        // Run the same measured queue as local solves. PSD / ORE blocks
-        // get independent jobs; group adjacent linear-cost rows into lanes.
-        let stride = owned.len().div_ceil(4 * workers);
-        let lanes: Vec<usize> = (0..owned.len()).step_by(stride).collect();
+        let lanes = owned_lanes(owned.len(), workers);
         assign_ways(owned, action_index(&action), workers);
         pool.install(|| {
             let jobs = scaling_jobs(owned, &lanes, out, x, action, gemm);

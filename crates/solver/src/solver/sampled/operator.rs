@@ -409,45 +409,37 @@ impl<T: FloatT> SampledOperator<T> {
                 .for_each(run_block);
         }
         crate::receipt::finish("sampled.adj.local", local_timer);
-        if let Some(world) = world {
-            // Gather per-block adjoint terms in block order; column ranges
-            // may overlap, so the exchange layout is a concatenation.
+        self.add_block_adjoints(y, work);
+    }
+
+    /// Add terms in descriptor order, including shared variable ranges.
+    /// Complete all local jobs before the MPI thread exchanges the terms.
+    pub(crate) fn add_block_adjoints(&self, y: &mut [T], work: &SampledWorkspace<T>) {
+        if let Some(world) = self.mpi_world() {
+            let parts = self.rank_parts(work, world);
+            let (b0, len) = parts[world.rank()];
             let offsets = term_offsets(&self.blocks, SampledBlock::column_count);
-            let gather_ranges: Vec<(usize, usize)> = parts
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(|&(b0, len)| (offsets[b0], offsets[b0 + len] - offsets[b0]))
-                .collect();
-            let (t0, t1) = (offsets[active.start], offsets[active.end]);
-            let mut local = Vec::with_capacity(t1 - t0);
-            for (b, w) in self.blocks[active.clone()].iter().zip(&work.blocks[active]) {
-                let n = b.column_count();
-                if b.basis_cols == 0 {
-                    local.resize(local.len() + n, T::zero());
-                } else {
-                    local.extend_from_slice(&w.adjoint[..n]);
+            let mut all = Vec::new();
+            world.gather_blocks(&parts, &offsets, &mut all, |local| {
+                for i in b0..b0 + len {
+                    let b = &self.blocks[i];
+                    let n = b.column_count();
+                    if b.basis_cols == 0 {
+                        local.resize(local.len() + n, T::zero());
+                    } else {
+                        local.extend_from_slice(&work.blocks[i].adjoint[..n]);
+                    }
                 }
-            }
-            debug_assert_eq!(local.len(), t1 - t0);
-            let mut all = vec![T::zero(); *offsets.last().unwrap()];
-            world.gather_slice(&local, &gather_ranges, &mut all);
+            });
             for (b, off) in self.blocks.iter().zip(&offsets) {
-                if b.basis_cols == 0 {
-                    continue;
-                }
-                for (i, &term) in all[*off..*off + b.column_count()].iter().enumerate() {
-                    y[b.column_start + i] += term;
+                if b.basis_cols != 0 {
+                    for (i, &term) in all[*off..*off + b.column_count()].iter().enumerate() {
+                        y[b.column_start + i] += term;
+                    }
                 }
             }
             return;
         }
-        self.add_block_adjoints(y, work);
-    }
-
-    /// Add the blocks' adjoint terms to `y` in descriptor order, which is
-    /// authoritative even for unsorted rows and shared variable ranges.
-    pub(crate) fn add_block_adjoints(&self, y: &mut [T], work: &SampledWorkspace<T>) {
         for (b, w) in self.blocks.iter().zip(&work.blocks) {
             if b.basis_cols == 0 {
                 continue;
@@ -458,6 +450,10 @@ impl<T: FloatT> SampledOperator<T> {
         }
     }
 
+    pub(crate) fn aligned_jobs(&self, work: &SampledWorkspace<T>) -> bool {
+        self.ordered_rows && work.parts.is_some()
+    }
+
     /// The sampled halves of a pooled residual's two products as one job per
     /// block, for the caller's queue: job `i` evaluates block `i`'s adjoint
     /// terms of `adjoint_alpha·Aᵀz` (added to `y` afterwards by
@@ -465,7 +461,7 @@ impl<T: FloatT> SampledOperator<T> {
     /// to its own rows of `ez`. Each block's arithmetic is that of
     /// `adjoint_blocks_with_pool` and `forward_blocks_with_pool`; jobs carry
     /// their last measured seconds and row count for ordering. `None` where
-    /// those take another path (MPI, unordered rows, serial pool).
+    /// those take another path (unaligned ranks, unordered rows, serial pool).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn block_product_jobs<'a>(
         &'a self,
@@ -480,18 +476,26 @@ impl<T: FloatT> SampledOperator<T> {
         if !self.ordered_rows
             || adjoint_alpha == T::zero()
             || forward_alpha == T::zero()
-            || !self.pooled_halves_apply(work, pool)
+            || !(self.aligned_jobs(work) || self.pooled_halves_apply(work, pool))
         {
             return None;
         }
-        let chunks = block_chunks(&self.blocks, pool);
+        let active = if let Some(world) = self.mpi_world() {
+            let (i, len) = work.parts.as_ref()?[world.rank()];
+            i..i + len
+        } else {
+            0..self.blocks.len()
+        };
+        let blocks = &self.blocks[active.clone()];
+        let work = &mut work.blocks[active];
+        let chunks = block_chunks(blocks, pool);
         let workers = pool?.current_num_threads();
-        assign_block_ways(&mut work.blocks, 0, workers);
-        assign_block_ways(&mut work.blocks, 1, workers);
-        let mut jobs = Vec::with_capacity(self.blocks.len());
+        assign_block_ways(work, 0, workers);
+        assign_block_ways(work, 1, workers);
+        let mut jobs = Vec::with_capacity(blocks.len());
         let mut rest = ez;
         let mut at = 0;
-        for (b, w) in self.blocks.iter().zip(work.blocks.iter_mut()) {
+        for (b, w) in blocks.iter().zip(work) {
             if b.basis_cols == 0 {
                 continue;
             }
