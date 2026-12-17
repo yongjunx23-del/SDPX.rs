@@ -272,7 +272,16 @@ fn gemm<const N: usize>(
     if m == 0 || n == 0 {
         return;
     }
-    if alpha != F::<N>::zero()
+    // Small, narrow updates on a worker with spare lanes spend more time
+    // packing primes and merging CRT than on parallel, correctly rounded
+    // column dots. Leave larger products and serial callers on the usual path.
+    let direct_panel = parallel.is_none()
+        && sdpx_arithmetic::inner_parallel::active()
+        && m.max(n).max(k) <= 224
+        && m.min(n).min(k) <= 64
+        && rayon::current_num_threads() >= 8;
+    if !direct_panel
+        && alpha != F::<N>::zero()
         && (residue_product_profitable::<N>(m as usize, n as usize, k as usize)
             || (N >= 16 && m == n && n == k && m >= 12))
     {

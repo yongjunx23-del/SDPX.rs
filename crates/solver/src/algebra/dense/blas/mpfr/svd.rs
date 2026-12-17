@@ -1683,6 +1683,42 @@ fn build_wy_t<const N: usize>(v: &[F<N>], len: usize, nb: usize, taus: &[F<N>], 
     });
 }
 
+// The output columns are independent. Traverse the entire short chain in
+// one task per column group, keeping the original dot and FMA order. The
+// first nonzero entry of a reflector is the implicit one before its tail.
+fn reflector_chain<'a, const N: usize>(
+    dst: &mut [F<N>],
+    rows: usize,
+    cols: usize,
+    taus: &[F<N>],
+    tail: impl Fn(usize) -> &'a [F<N>] + Sync,
+) {
+    if cols == 0 || taus.is_empty() {
+        return;
+    }
+    let update = |column: &mut [F<N>]| {
+        for (i, &tau) in taus.iter().enumerate().rev() {
+            let v = tail(i);
+            let (first, rest) = column[rows - 1 - v.len()..].split_first_mut().unwrap();
+            let change = -((F::dot_slices(v, rest) + *first) * tau);
+            *first += change;
+            for (ci, &vi) in rest.iter_mut().zip(v) {
+                *ci = vi.mul_add(change, *ci);
+            }
+        }
+    };
+    let work = cols as u128 * taus.len() as u128 * (tail(0).len() + 1) as u128 * w::<N>();
+    let parts = tasks(work, cols);
+    let dst = &mut dst[..rows * cols];
+    if parts > 1 {
+        dst.par_chunks_mut(rows)
+            .with_min_len(cols.div_ceil(parts))
+            .for_each(update);
+    } else {
+        dst.chunks_mut(rows).for_each(update);
+    }
+}
+
 // Packed Householder reconstruction, applied backwards as in SDPX's upstream
 // reflector routines. Initial identity columns also supply all null vectors.
 pub(super) fn apply_reflectors<const N: usize>(
@@ -1697,22 +1733,15 @@ pub(super) fn apply_reflectors<const N: usize>(
 ) {
     const WY_NB: usize = 64;
     let wy_min_n = if N <= 4 { 80 } else { 48 };
-    let mut left_end = n;
-    if uc >= 24 && m >= wy_min_n && n > 16 {
-        let tail_start = n.saturating_sub(12);
-        for k in (tail_start..n).rev() {
-            let a_col = &a[k + 1 + k * m..m + k * m];
-            for j in 0..uc {
-                let col = &mut u[j * m..(j + 1) * m];
-                let mut dot = F::dot_slices(a_col, &col[k + 1..m]) + col[k];
-                dot *= left[k];
-                let ndot = -dot;
-                col[k] += ndot;
-                for (ci, &ai) in col[k + 1..m].iter_mut().zip(a_col) {
-                    *ci = ai.mul_add(ndot, *ci);
-                }
-            }
-        }
+    let wy_left = uc >= 24 && m >= wy_min_n && n > 16;
+    let tail_start = if wy_left { n.saturating_sub(12) } else { 0 };
+    if uc > 0 {
+        reflector_chain(u, m, uc, &left[tail_start..n], |j| {
+            let k = tail_start + j;
+            &a[k + 1 + k * m..m + k * m]
+        });
+    }
+    if wy_left {
         let mut v_blk = vec![F::zero(); m * WY_NB];
         let mut t_mat = vec![F::zero(); WY_NB * WY_NB];
         let mut w1 = vec![F::zero(); WY_NB * uc];
@@ -1812,50 +1841,29 @@ pub(super) fn apply_reflectors<const N: usize>(
             }
             k_end = k0;
         }
-        left_end = 0;
-    }
-    for k in (0..left_end).rev() {
-        let a_col = &a[k + 1 + k * m..m + k * m];
-        let update = |col: &mut [F<N>]| {
-            let mut dot = F::dot_slices(a_col, &col[k + 1..m]) + col[k];
-            dot *= left[k];
-            let ndot = -dot;
-            col[k] += ndot;
-            for (ci, &ai) in col[k + 1..m].iter_mut().zip(a_col) {
-                *ci = ai.mul_add(ndot, *ci);
-            }
-        };
-        let parts = tasks((2 * uc * (m - k)) as u128 * w::<N>(), uc);
-        if parts > 1 {
-            u[..uc * m].par_chunks_mut(m).with_min_len(uc.div_ceil(parts)).for_each(update);
-        } else {
-            for j in 0..uc {
-                update(&mut u[j * m..(j + 1) * m]);
-            }
-        }
     }
     if !v.is_empty() {
         let total_r = n.saturating_sub(1);
-        let mut right_end = total_r;
-        if n >= wy_min_n && total_r > 16 {
-            let tail_start = total_r.saturating_sub(12);
-            crate::algebra::scratch::with_scratch(|v_row: &mut Vec<F<N>>| {
-                for k in (tail_start..total_r).rev() {
-                    v_row.clear();
-                    v_row.extend((k + 2..n).map(|i| a[k + i * m]));
-                    let v_slice: &[F<N>] = v_row;
-                    for j in 0..n {
-                        let col = &mut v[j * n..(j + 1) * n];
-                        let mut dot = F::dot_slices(v_slice, &col[k + 2..n]) + col[k + 1];
-                        dot *= right[k];
-                        let ndot = -dot;
-                        col[k + 1] += ndot;
-                        for (ci, &ai) in col[k + 2..n].iter_mut().zip(v_slice) {
-                            *ci = ai.mul_add(ndot, *ci);
-                        }
-                    }
-                }
+        let wy_right = n >= wy_min_n && total_r > 16;
+        let tail_start = if wy_right {
+            total_r.saturating_sub(12)
+        } else {
+            0
+        };
+        // Pack the strided right reflectors once, shortest first. Tail
+        // lengths are 0, 1, ... so their end offsets are triangular numbers.
+        crate::algebra::scratch::with_scratch(|rows: &mut Vec<F<N>>| {
+            rows.clear();
+            for k in (tail_start..total_r).rev() {
+                rows.extend((k + 2..n).map(|j| a[k + j * m]));
+            }
+            reflector_chain(v, n, n, &right[tail_start..total_r], |j| {
+                let len = total_r - tail_start - j - 1;
+                let end = len * (len + 1) / 2;
+                &rows[end - len..end]
             });
+        });
+        if wy_right {
             let mut v_blk = vec![F::zero(); n * WY_NB];
             let mut t_mat = vec![F::zero(); WY_NB * WY_NB];
             let mut w1 = vec![F::zero(); WY_NB * n];
@@ -1925,32 +1933,7 @@ pub(super) fn apply_reflectors<const N: usize>(
                 );
                 k_end = k0;
             }
-            right_end = 0;
         }
-        crate::algebra::scratch::with_scratch(|v_row: &mut Vec<F<N>>| {
-            for k in (0..right_end).rev() {
-                v_row.clear();
-                v_row.extend((k + 2..n).map(|i| a[k + i * m]));
-                let v_slice: &[F<N>] = v_row;
-                let update = |col: &mut [F<N>]| {
-                    let mut dot = F::dot_slices(v_slice, &col[k + 2..n]) + col[k + 1];
-                    dot *= right[k];
-                    let ndot = -dot;
-                    col[k + 1] += ndot;
-                    for (ci, &ai) in col[k + 2..n].iter_mut().zip(v_slice) {
-                        *ci = ai.mul_add(ndot, *ci);
-                    }
-                };
-                let parts = tasks((2 * n * (n - k)) as u128 * w::<N>(), n);
-                if parts > 1 {
-                    v[..n * n].par_chunks_mut(n).with_min_len(n.div_ceil(parts)).for_each(update);
-                } else {
-                    for j in 0..n {
-                        update(&mut v[j * n..(j + 1) * n]);
-                    }
-                }
-            }
-        });
     }
 }
 
@@ -2822,6 +2805,43 @@ mod invit_tests {
     fn inverse_vectors_1024() {
         cases::<16>();
         normal_cases::<16>();
+    }
+
+    #[test]
+    fn reflector_groups_preserve_each_column_and_padding() {
+        use sdpx_arithmetic::inner_parallel::Guard;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let mut seed = 8421;
+        for (m, n, uc) in [(21, 17, 5), (55, 49, 0), (71, 67, 51)] {
+            let mut a: Vec<F<8>> = (0..m * n).map(|_| f(lcg(&mut seed) - 0.5)).collect();
+            let mut left = vec![F::zero(); n];
+            let mut right = vec![F::zero(); n - 1];
+            reduce_bidiagonal(
+                &mut a,
+                m,
+                n,
+                &mut vec![F::zero(); n],
+                &mut vec![F::zero(); n - 1],
+                &mut left,
+                &mut right,
+                &mut vec![F::zero(); 2 * m],
+            );
+            let u: Vec<F<8>> = (0..m * uc + 1).map(|_| f(lcg(&mut seed) - 0.5)).collect();
+            let v: Vec<F<8>> = (0..n * n + 1).map(|_| f(lcg(&mut seed) - 0.5)).collect();
+            let run = |parallel| {
+                let _guard = Guard::enter_levels(parallel, false);
+                let (mut x, mut y) = (u.clone(), v.clone());
+                apply_reflectors(&a, m, n, &left, &right, &mut x, uc, &mut y);
+                assert_eq!(x[m * uc], u[m * uc]);
+                assert_eq!(y[n * n], v[n * n]);
+                (x, y)
+            };
+            let serial = run(false);
+            assert_eq!(serial, pool.install(|| run(true)));
+        }
     }
 
     #[test]
