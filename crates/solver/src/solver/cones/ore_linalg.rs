@@ -780,6 +780,54 @@ pub(super) fn congruence<T: FloatT>(
     symmetrize(n, out);
 }
 
+/// Only the current panel depends on the preceding pivot. Each strip of
+/// remaining rows can consume that panel in the same order independently.
+/// Some callers reuse diagonal reciprocals in the backward substitution;
+/// the norm-only path keeps its direct divisions.
+fn solve_lower<T: FloatT>(l: &[T], out: &mut [T], mut inverse: Option<&mut [T]>) {
+    const PANEL: usize = 64;
+    const ROWS: usize = 16;
+    let dim = out.len();
+    // These products also run from individual KKT solves outside a cone
+    // batch. Borrow the calling pool, never create a nested one.
+    let _guard =
+        rayon::current_thread_index().map(|_| sdpx_arithmetic::inner_parallel::Guard::enter());
+    let width = if tasks::<T>(dim * PANEL, dim) > 1 {
+        PANEL
+    } else {
+        dim.max(1)
+    };
+    for first in (0..dim).step_by(width) {
+        let end = (first + width).min(dim);
+        let (solved, tail) = out.split_at_mut(end);
+        for j in first..end {
+            let col = &l[j * dim..];
+            let x = if let Some(inv) = inverse.as_deref_mut() {
+                inv[j] = col[j].recip();
+                solved[j] * inv[j]
+            } else {
+                solved[j] / col[j]
+            };
+            solved[j] = x;
+            for i in j + 1..end {
+                solved[i] -= col[i] * x;
+            }
+        }
+        if !tail.is_empty() {
+            pieces::<T>(tail, ROWS, (end - first) * (dim - end), |k, rows| {
+                let offset = end + k * ROWS;
+                for j in first..end {
+                    let x = solved[j];
+                    let col = &l[j * dim + offset..];
+                    for (y, &a) in rows.iter_mut().zip(col) {
+                        *y -= a * x;
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Solve `L Lᵀ out = v` given lower Cholesky factor `l` (`dim × dim`,
 /// column-major), without forming `(L Lᵀ)⁻¹`. Uses `blas::dtrsv` for binary64
 /// and exact dots for wide precision.
@@ -801,16 +849,7 @@ pub(super) fn cholesky_solve<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
     }
     crate::algebra::scratch::with_scratch(|inv_diag: &mut Vec<T>| {
         inv_diag.resize(dim, T::zero());
-        for j in 0..dim {
-            let lj = &l[j * dim..];
-            let inv_d = lj[j].recip();
-            inv_diag[j] = inv_d;
-            let yj = out[j] * inv_d;
-            out[j] = yj;
-            for i in j + 1..dim {
-                out[i] -= lj[i] * yj;
-            }
-        }
+        solve_lower(l, &mut out[..dim], Some(inv_diag));
         // Backward solve: Lᵀ x = y (contiguous column `j` of L read by `dot_slices`).
         for j in (0..dim).rev() {
             let lj = &l[j * dim..];
@@ -840,16 +879,8 @@ pub(super) fn cholesky_norm<T: FloatT>(dim: usize, l: &[T], mut w: Vec<T>) -> T 
         };
         return T::from_f64(q).unwrap();
     }
-    let mut q = T::zero();
-    for j in 0..dim {
-        let lj = &l[j * dim..];
-        let wj = w[j] / lj[j];
-        q += wj * wj;
-        for i in j + 1..dim {
-            w[i] -= lj[i] * wj;
-        }
-    }
-    q
+    solve_lower(l, &mut w[..dim], None);
+    w[..dim].iter().fold(T::zero(), |q, &x| q + x * x)
 }
 
 /// Apply `out = L Lᵀ v` given lower Cholesky factor `l` (`dim × dim`,
@@ -873,20 +904,30 @@ pub(super) fn cholesky_apply<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
     }
     crate::algebra::scratch::with_scratch(|u: &mut Vec<T>| {
         u.resize(dim, T::zero());
-        // u[j] = (Lᵀ v)[j] = dot(L[j..dim, j], v[j..dim]) (contiguous!)
-        for j in 0..dim {
-            let lj = &l[j * dim..];
-            u[j] = T::dot_slices(&lj[j..dim], &v[j..dim]);
-        }
-        // out = L u = Σ_j u[j] * L[j..dim, j]
-        out[..dim].fill(T::zero());
-        for j in 0..dim {
-            let uj = u[j];
-            let lj = &l[j * dim..];
-            for i in j..dim {
-                out[i] += lj[i] * uj;
+        const ROWS: usize = 16;
+        let _guard =
+            rayon::current_thread_index().map(|_| sdpx_arithmetic::inner_parallel::Guard::enter());
+        let work = dim * dim / 2;
+        let width = if tasks::<T>(work, dim) > 1 { ROWS } else { dim };
+        // Lᵀ v has independent contiguous dots. For L u, own rows and
+        // accumulate columns in ascending order, including the diagonal.
+        pieces::<T>(u, width, work, |k, rows| {
+            for (j, y) in (k * width..).zip(rows) {
+                let col = &l[j * dim..];
+                *y = T::dot_slices(&col[j..dim], &v[j..dim]);
             }
-        }
+        });
+        pieces::<T>(&mut out[..dim], width, work, |k, rows| {
+            let first = k * width;
+            rows.fill(T::zero());
+            for (j, &x) in u[..first + rows.len()].iter().enumerate() {
+                let lo = j.saturating_sub(first);
+                let col = &l[j * dim + first + lo..];
+                for (y, &a) in rows[lo..].iter_mut().zip(col) {
+                    *y += a * x;
+                }
+            }
+        });
     });
 }
 

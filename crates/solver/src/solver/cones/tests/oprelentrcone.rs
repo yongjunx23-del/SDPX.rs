@@ -1,5 +1,42 @@
 use super::*;
 
+#[test]
+fn wide_triangular_products_keep_the_serial_rounding_order() {
+    use num_traits::{FromPrimitive, Zero};
+    use sdpx_arithmetic::{Bits256 as F, Scalar};
+    let n = 211;
+    let mut l = vec![F::zero(); n * n];
+    for j in 0..n {
+        for i in j..n {
+            l[j * n + i] = F::from_f64(if i == j {
+                1.1 + j as f64 / 997.0
+            } else {
+                ((17 * i + 23 * j) % 43) as f64 / 1043.0 - 0.021
+            })
+            .unwrap();
+        }
+    }
+    let x: Vec<_> = (0..n)
+        .map(|i| F::from_f64(i as f64 / 98.3 - 1.0).unwrap())
+        .collect();
+    let run = || {
+        let mut y = vec![F::zero(); n];
+        let mut z = y.clone();
+        cholesky_apply(n, &l, &x, &mut y);
+        cholesky_solve(n, &l, &y, &mut z);
+        let q = cholesky_norm(n, &l, x.clone());
+        (y, z, q)
+    };
+    let serial = run();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    assert_eq!(serial, pool.install(run));
+    let tol: F = "1e-70".parse().unwrap();
+    assert!(serial.1.iter().zip(x).all(|(&a, b)| (a - b).abs() < tol));
+}
+
 // Deterministic interior point: X, Y = I + small symmetric perturbations,
 // T = D(X, Y) + margin·I (built through the oracle's own Ẑ shift).
 fn point(n: usize, seed: u64) -> Vec<f64> {
