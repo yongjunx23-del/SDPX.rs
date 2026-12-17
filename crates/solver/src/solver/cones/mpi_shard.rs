@@ -252,7 +252,8 @@ impl<T: FloatT> CompositeCone<T> {
         true
     }
 
-    /// Common MPI evaluate + allgather step returning `(results, all, widths, offsets)`.
+    /// Exchange each owner's trailing `width_of` values. Any prefix of a
+    /// result stays local, for instance a prepared affine direction.
     #[allow(clippy::type_complexity)]
     fn mpi_sharded_eval(
         &mut self,
@@ -282,8 +283,7 @@ impl<T: FloatT> CompositeCone<T> {
         world.gather_blocks(&blocks, &offsets, &mut all, |local| {
             for (i, data) in &results {
                 if widths[*i] > 0 {
-                    debug_assert_eq!(data.len(), widths[*i]);
-                    local.extend_from_slice(data);
+                    local.extend_from_slice(&data[data.len() - widths[*i]..]);
                 }
             }
         });
@@ -352,8 +352,8 @@ impl<T: FloatT> CompositeCone<T> {
         );
     }
 
-    /// Rank-sharded `combined_shift_impl`: `[shift | step_z | step_s]`
-    /// per cone packed as one field.
+    /// A prepared PSD shift reads its owner's transformed directions
+    /// without modifying them, so only the shift crosses ranks.
     pub(super) fn combined_shift_sharded(
         &mut self,
         world: crate::mpi::World,
@@ -365,9 +365,16 @@ impl<T: FloatT> CompositeCone<T> {
     ) {
         let (results, all, widths, offsets) = self.mpi_sharded_eval(
             world,
-            |c| 3 * c.numel(),
+            |c| if prepared { c.numel() } else { 3 * c.numel() },
             |_i, cone, r| {
                 let n = r.len();
+                if prepared {
+                    if let SupportedCone::PSDTriangleCone(psd) = cone {
+                        let mut shift = vec![T::zero(); n];
+                        psd.combined_shift_prepared(&mut shift, &step_z[r.clone()], &step_s[r], σμ);
+                        return shift;
+                    }
+                }
                 let mut buf = vec![T::zero(); 3 * n];
                 let (sh, rest) = buf.split_at_mut(n);
                 let (sz, ss) = rest.split_at_mut(n);
@@ -383,8 +390,10 @@ impl<T: FloatT> CompositeCone<T> {
             let r = self.rng_cones[i].clone();
             let n = r.len();
             shift[r.clone()].copy_from_slice(&data[..n]);
-            step_z[r.clone()].copy_from_slice(&data[n..2 * n]);
-            step_s[r].copy_from_slice(&data[2 * n..3 * n]);
+            if data.len() > n {
+                step_z[r.clone()].copy_from_slice(&data[n..2 * n]);
+                step_s[r].copy_from_slice(&data[2 * n..3 * n]);
+            }
         };
         for (i, data) in &results {
             if widths[*i] == 0 {
@@ -459,8 +468,8 @@ impl<T: FloatT> CompositeCone<T> {
     /// cap-insensitive, so the result is bitwise identical) plus every
     /// stateless symmetric cone, then exchanges per-cone bounds. Fills
     /// `sym_step_bounds` for every symmetric cone and, for `prepared`,
-    /// returns the rewritten `(dz, ds)` slices of every PSD cone for the
-    /// caller to scatter.
+    /// returns the local `[dz | ds]` slices for the following shift.
+    /// Ownership is fixed between the affine and corrector calculations.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mpi_step_bounds(
         &mut self,
@@ -472,12 +481,11 @@ impl<T: FloatT> CompositeCone<T> {
         settings: &CoreSettings<T>,
         αmax: T,
         prepared: bool,
-    ) -> Vec<(usize, Vec<T>, Vec<T>)> {
+    ) -> Vec<(usize, Vec<T>)> {
         self.sym_step_bounds.resize(self.cones.len(), (αmax, αmax));
-        let mut writes = Vec::new();
-        self.mpi_sharded_gather(
+        let (mut local, all, widths, offsets) = self.mpi_sharded_eval(
             world,
-            |c| if prepared { 2 * c.numel() + 2 } else { 2 },
+            |_| 2,
             |_i, cone, r| {
                 if !cone.is_symmetric() {
                     return Vec::new();
@@ -507,18 +515,24 @@ impl<T: FloatT> CompositeCone<T> {
                 );
                 vec![αz, αs]
             },
-            |this, i, data, sharded| {
-                if !this.cones[i].is_symmetric() {
-                    return;
-                }
-                if sharded && prepared {
-                    let n = this.rng_cones[i].len();
-                    writes.push((i, data[..n].to_vec(), data[n..2 * n].to_vec()));
-                }
-                let len = data.len();
-                this.sym_step_bounds[i] = (data[len - 2], data[len - 1]);
-            },
         );
-        writes
+        for (i, values) in &local {
+            if widths[*i] == 0 && self.cones[*i].is_symmetric() {
+                self.sym_step_bounds[*i] = (values[0], values[1]);
+            }
+        }
+        for (i, &width) in widths.iter().enumerate() {
+            if width > 0 {
+                self.sym_step_bounds[i] = (all[offsets[i]], all[offsets[i] + 1]);
+            }
+        }
+        local.retain_mut(|(_, values)| {
+            if values.len() <= 2 {
+                return false;
+            }
+            values.truncate(values.len() - 2);
+            true
+        });
+        local
     }
 }

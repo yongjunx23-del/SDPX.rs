@@ -453,10 +453,11 @@ where
         {
             if let Some(world) = self.mpi_world() {
                 let writes = self.mpi_step_bounds(world, dz, ds, z, s, settings, αmax, true);
-                for (i, wz, ws) in writes {
+                for (i, values) in writes {
                     let r = self.rng_cones[i].clone();
-                    dz[r.clone()].copy_from_slice(&wz);
-                    ds[r].copy_from_slice(&ws);
+                    let (wz, ws) = values.split_at(r.len());
+                    dz[r.clone()].copy_from_slice(wz);
+                    ds[r].copy_from_slice(ws);
                 }
                 return self.fold_step_bounds(αmax, true, None, |cone, rows, cap| {
                     cone.step_length(
