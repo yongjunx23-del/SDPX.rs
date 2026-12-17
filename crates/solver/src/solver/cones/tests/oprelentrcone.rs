@@ -2,9 +2,13 @@ use super::*;
 
 #[test]
 fn wide_triangular_products_keep_the_serial_rounding_order() {
+    verify_triangular_products(211);
+    verify_triangular_products(277); // panels with an uneven tail
+}
+
+fn verify_triangular_products(n: usize) {
     use num_traits::{FromPrimitive, Zero};
     use sdpx_arithmetic::{Bits256 as F, Scalar};
-    let n = 211;
     let mut l = vec![F::zero(); n * n];
     for j in 0..n {
         for i in j..n {
@@ -34,7 +38,10 @@ fn wide_triangular_products_keep_the_serial_rounding_order() {
         .unwrap();
     assert_eq!(serial, pool.install(run));
     let tol: F = "1e-70".parse().unwrap();
-    assert!(serial.1.iter().zip(x).all(|(&a, b)| (a - b).abs() < tol));
+    assert!(serial.1.iter().zip(&x).all(|(&a, &b)| (a - b).abs() < tol));
+    let mut inv_x = vec![F::zero(); n];
+    cholesky_solve(n, &l, &x, &mut inv_x);
+    assert!((serial.2 - F::dot_slices(&x, &inv_x)).abs() < tol);
 }
 
 // Deterministic interior point: X, Y = I + small symmetric perturbations,

@@ -780,28 +780,35 @@ pub(super) fn congruence<T: FloatT>(
     symmetrize(n, out);
 }
 
-/// Only the current panel depends on the preceding pivot. Each strip of
-/// remaining rows can consume that panel in the same order independently.
-/// Some callers reuse diagonal reciprocals in the backward substitution;
-/// the norm-only path keeps its direct divisions.
+// A panel's rounding boundaries must not depend on the number of workers.
+// Below four panels the direct substitution avoids strided gathers.
+const DOT_PANEL_MIN: usize = 4 * BASE;
+
+#[inline]
+fn row_dot<T: FloatT>(l: &[T], dim: usize, i: usize, x: &[T], first: usize) -> T {
+    T::dot_fma(
+        x.iter()
+            .enumerate()
+            .map(|(j, v)| (&l[(first + j) * dim + i], v)),
+    )
+}
+
+/// L x = b. Only the current panel depends on the preceding pivot.
+/// Remaining rows consume the solved panel as independent exact dots.
 fn solve_lower<T: FloatT>(l: &[T], out: &mut [T], mut inverse: Option<&mut [T]>) {
-    const PANEL: usize = 64;
-    const ROWS: usize = 16;
     let dim = out.len();
-    // These products also run from individual KKT solves outside a cone
-    // batch. Borrow the calling pool, never create a nested one.
+    let panel = dim >= DOT_PANEL_MIN;
+    let width = if panel { BASE } else { dim.max(1) };
     let _guard =
         rayon::current_thread_index().map(|_| sdpx_arithmetic::inner_parallel::Guard::enter());
-    let width = if tasks::<T>(dim * PANEL, dim) > 1 {
-        PANEL
-    } else {
-        dim.max(1)
-    };
     for first in (0..dim).step_by(width) {
         let end = (first + width).min(dim);
         let (solved, tail) = out.split_at_mut(end);
         for j in first..end {
             let col = &l[j * dim..];
+            if panel && j > first {
+                solved[j] = solved[j] - row_dot(l, dim, j, &solved[first..j], first);
+            }
             let x = if let Some(inv) = inverse.as_deref_mut() {
                 inv[j] = col[j].recip();
                 solved[j] * inv[j]
@@ -809,19 +816,17 @@ fn solve_lower<T: FloatT>(l: &[T], out: &mut [T], mut inverse: Option<&mut [T]>)
                 solved[j] / col[j]
             };
             solved[j] = x;
-            for i in j + 1..end {
-                solved[i] -= col[i] * x;
+            if !panel {
+                for i in j + 1..end {
+                    solved[i] -= col[i] * x;
+                }
             }
         }
         if !tail.is_empty() {
+            const ROWS: usize = 16;
             pieces::<T>(tail, ROWS, (end - first) * (dim - end), |k, rows| {
-                let offset = end + k * ROWS;
-                for j in first..end {
-                    let x = solved[j];
-                    let col = &l[j * dim + offset..];
-                    for (y, &a) in rows.iter_mut().zip(col) {
-                        *y -= a * x;
-                    }
+                for (i, y) in (end + k * ROWS..).zip(rows) {
+                    *y -= row_dot(l, dim, i, &solved[first..end], first);
                 }
             });
         }
@@ -850,14 +855,28 @@ pub(super) fn cholesky_solve<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
     crate::algebra::scratch::with_scratch(|inv_diag: &mut Vec<T>| {
         inv_diag.resize(dim, T::zero());
         solve_lower(l, &mut out[..dim], Some(inv_diag));
-        // Backward solve: Lᵀ x = y (contiguous column `j` of L read by `dot_slices`).
-        for j in (0..dim).rev() {
-            let lj = &l[j * dim..];
-            let mut s = out[j];
-            if j + 1 < dim {
-                s -= T::dot_slices(&lj[j + 1..dim], &out[j + 1..dim]);
+        // Lᵀ x = y. A solved panel is contiguous in every earlier column.
+        let _guard =
+            rayon::current_thread_index().map(|_| sdpx_arithmetic::inner_parallel::Guard::enter());
+        let width = if dim >= DOT_PANEL_MIN { BASE } else { dim };
+        for first in (0..dim).step_by(width).rev() {
+            let end = (first + width).min(dim);
+            for j in (first..end).rev() {
+                let mut value = out[j];
+                if j + 1 < end {
+                    value -= T::dot_slices(&l[j * dim + j + 1..j * dim + end], &out[j + 1..end]);
+                }
+                out[j] = value * inv_diag[j];
             }
-            out[j] = s * inv_diag[j];
+            if first > 0 {
+                const ROWS: usize = 8;
+                let (rest, solved) = out[..end].split_at_mut(first);
+                pieces::<T>(rest, ROWS, first * (end - first), |k, rows| {
+                    for (j, y) in (k * ROWS..).zip(rows) {
+                        *y -= T::dot_slices(&l[j * dim + first..j * dim + end], solved);
+                    }
+                });
+            }
         }
     });
 }
@@ -919,6 +938,12 @@ pub(super) fn cholesky_apply<T: FloatT>(dim: usize, l: &[T], v: &[T], out: &mut 
         });
         pieces::<T>(&mut out[..dim], width, work, |k, rows| {
             let first = k * width;
+            if dim >= DOT_PANEL_MIN {
+                for (i, y) in (first..).zip(rows) {
+                    *y = row_dot(l, dim, i, &u[..=i], 0);
+                }
+                return;
+            }
             rows.fill(T::zero());
             for (j, &x) in u[..first + rows.len()].iter().enumerate() {
                 let lo = j.saturating_sub(first);
