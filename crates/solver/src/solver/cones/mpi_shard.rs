@@ -450,33 +450,6 @@ impl<T: FloatT> CompositeCone<T> {
         (α, β)
     }
 
-    /// Rank-sharded `compute_barrier`: per-cone barrier exchanged and
-    /// summed in cone order on every rank.
-    pub(super) fn compute_barrier_sharded(
-        &mut self,
-        world: crate::mpi::World,
-        z: &[T],
-        s: &[T],
-        dz: &[T],
-        ds: &[T],
-        α: T,
-    ) -> T {
-        let mut per_cone: Vec<Option<T>> = vec![None; self.cones.len()];
-        self.mpi_sharded_gather(
-            world,
-            |_| 1,
-            |_i, cone, r| {
-                vec![cone.compute_barrier(&z[r.clone()], &s[r.clone()], &dz[r.clone()], &ds[r], α)]
-            },
-            |_, i, data, _| per_cone[i] = Some(data[0]),
-        );
-        let mut barrier = T::zero();
-        for v in per_cone.iter().flatten() {
-            barrier += *v;
-        }
-        barrier
-    }
-
     /// Rank-sharded symmetric-cone step evaluation shared by
     /// `step_length` and `prepare_affine_bounds`. Each rank evaluates
     /// only its owned PSD cones (at the global cap — the min-fold is

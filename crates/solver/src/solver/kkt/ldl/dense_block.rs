@@ -3,10 +3,7 @@
 use crate::algebra::{CscMatrix, VectorMath};
 use crate::solver::{
     core::CoreSettings,
-    kkt::{
-        direct::{BoxedDirectLDLSolver, DirectLDLSolver},
-        HasLinearSolverInfo, LinearSolverInfo,
-    },
+    kkt::{direct::DirectLDLSolver, HasLinearSolverInfo, LinearSolverInfo},
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -25,7 +22,7 @@ pub(super) struct DenseBlockSolver {
     world: Option<crate::mpi::World>,
     y: Vec<f64>,
     s: Vec<f64>,
-    fallback: Option<BoxedDirectLDLSolver<f64>>,
+    fallback: Option<Box<super::qdldl::QDLDLDirectLDLSolver<f64>>>,
     use_dense: bool,
     retry_shift: f64,
     packed_leading: bool,
@@ -204,7 +201,7 @@ impl DenseBlockSolver {
         if !self.world.map_or(filled, |w| w.all_true(filled)) {
             return false;
         }
-        let rule = self.pivot_rule();
+        let rule = super::pivot_rule(&self.settings);
         let timer = crate::receipt::start();
         if let Some(tiles) = &mut self.h_tiles {
             let tile = tile_size(n);
@@ -348,15 +345,6 @@ impl DenseBlockSolver {
         y_ok && self.valid_factor(&self.s, m)
     }
 
-    /// `(eps, delta)` of the dynamic pivot rule, when enabled: a Cholesky
-    /// pivot at or below `eps` is replaced by `delta`, as in the sparse LDL.
-    fn pivot_rule(&self) -> Option<(f64, f64)> {
-        self.settings.dynamic_regularization_enable.then_some((
-            self.settings.dynamic_regularization_eps,
-            self.settings.dynamic_regularization_delta,
-        ))
-    }
-
     fn valid_factor(&self, a: &[f64], n: usize) -> bool {
         let dyn_en = self.settings.dynamic_regularization_enable;
         let dyn_eps = self.settings.dynamic_regularization_eps;
@@ -459,18 +447,13 @@ impl DenseBlockSolver {
     }
 
     fn factor_csc(&mut self, k: &CscMatrix<f64>) -> bool {
-        if self.fallback.is_none() {
-            let solver: BoxedDirectLDLSolver<f64> = Box::new(
-                super::qdldl::QDLDLDirectLDLSolver::new(k, &self.signs, &self.settings, None),
-            );
-            self.fallback = Some(solver);
-        }
-        let solver = self.fallback.as_mut().unwrap();
-        solver.set_pool(self.pool.clone());
-        // Fallback can be dormant across many dense updates. Synchronize all
-        // current values, including the caller's temporary static shift.
-        solver.update_prefix(&k.nzval);
-        solver.refactor(k)
+        super::qdldl::QDLDLDirectLDLSolver::refactor_fallback(
+            &mut self.fallback,
+            k,
+            &self.signs,
+            &self.settings,
+            None,
+        )
     }
 }
 

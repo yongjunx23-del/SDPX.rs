@@ -1063,8 +1063,8 @@ PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta
         pk.a_colptr[pk.n] = pk.a_rowval.size();
     }
     pk.p_colptr.assign(pk.n + 1, 0);
-    if (head) pk.cones.push_back(sdpx_cone{1,0,static_cast<uint64_t>(head),sdpx_scalars{}});
-    pk.cones.resize(pk.cones.size() + prob.n_disc, sdpx_cone{2,0,3,sdpx_scalars{}});
+    if (head) pk.cones.push_back(sdpx_cone{1, 0, static_cast<uint64_t>(head)});
+    pk.cones.resize(pk.cones.size() + prob.n_disc, sdpx_cone{2, 0, 3});
     mpfr_clears(one, zero, neg_re, (mpfr_ptr)0);
     return pk;
 }

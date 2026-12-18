@@ -1105,8 +1105,8 @@ mod tests {
 
     #[test]
     fn balanced_partition_and_joined_failure_own_each_row_once() {
-        let kinds = vec![SupportedConeT::<f64>::NonnegativeConeT(4096); 4];
-        let mut cones: Vec<_> = kinds.iter().map(make_cone).collect();
+        let kinds = vec![SupportedConeT::NonnegativeConeT(4096); 4];
+        let mut cones: Vec<_> = kinds.iter().map(make_cone::<f64>).collect();
         let threading = ConeThreading::new(&cones, 2, None, None).unwrap().unwrap();
         assert_eq!(threading.pool.current_num_threads(), 2);
         assert_eq!(threading.lanes.len(), 4);

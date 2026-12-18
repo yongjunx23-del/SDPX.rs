@@ -1,5 +1,6 @@
 """End-to-end tests for python/sdpx.py (`.sdpxb` codec + `libsdpx` ctypes FFI)."""
 
+import ctypes
 import decimal
 import fractions
 import json
@@ -15,6 +16,17 @@ import sdpx  # noqa: E402
 
 
 class TestSdpxWireAndBinary(unittest.TestCase):
+    def test_string_batches_use_wire_without_float_roundtrip(self):
+        data = ['1.000000000000000000000000000000000000001', '-0.625']
+        keep = []
+        buf = sdpx._make_scalars(data, 256, keep)
+        self.assertEqual(buf.kind, 2)
+        self.assertEqual(buf.count, len(data))
+        self.assertEqual(ctypes.string_at(buf.wire, buf.count * buf.reserved), sdpx.encode_wire(data, 256))
+        for tag in (4, 5, 6):
+            with self.assertRaises(ValueError):
+                sdpx.Cone(tag, 3)
+
     def test_wire_roundtrip_53_128_256(self):
         vals53 = [0.0, -0.0, 1.0, -2.5, 1e-12, 3.141592653589793]
         raw53 = sdpx.encode_wire(vals53, 53)

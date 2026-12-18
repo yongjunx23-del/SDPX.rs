@@ -3,7 +3,7 @@ use crate::algebra::{MatrixShape, VectorMath};
 use super::*;
 
 // --------------------------------------
-// Traits and blanket implementations for Exponential and PowerCones
+// Traits and blanket implementations for symmetric cones
 // -------------------------------------
 
 // Operations supported on symmetric cones only

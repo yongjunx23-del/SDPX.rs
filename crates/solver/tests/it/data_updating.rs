@@ -10,7 +10,7 @@ fn updating_test_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
     DefaultSettings<f64>,
 ) {
     // huge values to ensure equilibration

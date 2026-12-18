@@ -184,43 +184,6 @@ pub(super) fn tridiagonal_dc_eig<const N: usize>(
     Ok(())
 }
 
-/// Compute the full eigendecomposition of symmetric tridiagonal `(d, e)` and
-/// post-multiply `q <- q * Z` in place (`q` is `n × n`, column-major).
-/// Returns `Err(())` on any numerical anomaly so the caller can fall back to
-/// `tridiagonal_ql`.
-#[cfg(test)]
-pub(super) fn tridiagonal_dc<const N: usize>(
-    d: &mut [F<N>],
-    e: &mut [F<N>],
-    q: &mut [F<N>],
-    n: usize,
-) -> Result<(), ()> {
-    if n == 0 || q.is_empty() {
-        return Ok(());
-    }
-    let mut z = vec![F::zero(); n * n];
-    tridiagonal_dc_eig(d, e, &mut z, n)?;
-    // Apply Q <- Q * Z in one Level-3 RNS-BLAS GEMM.
-    let mut q_out = vec![F::zero(); n * n];
-    F::xgemm(
-        b'N',
-        b'N',
-        n as i32,
-        n as i32,
-        n as i32,
-        F::one(),
-        &q[..n * n],
-        n as i32,
-        &z,
-        n as i32,
-        F::zero(),
-        &mut q_out,
-        n as i32,
-    );
-    q[..n * n].copy_from_slice(&q_out);
-    Ok(())
-}
-
 /// Recursive Cuppen solve: overwrites `d[..m]` with sorted ascending
 /// eigenvalues and `z[..m*m]` with the corresponding column-major orthogonal
 /// eigenvectors of `tridiag(d, e[..m-1])`.

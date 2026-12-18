@@ -37,7 +37,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         if self.sampled.is_none()
             || self.mpi_world().is_some()
             || !self.blocks.iter().all(|b| match &b.scaling {
-                Scaling::Psd(p) => p.sampled.is_some(),
+                Scaling::Psd(p) => p.kind.sampled().is_some(),
                 Scaling::Zero => true,
                 _ => false,
             })
@@ -49,143 +49,30 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         if !self.reduced.replace_border(&operator.linear().nzval) {
             return false;
         }
-        if new_basis {
-            // Duplicate-column maps and cached residues depend on Q.
-            self.set_sampled_operator(operator);
-        } else {
-            for b in &mut self.blocks {
-                if let Scaling::Psd(p) = &mut b.scaling {
-                    p.sampled.as_mut().unwrap().operator = Arc::clone(&operator);
+        for block in &mut self.blocks {
+            if let Scaling::Psd(p) = &mut block.scaling {
+                let PsdKind::Sampled(s) = &mut p.kind else {
+                    unreachable!()
+                };
+                if new_basis {
+                    s.work = SampledSchurWorkspace::new(&operator.blocks()[s.block]);
                 }
+                s.operator = Arc::clone(&operator);
             }
-            self.sampled.as_mut().unwrap().0 = operator;
+        }
+        let (op, work) = self.sampled.as_mut().unwrap();
+        *op = operator;
+        if new_basis {
+            // Only the basis-dependent caches change. Keep the symbolic
+            // destinations, publication buffers and RHS scratch in place.
+            *work = SampledWorkspace::new(op);
+            work.enable_basis_caches();
+            self.plan_threads = 0;
+            self.refresh_parallel_plan();
         }
         true
     }
-    fn set_sampled_operator(&mut self, operator: Arc<SampledOperator<T>>) {
-        self.matching_psd = None;
-        // Condense and recover through Rinv and apply H through G. The
-        // rank that updates the basis also consumes both inverse products.
-        let sparse_schur = self.schur_nnz != triangular_number(self.n);
-        for (bi, sampled_block) in operator.blocks().iter().enumerate() {
-            if let Some(block) = self
-                .blocks
-                .iter_mut()
-                .find(|b| b.rows.start == sampled_block.row_start)
-            {
-                if let Scaling::Psd2Elim { rows, .. } = &mut block.scaling {
-                    // Upgrade an eliminated 2×2 PSD block back to `Scaling::Psd`
-                    // so the sampled operator owns it.
-                    let mut union: Vec<usize> = rows.iter().flatten().map(|&(j, _)| j).collect();
-                    union.sort_unstable();
-                    union.dedup();
-                    let mut columns: Vec<Column> = union
-                        .into_iter()
-                        .map(|index| Column {
-                            index,
-                            entries: Vec::new(),
-                            sparse: false,
-                            schur_start: 0,
-                            schur_positions: Vec::new(),
-                        })
-                        .collect();
-                    if sparse_schur {
-                        let kkt = self.reduced.kkt_matrix();
-                        let mut pos_of = vec![0u32; self.n];
-                        let index: Vec<usize> = columns.iter().map(|c| c.index).collect();
-                        let mut positions: Vec<Vec<u32>> =
-                            (0..index.len()).map(|b| vec![0; b + 1]).collect();
-                        let mut order: Vec<usize> = (0..index.len()).collect();
-                        order.sort_unstable_by_key(|&c| index[c]);
-                        for (t, &c) in order.iter().enumerate() {
-                            let j = index[c];
-                            for (offset, &row) in kkt.rowval[kkt.colptr[j]..kkt.colptr[j + 1]]
-                                .iter()
-                                .enumerate()
-                            {
-                                pos_of[row] = offset as u32;
-                            }
-                            for &m in &order[..=t] {
-                                positions[c.max(m)][c.min(m)] = pos_of[index[m]];
-                            }
-                        }
-                        for (col, pos) in columns.iter_mut().zip(positions) {
-                            col.schur_start = kkt.colptr[col.index];
-                            col.schur_positions = pos;
-                        }
-                    }
-                    block.scaling =
-                        Scaling::Psd(Box::new(PsdBlock::from_columns(2, 3, columns, false)));
-                    self.eliminated = None;
-                }
-                if let Scaling::Psd(p) = &mut block.scaling {
-                    // Sampled Schur values come from the Gram workspace; the
-                    // per-column A entry lists (one record per nonzero) are
-                    // only read by the materialized paths.
-                    for column in &mut p.columns {
-                        column.entries = Vec::new();
-                    }
-                    // Also release generic plans for partially sampled problems.
-                    p.axpy_plans = Vec::new();
-                    p.column_groups = Vec::new();
-                    p.dense_indices = Vec::new();
-                    p.dense_representatives = Vec::new();
-                    p.dense_column_map = Vec::new();
-                    p.dense_row_first = Vec::new();
-                    p.wide_prefix_reads = Vec::new();
-                    p.dense_row_offsets = Vec::new();
-                    p.dense_vectors = Vec::new();
-                    p.dense_acc = Vec::new();
-                    p.transform_lanes = Vec::new();
-                    p.coefficient_support = Vec::new();
-                    p.mpfr_a_blk = Vec::new();
-                    p.mpfr_a_cache = ResidueCache::default();
-                    p.mpfr_a_ready = false;
-                    p.mpfr_v_blk = Vec::new();
-                    p.mpfr_gram = Vec::new();
-                    p.mat3c = Matrix::zeros(p.Rinv.size());
-                    p.Ginv = Matrix::zeros((0, 0));
-                    p.ginv_cache = ResidueCache::default();
-                    p.sampled = Some(SampledPsd {
-                        work: SampledSchurWorkspace::new(sampled_block),
-                        pair_lanes: Vec::new(),
-                        adjoint: Vec::new(),
-                        operator: Arc::clone(&operator),
-                        block: bi,
-                    });
-                }
-            }
-        }
-        let mut work = SampledWorkspace::new(&operator);
-        work.enable_basis_caches();
-        self.sampled = Some((Arc::clone(&operator), work));
-        // Every product now uses the factor operator, including its linear rows.
-        self.a_panel = None;
-        // With every PSD block sampled and only retained (zero-cone) rows
-        // besides, products use the operator's factors and never read this
-        // copy's values; keep its structure and release the values.
-        let values_needed = self.blocks.iter().any(|b| match &b.scaling {
-            Scaling::Psd(p) => p.sampled.is_none(),
-            Scaling::Zero => false,
-            _ => true,
-        });
-        if !values_needed {
-            self.A.nzval = Vec::new();
-            // Single-process products never read the pattern either; only
-            // the MPI path shards products over it.
-            if self.mpi_world().is_none() {
-                self.A.colptr = vec![0; self.A.n + 1];
-                self.A.rowval = Vec::new();
-            }
-        } else {
-            assert!(
-                !self.A.nzval.is_empty() || self.A.rowval.is_empty(),
-                "condensed KKT built without A values needs every PSD block sampled"
-            );
-        }
-        self.prepare_shared_pool();
-        self.refresh_parallel_plan();
-    }
+
     fn update(&mut self, cones: &CompositeCone<T>, settings: &CoreSettings<T>) -> bool {
         self.update_partition(cones, settings, true)
     }
@@ -283,7 +170,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         let per_column: usize = if self.fused_sampled() {
             self.blocks
                 .iter()
-                .filter(|b| matches!(&b.scaling, Scaling::Psd(p) if p.sampled.is_some()))
+                .filter(|b| matches!(&b.scaling, Scaling::Psd(p) if p.kind.sampled().is_some()))
                 .count()
         } else {
             0
@@ -438,9 +325,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let (rows, tail) = tail.split_at_mut(end - start);
             (rest, at) = (tail, end);
             *keep = match &block.scaling {
-                Scaling::Psd(p) if p.sampled.is_some() && p.preimage.len() == rows.len() => {
-                    parts.push((rows, &p.preimage[..]));
-                    true
+                Scaling::Psd(p) => {
+                    if let Some(s) = p.kind.sampled().filter(|s| s.preimage.len() == rows.len()) {
+                        parts.push((rows, &s.preimage[..]));
+                        true
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             };
@@ -462,7 +353,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let (lo, n) = ranges[world.rank()];
             world.gather_subslice(&mut self.preimages[column], lo..lo + n, &ranges);
             for (b, valid) in self.blocks.iter().zip(&mut self.preimage_blocks) {
-                *valid = matches!(&b.scaling, Scaling::Psd(p) if p.sampled.is_some());
+                *valid = matches!(&b.scaling, Scaling::Psd(p) if p.kind.sampled().is_some());
             }
         }
         self.preimage_valid[column] = true;
@@ -544,7 +435,7 @@ fn rows_at_floor<'a, T: FloatT>(
         }
         Scaling::Psd(p) => {
             let sampled;
-            let ax = match &p.sampled {
+            let ax = match p.kind.sampled() {
                 Some(s) => {
                     sampled = s.operator.block_forward_abs(s.block, x);
                     &sampled[..]
@@ -605,8 +496,6 @@ fn rows_at_floor<'a, T: FloatT>(
                 within(i, h, ax[i])
             })
         }
-        #[cfg(feature = "extra-cones")]
-        _ => false,
     }
 }
 
@@ -1076,14 +965,15 @@ mod mpi_tests {
                 max_threads: threads as u32,
                 ..CoreSettings::default()
             };
-            let mut kkt = CondensedKKTSolver::new(
+            let mut kkt = CondensedKKTSolver::new_with_operator(
                 &CscMatrix::identity(n),
                 &operator.materialize(),
                 &kinds,
                 &cones,
                 &settings,
+                Some(operator),
+                None,
             );
-            kkt.set_sampled_operator(operator);
             assert!(kkt.update(&cones, &settings));
             assert!(kkt.linear_solver_info().name.ends_with("arrow"));
             let point = vec![T::one(); n + m];
@@ -1192,7 +1082,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             match (&mut block.scaling, cone) {
                 (Scaling::Psd(p), SupportedCone::PSDTriangleCone(c)) => {
                     p.set_factors(c.scaling_R(), c.scaling_Rinv());
-                    if let Some(sampled) = &mut p.sampled {
+                    if let PsdKind::Sampled(sampled) = &mut p.kind {
                         // One parallel level only. Fine inner lanes are reserved
                         // for the single dominant block; handing the pool to every
                         // block multiplies tiny GEMM/SYRK tiles and pair lanes by
@@ -1227,7 +1117,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                             }
                         }
                     }
-                    // A released Ginv (fused sampled block) is never read.
+                    // Sampled blocks never form the inverse Gram.
                     if !p.Ginv.data().is_empty() {
                         p.Ginv
                             .syrk(&p.Rinv.t(), T::one(), T::zero(), MatrixTriangle::Triu);
@@ -1267,34 +1157,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     w.copy_from_slice(&c.w);
                     *eta = c.η;
                 }
-                #[cfg(feature = "extra-cones")]
-                (Scaling::Dense3(h), SupportedCone::ExponentialCone(_))
-                | (Scaling::Dense3(h), SupportedCone::PowerCone(_)) => cone.get_Hs(h),
                 (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.copy_scaling_from(c),
                 (Scaling::OreElim(b), SupportedCone::OpRelEntropyCone(c)) => {
                     b.cone.copy_scaling_from(c)
                 }
                 (Scaling::OreLimit(o), SupportedCone::OpRelEntropyLimitCone(c)) => {
                     o.as_mut().clone_from(c)
-                }
-                #[cfg(feature = "extra-cones")]
-                (
-                    Scaling::GenPower {
-                        p,
-                        q,
-                        r,
-                        d1,
-                        d2,
-                        mu,
-                    },
-                    SupportedCone::GenPowerCone(c),
-                ) => {
-                    p.copy_from_slice(&c.data.p);
-                    q.copy_from_slice(&c.data.q);
-                    r.copy_from_slice(&c.data.r);
-                    d1.copy_from_slice(&c.data.d1);
-                    *d2 = c.data.d2;
-                    *mu = c.data.μ;
                 }
                 _ => panic!("condensed KKT cone structure changed"),
             }
@@ -1311,8 +1179,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 let rows = (b.rows.end - b.rows.start) as f64;
                 match &b.scaling {
                     Scaling::Psd(p) => p
-                        .sampled
-                        .as_ref()
+                        .kind
+                        .sampled()
                         .map(|s| {
                             let sb = &s.operator.blocks()[s.block];
                             let h = sb.basis_rows as u64;
@@ -1439,7 +1307,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 .blocks
                 .iter()
                 .map(|b| match &b.scaling {
-                    Scaling::Psd(p) => p.sampled.as_ref().map_or(0, |s| s.work.gram_len()),
+                    Scaling::Psd(p) => p.kind.sampled().map_or(0, |s| s.work.gram_len()),
                     _ => 0,
                 })
                 .collect();
@@ -1454,7 +1322,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     for i in owned_range.clone() {
                         let block = &self.blocks[i];
                         if let Scaling::Psd(p) = &block.scaling {
-                            if let Some(s) = &p.sampled {
+                            if let Some(s) = p.kind.sampled() {
                                 s.work.pack_gram(&mut local[offsets[i]..offsets[i + 1]]);
                             }
                         }
@@ -1463,11 +1331,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 let unpack = |(i, block): (usize, &mut Block<T>)| {
                     if gram_lens[i] > 0 && !owned_range.contains(&i) {
                         if let Scaling::Psd(p) = &mut block.scaling {
-                            p.sampled
-                                .as_mut()
-                                .unwrap()
-                                .work
-                                .set_gram(&all[offsets[i]..offsets[i + 1]]);
+                            let PsdKind::Sampled(s) = &mut p.kind else {
+                                unreachable!()
+                            };
+                            s.work.set_gram(&all[offsets[i]..offsets[i + 1]]);
                         }
                     }
                 };

@@ -5,7 +5,7 @@ fn arr(v: &[f64]) -> Scalars {
         reserved: 0,
         count: v.len() as u64,
         f64: v.as_ptr(),
-        decimal: ptr::null(),
+        wire: ptr::null(),
     }
 }
 #[test]
@@ -60,7 +60,6 @@ fn lp_settings(settings: Settings) -> *mut Handle {
             kind: 1,
             reserved: 0,
             dim: 1,
-            alpha: arr(&[]),
         };
         let mut h = ptr::null_mut();
         assert_eq!(
@@ -158,7 +157,6 @@ fn sampled_public_abi_scalar_psd() {
                 kind: 3,
                 reserved: 0,
                 dim: 1,
-                alpha: arr(&[]),
             };
             let block = SampledBlock {
                 row_start: 0,
@@ -207,7 +205,7 @@ fn null_and_settings_errors() {
         let mut s = std::mem::MaybeUninit::<Settings>::uninit();
         assert_eq!(sdpx_default_settings(s.as_mut_ptr()), 0);
         let s = s.assume_init();
-        assert_eq!(s.abi_version, 4);
+        assert_eq!(s.abi_version, ABI_VERSION);
         assert_eq!(s.preprocessing_flags, 7);
         assert_eq!(s.kkt_form, 0);
         assert_eq!(std::mem::size_of::<Settings>(), 88);
@@ -218,11 +216,11 @@ fn null_and_settings_errors() {
 fn abi_version_and_kkt_form_validation() {
     unsafe {
         let mut s = defaults();
-        for version in [0, 1, 2, 3, 5] {
+        for version in [0, 1, 2, 3, 4, 6] {
             s.abi_version = version;
             let error = settings::<f64>(&s).err().unwrap();
             assert_eq!(error.0, 1);
-            assert!(error.1.contains("requires ABI 4"));
+            assert!(error.1.contains("requires ABI 5"));
         }
         s.abi_version = ABI_VERSION;
         s.kkt_form = 3;
@@ -355,7 +353,7 @@ fn solver_name_query_and_actual_info() {
         let mut info = std::mem::MaybeUninit::<Info>::uninit();
         assert_eq!(sdpx_get_info(h, info.as_mut_ptr()), 0);
         let info = info.assume_init();
-        assert_eq!(info.abi_version, 4);
+        assert_eq!(info.abi_version, ABI_VERSION);
         assert_eq!(info.kkt_form, 1);
         assert_eq!(info.backend_threads, 1);
         assert_eq!(info.cone_threads, 1);
@@ -458,61 +456,6 @@ fn lifecycle_and_update() {
     }
 }
 
-#[cfg(feature = "extra-cones")]
-#[test]
-fn generalized_power_preparation_uses_constructor_conditions() {
-    unsafe {
-        let p = Csc {
-            rows: 1,
-            cols: 1,
-            nnz: 0,
-            colptr: [0, 0].as_ptr(),
-            rowval: ptr::null(),
-            values: arr(&[]),
-        };
-        let mut a = Csc {
-            rows: 3,
-            cols: 1,
-            nnz: 0,
-            colptr: [0, 0].as_ptr(),
-            rowval: ptr::null(),
-            values: arr(&[]),
-        };
-        let invalid_alpha = [0.5, 0.5 + f64::EPSILON];
-        let mut cone = Cone {
-            kind: 6,
-            reserved: 0,
-            dim: 1,
-            alpha: arr(&invalid_alpha),
-        };
-        let error = Typed::<f64>::prepare(
-            &p,
-            &arr(&[0.0]),
-            &a,
-            &arr(&[0.0; 3]),
-            std::slice::from_ref(&cone),
-            &defaults(),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.0, 1);
-        // A single alpha of one is accepted by the generalized constructor.
-        a.rows = 2;
-        cone.alpha = arr(&[1.0]);
-        assert!(Typed::<f64>::prepare(
-            &p,
-            &arr(&[0.0]),
-            &a,
-            &arr(&[0.0; 2]),
-            std::slice::from_ref(&cone),
-            &defaults(),
-            None,
-        )
-        .is_ok());
-    }
-}
-
 #[test]
 fn rejected_structural_update_keeps_result_readable() {
     let solver = DefaultSolver::new(
@@ -561,14 +504,13 @@ fn limit_cone_kind_carries_rank_in_reserved() {
         kind,
         reserved,
         dim,
-        alpha: arr(&[]),
     };
     unsafe {
         assert_eq!(
-            cones::<f64>(&[cone(8, 1, 2)]).unwrap(),
+            cones(&[cone(8, 1, 2)]).unwrap(),
             vec![SupportedConeT::OpRelEntropyLimitConeT(2, 1)]
         );
-        assert!(cones::<f64>(&[cone(7, 1, 2)]).is_err());
+        assert!(cones(&[cone(7, 1, 2)]).is_err());
         // min tr T − b over K(2, 1) with a = 2, c = 1: 1 + N − 1/(4N),
         // N = 2 ln 2 − 1; x = svec T | b | a | c, rows a, c, then −x + s = 0
         let p = Csc {
@@ -657,7 +599,7 @@ fn ffi_wire_scalars_prepare_file_and_warm_start() {
             reserved: 28,
             count,
             f64: ptr::null(),
-            decimal: bytes.as_ptr().cast(),
+            wire: bytes.as_ptr(),
         };
 
         let a_vals = encode_mp128(&["-1", "1"]);
@@ -683,7 +625,6 @@ fn ffi_wire_scalars_prepare_file_and_warm_start() {
             kind: 1,
             reserved: 0,
             dim: 2,
-            alpha: arr(&[]),
         };
         let mut s128 = defaults();
         s128.precision_bits = 128;
@@ -748,13 +689,11 @@ fn ffi_wire_scalars_prepare_file_and_warm_start() {
                 kind: 1,
                 reserved: 0,
                 dim: 2,
-                alpha: arr(&[]),
             },
             Cone {
                 kind: 1,
                 reserved: 0,
                 dim: 1,
-                alpha: arr(&[]),
             },
         ];
         let mut h2 = ptr::null_mut();
@@ -895,5 +834,23 @@ fn ffi_qr_factor_wire_serial_and_threaded_roundtrip() {
                 assert!(err < tol_rec);
             }
         }
+    }
+}
+
+#[test]
+fn retired_tags_are_rejected_without_reading_payloads() {
+    let scalars_v4 = Scalars {
+        kind: 1,
+        count: 1,
+        ..arr(&[])
+    };
+    assert!(unsafe { scalars::<MpFloat<4>>(&scalars_v4) }.is_err());
+    for kind in 4..=6 {
+        assert!(cones(&[Cone {
+            kind,
+            dim: 3,
+            reserved: 0
+        }])
+        .is_err());
     }
 }

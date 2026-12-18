@@ -1454,6 +1454,7 @@ impl<T: FloatT> Oracle<T> {
     }
 
     /// ⟨z, (∇²F)⁻¹z⟩ through S₀'s factor.
+    #[cfg(test)]
     pub(crate) fn dual_form(&mut self, z: &[T]) -> Option<T> {
         let (t, v) = self.dual_parts(z);
         Some(t + self.schur_norm(v)?)
@@ -1562,9 +1563,6 @@ impl<T: FloatT> OreOracle<T> for Oracle<T> {
     #[cfg(test)]
     fn gradient(&self, out: &mut [T]) {
         Oracle::gradient(self, out);
-    }
-    fn barrier_dual_form(&mut self, z: &[T]) -> Option<T> {
-        self.dual_form(z)
     }
 }
 
@@ -1900,15 +1898,6 @@ where
         );
         self.data.work = work;
         res
-    }
-
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        let (n, m) = (self.n, self.m);
-        let nu = self.nu();
-        let mut work = std::mem::take(&mut self.data.work);
-        let out = ore_compute_barrier(nu, z, s, dz, ds, α, &mut work, |w| Oracle::new(n, m, w));
-        self.data.work = work;
-        out
     }
 }
 

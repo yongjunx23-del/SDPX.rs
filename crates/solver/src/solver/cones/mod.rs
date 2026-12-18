@@ -9,32 +9,20 @@ use enum_dispatch::*;
 mod compositecone;
 mod supportedcone;
 // primitive cone types
-#[cfg(feature = "extra-cones")]
-mod expcone;
-#[cfg(feature = "extra-cones")]
-mod genpowcone;
 mod nonnegativecone;
 mod oprelentrcone;
 mod oprelentrlimitcone;
 mod ore_linalg;
-#[cfg(feature = "extra-cones")]
-mod powcone;
 mod socone;
 mod zerocone;
 // partially specialized traits and blanket implementataions
-#[cfg(feature = "extra-cones")]
-mod nonsymmetric_common;
 mod symmetric_common;
 
 //re-export everything to appear as one module
-#[cfg(feature = "extra-cones")]
-use nonsymmetric_common::*;
 pub use {
     compositecone::*, nonnegativecone::*, oprelentrcone::*, oprelentrlimitcone::*, socone::*,
     supportedcone::*, symmetric_common::*, zerocone::*,
 };
-#[cfg(feature = "extra-cones")]
-pub use {expcone::*, genpowcone::*, powcone::*};
 
 // only use PSD cones with SDP/Blas enabled
 mod psdtrianglecone;
@@ -62,7 +50,7 @@ where
     // is the cone symmetric?  NB: zero cone still reports true
     fn is_symmetric(&self) -> bool;
 
-    // report false here if only dual scaling is implemented (e.g. GenPowerCone)
+    // report false here if only dual scaling is implemented
     fn allows_primal_dual_scaling(&self) -> bool;
 
     // converts an elementwise scaling into
@@ -156,9 +144,6 @@ where
         settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T);
-
-    // return the barrier function at (z+αdz,s+αds)
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T;
 }
 
 #[test]
@@ -175,15 +160,6 @@ fn numel_degree() {
     assert_eq!(nncone.degree(), 5);
     assert_eq!(scone.numel(), 5);
     assert_eq!(scone.degree(), 1);
-    #[cfg(feature = "extra-cones")]
-    {
-        let expcone = ExponentialCone::<f64>::new();
-        let powcone = PowerCone::<f64>::new(0.5);
-        assert_eq!(expcone.numel(), 3);
-        assert_eq!(expcone.degree(), 3);
-        assert_eq!(powcone.numel(), 3);
-        assert_eq!(powcone.degree(), 3);
-    }
 
     {
         let sdpcone = PSDTriangleCone::<f64>::new(5);

@@ -10,7 +10,7 @@ fn api_dim_check_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     let P = CscMatrix::<f64>::zeros((4, 4));
     let q = vec![0.; 4];

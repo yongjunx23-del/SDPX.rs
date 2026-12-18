@@ -93,14 +93,26 @@ separates the raw minimum, the size of any witness repair and the independently
 renormalized rational witness. `--b-max` sets the junction, `--tail-splits`
 subdivides the certificate. Finite masses, spins and finite impact parameters
 are **sampled**. Refine `--mass-nodes`, `--jmax` and `--b-nodes` to check
-sensitivity. The analytic tail does not fill gaps in these grids.
+sensitivity. The analytic tail alone leaves gaps in these grids.
+
+In D = 5, `--refine 10` allows ten rounds of constraint generation.
+The solver point retains its original residuals. A separate normalized
+rational witness must pass the mass, even-spin and impact checks
+(`checks.continuous_certified`) and agree with the numerical bound
+within its gap limit (`checks.within_gap`). An exhausted budget without
+that witness fails acceptance. Use `--cold-compare` to solve each
+expanded problem independently as well.
 
 ## S-matrix and Wilson loops
 
 * [S-matrix](socp_smatrix4d/smatrix_rho_bench.cpp) uses the original
   single-centre rho basis and partial-wave unitarity discs. The native
   stream skips external QR. The standalone C++ driver retains its C-ABI
-  scan and comparison modes.
+  scan and comparison modes. Use `--start-nmax 4 --nmax 6` to embed a
+  smaller basis in the larger one. With `--refine 6 --grid-factor 3`,
+  the solver adds violated discs and audits the full **finite** refined
+  grid including threshold. This check does not cover the continuum.
+  `--cold-compare` records independent solves for the expanded models.
 * [SU(2)](sdp_su2_lym/generate_su2_lym.py) supports `--L` and the recursive
   `--lambda` hierarchy of [Kazakov and Zheng](https://arxiv.org/abs/2404.16925)
   with $L_{\max}=8\Lambda$. Use `--dim 3` or `4`. Dimension 2 also

@@ -4,6 +4,16 @@ pub(super) mod dense_block;
 pub(super) use dense_block::may_pack_primal;
 pub mod qdldl;
 
+/// Shared threshold and replacement for Cholesky pivots and signed LDL diagonals.
+fn pivot_rule<T: crate::algebra::FloatT>(
+    settings: &crate::solver::CoreSettings<T>,
+) -> Option<(T, T)> {
+    settings.dynamic_regularization_enable.then_some((
+        settings.dynamic_regularization_eps,
+        settings.dynamic_regularization_delta,
+    ))
+}
+
 /// AMD permutation, its inverse and the symbolic statistics of one KKT pattern.
 pub(crate) type AmdOrdering = (Vec<usize>, Vec<usize>, amd::Info);
 

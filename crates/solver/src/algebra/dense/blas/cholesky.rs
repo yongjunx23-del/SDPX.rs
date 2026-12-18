@@ -54,6 +54,7 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn logdet(&self) -> T {
         let mut ld = T::zero();
         let n = self.L.nrows();

@@ -46,6 +46,27 @@ where
 
         Self { factors }
     }
+
+    /// A dormant bordered fallback must pick up every current value, including
+    /// the outer solver's temporary shifts. Release a failed symbolic factor
+    /// immediately: on large sparse problems it can occupy several GiB.
+    pub(super) fn refactor_fallback(
+        slot: &mut Option<Box<Self>>,
+        k: &CscMatrix<T>,
+        signs: &[i8],
+        settings: &CoreSettings<T>,
+        perm: Option<&[usize]>,
+    ) -> bool {
+        let solver = slot.get_or_insert_with(|| {
+            Box::new(Self::new(k, signs, settings, perm.map(<[usize]>::to_vec)))
+        });
+        solver.update_prefix(&k.nzval);
+        let ok = solver.refactor(k);
+        if !ok {
+            *slot = None;
+        }
+        ok
+    }
 }
 
 impl<T> HasLinearSolverInfo for QDLDLDirectLDLSolver<T>

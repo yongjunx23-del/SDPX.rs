@@ -33,7 +33,7 @@ struct FreeEquality<T> {
 #[derive(Debug)]
 pub(crate) struct Presolver<T> {
     // original cones of the problem
-    pub(crate) _init_cones: Vec<SupportedConeT<T>>,
+    pub(crate) _init_cones: Vec<SupportedConeT>,
 
     // Original-row map for exact equality, infinite NN and SOC tail reductions
     pub(crate) reduce_map: Option<PresolverRowReductionIndex>,
@@ -71,7 +71,7 @@ where
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         sampled: Option<&SampledOperator<T>>,
     ) -> Self {
         let infbound = crate::get_infinity();
@@ -385,11 +385,11 @@ where
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
     ) -> (
         CscMatrix<T>,
         Vec<T>,
-        Vec<SupportedConeT<T>>,
+        Vec<SupportedConeT>,
         Option<(CscMatrix<T>, Vec<T>)>,
     ) {
         let (A_new, b_new) = self.reduce_A_b(A, b);
@@ -428,7 +428,7 @@ where
         (A, b)
     }
 
-    fn reduce_cones(&self, cones: &[SupportedConeT<T>]) -> Vec<SupportedConeT<T>> {
+    fn reduce_cones(&self, cones: &[SupportedConeT]) -> Vec<SupportedConeT> {
         assert!(self.reduce_map.is_some());
         let map = self.reduce_map.as_ref().unwrap();
 
@@ -647,7 +647,7 @@ fn singleton_columns<T: FloatT>(
     q: &[T],
     A: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
     tails: &[SocTail<T>],
     keep: Option<&[bool]>,
     sampled: Option<&SampledOperator<T>>,
@@ -811,7 +811,7 @@ fn select_principal<T: FloatT>(P: &CscMatrix<T>, keep: &[bool]) -> CscMatrix<T> 
 fn soc_constant_tails<T: FloatT>(
     A: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
 ) -> Vec<SocTail<T>> {
     if !cones
         .iter()
@@ -862,7 +862,7 @@ fn root(parent: &mut [usize], mut v: usize) -> usize {
 
 fn make_reduction_map<T>(
     A: &CscMatrix<T>,
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
     b: &[T],
     infbound: T,
     explicit_psd: bool,
@@ -1041,7 +1041,7 @@ const DENSE_PER_SPARSE_UPDATE: usize = 64;
 fn redundant_equalities<T: FloatT>(
     A: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
 ) -> Option<Vec<usize>> {
     let timer = crate::receipt::start();
     let result = redundant_equalities_impl(A, b, cones);
@@ -1052,7 +1052,7 @@ fn redundant_equalities<T: FloatT>(
 fn redundant_equalities_impl<T: FloatT>(
     A: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
 ) -> Option<Vec<usize>> {
     use sdpx_arithmetic::Exact;
     use std::collections::BTreeMap;
@@ -1548,7 +1548,7 @@ mod reduction_tests {
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         presolve: bool,
     ) -> DefaultSolver<T> {
         let settings = DefaultSettings {

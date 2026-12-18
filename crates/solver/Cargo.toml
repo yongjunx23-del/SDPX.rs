@@ -37,8 +37,6 @@ dev-precisions = ["sdpx-arithmetic/dev-precisions"]
 # Link a system GMP/MPFR (see sdpx-arithmetic's `system-gmp`).
 system-gmp = ["sdpx-arithmetic/system-gmp"]
 
-# Opt in to exponential, 3D power, and generalized power cones.
-extra-cones = []
 
 # enable reading / writing of problems from json files 
 serde = ["dep:sdpx-pmp", "dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
@@ -98,16 +96,6 @@ path = "examples/rust/example_qp.rs"
 [[example]]
 name = "socp"
 path = "examples/rust/example_socp.rs"
-
-[[example]]
-name = "powcone"
-path = "examples/rust/example_powcone.rs"
-required-features = ["extra-cones"]
-
-[[example]]
-name = "expcone"
-path = "examples/rust/example_expcone.rs"
-required-features = ["extra-cones"]
 
 [[example]]
 name = "box"

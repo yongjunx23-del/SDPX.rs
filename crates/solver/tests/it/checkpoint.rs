@@ -5,7 +5,7 @@ fn lp() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     let p = CscMatrix::<f64>::zeros((3, 3));
     let mut a = CscMatrix::vcat(&CscMatrix::identity(3), &{
@@ -194,7 +194,7 @@ fn smooth_sdp<T: FloatT>(
     Vec<T>,
     CscMatrix<T>,
     Vec<T>,
-    Vec<SupportedConeT<T>>,
+    Vec<SupportedConeT>,
 ) {
     let n = 6usize;
     let p = CscMatrix::<T>::zeros((n, n));
@@ -212,7 +212,7 @@ fn smooth_sdp<T: FloatT>(
     // 5) PSD(3): 1.5*I - sum_k x_k C_k >= 0 (if extra_psd)
     let mut rows: Vec<Vec<(usize, f64)>> = Vec::new();
     let mut b_f64 = Vec::new();
-    let mut cones: Vec<SupportedConeT<T>> = Vec::new();
+    let mut cones: Vec<SupportedConeT> = Vec::new();
 
     // SOC(7): s_0 = 2.0, s_{1+k} = x_k => A_0 = 0, A_{1+k} = -e_k
     rows.push(vec![]);

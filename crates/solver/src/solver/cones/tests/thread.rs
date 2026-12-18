@@ -92,11 +92,11 @@ fn psd_assembly_cost_with_retained_rows() {
     assert_eq!(cones.psd_left_dot_terms(&a), Some(7));
 }
 
-fn check_kernels<T: FloatT>(kinds: &[SupportedConeT<T>]) {
-    check_kernels_threads(kinds, 4);
+fn check_kernels<T: FloatT>(kinds: &[SupportedConeT]) {
+    check_kernels_threads::<T>(kinds, 4);
 }
 
-fn check_kernels_threads<T: FloatT>(kinds: &[SupportedConeT<T>], threads: usize) {
+fn check_kernels_threads<T: FloatT>(kinds: &[SupportedConeT], threads: usize) {
     let mut serial = CompositeCone::new(kinds);
     let mut parallel = CompositeCone::new(kinds);
     serial.configure_threads(1).unwrap();
@@ -181,10 +181,6 @@ fn check_kernels_threads<T: FloatT>(kinds: &[SupportedConeT<T>], threads: usize)
                 serial.step_length(&x, &x, &z, &s, &settings, T::one()),
                 parallel.step_length(&x, &x, &z, &s, &settings, T::one()),
             );
-            assert_eq!(
-                serial.compute_barrier(&mut zs, &mut s.clone(), &x, &x, T::one()),
-                parallel.compute_barrier(&mut zp, &mut s.clone(), &x, &x, T::one()),
-            );
         }
         let mut ys = vec![T::zero(); m];
         let mut yp = ys.clone();
@@ -227,31 +223,22 @@ fn check_kernels_threads<T: FloatT>(kinds: &[SupportedConeT<T>], threads: usize)
     assert_eq!(parallel.cone_threads(), 1);
 }
 
-fn mixed<T: FloatT>() -> Vec<SupportedConeT<T>> {
+fn mixed() -> Vec<SupportedConeT> {
     let mut kinds = vec![SupportedConeT::SecondOrderConeT(2048); 8];
     kinds.extend([
         SupportedConeT::NonnegativeConeT(64),
         SupportedConeT::ZeroConeT(3),
     ]);
-    #[cfg(feature = "extra-cones")]
-    {
-        let half = T::one() / T::from_usize(2).unwrap();
-        kinds.extend([
-            SupportedConeT::ExponentialConeT(),
-            SupportedConeT::PowerConeT(half),
-            SupportedConeT::GenPowerConeT(vec![half, half], 2),
-        ]);
-    }
     kinds
 }
 
 #[test]
 fn mixed_f64_parallel_equivalence() {
-    check_kernels(&mixed::<f64>());
+    check_kernels::<f64>(&mixed());
 }
 #[test]
 fn mixed_mpfr256_parallel_equivalence() {
-    check_kernels(&mixed::<Bits256>());
+    check_kernels::<Bits256>(&mixed());
 }
 
 #[test]
@@ -437,20 +424,6 @@ fn psd_steps<T: FloatT>() {
     let (n1, n2) = if !T::IS_MPFR { (96, 112) } else { (16, 32) };
     // Nonsymmetric descriptors occur before, between and after symmetric
     // cones; their original second-pass order must remain authoritative.
-    #[cfg(feature = "extra-cones")]
-    let kinds = vec![
-        SupportedConeT::ExponentialConeT(),
-        SupportedConeT::PSDTriangleConeT(n1),
-        SupportedConeT::NonnegativeConeT(2),
-        SupportedConeT::ZeroConeT(0),
-        SupportedConeT::PowerConeT(half),
-        SupportedConeT::PSDTriangleConeT(n2),
-        SupportedConeT::SecondOrderConeT(3),
-        SupportedConeT::PSDTriangleConeT(0),
-        SupportedConeT::ZeroConeT(1),
-        SupportedConeT::ExponentialConeT(),
-    ];
-    #[cfg(not(feature = "extra-cones"))]
     let kinds = vec![
         SupportedConeT::OpRelEntropyConeT(1),
         SupportedConeT::PSDTriangleConeT(n1),
@@ -504,9 +477,7 @@ fn psd_steps<T: FloatT>() {
                             -num(2)
                         }
                     }
-                    SupportedConeT::ExponentialConeT()
-                    | SupportedConeT::PowerConeT(_)
-                    | SupportedConeT::OpRelEntropyConeT(_) => {
+                    SupportedConeT::OpRelEntropyConeT(_) => {
                         if case == 2 {
                             -num(3)
                         } else {

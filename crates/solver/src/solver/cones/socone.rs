@@ -296,18 +296,6 @@ where
 
         (αz, αs)
     }
-
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        let res_s = _soc_residual_shifted(s, ds, α);
-        let res_z = _soc_residual_shifted(z, dz, α);
-
-        // avoid numerical issue if res_s <= 0 or res_z <= 0
-        if res_s > T::zero() && res_z > T::zero() {
-            -(res_s * res_z).logsafe() * (0.5).as_T()
-        } else {
-            T::infinity()
-        }
-    }
 }
 
 // ---------------------------------------------

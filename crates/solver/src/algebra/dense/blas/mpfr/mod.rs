@@ -1619,77 +1619,6 @@ mod xsyr2k_ldc_tests {
 
 
     #[test]
-    #[ignore]
-    fn bench_mpfr_syevr_phases() {
-        fn run<const N: usize>(label: &str, n: usize) {
-            let mut a = vec![F::<N>::zero(); n * n];
-            let mut st: u64 = 0x9e3779b97f4a7c15 ^ (n as u64);
-            let mut next = || {
-                st ^= st << 13;
-                st ^= st >> 7;
-                st ^= st << 17;
-                ((st as i64) as f64) * 1e-19
-            };
-            for j in 0..n {
-                for i in 0..=j {
-                    let v = F::<N>::from_f64(next()).unwrap();
-                    a[i + j * n] = v;
-                    a[j + i * n] = v;
-                }
-                a[j + j * n] += F::<N>::from_f64(2.0).unwrap();
-            }
-            let mut b = a.clone();
-            let mut d = vec![F::<N>::zero(); n];
-            let mut e = vec![F::<N>::zero(); n];
-            let mut taus = vec![F::<N>::zero(); n];
-            let mut scratch = vec![F::<N>::zero(); 2 * n];
-            let mut q = vec![F::<N>::zero(); n * n];
-
-            let t0 = std::time::Instant::now();
-            eigen::tridiagonalize(&mut b, n, &mut d, &mut e, &mut taus, &mut scratch);
-            let t_tri = t0.elapsed().as_secs_f64() * 1e3;
-
-            let t1 = std::time::Instant::now();
-            eigen::form_q(&b, n, &taus, &mut q);
-            let t_fq = t1.elapsed().as_secs_f64() * 1e3;
-
-            let mut d_dc = d.clone();
-            let mut e_dc = e.clone();
-            let mut q_dc = q.clone();
-
-            let t2 = std::time::Instant::now();
-            dc::tridiagonal_dc(&mut d_dc, &mut e_dc, &mut q_dc, n).unwrap();
-            let t_dc_old = t2.elapsed().as_secs_f64() * 1e3;
-
-            let mut d_new = d.clone();
-            let mut e_new = e.clone();
-            let mut z_new = vec![F::<N>::zero(); n * n];
-            let t2b = std::time::Instant::now();
-            dc::tridiagonal_dc_eig(&mut d_new, &mut e_new, &mut z_new, n).unwrap();
-            let t_dc_eig = t2b.elapsed().as_secs_f64() * 1e3;
-            let t2c = std::time::Instant::now();
-            eigen::apply_q_left(&b, n, &taus, &mut z_new);
-            let t_apply_q = t2c.elapsed().as_secs_f64() * 1e3;
-
-            let t3 = std::time::Instant::now();
-            eigen::tridiagonal_ql(&mut d, &mut e, &mut q, n).unwrap();
-            let t_ql = t3.elapsed().as_secs_f64() * 1e3;
-
-            let old_tot = t_tri + t_fq + t_dc_old;
-            let new_tot = t_tri + t_dc_eig + t_apply_q;
-            println!(
-                "syevr phases {label} (n={n}): tridiag={t_tri:.2} ms | OLD form_q={t_fq:.2}+dc={t_dc_old:.2} (tot={old_tot:.2} ms) | NEW dc_eig={t_dc_eig:.2}+apply_q={t_apply_q:.2} (tot={new_tot:.2} ms, {:.2}x vs old, {:.2}x vs ql_tot={:.2} ms)",
-                old_tot / new_tot,
-                (t_tri + t_fq + t_ql) / new_tot,
-                t_tri + t_fq + t_ql
-            );
-        }
-        run::<4>("Bits256", 128);
-        run::<4>("Bits256", 256);
-        run::<8>("Bits512", 128);
-    }
-
-    #[test]
     fn mpfr_cuppen_dc_tridiagonal_accuracy() {
         fn check<const N: usize>(n: usize, clustered: bool) {
             let mut d = vec![F::<N>::zero(); n];
@@ -1718,8 +1647,7 @@ mod xsyr2k_ldc_tests {
             let d0 = d.clone();
             let e0 = e.clone();
             let mut q = vec![F::<N>::zero(); n * n];
-            identity(&mut q, n);
-            dc::tridiagonal_dc(&mut d, &mut e, &mut q, n).expect("DC should succeed");
+            dc::tridiagonal_dc_eig(&mut d, &mut e, &mut q, n).expect("DC should succeed");
 
             // Check ||T Q - Q diag(d)||_max / ||T||_max and ||Q^T Q - I||_max.
             let mut t_norm = F::<N>::zero();

@@ -279,7 +279,7 @@ where
             }
         };
         //Need this many extra variables for sparse cones
-        let p = map.sparse_maps.pdim();
+        let p = 2 * map.sparse_maps.len();
 
         // LHS/RHS/work for iterative refinement
         let x = vec![T::zero(); n + m + p];
@@ -289,7 +289,7 @@ where
 
         // the expected signs of D in LDL
         let mut dsigns = vec![1_i8; n + m + p];
-        _fill_signs(&mut dsigns, m, n, &map);
+        _fill_signs(&mut dsigns, m, n);
 
         // updates to the diagonal of KKT will be
         // assigned here before updating matrix entries
@@ -621,6 +621,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn kkt_matrix(&self) -> &CscMatrix<T> {
         &self.KKT
     }
@@ -805,8 +806,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let KKT = &mut self.KKT;
 
         for cone in cones {
-            if cone.is_sparse_expandable() {
-                let sc = cone.to_sparse_expansion().unwrap();
+            if let Some(sc) = cone.sparse_soc() {
                 let thismap = sparse_map_iter.next().unwrap();
                 sc.csc_update_sparsecone(thismap, ldl, KKT, _update_values, _scale_values);
             }
@@ -1178,18 +1178,12 @@ fn _scale_values_KKT<T: FloatT>(KKT: &mut CscMatrix<T>, index: &[usize], scale: 
     }
 }
 
-fn _fill_signs(signs: &mut [i8], m: usize, n: usize, map: &LDLDataMap) {
-    signs.fill(1);
-
-    //flip expected negative signs of D in LDL
-    signs[n..(n + m)].iter_mut().for_each(|x| *x = -*x);
-
-    let mut p = m + n;
-    // assign D signs for sparse expansion cones
-    for thismap in map.sparse_maps.iter() {
-        let thisp = thismap.pdim();
-        signs[p..(p + thisp)].copy_from_slice(thismap.Dsigns());
-        p += thisp;
+fn _fill_signs(signs: &mut [i8], m: usize, n: usize) {
+    signs[..n].fill(1);
+    signs[n..n + m].fill(-1);
+    // Each sparse SOC contributes two auxiliary diagonals (-η², η²).
+    for pair in signs[n + m..].chunks_exact_mut(2) {
+        pair.copy_from_slice(&[-1, 1]);
     }
 }
 

@@ -57,16 +57,43 @@ struct PsdBlock<T> {
     rinv_cache: ResidueCache,
     g_cache: ResidueCache,
     ginv_cache: ResidueCache,
-    // Fused sampled recovery workspace; empty for every other block.
-    mat3c: Matrix<T>,
-    // svec of W·z of the last fused recovery above binary64: the matrix its
-    // congruence z = Rinvᵀ·M·Rinv started from.
-    preimage: Vec<T>,
     columns: Vec<Column>,
     schur_values: Vec<T>,
     // Local columns in destination CSC order; built only for pooled publish.
     schur_columns: Vec<u32>,
-    sampled: Option<SampledPsd<T>>,
+    kind: PsdKind<T>,
+}
+
+// A block owns exactly one assembly plan. The scaling factors, destinations
+// and publication buffers are common to both representations.
+enum PsdKind<T> {
+    Explicit(ExplicitPsd<T>),
+    Sampled(SampledPsd<T>),
+}
+
+impl<T> PsdKind<T> {
+    fn sampled(&self) -> Option<&SampledPsd<T>> {
+        match self {
+            Self::Sampled(s) => Some(s),
+            Self::Explicit(_) => None,
+        }
+    }
+
+    fn explicit_mut(&mut self) -> &mut ExplicitPsd<T> {
+        let Self::Explicit(e) = self else {
+            unreachable!("explicit PSD assembly")
+        };
+        e
+    }
+    fn explicit(&self) -> &ExplicitPsd<T> {
+        let Self::Explicit(e) = self else {
+            unreachable!("explicit PSD assembly")
+        };
+        e
+    }
+}
+
+struct ExplicitPsd<T> {
     sparse_column_lanes: Vec<usize>,
     dense_indices: Vec<usize>,
     column_groups: Vec<Vec<usize>>,
@@ -98,11 +125,31 @@ struct PsdBlock<T> {
 }
 
 struct SampledPsd<T> {
+    mat3c: Matrix<T>,
+    // svec of W·z of the last fused recovery above binary64: the matrix its
+    // congruence z = Rinvᵀ·M·Rinv started from.
+    preimage: Vec<T>,
+
     operator: Arc<SampledOperator<T>>,
     block: usize,
     work: SampledSchurWorkspace<T>,
     pair_lanes: Vec<usize>,
     adjoint: Vec<T>,
+}
+
+impl<T: FloatT> SampledPsd<T> {
+    fn new(operator: &Arc<SampledOperator<T>>, block: usize) -> Self {
+        let basis = &operator.blocks()[block];
+        Self {
+            work: SampledSchurWorkspace::new(basis),
+            mat3c: Matrix::zeros((basis.side(), basis.side())),
+            preimage: Vec::new(),
+            pair_lanes: Vec::new(),
+            adjoint: Vec::new(),
+            operator: Arc::clone(operator),
+            block,
+        }
+    }
 }
 
 // Immutable scaling snapshots with private arithmetic scratch. These are
@@ -134,8 +181,6 @@ enum Scaling<T> {
         rinv: [T; 4],
         rows: Vec<Vec<(usize, usize)>>,
     },
-    #[cfg(feature = "extra-cones")]
-    Dense3([T; 6]),
     /// A retained operator relative entropy cone: a copy of its factored
     /// scaling for products with Hs (the reduced solver reads the cone).
     Ore(Box<OpRelEntropyCone<T>>),
@@ -143,15 +188,6 @@ enum Scaling<T> {
     /// contributes `μ Zᵀ Z` to the primal Schur complement without forming `S₀⁻¹`.
     OreElim(Box<OreElimBlock<T>>),
     OreLimit(Box<OpRelEntropyLimitCone<T>>),
-    #[cfg(feature = "extra-cones")]
-    GenPower {
-        p: Vec<T>,
-        q: Vec<T>,
-        r: Vec<T>,
-        d1: Vec<T>,
-        d2: T,
-        mu: T,
-    },
 }
 struct Block<T> {
     rows: Range<usize>,
@@ -174,7 +210,7 @@ fn matching_psd_blocks<T: FloatT>(blocks: &[Block<T>], values: &[T]) -> Vec<(usi
     let mut shapes = HashMap::<_, Vec<_>>::new();
     for (i, block) in blocks.iter().enumerate() {
         if let Scaling::Psd(p) = &block.scaling {
-            if p.sampled.is_none() && !p.columns.is_empty() {
+            if p.kind.sampled().is_none() && !p.columns.is_empty() {
                 shapes
                     .entry((p.Ginv.nrows(), p.columns.len()))
                     .or_default()
@@ -290,11 +326,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     pub(crate) fn new(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
-        types: &[SupportedConeT<T>],
+        types: &[SupportedConeT],
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
     ) -> Self {
-        Self::new_with_values(P, A, types, cones, settings, true, None)
+        Self::new_with_operator(P, A, types, cones, settings, None, None)
     }
 
     fn mpi_world(&self) -> Option<crate::mpi::World> {
@@ -303,13 +339,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
 
     /// Keep explicit PSD values unless every PSD uses a sampled operator.
     /// `border` is the retained SOC chosen in the same symbolic pass as the form.
-    pub(crate) fn new_with_values(
+    pub(crate) fn new_with_operator(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
-        types: &[SupportedConeT<T>],
+        types: &[SupportedConeT],
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
-        keep_values: bool,
+        operator: Option<Arc<SampledOperator<T>>>,
         border: Option<usize>,
     ) -> Self {
         let (n, m) = (A.n, A.m);
@@ -317,6 +353,22 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         assert_eq!(P.size(), (n, n));
         assert_eq!(cones.numel(), m);
         assert_eq!(types.len(), cones.len());
+        // Blocks may be supplied out of order. Match each to a cone once,
+        // before classifying 2-by-2 blocks or touching an explicit entry.
+        let mut sampled_at = vec![None; cones.len()];
+        if let Some(op) = &operator {
+            for (bi, b) in op.blocks().iter().enumerate() {
+                let ci = cones.rng_cones.partition_point(|r| r.end <= b.row_start);
+                debug_assert_eq!(cones.rng_cones[ci].start, b.row_start);
+                sampled_at[ci] = Some(bi);
+            }
+        }
+        let keep_values = operator.is_none()
+            || cones.iter().enumerate().any(|(i, c)| match c {
+                SupportedCone::PSDTriangleCone(_) => sampled_at[i].is_none(),
+                SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_) => false,
+                _ => true,
+            });
         let mut retained_indices = Vec::new();
         let mut retained_rows = Vec::new();
         let mut retained_types = Vec::new();
@@ -352,7 +404,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // Pass 1: classify cones and publish row ownership.
         for (ci, (cone, rows)) in cones.iter().zip(&cones.rng_cones).enumerate() {
             match cone {
-                SupportedCone::PSDTriangleCone(c) if keep_values && eliminated_psd(c.n) => {
+                SupportedCone::PSDTriangleCone(c)
+                    if sampled_at[ci].is_none() && eliminated_psd(c.n) =>
+                {
                     let psd2 = psd2_starts.len();
                     row_psd2[rows.clone()].fill(psd2 as u32);
                     psd2_starts.push(rows.start);
@@ -363,15 +417,16 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     row_psd[rows.clone()].fill(psd as u32);
                     psd_starts.push(rows.start);
                     psd_numels.push(rows.len());
-                    if keep_values {
-                        let mut coordinates = Vec::with_capacity(rows.len());
+                    let mut coordinates = Vec::new();
+                    if sampled_at[ci].is_none() {
+                        coordinates.reserve_exact(rows.len());
                         for j in 0..c.n {
                             for i in 0..=j {
                                 coordinates.push((i, j));
                             }
                         }
-                        psd_coordinates.push(coordinates);
                     }
+                    psd_coordinates.push(coordinates);
                     psd_columns.push(Vec::new());
                 }
                 SupportedCone::NonnegativeCone(_) => {
@@ -431,10 +486,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         });
                         psd_last_column[psd] = col;
                     }
-                    // Entries address A's values; a structure-only (fully
-                    // sampled) build keeps none, and the sampled operator
-                    // replaces them, so record only the column pattern.
-                    if keep_values {
+                    // A sampled cone needs the column pattern only.
+                    if !psd_coordinates[psd].is_empty() {
                         let (i, j) = psd_coordinates[psd][row - psd_starts[psd]];
                         psd_columns[psd]
                             .last_mut()
@@ -499,7 +552,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             .zip(ore_apos);
         for (ci, cone) in cones.iter().enumerate() {
             let scaling = match cone {
-                SupportedCone::PSDTriangleCone(c) if keep_values && eliminated_psd(c.n) => {
+                SupportedCone::PSDTriangleCone(c)
+                    if sampled_at[ci].is_none() && eliminated_psd(c.n) =>
+                {
                     Scaling::Psd2Elim {
                         r: [T::zero(); 4],
                         rinv: [T::zero(); 4],
@@ -514,7 +569,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         c.n,
                         numel,
                         columns,
-                        keep_values,
+                        sampled_at[ci].map(|bi| SampledPsd::new(operator.as_ref().unwrap(), bi)),
                     )))
                 }
                 SupportedCone::NonnegativeCone(c) => {
@@ -538,10 +593,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     w: c.w.clone(),
                     eta: c.η,
                 },
-                #[cfg(feature = "extra-cones")]
-                SupportedCone::ExponentialCone(_) | SupportedCone::PowerCone(_) => {
-                    Scaling::Dense3([T::zero(); 6])
-                }
                 SupportedCone::OpRelEntropyCone(c) if keep_values && eliminated_ore::<T>(c.n) => {
                     let (((columns, ptr), nz), a_pos) =
                         ore_taken.next().expect("one column set per eliminated ORE");
@@ -555,15 +606,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
                 SupportedCone::OpRelEntropyCone(c) => Scaling::Ore(Box::new(c.clone())),
                 SupportedCone::OpRelEntropyLimitCone(c) => Scaling::OreLimit(Box::new(c.clone())),
-                #[cfg(feature = "extra-cones")]
-                SupportedCone::GenPowerCone(c) => Scaling::GenPower {
-                    p: c.data.p.clone(),
-                    q: c.data.q.clone(),
-                    r: c.data.r.clone(),
-                    d1: c.data.d1.clone(),
-                    d2: c.data.d2,
-                    mu: c.data.μ,
-                },
             };
             blocks.push(Block {
                 rows: cones.rng_cones[ci].clone(),
@@ -704,12 +746,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         reduced.set_residual_pool(pool.clone());
         debug_assert_eq!(reduced.schur_mut().2.len(), count);
         crate::receipt::memory_mark("kkt reduced solver");
+        let only_sampled = !keep_values
+            && blocks
+                .iter()
+                .all(|b| matches!(&b.scaling, Scaling::Zero | Scaling::Psd(_)));
         let mut solver = Self {
             transform_workspace: Default::default(),
             matching_psd: None,
             n,
             P: P.clone(),
-            A: if keep_values {
+            A: if only_sampled && world.is_none() {
+                CscMatrix::zeros((A.m, A.n))
+            } else if keep_values {
                 A.clone()
             } else {
                 // Structure only for fully sampled blocks: the sampled
@@ -718,7 +766,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             },
             blocks,
             eliminated: None,
-            a_panel: if keep_values {
+            a_panel: if operator.is_none() {
                 DenseColumns::new(A)
             } else {
                 None
@@ -754,13 +802,20 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             scaling_workers: 1,
             inner_schur: false,
             inner_sampled: None,
-            sampled: None,
+            sampled: operator.map(|op| {
+                let mut work = SampledWorkspace::new(&op);
+                work.enable_basis_caches();
+                (op, work)
+            }),
             sparse_products: (world.is_some() && crate::algebra::sparse_parallel::worthwhile(A))
                 .then(|| crate::algebra::sparse_parallel::SparseParallel::new(A)),
             counters: Default::default(),
         };
         if let Some(plan) = &mut solver.sparse_products {
             plan.configure(A, solver.pool.clone());
+        }
+        if solver.sampled.is_some() && solver.pool.is_none() {
+            solver.prepare_shared_pool();
         }
         solver.refresh_parallel_plan();
         solver
@@ -858,7 +913,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let words = T::precision_bits().div_ceil(64) as u128;
         for block in &mut self.blocks {
             if let Scaling::Psd(p) = &mut block.scaling {
-                if let Some(sampled) = &mut p.sampled {
+                if let PsdKind::Sampled(sampled) = &mut p.kind {
                     let dense =
                         sampled
                             .work
@@ -886,7 +941,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     let (sparse, total) =
                         p.configure_sparse_columns(if allow_inner { workers } else { 1 });
                     total_work += total;
-                    if p.sparse_column_lanes.len() > 1 {
+                    if p.kind.explicit().sparse_column_lanes.len() > 1 {
                         largest_sparse = largest_sparse.max(sparse);
                     }
                 }
@@ -956,7 +1011,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     .enumerate()
                     .filter(|&(i, _)| source(i) == i)
                     .map(|(_, b)| match &b.scaling {
-                        Scaling::Psd(psd) if psd.sampled.is_none() => {
+                        Scaling::Psd(psd) if psd.kind.sampled().is_none() => {
                             psd.columns.iter().filter(|c| !c.sparse).count()
                         }
                         _ => 0,
@@ -981,7 +1036,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         }
                         let mut output = std::mem::take(&mut psd.schur_values);
                         if inner_sampled == Some(block.rows.start) {
-                            if let Some(sampled) = &psd.sampled {
+                            if let Some(sampled) = psd.kind.sampled() {
                                 if sampled.pair_lanes.len() > 1 {
                                     split_sampled_columns(
                                         &psd.columns,
@@ -995,15 +1050,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                                 }
                             }
                         }
-                        let split_columns =
-                            psd.sampled.is_none() && psd.sparse_column_lanes.len() > 1;
+                        let split_columns = psd.kind.sampled().is_none()
+                            && psd.kind.explicit().sparse_column_lanes.len() > 1;
                         if split_columns {
                             split_sparse_columns(
                                 &psd.columns,
                                 &psd.Ginv,
                                 matrix_values,
                                 &mut output,
-                                &psd.sparse_column_lanes,
+                                &psd.kind.explicit().sparse_column_lanes,
                                 psd.columns.len(),
                                 psd.sqrt2,
                             );
@@ -1191,7 +1246,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             || self
                 .blocks
                 .iter()
-                .any(|b| matches!(&b.scaling, Scaling::Psd(p) if p.sampled.is_none()))
+                .any(|b| matches!(&b.scaling, Scaling::Psd(p) if p.kind.sampled().is_none()))
         {
             return None;
         }
@@ -1202,7 +1257,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let first = next;
             for block in &self.blocks[b0..b0 + len] {
                 if let Scaling::Psd(p) = &block.scaling {
-                    match &p.sampled {
+                    match p.kind.sampled() {
                         Some(s) if s.block == next => next += 1,
                         Some(_) => return None,
                         None => {}
@@ -1228,12 +1283,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let mut mats = mats.iter_mut();
         for block in &mut self.blocks {
             if let Scaling::Psd(p) = &mut block.scaling {
-                if p.sampled.is_some() {
+                if let PsdKind::Sampled(sampled) = &mut p.kind {
                     let other = mats.next().unwrap();
-                    if other.size() != p.mat3c.size() {
-                        *other = Matrix::zeros(p.mat3c.size());
+                    if other.size() != sampled.mat3c.size() {
+                        *other = Matrix::zeros(sampled.mat3c.size());
                     }
-                    std::mem::swap(&mut p.mat3c, other);
+                    std::mem::swap(&mut sampled.mat3c, other);
                 }
             }
         }
@@ -1298,7 +1353,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     fn add_sampled_adjoints(&mut self) {
         fn sampled<T>(b: &Block<T>) -> Option<&SampledPsd<T>> {
             match &b.scaling {
-                Scaling::Psd(p) => p.sampled.as_ref(),
+                Scaling::Psd(p) => p.kind.sampled(),
                 _ => None,
             }
         }
@@ -1432,7 +1487,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             // zero and retained rows never read it (and the fused residual
             // recomputes its own forward product), so skip it without them.
             if self.blocks.iter().any(|b| match &b.scaling {
-                Scaling::Psd(p) => p.sampled.is_none(),
+                Scaling::Psd(p) => p.kind.sampled().is_none(),
                 Scaling::Orthant { .. }
                 | Scaling::SocElim { .. }
                 | Scaling::Psd2Elim { .. }

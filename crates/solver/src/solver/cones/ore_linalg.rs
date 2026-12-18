@@ -1072,7 +1072,6 @@ pub(super) trait OreOracle<T: FloatT>: Sized + Send {
     fn hess_prod(&mut self, d: &[T], out: &mut [T]);
     #[cfg(test)]
     fn gradient(&self, out: &mut [T]);
-    fn barrier_dual_form(&mut self, z: &[T]) -> Option<T>;
 }
 
 /// Packs the block-diagonal eigen-coordinate scaling `D = diag(Z ⊗_s Z, S₀⁻¹) / μ`
@@ -1385,29 +1384,4 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
         *cg = trials.iter().map(|t| t.1).max().unwrap_or(*cg);
     }
     (αz, αs)
-}
-
-/// Shared `compute_barrier` for ORE and ORE-limit cones.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn ore_compute_barrier<T: FloatT, O: OreOracle<T>>(
-    nu: T,
-    z: &[T],
-    s: &[T],
-    dz: &[T],
-    ds: &[T],
-    α: T,
-    work: &mut [T],
-    make: impl Fn(&[T]) -> Option<O>,
-) -> T {
-    work.waxpby(T::one(), s, α, ds);
-    let mut wz = vec![T::zero(); work.len()];
-    wz.waxpby(T::one(), z, α, dz);
-    make(work)
-        .and_then(|mut o| {
-            let mu = work.dot(&wz) / nu;
-            let q = o.barrier_dual_form(&wz)?;
-            let half: T = (0.5).as_T();
-            (mu > T::zero()).then(|| -nu * (T::one() + mu.ln()) + half * (q / (mu * mu) - nu))
-        })
-        .unwrap_or(T::infinity())
 }

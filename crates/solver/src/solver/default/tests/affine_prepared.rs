@@ -27,9 +27,6 @@ fn fixture<T: FloatT>(
         PSDTriangleConeT(16),
     ];
     if asymmetric {
-        #[cfg(feature = "extra-cones")]
-        kinds.insert(3, ExponentialConeT());
-        #[cfg(not(feature = "extra-cones"))]
         kinds.insert(3, OpRelEntropyConeT(1));
     }
     let mut cones = CompositeCone::new(&kinds);

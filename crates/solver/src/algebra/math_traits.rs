@@ -119,7 +119,7 @@ pub trait VectorMath<T> {
 }
 
 /// Matrix operations for matrices of [`FloatT`](crate::algebra::FloatT)
-pub(crate) trait MatrixVectorMultiply<T> {
+pub trait MatrixVectorMultiply<T> {
     /// BLAS-like general matrix-vector multiply.  Produces `y = a*self*x + b*y`
     fn gemv(&self, y: &mut [T], x: &[T], a: T, b: T);
 }

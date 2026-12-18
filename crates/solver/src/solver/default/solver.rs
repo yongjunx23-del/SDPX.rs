@@ -60,7 +60,7 @@ impl<T: FloatT> PreparedProblem<T> {
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         settings: DefaultSettings<T>,
     ) -> Result<Self, SolverError> {
         Self::new_cow(
@@ -78,7 +78,7 @@ impl<T: FloatT> PreparedProblem<T> {
         q: std::borrow::Cow<'_, [T]>,
         A: std::borrow::Cow<'_, CscMatrix<T>>,
         b: std::borrow::Cow<'_, [T]>,
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         settings: DefaultSettings<T>,
     ) -> Result<Self, SolverError> {
         check_dimensions(&P, &q, &A, &b, cones)?;
@@ -97,7 +97,7 @@ impl<T: FloatT> PreparedProblem<T> {
         q: &[T],
         A_linear: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         blocks: Vec<SampledBlock<T>>,
         settings: DefaultSettings<T>,
     ) -> Result<Self, SolverError> {
@@ -117,7 +117,7 @@ impl<T: FloatT> PreparedProblem<T> {
         q: std::borrow::Cow<'_, [T]>,
         A_linear: std::borrow::Cow<'_, CscMatrix<T>>,
         b: std::borrow::Cow<'_, [T]>,
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         blocks: Vec<SampledBlock<T>>,
         settings: DefaultSettings<T>,
     ) -> Result<Self, SolverError> {
@@ -131,20 +131,18 @@ impl<T: FloatT> PreparedProblem<T> {
         let operator = SampledOperator::new(A_linear.into_owned(), blocks)
             .map_err(SolverError::SampledInput)?;
         let mut row = 0;
-        let ranges: Vec<_> = cones
+        let ends: Vec<_> = cones
             .iter()
             .map(|cone| {
-                let start = row;
                 row += cone.nvars();
-                (start, row, cone)
+                row
             })
             .collect();
         for block in operator.blocks() {
-            if !ranges.iter().any(|(start, end, cone)| {
-                *start == block.row_start
-                    && *end == block.row_start + block.row_count()
-                    && matches!(cone, SupportedConeT::PSDTriangleConeT(n) if *n == block.side())
-            }) {
+            let i = ends.partition_point(|&end| end <= block.row_start);
+            if !matches!(cones.get(i), Some(SupportedConeT::PSDTriangleConeT(n)) if *n == block.side())
+                || ends[i] != block.row_start + block.row_count()
+            {
                 return Err(SolverError::BadInputData(
                     "sampled rows must cover a complete PSD cone",
                 ));
@@ -188,7 +186,7 @@ impl<T: FloatT> PreparedProblem<T> {
         q: std::borrow::Cow<'_, [T]>,
         A: std::borrow::Cow<'_, CscMatrix<T>>,
         b: std::borrow::Cow<'_, [T]>,
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         settings: DefaultSettings<T>,
         sampled: Option<(SampledOperator<T>, usize)>,
     ) -> Result<Self, SolverError> {
@@ -243,7 +241,7 @@ impl<T: FloatT> DefaultSolver<T> {
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         settings: DefaultSettings<T>,
     ) -> Result<Self, SolverError> {
         Self::from_prepared(PreparedProblem::new(P, q, A, b, cones, settings)?)
@@ -256,7 +254,7 @@ impl<T: FloatT> DefaultSolver<T> {
         q: &[T],
         A_linear: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         blocks: Vec<SampledBlock<T>>,
         settings: DefaultSettings<T>,
     ) -> Result<Self, SolverError> {
@@ -328,7 +326,7 @@ fn check_dimensions<T: FloatT>(
     q: &[T],
     A: &CscMatrix<T>,
     b: &[T],
-    cone_types: &[SupportedConeT<T>],
+    cone_types: &[SupportedConeT],
 ) -> Result<(), SolverError> {
     let m = b.len();
     let n = q.len();
@@ -339,34 +337,6 @@ fn check_dimensions<T: FloatT>(
             SupportedConeT::ZeroConeT(n)
             | SupportedConeT::NonnegativeConeT(n)
             | SupportedConeT::SecondOrderConeT(n) => *n,
-            #[cfg(feature = "extra-cones")]
-            SupportedConeT::ExponentialConeT() => 3,
-            #[cfg(feature = "extra-cones")]
-            SupportedConeT::PowerConeT(alpha) => {
-                if !(*alpha > T::zero() && *alpha < T::one()) {
-                    return Err(invalid());
-                }
-                3
-            }
-            #[cfg(feature = "extra-cones")]
-            SupportedConeT::GenPowerConeT(alpha, dim2) => {
-                // Match the constructor's strict sum tolerance before setup.
-                if !alpha.iter().all(|a| *a > T::zero())
-                    || !((T::one() - alpha.as_slice().sum()).abs()
-                        < T::epsilon() * alpha.len().as_T() * (0.5).as_T())
-                {
-                    return Err(invalid());
-                }
-                alpha.len().checked_add(*dim2).ok_or_else(invalid)?
-            }
-            #[cfg(not(feature = "extra-cones"))]
-            SupportedConeT::ExponentialConeT()
-            | SupportedConeT::PowerConeT(_)
-            | SupportedConeT::GenPowerConeT(_, _) => {
-                return Err(SolverError::BadInputData(
-                    "exponential/power cones require the extra-cones feature",
-                ));
-            }
             SupportedConeT::PSDTriangleConeT(n) => n
                 .checked_add(1)
                 .and_then(|next| n.checked_mul(next))

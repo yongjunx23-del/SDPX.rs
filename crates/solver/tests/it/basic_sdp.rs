@@ -7,7 +7,7 @@ fn basic_sdp_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     //  problem will be 3x3, so upper triangle
     //  of problem data has 6 entries

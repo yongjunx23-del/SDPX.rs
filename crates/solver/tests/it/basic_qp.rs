@@ -7,7 +7,7 @@ fn basic_qp_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     // P = [4. 1;1 2]
     let P = CscMatrix::new(
@@ -45,7 +45,7 @@ fn basic_qp_data_dual_inf() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     // P = [1. 1;1 1]
     let P = CscMatrix::new(

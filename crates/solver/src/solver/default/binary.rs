@@ -17,8 +17,7 @@
 //!   - `[56..64]` `cone_count: u64`
 //!   - `[64..72]` `sampled_count: u64`
 //!   - `[72..80]` `settings_len: u64`
-//! - Cones (`cone_count` records): `(kind: u32, aux: u32, dim: u64)` followed by
-//!   cone `alpha` scalars (`1` for PowerCone, `aux` for GenPowerCone, `0` otherwise).
+//! - Cones (`cone_count` records): `(kind: u32, aux: u32, dim: u64)`.
 //! - CSC `P`: `colptr[n + 1]`, `rowval[nnz_p]`, `nzval[nnz_p]`
 //! - Vector `q`: `q[n]`
 //! - CSC `A`: `colptr[n + 1]`, `rowval[nnz_a]`, `nzval[nnz_a]`
@@ -96,7 +95,7 @@ pub struct BinaryProblem<T: FloatT> {
     /// Constraint right-hand side vector (`m`).
     pub b: Vec<T>,
     /// Ordered cone descriptors.
-    pub cones: Vec<SupportedConeT<T>>,
+    pub cones: Vec<SupportedConeT>,
     /// Factor-authoritative sampled PSD blocks.
     pub sampled: Vec<SampledBlock<T>>,
     /// Raw UTF-8 JSON bytes of optional embedded settings (empty if absent).
@@ -281,11 +280,10 @@ fn write_scalars<T: FloatT>(
     Ok(())
 }
 
-fn read_cones<T: FloatT>(
+fn read_cones(
     reader: &mut impl Read,
     cone_count: usize,
-    fmt: ScalarFormat,
-) -> Result<Vec<SupportedConeT<T>>, SolverError> {
+) -> Result<Vec<SupportedConeT>, SolverError> {
     let mut cones = Vec::with_capacity(cone_count.min(4096));
     let mut rec = [0u8; 16];
     for _ in 0..cone_count {
@@ -293,7 +291,7 @@ fn read_cones<T: FloatT>(
         let kind = read_u32_le(&rec, 0);
         let aux = read_u32_le(&rec, 4);
         let dim = to_usize(read_u64_le(&rec, 8), "cone dimension")?;
-        if aux != 0 && kind != 6 && kind != 8 {
+        if aux != 0 && kind != 8 {
             return Err(bad("nonzero aux field for cone record"));
         }
         let cone = match kind {
@@ -301,23 +299,6 @@ fn read_cones<T: FloatT>(
             1 => SupportedConeT::NonnegativeConeT(dim),
             2 => SupportedConeT::SecondOrderConeT(dim),
             3 => SupportedConeT::PSDTriangleConeT(dim),
-            4 => {
-                if dim != 3 {
-                    return Err(bad("exponential cone dimension must be 3"));
-                }
-                SupportedConeT::ExponentialConeT()
-            }
-            5 => {
-                if dim != 3 {
-                    return Err(bad("power cone dimension must be 3"));
-                }
-                let alpha = read_scalars::<T>(reader, 1, fmt, false)?;
-                SupportedConeT::PowerConeT(alpha[0])
-            }
-            6 => {
-                let alpha = read_scalars::<T>(reader, aux as usize, fmt, false)?;
-                SupportedConeT::GenPowerConeT(alpha, dim)
-            }
             7 => SupportedConeT::OpRelEntropyConeT(dim),
             8 => SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize),
             _ => return Err(bad(format!("unknown cone kind {kind} in .sdpxb"))),
@@ -327,39 +308,25 @@ fn read_cones<T: FloatT>(
     Ok(cones)
 }
 
-fn write_cones<T: FloatT>(
-    writer: &mut impl Write,
-    cones: &[SupportedConeT<T>],
-    fmt: ScalarFormat,
-) -> Result<(), SolverError> {
+fn write_cones(writer: &mut impl Write, cones: &[SupportedConeT]) -> Result<(), SolverError> {
     let mut rec = [0u8; 16];
     for cone in cones {
-        let (kind, aux, dim, alpha): (u32, u32, u64, &[T]) = match cone {
-            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64, &[]),
-            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64, &[]),
-            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64, &[]),
-            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64, &[]),
-            SupportedConeT::ExponentialConeT() => (4, 0, 3, &[]),
-            SupportedConeT::PowerConeT(a) => (5, 0, 3, std::slice::from_ref(a)),
-            SupportedConeT::GenPowerConeT(a, d) => {
-                let aux = u32::try_from(a.len())
-                    .map_err(|_| bad("generalized power cone alpha too long"))?;
-                (6, aux, *d as u64, a.as_slice())
-            }
-            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64, &[]),
+        let (kind, aux, dim): (u32, u32, u64) = match cone {
+            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64),
+            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64),
+            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64),
+            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64),
+            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64),
             SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
                 let aux = u32::try_from(*rank)
                     .map_err(|_| bad("operator relative entropy limit rank exceeds u32"))?;
-                (8, aux, *d as u64, &[])
+                (8, aux, *d as u64)
             }
         };
         rec[0..4].copy_from_slice(&kind.to_le_bytes());
         rec[4..8].copy_from_slice(&aux.to_le_bytes());
         rec[8..16].copy_from_slice(&dim.to_le_bytes());
         writer.write_all(&rec)?;
-        if !alpha.is_empty() {
-            write_scalars(writer, alpha, fmt)?;
-        }
     }
     Ok(())
 }
@@ -486,7 +453,7 @@ impl<T: FloatT> BinaryProblem<T> {
             .checked_add(1)
             .ok_or_else(|| bad("colptr length overflow"))?;
 
-        let cones = read_cones(&mut reader, cone_count, fmt)?;
+        let cones = read_cones(&mut reader, cone_count)?;
 
         let p_colptr = read_indices(&mut reader, colptr_len, index_u32)?;
         let p_rowval = read_indices(&mut reader, nnz_p, index_u32)?;
@@ -538,7 +505,7 @@ impl<T: FloatT> BinaryProblem<T> {
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         sampled: &[SampledBlock<T>],
         settings_json: &[u8],
         opts: BinaryOptions,
@@ -608,7 +575,7 @@ impl<T: FloatT> BinaryProblem<T> {
         hdr[72..80].copy_from_slice(&(settings_bytes.len() as u64).to_le_bytes());
         writer.write_all(&hdr)?;
 
-        write_cones(&mut writer, cones, fmt)?;
+        write_cones(&mut writer, cones)?;
         write_indices(&mut writer, &P.colptr, index_u32)?;
         write_indices(&mut writer, &P.rowval, index_u32)?;
         write_scalars(&mut writer, &P.nzval, fmt)?;

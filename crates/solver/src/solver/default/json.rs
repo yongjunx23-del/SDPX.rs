@@ -26,7 +26,7 @@ pub struct JsonProblem<T: FloatT> {
     #[serde(deserialize_with = "deferred::values")]
     pub b: Vec<T>,
     /// Ordered cone descriptors.
-    pub cones: Vec<SupportedConeT<T>>,
+    pub cones: Vec<SupportedConeT>,
     /// Solver settings; absent fields retain core defaults.
     #[serde(default, serialize_with = "serialize_settings")]
     pub settings: DefaultSettings<T>,
@@ -154,7 +154,7 @@ fn feed_scalars<T: FloatT>(hash: &mut sha2::Sha256, values: &[T]) {
     feed_chunked(hash, values, |hash, &value| feed_scalar(hash, value));
 }
 
-fn feed_cones<T: FloatT>(hash: &mut sha2::Sha256, cones: &[SupportedConeT<T>]) {
+fn feed_cones(hash: &mut sha2::Sha256, cones: &[SupportedConeT]) {
     feed_u64(hash, cones.len() as u64);
     for cone in cones {
         match cone {
@@ -169,19 +169,6 @@ fn feed_cones<T: FloatT>(hash: &mut sha2::Sha256, cones: &[SupportedConeT<T>]) {
             SupportedConeT::SecondOrderConeT(n) => {
                 feed_u64(hash, 2);
                 feed_u64(hash, *n as u64);
-            }
-            SupportedConeT::ExponentialConeT() => feed_u64(hash, 3),
-            SupportedConeT::PowerConeT(alpha) => {
-                feed_u64(hash, 4);
-                feed_scalar(hash, *alpha);
-            }
-            SupportedConeT::GenPowerConeT(alpha, dim2) => {
-                feed_u64(hash, 5);
-                feed_u64(hash, alpha.len() as u64);
-                feed_u64(hash, *dim2 as u64);
-                for &value in alpha {
-                    feed_scalar(hash, value);
-                }
             }
             SupportedConeT::PSDTriangleConeT(n) => {
                 feed_u64(hash, 6);
@@ -205,7 +192,7 @@ fn problem_rank_identity<T: FloatT>(
     q: &[T],
     a: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
     sampled: &[SampledBlock<T>],
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};

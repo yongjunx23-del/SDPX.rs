@@ -17,7 +17,7 @@ use std::{
     sync::{Mutex, TryLockError},
 };
 
-const ABI_VERSION: u32 = 4;
+const ABI_VERSION: u32 = 5;
 const PREPROCESS_RUIZ: u32 = 1;
 const PREPROCESS_PRESOLVE: u32 = 2;
 const PREPROCESS_CHORDAL: u32 = 4;
@@ -48,7 +48,7 @@ pub struct Scalars {
     pub reserved: u32,
     pub count: u64,
     pub f64: *const f64,
-    pub decimal: *const *const c_char,
+    pub wire: *const u8,
 }
 #[repr(C)]
 pub struct Csc {
@@ -64,7 +64,6 @@ pub struct Cone {
     pub kind: u32,
     pub reserved: u32,
     pub dim: u64,
-    pub alpha: Scalars,
 }
 /// Factor-authoritative sampled PSD block. Starts are zero based.
 #[repr(C)]
@@ -211,10 +210,6 @@ unsafe fn scalars<T: Scalar>(a: &Scalars) -> Result<Vec<T>> {
             .iter()
             .map(|x| T::from_f64(*x).ok_or_else(|| invalid("numeric conversion failed")))
             .collect::<Result<_>>()?,
-        1 => array(a.decimal, a.count)?
-            .iter()
-            .map(|p| T::decimal(string(*p)?))
-            .collect::<Result<_>>()?,
         2 => {
             let size =
                 T::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
@@ -228,7 +223,7 @@ unsafe fn scalars<T: Scalar>(a: &Scalars) -> Result<Vec<T>> {
                 .count
                 .checked_mul(size as u64)
                 .ok_or_else(|| invalid("wire byte length overflow"))?;
-            let bytes = array(a.decimal.cast::<u8>(), total_bytes)?;
+            let bytes = array(a.wire, total_bytes)?;
             bytes
                 .chunks_exact(size)
                 .map(|chunk| {
@@ -279,7 +274,7 @@ unsafe fn matrix<T: Scalar>(a: &Csc, upper: bool) -> Result<CscMatrix<T>> {
         scalars(&a.values)?,
     ))
 }
-unsafe fn cones<T: Scalar>(input: &[Cone]) -> Result<Vec<SupportedConeT<T>>> {
+fn cones(input: &[Cone]) -> Result<Vec<SupportedConeT>> {
     use SupportedConeT::*;
     let mut out = Vec::new();
     for c in input {
@@ -288,9 +283,6 @@ unsafe fn cones<T: Scalar>(input: &[Cone]) -> Result<Vec<SupportedConeT<T>>> {
             return Err(invalid("nonzero cone reserved field"));
         }
         let d = usize::try_from(c.dim).map_err(|_| invalid("cone dimension overflow"))?;
-        let _a = scalars::<T>(&c.alpha)?;
-        #[cfg(feature = "extra-cones")]
-        let a = _a;
         if d == 0 {
             return Err(invalid("cone dimension must be positive"));
         }
@@ -299,25 +291,10 @@ unsafe fn cones<T: Scalar>(input: &[Cone]) -> Result<Vec<SupportedConeT<T>>> {
             1 => NonnegativeConeT(d),
             2 => SecondOrderConeT(d),
             3 => PSDTriangleConeT(d),
-            #[cfg(feature = "extra-cones")]
-            4 if d == 3 => ExponentialConeT(),
-            #[cfg(feature = "extra-cones")]
-            5 if d == 3 && a.len() == 1 => PowerConeT(a[0]),
-            #[cfg(feature = "extra-cones")]
-            6 => GenPowerConeT(a, d),
-            #[cfg(not(feature = "extra-cones"))]
-            4 | 5 | 6 => {
-                return Err(invalid(
-                    "exponential/power cones require the extra-cones feature",
-                ))
-            }
             7 => OpRelEntropyConeT(d),
             8 => OpRelEntropyLimitConeT(d, c.reserved as usize),
             _ => return Err(invalid("invalid cone kind/dimension/parameters")),
         };
-        if c.kind != 5 && c.kind != 6 && c.alpha.count != 0 {
-            return Err(invalid("unexpected cone alpha"));
-        }
         out.push(cone);
     }
     Ok(out)
@@ -344,7 +321,7 @@ fn defaults() -> Settings {
 fn validate_settings_layout(s: &Settings) -> Result<()> {
     if s.abi_version != ABI_VERSION {
         return Err(invalid(format!(
-            "unsupported SDPX ABI version {}; this library requires ABI 4",
+            "unsupported SDPX ABI version {}; this library requires ABI 5",
             s.abi_version
         )));
     }
@@ -654,28 +631,6 @@ impl<T: Scalar> Typed<T> {
         }
         Ok(())
     }
-    fn decimal_result(&self) -> Result<Vec<u8>> {
-        if !self.solved {
-            return Err((7, "solve required before reading result".into()));
-        }
-        let s = &self.solver.solution;
-        let tail = self.scalars_tail();
-        let digits = (self.bits as usize * 30103 / 100000) + 4;
-        let mut bytes = Vec::new();
-        // Reuse one formatting buffer instead of allocating per element; the
-        // emitted text is identical.
-        let mut text = String::new();
-        for slice in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
-            for x in slice {
-                use std::fmt::Write as _;
-                text.clear();
-                write!(text, "{x:.digits$e}").expect("String formatting is infallible");
-                bytes.extend_from_slice(text.as_bytes());
-                bytes.push(0);
-            }
-        }
-        Ok(bytes)
-    }
 }
 macro_rules! define_engine {
     ([] $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
@@ -765,7 +720,7 @@ unsafe fn operate(h: *mut Handle, f: impl FnOnce(&mut Engine) -> Result<()>) -> 
     }
 }
 // Version this first handshake: an ABI-3 caller allocated only 80 bytes.
-#[export_name = "sdpx_default_settings_v4"]
+#[export_name = "sdpx_default_settings_v5"]
 pub unsafe extern "C" fn sdpx_default_settings(out: *mut Settings) -> i32 {
     boundary(|| {
         pointer(out)?;
@@ -1109,24 +1064,6 @@ pub unsafe extern "C" fn sdpx_result_f64(
     boundary(|| {
         operate(h, |e| {
             dispatch!(e, s, s.write_f64_result(out, capacity, required))
-        })
-    })
-}
-#[no_mangle]
-pub unsafe extern "C" fn sdpx_result_decimal(
-    h: *mut Handle,
-    out: *mut c_char,
-    capacity: u64,
-    required: *mut u64,
-) -> i32 {
-    boundary(|| {
-        operate(h, |e| {
-            output(
-                &dispatch!(e, s, s.decimal_result())?,
-                out.cast(),
-                capacity,
-                required,
-            )
         })
     })
 }

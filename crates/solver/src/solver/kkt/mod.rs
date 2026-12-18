@@ -128,11 +128,6 @@ pub trait KKTSolver<T: FloatT>: HasLinearSolverInfo {
     ) -> bool {
         false
     }
-    fn set_sampled_operator(
-        &mut self,
-        _operator: std::sync::Arc<crate::solver::SampledOperator<T>>,
-    ) {
-    }
 }
 
 pub trait HasLinearSolverInfo {

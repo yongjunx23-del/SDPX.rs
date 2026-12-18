@@ -1247,7 +1247,7 @@ impl<T: FloatT> PsdBlock<T> {
                 });
             }
         }
-        Self::from_columns(n, rows.len(), columns, true)
+        Self::from_columns(n, rows.len(), columns, None)
     }
 
     /// Build from pre-collected columns in increasing column order: exactly the
@@ -1257,96 +1257,121 @@ impl<T: FloatT> PsdBlock<T> {
         n: usize,
         rows_len: usize,
         mut columns: Vec<Column>,
-        generic: bool,
+        sampled: Option<SampledPsd<T>>,
     ) -> Self {
-        // Only the local assembly order changes; indices and CSC destinations
-        // stay in the original coordinates. Sparse left coefficients occur in
-        // more triangular dot products, reducing total dot work (MOSEK ISMP 2012).
-        columns.sort_by_key(|c| c.entries.len());
-        let mut prefix_entries = 0u128;
-        let mut read = vec![false; if !T::IS_MPFR { 0 } else { rows_len }];
-        let mut reads = 0u128;
-        let mut wide_prefix_reads = Vec::new();
-        for column in columns.iter_mut().filter(|_| generic) {
-            prefix_entries += column.entries.len() as u128;
-            let rate: u128 = if !T::IS_MPFR { 64 } else { 1 };
-            let dense = if !T::IS_MPFR {
-                // Preserve the qualified batched-BLAS crossover until its
-                // replacement also wins end-to-end measurements.
-                4 * (n as u128).pow(3) + prefix_entries
-            } else {
-                reads += newly_read(&mut read, column);
-                wide_prefix_reads.push(reads as usize);
-                wide_dense_work(n, column, reads, prefix_entries)
-            };
-            column.sparse = 8 * column.entries.len() as u128 * prefix_entries * rate <= dense;
-        }
-        // Structural grouping is independent of coefficients and survives A
-        // updates. Numerical equality is checked again before every assembly.
-        let mut groups = HashMap::<Vec<(usize, usize)>, Vec<usize>>::new();
-        for (ci, column) in columns.iter().enumerate().filter(|_| generic) {
-            let key = column.entries.iter().map(|e| (e.i, e.j)).collect();
-            groups.entry(key).or_default().push(ci);
-        }
-        let column_groups = groups.into_values().filter(|g| g.len() > 1).collect();
-        let dense_representatives = vec![usize::MAX; if generic { columns.len() } else { 0 }];
-        let dense_column_map = vec![usize::MAX; if generic { columns.len() } else { 0 }];
-        let dense_indices = columns
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| generic && !column.sparse)
-            .map(|(index, _)| index)
-            .collect();
-        // A packed coordinate is read only by left columns containing it.
-        // Cache its first local use, including stored zeros and sparse columns.
-        let mut dense_row_first = Vec::new();
-        if generic && !T::IS_MPFR {
-            dense_row_first.resize(rows_len, columns.len());
+        let kind = if let Some(sampled) = sampled {
+            PsdKind::Sampled(sampled)
+        } else {
+            // Only the local assembly order changes; indices and CSC destinations
+            // stay in the original coordinates. Sparse left coefficients occur in
+            // more triangular dot products, reducing total dot work (MOSEK ISMP 2012).
+            columns.sort_by_key(|c| c.entries.len());
+            let mut prefix_entries = 0u128;
+            let mut read = vec![false; if !T::IS_MPFR { 0 } else { rows_len }];
+            let mut reads = 0u128;
+            let mut wide_prefix_reads = Vec::new();
+            for column in columns.iter_mut() {
+                prefix_entries += column.entries.len() as u128;
+                let rate: u128 = if !T::IS_MPFR { 64 } else { 1 };
+                let dense = if !T::IS_MPFR {
+                    // Preserve the qualified batched-BLAS crossover until its
+                    // replacement also wins end-to-end measurements.
+                    4 * (n as u128).pow(3) + prefix_entries
+                } else {
+                    reads += newly_read(&mut read, column);
+                    wide_prefix_reads.push(reads as usize);
+                    wide_dense_work(n, column, reads, prefix_entries)
+                };
+                column.sparse = 8 * column.entries.len() as u128 * prefix_entries * rate <= dense;
+            }
+            // Structural grouping is independent of coefficients and survives A
+            // updates. Numerical equality is checked again before every assembly.
+            let mut groups = HashMap::<Vec<(usize, usize)>, Vec<usize>>::new();
             for (ci, column) in columns.iter().enumerate() {
-                for e in &column.entries {
-                    let pos = triangular_number(e.j) + e.i;
-                    dense_row_first[pos] = dense_row_first[pos].min(ci);
+                let key = column.entries.iter().map(|e| (e.i, e.j)).collect();
+                groups.entry(key).or_default().push(ci);
+            }
+            let column_groups = groups.into_values().filter(|g| g.len() > 1).collect();
+            let dense_representatives = vec![usize::MAX; columns.len()];
+            let dense_column_map = vec![usize::MAX; columns.len()];
+            let dense_indices = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| !column.sparse)
+                .map(|(index, _)| index)
+                .collect();
+            // A packed coordinate is read only by left columns containing it.
+            // Cache its first local use, including stored zeros and sparse columns.
+            let mut dense_row_first = Vec::new();
+            if !T::IS_MPFR {
+                dense_row_first.resize(rows_len, columns.len());
+                for (ci, column) in columns.iter().enumerate() {
+                    for e in &column.entries {
+                        let pos = triangular_number(e.j) + e.i;
+                        dense_row_first[pos] = dense_row_first[pos].min(ci);
+                    }
                 }
             }
-        }
-        let axpy_plans = columns
-            .iter()
-            .filter(|_| generic)
-            .map(|column| {
-                let mut plan = Vec::with_capacity(2 * column.entries.len());
-                for (eidx, e) in column.entries.iter().enumerate() {
-                    plan.push((e.j as u32, e.i as u32, eidx as u32));
-                    if e.i != e.j {
-                        plan.push((e.i as u32, e.j as u32, eidx as u32));
-                    }
-                }
-                plan.sort_by_key(|t| (t.0, t.1));
-                // Duplicate (q, p) pairs keep the last entry's value, matching
-                // the `=` scatter semantics of the dense fill they replace.
-                plan.dedup_by(|next, prev| {
-                    if (next.0, next.1) == (prev.0, prev.1) {
-                        *prev = *next;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                plan
-            })
-            .collect();
-        let coefficient_support = if generic && !T::IS_MPFR {
-            columns
+            let axpy_plans = columns
                 .iter()
                 .map(|column| {
-                    let mut indices: Vec<_> =
-                        column.entries.iter().flat_map(|e| [e.i, e.j]).collect();
-                    indices.sort_unstable();
-                    indices.dedup();
-                    indices
+                    let mut plan = Vec::with_capacity(2 * column.entries.len());
+                    for (eidx, e) in column.entries.iter().enumerate() {
+                        plan.push((e.j as u32, e.i as u32, eidx as u32));
+                        if e.i != e.j {
+                            plan.push((e.i as u32, e.j as u32, eidx as u32));
+                        }
+                    }
+                    plan.sort_by_key(|t| (t.0, t.1));
+                    // Duplicate (q, p) pairs keep the last entry's value, matching
+                    // the `=` scatter semantics of the dense fill they replace.
+                    plan.dedup_by(|next, prev| {
+                        if (next.0, next.1) == (prev.0, prev.1) {
+                            *prev = *next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    plan
                 })
-                .collect()
-        } else {
-            Vec::new()
+                .collect();
+            let coefficient_support = if !T::IS_MPFR {
+                columns
+                    .iter()
+                    .map(|column| {
+                        let mut indices: Vec<_> =
+                            column.entries.iter().flat_map(|e| [e.i, e.j]).collect();
+                        indices.sort_unstable();
+                        indices.dedup();
+                        indices
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            PsdKind::Explicit(ExplicitPsd {
+                sparse_column_lanes: Vec::new(),
+                dense_indices,
+                column_groups,
+                dense_representatives,
+                coefficient_aliases: Vec::new(),
+                coefficient_plan_valid: false,
+                dense_column_map,
+                dense_vectors: Vec::new(),
+                dense_row_first,
+                wide_prefix_reads,
+                dense_row_offsets: Vec::new(),
+                dense_acc: Vec::new(),
+                coefficient_support,
+                transform_lanes: Vec::new(),
+                axpy_plans,
+                mpfr_a_blk: Vec::new(),
+                mpfr_a_cache: ResidueCache::default(),
+                mpfr_a_ready: false,
+                mpfr_v_blk: Vec::new(),
+                mpfr_gram: Vec::new(),
+            })
         };
         // Wide arithmetic only needs a copy of R for an extremely graded block.
         let (r_size, g_size) = if !T::IS_MPFR {
@@ -1359,42 +1384,23 @@ impl<T: FloatT> PsdBlock<T> {
             R: Matrix::zeros(r_size),
             Rinv: Matrix::zeros((n, n)),
             G: Matrix::zeros(g_size),
-            Ginv: Matrix::zeros((n, n)),
+            Ginv: Matrix::zeros(if matches!(&kind, PsdKind::Explicit(_)) {
+                (n, n)
+            } else {
+                (0, 0)
+            }),
             rinv_cache: ResidueCache::default(),
             g_cache: ResidueCache::default(),
             ginv_cache: ResidueCache::default(),
-            // Only fused sampled recovery needs this workspace. Every other
-            // block must not reserve 128*n² unused scalars.
-            mat3c: Matrix::zeros((0, 0)),
-            preimage: Vec::new(),
             columns,
             schur_values: Vec::new(),
             schur_columns: Vec::new(),
-            sampled: None,
-            sparse_column_lanes: Vec::new(),
-            dense_indices,
-            column_groups,
-            dense_representatives,
-            coefficient_aliases: Vec::new(),
-            coefficient_plan_valid: false,
-            dense_column_map,
-            dense_vectors: Vec::new(),
-            dense_row_first,
-            wide_prefix_reads,
-            dense_row_offsets: Vec::new(),
-            dense_acc: Vec::new(),
-            coefficient_support,
-            transform_lanes: Vec::new(),
-            axpy_plans,
-            mpfr_a_blk: Vec::new(),
-            mpfr_a_cache: ResidueCache::default(),
-            mpfr_a_ready: false,
-            mpfr_v_blk: Vec::new(),
-            mpfr_gram: Vec::new(),
+            kind,
         }
     }
 
     pub(super) fn configure_sparse_columns(&mut self, workers: usize) -> (u128, u128) {
+        let plan = self.kind.explicit_mut();
         let words = T::precision_bits().div_ceil(64) as u128;
         let mut prefix_entries = 0u128;
         let mut dense_work = 0u128;
@@ -1417,7 +1423,7 @@ impl<T: FloatT> PsdBlock<T> {
                         2 * (n as u128).pow(3) + 2 * n as u128 * expanded + prefix_entries
                     } else {
                         // A sampled block has no coefficient reads before its operator attaches.
-                        let reads = self.wide_prefix_reads.get(b).copied().unwrap_or(0);
+                        let reads = plan.wide_prefix_reads.get(b).copied().unwrap_or(0);
                         wide_dense_work(n, column, reads as u128, prefix_entries)
                     } * words
                         * words;
@@ -1428,7 +1434,7 @@ impl<T: FloatT> PsdBlock<T> {
         // This is a structural work estimate, not a measured timing.
         let lanes =
             workers.min((costs.iter().sum::<u128>() / 4096).min(usize::MAX as u128) as usize);
-        self.sparse_column_lanes = weighted_lanes(&costs, lanes.max(1));
+        plan.sparse_column_lanes = weighted_lanes(&costs, lanes.max(1));
         let sparse_work = costs.iter().sum::<u128>();
         (sparse_work, sparse_work + dense_work)
     }
@@ -1457,11 +1463,13 @@ impl<T: FloatT> PsdBlock<T> {
                 SchurSink::Add(PackedSchur::new(schur));
             // In-place assembly visits cones in order. Only one transformation
             // slab is live, even if its columns use the entire worker pool.
-            std::mem::swap(&mut self.dense_vectors, &mut work.0);
-            std::mem::swap(&mut self.transform_lanes, &mut work.1);
+            let plan = self.kind.explicit_mut();
+            std::mem::swap(&mut plan.dense_vectors, &mut work.0);
+            std::mem::swap(&mut plan.transform_lanes, &mut work.1);
             self.compute_schur_dense_dispatch(values, split.is_some(), &mut sink, pool);
-            std::mem::swap(&mut self.dense_vectors, &mut work.0);
-            std::mem::swap(&mut self.transform_lanes, &mut work.1);
+            let plan = self.kind.explicit_mut();
+            std::mem::swap(&mut plan.dense_vectors, &mut work.0);
+            std::mem::swap(&mut plan.transform_lanes, &mut work.1);
             if let Some(pool) = split {
                 let timer = crate::receipt::start();
                 let target = PackedSchur::new(schur);
@@ -1487,7 +1495,9 @@ impl<T: FloatT> PsdBlock<T> {
     }
 
     fn use_batched_columns(&self) -> bool {
-        self.sampled.is_none() && !self.dense_indices.is_empty() && !T::IS_MPFR
+        self.kind.sampled().is_none()
+            && !self.kind.explicit().dense_indices.is_empty()
+            && !T::IS_MPFR
     }
 
     /// High-precision dense PSD Schur batching: when a non-sampled MPFR PSD
@@ -1497,10 +1507,10 @@ impl<T: FloatT> PsdBlock<T> {
     /// dense pairs in one exact RNS-BLAS `Vᵀ·A_blk` product (caching `A_blk`'s
     /// residues across iterations).
     fn use_batched_mpfr(&self) -> bool {
-        if !T::IS_MPFR || self.sampled.is_some() {
+        if !T::IS_MPFR || self.kind.sampled().is_some() {
             return false;
         }
-        let width = self.dense_indices.len();
+        let width = self.kind.explicit().dense_indices.len();
         let svec_n = self.svec_len();
         if width < 256 || svec_n < 256 {
             return false;
@@ -1515,6 +1525,8 @@ impl<T: FloatT> PsdBlock<T> {
             return false;
         }
         let dense_nnz: usize = self
+            .kind
+            .explicit()
             .dense_indices
             .iter()
             .map(|&ci| self.columns[ci].entries.len())
@@ -1531,24 +1543,25 @@ impl<T: FloatT> PsdBlock<T> {
         outer_dense_cols: usize,
     ) {
         let svec_n = self.svec_len();
-        let width = self.dense_indices.len();
+        let plan = self.kind.explicit_mut();
+        let width = plan.dense_indices.len();
         let n = self.Ginv.nrows();
         // Materialize constant `A_blk` (`svec_n × width`) once per A update.
-        if !self.mpfr_a_ready || self.mpfr_a_blk.len() != svec_n * width {
-            self.mpfr_a_blk.resize(svec_n * width, T::zero());
-            self.mpfr_a_blk.fill(T::zero());
-            for (d, &ci) in self.dense_indices.iter().enumerate() {
-                let col = &mut self.mpfr_a_blk[d * svec_n..(d + 1) * svec_n];
+        if !plan.mpfr_a_ready || plan.mpfr_a_blk.len() != svec_n * width {
+            plan.mpfr_a_blk.resize(svec_n * width, T::zero());
+            plan.mpfr_a_blk.fill(T::zero());
+            for (d, &ci) in plan.dense_indices.iter().enumerate() {
+                let col = &mut plan.mpfr_a_blk[d * svec_n..(d + 1) * svec_n];
                 for e in &self.columns[ci].entries {
                     col[triangular_number(e.j) + e.i] = values[e.position];
                 }
             }
-            self.mpfr_a_cache = ResidueCache::default();
-            self.mpfr_a_ready = true;
+            plan.mpfr_a_cache = ResidueCache::default();
+            plan.mpfr_a_ready = true;
         }
         // Transform each unique dense column into `mpfr_v_blk[:, d] = svec(Ginv·A_d·Ginv)`.
         let timer = crate::receipt::start();
-        let mut v_blk = std::mem::take(&mut self.mpfr_v_blk);
+        let mut v_blk = std::mem::take(&mut plan.mpfr_v_blk);
         v_blk.resize(svec_n * width, T::zero());
         let ways = pool
             .map_or(1, |p| p.current_num_threads())
@@ -1556,7 +1569,7 @@ impl<T: FloatT> PsdBlock<T> {
             .unwrap_or(1)
             .max(1);
         let transform_col = |(d, dst): (usize, &mut [T])| {
-            let b = self.dense_indices[d];
+            let b = self.kind.explicit().dense_indices[d];
             with_block_work(n, |w: &mut BlockWork<T>| {
                 if w.slots.is_empty() {
                     w.slots.push(ColumnWork::new(0));
@@ -1597,7 +1610,8 @@ impl<T: FloatT> PsdBlock<T> {
 
         // Compute `upper(Vᵀ · A_blk)` in one exact RNS-BLAS product (caching `A_blk`).
         let timer = crate::receipt::start();
-        let mut gram = std::mem::take(&mut self.mpfr_gram);
+        let plan = self.kind.explicit_mut();
+        let mut gram = std::mem::take(&mut plan.mpfr_gram);
         gram.resize(width * width, T::zero());
         let ok = T::xgemm_upper_exact(
             b'T',
@@ -1607,15 +1621,15 @@ impl<T: FloatT> PsdBlock<T> {
             svec_n,
             &v_blk,
             svec_n,
-            &self.mpfr_a_blk,
+            &plan.mpfr_a_blk,
             svec_n,
             &mut gram,
             pool,
-            Some(&mut self.mpfr_a_cache),
+            Some(&mut plan.mpfr_a_cache),
         );
         if !ok {
             // Exact fallback (e.g. extreme exponent spread > MAX_SPREAD).
-            let a_blk = &self.mpfr_a_blk;
+            let a_blk = &plan.mpfr_a_blk;
             let fill_col = |(j, col): (usize, &mut [T])| {
                 let aj = &a_blk[j * svec_n..(j + 1) * svec_n];
                 for i in 0..=j {
@@ -1636,7 +1650,7 @@ impl<T: FloatT> PsdBlock<T> {
         // Publish all pairs (dense-dense from `gram`, sparse-dense via exact dot,
         // sparse-sparse via `sparse_schur_value`).
         let columns = &self.columns;
-        let dmap = &self.dense_column_map;
+        let dmap = &plan.dense_column_map;
         for (b, right) in columns.iter().enumerate() {
             if right.sparse {
                 if !skip_sparse {
@@ -1663,8 +1677,8 @@ impl<T: FloatT> PsdBlock<T> {
                 }
             }
         }
-        self.mpfr_v_blk = v_blk;
-        self.mpfr_gram = gram;
+        plan.mpfr_v_blk = v_blk;
+        plan.mpfr_gram = gram;
     }
 
     fn tile_pool<'a>(
@@ -1673,9 +1687,10 @@ impl<T: FloatT> PsdBlock<T> {
         skip_sparse: bool,
     ) -> Option<&'a rayon::ThreadPool> {
         pool.filter(|p| {
-            self.sampled.is_none()
+            self.kind.sampled().is_none()
                 && p.current_num_threads() > 1
-                && (!self.dense_indices.is_empty() || (!skip_sparse && self.columns.len() >= 128))
+                && (!self.kind.explicit().dense_indices.is_empty()
+                    || (!skip_sparse && self.columns.len() >= 128))
         })
     }
 
@@ -1687,9 +1702,10 @@ impl<T: FloatT> PsdBlock<T> {
         outer_dense_cols: usize,
         store: impl Fn(usize, usize, usize, T) + Sync,
     ) {
+        let plan = self.kind.explicit();
         let n = self.Ginv.nrows();
         let ways = (pool.current_num_threads()
-            / outer_dense_cols.max(self.dense_indices.len()).max(1))
+            / outer_dense_cols.max(plan.dense_indices.len()).max(1))
         .max(1);
         pool.install(|| {
             self.tiles(skip_sparse).for_each(|tile| {
@@ -1706,15 +1722,18 @@ impl<T: FloatT> PsdBlock<T> {
     // q/b and cone scaling changes do not invalidate this exact equality proof.
     fn prepare_coefficients(&mut self, values: &[T]) {
         // Sampled blocks read their Gram, not `values`; no plan is needed.
-        if self.coefficient_plan_valid || self.sampled.is_some() {
+        let PsdKind::Explicit(plan) = &mut self.kind else {
+            return;
+        };
+        if plan.coefficient_plan_valid {
             return;
         }
-        for (ci, rep) in self.dense_representatives.iter_mut().enumerate() {
+        for (ci, rep) in plan.dense_representatives.iter_mut().enumerate() {
             *rep = ci;
         }
         {
             let mut buckets = HashMap::<u64, Vec<usize>>::new();
-            for group in &self.column_groups {
+            for group in &plan.column_groups {
                 buckets.clear();
                 // Last matching dense column preserves triangular dot bounds.
                 for &ci in group.iter().rev() {
@@ -1739,7 +1758,7 @@ impl<T: FloatT> PsdBlock<T> {
                             .zip(&self.columns[cj].entries)
                             .all(|(a, b)| values[a.position] == values[b.position])
                     }) {
-                        self.dense_representatives[ci] = cj;
+                        plan.dense_representatives[ci] = cj;
                     } else {
                         candidates.push(ci);
                     }
@@ -1747,36 +1766,36 @@ impl<T: FloatT> PsdBlock<T> {
             }
         }
 
-        self.coefficient_aliases.clear();
-        self.coefficient_aliases.extend(
-            self.dense_representatives
+        plan.coefficient_aliases.clear();
+        plan.coefficient_aliases.extend(
+            plan.dense_representatives
                 .iter()
                 .enumerate()
                 .filter_map(|(column, &rep)| (rep != column).then_some((rep, column))),
         );
-        self.coefficient_aliases.sort_unstable();
-        self.dense_indices.clear();
-        self.dense_indices.extend(
+        plan.coefficient_aliases.sort_unstable();
+        plan.dense_indices.clear();
+        plan.dense_indices.extend(
             self.columns
                 .iter()
                 .enumerate()
-                .filter(|(ci, c)| !c.sparse && self.dense_representatives[*ci] == *ci)
+                .filter(|(ci, c)| !c.sparse && plan.dense_representatives[*ci] == *ci)
                 .map(|(ci, _)| ci),
         );
-        for (d, &ci) in self.dense_indices.iter().enumerate() {
-            self.dense_column_map[ci] = d;
+        for (d, &ci) in plan.dense_indices.iter().enumerate() {
+            plan.dense_column_map[ci] = d;
         }
         for ci in 0..self.columns.len() {
             if !self.columns[ci].sparse {
-                self.dense_column_map[ci] = self.dense_column_map[self.dense_representatives[ci]];
+                plan.dense_column_map[ci] = plan.dense_column_map[plan.dense_representatives[ci]];
             }
         }
-        let width = self.dense_indices.len();
-        let svec_n = self.dense_row_first.len();
+        let width = plan.dense_indices.len();
+        let svec_n = plan.dense_row_first.len();
         // Rows retain only their used suffix in the dense-column axis, EXCEPT
         // for moderately dense binary64 blocks eligible for the BLAS-3 `dgemm`
         // fast path in `accumulate_tile` (which requires a contiguous `width × svec_n` slab).
-        let dense_entries: usize = self
+        let dense_entries: usize = plan
             .dense_indices
             .iter()
             .map(|&ci| self.columns[ci].entries.len())
@@ -1786,17 +1805,17 @@ impl<T: FloatT> PsdBlock<T> {
             && width >= 8
             && svec_n.saturating_mul(width) <= 8 * 1024 * 1024
             && dense_entries.saturating_mul(20) >= width.saturating_mul(svec_n);
-        self.dense_row_offsets.clear();
-        self.dense_row_offsets.push(0);
+        plan.dense_row_offsets.clear();
+        plan.dense_row_offsets.push(0);
         if keep_full_f64_slab {
             for pos in 0..svec_n {
-                self.dense_row_offsets.push((pos + 1) * width);
+                plan.dense_row_offsets.push((pos + 1) * width);
             }
         } else {
-            for (pos, &first) in self.dense_row_first.iter().enumerate() {
-                let start = self.dense_indices.partition_point(|&ci| ci < first);
-                self.dense_row_offsets
-                    .push(self.dense_row_offsets[pos] + width - start);
+            for (pos, &first) in plan.dense_row_first.iter().enumerate() {
+                let start = plan.dense_indices.partition_point(|&ci| ci < first);
+                plan.dense_row_offsets
+                    .push(plan.dense_row_offsets[pos] + width - start);
             }
         }
         if crate::receipt::profile_requested() {
@@ -1810,8 +1829,8 @@ impl<T: FloatT> PsdBlock<T> {
                 self.columns.iter().filter(|c| c.sparse).count()
             );
         }
-        self.mpfr_a_ready = false;
-        self.coefficient_plan_valid = true;
+        plan.mpfr_a_ready = false;
+        plan.coefficient_plan_valid = true;
     }
 
     pub(super) fn compute_schur_selected(
@@ -1822,7 +1841,7 @@ impl<T: FloatT> PsdBlock<T> {
         // Assembly pool; `None` keeps the serial chunk loop.
         pool: Option<&rayon::ThreadPool>,
     ) {
-        if let Some(sampled) = &self.sampled {
+        if let Some(sampled) = self.kind.sampled() {
             let block = &sampled.operator.blocks()[sampled.block];
             for (b, right) in self.columns.iter().enumerate() {
                 for (a, left) in self.columns[..=b].iter().enumerate() {
@@ -1871,10 +1890,11 @@ impl<T: FloatT> PsdBlock<T> {
     /// [`Self::schur_tile`] works on, keep it near one worker's share when
     /// the block has the pool alone.
     fn tiles(&self, skip_sparse: bool) -> impl ParallelIterator<Item = Range<usize>> {
+        let plan = self.kind.explicit();
         let columns = self.columns.len();
         let working = (0..columns)
             .filter(|&b| {
-                self.dense_representatives[b] == b && !(skip_sparse && self.columns[b].sparse)
+                plan.dense_representatives[b] == b && !(skip_sparse && self.columns[b].sparse)
             })
             .count();
         let tile = tile_columns::<T>(self.Ginv.nrows())
@@ -1896,12 +1916,13 @@ impl<T: FloatT> PsdBlock<T> {
         ways: usize,
         store: &mut impl FnMut(usize, usize, usize, T),
     ) {
+        let plan = self.kind.explicit();
         let n = w.n;
         w.targets.clear();
         let mut used = 0;
         for b in tile {
             let right = &self.columns[b];
-            if self.dense_representatives[b] != b || (skip_sparse && right.sparse) {
+            if plan.dense_representatives[b] != b || (skip_sparse && right.sparse) {
                 continue;
             }
             // Sparse right columns combine entries pairwise, without a slot.
@@ -1917,11 +1938,11 @@ impl<T: FloatT> PsdBlock<T> {
                 used += 1;
             }
             // Stream one transform per exact representative at every precision.
-            let first = self
+            let first = plan
                 .coefficient_aliases
                 .partition_point(|&(rep, _)| rep < b);
             w.targets.extend(
-                self.coefficient_aliases[first..]
+                plan.coefficient_aliases[first..]
                     .iter()
                     .take_while(|&&(rep, _)| rep == b)
                     .map(|&(_, alias)| (slot, alias)),
@@ -1952,6 +1973,7 @@ impl<T: FloatT> PsdBlock<T> {
     /// Packs `svec(Ginv·A·Ginv)` of dense column `b` into slot `s`, or
     /// prepares its entries for evaluation on first read.
     fn column_vector(&self, values: &[T], b: usize, w: &mut BlockWork<T>, s: usize, ways: usize) {
+        let plan = self.kind.explicit();
         let n = w.n;
         let BlockWork {
             mat3,
@@ -1971,7 +1993,7 @@ impl<T: FloatT> PsdBlock<T> {
                 0,
                 &self.Ginv,
                 &self.columns[b],
-                &self.axpy_plans[b],
+                &plan.axpy_plans[b],
                 values,
                 true,
             );
@@ -1984,7 +2006,7 @@ impl<T: FloatT> PsdBlock<T> {
         // values. Without the residue kernel each packed entry is one exact
         // dot, evaluated when first read.
         c.support.clear();
-        for &(q, _, _) in &self.axpy_plans[b] {
+        for &(q, _, _) in &plan.axpy_plans[b] {
             if c.support.last() != Some(&(q as usize)) {
                 c.support.push(q as usize);
             }
@@ -1995,10 +2017,10 @@ impl<T: FloatT> PsdBlock<T> {
         // rounded once, instead of n·nnz chained AXPYs and a second product.
         // `ways` splits it when few dense columns share the pool.
         if T::residue_blas_applies(n, n, r)
-            && (8 * self.axpy_plans[b].len() >= r * r
+            && (8 * plan.axpy_plans[b].len() >= r * r
                 || (r == n
                     && ways == 1
-                    && has_two_index_cover(&self.columns[b], &self.axpy_plans[b], values)))
+                    && has_two_index_cover(&self.columns[b], &plan.axpy_plans[b], values)))
         {
             rows.resize((r, r));
             rows.data_mut().fill(T::zero());
@@ -2017,7 +2039,7 @@ impl<T: FloatT> PsdBlock<T> {
             }
             let column = &self.columns[b];
             let inv_sqrt2 = T::FRAC_1_SQRT_2();
-            for &(q, p, eidx) in &self.axpy_plans[b] {
+            for &(q, p, eidx) in &plan.axpy_plans[b] {
                 let e = &column.entries[eidx as usize];
                 let v = if e.i == e.j {
                     values[e.position]
@@ -2044,14 +2066,14 @@ impl<T: FloatT> PsdBlock<T> {
             0,
             &self.Ginv,
             &self.columns[b],
-            &self.axpy_plans[b],
+            &plan.axpy_plans[b],
             values,
             true,
         );
         // A residue product sets up the whole square. Price the competing
         // exact dots by the packed outputs actually read by columns 0..=b,
         // expressed as rows of the same width for the backend crossover.
-        let active_rows = self.wide_prefix_reads[b].div_ceil(n);
+        let active_rows = plan.wide_prefix_reads[b].div_ceil(n);
         if T::residue_product_applies(active_rows, n, r) {
             panel.resize((n, r));
             rows.resize((r, n));
@@ -2206,8 +2228,9 @@ impl<T: FloatT> PsdBlock<T> {
     ) {
         const MAX_SLAB_ELEMS: usize = 1 << 26;
         let svec_n = self.svec_len();
-        let total_width = self.dense_indices.len();
-        let single_slab = self.dense_row_offsets[svec_n] <= MAX_SLAB_ELEMS;
+        let plan = self.kind.explicit_mut();
+        let total_width = plan.dense_indices.len();
+        let single_slab = plan.dense_row_offsets[svec_n] <= MAX_SLAB_ELEMS;
         let slab_cap = if single_slab {
             total_width
         } else {
@@ -2219,7 +2242,7 @@ impl<T: FloatT> PsdBlock<T> {
             let s1 = (s0 + slab_cap).min(total_width);
             let width = s1 - s0;
             let dense_row_offsets: &[usize] = if single_slab {
-                &self.dense_row_offsets
+                &plan.dense_row_offsets
             } else {
                 slab_offsets_buf.clear();
                 slab_offsets_buf.extend((0..=svec_n).map(|r| r * width));
@@ -2228,8 +2251,8 @@ impl<T: FloatT> PsdBlock<T> {
             // Every active row suffix is overwritten; avoid zero-filling the
             // same large tail again when consecutive cones differ in size.
             let needed = dense_row_offsets[svec_n];
-            if self.dense_vectors.len() < needed || !matches!(sink, SchurSink::Add(_)) {
-                self.dense_vectors.resize(needed, T::zero());
+            if plan.dense_vectors.len() < needed || !matches!(sink, SchurSink::Add(_)) {
+                plan.dense_vectors.resize(needed, T::zero());
             }
             const CHUNK: usize = 64;
             let n = self.Ginv.nrows();
@@ -2256,14 +2279,14 @@ impl<T: FloatT> PsdBlock<T> {
             {
                 let ginv = &self.Ginv;
                 let columns = &self.columns;
-                let axpy_plans = &self.axpy_plans;
-                let coefficient_support = &self.coefficient_support;
-                let dense_indices = &self.dense_indices[s0..s1];
-                let transform_lanes = &mut self.transform_lanes;
+                let axpy_plans = &plan.axpy_plans;
+                let coefficient_support = &plan.coefficient_support;
+                let dense_indices = &plan.dense_indices[s0..s1];
+                let transform_lanes = &mut plan.transform_lanes;
                 if transform_lanes.len() < lanes {
                     transform_lanes.resize_with(lanes, TransformPanels::default);
                 }
-                let dv = &DenseVectorsPtr(self.dense_vectors.as_mut_ptr());
+                let dv = &DenseVectorsPtr(plan.dense_vectors.as_mut_ptr());
                 let dense_len = needed;
                 #[cfg(target_arch = "x86_64")]
                 let lanes_avx2 =
@@ -2336,7 +2359,7 @@ impl<T: FloatT> PsdBlock<T> {
             }
             crate::receipt::finish("schur.transform", transform_timer);
             let dot_timer = crate::receipt::start();
-            let slab_indices = &self.dense_indices[s0..s1];
+            let slab_indices = &plan.dense_indices[s0..s1];
             let column_count = slab_indices
                 .last()
                 .map_or(0, |&last| (last + 1).min(self.columns.len()));
@@ -2353,10 +2376,10 @@ impl<T: FloatT> PsdBlock<T> {
                     dot_tiles_parallel(
                         &self.columns,
                         slab_indices,
-                        &self.dense_representatives,
-                        &self.dense_column_map,
+                        &plan.dense_representatives,
+                        &plan.dense_column_map,
                         dense_row_offsets,
-                        &self.dense_vectors,
+                        &plan.dense_vectors,
                         values,
                         s0,
                         width,
@@ -2372,18 +2395,18 @@ impl<T: FloatT> PsdBlock<T> {
             }
             // No clearing: `accumulate_tile` initializes every live suffix.
             // Parallel packed tiles use worker scratch instead of this buffer.
-            self.dense_acc.resize(tile * width, T::zero());
+            plan.dense_acc.resize(tile * width, T::zero());
             let mut a0 = 0;
             while a0 < column_count {
                 let a1 = (a0 + tile).min(column_count);
                 let fma_timer = crate::receipt::start();
                 let exhausted = accumulate_tile(
-                    &mut self.dense_acc,
+                    &mut plan.dense_acc,
                     &self.columns,
                     slab_indices,
-                    &self.dense_representatives,
+                    &plan.dense_representatives,
                     dense_row_offsets,
-                    &self.dense_vectors,
+                    &plan.dense_vectors,
                     values,
                     width,
                     a0,
@@ -2394,9 +2417,9 @@ impl<T: FloatT> PsdBlock<T> {
                 {
                     let columns = &self.columns;
                     publish_tile(
-                        &self.dense_acc,
+                        &plan.dense_acc,
                         columns,
-                        &self.dense_column_map,
+                        &plan.dense_column_map,
                         s0,
                         width,
                         a0,
@@ -2488,10 +2511,13 @@ impl<T: FloatT> PsdBlock<T> {
 
     // Half of H^-1 stays factored, so neither fused application squares Rinv.
     pub(super) fn condense_rhs(&mut self, rhs: &[T], gemm: Option<(&rayon::ThreadPool, usize)>) {
+        let PsdKind::Sampled(sampled) = &mut self.kind else {
+            unreachable!()
+        };
         with_block_work(self.Rinv.nrows(), |w: &mut BlockWork<T>| {
             svec_to_mat(&mut w.mat1, rhs);
             congruence_sym(
-                &mut self.mat3c,
+                &mut sampled.mat3c,
                 &self.Rinv,
                 false,
                 &w.mat1,
@@ -2500,12 +2526,11 @@ impl<T: FloatT> PsdBlock<T> {
                 &mut self.rinv_cache,
             );
         });
-        let sampled = self.sampled.as_mut().unwrap();
         let block = &sampled.operator.blocks()[sampled.block];
         sampled.adjoint.resize(block.column_count(), T::zero());
         sampled
             .work
-            .inverse_adjoint(block, &self.mat3c, &mut sampled.adjoint);
+            .inverse_adjoint(block, &sampled.mat3c, &mut sampled.adjoint);
     }
 
     pub(super) fn recover_rhs(
@@ -2515,11 +2540,13 @@ impl<T: FloatT> PsdBlock<T> {
         gemm: Option<(&rayon::ThreadPool, usize)>,
     ) {
         with_block_work(self.Rinv.nrows(), |w: &mut BlockWork<T>| {
-            let sampled = self.sampled.as_mut().unwrap();
+            let PsdKind::Sampled(sampled) = &mut self.kind else {
+                unreachable!()
+            };
             sampled
                 .work
                 .inverse_forward(&sampled.operator.blocks()[sampled.block], x, &mut w.mat1);
-            for (v, &b) in w.mat1.data_mut().iter_mut().zip(self.mat3c.data()) {
+            for (v, &b) in w.mat1.data_mut().iter_mut().zip(sampled.mat3c.data()) {
                 *v -= b;
             }
             congruence_sym(
@@ -2533,8 +2560,8 @@ impl<T: FloatT> PsdBlock<T> {
             );
             mat_to_svec(y, &w.mat3);
             if T::IS_MPFR {
-                self.preimage.resize(y.len(), T::zero());
-                mat_to_svec(&mut self.preimage, &w.mat1);
+                sampled.preimage.resize(y.len(), T::zero());
+                mat_to_svec(&mut sampled.preimage, &w.mat1);
             }
         })
     }

@@ -1042,6 +1042,7 @@ impl<T: FloatT> Oracle<T> {
 
     /// ⟨z, (∇²f)⁻¹z⟩ (`exact`, through S₀'s factor) or its upper bound with
     /// B in place of S₀⁻¹ (`dual_parts`).
+    #[cfg(test)]
     pub(crate) fn dual_form(&mut self, z: &[T], exact: bool) -> Option<T> {
         let (t, w, b) = self.dual_parts(z);
         if exact {
@@ -1440,9 +1441,6 @@ impl<T: FloatT> OreOracle<T> for Oracle<T> {
     #[cfg(test)]
     fn gradient(&self, out: &mut [T]) {
         Oracle::gradient(self, out);
-    }
-    fn barrier_dual_form(&mut self, z: &[T]) -> Option<T> {
-        self.dual_form(z, false)
     }
 }
 
@@ -2290,15 +2288,6 @@ where
             self.data.certified = res.0;
         }
         res
-    }
-
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        let n = self.n;
-        let nu = self.nu();
-        let mut work = std::mem::take(&mut self.data.work);
-        let out = ore_compute_barrier(nu, z, s, dz, ds, α, &mut work, |w| Oracle::new(n, w));
-        self.data.work = work;
-        out
     }
 }
 

@@ -20,9 +20,7 @@ fn close<T: FloatT>(actual: &[T], expected: &[T]) {
     );
 }
 
-fn kinds<T: FloatT>(overlap_fallback: bool) -> Vec<SupportedConeT<T>> {
-    #[cfg(feature = "extra-cones")]
-    let half = T::one() / num::<T>(2);
+fn kinds(overlap_fallback: bool) -> Vec<SupportedConeT> {
     let mut kinds = vec![
         SupportedConeT::ZeroConeT(0),
         SupportedConeT::PSDTriangleConeT(32),
@@ -32,12 +30,6 @@ fn kinds<T: FloatT>(overlap_fallback: bool) -> Vec<SupportedConeT<T>> {
         SupportedConeT::PSDTriangleConeT(16),
         SupportedConeT::NonnegativeConeT(0),
         SupportedConeT::ZeroConeT(1),
-        #[cfg(feature = "extra-cones")]
-        SupportedConeT::ExponentialConeT(),
-        #[cfg(feature = "extra-cones")]
-        SupportedConeT::PowerConeT(half),
-        #[cfg(feature = "extra-cones")]
-        SupportedConeT::GenPowerConeT(vec![half, half], 2),
         SupportedConeT::PSDTriangleConeT(0),
     ];
     if overlap_fallback {
@@ -193,7 +185,7 @@ fn assembly_buffer_budget_bounds_extra_storage() {
 }
 
 fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
-    let kinds = kinds::<T>(overlap_fallback);
+    let kinds = kinds(overlap_fallback);
     let mut serial_cones = CompositeCone::new(&kinds);
     let mut pooled_cones = CompositeCone::new(&kinds);
     pooled_cones.configure_threads(4).unwrap();
@@ -493,7 +485,7 @@ fn orthant_fma<T: FloatT>() {
 // exactly and to actually take that branch.
 
 fn wide_pool_splits_congruence_tiles<T: FloatT>() {
-    let kinds = kinds::<T>(false);
+    let kinds = kinds(false);
     let mut cones = CompositeCone::new(&kinds);
     let (p, a, s, z) = data(&cones);
     let m = a.m;
@@ -741,15 +733,18 @@ fn sparse_fixture<T: FloatT>(singleton: bool) {
                 assert_eq!(col.sparse, j < 5);
             }
         }
-        assert_eq!(block.sparse_column_lanes.len(), workers);
-        let plan_pointer = block.sparse_column_lanes.as_ptr();
+        assert_eq!(block.kind.explicit().sparse_column_lanes.len(), workers);
+        let plan_pointer = block.kind.explicit().sparse_column_lanes.as_ptr();
         let output_pointer = block.schur_values.as_ptr();
         let scaling_pointer = pooled.scaling_lanes.as_ptr();
         assert!(pooled.update(&pooled_cones, &settings));
         let Scaling::Psd(block) = &pooled.blocks[0].scaling else {
             unreachable!()
         };
-        assert_eq!(block.sparse_column_lanes.as_ptr(), plan_pointer);
+        assert_eq!(
+            block.kind.explicit().sparse_column_lanes.as_ptr(),
+            plan_pointer
+        );
         assert_eq!(block.schur_values.as_ptr(), output_pointer);
         assert_eq!(pooled.scaling_lanes.as_ptr(), scaling_pointer);
         assert_eq!(
@@ -817,10 +812,24 @@ fn dominant_sampled_pool_mode<T: FloatT>(external: bool, blocks: usize) {
         iterative_refinement_reltol: T::epsilon() * num::<T>(1024),
         ..CoreSettings::default()
     };
-    let mut serial = CondensedKKTSolver::new(&p, &a, &kinds, &serial_cones, &settings);
-    let mut pooled = CondensedKKTSolver::new(&p, &a, &kinds, &pooled_cones, &settings);
-    serial.set_sampled_operator(Arc::clone(&operator));
-    pooled.set_sampled_operator(Arc::clone(&operator));
+    let mut serial = CondensedKKTSolver::new_with_operator(
+        &p,
+        &a,
+        &kinds,
+        &serial_cones,
+        &settings,
+        Some(Arc::clone(&operator)),
+        None,
+    );
+    let mut pooled = CondensedKKTSolver::new_with_operator(
+        &p,
+        &a,
+        &kinds,
+        &pooled_cones,
+        &settings,
+        Some(Arc::clone(&operator)),
+        None,
+    );
     let mut operator_work = SampledWorkspace::new(&operator);
     let exact_x: Vec<_> = (0..n).map(|i| num::<T>(i % 7 + 1) / num::<T>(64)).collect();
     let exact_z: Vec<_> = (0..m)
@@ -879,7 +888,7 @@ fn dominant_sampled_pool_mode<T: FloatT>(external: bool, blocks: usize) {
         let Scaling::Psd(psd) = &pooled.blocks[0].scaling else {
             unreachable!()
         };
-        let sampled = psd.sampled.as_ref().unwrap();
+        let sampled = psd.kind.sampled().unwrap();
         if workers > blocks {
             assert!(sampled.pair_lanes.len() > 1);
         }
@@ -899,7 +908,7 @@ fn dominant_sampled_pool_mode<T: FloatT>(external: bool, blocks: usize) {
         assert_eq!(
             pointers,
             (
-                psd.sampled.as_ref().unwrap().pair_lanes.as_ptr(),
+                psd.kind.sampled().unwrap().pair_lanes.as_ptr(),
                 psd.schur_values.as_ptr()
             )
         );
@@ -1027,8 +1036,15 @@ fn sampled_preimage_matches_wz<T: FloatT>() {
         iterative_refinement_reltol: T::epsilon() * num::<T>(1024),
         ..CoreSettings::default()
     };
-    let mut solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
-    solver.set_sampled_operator(Arc::clone(&operator));
+    let mut solver = CondensedKKTSolver::new_with_operator(
+        &p,
+        &a,
+        &kinds,
+        &cones,
+        &settings,
+        Some(Arc::clone(&operator)),
+        None,
+    );
     assert!(solver.update(&cones, &settings));
     let width = n + m;
     let rhs: Vec<T> = (0..2 * width)
@@ -1111,19 +1127,20 @@ fn many_small_sampled_blocks_keep_outer_plan() {
         direct_solve_method: "qdldl".into(),
         ..CoreSettings::default()
     };
-    let mut kkt = CondensedKKTSolver::new(
+    let kkt = CondensedKKTSolver::new_with_operator(
         &CscMatrix::identity(3),
         &operator.materialize(),
         &kinds,
         &cones,
         &settings,
+        Some(operator),
+        None,
     );
-    kkt.set_sampled_operator(operator);
     assert_eq!(kkt.plan_threads, 8);
     assert_eq!(kkt.inner_sampled, None);
     for block in &kkt.blocks {
         if let Scaling::Psd(p) = &block.scaling {
-            let sampled = p.sampled.as_ref().unwrap();
+            let sampled = p.kind.sampled().unwrap();
             assert_eq!(sampled.pair_lanes.len(), 1);
             assert!(!sampled.work.has_parallel_columns());
         }
@@ -1214,7 +1231,7 @@ fn cached_orthant_division_512() {
 // bad column instead of masking it, and must keep the accounting honest.
 fn solve_many_accounting<T: FloatT>() {
     use crate::solver::kkt::SolveCounters;
-    let kinds = kinds::<T>(false);
+    let kinds = kinds(false);
     let mut cones = CompositeCone::new(&kinds);
     let (p, a, s, z) = data(&cones);
     let mut settings = CoreSettings::<T>::default();
@@ -1497,4 +1514,66 @@ fn external_shared_pool_mpfr256() {
 #[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
 fn external_shared_pool_mpfr512() {
     external_pool_cases::<sdpx_arithmetic::MpFloat<8>>();
+}
+
+#[test]
+fn sampled_and_explicit_two_by_two_cones_have_distinct_plans() {
+    use crate::solver::SampledBlock;
+    let sample = |row_start, column_start| SampledBlock {
+        row_start,
+        column_start,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 2,
+        basis: vec![1., 0., 1., 1.],
+        weights: vec![0.5, 1.],
+    };
+    let types = [
+        SupportedConeT::PSDTriangleConeT(2),
+        SupportedConeT::PSDTriangleConeT(2),
+        SupportedConeT::NonnegativeConeT(1),
+        SupportedConeT::PSDTriangleConeT(2),
+    ];
+    let mut cones = CompositeCone::new(&types);
+    cones.set_identity_scaling();
+    // The two sampled cones are supplied in reverse order. The middle
+    // explicit cone must retain its small elimination and linear entries.
+    let a = CscMatrix::new(
+        10,
+        4,
+        vec![0, 1, 2, 3, 4],
+        vec![3, 4, 5, 6],
+        vec![0.5, -1., 2., 0.75],
+    );
+    let op = Arc::new(SampledOperator::new(a, vec![sample(7, 2), sample(0, 0)]).unwrap());
+    assert!(!op.covers_all_psd(&types));
+    let a = op.materialize();
+    let p = CscMatrix::identity(4);
+    let settings = CoreSettings {
+        direct_solve_method: "qdldl".into(),
+        ..CoreSettings::default()
+    };
+    let mut k =
+        CondensedKKTSolver::new_with_operator(&p, &a, &types, &cones, &settings, Some(op), None);
+    assert!(matches!(k.blocks[1].scaling, Scaling::Psd2Elim { .. }));
+    for (i, expected) in [(0, 1), (3, 0)] {
+        let Scaling::Psd(block) = &k.blocks[i].scaling else {
+            panic!("missing sampled block")
+        };
+        assert_eq!(block.kind.sampled().unwrap().block, expected);
+        assert!(block.columns.iter().all(|c| c.entries.is_empty()));
+    }
+    let mut explicit = CondensedKKTSolver::new(&p, &a, &types, &cones, &settings);
+    let solve = |solver: &mut CondensedKKTSolver<f64>| {
+        assert!(solver.update(&cones, &settings));
+        solver.setrhs(
+            &[1., -2., 0.25, 0.],
+            &[1., 1., 0.5, 2., 3., 4., -5., 6., 7., 8.],
+        );
+        let mut result = [0.; 14];
+        let (x, z) = result.split_at_mut(4);
+        assert!(solver.solve(Some(x), Some(z), &settings));
+        result
+    };
+    close(&solve(&mut k), &solve(&mut explicit));
 }

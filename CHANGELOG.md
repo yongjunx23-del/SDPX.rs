@@ -4,6 +4,18 @@ All notable changes to SDPX are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/). Measurements identify full solves,
 iteration-limited runs and diagnostics.
 
+## Unreleased
+
+- Rebuild native clients with ABI 5 and update the Python wrapper with
+  the library. High-precision scalar arrays use little-endian wire data.
+  The optional `extra-cones` feature and `tools/preprocess_sdp.py` were retired.
+  Existing `.sdpxb` and checkpoint encodings for retained cones are unchanged.
+- Construct sampled PSD plans directly and reuse them across related solves.
+  Reduce packed Gram and Schur storage, and check mixed-precision directions
+  against the original operator at working precision.
+- Use one benchmark CLI for the six physics families. It audits original
+  coordinates and supports incremental positivity and unitarity constraints.
+
 ## [1.0.0] - 2026-12-15
 
 ### Release highlights

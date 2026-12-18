@@ -83,7 +83,7 @@ fn sizes_and_degree() {
     let c = OpRelEntropyLimitCone::<f64>::new(5, 2);
     assert_eq!(c.numel(), 15 + 6 + 12);
     assert_eq!(c.degree(), 5 + 2 * 3);
-    let t = SupportedConeT::<f64>::OpRelEntropyLimitConeT(5, 2);
+    let t = SupportedConeT::OpRelEntropyLimitConeT(5, 2);
     assert_eq!(t.nvars(), c.numel());
     assert_eq!(
         OpRelEntropyLimitCone::<f64>::new(4, 0).numel(),
