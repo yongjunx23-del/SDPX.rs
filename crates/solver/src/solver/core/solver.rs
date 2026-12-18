@@ -523,25 +523,37 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             if !self.scale(&state) {
                 break;
             }
-            // Only iterations that update the KKT system are counted.
+            // Count each Newton step, including a feasibility repair using an existing factor.
             state.iter += 1;
             crate::receipt::trim_heap(state.iter == 1);
             if state.iter <= 3 && crate::receipt::profile_requested() {
                 crate::receipt::memory_mark(&format!("iteration {} start", state.iter));
             }
-            match self.direction(&mut state, ore_retry.as_mut().map(|(a, _)| a)) {
-                Flow::Proceed => {}
-                Flow::Retry => continue,
-                Flow::Stop => break,
+            // A fixed-tau feasibility repair needs the current residuals,
+            // but any positive cone metric. Reuse the previous refined
+            // disc system only when it supplies its own Hs * dz. The cone
+            // scalings can already be at the new point in evaluate().
+            let repair = !tried_restoration && self.feasibility_lags();
+            let reused = repair
+                && crate::mpi::all_succeeded(
+                    self.data.has_wide_disc_boost() && self.kktsystem.has_refined_metric(),
+                )
+                && self.try_feasibility_step();
+            if !reused {
+                match self.direction(&mut state, ore_retry.as_mut().map(|(a, _)| a)) {
+                    Flow::Proceed => {}
+                    Flow::Retry => continue,
+                    Flow::Stop => break,
+                }
+                match self.step_length(&mut state, corrector.as_mut(), ore_retry.as_mut()) {
+                    Flow::Proceed => {}
+                    Flow::Retry => continue,
+                    Flow::Stop => break,
+                }
             }
-            match self.step_length(&mut state, corrector.as_mut(), ore_retry.as_mut()) {
-                Flow::Proceed => {}
-                Flow::Retry => continue,
-                Flow::Stop => break,
-            }
-            if !tried_restoration && self.feasibility_lags() {
+            if repair {
                 tried_restoration = true;
-                if self.try_feasibility_step() {
+                if reused || self.try_feasibility_step() {
                     state.α = T::one();
                     state.σ = T::zero();
                 }
@@ -1700,7 +1712,14 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
     use num_traits::{FromPrimitive, One, Zero};
     use sdpx_arithmetic::Bits256 as F;
     let (z, o) = (F::zero(), F::one());
-    for (cost, accept) in [(o.scale_pow2(-3), true), (o + o, false)] {
+    for (cost, accept, form, refined) in [
+        (o.scale_pow2(-3), true, "auto", true),
+        (o + o, false, "auto", true),
+        (o.scale_pow2(-3), true, "condensed", true),
+        (o + o, false, "condensed", true),
+        (o + o, false, "condensed", false),
+        (o + o, false, "augmented", true),
+    ] {
         let mut h = DefaultSolver::new(
             &CscMatrix::zeros((1, 1)),
             &[cost],
@@ -1711,6 +1730,8 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
                 verbose: false,
                 presolve_enable: false,
                 equilibrate_enable: false,
+                kkt_form: form.to_string(),
+                iterative_refinement_enable: refined,
                 ..DefaultSettings::default()
             },
         )
@@ -1730,6 +1751,21 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
             &h.variables,
             &h.settings
         ));
+        if form != "auto" {
+            assert_eq!(
+                h.kktsystem.has_refined_metric(),
+                form == "condensed" && refined
+            );
+        }
+        if form == "condensed" && refined {
+            // Simulate an accepted update and a new cone scaling. The old
+            // factor must supply its own Hs * dz for the current residuals.
+            h.variables.s[0] += o.scale_pow2(-3);
+            h.residuals.update(&h.variables, &h.data);
+            assert!(h
+                .variables
+                .scale_cones(&mut h.cones, o, ScalingStrategy::PrimalDual));
+        }
         h.step_lhs.x[0] = o;
         assert_eq!(h.try_feasibility_step(), accept);
         if accept {
@@ -1742,5 +1778,7 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
         } else {
             assert_eq!(h.step_lhs.x[0], o);
         }
+        h.kktsystem.reset_solve();
+        assert!(!h.kktsystem.has_refined_metric());
     }
 }

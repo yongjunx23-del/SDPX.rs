@@ -166,6 +166,12 @@ impl<T> DefaultKKTSystem<T>
 where
     T: FloatT,
 {
+    /// A successful refined condensed solve supplies Hs * dz for its own
+    /// factorization. Direct and unrefined solves use the current cone scaling.
+    pub(crate) fn has_refined_metric(&self) -> bool {
+        self.kktsolver.scaled_solution(0).is_some()
+    }
+
     pub(crate) fn reset_solve(&mut self) {
         self.kktsolver.reset_solve();
         self.affine_ready = None;
