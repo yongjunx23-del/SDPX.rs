@@ -17,7 +17,8 @@ pub enum DefaultSettingsBuilderError {
 macro_rules! define_default_settings {
     (
         $(
-            $(#[$meta:meta])*
+            $(#[doc = $doc:expr])*
+            $(#[serde($($wire:tt)*)])?
             pub $field:ident : $ty:ty = $default:expr
         ),* $(,)?
     ) => {
@@ -28,7 +29,8 @@ macro_rules! define_default_settings {
         #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
         pub struct DefaultSettings<T: FloatT> {
             $(
-                $(#[$meta])*
+                $(#[doc = $doc])*
+                $(#[cfg_attr(feature = "serde", serde($($wire)*))])?
                 pub $field: $ty,
             )*
         }
@@ -37,7 +39,7 @@ macro_rules! define_default_settings {
         #[derive(Debug, Clone)]
         pub struct DefaultSettingsBuilder<T: FloatT> {
             $(
-                $(#[$meta])*
+                $(#[doc = $doc])*
                 pub $field: Option<$ty>,
             )*
         }
@@ -59,7 +61,7 @@ macro_rules! define_default_settings {
             }
 
             $(
-                $(#[$meta])*
+                $(#[doc = $doc])*
                 pub fn $field(&mut self, value: $ty) -> &mut Self {
                     self.$field = Some(value);
                     self
@@ -99,6 +101,8 @@ define_default_settings! {
 
     /// Limit on extra Gondzio centrality corrections per Newton step.
     /// None selects the budget from the condensed system. Zero disables them.
+    // Omit automatic mode so existing strict readers can reuse default settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_centrality_correctors: Option<u32> = None,
 
     ///maximum run time (seconds)
@@ -639,6 +643,25 @@ fn reduced_tolerances_stay_distinct_from_full_accuracy_tolerances() {
     check::<f64>();
     check::<sdpx_arithmetic::Bits256>();
     check::<sdpx_arithmetic::Bits512>();
+}
+
+#[cfg(all(test, feature = "serde"))]
+#[test]
+fn corrector_override_round_trips_without_changing_default_settings_json() {
+    let mut settings = DefaultSettings::<f64> {
+        time_limit: 1.0,
+        ..DefaultSettings::default()
+    };
+    for value in [None, Some(0), Some(5)] {
+        settings.max_centrality_correctors = value;
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            json.get("max_centrality_correctors").is_some(),
+            value.is_some()
+        );
+        let back: DefaultSettings<f64> = serde_json::from_value(json).unwrap();
+        assert_eq!(back.max_centrality_correctors, value);
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
