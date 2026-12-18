@@ -1033,6 +1033,8 @@ mod crt;
 mod encode;
 mod gemm;
 pub(super) mod microgemm;
+#[cfg(target_arch = "x86_64")]
+mod paired;
 mod panel;
 mod qr;
 

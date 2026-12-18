@@ -141,7 +141,7 @@ impl<'a, const N: usize> View<'a, N> {
 /// Entries one way copies when compacting a view, at least.
 pub(super) const COPY_PER_WAY: usize = 1 << 14;
 
-/// Primes and derived constants for one product.
+/// Pairwise coprime moduli and derived constants for one product.
 pub(super) struct Plan {
     pub(super) bits: u32,
     pub(super) p: Vec<f64>,
@@ -154,8 +154,16 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(k: usize, needed_bits: f64) -> Option<Self> {
         let bits = prime_bits(k);
-        let k_chunk = 1usize << (53 + 2 - 2 * bits).min(40);
-        let table = primes(bits);
+        Self::from_basis(bits, &primes(bits), needed_bits)
+    }
+
+    // The first modulus distinguishes the prime prefixes (one per width)
+    // and the coprime composite prefix used only for row-panel SYRK.
+    pub(super) fn basis_key(&self) -> u32 {
+        self.primes.first().copied().unwrap_or_default() as u32
+    }
+
+    pub(super) fn from_basis(bits: u32, table: &[u64], needed_bits: f64) -> Option<Self> {
         let (mut have, mut count) = (0.0f64, 0usize);
         while have < needed_bits {
             if count == table.len() {
@@ -164,25 +172,19 @@ impl Plan {
             have += (table[count] as f64).log2();
             count += 1;
         }
-        let primes = table[..count].to_vec();
-        let p: Vec<f64> = primes.iter().map(|&q| q as f64).collect();
-        let pinv = p.iter().map(|q| 1.0 / q).collect();
-        Some(Self {
-            bits,
-            p,
-            pinv,
-            primes,
-            k_chunk,
-        })
+        Some(Self::from_moduli(bits, table[..count].to_vec()))
     }
+
     pub(super) fn count(&self) -> usize {
         self.primes.len()
     }
 
-    /// The first `count` primes of width `bits` (a prefix of the same table
-    /// every plan of this width draws from).
+    /// The ordinary prime prefix used by the reusable operand cache.
     pub(super) fn with_count(bits: u32, count: usize) -> Self {
-        let primes = primes(bits)[..count].to_vec();
+        Self::from_moduli(bits, primes(bits)[..count].to_vec())
+    }
+
+    fn from_moduli(bits: u32, primes: Vec<u64>) -> Self {
         let p: Vec<f64> = primes.iter().map(|&q| q as f64).collect();
         let pinv = p.iter().map(|q| 1.0 / q).collect();
         Self {
@@ -457,7 +459,7 @@ pub(super) fn weights(plan: &Plan, width: u32, chunks: usize) -> Arc<Vec<f64>> {
     static WEIGHTS: OnceLock<RwLock<HashMap<(u32, usize, u32, usize), Arc<Vec<f64>>>>> =
         OnceLock::new();
     let kp = plan.count();
-    cached(&WEIGHTS, (plan.bits, kp, width, chunks), || {
+    cached(&WEIGHTS, (plan.basis_key(), kp, width, chunks), || {
         let mut w = vec![0.0f64; chunks * kp];
         for (q, &p) in plan.primes.iter().enumerate() {
             let step = (1u64 << width) % p;

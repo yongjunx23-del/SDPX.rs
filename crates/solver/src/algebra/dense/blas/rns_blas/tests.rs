@@ -2161,3 +2161,26 @@ fn gemm_cached_avx512f_matches_decoded_int_gemm_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn row_panel_odd_depth_and_partial_columns_match_exact_dots() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let m = 19;
+    let mut rng = Lcg(0x017e_5452);
+    let marker = F::<8>::from_f64(3.25).unwrap();
+    for depth in [129, 239, 256] {
+        let b = random::<8>(&mut rng, m * depth, 12);
+        let mut got = vec![marker; m * m];
+        assert!(syrk_panels(m, 5..m, &mut got, Some(&pool), 0, |f| f(&b)));
+        for j in 0..m {
+            for i in 0..m {
+                let want = if j < 5 || i > j {
+                    marker
+                } else {
+                    F::<8>::dot_fma((0..depth).map(|r| (&b[r * m + i], &b[r * m + j])))
+                };
+                assert_eq!(want.exact_encode(), got[i + j * m].exact_encode());
+            }
+        }
+    }
+}

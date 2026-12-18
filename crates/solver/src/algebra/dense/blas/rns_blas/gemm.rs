@@ -1302,7 +1302,11 @@ fn accumulate_rows<const N: usize>(
         let lo = windows[ids[pos]][0];
         let spread = ids[pos..end].iter().map(|&r| windows[r][1]).max().unwrap() - lo;
         let needed = 2.0 * (precision + spread as f64) + (kr as f64).log2() + 3.0;
-        let Some(plan) = Plan::new(kr, needed) else {
+        #[cfg(target_arch = "x86_64")]
+        let narrow = by_prime.then(|| paired::try_plan(kr, needed)).flatten();
+        #[cfg(not(target_arch = "x86_64"))]
+        let narrow: Option<Plan> = None;
+        let Some(plan) = narrow.or_else(|| Plan::new(kr, needed)) else {
             return false;
         };
         let chunk = &ids[pos..end];
@@ -1607,7 +1611,14 @@ fn row_product<const N: usize>(
     let col_blocks = m.div_ceil(PANEL);
     let n_tiles = tiles.len();
     let (kr, plan) = (group.rows.len(), &group.plan);
+    #[cfg(target_arch = "x86_64")]
+    let narrow = paired::applies(plan);
+    #[cfg(not(target_arch = "x86_64"))]
+    let narrow = false;
+    // Padding digits are zeroed with the whole panel below.
+    let kr = if narrow { kr.next_multiple_of(8) } else { kr };
     let len = kr * m;
+    let extent = if narrow { len / 2 } else { len };
     let (cb_chunks, cb_width) = ChunkMatrix::layout::<N>(group.spread, plan);
     let digit_len = len.next_multiple_of(PANEL) * cb_chunks;
     if digits.len() < digit_len {
@@ -1664,8 +1675,8 @@ fn row_product<const N: usize>(
     for q0 in (0..count).step_by(batch) {
         let q1 = (q0 + batch).min(count);
         let g_cnt = q1 - q0;
-        if br.len() < g_cnt * len {
-            *br = vec![0.0; g_cnt * len];
+        if br.len() < g_cnt * extent {
+            *br = vec![0.0; g_cnt * extent];
         }
         let br_ptr = SendValues(br.as_mut_ptr());
         run_ways(split, res_ways, |w| {
@@ -1683,6 +1694,16 @@ fn row_product<const N: usize>(
             };
             panel_residues_with_weights(view, plan, &wb, q0, q1, |qi, offset, values| {
                 debug_assert!(qi < g_cnt && offset + values.len() <= r1 - r0);
+                #[cfg(target_arch = "x86_64")]
+                if narrow {
+                    // SAFETY: streams own disjoint planes. The worker's
+                    // panel starts on a PANEL boundary, padded k is a
+                    // multiple of eight, and only the tail may be short.
+                    unsafe {
+                        paired::encode(values, br_ptr.get().add(qi * extent), r0 + offset, len, q0 + qi);
+                    }
+                    return;
+                }
                 // SAFETY: [r0, r1) is exclusive to this worker, and
                 // values is a temporary independent of the output.
                 unsafe {
@@ -1697,9 +1718,11 @@ fn row_product<const N: usize>(
         let total_jobs = g_cnt * n_tiles;
         let next_job = std::sync::atomic::AtomicUsize::new(0);
         let gemm_ways = total_ways.min(total_jobs).max(1);
-        let br_ref: &[f64] = &br[..g_cnt * len];
+        let br_ref: &[f64] = &br[..g_cnt * extent];
         run_ways(split, gemm_ways, |_| {
             let mut tile_buf = take_scratch(largest_tile);
+            #[cfg(target_arch = "x86_64")]
+            let mut strip = Vec::new();
             loop {
                 let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if job >= total_jobs {
@@ -1711,21 +1734,26 @@ fn row_product<const N: usize>(
                 let (rr, cc) = &tiles[ti];
                 let height = rr.len();
                 let cols = cc.len();
-                let bq = &br_ref[qi * len..(qi + 1) * len];
+                let bq = &br_ref[qi * extent..(qi + 1) * extent];
                 let buf = &mut tile_buf[..height * cols];
-                int_gemm(
-                    b'T',
-                    b'N',
-                    height,
-                    cols,
-                    kr,
-                    &bq[rr.start * kr..],
-                    kr,
-                    &bq[cc.start * kr..],
-                    kr,
-                    buf,
-                    height,
-                );
+                if narrow {
+                    #[cfg(target_arch = "x86_64")]
+                    paired::multiply(bq, rr.start, cc.start, height, cols, kr, q, buf, &mut strip);
+                } else {
+                    int_gemm(
+                        b'T',
+                        b'N',
+                        height,
+                        cols,
+                        kr,
+                        &bq[rr.start * kr..],
+                        kr,
+                        &bq[cc.start * kr..],
+                        kr,
+                        buf,
+                        height,
+                    );
+                }
                 let (p, pinv) = (plan.p[q], plan.pinv[q]);
                 let base_q = q * outputs;
                 for (jc, col) in cc.clone().enumerate() {

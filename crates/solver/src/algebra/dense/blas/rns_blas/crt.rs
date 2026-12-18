@@ -582,7 +582,7 @@ impl CacheBytes for Crt {
 /// The shared [`Crt`] constants of `plan`'s primes.
 pub(super) fn crt_constants(plan: &Plan) -> Arc<Crt> {
     static CRT: OnceLock<RwLock<HashMap<(u32, usize), Arc<Crt>>>> = OnceLock::new();
-    cached(&CRT, (plan.bits, plan.count()), || crt(plan))
+    cached(&CRT, (plan.basis_key(), plan.count()), || crt(plan))
 }
 
 /// Outputs reconstructed together by [`crt_tiled`]: their digit sums
