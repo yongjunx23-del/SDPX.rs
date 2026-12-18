@@ -15,6 +15,19 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(gen.independent_rows([{}, {}], [0., 1.]), [1])
         self.assertEqual(gen.independent_rows([], []), [])
 
+    def test_local_action_preserves_every_global_permutation(self):
+        for ep in ((0, 0), (1, 1), (0, 0, 0), (0, 0, 1), (0, 1, 1)):
+            paths = gen.generate_paths_by_endpoint(len(ep), 5, {ep})[ep][::-1]
+            group = gen.hypercubic_stabilizer(ep)
+            orbits, actions = gen.orbit_actions(paths, group)
+            self.assertEqual(sorted(i for orb, _ in orbits for i in orb), list(range(len(paths))))
+            for orb, code in orbits:
+                self.assertEqual(list(orb), sorted(orb))
+                self.assertEqual(len(actions[code]), len(group))
+                for perm, (g, _) in zip(actions[code], group):
+                    self.assertEqual([paths[i] for i in orb[perm]],
+                                     [gen.apply_smap(paths[i], g) for i in orb])
+
     def test_path_pairs_and_projection_support(self):
         dim = 3
         endpoints = {(0, 0, 0), (0, 0, 1), (0, 1, 1)}

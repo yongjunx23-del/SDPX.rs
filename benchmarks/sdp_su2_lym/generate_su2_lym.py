@@ -200,6 +200,32 @@ def apply_smap(path, smap):
     return tuple(smap[s] for s in path)
 
 
+def orbit_actions(paths, stab):
+    """Return sorted orbits and their shared, orbit-local group actions."""
+    maps = [smap for smap, _ in stab]
+    axes = range(1, len(maps[0]) // 2 + 1)
+    index = {tuple(g[d] for d in axes): i for i, g in enumerate(maps)}
+    product = np.array([[index[tuple(g[h[d]] for d in axes)] for h in maps]
+                        for g in maps], dtype=np.intp)
+    # If q = h(p), then g(q) = (gh)(p). Transform just one word per
+    # orbit, even when several elements represent the same path.
+    by_path = {p: i for i, p in enumerate(paths)}
+    visited = np.zeros(len(paths), dtype=bool)
+    orbits, actions, codes = [], [], {}
+    for i, path in enumerate(paths):
+        if visited[i]:
+            continue
+        image = [by_path[apply_smap(path, g)] for g in maps]
+        orb, first, local = np.unique(image, return_index=True, return_inverse=True)
+        visited[orb] = True
+        action = local[product[:, first]]
+        code = codes.setdefault(action.tobytes(), len(actions))
+        if code == len(actions):
+            actions.append(action)
+        orbits.append((orb, code))
+    return orbits, actions
+
+
 def irrep_projectors_from_stabilizer(paths, stab, *, sparse=False):
     """
     Build real orthogonal symmetry-adapted basis blocks Q_alpha using exact
@@ -210,15 +236,9 @@ def irrep_projectors_from_stabilizer(paths, stab, *, sparse=False):
     per multi-dimensional irrep).
     """
     m = len(paths)
-    idx = {p: i for i, p in enumerate(paths)}
     G = len(stab)
     if G == 1:
         return [eye(m, format="csr") if sparse else np.eye(m)]
-
-    # Build permutation matrices as index arrays: perm_g[i] = index of g(paths[i])
-    perms = []
-    for smap, _ in stab:
-        perms.append([idx[apply_smap(p, smap)] for p in paths])
 
     # General exact approach for ANY finite group G acting orthogonally on R^m:
     # We use the exact conjugacy-class / explicit orthogonal irreps for |G| in {2, 4, 8, 16, 48}:
@@ -322,50 +342,42 @@ def irrep_projectors_from_stabilizer(paths, stab, *, sparse=False):
 
     # Partition paths into disjoint G-orbits so every symmetry-adapted basis
     # vector is supported on a SINGLE orbit (preserving full matrix sparsity!).
-    visited = [False] * m
-    orbits = []
-    for i in range(m):
-        if visited[i]:
-            continue
-        orb = []
-        seen = set()
-        for perm in perms:
-            j = perm[i]
-            if j not in seen:
-                seen.add(j)
-                visited[j] = True
-                orb.append(j)
-        orb.sort()
-        orbits.append(orb)
-
+    orbits, actions = orbit_actions(paths, stab)
     blocks = []
+    v = np.zeros(m)
     total_dim = 0
     for dim, d11 in irreps:
         scale = dim / float(G)
-        # Materialize only the orbit support of each projected column.
-        indptr, indices, data = [0], [], []
         weights = [scale * d11(mat) for mat in mats]
-        for orb in orbits:
-            k_orb = len(orb)
-            local_idx = {global_i: li for li, global_i in enumerate(orb)}
-            P_loc = np.zeros((k_orb, k_orb), dtype=np.float64)
-            for perm, w in zip(perms, weights):
+        # Equal ordered actions give exactly the same small projector.
+        # Preserve the group sum and eigenvector order used by the generator.
+        bases = []
+        for action in actions:
+            cols = np.arange(action.shape[1])
+            P = np.zeros((len(cols), len(cols)))
+            for perm, w in zip(action, weights):
                 if abs(w) > 1e-14:
-                    for li, gi in enumerate(orb):
-                        lj = local_idx[perm[gi]]
-                        P_loc[lj, li] += w
-            vals, vecs = np.linalg.eigh(0.5 * (P_loc + P_loc.T))
-            keep = vals > 0.5
-            for c_idx in np.nonzero(keep)[0]:
-                v = np.zeros(m, dtype=np.float64)
-                v[orb] = vecs[:, c_idx]
-                # Snap tiny numerical noise to exact 0 for clean sparsity
-                v[np.abs(v) < 1e-13] = 0.0
+                    P[perm, cols] += w
+            vals, vecs = np.linalg.eigh(0.5 * (P + P.T))
+            vecs[np.abs(vecs) < 1e-13] = 0.0
+            block = []
+            for j in np.flatnonzero(vals > 0.5):
+                nz = np.flatnonzero(vecs[:, j])
+                block.append((nz, vecs[nz, j]))
+            bases.append(block)
+
+        indptr, indices, data = [0], [], []
+        for orb, code in orbits:
+            for support, values in bases[code]:
+                nz = orb[support]
+                # Keep the original full-length norm and reduction order.
+                # Only these entries can be nonzero between calls.
+                v[nz] = values
                 nrm = np.linalg.norm(v)
+                v[nz] = 0.0
                 if nrm > 1e-12:
-                    nz = np.flatnonzero(v)
                     indices.extend(nz)
-                    data.extend(v[nz] / nrm)
+                    data.extend(values / nrm)
                     indptr.append(len(data))
         if len(indptr) > 1:
             Q = csc_matrix((data, indices, indptr), shape=(m, len(indptr) - 1))
