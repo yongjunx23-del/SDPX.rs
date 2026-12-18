@@ -5,7 +5,7 @@ with crossed matrix indices. A moment is a product of normalized traces.
 Lift products to linear variables and impose all their lower-level relations.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from fractions import Fraction as Q
 from functools import lru_cache
 
@@ -162,11 +162,6 @@ def degree(t):
     return sum(len(w) + w.count("d") + w.count("e") for w in t)
 
 
-@lru_cache(maxsize=65536)
-def order(t):
-    return degree(t), -len(t), t
-
-
 def neutral(n):
     return (w for w in words(n) if not spin(w))
 
@@ -178,22 +173,46 @@ class Relations:
         self.L, self.g, self.gauged, self.mu = L, g, gauged, mu
         self.pivots, self.expansions = {}, {}
         self.keys = {0: [()]}
+        self.rank = {(): 0}
         self.counts = defaultdict(int)
         for d in range(2, L + 1):
             self.extend(d)
         self.free = [t for d, ts in self.keys.items() if d for t in ts if t not in self.pivots]
 
-    def add(self, row, kind):
-        while row:
-            p = max(row, key=order)
-            if not p:
-                raise ArithmeticError(f"inconsistent {kind} identity: {row}")
-            c = row.pop(p)
-            if p not in self.pivots:
-                self.pivots[p] = {u: -Q(v) / c for u, v in row.items()}
+    def eliminate(self, keys, equations):
+        """Eliminate one grade, using the rarest column and shortest row first.
+
+        Keep a fixed rank for every previously processed moment. A cancellation
+        at this grade can expose a lower-weight equation. It must still reduce
+        in the original order, including pivots reused by later trace products.
+        """
+        freq = Counter(t for row, _ in equations for t in row)
+        for t in sorted(keys, key=lambda t: (-len(t), -freq[t], t)):
+            self.rank[t] = len(self.rank)
+        buckets = defaultdict(list)
+
+        def enqueue(row, kind):
+            if row:
+                buckets[max(row, key=self.rank.__getitem__)].append((row, kind))
+
+        for row, kind in equations:
+            enqueue(row, kind)
+        for key in reversed(self.rank):
+            group = buckets.pop(key, None)
+            if not group:
+                continue
+            if not key:
+                raise ArithmeticError(f"inconsistent {group[0][1]} identity")
+            if key not in self.pivots:
+                row, kind = group.pop(min(range(len(group)), key=lambda i: len(group[i][0])))
+                a = row.pop(key)
+                pivot = {u: -Q(v) / a for u, v in row.items()}
+                self.pivots[key] = {u: v.numerator if v.denominator == 1 else v for u, v in pivot.items()}
                 self.counts[kind] += 1
-                break
-            axpy(row, c, self.pivots[p])
+            pivot = self.pivots[key]
+            for row, kind in group:
+                axpy(row, row.pop(key), pivot)
+                enqueue(row, kind)
 
     def extend(self, d):
         ts = [(w,) for w in sorted({representative(w) for w in neutral(d)})]
@@ -202,6 +221,12 @@ class Relations:
                 if len(a) == 1:
                     ts.extend(a + b for b in self.keys[d - size] if a[0] <= b[0])
         self.keys[d] = ts
+        equations = []
+
+        def add(row, kind):
+            if row:
+                equations.append((row, kind))
+
         for t in ts:
             if len(t) == 1:
                 continue
@@ -210,19 +235,19 @@ class Relations:
                 rest.remove(w)
                 u = tuple(rest)
                 if u in self.pivots:
-                    self.add(combine((1, {t: 1}), (-1, multiply({(w,): 1}, self.pivots[u]))), "lift")
+                    add(combine((1, {t: 1}), (-1, multiply({(w,): 1}, self.pivots[u]))), "lift")
         for w in neutral(d):
             # The chosen trace representative used one particular orbit
             # path. Impose stabilizer identities and all other paths too.
-            self.add(combine((1, trace(w)), (-1, trace(w[1:] + w[0])), (-1, cuts(w[0], w[1:]))), "cyclic")
-            self.add(combine((1, trace(w)), (-star(w), trace(w[::-1]))), "dagger")
-            self.add(combine((1, trace(w)), (-1, trace(reflect(w)))), "reflection")
-            self.add(combine((1, trace(w)), (-1, closed(conjugate(w)))), "charge")
+            add(combine((1, trace(w)), (-1, trace(w[1:] + w[0])), (-1, cuts(w[0], w[1:]))), "cyclic")
+            add(combine((1, trace(w)), (-star(w), trace(w[::-1]))), "dagger")
+            add(combine((1, trace(w)), (-1, trace(reflect(w)))), "reflection")
+            add(combine((1, trace(w)), (-1, closed(conjugate(w)))), "charge")
         if self.gauged:
             for w in neutral(d - 3):
                 # G=[x,e]+[y,d]+2I, including both contact terms.
                 for left, right in ((w, ""), ("", w)):
-                    self.add(
+                    add(
                         combine(
                             (2, trace(w)),
                             (1, trace(left + "xe" + right)),
@@ -237,7 +262,8 @@ class Relations:
         # Reflection and adjoint also preserve zero. Short rows pivot first.
         sources = sorted({representative(w) for w in neutral(d - 1)})
         for row in sorted((stationarity(w, self.g, self.mu) for w in sources), key=len):
-            self.add(row, "eom")
+            add(row, "eom")
+        self.eliminate(ts, equations)
 
     def expand(self, t):
         if t not in self.pivots:

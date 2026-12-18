@@ -36,6 +36,10 @@ impl<S: Number> Engine<S> {
         })
     }
 
+    pub fn reset_scaling(&mut self) {
+        self.solver = None;
+    }
+
     pub fn evaluate(
         &mut self,
         opts: &Options,

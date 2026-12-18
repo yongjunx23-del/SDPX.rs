@@ -383,6 +383,9 @@ impl<S: Number> Scan<S> {
             }
             "trace" => {
                 status = self.trace()?;
+                if status == "Closed" && self.opts.certify {
+                    self.recheck_pairs()?;
+                }
                 accepted = status == "Closed"
                     && (!self.opts.certify || self.proofs.iter().all(|v| v["certified"] == true));
             }

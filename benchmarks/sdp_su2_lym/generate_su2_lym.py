@@ -10,6 +10,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from fractions import Fraction as Q
+from functools import lru_cache
 from pathlib import Path
 from random import Random
 from types import SimpleNamespace
@@ -62,26 +63,33 @@ class LoopCanonicalizer:
         if res is not None:
             return res
         n = len(w)
-        inv = inv_word(w)
         best = None
-        for base in (w, inv):
+        # A rotation loses as soon as its first differing normalized
+        # direction is larger. Skip its remaining suffix, without sorting
+        # all signed permutations or materializing full rotated tuples.
+        axes = [0] * (2 * self.D + 1)
+        for base in (w, inv_word(w)):
             dbl = base + base
             for shift in range(n):
-                seq = dbl[shift : shift + n]
-                axis_map = {}
+                table = axes.copy()
                 next_axis = 1
-                out = []
-                for s in seq:
-                    a = abs(s)
-                    v = axis_map.get(a)
-                    if v is None:
-                        v = next_axis if s > 0 else -next_axis
-                        axis_map[a] = v
+                cmp = best is not None
+                row = []
+                for s in dbl[shift : shift + n]:
+                    v = table[s]
+                    if not v:
+                        v = next_axis
                         next_axis += 1
-                    out.append(v if s > 0 else -v)
-                cand = tuple(out)
-                if best is None or cand < best:
-                    best = cand
+                        table[s] = v
+                        table[-s] = -v
+                    if cmp:
+                        bound = best[len(row)]
+                        if v > bound:
+                            break
+                        cmp = v == bound
+                    row.append(v)
+                else:
+                    best = tuple(row)
         if len(self.cache) >= 131072:
             self.cache.clear()
         self.cache[w] = best
@@ -303,16 +311,33 @@ class PairOrbits:
 
 
 def projected_matrix(vectors, loop):
-    """Compute Q' M Q using the sparse integer columns of Q."""
+    """One-sided contraction of an invariant Gram or reflection pencil.
+
+    In one sector P is a product of mutually commuting orthogonal
+    projectors. Each primitive integer column u = c P e_i retains its
+    original seed i. For M commuting with P and v in ran(P),
+        u' M v = c (M v)_i,   c = (u' u) / u_i.
+    The ratio need not be integral. Divide after collecting equal loops.
+    """
+    seeds = [(v.seed, sum(x * x for x in v.values()), v[v.seed]) for v in vectors]
 
     def element(a, b):
+        if len(vectors[a]) < len(vectors[b]):
+            a, b = b, a
+        i, num, den = seeds[a]
         out = defaultdict(int)
-        for i, x in a.items():
-            for j, y in b.items():
-                out[loop(i, j)] += x * y
-        return {k: v for k, v in out.items() if v}
+        for j, y in vectors[b].items():
+            out[loop(i, j)] += y
+        row = {}
+        for k, y in out.items():
+            if y:
+                v, r = divmod(num * y, den)
+                if r:
+                    raise ArithmeticError("nonintegral invariant projection")
+                row[k] = v
+        return row
 
-    return [[element(u, v) for u in vectors[: j + 1]] for j, v in enumerate(vectors)]
+    return [[element(i, j) for i in range(j + 1)] for j in range(len(vectors))]
 
 
 def common_support(m):
@@ -406,13 +431,17 @@ def exact_facial_reduction(paths, blocks, D, n_samples=None, seed=12345):
 
 def rooted(word):
     """Canonicalize a based walk under signed axis permutations only."""
-    axes = {}
+    axes = [0] * 9
+    k = 1
     out = []
     for s in word:
-        a = abs(s)
-        if a not in axes:
-            axes[a] = (len(axes) + 1) * (1 if s > 0 else -1)
-        out.append(axes[a] * (1 if s > 0 else -1))
+        a = axes[s]
+        if not a:
+            a = k
+            axes[s] = a
+            axes[-s] = -a
+            k += 1
+        out.append(a)
     return tuple(out)
 
 
@@ -492,13 +521,17 @@ def equations(loops, D, L, beta, canon, strict):
 class Eliminate:
     """Sparse exact echelon substitutions, keeping the plaquette until last."""
 
-    def __init__(self, equations, plaquette):
+    def __init__(self, equations, plaquette, visible):
         self.pivots = {}
         self.substitution = {(): {None: 1}}
         frequency = Counter(c for row in equations for c in row)
 
         def order(c):
-            return c != plaquette, -frequency[c], len(c), c
+            # A loop appearing only in a loop equation is an auxiliary.
+            # Pivoting all such columns first projects the equations onto
+            # the observed pencil. The remaining free columns are then
+            # independent on its support, even in the unrestricted L mode.
+            return c != plaquette, c not in visible, -frequency[c], len(c), c
 
         for eq in sorted(equations, key=len):
             v = dict(eq)
@@ -534,6 +567,80 @@ class Eliminate:
         return out
 
 
+def remove_copies(blocks):
+    """Drop only positive proportional copies of an entire affine pencil.
+
+    A cheap key selects candidates. Equality is checked on every integer
+    coefficient before normalization, including the constant term. Different
+    column norms produce only a nonsingular diagonal congruence.
+    """
+    groups = defaultdict(list)
+    out = []
+    for item in blocks:
+        _, _, m, meta = item
+        if not m:
+            continue
+        head = m[0][0]
+        if not head:
+            out.append(item)
+            continue
+        scale = abs(head[min(head)])
+        key = len(m), frozenset(head)
+
+        def same(old, old_scale):
+            return all(
+                len(row) == len(ref)
+                and all(x * old_scale == ref.get(k, 0) * scale for k, x in row.items())
+                for a, b in zip(m, old)
+                for row, ref in zip(a, b)
+            )
+
+        for old, old_scale, entry in groups[key]:
+            if same(old, old_scale):
+                entry.setdefault("copies", []).append(meta)
+                break
+        else:
+            groups[key].append((m, scale, meta))
+            out.append(item)
+    return out
+
+
+def emit_blocks(conic, decomposed, eliminator, bits):
+    """Stream one reduced block into CSC at a time. Normalize at export only."""
+    root = mp.sqrt(2)
+
+    @lru_cache(4096)
+    def norm(d):
+        return mp.sqrt(d)
+
+    @lru_cache(65536)
+    def scaled(value, factor):
+        d, off = factor
+        v = number(value) / norm(d)
+        return scalar(v * root if off else v, bits)
+
+    def entries(m, norms, ids):
+        for p, j in enumerate(ids):
+            for i in ids[: p + 1]:
+                yield m[j][i], (norms[i] * norms[j], i != j)
+
+    info = []
+    decomposed.reverse()
+    while decomposed:
+        _, vectors, m, entry = decomposed.pop()
+        for j, col in enumerate(m):
+            m[j] = [eliminator.reduce(row) for row in col]
+        ids = common_support(m)
+        norms = [sum(c * c for c in v.values()) for v in vectors]
+        entry["order"] = len(ids)
+        info.append(entry)
+        if ids:
+            while len(conic.q) < len(eliminator.free):
+                conic.variable()
+            conic.cone("PSDTriangleConeT", len(ids), entries(m, norms, ids), scaled)
+    return info
+
+
 def build(args):
     start = time.perf_counter()
     D, level, bits = args.dim, args.level, args.precision
@@ -564,29 +671,16 @@ def build(args):
         decomposed.extend(exact_facial_reduction(paths, blocks, D))
     if any(len(c) > L for c in loops):
         raise ArithmeticError("path product exceeds the requested truncation")
+    # Release the path-pair tables before the elimination workspaces.
+    del lookup, blocks
+    canon.cache.clear()
+    decomposed = remove_copies(decomposed)
     rows, kinds = equations(loops, D, L, beta, canon, bool(level))
-    eliminator = Eliminate(rows, plaq)
+    canon.cache.clear()
+    eliminator = Eliminate(rows, plaq, loops)
     objective = eliminator.expression(plaq)
-    mats, info = [], []
-    for _, vectors, m, entry in decomposed:
-        m = [[eliminator.reduce(row) for row in col] for col in m]
-        # Remove only common, exactly verified null vectors after elimination.
-        ids = common_support(m)
-        norms = [sum(c * c for c in v.values()) for v in vectors]
-        entries = []
-        for j, p in enumerate(ids):
-            col = []
-            for i in ids[: j + 1]:
-                scale = mp.sqrt(norms[i] * norms[p])
-                col.append({k: number(c) / scale for k, c in m[p][i].items()})
-            entries.append(col)
-        entry["order"] = len(ids)
-        info.append(entry)
-        if entries:
-            mats.append(entries)
     conic = Conic(bits, len(eliminator.free))
-    for mat in mats:
-        conic.psd(mat)
+    info = emit_blocks(conic, decomposed, eliminator, bits)
     sign = 1 if args.bound == "lower" else -1
     offset = conic.objective(objective, sign)
     # At beta=0 the Haar solution may fix every moment, including W_p.
@@ -607,7 +701,9 @@ def build(args):
         loop_count=len(all_loops),
         equations=dict(kinds),
         eliminated=len(eliminator.pivots),
-        psd_blocks=sorted(map(len, mats), reverse=True),
+        projected_auxiliary=sum(w not in loops for w in eliminator.pivots),
+        psd_blocks=sorted((e["order"] for e in info if e["order"]), reverse=True),
+        redundant_blocks=sum(len(e.get("copies", [])) for e in info),
         blocks=info,
         build_s=time.perf_counter() - start,
     )

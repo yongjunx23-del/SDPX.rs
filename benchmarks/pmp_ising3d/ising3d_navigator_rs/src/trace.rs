@@ -184,6 +184,53 @@ impl<S: Number> Scan<S> {
         Ok(None)
     }
 
+    fn probe_pair(&mut self, step: usize, pair: [Point; 2], replay: bool) -> Result<()> {
+        let mut proof = if replay {
+            self.proofs[step].clone()
+        } else {
+            json!({"index":step})
+        };
+        let phase = if replay { "CERT_REPLAY" } else { "CERT" };
+        for (side, q) in ["inside", "outside"].into_iter().zip(pair) {
+            let v = self.evaluate(q, phase, &format!("{step}_{side}"), false, true)?;
+            let cert = &self.history.last().unwrap()["proof"];
+            let good = v.accepted && cert["certified"] == true && cert["side"] == side;
+            if good || proof[side]["accepted"] != true {
+                proof[side] =
+                    json!({"point":q,"nav":v.value,"proof":cert,"accepted":good,"replayed":replay});
+            }
+        }
+        proof["certified"] =
+            json!(proof["inside"]["accepted"] == true && proof["outside"]["accepted"] == true);
+        if replay {
+            self.proofs[step] = proof;
+        } else {
+            self.proofs.push(proof);
+        }
+        Ok(())
+    }
+
+    /// A long scan can leave the frozen Ruiz scaling poorly conditioned
+    /// for an interior witness. Replay only unresolved pairs in a fresh
+    /// scaling, after closure, at precisely the two recorded coordinates.
+    pub(super) fn recheck_pairs(&mut self) -> Result<()> {
+        if self.proofs.iter().all(|v| v["certified"] == true) {
+            return Ok(());
+        }
+        self.target.reset_scaling();
+        for step in 0..self.proofs.len() {
+            let proof = &self.proofs[step];
+            if proof["certified"] == true {
+                continue;
+            }
+            let pair = ["inside", "outside"]
+                .map(|side| serde_json::from_value(proof[side]["point"].clone()));
+            let [a, b] = pair;
+            self.probe_pair(step, [a?, b?], true)?;
+        }
+        Ok(())
+    }
+
     fn record(&mut self, m: Chart, p: Point, e: Evaluation) -> Result<()> {
         let step = self.boundary.len();
         self.boundary.push([p[0], p[1], e.value]);
@@ -191,17 +238,8 @@ impl<S: Number> Scan<S> {
             let g = mtv2(m, e.grad);
             let normal = unit(g).ok_or("degenerate normal")?;
             let span = (4. * e.value.abs() / vnorm(g)).max(0.0001);
-            let mut proof = json!({"index":step,"certified":false});
-            for (side, factor) in [("inside", -1.), ("outside", 1.)] {
-                let q = vadd(p, mv2(m, vscale(factor * span, normal)));
-                let v = self.evaluate(q, "CERT", &format!("{step}_{side}"), false, true)?;
-                let cert = &self.history.last().unwrap()["proof"];
-                proof[side] = json!({"point":q,"nav":v.value,"proof":cert,
-                    "accepted":v.accepted && cert["certified"]==true && cert["side"]==side});
-            }
-            proof["certified"] =
-                json!(proof["inside"]["accepted"] == true && proof["outside"]["accepted"] == true);
-            self.proofs.push(proof);
+            let shift = mv2(m, vscale(span, normal));
+            self.probe_pair(step, [vsub(p, shift), vadd(p, shift)], false)?;
         }
         if self.opts.out.is_some() {
             self.write(&self.report("Tracing", false))?;

@@ -20,11 +20,22 @@ def primitive(v):
     return {i: w // d for i, w in v.items()} if d != 1 else v
 
 
-def independent(columns):
+class Projected(dict):
+    """Integer multiple of one orthogonal projector column P e_seed."""
+
+    __slots__ = ("seed",)
+
+    def __init__(self, seed, entries):
+        self.seed = seed
+        super().__init__(entries)
+
+
+def independent(columns, project):
     """Keep independent original columns, not their potentially denser RREF."""
     rows = {}
     out = []
-    for v in columns:
+    for old in columns:
+        v = project(old)
         if not v:
             continue
         a = v = primitive(v)
@@ -32,7 +43,7 @@ def independent(columns):
             pivot = min(a)
             if pivot not in rows:
                 rows[pivot] = primitive(a)
-                out.append(v)
+                out.append(Projected(old.seed, v))
                 break
             b = rows[pivot]
             x, y = a[pivot], b[pivot]
@@ -70,7 +81,7 @@ def character(vectors, perm, sign):
             add(w, perm[i], sign * a)
         return w
 
-    return independent(map(project, vectors))
+    return independent(vectors, project)
 
 
 def tableau(vectors, shape, axes, swap):
@@ -92,7 +103,7 @@ def tableau(vectors, shape, axes, swap):
                                 add(w, perm[j], x)
                         return w
 
-                    vectors = independent(map(project, vectors))
+                    vectors = independent(vectors, project)
                     if not vectors:
                         return []
             if not col:
@@ -133,7 +144,7 @@ def decompose(paths, endpoint, plane="gram"):
         extra.append(("tangent", action(((1, -2), (2, -1)))))
     if not any(endpoint):
         extra.append(("reverse", [index[tuple(-s for s in p[::-1])] for p in paths]))
-    basis = [{i: 1} for i in range(len(paths))]
+    basis = [Projected(i, {i: 1}) for i in range(len(paths))]
     sectors = [({}, basis)]
     for name, perm in extra:
         sectors = [

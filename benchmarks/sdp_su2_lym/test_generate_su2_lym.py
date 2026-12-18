@@ -107,7 +107,7 @@ class GenerationTests(unittest.TestCase):
             }
             rows, kinds = gen.equations(loops, 2, 16, beta, canon, True)
             self.assertGreater(kinds["backtrack"], 0)
-            e = gen.Eliminate(rows, plaq)
+            e = gen.Eliminate(rows, plaq, loops)
             self.assertTrue(all(not e.reduce(r) for r in rows))
             self.assertTrue(all(set(r) <= loops for r in rows))
 

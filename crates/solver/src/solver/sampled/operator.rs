@@ -2,6 +2,24 @@
 //! [`SampledWorkspace`] scratch for [`SampledOperator`].
 use super::*;
 
+#[cfg(feature = "serde")]
+impl<T: FloatT> JsonProblem<T> {
+    /// Accumulate `y += A*x` and `w += A'*z` for an already validated input.
+    /// Borrow the unscaled matrix and use just one block's scratch at a time.
+    /// Intended for a final audit, not repeated Newton products.
+    pub fn accumulate_products(&self, y: &mut [T], w: &mut [T], x: &[T], z: &[T]) {
+        self.A.gemv(y, x, T::one(), T::one());
+        self.A.t().gemv(w, z, T::one(), T::one());
+        for b in &self.sampled {
+            let mut temp = SampledBlockWorkspace::new(b, Arc::new(SampledBlockConstants::new(b)));
+            temp.forward_terms(b, x, T::one(), |i, v| y[b.row_start + i] += v);
+            temp.adjoint_terms(b, block_rows(b, z), T::one(), |i, v| {
+                w[b.column_start + i] += v
+            });
+        }
+    }
+}
+
 impl<T: FloatT> SampledOperator<T> {
     /// y <- alpha*A*x + beta*y, using persistent per-block scratch.
     pub fn apply(&self, y: &mut [T], x: &[T], alpha: T, beta: T, work: &mut SampledWorkspace<T>) {
@@ -630,6 +648,23 @@ pub(super) struct SampledBlockWorkspace<T> {
     pub(super) q_adj_cache: Option<ResidueCache>,
 }
 impl<T: FloatT> SampledBlockWorkspace<T> {
+    fn new(b: &SampledBlock<T>, constants: Arc<SampledBlockConstants<T>>) -> Self {
+        if !exact_adjoint_applies(b) {
+            constants.wdiag.get_or_init(|| build_wdiag(b));
+        }
+        SampledBlockWorkspace {
+            forward: Vec::new(),
+            adjoint: Vec::new(),
+            constants,
+            dvec: Vec::new(),
+            q_fwd_cache: None,
+            q_adj_cache: None,
+            cost: [0.0; 2],
+            residual_cost: 0.0,
+            ways: [1; 2],
+        }
+    }
+
     pub(super) fn forward_terms(
         &mut self,
         b: &SampledBlock<T>,
@@ -1216,22 +1251,7 @@ impl<T: FloatT> SampledWorkspace<T> {
                 .blocks
                 .iter()
                 .zip(&operator.constants)
-                .map(|(b, constants)| {
-                    if !exact_adjoint_applies(b) {
-                        constants.wdiag.get_or_init(|| build_wdiag(b));
-                    }
-                    SampledBlockWorkspace {
-                        forward: Vec::new(),
-                        adjoint: Vec::new(),
-                        constants: Arc::clone(constants),
-                        dvec: Vec::new(),
-                        q_fwd_cache: None,
-                        q_adj_cache: None,
-                        cost: [0.0; 2],
-                        residual_cost: 0.0,
-                        ways: [1; 2],
-                    }
-                })
+                .map(|(b, constants)| SampledBlockWorkspace::new(b, Arc::clone(constants)))
                 .collect(),
             linear_plan: SparseParallel::new(&operator.linear),
             linear_plan_workers: 0,
