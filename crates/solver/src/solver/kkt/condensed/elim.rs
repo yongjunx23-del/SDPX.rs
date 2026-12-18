@@ -133,11 +133,134 @@ pub(super) struct GramWorkspace<T> {
     total_tri: Vec<T>,
 }
 
+// One group of diagonal columns per rank. Between two groups exactly
+// one rank owns their rectangle. Place that rank's peer columns before
+// its own, so its whole job is a suffix of a smaller triangular SYRK.
+struct GramOwner {
+    order: Vec<usize>,
+    first: usize,
+}
+
+impl GramOwner {
+    fn plan(n: usize, ranks: usize, price: usize) -> Vec<Self> {
+        debug_assert!(n >= ranks && ranks > 1);
+        // Two ranks have only one off-diagonal rectangle to share. Keep
+        // ascending prefixes and the original balanced cut in that case.
+        if ranks == 2 || price == 0 {
+            let cost: Vec<_> = (1..=n as u64).collect();
+            return crate::mpi::cost_ranges_with_prefix(&cost, ranks, price as u64)
+                .into_iter()
+                .map(|(first, len)| Self {
+                    order: (0..first + len).collect(),
+                    first,
+                })
+                .collect();
+        }
+        let wins = |i: usize, j: usize| {
+            let distance = (j + ranks - i) % ranks;
+            distance != 0 && (2 * distance < ranks || (2 * distance == ranks && i < j))
+        };
+        let mut count = vec![1; ranks];
+        let mut prefix: Vec<usize> = (0..ranks)
+            .map(|i| (0..ranks).filter(|&j| wins(i, j)).count())
+            .collect();
+        // Charge upper-triangle dots plus encoding of the required input.
+        // All ranks make the same choices using integer arithmetic.
+        for _ in ranks..n {
+            let j = (0..ranks)
+                .min_by_key(|&i| {
+                    let k = count[i] + 1;
+                    triangular_number(k) + prefix[i] * k + price * (prefix[i] + k)
+                })
+                .unwrap();
+            count[j] += 1;
+            for (i, p) in prefix.iter_mut().enumerate() {
+                *p += usize::from(wins(i, j));
+            }
+        }
+        let mut at = 0;
+        let groups: Vec<_> = count
+            .into_iter()
+            .map(|k| {
+                let lo = at;
+                at += k;
+                lo..at
+            })
+            .collect();
+        (0..ranks)
+            .map(|i| {
+                let order = (0..ranks)
+                    .filter(|&j| wins(i, j))
+                    .chain(std::iter::once(i))
+                    .flat_map(|j| groups[j].clone())
+                    .collect();
+                Self {
+                    order,
+                    first: prefix[i],
+                }
+            })
+            .collect()
+    }
+
+    fn length(&self) -> usize {
+        triangular_number(self.order.len()) - triangular_number(self.first)
+    }
+
+    fn targets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.order
+            .iter()
+            .enumerate()
+            .skip(self.first)
+            .flat_map(|(k, &v)| {
+                self.order[..=k]
+                    .iter()
+                    .map(move |&u| triangular_number(u.max(v)) + u.min(v))
+            })
+    }
+
+    fn restrict<T: FloatT>(&self, n: usize, blocks: &mut [SocPanelBlock<T>]) {
+        if self.order.iter().copied().eq(0..n) {
+            return;
+        }
+        let mut location = vec![usize::MAX; n];
+        let mut gather = Vec::with_capacity(self.order.len());
+        for b in blocks {
+            if b.width == 0 {
+                continue;
+            }
+            let slots = b.col_slots.as_mut().unwrap();
+            for (i, &s) in slots.iter().enumerate() {
+                location[s as usize] = i;
+            }
+            // Collect the original slot for each kept entry once, then
+            // apply the same permutation to every row of this cone.
+            gather.clear();
+            let mut selected = Vec::with_capacity(self.order.len().min(b.width));
+            for (i, &j) in self.order.iter().enumerate() {
+                if location[j] != usize::MAX {
+                    selected.push(i as u32);
+                    gather.push(location[j]);
+                }
+            }
+            for &s in slots.iter() {
+                location[s as usize] = usize::MAX;
+            }
+            let mut positions = Vec::with_capacity(b.dim * gather.len());
+            for row in b.positions.chunks_exact(b.width) {
+                positions.extend(gather.iter().map(|&i| row[i]));
+            }
+            *slots = selected;
+            b.width = slots.len();
+            b.positions = positions;
+        }
+    }
+}
+
 enum GramSplit {
     Local,
     Rows,
-    // Complete columns of BᵀB. Every output sees all rows and rounds once.
-    Columns(Vec<(usize, usize)>),
+    // Each permuted column window covers all rows and rounds once.
+    Columns(Vec<GramOwner>),
 }
 
 impl<T: FloatT> GramWorkspace<T> {
@@ -191,16 +314,30 @@ impl<T: FloatT> GramWorkspace<T> {
         }
         if let GramSplit::Columns(parts) = split {
             let world = crate::mpi::World::get().unwrap();
-            let offsets: Vec<_> = (0..=d).map(triangular_number).collect();
-            let (j0, n) = parts[world.rank()];
-            world.gather_blocks(parts, &offsets, &mut self.total_tri, |local| {
-                for j in j0..j0 + n {
-                    local[offsets[j]..offsets[j + 1]]
-                        .copy_from_slice(&self.gram.data()[j * d..j * d + j + 1]);
+            let mut offsets = Vec::with_capacity(parts.len() + 1);
+            offsets.push(0);
+            for o in parts {
+                offsets.push(offsets.last().unwrap() + o.length());
+            }
+            debug_assert_eq!(offsets[parts.len()], triangular_number(d));
+            let runs = (0..parts.len()).map(|i| (i, 1)).collect::<Vec<_>>();
+            let rank = world.rank();
+            let owner = &parts[rank];
+            let local_d = owner.order.len();
+            world.gather_blocks(&runs, &offsets, &mut self.total_tri, |local| {
+                let mut start = offsets[rank];
+                for j in owner.first..local_d {
+                    local[start..start + j + 1]
+                        .copy_from_slice(&self.gram.data()[j * local_d..j * local_d + j + 1]);
+                    start += j + 1;
                 }
             });
-            for (&index, &value) in out.iter().zip(&self.total_tri) {
-                schur[index] += value;
+            for (k, &value) in parts
+                .iter()
+                .flat_map(GramOwner::targets)
+                .zip(&self.total_tri)
+            {
+                schur[out[k]] += value;
             }
             return;
         }
@@ -290,6 +427,10 @@ pub(super) struct SocPanelBlock<T> {
 impl<T: FloatT> SocPanelBlock<T> {
     /// Expand the active columns only. Scratch may contain a different block.
     fn gather(&self, a: &[T], dst: &mut [T], d: usize) {
+        if self.width == 0 {
+            dst.fill(T::zero());
+            return;
+        }
         let slots = self.col_slots.as_ref().unwrap();
         for (row, indices) in dst
             .chunks_exact_mut(d)
@@ -903,17 +1044,15 @@ impl<T: FloatT> EliminatedRows<T> {
         let world = crate::mpi::World::get().filter(|w| w.size() > 1);
         let split = match world.filter(|w| soc_blocks.len() >= w.size().saturating_mul(2)) {
             Some(w) if T::IS_MPFR && dense.len() >= w.size() => {
-                // Each owner converts the prefix through its final column
-                // to residues, then accumulates its complete triangle columns.
-                // Budget roughly one 128-column tile per encoded input.
-                let cost: Vec<u64> = (1..=dense.len() as u64).collect();
                 let k = soc_blocks.iter().map(|b| b.dim).sum();
-                let prefix = if T::residue_gram_applies(dense.len(), k, false) {
+                let price = if T::residue_gram_applies(dense.len(), k, false) {
                     128
                 } else {
                     0
                 };
-                GramSplit::Columns(crate::mpi::cost_ranges_with_prefix(&cost, w.size(), prefix))
+                let parts = GramOwner::plan(dense.len(), w.size(), price);
+                parts[w.rank()].restrict(dense.len(), &mut soc_blocks);
+                GramSplit::Columns(parts)
             }
             Some(w) => {
                 let costs: Vec<u64> = soc_blocks.iter().map(|b| b.dim as u64).collect();
@@ -990,7 +1129,10 @@ impl<T: FloatT> EliminatedRows<T> {
                 .map(|b| (b.kind, b.dim))
                 .filter(|&(kind, dim)| soc_blocks.iter().all(|b| b.kind == kind && b.dim == dim))
                 .map(|(_, dim)| dim);
-            let d = dense.len();
+            let d = match &split {
+                GramSplit::Columns(o) => o[world.unwrap().rank()].order.len(),
+                _ => dense.len(),
+            };
             let mut block_row_offsets = Vec::with_capacity(soc_blocks.len());
             let mut off = 0usize;
             for blk in &soc_blocks {
@@ -1258,7 +1400,10 @@ impl<T: FloatT> EliminatedRows<T> {
         crate::receipt::finish("elim.fixed", timer);
         let timer = crate::receipt::start();
         if let Some(soc) = self.soc_panel.as_mut() {
-            let d = self.dense.len();
+            let d = match &soc.split {
+                GramSplit::Columns(o) => o[crate::mpi::World::get().unwrap().rank()].order.len(),
+                _ => self.dense.len(),
+            };
             if !soc.filled && !soc.a_rows.is_empty() {
                 let mut rest = soc.a_rows.as_mut_slice();
                 let mut pairs: Vec<(&mut SocPanelBlock<T>, &mut [T])> =
@@ -1319,6 +1464,10 @@ impl<T: FloatT> EliminatedRows<T> {
             let offsets = &soc.block_row_offsets;
             let run_one = |(i, out): (usize, &mut [T])| {
                 let blk = &descriptors[i];
+                if blk.width == 0 {
+                    out.fill(T::zero());
+                    return;
+                }
                 if !input.is_empty() {
                     let start = offsets[i] * d;
                     scale(blk, &input[start..start + out.len()], out);
@@ -1378,11 +1527,11 @@ impl<T: FloatT> EliminatedRows<T> {
             let panel = &mut soc.b_rows;
             self.gram_work
                 .add_upper(k_soc, &soc.split, &self.out, schur, pool, |dst| {
+                    let dst = &mut dst[..d * d];
                     let panel_len = panel.len();
                     let columns = match &soc.split {
                         GramSplit::Columns(parts) => {
-                            let (j0, n) = parts[crate::mpi::World::get().unwrap().rank()];
-                            j0..j0 + n
+                            parts[crate::mpi::World::get().unwrap().rank()].first..d
                         }
                         _ => 0..d,
                     };
@@ -1846,6 +1995,124 @@ impl OrthantPlan {
 #[cfg(test)]
 mod soc3_rank2_tests {
     use super::*;
+    #[test]
+    fn cyclic_owners_cover_triangle_once() {
+        for ranks in 2..=11 {
+            for n in [ranks, ranks + 1, 31, 67, 192] {
+                for price in [0, 128] {
+                    let mut counts = vec![0u8; triangular_number(n)];
+                    for owner in GramOwner::plan(n, ranks, price) {
+                        assert!(owner.first < owner.order.len());
+                        assert_eq!(owner.length(), owner.targets().count());
+                        for target in owner.targets() {
+                            counts[target] += 1;
+                        }
+                    }
+                    assert!(counts.iter().all(|&x| x == 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cyclic_owners_reconstruct_sparse_gram_windows() {
+        use num_traits::{One, Zero};
+        type T = sdpx_arithmetic::Bits256;
+        const D: usize = 91;
+        const K: usize = 86;
+        let a: Vec<T> = (0..K * D)
+            .map(|i| ((i * 73 % 211) as f64 / 19. - 4.).as_T())
+            .collect();
+        let make = || {
+            (0..K / 2)
+                .map(|b| {
+                    let slots: Vec<_> = (0..D)
+                        .rev()
+                        .filter(|&j| match b % 3 {
+                            0 => j % 13 != 0,
+                            1 => j % 7 == 0,
+                            _ => j == b,
+                        })
+                        .map(|j| j as u32)
+                        .collect();
+                    let indices = (2 * b..2 * b + 2)
+                        .flat_map(|i| {
+                            slots.iter().map(move |&j| {
+                                let p = i * D + j as usize;
+                                if p % 23 == 0 {
+                                    usize::MAX
+                                } else {
+                                    p
+                                }
+                            })
+                        })
+                        .collect();
+                    SocPanelBlock::<T> {
+                        kind: PanelBlockKind::Soc3Rank2,
+                        block: b,
+                        dim: 2,
+                        width: slots.len(),
+                        rho: T::zero(),
+                        one_minus_rho2: T::one(),
+                        col_slots: Some(slots),
+                        positions: indices,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let unpack = |blocks: &[SocPanelBlock<T>], d| {
+            let mut bytes = vec![T::zero(); K * d];
+            for (b, row) in blocks.iter().zip(bytes.chunks_exact_mut(2 * d)) {
+                b.gather(&a, row, d);
+            }
+            bytes
+        };
+        let global = unpack(&make(), D);
+        let mut expected = vec![T::zero(); D * D];
+        exact_gram_upper(
+            D,
+            K,
+            &global,
+            GramLayout::Rows,
+            None,
+            &mut expected,
+            None,
+            None,
+        );
+        for ranks in [2, 3, 4, 5, 8] {
+            for plan in GramOwner::plan(D, ranks, 128) {
+                let mut blocks = make();
+                plan.restrict(D, &mut blocks);
+                let d = plan.order.len();
+                let local = unpack(&blocks, d);
+                for i in 0..K {
+                    for (j, &k) in plan.order.iter().enumerate() {
+                        assert_eq!(local[i * d + j], global[i * D + k]);
+                    }
+                }
+                let mut out = vec![T::zero(); d * d];
+                let mut scratch = vec![T::zero(); 26 * d];
+                assert!(T::xsyrk_row_panels_exact(
+                    d,
+                    K,
+                    plan.first..d,
+                    &mut scratch,
+                    &mut out,
+                    None,
+                    &mut |row, buf| {
+                        buf.copy_from_slice(&local[row * d..row * d + buf.len()]);
+                        buf.len() / d
+                    }
+                ));
+                for j in plan.first..d {
+                    for i in 0..=j {
+                        let (u, v) = (plan.order[i], plan.order[j]);
+                        assert_eq!(out[i + j * d], expected[u.min(v) + D * u.max(v)]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn soc3_rank2_matches_full_soc_gram_f64_and_mpfr() {
