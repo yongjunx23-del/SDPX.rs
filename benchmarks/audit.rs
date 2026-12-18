@@ -19,7 +19,10 @@ fn inf<T: FloatT>(v: &[T]) -> T {
     v.iter().fold(T::zero(), |a, b| max(a, b.abs()))
 }
 fn dot<T: FloatT>(x: &[T], y: &[T]) -> T {
-    x.iter().zip(y).fold(T::zero(), |s, (&a, &b)| s + a * b)
+    // With a light-cone pair z0 ≈ −z1, a naive left fold can erase
+    // all preceding terms even when both coordinates are exact. The
+    // high-precision backend accumulates the products before rounding.
+    T::dot_slices(x, y)
 }
 
 /// The conic format intentionally contains only the mathematical problem.
@@ -143,4 +146,15 @@ pub fn audit<T: FloatT + Serialize>(
             "gap":gap,"complementarity":comp,"gap_limit":bound});
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn original_objective_preserves_cancellation_across_cones() {
+    use sdpx_arithmetic::Bits256 as T;
+    let one: T = "1".parse().unwrap();
+    let lead: T = "3.625".parse().unwrap();
+    let large: T = "4.5e108".parse().unwrap();
+    assert_eq!(dot(&[one; 3], &[lead, large, -large]), lead);
+    assert_eq!(dot(&[one; 3], &[large, lead, -large]), lead);
 }
