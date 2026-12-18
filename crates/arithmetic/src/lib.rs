@@ -4575,8 +4575,9 @@ pub mod inner_parallel {
     }
 
     /// Work, in 64-bit limb products, that one extra pool task must carry
-    /// before an inner region is split.
-    pub const GRAIN: u128 = 1 << 15;
+    /// before an inner region is split. Short spectral panels still need
+    /// several independent tasks when a cone leaves many workers idle.
+    pub const GRAIN: u128 = 1 << 12;
 
     /// The inner-split grain ([`GRAIN`]).
     #[inline]
