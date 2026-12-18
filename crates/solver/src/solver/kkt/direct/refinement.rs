@@ -40,8 +40,8 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         abs + settings.iterative_refinement_reltol * norm
     }
 
-    /// Stationary refinement with a fresh, unshifted b − Kx at *each*
-    /// trial. Keep one budget for IR and GMRES, including their handoff.
+    /// Stationary refinement. Only a freshly evaluated, unshifted b − Kx
+    /// can certify a column or seed GMRES. Both phases share one budget.
     pub(super) fn refine(
         &mut self,
         x: &mut [T],
@@ -76,6 +76,16 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let mut active = ok.clone();
         let mut valid = vec![true; cols];
         let mut remaining = 0;
+        let mut previous = if self.mixed_active && T::precision_bits() >= 256 && maxiter > 1 {
+            vec![T::zero(); cols * n]
+        } else {
+            Vec::new()
+        };
+        let mut correction_ratio = if previous.is_empty() {
+            Vec::new()
+        } else {
+            vec![T::one(); cols]
+        };
         for step in 0..maxiter {
             act.retain(|&c| active[c] && norme[c] > tol[c]);
             if act.is_empty() {
@@ -85,12 +95,54 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 ok.fill(false);
                 break;
             }
+            // An f64 solve returns a one-limb correction. Multiplying K by
+            // (x + dx) first would force a full N×N product on every pass.
+            // Use an exact N×1 dot with the previous p-bit residual as its
+            // addend. This estimate may steer IR but cannot certify a step.
+            // On a likely final correction go straight to the full check.
+            // The observed reduction only controls the cost of this trial.
+            let incremental = !previous.is_empty()
+                && step + 1 < maxiter
+                && act
+                    .iter()
+                    .all(|&c| norme[c] * correction_ratio[c] > tol[c] * (8.0).as_T());
+            let estimate = if incremental {
+                let timer = crate::receipt::start();
+                std::mem::swap(&mut previous, &mut e);
+                let v = self.refine_residual(&mut e, Some(&previous), &mut dx, &act, cols);
+                crate::receipt::finish("ir.increment", timer);
+                Some(v)
+            } else {
+                None
+            };
             for &c in &act {
                 dx[col(c)].axpby(T::one(), &x[col(c)], T::one());
             }
-            let timer = crate::receipt::start();
-            let trial = self.refine_residual(&mut e, Some(b), &mut dx, &act, cols);
-            crate::receipt::finish("ir.residual", timer);
+            // Before any acceptance, rejection, Krylov hand-off or budget
+            // exit, re-evaluate b-K*x for the rounded candidate. Refresh all
+            // active columns together so GMRES never inherits a stale seed.
+            let trial = match estimate {
+                Some(v)
+                    if act.iter().all(|&c| {
+                        v[c].is_finite()
+                            && v[c] > tol[c]
+                            && v[c] < norme[c]
+                            && step_outcome(
+                                norme[c],
+                                v[c],
+                                settings.iterative_refinement_stop_ratio,
+                            ) == StepOutcome::AcceptContinue
+                    }) =>
+                {
+                    v
+                }
+                _ => {
+                    let timer = crate::receipt::start();
+                    let v = self.refine_residual(&mut e, Some(b), &mut dx, &act, cols);
+                    crate::receipt::finish("ir.residual", timer);
+                    v
+                }
+            };
             let mut slow = false;
             for &c in &act {
                 if !trial[c].is_finite() {
@@ -109,6 +161,9 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                     continue;
                 }
                 x[col(c)].copy_from_slice(&dx[col(c)]);
+                if !previous.is_empty() {
+                    correction_ratio[c] = trial[c] / norme[c];
+                }
                 norme[c] = trial[c];
                 if outcome == StepOutcome::AcceptStop {
                     active[c] = false;

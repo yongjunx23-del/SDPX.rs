@@ -884,7 +884,7 @@ where
             && self
                 .mixed_precond
                 .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
-                .try_factor(KKT, dsigns);
+                .try_factor(KKT, dsigns, self.residual_pool.as_ref());
         if try_mixed {
             crate::receipt::finish(
                 if use_mixed {
@@ -1557,6 +1557,75 @@ mod parallel_residual_tests {
     }
 
     #[test]
+    fn mixed_tiled_ragged_border_certifies_one_and_two_full_precision_rhs() {
+        use num_traits::{FromPrimitive, One, Zero};
+        use sdpx_arithmetic::{Bits256 as F, Scalar};
+        // Non-aligned final tile, a dense non-dyadic rank-one update and
+        // three disjoint border rows. Check residuals by the formula for K,
+        // independent of the CSC conversion and the exactdot implementation.
+        let (n, m) = (1031usize, 3usize);
+        let one = F::one();
+        let c = one / F::from_f64(2053.).unwrap();
+        let mut pv = vec![c; n * (n + 1) / 2];
+        for j in 1..=n {
+            pv[j * (j + 1) / 2 - 1] += one;
+        }
+        let p = CscMatrix::new(
+            n,
+            n,
+            (0..=n).map(|j| j * (j + 1) / 2).collect(),
+            (0..n).flat_map(|j| 0..=j).collect(),
+            pv,
+        );
+        let a = CscMatrix::new(
+            m,
+            n,
+            (0..=n).collect(),
+            (0..n).map(|j| j % m).collect(),
+            vec![c; n],
+        );
+        let mut cones = CompositeCone::<F>::new(&[SupportedConeT::NonnegativeConeT(m)]);
+        let mut settings = CoreSettings::<F>::default();
+        settings.static_regularization_enable = false;
+        settings.iterative_refinement_abstol = F::zero();
+        settings.iterative_refinement_reltol = F::from_f64(1e-69).unwrap();
+        let mut k = DirectLDLKKTSolver::new(&p, &a, &cones, m, n, &settings);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        k.set_residual_pool(Some(std::sync::Arc::new(pool)));
+        for cols in [2, 1] {
+            cones.update_scaling(&[one; 3], &[one; 3], one, ScalingStrategy::PrimalDual);
+            assert!(k.update(&cones, &settings) && k.mixed_active);
+            let b: Vec<_> = (0..cols * (m + n))
+                .map(|j| F::from_f64((j % 13) as f64 - 6.).unwrap() + c)
+                .collect();
+            let mut x = vec![F::zero(); b.len()];
+            assert!(k
+                .solve_many(n, &b, &mut x, cols, &settings)
+                .iter()
+                .all(|ok| *ok));
+            assert!(k.mixed_active);
+            assert_eq!(k.counters.factorizations, 0);
+            for (x, b) in x.chunks_exact(n + m).zip(b.chunks_exact(n + m)) {
+                let mut rows = [F::zero(); 3];
+                for (j, &v) in x[..n].iter().enumerate() {
+                    rows[j % m] += v;
+                }
+                let sum = rows[0] + rows[1] + rows[2];
+                let tol = b.norm_inf() * settings.iterative_refinement_reltol;
+                for j in 0..n {
+                    assert!((b[j] - x[j] - c * (sum + x[n + j % m])).abs() <= tol);
+                }
+                for j in 0..m {
+                    assert!((b[n + j] + x[n + j] - c * rows[j]).abs() <= tol);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_ir_rechecks_each_matrix_and_preserves_p_bit_rhs() {
         use num_traits::{One, Zero};
         use sdpx_arithmetic::{Bits256 as F, Scalar};
@@ -1634,7 +1703,7 @@ mod parallel_residual_tests {
             .mixed_precond
             .as_mut()
             .unwrap()
-            .try_factor(&bad, &k.dsigns));
+            .try_factor(&bad, &k.dsigns, None));
         let before = k.counters.refinements;
         k.setrhs(&rhs, &[]);
         assert!(k.solve(Some(&mut x), None, &s));
@@ -2133,7 +2202,7 @@ mod parallel_residual_tests {
         }
         let k_inter = CscMatrix::new(dim, dim, colptr, rowval, nzval);
         let mut precond = super::mixed_precond::MixedF64Precond::<Bits256>::new();
-        assert!(precond.try_factor(&k_inter, &dsigns));
+        assert!(precond.try_factor(&k_inter, &dsigns, None));
         let b_inter: Vec<Bits256> = (0..dim)
             .map(|i| Bits256::from_f64(((i % 9) as f64) - 4.0).unwrap())
             .collect();

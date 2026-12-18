@@ -11,7 +11,7 @@ use crate::solver::{
 use rayon::prelude::*;
 use std::sync::Arc;
 
-type UpperTiles = Vec<Vec<Vec<f64>>>;
+pub(in crate::solver::kkt) type UpperTiles = Vec<Vec<Vec<f64>>>;
 
 pub(super) struct DenseBlockSolver {
     nnz: usize,
@@ -485,7 +485,7 @@ const SERIAL_RHS_MAX: usize = 1024;
 /// identical at every thread count while smaller blocks (n = 128..1023) expose
 /// 4× as many tiles for 16-core parallelism.
 #[inline]
-fn tile_size(n: usize) -> usize {
+pub(in crate::solver::kkt) fn tile_size(n: usize) -> usize {
     match n {
         0..1024 => 64,
         1024..16384 => 128,
@@ -830,7 +830,7 @@ fn tiled_potrf_from_tiles(
     true
 }
 
-fn cholesky_tiles(
+pub(in crate::solver::kkt) fn cholesky_tiles(
     n: usize,
     tile: usize,
     pool: &rayon::ThreadPool,
@@ -1157,7 +1157,7 @@ fn solve_distributed<const TRANS: bool>(
 /// Solve U' X = B or U X = B without unpacking U. With a narrow RHS the
 /// workers update disjoint row blocks, with a wide border they own panels
 /// of columns. Each output block sees pivots in the same order.
-fn solve_tiles<const TRANS: bool>(
+pub(in crate::solver::kkt) fn solve_tiles<const TRANS: bool>(
     u: &[Vec<Vec<f64>>],
     n: usize,
     rhs: &mut [f64],

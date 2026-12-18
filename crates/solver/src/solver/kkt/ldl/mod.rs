@@ -1,6 +1,6 @@
 pub mod arrow;
 pub mod config;
-mod dense_block;
+pub(super) mod dense_block;
 pub(super) use dense_block::may_pack_primal;
 pub mod qdldl;
 

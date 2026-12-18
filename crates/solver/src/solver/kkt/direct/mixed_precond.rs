@@ -2,9 +2,9 @@
 //!
 //! For `T::precision_bits() >= 128` on dense or sparse/arrow quasidefinite KKT
 //! systems (`n >= 128`), a diagonally equilibrated `f64` factorization costs
-//! ~50–500× less than a full-precision factorization:
-//! - **Dense block backend** (`n <= 4096`, upper-triangle density `>= 25%`,
-//!   `n_pos > 0`): LAPACK `dpotrf` / `dtrsm` / `dsyrk` Schur complement on the
+//! less than a full-precision factorization when refinement converges:
+//! - **Dense block backend** (within rank budget, upper-triangle density `>= 25%`,
+//!   `n_pos > 0`): tiled or LAPACK Cholesky and a Schur complement on the
 //!   positive/negative sign partition (supporting both contiguous and interleaved
 //!   `dsigns` via zero-overhead permutation).
 //! - **Sparse QDLDL backend** (`128 <= n <= 65536`, sparse / arrow / multi-leaf
@@ -18,6 +18,9 @@
 
 use crate::algebra::{CscMatrix, FloatT};
 use crate::qdldl::{QDLDLFactorisation, QDLDLSettings};
+use crate::solver::kkt::ldl::dense_block::{cholesky_tiles, solve_tiles, tile_size, UpperTiles};
+use rayon::{prelude::*, ThreadPool};
+use std::sync::Arc;
 
 /// Minimum dense SPD (`n_neg == 0`) KKT dimension where `f64` LAPACK Cholesky
 /// preconditioning beats full-precision factorization.
@@ -25,8 +28,41 @@ const MIN_DENSE_SPD_MIXED_DIM: usize = 64;
 /// Minimum general KKT dimension where `f64` preconditioning beats
 /// full-precision factorization after accounting for exact-residual IR steps.
 const MIN_MIXED_DIM: usize = 128;
-/// Cap dense `f64` workspace at `4096 × 4096` (~128 MiB).
-const MAX_DENSE_DIM: usize = 4096;
+/// Bound H, Y, S and linear scratch by this rank's existing workspace
+/// allowance. The other seven eighths remain available to the original
+/// KKT, its full-precision fallback, and the rest of the solver.
+fn dense_fits<T>(pos: usize, neg: usize, tiled: bool, budget: usize) -> bool {
+    // dlacn2 takes the dimension of the *whole* system as a LAPACK integer.
+    if pos == 0 || pos.saturating_add(neg) > i32::MAX as usize {
+        return false;
+    }
+    let (p, m) = (pos as u128, neg as u128);
+    // Diagonal scales, permutation, condition probe, two RHS, and IR scratch.
+    let h = if tiled {
+        // Upper triangle, padded diagonal blocks, one local sum vector
+        // per panel, and the Vec headers for tiles and their columns.
+        let t = tile_size(pos) as u128;
+        let panels = p.div_ceil(t);
+        8 * (p * (p + t) / 2 + p * panels)
+            + (panels * (panels + 5) / 2) * size_of::<Vec<f64>>() as u128
+    } else {
+        8 * p * p
+    };
+    let factor = h + (p * m + m * m) * size_of::<f64>() as u128;
+    let scratch = (p + m) * (12 * size_of::<u64>() + 2 * size_of::<T>()) as u128;
+    factor + scratch <= budget as u128
+}
+
+fn clear_dense(a: &mut Vec<f64>, len: usize) -> bool {
+    if a.try_reserve_exact(len.saturating_sub(a.len())).is_err() {
+        return false;
+    }
+    a.truncate(len);
+    a.fill(0.0);
+    a.resize(len, 0.0);
+    true
+}
+
 /// Cap sparse `f64` QDLDL preconditioner dimension.
 const MAX_SPARSE_DIM: usize = 65536;
 /// Reject `f64` Cholesky factors whose equilibrated pivot ratio implies
@@ -72,6 +108,8 @@ pub(super) struct MixedF64Precond<T> {
     slot: Vec<usize>,
     /// Upper Cholesky factor `U_H` of equilibrated `H` (`n_pos × n_pos`, col-major).
     h: Vec<f64>,
+    /// Compact upper tiles replace h for a large leading positive block.
+    tiled: Option<(Arc<ThreadPool>, UpperTiles)>,
     /// `Y = U_H^{-T} B_eq` (`n_pos × n_neg`, col-major).
     y: Vec<f64>,
     /// Upper Cholesky factor `U_S` of `C_eq + Yᵀ Y` (`n_neg × n_neg`, col-major).
@@ -104,6 +142,7 @@ impl<T: FloatT> MixedF64Precond<T> {
             neg_idx: Vec::new(),
             slot: Vec::new(),
             h: Vec::new(),
+            tiled: None,
             y: Vec::new(),
             s: Vec::new(),
             qdldl: None,
@@ -196,13 +235,18 @@ impl<T: FloatT> MixedF64Precond<T> {
     /// Try to build an equilibrated `f64` preconditioner from upper-triangular
     /// CSC matrix `kkt`. Returns `false` if structurally ineligible, badly
     /// scaled, indefinite, or ill-conditioned.
-    pub(super) fn try_factor(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8]) -> bool {
+    pub(super) fn try_factor(
+        &mut self,
+        kkt: &CscMatrix<T>,
+        dsigns: &[i8],
+        pool: Option<&Arc<ThreadPool>>,
+    ) -> bool {
         self.backend = Backend::None;
         if T::precision_bits() < 128 {
             return false;
         }
         let dim = kkt.n;
-        if dim < MIN_DENSE_SPD_MIXED_DIM || dim > MAX_SPARSE_DIM || dsigns.len() != dim {
+        if dim < MIN_DENSE_SPD_MIXED_DIM || dsigns.len() != dim {
             return false;
         }
         let mut n_pos = 0usize;
@@ -217,18 +261,37 @@ impl<T: FloatT> MixedF64Precond<T> {
         if n_neg > 0 && dim < MIN_MIXED_DIM {
             return false;
         }
+        let triangle = dim as u128 * (dim as u128 + 1) / 2;
+        let dense = (kkt.nzval.len() as u128) * 4 >= triangle && n_pos > 0;
+        let tiled_pool = pool.filter(|p| {
+            dense
+                && n_pos >= 1024
+                && p.current_num_threads() > 1
+                && dsigns[..n_pos].iter().all(|&s| s == 1)
+        });
+        if dense {
+            let bytes = crate::solver::kkt::condensed::parallel_assembly_budget_bytes();
+            // A dense matrix over budget is not a candidate for sparse
+            // symbolic fill. Leave this step to the original factorization.
+            if !dense_fits::<T>(n_pos, n_neg, tiled_pool.is_some(), bytes) {
+                return false;
+            }
+        } else if !(MIN_MIXED_DIM..=MAX_SPARSE_DIM).contains(&dim) {
+            return false;
+        }
+        if let Some(pool) = tiled_pool {
+            self.h = Vec::new();
+            let entry = self.tiled.get_or_insert_with(|| (pool.clone(), Vec::new()));
+            Arc::clone_from(&mut entry.0, pool);
+        } else {
+            self.tiled = None;
+        }
         if !self.extract_equilibration(kkt, dsigns) {
             return false;
         }
         self.dim = dim;
         self.n_pos = n_pos;
         self.n_neg = n_neg;
-
-        let tri = dim * (dim + 1) / 2;
-        let dense = dim <= MAX_DENSE_DIM && kkt.nzval.len() * 4 >= tri && n_pos > 0;
-        if !dense && dim < MIN_MIXED_DIM {
-            return false;
-        }
 
         // The diagonal of D K D is ±1. Accumulate absolute column sums
         // during conversion, before the factor overwrites the triangle.
@@ -295,14 +358,109 @@ impl<T: FloatT> MixedF64Precond<T> {
         })
     }
 
+    /// Fill disjoint columns of the existing Float64 factor directly from
+    /// the p-bit CSC. Each task accumulates its own absolute row sums for
+    /// the condition screen. Reduce in column order, independent of workers.
+    fn factor_tiled_h(&mut self, k: &CscMatrix<T>, sums: &mut [f64]) -> bool {
+        let (pool, tiles) = self.tiled.as_mut().unwrap();
+        let n = self.n_pos;
+        let tile = tile_size(n);
+        let panels = n.div_ceil(tile);
+        tiles.resize_with(panels, Vec::new);
+        let mut partial = vec![Vec::new(); panels];
+        let (dm, de) = (&self.diag_m, &self.diag_e);
+        let ok = pool.install(|| {
+            tiles
+                .par_iter_mut()
+                .zip(&mut partial)
+                .enumerate()
+                .all(|(j, (panel, rows))| {
+                    let left = j * tile;
+                    let w = (n - left).min(tile);
+                    panel.resize_with(j + 1, Vec::new);
+                    if !clear_dense(rows, left + w) {
+                        return false;
+                    }
+                    for (i, block) in panel.iter_mut().enumerate() {
+                        if !clear_dense(block, (n - i * tile).min(tile) * w) {
+                            return false;
+                        }
+                    }
+                    for col in left..left + w {
+                        for t in k.colptr[col]..k.colptr[col + 1] {
+                            let row = k.rowval[t];
+                            if row > col {
+                                return false;
+                            }
+                            let v = if row == col {
+                                1.
+                            } else if let Some(f) =
+                                Self::equilibrate_entry(dm, de, k.nzval[t], row, col, rows)
+                            {
+                                f
+                            } else {
+                                return false;
+                            };
+                            let i = row / tile;
+                            let height = if i == j { w } else { tile };
+                            panel[i][(col - left) * height + row % tile] = v;
+                        }
+                    }
+                    true
+                })
+        });
+        if !ok {
+            return false;
+        }
+        for row in partial {
+            for (s, v) in sums.iter_mut().zip(row) {
+                *s += v;
+            }
+        }
+        if !cholesky_tiles(n, tile, pool, tiles, None, None) {
+            return false;
+        }
+        Self::pivots_well_conditioned((0..n).map(|i| {
+            let j = i / tile;
+            let w = (n - j * tile).min(tile);
+            tiles[j][j][(i % tile) * (w + 1)]
+        }))
+    }
+
+    fn solve_h<const TRANS: bool>(&mut self, cols: usize, border: bool) {
+        let n = self.n_pos;
+        let rhs = if border { &mut self.y } else { &mut self.rhs_u };
+        if let Some((pool, tiles)) = &self.tiled {
+            solve_tiles::<TRANS>(tiles, n, rhs, pool, None);
+        } else {
+            // SAFETY: H is an n-by-n upper factor; rhs has n*cols values.
+            unsafe {
+                blas::dtrsm(
+                    b'L',
+                    b'U',
+                    if TRANS { b'T' } else { b'N' },
+                    b'N',
+                    n as i32,
+                    cols as i32,
+                    1.,
+                    &self.h,
+                    n as i32,
+                    rhs,
+                    n as i32,
+                );
+            }
+        }
+    }
+
     fn try_factor_dense(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8], sums: &mut [f64]) -> bool {
         let (dim, n_pos, n_neg) = (self.dim, self.n_pos, self.n_neg);
-        self.h.resize(n_pos * n_pos, 0.0);
-        self.y.resize(n_pos * n_neg, 0.0);
-        self.s.resize(n_neg * n_neg, 0.0);
-        self.h.fill(0.0);
-        self.s.fill(0.0);
-        self.y.fill(0.0);
+        if (self.tiled.is_none() && !clear_dense(&mut self.h, n_pos * n_pos))
+            || !clear_dense(&mut self.y, n_pos * n_neg)
+            || !clear_dense(&mut self.s, n_neg * n_neg)
+        {
+            (self.h, self.y, self.s) = (Vec::new(), Vec::new(), Vec::new());
+            return false;
+        }
         // Stable within each sign, so both diagonal blocks remain upper
         // triangular regardless of where the negative columns occur.
         self.is_identity_perm = dsigns[..n_pos].iter().all(|&s| s == 1);
@@ -318,7 +476,15 @@ impl<T: FloatT> MixedF64Precond<T> {
             self.slot[idx] = ids.len();
             ids.push(idx);
         }
-        for j in 0..dim {
+        let start = if self.tiled.is_some() {
+            if !self.factor_tiled_h(kkt, sums) {
+                return false;
+            }
+            n_pos
+        } else {
+            0
+        };
+        for j in start..dim {
             let sj = dsigns[j];
             let rj = self.slot[j];
             for p in kkt.colptr[j]..kkt.colptr[j + 1] {
@@ -351,31 +517,23 @@ impl<T: FloatT> MixedF64Precond<T> {
 
         // Factor `H = U_Hᵀ U_H`.
         let mut info = 0i32;
-        unsafe {
-            lapack::dpotrf(b'U', n_pos as i32, &mut self.h, n_pos as i32, &mut info);
-        }
-        if info != 0 || !Self::pivots_well_conditioned(&self.h, n_pos) {
-            return false;
+        if self.tiled.is_none() {
+            unsafe {
+                lapack::dpotrf(b'U', n_pos as i32, &mut self.h, n_pos as i32, &mut info);
+            }
+            if info != 0
+                || !Self::pivots_well_conditioned(self.h.iter().step_by(n_pos + 1).copied())
+            {
+                return false;
+            }
         }
         if n_neg == 0 {
             return true;
         }
 
         // Y = U_H^{-T} B_eq, S = C_eq + Yᵀ Y, S = U_Sᵀ U_S
+        self.solve_h::<true>(n_neg, true);
         unsafe {
-            blas::dtrsm(
-                b'L',
-                b'U',
-                b'T',
-                b'N',
-                n_pos as i32,
-                n_neg as i32,
-                1.0,
-                &self.h,
-                n_pos as i32,
-                &mut self.y,
-                n_pos as i32,
-            );
             blas::dsyrk(
                 b'U',
                 b'T',
@@ -390,7 +548,7 @@ impl<T: FloatT> MixedF64Precond<T> {
             );
             lapack::dpotrf(b'U', n_neg as i32, &mut self.s, n_neg as i32, &mut info);
         }
-        if info != 0 || !Self::pivots_well_conditioned(&self.s, n_neg) {
+        if info != 0 || !Self::pivots_well_conditioned(self.s.iter().step_by(n_neg + 1).copied()) {
             return false;
         }
         self.y.iter().all(|v| v.is_finite())
@@ -472,11 +630,10 @@ impl<T: FloatT> MixedF64Precond<T> {
         Self::ldl_pivots_well_conditioned(&qdldl.D)
     }
 
-    fn pivots_well_conditioned(u: &[f64], n: usize) -> bool {
+    fn pivots_well_conditioned(diag: impl Iterator<Item = f64>) -> bool {
         let mut min_d = f64::INFINITY;
         let mut max_d = 0.0f64;
-        for i in 0..n {
-            let d = u[i + i * n];
+        for d in diag {
             if !d.is_finite() || d <= 0.0 {
                 return false;
             }
@@ -523,38 +680,9 @@ impl<T: FloatT> MixedF64Precond<T> {
     fn apply_dense(&mut self, cols: usize) -> bool {
         let (n_pos, n_neg) = (self.n_pos, self.n_neg);
         let mut info = 0i32;
-        if n_neg == 0 {
+        self.solve_h::<true>(cols, false);
+        if n_neg != 0 {
             unsafe {
-                lapack::dpotrs(
-                    b'U',
-                    n_pos as i32,
-                    cols as i32,
-                    &self.h,
-                    n_pos as i32,
-                    &mut self.rhs_u,
-                    n_pos as i32,
-                    &mut info,
-                );
-            }
-            if info != 0 {
-                return false;
-            }
-        } else {
-            unsafe {
-                // ũ = U_H^{-T} f
-                blas::dtrsm(
-                    b'L',
-                    b'U',
-                    b'T',
-                    b'N',
-                    n_pos as i32,
-                    cols as i32,
-                    1.0,
-                    &self.h,
-                    n_pos as i32,
-                    &mut self.rhs_u,
-                    n_pos as i32,
-                );
                 // w = Yᵀ ũ - g
                 blas::dgemm(
                     b'T',
@@ -601,23 +729,9 @@ impl<T: FloatT> MixedF64Precond<T> {
                     &mut self.rhs_u,
                     n_pos as i32,
                 );
-                // u = U_H^{-1} (ũ - Y v)
-                blas::dtrsm(
-                    b'L',
-                    b'U',
-                    b'N',
-                    b'N',
-                    n_pos as i32,
-                    cols as i32,
-                    1.0,
-                    &self.h,
-                    n_pos as i32,
-                    &mut self.rhs_u,
-                    n_pos as i32,
-                );
             }
         }
-
+        self.solve_h::<false>(cols, false);
         true
     }
 
@@ -884,4 +998,24 @@ impl<T: FloatT> MixedF64Precond<T> {
         }
         true
     }
+}
+
+#[test]
+fn dense_budget_counts_the_sign_partition_instead_of_capping_dimension() {
+    use sdpx_arithmetic::Bits512;
+    let mib = 1usize << 20;
+    assert!(dense_fits::<Bits512>(5566, 0, false, 256 * mib));
+    assert!(!dense_fits::<Bits512>(5566, 0, false, 192 * mib));
+    assert!(dense_fits::<Bits512>(5566, 0, true, 128 * mib));
+    assert!(!dense_fits::<Bits512>(5566, 0, true, 112 * mib));
+    assert!(dense_fits::<Bits512>(2783, 2783, false, 192 * mib));
+    assert!(!dense_fits::<Bits512>(4096, 0, false, 128 * mib));
+    assert!(!dense_fits::<Bits512>(
+        usize::MAX,
+        usize::MAX,
+        false,
+        usize::MAX
+    ));
+    assert!(!dense_fits::<Bits512>(0, 10, false, usize::MAX));
+    assert!(!dense_fits::<Bits512>(1 << 30, 1 << 30, true, usize::MAX));
 }
