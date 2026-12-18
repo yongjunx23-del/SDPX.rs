@@ -1471,7 +1471,15 @@ impl<T: FloatT> Solver<T> {
     }
 
     fn centering_parameter(&self, α: T) -> T {
-        let mut σ = T::powi(T::one() - α, 3);
+        let remainder = T::one() - α;
+        // Sampled feasibility systems have b = 0. Center a little more
+        // strongly to avoid repeated short steps near a sampled PSD face.
+        let mut σ =
+            if T::IS_MPFR && self.data.sampled.is_some() && self.data.normb == Some(T::zero()) {
+                remainder * remainder
+            } else {
+                T::powi(remainder, 3)
+            };
         // A nearly tangent disc can limit the affine step for the whole
         // product. Avoid spending several correctors only re-centering.
         if self.data.has_wide_disc_boost() {
@@ -1609,6 +1617,44 @@ impl<T: FloatT> Solver<T> {
 }
 
 #[cfg(test)]
+#[test]
+fn sampled_centering_uses_a_square_only_for_a_homogeneous_rhs() {
+    use crate::solver::{DefaultSolver, SampledBlock, SupportedConeT::PSDTriangleConeT};
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (z, o) = (F::zero(), F::one());
+    let make = |rhs| {
+        DefaultSolver::new_sampled(
+            &CscMatrix::zeros((1, 1)),
+            &[o],
+            &CscMatrix::zeros((3, 1)),
+            &[rhs, z, rhs],
+            &[PSDTriangleConeT(2)],
+            vec![SampledBlock {
+                row_start: 0,
+                column_start: 0,
+                dim: 1,
+                basis_rows: 2,
+                basis_cols: 1,
+                basis: vec![o, o],
+                weights: vec![-o],
+            }],
+            DefaultSettings {
+                verbose: false,
+                presolve_enable: false,
+                ..DefaultSettings::default()
+            },
+        )
+        .unwrap()
+    };
+    let half = o.scale_pow2(-1);
+    let mut homogeneous = make(z);
+    assert_eq!(homogeneous.centering_parameter(half), o.scale_pow2(-2));
+    homogeneous.settings.centering_floor = half;
+    assert_eq!(homogeneous.centering_parameter(half), half);
+    assert_eq!(make(o).centering_parameter(half), o.scale_pow2(-3));
+}
+
 #[test]
 fn disc_centering_limits_only_a_wide_boost_and_keeps_the_requested_floor() {
     use crate::solver::{DefaultSolver, SupportedConeT::SecondOrderConeT};
