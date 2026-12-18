@@ -29,8 +29,9 @@
 //!       T₂ₚ_q = Σᵣ (L₀C̃ₚᵣ + L₁Ãₚᵣ)(C̃ᵣ_q − λ_qÃᵣ_q), L₀ = −g[λₚ,λᵣ,λ_q,1],
 //!       L₁ = −φ[λₚ,λᵣ,λ_q,1].
 //! ∇²F = Lᵀ·diag(Ŵ⊗Ŵ, S₀)·L with L = [I −DĜ; 0 I] as for the ORE; S₀ has
-//! order mk + 2t(k). Its B block has no cheap bound (the log-dets give it no
-//! curvature), so the dual test takes S₀'s factor.
+//! order mk + 2t(k). Eliminate its rectangular border before bounding
+//! the remaining curvature by the log determinants. Ambiguous dual
+//! trials still use the full S₀ factor.
 
 use super::oprelentrcone::{atanh_ratio, central_point, OpRelEntropyRows, Oracle as Ore};
 use super::ore_linalg::*;
@@ -1043,7 +1044,7 @@ impl<T: FloatT> Oracle<T> {
     /// The second-order kernels and border data of S₀.
     fn ensure_k3(&mut self) {
         self.vv.ensure_d2();
-        let (n, m, k) = (self.rows.n, self.rows.m, self.rows.k());
+        let (m, k) = (self.rows.m, self.rows.k());
         if m == 0 || !self.k3.is_empty() {
             return;
         }
@@ -1073,6 +1074,14 @@ impl<T: FloatT> Oracle<T> {
             }
         }
         self.k3 = k3;
+        self.ensure_border();
+    }
+
+    fn ensure_border(&mut self) {
+        let (n, m, k) = (self.rows.n, self.rows.m, self.rows.k());
+        if m == 0 || !self.border.wuu.is_empty() {
+            return;
+        }
         let (w, bh) = (&self.w, &self.rows.bh);
         let wuu: Vec<T> = (0..m * m).map(|e| w[e % m + e / m * n]).collect();
         let wuv: Vec<T> = (0..m * k).map(|e| w[e % m + (m + e / m) * n]).collect();
@@ -1460,11 +1469,86 @@ impl<T: FloatT> Oracle<T> {
         Some(cholesky_norm(w.len(), l, w))
     }
 
+    /// An upper bound on v' S₀⁻¹ v that costs only O(m³ + m² k + m k²).
+    /// Partition S₀ by the rectangular H and symmetric (A,C) coordinates.
+    /// The curvature of G is PSD, so after eliminating its positive H block
+    /// U=2 diag(ñ) ⊗ Ŵ_UU the remaining Hessian dominates the logdet
+    /// Hessian D. Complete the square before dropping the curvature. Simply
+    /// ignoring H or the off-diagonal blocks would give an unsafe dual test.
+    fn schur_upper(&mut self, v: &[T]) -> Option<T> {
+        let (m, k) = (self.rows.m, self.rows.k());
+        let (mk, tk) = (m * k, triangular_number(k));
+        let mut reduced = v[mk..].to_vec();
+        let mut upper = T::zero();
+        if m > 0 {
+            self.ensure_border();
+            let mut l = self.border.wuu.clone();
+            if !schur_cholesky(m, &mut l) {
+                return None;
+            }
+            let mut h = vec![T::zero(); mk];
+            let half: T = (0.5).as_T();
+            for col in 0..k {
+                let w = &mut h[col * m..(col + 1) * m];
+                cholesky_solve(m, &l, &v[col * m..(col + 1) * m], w);
+                let d = self.rows.nt[col];
+                if !(d > T::zero()) {
+                    return None;
+                }
+                w.scale(half / d);
+            }
+            upper = T::dot_slices(&v[..mk], &h);
+            if !(upper >= T::zero()) {
+                return None;
+            }
+            // Only the H columns are read. No third divided differences
+            // or dense order k(m+k+1) Schur matrix are needed here.
+            let mut tmp = vec![T::zero(); mk];
+            let mut a = vec![T::zero(); k * k];
+            let mut c = vec![T::zero(); k * k];
+            self.schur_border(
+                (&h, &[], &[]),
+                &(0..k).collect::<Vec<_>>(),
+                &[],
+                &mut tmp,
+                &mut a,
+                &mut c,
+            );
+            let mut cross = vec![T::zero(); tk];
+            for (row, part) in [&a, &c].into_iter().zip(reduced.chunks_mut(tk)) {
+                svec(k, row, &mut cross);
+                for (y, &x) in part.iter_mut().zip(&cross) {
+                    *y -= x;
+                }
+            }
+        }
+        for j in 0..k {
+            for i in 0..=j {
+                let p = tri(i, j);
+                let (a, c) = (reduced[p], reduced[tk + p]);
+                upper += a * a + (c * self.vv.lam[i]) * (c * self.vv.lam[j]);
+            }
+        }
+        upper.is_finite().then_some(upper)
+    }
+
     /// `ok(⟨z, (∇²F)⁻¹z⟩)` for a monotone `ok` (true below a limit): the
     /// T part t is a lower bound, else S₀'s factor decides.
     pub(crate) fn dual_ok(&mut self, z: &[T], ok: impl Fn(T) -> bool) -> bool {
         let (t, v) = self.dual_parts(z);
-        ok(t) && self.schur_norm(v).is_some_and(|q| ok(t + q))
+        if !ok(t) {
+            return false;
+        }
+        if self.s0l.is_none() {
+            if let Some(q) = self.schur_upper(&v) {
+                let guard: T = (8 * self.ny() + 16).as_T();
+                let upper = (t + q) * (T::one() + guard * T::epsilon());
+                if upper.is_finite() && ok(upper) {
+                    return true;
+                }
+            }
+        }
+        self.schur_norm(v).is_some_and(|q| ok(t + q))
     }
 }
 

@@ -45,6 +45,49 @@ fn clique_packing_accounts_for_offsets_and_padding() {
     assert!(!covers_triangle::<f64>(100_000, 90_000));
 }
 
+/// A sparse union must store the row index and value of each covered
+/// pair, plus one offset per local PSD pair. Bound its cost without
+/// enumerating the pairs. Only pairs involving a newly seen column
+/// count towards the bound, so repeated cliques cannot inflate coverage.
+/// The caller has already checked that an implicit factor fits the rank.
+pub(super) fn implicit_cover(
+    n: usize,
+    cliques: impl Iterator<Item = impl Iterator<Item = usize>>,
+) -> bool {
+    let full = triangular_number(n) as u128 * std::mem::size_of::<f64>() as u128;
+    let mut seen = vec![false; n];
+    let (mut covered, mut offsets) = (0u128, 0u128);
+    for columns in cliques {
+        let (mut old, mut width) = (0, 0);
+        for j in columns {
+            old += usize::from(std::mem::replace(&mut seen[j], true));
+            width += 1;
+        }
+        let pairs = triangular_number(width);
+        covered += (pairs - triangular_number(old)) as u128;
+        offsets += pairs as u128;
+        // Pay for all the packed values and a second triangle of factor
+        // storage even if the sparse factor itself were free.
+        if covered * std::mem::size_of::<(usize, f64)>() as u128 >= full
+            && offsets * std::mem::size_of::<u32>() as u128 >= full
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn overlapping_cliques_pay_for_an_implicit_factor() {
+    // None of the individual cliques nearly spans the triangle.
+    assert!(implicit_cover(
+        1000,
+        [0..660, 340..1000].into_iter().cycle().take(6)
+    ));
+    assert!(!implicit_cover(1000, std::iter::repeat_n(0..660, 12)));
+    assert!(!implicit_cover(1000, [0..660, 340..1000].into_iter()));
+}
+
 /// A full-column PSD block proves the primal triangle is dense. Otherwise
 /// build the exact union. Stop after counting if a dense layout saves space.
 pub(super) fn sparse_schur_pattern<T: FloatT>(

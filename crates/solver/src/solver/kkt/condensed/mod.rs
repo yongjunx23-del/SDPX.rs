@@ -603,7 +603,25 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         | Scaling::Zero
                 )
             });
-        let pattern = sparse_schur_pattern(P, &blocks, may_pack);
+        // An equality-only border admits a compact factor without the
+        // primal CSC indices charged by may_pack_primal. Check this before
+        // building either the union or its per-block scatter maps.
+        let compact = retained_types
+            .iter()
+            .all(|c| matches!(c, SupportedConeT::ZeroConeT(_)))
+            && T::packed_schur_solver(n, nr, retained_A.nnz(), settings).is_some()
+            && selector::implicit_cover(
+                n,
+                blocks.iter().filter_map(|b| match &b.scaling {
+                    Scaling::Psd(p) => Some(p.columns.iter().map(|c| c.index)),
+                    _ => None,
+                }),
+            );
+        let pattern = if compact {
+            None
+        } else {
+            sparse_schur_pattern(P, &blocks, may_pack)
+        };
         let count = pattern
             .as_ref()
             .map_or_else(|| triangular_number(n), |(_, rows)| rows.len());

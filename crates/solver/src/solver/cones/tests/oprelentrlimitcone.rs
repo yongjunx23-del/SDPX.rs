@@ -291,6 +291,35 @@ fn dual_form_matches_hs() {
 }
 
 #[test]
+fn bordered_logdet_bound_brackets_the_factor_and_skips_central_trials() {
+    fn check<T: FloatT>() {
+        let guard = T::epsilon().sqrt();
+        for (n, m) in SHAPES.into_iter().chain([(9, 2), (12, 4), (12, 10)]) {
+            let s: Vec<T> = cast(&point(n, m, 238 + n as u64));
+            let mut reference = Oracle::new(n, m, &s).unwrap();
+            let mut z = vec![T::zero(); s.len()];
+            reference.gradient(&mut z);
+            let mut central = Oracle::new(n, m, &s).unwrap();
+            let exact = reference.dual_form(&z).unwrap();
+            assert!(central.dual_ok(&z, |q| q < exact * (T::one() + guard)));
+            assert!(central.s0l.is_none() && central.k3.is_empty());
+            for seed in 1..=7 {
+                let w: Vec<T> = cast(&direction(s.len(), seed * 17));
+                let (t, r) = central.dual_parts(&w);
+                let bound = t + central.schur_upper(&r).unwrap();
+                let exact = reference.dual_form(&w).unwrap();
+                assert!(
+                    bound >= exact * (T::one() - guard),
+                    "({n},{m}): {bound} < {exact}"
+                );
+            }
+        }
+    }
+    check::<f64>();
+    check::<Mp2>();
+}
+
+#[test]
 fn dual_ok_matches_factor_near_threshold() {
     fn check<T: FloatT>() {
         let separation = T::epsilon().sqrt().sqrt();

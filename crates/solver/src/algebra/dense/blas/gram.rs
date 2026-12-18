@@ -106,24 +106,26 @@ pub(crate) fn exact_gram_upper<T: FloatT>(
             }
         }
         Some(w) => {
-            // [a_j; a_j] and [h_j; lo_j] per column.
+            // Split each weighted column exactly, retaining the low part
+            // of every product until the final dot rounds. Borrow the
+            // corresponding input twice instead of materializing [x; x].
             let split = |j: usize| {
-                let (mut y, mut z) = (Vec::with_capacity(2 * k), Vec::with_capacity(2 * k));
-                y.extend_from_slice(column(j));
-                y.extend_from_slice(column(j));
-                z.resize(2 * k, T::zero());
+                let mut z = vec![T::zero(); 2 * k];
                 let (h, lo) = z.split_at_mut(k);
                 for (((h, lo), &v), &w) in h.iter_mut().zip(lo).zip(column(j)).zip(w) {
                     *h = v * w;
                     *lo = v.mul_add(w, -*h);
                 }
-                (y, z)
+                z
             };
-            let parts: Vec<(Vec<T>, Vec<T>)> = match pool {
+            let parts: Vec<Vec<T>> = match pool {
                 Some(p) => p.install(|| (0..d).into_par_iter().map(split).collect()),
                 None => (0..d).map(split).collect(),
             };
-            let dot = |&(i, j): &(usize, usize)| T::dot_slices(&parts[i].0, &parts[j].1);
+            let dot = |&(i, j): &(usize, usize)| {
+                let x = column(i);
+                T::dot_fma(x.iter().chain(x.iter()).zip(&parts[j]))
+            };
             match pool {
                 Some(p) => p.install(|| entries.par_iter().map(dot).collect()),
                 None => entries.iter().map(dot).collect(),
