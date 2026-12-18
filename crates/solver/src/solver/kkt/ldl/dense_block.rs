@@ -857,6 +857,11 @@ fn cholesky_tiles(
     // replicated, with the same SYRK and pivot order as the local factor.
     let mut exchange = Vec::new();
     let (rank, ranks) = world.map_or((0, 1), |w| (w.rank(), w.size()));
+    // Splitting off the next row adds a second trip through the pool.
+    // Overlap only when the opening panel has a column per MPI worker.
+    // A single decision per factor pairs each deferred update with its
+    // completion, even when the last panel is narrower than a full tile.
+    let overlap = ranks > 1 && p > ranks.saturating_mul(pool.current_num_threads());
     let mut factor = || {
         for k in 0..p {
             let kk = size(k) as i32;
@@ -899,15 +904,12 @@ fn cholesky_tiles(
             // Trailing update A_ij -= A_ki' A_kj, k < i <= j.
             let mut panel: Vec<Vec<f64>> =
                 rest.iter_mut().map(|c| std::mem::take(&mut c[k])).collect();
-            if let Some(w) = world.filter(|_| !panel.is_empty()) {
-                exchange_panel(k, tile, &mut panel, &mut exchange, w, pool);
-            }
-            pool.install(|| {
+            let update = |rest: &mut [Vec<Vec<f64>>], panel: &[Vec<f64>], rows: usize| {
                 rest.par_iter_mut().enumerate().for_each(|(r, column)| {
                     let j = k + 1 + r;
                     let cj = size(j) as i32;
                     let akj = &panel[r];
-                    column[k + 1..=j]
+                    column[k + 1..=(k + rows).min(j)]
                         .par_iter_mut()
                         .enumerate()
                         .for_each(|(s, tile)| {
@@ -923,7 +925,23 @@ fn cholesky_tiles(
                             }
                         });
                 });
-            });
+            };
+            if let Some(w) = world.filter(|_| !panel.is_empty()) {
+                // While MPI exchanges panel k, finish the previous pivot's
+                // updates strictly below row k. Only row k+1 must consume the
+                // new panel before the next pivot. Every tile still sees all
+                // updates in increasing pivot order.
+                let mut previous = Vec::new();
+                if overlap && k > 0 {
+                    previous.extend(rest.iter_mut().map(|c| std::mem::take(&mut c[k - 1])));
+                }
+                let pending = (!previous.is_empty()).then_some(|| update(rest, &previous, p));
+                exchange_panel(k, tile, &mut panel, &mut exchange, w, pool, pending);
+                for (c, prev) in rest.iter_mut().zip(previous) {
+                    c[k - 1] = prev;
+                }
+            }
+            pool.install(|| update(rest, &panel, if overlap { 1 } else { p }));
             for (column, tile) in rest.iter_mut().zip(panel) {
                 column[k] = tile;
             }
@@ -947,6 +965,7 @@ fn exchange_panel(
     buffer: &mut Vec<f64>,
     world: crate::mpi::World,
     pool: &rayon::ThreadPool,
+    finish_previous: Option<impl FnOnce() + Send>,
 ) {
     let (rank, ranks) = (world.rank(), world.size());
     let first = |r| (r + ranks - (2 * k + 1) % ranks) % ranks;
@@ -971,7 +990,17 @@ fn exchange_panel(
                 dst.copy_from_slice(&panel[first(rank) + j * ranks]);
             });
     });
-    world.gather_subslice(buffer, start..start + len, &ranges);
+    // Keep MPI_THREAD_FUNNELED: only the invoking solver thread enters
+    // MPI. Rayon workers need no MPI calls and touch disjoint tiles.
+    let mut gather = || world.gather_subslice(buffer, start..start + len, &ranges);
+    if let Some(finish) = finish_previous {
+        pool.in_place_scope(|scope| {
+            scope.spawn(move |_| finish());
+            gather();
+        });
+    } else {
+        gather();
+    }
     pool.install(|| {
         panel.par_iter_mut().enumerate().for_each(|(j, dst)| {
             let owner = (2 * k + 1 + j) % ranks;
@@ -2654,10 +2683,15 @@ mod tests {
                 .unwrap(),
         )));
         shared.set_world(mpi);
-        assert!(serial.factor_dense(&k, 0.) && shared.factor_dense(&k, 0.));
-        assert_eq!(serial.h_tiles, shared.h_tiles);
-        assert_eq!(serial.y, shared.y);
-        assert_eq!(serial.s, shared.s);
+        // Nine tile columns and two workers per rank cover the pipelined
+        // schedule at two ranks and the synchronous schedule at six.
+        // Refactor the same storage to catch any lost or stale panel.
+        for shift in [1e-7, 0.] {
+            assert!(serial.factor_dense(&k, shift) && shared.factor_dense(&k, shift));
+            assert_eq!(serial.h_tiles, shared.h_tiles);
+            assert_eq!(serial.y, shared.y);
+            assert_eq!(serial.s, shared.s);
+        }
         for width in [1, 2, 3, 4] {
             let mut a: Vec<f64> = (0..n * width)
                 .map(|j| ((j * 7 % 41) as f64 - 15.) / 7.)
