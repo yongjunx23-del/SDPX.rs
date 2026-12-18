@@ -311,8 +311,7 @@ fn factor_panel<T: FloatT>(n1: usize, n2: usize, offset: usize, a: &mut [T], ld:
     if !cholesky_rec(n1, a, ld) {
         return false;
     }
-    let l11: Vec<T> = (0..n1 * n1).map(|e| a[e % n1 + e / n1 * ld]).collect();
-    solve_lower_t(n2, n1, &l11, n1, &mut a[offset..], ld);
+    solve_panel(n2, n1, offset, a, ld);
     true
 }
 
@@ -357,64 +356,96 @@ fn factor_trailing<T: FloatT>(n1: usize, n2: usize, a: &mut [T], ld: usize) -> b
     cholesky_rec(n2, &mut right[n1..], ld)
 }
 
-/// X·Lᵀ = B for X (`m × n`, overwriting B with leading dimension `ldb`),
-/// L lower of order `n`: recursive halves of L with one exact product
-/// update between them; up to [`BASE`] columns, rows of B solve
-/// independently by exact dots.
-fn solve_lower_t<T: FloatT>(m: usize, n: usize, l: &[T], ldl: usize, b: &mut [T], ldb: usize) {
+/// Solve X·Lᵀ = B in place. The first n rows contain L and the m
+/// right-hand sides start at row offset in the same strided panel.
+/// An intervening independent block, if any, is left untouched.
+fn solve_panel<T: FloatT>(m: usize, n: usize, offset: usize, a: &mut [T], ld: usize) {
+    debug_assert!(offset >= n && offset + m <= ld);
     if n <= BASE {
         crate::algebra::scratch::with_scratch(
             |(lr, inv_diag, rows): &mut (Vec<T>, Vec<T>, Vec<T>)| {
                 lr.resize(n * n, T::zero());
                 inv_diag.resize(n, T::zero());
                 for c in 0..n {
-                    let lc = &l[c * ldl..];
+                    let lc = &a[c * ld..];
                     inv_diag[c] = lc[c].recip();
                     for r in c..n {
                         lr[r * n + c] = lc[r];
                     }
                 }
                 rows.resize(m * n, T::zero());
-                for c in 0..n {
-                    let bc = &b[c * ldb..c * ldb + m];
-                    for r in 0..m {
-                        rows[r * n + c] = bc[r];
-                    }
-                }
+                let b = &mut a[offset..];
                 let (lr_ref, inv_ref): (&[T], &[T]) = (lr, inv_diag);
-                pieces::<T>(&mut rows[..m * n], n, m * n * n / 2, |_, x| {
+                pieces::<T>(&mut rows[..m * n], n, m * n * n / 2, |r, x| {
                     for j in 0..n {
-                        let v = x[j] - T::dot_slices(&x[..j], &lr_ref[j * n..j * n + j]);
+                        let v = b[j * ld + r] - T::dot_slices(&x[..j], &lr_ref[j * n..j * n + j]);
                         x[j] = v * inv_ref[j];
                     }
                 });
-                for c in 0..n {
-                    let bc = &mut b[c * ldb..c * ldb + m];
+                columns(b, (m, n, ld), |c, bc| {
                     for r in 0..m {
                         bc[r] = rows[r * n + c];
                     }
-                }
+                });
             },
         );
         return;
     }
     let (n1, n2) = (n / 2, n - n / 2);
-    solve_lower_t(m, n1, l, ldl, b, ldb);
-    let (b1, b2) = b.split_at_mut(n1 * ldb);
-    let mut p = zeros::<T>(m * n2);
-    product(
-        (b'N', b'T'),
-        (m, n2, n1),
-        (b1, ldb),
-        (&l[n1..], ldl),
-        &mut p,
-    );
-    columns(b2, (m, n2, ldb), |j, c| {
-        for (c, &v) in c.iter_mut().zip(&p[j * m..(j + 1) * m]) {
-            *c -= v;
-        }
+    solve_panel(m, n1, offset, a, ld);
+    // L21 and the solved columns of B are disjoint rows of the same
+    // panel. Both are read-only during the update into the right panel.
+    let (left, right) = a.split_at_mut(n1 * ld);
+    crate::algebra::scratch::with_scratch(|p: &mut Vec<T>| {
+        p.resize(m * n2, T::zero());
+        product(
+            (b'N', b'T'),
+            (m, n2, n1),
+            (&left[offset..], ld),
+            (&left[n1..], ld),
+            p,
+        );
+        columns(&mut right[offset..], (m, n2, ld), |j, c| {
+            for (c, &v) in c.iter_mut().zip(&p[j * m..(j + 1) * m]) {
+                *c -= v;
+            }
+        });
     });
-    solve_lower_t(m, n2, &l[n1 + n1 * ldl..], ldl, b2, ldb);
+    solve_panel(m, n2, offset - n1, &mut right[n1..], ld);
+}
+
+#[test]
+fn strided_panel_reuses_only_its_own_rows() {
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (n, m) = (2 * BASE + 1, 7);
+    let offset = n + 9;
+    let ld = offset + m + 3;
+    let sentinel = F::from_i32(-1024).unwrap();
+    // Last column ends immediately after B, as in a split Schur panel.
+    let mut a = vec![sentinel; (n - 1) * ld + offset + m];
+    for j in 0..n {
+        for i in j..n {
+            a[j * ld + i] = if i == j {
+                F::one()
+            } else if (i + j) % 5 == 0 {
+                F::from_i32(-1).unwrap()
+            } else {
+                F::zero()
+            };
+        }
+    }
+    let mut expected = a.clone();
+    for j in 0..n {
+        for r in 0..m {
+            let x = |k: usize| F::from_usize((r + 3 * k) % 17).unwrap();
+            let idx = j * ld + offset + r;
+            expected[idx] = x(j);
+            a[idx] = (0..=j).fold(F::zero(), |v, k| v + a[k * ld + j] * x(k));
+        }
+    }
+    solve_panel(m, n, offset, &mut a, ld);
+    assert_eq!(a, expected);
 }
 
 /// L⁻¹ of a lower triangular L by forward substitution (lower triangle),
