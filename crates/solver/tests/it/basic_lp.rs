@@ -8,7 +8,7 @@ fn basic_lp_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     let P = CscMatrix::<f64>::zeros((3, 3));
 

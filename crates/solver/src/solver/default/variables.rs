@@ -1043,28 +1043,6 @@ where
     ) -> bool {
         cones.update_scaling_with_tail(&self.s, &self.z, μ, scaling_strategy, tail)
     }
-
-    pub(crate) fn barrier(&self, step: &Self, α: T, cones: &mut CompositeCone<T>) -> T {
-        let central_coef = (cones.degree() + 1).as_T();
-
-        let cur_τ = self.τ + α * step.τ;
-        let cur_κ = self.κ + α * step.κ;
-
-        // compute current μ
-        let sz = <[T] as VectorMath<T>>::dot_shifted(&self.z, &self.s, &step.z, &step.s, α);
-        let μ = (sz + cur_τ * cur_κ) / central_coef;
-
-        // barrier terms from gap and scalars
-        let mut barrier = central_coef * μ.logsafe() - cur_τ.logsafe() - cur_κ.logsafe();
-
-        // barriers from the cones
-        let (z, s) = (&self.z, &self.s);
-        let (dz, ds) = (&step.z, &step.s);
-
-        barrier += cones.compute_barrier(z, s, dz, ds, α);
-
-        barrier
-    }
 }
 
 fn _shift_to_cone_interior<T>(z: &mut [T], cones: &mut CompositeCone<T>, pd: PrimalOrDualCone)

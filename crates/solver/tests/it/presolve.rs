@@ -9,7 +9,7 @@ fn presolve_test_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     let n = 3;
     let P = CscMatrix::identity(n);

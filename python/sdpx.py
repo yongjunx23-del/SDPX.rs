@@ -52,7 +52,7 @@ except ImportError:
 # Constants matching include/sdpx.h and crates/solver/src/solver/default/binary.rs
 # ---------------------------------------------------------------------------
 
-SDPX_ABI_VERSION = 4
+SDPX_ABI_VERSION = 5
 SDPX_PREPROCESS_RUIZ = 1
 SDPX_PREPROCESS_PRESOLVE = 2
 SDPX_PREPROCESS_CHORDAL = 4
@@ -107,17 +107,18 @@ class SdpxError(RuntimeError):
 class Cone(object):
     """Conic constraint descriptor shared by `.sdpxb` and `libsdpx` FFI."""
 
-    __slots__ = ("kind", "dim", "aux", "alpha")
+    __slots__ = ("kind", "dim", "aux")
 
-    def __init__(self, kind, dim, aux=0, alpha=()):
+    def __init__(self, kind, dim, aux=0):
         self.kind = int(kind)
+        if self.kind not in (0, 1, 2, 3, 7, 8):
+            raise ValueError("unsupported cone kind {}".format(kind))
         self.dim = int(dim)
         self.aux = int(aux)
-        self.alpha = tuple(alpha)
 
     def __repr__(self):
-        return "Cone(kind={}, dim={}, aux={}, alpha={})".format(
-            self.kind, self.dim, self.aux, self.alpha
+        return "Cone(kind={}, dim={}, aux={})".format(
+            self.kind, self.dim, self.aux
         )
 
 
@@ -135,19 +136,6 @@ def SecondOrderCone(dim):
 
 def PSDTriangleCone(dim):
     return Cone(3, dim)
-
-
-def ExponentialCone():
-    return Cone(4, 3)
-
-
-def PowerCone(alpha):
-    return Cone(5, 3, 0, (alpha,))
-
-
-def GenPowerCone(alpha, dim2):
-    alpha = tuple(alpha)
-    return Cone(6, dim2, len(alpha), alpha)
 
 
 def OpRelEntropyCone(dim):
@@ -540,8 +528,6 @@ def write_sdpxb(
         f.write(header)
         for c in cones:
             f.write(struct.pack("<IIQ", c.kind, c.aux, c.dim))
-            if c.alpha:
-                f.write(_pack_scalars(c.alpha, precision_bits, wire_scalars))
         f.write(_pack_indices(p_cp, use_u32))
         f.write(_pack_indices(p_ri, use_u32))
         f.write(_pack_scalars(p_nz, precision_bits, wire_scalars))
@@ -613,13 +599,7 @@ def read_sdpxb(path, as_fraction=False):
     cones = []
     for _ in range(cone_count):
         kind, aux, dim = struct.unpack("<IIQ", take_bytes(16))
-        if kind == 5:
-            alpha = tuple(take_scalars(1))
-        elif kind == 6:
-            alpha = tuple(take_scalars(aux))
-        else:
-            alpha = ()
-        cones.append(Cone(kind, dim, aux, alpha))
+        cones.append(Cone(kind, dim, aux))
 
     p_cp = take_indices(n + 1)
     p_ri = take_indices(nnz_p)
@@ -660,7 +640,7 @@ def read_sdpxb(path, as_fraction=False):
 
 
 # ---------------------------------------------------------------------------
-# ctypes bindings to libsdpx (include/sdpx.h, ABI v4)
+# ctypes bindings to libsdpx (include/sdpx.h, ABI v5)
 # ---------------------------------------------------------------------------
 
 class _SdpxScalars(ctypes.Structure):
@@ -669,7 +649,7 @@ class _SdpxScalars(ctypes.Structure):
         ("reserved", ctypes.c_uint32),
         ("count", ctypes.c_uint64),
         ("f64", ctypes.POINTER(ctypes.c_double)),
-        ("decimal", ctypes.POINTER(ctypes.c_char_p)),
+        ("wire", ctypes.c_void_p),
     ]
 
 
@@ -689,7 +669,6 @@ class _SdpxCone(ctypes.Structure):
         ("kind", ctypes.c_uint32),
         ("reserved", ctypes.c_uint32),
         ("dim", ctypes.c_uint64),
-        ("alpha", _SdpxScalars),
     ]
 
 
@@ -813,8 +792,8 @@ def load_library(lib_path=None):
     c_u64 = ctypes.c_uint64
     c_char_p = ctypes.c_char_p
 
-    lib.sdpx_default_settings_v4.argtypes = [ctypes.POINTER(_SdpxSettings)]
-    lib.sdpx_default_settings_v4.restype = c_i32
+    lib.sdpx_default_settings_v5.argtypes = [ctypes.POINTER(_SdpxSettings)]
+    lib.sdpx_default_settings_v5.restype = c_i32
 
     lib.sdpx_wire_info.argtypes = [c_u32, ctypes.POINTER(c_u64), ctypes.POINTER(c_u32)]
     lib.sdpx_wire_info.restype = c_i32
@@ -881,8 +860,6 @@ def load_library(lib_path=None):
     ]
     lib.sdpx_result_f64.restype = c_i32
 
-    lib.sdpx_result_decimal.argtypes = [c_void_p, ctypes.c_char_p, c_u64, ctypes.POINTER(c_u64)]
-    lib.sdpx_result_decimal.restype = c_i32
 
     lib.sdpx_result_wire.argtypes = [
         c_void_p,
@@ -917,9 +894,8 @@ def _make_scalars(values, precision_bits, keepalive):
     Accepts:
     - `(bytes_or_bytearray, count)` or `bytes`/`bytearray` (canonical wire bytes, kind=2)
     - NumPy float64 array (zero-copy C pointer, kind=0)
-    - sequence of `str` (decimal strings, kind=1)
     - sequence of `float`/`int` (kind=0)
-    - sequence of `Decimal`/`Fraction`/`mpmath.mpf` (binary wire bytes, kind=2)
+    - sequence of `str`/`Decimal`/`Fraction`/`mpmath.mpf` (binary wire bytes, kind=2)
     """
     sc = _SdpxScalars()
     if isinstance(values, (bytes, bytearray)):
@@ -933,7 +909,7 @@ def _make_scalars(values, precision_bits, keepalive):
         sc.reserved = wsize
         sc.count = count
         sc.f64 = None
-        sc.decimal = ctypes.cast(buf, ctypes.POINTER(ctypes.c_char_p))
+        sc.wire = ctypes.cast(buf, ctypes.c_void_p)
         return sc
 
     if _np is not None and isinstance(values, _np.ndarray):
@@ -947,7 +923,7 @@ def _make_scalars(values, precision_bits, keepalive):
             sc.reserved = 0
             sc.count = arr.size
             sc.f64 = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if arr.size else None
-            sc.decimal = None
+            sc.wire = None
             return sc
         if kind in ("i", "u") and precision_bits > 53:
             # 64-bit integer arrays can exceed 53 bits of precision; encode losslessly.
@@ -961,22 +937,11 @@ def _make_scalars(values, precision_bits, keepalive):
         sc.reserved = 0
         sc.count = 0
         sc.f64 = None
-        sc.decimal = None
+        sc.wire = None
         return sc
 
     # Classify the entire sequence so a leading int/float never downgrades
     # later Decimal/Fraction/str/mpf/wide-int entries to binary64.
-    if all(isinstance(x, str) for x in seq):
-        enc = [s.encode("utf-8") for s in seq]
-        arr = (ctypes.c_char_p * count)(*enc)
-        keepalive.extend((enc, arr))
-        sc.kind = 1
-        sc.reserved = 0
-        sc.count = count
-        sc.f64 = None
-        sc.decimal = arr
-        return sc
-
     if precision_bits > 53:
         needs_wire = False
         for x in seq:
@@ -1006,7 +971,7 @@ def _make_scalars(values, precision_bits, keepalive):
         sc.reserved = 0
         sc.count = arr.size
         sc.f64 = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        sc.decimal = None
+        sc.wire = None
         return sc
 
     arr = (ctypes.c_double * count)(*[float(x) for x in seq])
@@ -1015,7 +980,7 @@ def _make_scalars(values, precision_bits, keepalive):
     sc.reserved = 0
     sc.count = count
     sc.f64 = arr
-    sc.decimal = None
+    sc.wire = None
     return sc
 
 
@@ -1062,7 +1027,7 @@ def _build_settings(
     keepalive=None,
 ):
     s = _SdpxSettings()
-    _check(lib, lib.sdpx_default_settings_v4(ctypes.byref(s)))
+    _check(lib, lib.sdpx_default_settings_v5(ctypes.byref(s)))
     s.precision_bits = int(precision_bits)
     s.max_iter = int(max_iter)
     s.verbose = 1 if verbose else 0
@@ -1155,7 +1120,6 @@ class Solver(object):
             c_cones[idx].kind = c.kind
             c_cones[idx].reserved = c.aux if c.kind == 8 else 0
             c_cones[idx].dim = c.dim
-            c_cones[idx].alpha = _make_scalars(c.alpha, precision_bits, keepalive)
 
         if sampled:
             blk_list = list(sampled)

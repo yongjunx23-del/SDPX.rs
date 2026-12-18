@@ -34,7 +34,7 @@ half the effective host, cgroup or PBS memory allocation.
 |---|---|
 | `solver/core` | Concrete `Solver<T>` HSD predictor/corrector loop, `IPSolver<T>`, homogenization (`homogenize`), callbacks and checkpoints. |
 | `solver/default` | The unified single-node/MPI solver components (`DefaultSolver<T> = Solver<T>`): `PreparedProblem` setup, Ruiz equilibration, presolve, settings, convergence tests, JSON I/O, `q`/`b` vector updates. |
-| `solver/cones` | Zero, nonnegative, SOC, exponential, power, generalized power, PSD-triangle and operator-relative-entropy cones (`ore_linalg` dense kernels); the composite cone, worker pool (`parallel`) and MPI block sharding (`mpi_shard`). |
+| `solver/cones` | Zero, nonnegative, SOC, PSD-triangle and operator-relative-entropy cones (`ore_linalg` dense kernels); the composite cone, worker pool (`parallel`) and MPI block sharding (`mpi_shard`). |
 | `solver/kkt` | Augmented (`direct/{solver,refinement,kkt_assembly,datamaps}`) and condensed (`condensed`) formulations, LDL backends (`ldl`), and shared iterative-refinement primitives (`refinement`). |
 | `solver/sampled` | Factored PSD operators (bases × sample weights) for bootstrap SDPs (`mod`, `operator`, `schur`, `split`, `jump`, `json`). |
 | `mpi.rs` | Runtime-loaded MPI layer powering unified cross-node hybrid MPI+Rayon execution across `default`, `cones`, `condensed`, `sampled`, `arrow`, and exact residuals. |
@@ -66,14 +66,6 @@ Solutions and residuals are reported in original coordinates. Checkpoints
 store the internal iterate with its equilibration; hot starts map through
 original coordinates. Loading rejects nonfinite values and nonpositive
 homogenization or scaling factors before installing the iterate.
-
-The standalone `tools/preprocess_sdp.py` reduces explicit Float64
-equality/PSD models before engine setup. Verified common kernels select
-principal PSD submatrices without changing their coefficients. Objective-free
-empty columns disappear; equality-only columns are eliminated within sparse
-connected components. Recovery metadata lifts the primal variables, cone
-slacks and dual variables for the original-coordinate audit. The tool
-rejects sampled and MPFR inputs.
 
 Sampled setup preserves PSD singletons and their primitive columns. Presolve
 can remove other columns and rows, remapping the factor offsets and linear

@@ -384,12 +384,10 @@ pub(super) fn auto_plan<T: FloatT>(
             _ => {
                 only_psd = false;
                 retained = retained.saturating_add(cone.numel());
-                // Match the existing SOC/GenPower sparse expansion sizes.
+                // A sparse SOC introduces two auxiliary diagonals.
                 if cone.is_sparse_expandable() {
                     retained_aux = retained_aux.saturating_add(match cone {
                         SupportedCone::SecondOrderCone(_) => 2,
-                        #[cfg(feature = "extra-cones")]
-                        SupportedCone::GenPowerCone(_) => 3,
                         _ => 0,
                     });
                 }

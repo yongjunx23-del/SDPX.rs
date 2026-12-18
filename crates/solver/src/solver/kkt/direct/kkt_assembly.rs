@@ -49,7 +49,7 @@ pub(crate) fn assemble_kkt_matrix<T: FloatT>(
         KktPrimal::SparseSchur { rowval, .. } => (rowval.len(), n, PrimalMap::Prefix(rowval.len())),
     };
     let mut map = LDLDataMap::new(indices, A, cones);
-    let p = map.sparse_maps.pdim();
+    let p = 2 * map.sparse_maps.len();
 
     // total entries in the Hs blocks
     let nnz_Hsblocks = map.Hsblocks.len();
@@ -59,7 +59,7 @@ pub(crate) fn assemble_kkt_matrix<T: FloatT>(
     diag +                 // remove double count on the diagonal if P has entries
     A.nnz() +                   // Number of nonzeros in A
     nnz_Hsblocks +              // Number of elements in diagonal below A'
-    map.sparse_maps.nnz_vec() +  // Number of elements in sparse cone off diagonals
+    map.sparse_maps.iter().map(|m| m.u.len() + m.v.len()).sum::<usize>() +  // Number of elements in sparse cone off diagonals
     p; //Number of elements in diagonal of sparse cones
 
     let dim = m + n + p;
@@ -79,7 +79,7 @@ pub(crate) fn assemble_kkt_matrix<T: FloatT>(
         .unwrap_or_else(|| vec![T::zero(); nnzKKT]);
     let mut K = CscMatrix::new(dim, dim, colptr, rowval, nzval);
 
-    _kkt_assemble_colcounts(&mut K, &primal, A, cones, &map, shape);
+    _kkt_assemble_colcounts(&mut K, &primal, A, cones, shape);
     _kkt_assemble_fill(&mut K, &primal, A, cones, &mut map, shape);
 
     (K, map)
@@ -89,7 +89,6 @@ fn _kkt_assemble_colcounts<T: FloatT>(
     primal: &KktPrimal<'_, T>,
     A: &CscMatrix<T>,
     cones: &CompositeCone<T>,
-    map: &LDLDataMap,
     shape: MatrixTriangle,
 ) {
     let (m, n) = A.size();
@@ -126,7 +125,6 @@ fn _kkt_assemble_colcounts<T: FloatT>(
 
     // track the next sparse column to fill (assuming triu fill)
     let mut pcol = m + n; //next sparse column to fill
-    let mut sparse_map_iter = map.sparse_maps.iter();
 
     for (i, cone) in cones.iter().enumerate() {
         let row = cones.rng_cones[i].start + n;
@@ -143,11 +141,9 @@ fn _kkt_assemble_colcounts<T: FloatT>(
         }
 
         //add sparse expansions columns for sparse cones
-        if cone.is_sparse_expandable() {
-            let sc = cone.to_sparse_expansion().unwrap();
-            let thismap = sparse_map_iter.next().unwrap();
-            sc.csc_colcount_sparsecone(thismap, K, row, pcol, shape);
-            pcol += thismap.pdim();
+        if let Some(sc) = cone.sparse_soc() {
+            sc.csc_colcount_sparsecone(K, row, pcol, shape);
+            pcol += 2;
         }
     }
 }
@@ -217,11 +213,10 @@ fn _kkt_assemble_fill<T: FloatT>(
         }
 
         //add sparse expansions columns for sparse cones
-        if cone.is_sparse_expandable() {
-            let sc = cone.to_sparse_expansion().unwrap();
+        if let Some(sc) = cone.sparse_soc() {
             let thismap = sparse_map_iter.next().unwrap();
             sc.csc_fill_sparsecone(thismap, K, row, pcol, shape);
-            pcol += thismap.pdim();
+            pcol += 2;
         }
     }
 
@@ -323,30 +318,6 @@ fn test_kkt_assembly_upper_lower() {
         [1., 2., 3., 0., 0., 0., 0., 0., -1.],  //
     ]);
 
-    let Ku_true_expcones = CscMatrix::from(&[
-        [1., 2., 4., 7., 0., 1., 7., 0., 1.],    //
-        [0., 3., 5., 0., 9., 2., 0., 9., 2.],    //
-        [0., 0., 6., 8., 10., 3., 8., 10., 3.],  //
-        [0., 0., 0., -1., -1., -1., 0., 0., 0.], //
-        [0., 0., 0., 0., -1., -1., 0., 0., 0.],  //
-        [0., 0., 0., 0., 0., -1., 0., 0., 0.],   //
-        [0., 0., 0., 0., 0., 0., -1., -1., -1.], //
-        [0., 0., 0., 0., 0., 0., 0., -1., -1.],  //
-        [0., 0., 0., 0., 0., 0., 0., 0., -1.],   //
-    ]);
-
-    let Kl_true_expcones = CscMatrix::from(&[
-        [1., 0., 0., 0., 0., 0., 0., 0., 0.],    //
-        [2., 3., 0., 0., 0., 0., 0., 0., 0.],    //
-        [4., 5., 6., 0., 0., 0., 0., 0., 0.],    //
-        [7., 0., 8., -1., 0., 0., 0., 0., 0.],   //
-        [0., 9., 10., -1., -1., 0., 0., 0., 0.], //
-        [1., 2., 3., -1., -1., -1., 0., 0., 0.], //
-        [7., 0., 8., 0., 0., 0., -1., 0., 0.],   //
-        [0., 9., 10., 0., 0., 0., -1., -1., 0.], //
-        [1., 2., 3., 0., 0., 0., -1., -1., -1.], //
-    ]);
-
     let Ku_true_socone = CscMatrix::from(&[
         [1., 2., 4., 7., 0., 1., 7., 0., 1., 0., 0.],   //
         [0., 3., 5., 0., 9., 2., 0., 9., 2., 0., 0.],   //
@@ -406,37 +377,6 @@ fn test_kkt_assembly_upper_lower() {
 
     // dense blocks lower right block tests
     // --------------------------------
-    #[cfg(feature = "extra-cones")]
-    {
-        let K = SupportedConeT::ExponentialConeT();
-        let cones = CompositeCone::new(&[K.clone(), K.clone()]);
-
-        let (mut Ku, mapu) = assemble_kkt_matrix(
-            KktPrimal::Matrix(&P),
-            &A,
-            &cones,
-            MatrixTriangle::Triu,
-            None,
-        );
-        for i in mapu.Hsblocks {
-            Ku.nzval[i] = -1.;
-        }
-        assert_eq!(Ku, Ku_true_expcones);
-
-        let (mut Kl, mapl) = assemble_kkt_matrix(
-            KktPrimal::Matrix(&P),
-            &A,
-            &cones,
-            MatrixTriangle::Tril,
-            None,
-        );
-        for i in mapl.Hsblocks {
-            Kl.nzval[i] = -1.;
-        }
-        assert_eq!(Kl, Kl_true_expcones);
-    }
-    #[cfg(not(feature = "extra-cones"))]
-    let _ = (&Ku_true_expcones, &Kl_true_expcones);
 
     // sparsified-SOC lower right block tests
     // --------------------------------
@@ -445,22 +385,14 @@ fn test_kkt_assembly_upper_lower() {
 
     fn fill_sparse_cone(K: &mut CscMatrix, map: &LDLDataMap) {
         //fill in the sparse expansion terms for the sparse cones
-        for sparsemap in map.sparse_maps.iter() {
-            match sparsemap {
-                SparseExpansionMap::SOCExpansionMap(socmap) => {
-                    for &i in socmap.v.iter() {
-                        K.nzval[i] = 2.;
-                    }
-                    for &i in socmap.u.iter() {
-                        K.nzval[i] = 3.;
-                    }
-                    for &i in socmap.D.iter() {
-                        K.nzval[i] = 4.;
-                    }
-                }
-                #[cfg(feature = "extra-cones")]
-                _ => {
-                    panic!("unexpected sparse map");
+        for socmap in &map.sparse_maps {
+            for (&value, ids) in
+                [2., 3., 4.]
+                    .iter()
+                    .zip([&socmap.v[..], &socmap.u[..], &socmap.D[..]])
+            {
+                for &i in ids {
+                    K.nzval[i] = value;
                 }
             }
         }

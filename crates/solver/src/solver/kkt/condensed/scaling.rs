@@ -285,41 +285,6 @@ pub(super) fn apply_block<T: FloatT>(
                 with_split_hint(block.ways[a], || c.mul_Hs(y, x, &mut []));
                 block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;
             }
-            #[cfg(feature = "extra-cones")]
-            Scaling::Dense3(h) => {
-                let mut p = 0;
-                for j in 0..3 {
-                    for i in 0..=j {
-                        y[i] = crate::algebra::fast_fma(h[p], x[j], y[i]);
-                        if i != j {
-                            y[j] = crate::algebra::fast_fma(h[p], x[i], y[j]);
-                        }
-                        p += 1;
-                    }
-                }
-            }
-            #[cfg(feature = "extra-cones")]
-            Scaling::GenPower {
-                p,
-                q,
-                r,
-                d1,
-                d2,
-                mu,
-            } => {
-                let dim1 = q.len();
-                let cp = p.dot(x);
-                let cq = q.dot(&x[..dim1]);
-                let cr = r.dot(&x[dim1..]);
-                for i in 0..dim1 {
-                    y[i] = d1[i] * x[i] - cq * q[i];
-                }
-                for i in dim1..x.len() {
-                    y[i] = *d2 * x[i] - cr * r[i - dim1];
-                }
-                y.axpby(cp, p, T::one());
-                y.scale(*mu);
-            }
         }
     }
 }

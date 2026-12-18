@@ -605,8 +605,6 @@ fn rows_at_floor<'a, T: FloatT>(
                 within(i, h, ax[i])
             })
         }
-        #[cfg(feature = "extra-cones")]
-        _ => false,
     }
 }
 
@@ -1267,34 +1265,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     w.copy_from_slice(&c.w);
                     *eta = c.η;
                 }
-                #[cfg(feature = "extra-cones")]
-                (Scaling::Dense3(h), SupportedCone::ExponentialCone(_))
-                | (Scaling::Dense3(h), SupportedCone::PowerCone(_)) => cone.get_Hs(h),
                 (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.copy_scaling_from(c),
                 (Scaling::OreElim(b), SupportedCone::OpRelEntropyCone(c)) => {
                     b.cone.copy_scaling_from(c)
                 }
                 (Scaling::OreLimit(o), SupportedCone::OpRelEntropyLimitCone(c)) => {
                     o.as_mut().clone_from(c)
-                }
-                #[cfg(feature = "extra-cones")]
-                (
-                    Scaling::GenPower {
-                        p,
-                        q,
-                        r,
-                        d1,
-                        d2,
-                        mu,
-                    },
-                    SupportedCone::GenPowerCone(c),
-                ) => {
-                    p.copy_from_slice(&c.data.p);
-                    q.copy_from_slice(&c.data.q);
-                    r.copy_from_slice(&c.data.r);
-                    d1.copy_from_slice(&c.data.d1);
-                    *d2 = c.data.d2;
-                    *mu = c.data.μ;
                 }
                 _ => panic!("condensed KKT cone structure changed"),
             }

@@ -1,12 +1,9 @@
+// Public HSD fields τ and κ use the notation of the solver.
+#![allow(mixed_script_confusables)]
+
 mod api_dimension_checks;
 mod basic_eq_constrained;
-#[cfg(feature = "extra-cones")]
-mod basic_expcone;
-#[cfg(feature = "extra-cones")]
-mod basic_genpowcone;
 mod basic_lp;
-#[cfg(feature = "extra-cones")]
-mod basic_powcone;
 mod basic_qp;
 mod basic_sdp;
 mod basic_socp;
@@ -18,8 +15,6 @@ mod data_updating;
 mod direction_checks;
 mod equilibration_bounds;
 mod json_io;
-#[cfg(feature = "extra-cones")]
-mod mixed_conic;
 mod mpfr_dense;
 mod mpfr_gemm_syrk;
 mod mpfr_parallel;

@@ -33,7 +33,7 @@ pub struct DefaultProblemData<T> {
     /// Retain the pre-boost problem only when a Q3 transformation was used.
     pub(crate) boost_input: Option<Box<UnscaledInput<T>>>,
     /// Vector of cones in the problem
-    pub cones: Vec<SupportedConeT<T>>,
+    pub cones: Vec<SupportedConeT>,
     /// Number of variables
     pub n: usize,
     /// Number of constraints
@@ -53,7 +53,7 @@ pub struct DefaultProblemData<T> {
     /// Input q, original cones, and original sampled operator for `find_dual_feasible`.
     pub(crate) jump: Option<(
         Vec<T>,
-        Vec<SupportedConeT<T>>,
+        Vec<SupportedConeT>,
         std::sync::Arc<SampledOperator<T>>,
     )>,
 }
@@ -144,16 +144,6 @@ where
                 SupportedConeT::ZeroConeT(_) => 0,
                 SupportedConeT::NonnegativeConeT(_) => 1,
                 SupportedConeT::SecondOrderConeT(_) => 2,
-                SupportedConeT::ExponentialConeT() => 3,
-                SupportedConeT::PowerConeT(a) => {
-                    shape.scalars(&[*a]);
-                    4
-                }
-                SupportedConeT::GenPowerConeT(a, dim2) => {
-                    shape.scalars(a);
-                    shape.word(*dim2 as u64);
-                    5
-                }
                 SupportedConeT::PSDTriangleConeT(_) => 6,
                 SupportedConeT::OpRelEntropyConeT(_) => 7,
                 SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
@@ -189,7 +179,7 @@ where
         q: &[T],
         A: &CscMatrix<T>,
         b: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         settings: &DefaultSettings<T>,
     ) -> Self {
         Self::new_cow(
@@ -209,7 +199,7 @@ where
         q_in: std::borrow::Cow<'_, [T]>,
         A_in: std::borrow::Cow<'_, CscMatrix<T>>,
         b_in: std::borrow::Cow<'_, [T]>,
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         settings: &DefaultSettings<T>,
         sampled: Option<&SampledOperator<T>>,
     ) -> Self {
@@ -590,7 +580,7 @@ where
         for _ in 0..settings.equilibrate_max_iter {
             kkt_col_norms_pooled(P, A, dwork, ework, pool.as_deref());
 
-            // Scalar-scaled cones (SOC, PSD, exponential, power, etc.) cannot
+            // Scalar-scaled cones (SOC, PSD, ORE) cannot
             // use elementwise row scaling: scaling rows independently and
             // averaging afterwards lets a tiny row blow up O(1) rows in the
             // same cone to O(scale_max). Using the cone block's infinity norm
@@ -1128,7 +1118,7 @@ fn try_presolver<T>(
     q: &[T],
     A: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
     settings: &DefaultSettings<T>,
     sampled: Option<&SampledOperator<T>>,
 ) -> Option<Presolver<T>>

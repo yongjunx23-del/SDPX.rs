@@ -20,9 +20,7 @@ fn close<T: FloatT>(actual: &[T], expected: &[T]) {
     );
 }
 
-fn kinds<T: FloatT>(overlap_fallback: bool) -> Vec<SupportedConeT<T>> {
-    #[cfg(feature = "extra-cones")]
-    let half = T::one() / num::<T>(2);
+fn kinds(overlap_fallback: bool) -> Vec<SupportedConeT> {
     let mut kinds = vec![
         SupportedConeT::ZeroConeT(0),
         SupportedConeT::PSDTriangleConeT(32),
@@ -32,12 +30,6 @@ fn kinds<T: FloatT>(overlap_fallback: bool) -> Vec<SupportedConeT<T>> {
         SupportedConeT::PSDTriangleConeT(16),
         SupportedConeT::NonnegativeConeT(0),
         SupportedConeT::ZeroConeT(1),
-        #[cfg(feature = "extra-cones")]
-        SupportedConeT::ExponentialConeT(),
-        #[cfg(feature = "extra-cones")]
-        SupportedConeT::PowerConeT(half),
-        #[cfg(feature = "extra-cones")]
-        SupportedConeT::GenPowerConeT(vec![half, half], 2),
         SupportedConeT::PSDTriangleConeT(0),
     ];
     if overlap_fallback {
@@ -193,7 +185,7 @@ fn assembly_buffer_budget_bounds_extra_storage() {
 }
 
 fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
-    let kinds = kinds::<T>(overlap_fallback);
+    let kinds = kinds(overlap_fallback);
     let mut serial_cones = CompositeCone::new(&kinds);
     let mut pooled_cones = CompositeCone::new(&kinds);
     pooled_cones.configure_threads(4).unwrap();
@@ -493,7 +485,7 @@ fn orthant_fma<T: FloatT>() {
 // exactly and to actually take that branch.
 
 fn wide_pool_splits_congruence_tiles<T: FloatT>() {
-    let kinds = kinds::<T>(false);
+    let kinds = kinds(false);
     let mut cones = CompositeCone::new(&kinds);
     let (p, a, s, z) = data(&cones);
     let m = a.m;
@@ -1214,7 +1206,7 @@ fn cached_orthant_division_512() {
 // bad column instead of masking it, and must keep the accounting honest.
 fn solve_many_accounting<T: FloatT>() {
     use crate::solver::kkt::SolveCounters;
-    let kinds = kinds::<T>(false);
+    let kinds = kinds(false);
     let mut cones = CompositeCone::new(&kinds);
     let (p, a, s, z) = data(&cones);
     let mut settings = CoreSettings::<T>::default();

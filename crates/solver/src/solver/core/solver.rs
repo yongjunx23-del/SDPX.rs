@@ -943,7 +943,7 @@ impl<T: FloatT> Solver<T> {
             state.α = if full_corrector {
                 self.variables.prepare_affine_step_length(&mut self.step_lhs, &mut self.cones, &self.settings)
             } else {
-                self.get_step_length(StepDirection::Affine, state.scaling)
+                self.get_step_length(StepDirection::Affine)
             };
             }}
             state.σ = self.centering_parameter(state.α);
@@ -1124,7 +1124,7 @@ impl<T: FloatT> Solver<T> {
     ) -> Flow {
         let flow;
         timeit! {"final step len"; {
-        state.α = self.get_step_length(StepDirection::Combined, state.scaling);
+        state.α = self.get_step_length(StepDirection::Combined);
         if let Some((corrected, budget)) = corrector {
             self.centrality_correctors(state, corrected, *budget);
         }
@@ -1192,7 +1192,7 @@ impl<T: FloatT> Solver<T> {
             &self.settings,
         );
         let α = if crate::mpi::all_succeeded(ok) {
-            self.get_step_length(StepDirection::Combined, state.scaling)
+            self.get_step_length(StepDirection::Combined)
         } else {
             T::zero()
         };
@@ -1598,9 +1598,9 @@ impl<T: FloatT> Solver<T> {
         σ.max(self.settings.centering_floor)
     }
 
-    fn get_step_length(&mut self, step_direction: StepDirection, scaling: ScalingStrategy) -> T {
+    fn get_step_length(&mut self, step_direction: StepDirection) -> T {
         //step length to stay within the cones
-        let mut α = if step_direction == StepDirection::Combined {
+        if step_direction == StepDirection::Combined {
             self.variables
                 .calc_kkt_step_length(&self.step_lhs, &mut self.cones, &self.settings)
         } else {
@@ -1610,32 +1610,7 @@ impl<T: FloatT> Solver<T> {
                 &self.settings,
                 step_direction,
             )
-        };
-
-        // additional barrier function limits for asymmetric cones
-        if self.cones.barrier_backtrack()
-            && step_direction == StepDirection::Combined
-            && scaling == ScalingStrategy::Dual
-        {
-            let αinit = α;
-            α = self.backtrack_step_to_barrier(αinit);
         }
-        α
-    }
-
-    fn backtrack_step_to_barrier(&mut self, αinit: T) -> T {
-        let step = self.settings.linesearch_backtrack_step;
-        let mut α = αinit;
-
-        for _ in 0..50 {
-            let barrier = self.variables.barrier(&self.step_lhs, α, &mut self.cones);
-            if barrier < T::one() {
-                return α;
-            } else {
-                α = step * α;
-            }
-        }
-        α
     }
 
     fn strategy_checkpoint_insufficient_progress(

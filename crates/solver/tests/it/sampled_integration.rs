@@ -118,7 +118,7 @@ fn audit<T: FloatT>(
     q: &[T],
     a: &CscMatrix<T>,
     b: &[T],
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
     solution: &DefaultSolution<T>,
 ) {
     assert_eq!(solution.status, SolverStatus::Solved);
@@ -194,7 +194,7 @@ fn parity_fixture<T: FloatT>(
     Vec<T>,
     CscMatrix<T>,
     Vec<T>,
-    Vec<SupportedConeT<T>>,
+    Vec<SupportedConeT>,
     Vec<SampledBlock<T>>,
 ) {
     let (m, n) = (22, 8);

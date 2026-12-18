@@ -28,14 +28,13 @@ One unified solver spans the five main cone families of the numerical bootstrap:
 | **PMP** | Continuous $M_j(\Delta) \succeq 0 \xrightarrow{\text{SOS}}$ sampled $\mathbb{S}_+^{r_b}$ | Conformal & modular bootstraps (`sdpx-pmp2sdp` + factored solve) | 256–1024-bit (+ MPI) |
 | **ORE / ORL** | $\mathcal{K}_{\mathrm{ORE}}(r)$, $\mathcal{K}_{\mathrm{ORL}}(r, m)$ (nonsymmetric) | Finite-temperature KMS thermal bootstrap ($T \succeq D_{\mathrm{op}}(A\|\tilde{B})$) | `f64`, 128–256-bit |
 
-Opt-in `--features extra-cones` additionally exposes exponential, 3D power, and generalized power cones.
 
 ## Key Capabilities
 
 - **Linear-scaling multiprecision BLAS (`RNS-BLAS`):** Maps arbitrary-precision MPFR matrix products, symmetric rank-$k$ updates, bilinear congruences, and blocked Householder QR (`sdpx_qr_factor_wire`) onto hardware `Float64` `dgemm`/`dsyrk` via CRT modular arithmetic with single-rounding reconstruction.
 - **Residual-checked mixed-precision KKT refinement:** Factors dense Schur complements in hardware `Float64`, refines solutions against exact $p$-bit residuals (with GMRES escalation), and automatically promotes to full $p$-bit MPFR Cholesky/$LDL^\top$ when late-iteration conditioning tightens.
 - **Bootstrap-aware Schur reductions & auto-routing:** Automatic $SO^+(1,1)$ light-cone boost and 2-row compression for unitarity $\mathcal{Q}_3$ cones; factor-authoritative sampled PMP congruences (`sdpx-pmp2sdp`); exact $\nabla^2 f_{\mathrm{ORE}}$ / matrix-free $O(r^3)$ Hessian–vector products for thermal entropy cones; and automatic selection among dense Schur, bordered/arrow block factorization, and sparse augmented $LDL^\top$.
-- **In-memory warm starts, binary I/O, and lossless FFI:** Compact `.sdpxb` binary format, `--checkpoint` / `--restart` resumption (including append-cone warm starts), centered in-memory warm-starting (`sdpx_warm_start_from`, preserved directly in boosted coordinates), in-memory C-ABI v4 (`include/sdpx.h`), and Python bindings (`python/sdpx.py`).
+- **In-memory warm starts, binary I/O, and lossless FFI:** Compact `.sdpxb` binary format, `--checkpoint` / `--restart` resumption (including append-cone warm starts), centered in-memory warm-starting (`sdpx_warm_start_from`, preserved directly in boosted coordinates), in-memory C-ABI v5 (`include/sdpx.h`), and Python bindings (`python/sdpx.py`).
 - **Residual auditing:** Unscaled original-coordinate KKT and Farkas-ray infeasibility audits, plus Weyl-bounded Cholesky checks for `find_dual_feasible` PMP exclusion scans.
 
 ## Build
@@ -47,11 +46,24 @@ Requires **Rust 1.85+**, a C toolchain for GMP/MPFR, and BLAS/LAPACK (`Accelerat
 cargo build --release -p sdpx-solver --bin sdpx
 cargo build --release -p sdpx-pmp
 
-# Optional C-ABI v4 shared library (`libsdpx.so` / `libsdpx.dylib`) for C++ and Python FFI
+# Optional C-ABI v5 shared library (`libsdpx.so` / `libsdpx.dylib`) for C++ and Python FFI
 cargo build --release -p sdpx-ffi
 ```
 
 Add `--features all-precisions` to expose every MPFR width from `128` to `2048` bits in steps of `64`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for BLAS provider features (`sdp-accelerate`, `sdp-openblas`, or `SDPX_BLAS_LINK=none`).
+
+### CPU API compatibility
+
+Cone descriptors are independent of scalar precision. Use `SupportedConeT`
+in Rust. The supported families are equality, nonnegative, second order,
+PSD (explicit or sampled), and operator relative entropy including its
+recession face. Retired exponential and power tags are rejected.
+
+Rebuild native clients against `include/sdpx.h` (ABI 5). Use scalar kind 0
+for binary64 or kind 2 with `wire` for exact little-endian data. Read
+high-precision results with `sdpx_result_wire`. Python still accepts decimal
+strings and encodes them before calling the solver. The problem file and
+checkpoint encodings of retained cones are unchanged.
 
 ## Quickstart
 

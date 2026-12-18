@@ -228,7 +228,7 @@ define_default_settings! {
     ///minimum step size allowed for asymmetric cones with PrimalDual scaling
     pub min_switch_step_length: T = (1e-1).as_T(),
 
-    ///backtracking floor of the exponential and power cone step searches;
+    ///backtracking floor for operator relative entropy cones;
     ///only a zero step ends the solve
     pub min_terminate_step_length: T = step_floor_default(1e-4),
 

@@ -23,7 +23,7 @@ pub trait PrecompiledSolver: FloatT {
         q: &[Self],
         a: &CscMatrix<Self>,
         b: &[Self],
-        cones: &[SupportedConeT<Self>],
+        cones: &[SupportedConeT],
         settings: DefaultSettings<Self>,
     ) -> Result<DefaultSolver<Self>, SolverError>;
 
@@ -32,7 +32,7 @@ pub trait PrecompiledSolver: FloatT {
         q: &[Self],
         a: &CscMatrix<Self>,
         b: &[Self],
-        cones: &[SupportedConeT<Self>],
+        cones: &[SupportedConeT],
         blocks: Vec<SampledBlock<Self>>,
         settings: DefaultSettings<Self>,
     ) -> Result<DefaultSolver<Self>, SolverError>;
@@ -70,7 +70,7 @@ macro_rules! impl_precompiled_solver {
                     q: &[Self],
                     a: &CscMatrix<Self>,
                     b: &[Self],
-                    cones: &[SupportedConeT<Self>],
+                    cones: &[SupportedConeT],
                     settings: DefaultSettings<Self>,
                 ) -> Result<DefaultSolver<Self>, SolverError> {
                     DefaultSolver::new(p, q, a, b, cones, settings)
@@ -82,7 +82,7 @@ macro_rules! impl_precompiled_solver {
                     q: &[Self],
                     a: &CscMatrix<Self>,
                     b: &[Self],
-                    cones: &[SupportedConeT<Self>],
+                    cones: &[SupportedConeT],
                     blocks: Vec<SampledBlock<Self>>,
                     settings: DefaultSettings<Self>,
                 ) -> Result<DefaultSolver<Self>, SolverError> {

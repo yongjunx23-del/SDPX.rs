@@ -86,9 +86,6 @@ where
         _print_conedims_by_type(out, cones, SupportedConeTag::ZeroCone)?;
         _print_conedims_by_type(out, cones, SupportedConeTag::NonnegativeCone)?;
         _print_conedims_by_type(out, cones, SupportedConeTag::SecondOrderCone)?;
-        _print_conedims_by_type(out, cones, SupportedConeTag::ExponentialCone)?;
-        _print_conedims_by_type(out, cones, SupportedConeTag::PowerCone)?;
-        _print_conedims_by_type(out, cones, SupportedConeTag::GenPowerCone)?;
         _print_conedims_by_type(out, cones, SupportedConeTag::PSDTriangleCone)?;
         _print_conedims_by_type(out, cones, SupportedConeTag::OpRelEntropyCone)?;
         _print_conedims_by_type(out, cones, SupportedConeTag::OpRelEntropyLimitCone)?;

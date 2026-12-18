@@ -35,7 +35,7 @@ impl<T: FloatT> SampledOperator<T> {
         &self,
         q: &[T],
         z: &[T],
-        cones: &[SupportedConeT<T>],
+        cones: &[SupportedConeT],
         tol_feas: T,
     ) -> Option<Vec<T>> {
         let lin = &self.linear;

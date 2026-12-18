@@ -254,19 +254,6 @@ where
 
         step_bounds(dz, ds, z, s, row_chunk::<T>(z.len()), αmax)
     }
-
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        assert_eq!(z.len(), s.len());
-        assert_eq!(dz.len(), z.len());
-        assert_eq!(ds.len(), s.len());
-        let mut barrier = T::zero();
-        for (&s, &ds, &z, &dz) in izip!(s, ds, z, dz) {
-            let si = s + α * ds;
-            let zi = z + α * dz;
-            barrier -= (si * zi).logsafe();
-        }
-        barrier
-    }
 }
 
 // ---------------------------------------------

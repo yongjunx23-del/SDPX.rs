@@ -134,8 +134,6 @@ enum Scaling<T> {
         rinv: [T; 4],
         rows: Vec<Vec<(usize, usize)>>,
     },
-    #[cfg(feature = "extra-cones")]
-    Dense3([T; 6]),
     /// A retained operator relative entropy cone: a copy of its factored
     /// scaling for products with Hs (the reduced solver reads the cone).
     Ore(Box<OpRelEntropyCone<T>>),
@@ -143,15 +141,6 @@ enum Scaling<T> {
     /// contributes `μ Zᵀ Z` to the primal Schur complement without forming `S₀⁻¹`.
     OreElim(Box<OreElimBlock<T>>),
     OreLimit(Box<OpRelEntropyLimitCone<T>>),
-    #[cfg(feature = "extra-cones")]
-    GenPower {
-        p: Vec<T>,
-        q: Vec<T>,
-        r: Vec<T>,
-        d1: Vec<T>,
-        d2: T,
-        mu: T,
-    },
 }
 struct Block<T> {
     rows: Range<usize>,
@@ -290,7 +279,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     pub(crate) fn new(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
-        types: &[SupportedConeT<T>],
+        types: &[SupportedConeT],
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
     ) -> Self {
@@ -306,7 +295,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     pub(crate) fn new_with_values(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
-        types: &[SupportedConeT<T>],
+        types: &[SupportedConeT],
         cones: &CompositeCone<T>,
         settings: &CoreSettings<T>,
         keep_values: bool,
@@ -538,10 +527,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     w: c.w.clone(),
                     eta: c.η,
                 },
-                #[cfg(feature = "extra-cones")]
-                SupportedCone::ExponentialCone(_) | SupportedCone::PowerCone(_) => {
-                    Scaling::Dense3([T::zero(); 6])
-                }
                 SupportedCone::OpRelEntropyCone(c) if keep_values && eliminated_ore::<T>(c.n) => {
                     let (((columns, ptr), nz), a_pos) =
                         ore_taken.next().expect("one column set per eliminated ORE");
@@ -555,15 +540,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
                 SupportedCone::OpRelEntropyCone(c) => Scaling::Ore(Box::new(c.clone())),
                 SupportedCone::OpRelEntropyLimitCone(c) => Scaling::OreLimit(Box::new(c.clone())),
-                #[cfg(feature = "extra-cones")]
-                SupportedCone::GenPowerCone(c) => Scaling::GenPower {
-                    p: c.data.p.clone(),
-                    q: c.data.q.clone(),
-                    r: c.data.r.clone(),
-                    d1: c.data.d1.clone(),
-                    d2: c.data.d2,
-                    mu: c.data.μ,
-                },
             };
             blocks.push(Block {
                 rows: cones.rng_cones[ci].clone(),

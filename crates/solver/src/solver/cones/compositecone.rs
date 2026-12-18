@@ -50,7 +50,7 @@ impl<T> CompositeCone<T>
 where
     T: FloatT,
 {
-    pub fn new(types: &[SupportedConeT<T>]) -> Self {
+    pub fn new(types: &[SupportedConeT]) -> Self {
         // make an internal copy to protect from user modification
         let types = types.to_vec();
         let ncones = types.len();
@@ -243,12 +243,7 @@ where
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1)?;
         let count = self.cones.iter().filter(|c| !c.is_symmetric()).count();
         let few = count < MIN_CONES;
-        if few
-            && (!T::IS_MPFR
-                || count < 2
-                || self.cones.iter().any(|c| !c.is_symmetric() && !c.is_ore())
-                || self.has_free_ore())
-        {
+        if few && (!T::IS_MPFR || count < 2 || self.has_free_ore()) {
             return None;
         }
         let (dz, ds, z, s, settings) = args;
@@ -966,13 +961,6 @@ where
         })
     }
 
-    /// Whether the combined step backtracks to the composite barrier: some
-    /// member has an exact conjugate barrier (exponential, power). Operator
-    /// relative entropy cones keep their own neighbourhood in `step_length`.
-    pub(crate) fn barrier_backtrack(&self) -> bool {
-        self.iter().any(|c| !c.is_symmetric() && !c.is_ore())
-    }
-
     pub fn len(&self) -> usize {
         self.cones.len()
     }
@@ -1365,51 +1353,6 @@ where
                 cap,
             )
         })
-    }
-
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        if let Some(world) = self.mpi_world() {
-            return self.compute_barrier_sharded(world, z, s, dz, ds, α);
-        }
-        // Each nonsymmetric barrier costs several logarithms: evaluate the
-        // cones in the pool, then add in cone order (the same sum).
-        if let Some(threading) = self
-            .threading
-            .as_ref()
-            .filter(|t| t.cone_workers > 1 && self.cones.len() > 1)
-        {
-            let rng_cones = &self.rng_cones;
-            let values: Vec<T> = threading.pool.install(|| {
-                self.cones
-                    .par_iter_mut()
-                    .zip(rng_cones.par_iter())
-                    .with_min_len(8.max(threading.cone_chunk))
-                    .map(|(cone, rng)| {
-                        cone.compute_barrier(
-                            &z[rng.clone()],
-                            &s[rng.clone()],
-                            &dz[rng.clone()],
-                            &ds[rng.clone()],
-                            α,
-                        )
-                    })
-                    .collect()
-            });
-            let mut barrier = T::zero();
-            for value in values {
-                barrier += value;
-            }
-            return barrier;
-        }
-        let mut barrier = T::zero();
-        for (cone, rng) in zip(&mut self.cones, &self.rng_cones) {
-            let zi = &z[rng.clone()];
-            let si = &s[rng.clone()];
-            let dzi = &dz[rng.clone()];
-            let dsi = &ds[rng.clone()];
-            barrier += cone.compute_barrier(zi, si, dzi, dsi, α);
-        }
-        barrier
     }
 }
 

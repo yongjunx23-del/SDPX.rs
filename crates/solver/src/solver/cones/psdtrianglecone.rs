@@ -791,13 +791,6 @@ where
             (αz, αs)
         }
     }
-
-    fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        let mut barrier = T::zero();
-        barrier -= self.logdet_barrier(z, dz, α);
-        barrier -= self.logdet_barrier(s, ds, α);
-        barrier
-    }
 }
 
 impl<T> PSDTriangleCone<T>
@@ -953,21 +946,6 @@ where
             self.circ_op(shift, ds, dz);
         }
         self.scaled_unit_shift(shift, -σμ, PrimalOrDualCone::PrimalCone);
-    }
-
-    fn logdet_barrier(&mut self, x: &[T], dx: &[T], α: T) -> T
-    where
-        T: FloatT,
-    {
-        with_work(self.n, |w: &mut PsdWork<T>| {
-            w.vector.waxpby(T::one(), x, α, dx);
-            svec_to_mat(&mut w.mat1, &w.vector);
-
-            match w.chol1.factor(&mut w.mat1) {
-                Ok(_) => w.chol1.logdet(),
-                Err(_) => T::infinity(),
-            }
-        })
     }
 }
 

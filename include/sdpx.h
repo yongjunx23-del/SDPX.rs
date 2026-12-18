@@ -5,7 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* ABI 4. ABI 1/2/3 settings are rejected; settings/info sizes are 88/112 bytes
+/* ABI 5. ABI 1/2/3/4 settings are rejected; settings/info sizes are 88/112 bytes
  * on 64-bit platforms. All pointers must reference valid aligned storage for their stated
  * lengths for the duration of the call. Output storage must not overlap input
  * storage or other outputs. Inputs are copied. Indices are zero
@@ -16,27 +16,26 @@ extern "C" {
  * 5 panic, 6 insufficient output capacity, 7 no solved result.
  * Solver status is independent of ABI return codes (see sdpx_info.status).
  */
-#define SDPX_ABI_VERSION 4u
+#define SDPX_ABI_VERSION 5u
 #define SDPX_PREPROCESS_RUIZ 1u
 #define SDPX_PREPROCESS_PRESOLVE 2u
 #define SDPX_PREPROCESS_CHORDAL 4u
 #define SDPX_PREPROCESS_ALL 7u
 
 typedef struct sdpx_handle sdpx_handle;
-typedef struct { uint32_t kind; uint32_t reserved; uint64_t count; const double *f64; const char *const *decimal; } sdpx_scalars; /* kind 0=f64, 1=decimal, 2=canonical LE wire bytes in decimal (reserved=0 or wire_size) */
+typedef struct { uint32_t kind; uint32_t reserved; uint64_t count; const double *f64; const void *wire; } sdpx_scalars; /* kind 0=f64, 2=canonical LE wire bytes (reserved=0 or wire_size) */
 typedef struct { uint64_t rows, cols, nnz; const uint64_t *colptr, *rowval; sdpx_scalars values; } sdpx_csc;
-/* kind 0 zero,1 nonnegative,2 SOC,3 PSD triangle,4 exponential,5 power,
- * 6 generalized power, 7 operator relative entropy, 8 its limit cone. dim is
- * row count except PSD, operator relative entropy and limit matrix order n
- * and GENPOW right-hand Euclidean dimension. POW has one alpha, GENPOW has
- * alpha vector. reserved is zero except for kind 8: the rank m < n.
+/* kind 0 zero, 1 nonnegative, 2 SOC, 3 PSD triangle, 7 operator
+ * relative entropy, 8 its recession face. Kinds 4-6 are retired.
+ * dim is the row count for 0-2 and matrix order n for 3,7,8.
+ * reserved is zero except for kind 8, where it is the rank m < n.
  * PSD entries use upper triangular column order, sqrt(2) off-diagonal scaling.
  * Operator relative entropy stacks (T, X, Y) in that form:
  * T >= -X^1/2 log(X^-1/2 Y X^-1/2) X^1/2 with X, Y > 0. The limit cone
  * stacks T (n), B (m x k column major, k = n - m), A (k), C (k):
  * T >= [0 B; B' A-C] + E N(A,C) E', E = [B; A-C],
  * N(A,C) = int_0^1 (1-s)((1-s)C + sA)^-1 ds, A, C > 0. */
-typedef struct { uint32_t kind, reserved; uint64_t dim; sdpx_scalars alpha; } sdpx_cone;
+typedef struct { uint32_t kind, reserved; uint64_t dim; } sdpx_cone;
 /* Factor-authoritative PSD block: starts are zero based; basis is column major.
  * There are dim*(dim+1)/2*basis_cols consecutive variables, with primitive
  * order s=0..dim-1, r=0..s, k=0..basis_cols-1. Each column is weights[p]
@@ -77,10 +76,10 @@ typedef struct {
  * 4 almost solved,5 almost primal infeasible,6 almost dual infeasible,
  * 7 max iterations,8 max time,9 numerical error,10 insufficient progress,
  * 11 callback terminated, 12 dual feasible (find_dual_feasible). Info floating scalars are approximate summaries.
- * Exact numeric results are obtained through decimal bulk output below. */
-/* Versioned first handshake prevents old clients from allocating ABI-3 storage. */
-int32_t sdpx_default_settings_v4(sdpx_settings *out);
-#define sdpx_default_settings sdpx_default_settings_v4
+ * Exact numeric results are obtained through wire output below. */
+/* Use the versioned handshake before passing settings or cone arrays. */
+int32_t sdpx_default_settings_v5(sdpx_settings *out);
+#define sdpx_default_settings sdpx_default_settings_v5
 /* Initialize optional MPI and return the active world size (1 in serial).
  * Every MPI rank must enter the same sequence of solver operations. */
 int32_t sdpx_mpi_world_size(void);
@@ -132,11 +131,9 @@ int32_t sdpx_get_info(sdpx_handle *handle, sdpx_info *out);
 int32_t sdpx_get_solver_name(sdpx_handle *handle, char *out, uint64_t capacity, uint64_t *required);
 /* Result order: x[n], z[m], s[m], objective, dual_objective,
  * primal_residual, dual_residual, gap_abs, gap_rel. count = n+2m+6.
- * f64 bulk output converts explicitly; decimal is a NUL-separated UTF-8
- * stream in the same order (including a trailing NUL). Query with NULL,0.
+ * f64 output converts explicitly. Query with NULL,0.
  * required always receives number of doubles/bytes required. */
 int32_t sdpx_result_f64(sdpx_handle *handle, double *out, uint64_t capacity, uint64_t *required);
-int32_t sdpx_result_decimal(sdpx_handle *handle, char *out, uint64_t capacity, uint64_t *required);
 /* Lossless canonical LE binary wire output in the same order (n+2m+6 scalars).
  * Query with NULL,0; required receives byte count. */
 int32_t sdpx_result_wire(sdpx_handle *handle, uint8_t *out, uint64_t capacity, uint64_t *required);

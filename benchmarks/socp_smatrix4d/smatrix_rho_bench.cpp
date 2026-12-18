@@ -936,7 +936,7 @@ PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta
     pk.p_colptr.assign(pk.n + 1, 0);
     pk.cones.resize(prob.n_disc);
     for (int d = 0; d < prob.n_disc; ++d) {
-        pk.cones[d] = sdpx_cone{2, 0, 3, sdpx_scalars{}};
+        pk.cones[d] = sdpx_cone{2, 0, 3};
     }
     mpfr_clears(one, zero, neg_re, (mpfr_ptr)0);
     return pk;

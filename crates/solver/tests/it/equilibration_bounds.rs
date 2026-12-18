@@ -8,7 +8,7 @@ fn equilibration_test_data() -> (
     Vec<f64>,
     CscMatrix<f64>,
     Vec<f64>,
-    Vec<SupportedConeT<f64>>,
+    Vec<SupportedConeT>,
 ) {
     // P = [4. 1;1 2]
     let P = CscMatrix::new(

@@ -79,7 +79,7 @@ pub struct Checkpoint<T> {
     pub(crate) presolved: bool,
     /// Internal cone descriptors when written by `SDPXCKP3`, `SDPXCKP4` or in-memory
     /// snapshot; `None` only for legacy `SDPXCKP2` files.
-    pub(crate) cones: Option<Vec<SupportedConeT<T>>>,
+    pub(crate) cones: Option<Vec<SupportedConeT>>,
     pub(crate) tau: T,
     pub(crate) kappa: T,
     pub(crate) c: T,
@@ -117,7 +117,7 @@ impl<T: FloatT> Checkpoint<T> {
     pub(crate) fn write_file(
         &self,
         path: &Path,
-        fallback_cones: &[SupportedConeT<T>],
+        fallback_cones: &[SupportedConeT],
     ) -> io::Result<()> {
         write(
             path,
@@ -169,57 +169,28 @@ fn push_scalar<T: FloatT>(out: &mut Vec<u8>, v: T, size: usize) -> io::Result<()
     Ok(())
 }
 
-fn read_scalar<T: FloatT>(bytes: &[u8], cursor: &mut usize, size: usize) -> io::Result<T> {
-    if bytes.len().saturating_sub(*cursor) < size {
-        return Err(bad("truncated checkpoint scalar"));
-    }
-    let v = T::read_wire(&bytes[*cursor..*cursor + size])
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| bad("corrupt or nonfinite checkpoint scalar"))?;
-    *cursor += size;
-    Ok(v)
-}
-
-fn encode_cones<T: FloatT>(
-    out: &mut Vec<u8>,
-    cones: &[SupportedConeT<T>],
-    size: usize,
-) -> io::Result<()> {
+fn encode_cones(out: &mut Vec<u8>, cones: &[SupportedConeT]) -> io::Result<()> {
     out.extend_from_slice(&(cones.len() as u64).to_le_bytes());
     for cone in cones {
-        let (kind, aux, dim, alpha): (u32, u32, u64, &[T]) = match cone {
-            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64, &[]),
-            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64, &[]),
-            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64, &[]),
-            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64, &[]),
-            SupportedConeT::ExponentialConeT() => (4, 0, 3, &[]),
-            SupportedConeT::PowerConeT(a) => (5, 0, 3, std::slice::from_ref(a)),
-            SupportedConeT::GenPowerConeT(a, d) => {
-                let aux = u32::try_from(a.len()).map_err(|_| bad("genpower alpha too long"))?;
-                (6, aux, *d as u64, a.as_slice())
-            }
-            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64, &[]),
+        let (kind, aux, dim): (u32, u32, u64) = match cone {
+            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64),
+            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64),
+            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64),
+            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64),
+            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64),
             SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
                 let aux = u32::try_from(*rank).map_err(|_| bad("ORL rank exceeds u32"))?;
-                (8, aux, *d as u64, &[])
+                (8, aux, *d as u64)
             }
         };
         out.extend_from_slice(&kind.to_le_bytes());
         out.extend_from_slice(&aux.to_le_bytes());
         out.extend_from_slice(&dim.to_le_bytes());
-        for &a in alpha {
-            push_scalar(out, a, size)?;
-        }
     }
     Ok(())
 }
 
-fn decode_cones<T: FloatT>(
-    bytes: &[u8],
-    cursor: &mut usize,
-    size: usize,
-    m: usize,
-) -> io::Result<Vec<SupportedConeT<T>>> {
+fn decode_cones(bytes: &[u8], cursor: &mut usize, m: usize) -> io::Result<Vec<SupportedConeT>> {
     if bytes.len().saturating_sub(*cursor) < 8 {
         return Err(bad("truncated checkpoint cone count"));
     }
@@ -244,7 +215,7 @@ fn decode_cones<T: FloatT>(
         ))
         .map_err(|_| bad("checkpoint cone dimension overflow"))?;
         *cursor += 16;
-        if aux != 0 && kind != 6 && kind != 8 {
+        if aux != 0 && kind != 8 {
             return Err(bad("nonzero checkpoint cone aux field"));
         }
         if dim > m || aux as usize > m || (kind == 8 && aux as usize > dim) {
@@ -255,18 +226,6 @@ fn decode_cones<T: FloatT>(
             1 => SupportedConeT::NonnegativeConeT(dim),
             2 => SupportedConeT::SecondOrderConeT(dim),
             3 => SupportedConeT::PSDTriangleConeT(dim),
-            4 if dim == 3 => SupportedConeT::ExponentialConeT(),
-            5 if dim == 3 => SupportedConeT::PowerConeT(read_scalar(bytes, cursor, size)?),
-            6 => {
-                if aux as usize > bytes.len().saturating_sub(*cursor) / size {
-                    return Err(bad("truncated checkpoint genpower exponents"));
-                }
-                let mut alpha = Vec::with_capacity(aux as usize);
-                for _ in 0..aux {
-                    alpha.push(read_scalar(bytes, cursor, size)?);
-                }
-                SupportedConeT::GenPowerConeT(alpha, dim)
-            }
             7 => SupportedConeT::OpRelEntropyConeT(dim),
             8 => SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize),
             _ => return Err(bad("invalid cone record in checkpoint trailer")),
@@ -284,7 +243,7 @@ pub(crate) fn match_cones<T: FloatT>(
     target_structure: u64,
     target_n: usize,
     target_m: usize,
-    target_cones: &[SupportedConeT<T>],
+    target_cones: &[SupportedConeT],
     target_presolved: bool,
 ) -> io::Result<ConeMatch> {
     if ck.x.len() != target_n || ck.d.len() != target_n {
@@ -397,11 +356,11 @@ fn encode_automorphisms(
     }
 }
 
-fn decode_automorphisms<T: FloatT>(
+fn decode_automorphisms(
     bytes: &[u8],
     cursor: &mut usize,
     ck_m: usize,
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
 ) -> io::Result<(Vec<crate::solver::default::Soc3Boost>, Vec<(usize, i64)>)> {
     if bytes.len().saturating_sub(*cursor) < 8 {
         return Err(bad("truncated checkpoint boost count"));
@@ -511,7 +470,7 @@ pub(crate) fn write<T: FloatT>(
     id: Identity,
     iter: u32,
     presolved: bool,
-    cones: &[SupportedConeT<T>],
+    cones: &[SupportedConeT],
     scalars: [T; 3],
     vectors: [&[T]; 5],
     soc3_boosts: &[crate::solver::default::Soc3Boost],
@@ -538,7 +497,7 @@ pub(crate) fn write<T: FloatT>(
         push_scalar(&mut out, v, size)?;
     }
     out.push(u8::from(presolved));
-    encode_cones(&mut out, cones, size)?;
+    encode_cones(&mut out, cones)?;
     if has_auto {
         encode_automorphisms(&mut out, soc3_boosts, lin_shifts);
     }
@@ -629,7 +588,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
             return Err(bad("invalid presolved flag in checkpoint trailer"));
         }
         cursor += 1;
-        let cones = decode_cones::<T>(&bytes, &mut cursor, size, ck_m)?;
+        let cones = decode_cones(&bytes, &mut cursor, ck_m)?;
         let (soc, lin) = if version == 4 {
             decode_automorphisms(&bytes, &mut cursor, ck_m, &cones)?
         } else {

@@ -337,7 +337,7 @@ impl<T: FloatT> SampledOperator<T> {
 
     /// True when every PSD cone of `cones` (in row order) is one of this
     /// operator's blocks and every other cone is a zero or nonnegative cone.
-    pub(crate) fn covers_all_psd(&self, cones: &[crate::solver::SupportedConeT<T>]) -> bool {
+    pub(crate) fn covers_all_psd(&self, cones: &[crate::solver::SupportedConeT]) -> bool {
         use crate::solver::SupportedConeT;
         let mut row = 0;
         cones.iter().all(|cone| {
