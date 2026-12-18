@@ -118,7 +118,10 @@ fn solve_ore_n4<T: FloatT>(tol: T, agree: T) {
         let mut solver = DefaultSolver::new(&P, &q, &A, &b, &cones, settings).unwrap();
         solver.solve();
         assert_eq!(solver.solution.status, SolverStatus::Solved, "{form}");
-        assert!(solver.info.res_primal < tol && solver.info.res_dual < tol, "{form}");
+        assert!(
+            solver.info.res_primal < tol && solver.info.res_dual < tol,
+            "{form}"
+        );
         if form == "auto" {
             assert!(
                 solver.info.linsolver.name.starts_with("condensed_"),

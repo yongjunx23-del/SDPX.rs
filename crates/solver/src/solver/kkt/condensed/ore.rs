@@ -14,8 +14,7 @@ use super::*;
 /// wide-precision `S₀ > 1 GiB`, any rank configuration) and single-process
 /// factored ORE cones (`n >= 4`, via `L₀ᵀ` + SYRK at the working precision).
 pub(super) fn eliminated_ore<T: FloatT>(n: usize) -> bool {
-    crate::solver::cones::matrix_free::<T>(n)
-        || (n >= 4 && crate::mpi::World::get().is_none())
+    crate::solver::cones::matrix_free::<T>(n) || (n >= 4 && crate::mpi::World::get().is_none())
 }
 
 /// Apply `X[row_off..row_off+m2, :] = L₀ᵀ · X[row_off..row_off+m2, :]` in column chunks

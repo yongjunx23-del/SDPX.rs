@@ -887,8 +887,8 @@ fn qr_factor_wire_mpfr<const N: usize>(
     r_ptr: *mut u8,
 ) -> Result<()> {
     use sdpx_arithmetic::Scalar;
-    let size = MpFloat::<N>::wire_size()
-        .ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
+    let size =
+        MpFloat::<N>::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
     let mn = m
         .checked_mul(n)
         .ok_or_else(|| invalid("QR dimensions overflow"))?;

@@ -1252,7 +1252,8 @@ impl<T: FloatT> EliminatedRows<T> {
                         pool,
                         Some(&mut fixed.cache),
                     );
-                });
+                },
+            );
         }
         crate::receipt::finish("elim.fixed", timer);
         let timer = crate::receipt::start();
@@ -1472,7 +1473,6 @@ impl<T: FloatT> EliminatedRows<T> {
         }
         crate::receipt::finish("elim.plan", timer);
     }
-
 }
 
 /// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over

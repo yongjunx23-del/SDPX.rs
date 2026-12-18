@@ -123,7 +123,10 @@ impl ConeThreading {
         let sharded = T::IS_MPFR && jobs.len() < self.cone_ways.len();
         if sharded {
             let costs: Vec<_> = jobs.iter().map(|job| job.0 as f64).collect();
-            for (job, ways) in jobs.iter_mut().zip(crate::algebra::planned_ways(&costs, workers)) {
+            for (job, ways) in jobs
+                .iter_mut()
+                .zip(crate::algebra::planned_ways(&costs, workers))
+            {
                 job.3 = ways;
             }
         }

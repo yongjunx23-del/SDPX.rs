@@ -850,7 +850,10 @@ fn ffi_qr_factor_wire_serial_and_threaded_roundtrip() {
     for j in 0..n {
         for i in 0..m {
             let base = ((i * 17 + j * 31 + 5) % 97) as i64 - 45;
-            let v: F = (base + if i == j { 120 } else { 0 }).to_string().parse().unwrap();
+            let v: F = (base + if i == j { 120 } else { 0 })
+                .to_string()
+                .parse()
+                .unwrap();
             assert!(v.write_wire(&mut orig_wire[(j * m + i) * size..(j * m + i + 1) * size]));
             orig.push(v);
         }

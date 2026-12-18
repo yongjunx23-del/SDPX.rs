@@ -149,8 +149,7 @@ fn scaled_cholesky_with_inv_frob_sq<T: Scalar>(
 /// conservative lower bound on `lambda_min(A)` computed via scaled `||L^{-1}||_F`.
 /// Returns `None` if any entry is non-finite or any pivot is non-positive/non-finite.
 pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
-    let (scale, _l, min_rel_pivot, inv_frob_sq) =
-        scaled_cholesky_with_inv_frob_sq(a, n, true)?;
+    let (scale, _l, min_rel_pivot, inv_frob_sq) = scaled_cholesky_with_inv_frob_sq(a, n, true)?;
 
     // lambda_min(A_hat) = 1 / ||L_hat^{-1}||_2^2 >= 1 / ||L_hat^{-1}||_F^2.
     // Subtract a conservative Cholesky backward-error allowance 4*n^2*eps.
@@ -171,8 +170,7 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
 /// Factor SPD sample Gram `G` (scaled by its max diagonal) and return
 /// `(scale, L_hat, ||L_G^{-1}||_F)`.
 fn factor_sample_gram<T: Scalar>(g: &[T], np: usize) -> Option<(T, Vec<T>, T)> {
-    let (scale, l, _min_rel_pivot, inv_frob_sq) =
-        scaled_cholesky_with_inv_frob_sq(g, np, false)?;
+    let (scale, l, _min_rel_pivot, inv_frob_sq) = scaled_cholesky_with_inv_frob_sq(g, np, false)?;
     let inv_frob = (inv_frob_sq / scale).sqrt();
     if !inv_frob.is_finite() {
         return None;
