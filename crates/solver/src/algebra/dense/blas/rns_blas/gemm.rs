@@ -2248,6 +2248,19 @@ impl GemmShape {
                                 }
                             }
                             let (lda, ldb) = (if ta_n { rows } else { d }, if tb_n { d } else { cols });
+                            // Only the packed upper triangle is read below. On its
+                            // diagonal tiles skip whole 8×6 blocks below the diagonal.
+                            #[cfg(target_arch = "x86_64")]
+                            if upper_only
+                                && !ta_n
+                                && tb_n
+                                && d0 == k0
+                                && i0 <= j0
+                                && use_rust_int_gemm(rows, cols, d)
+                                && microgemm::try_gram_tile(rows, cols, d, a, b, part, j0 - i0)
+                            {
+                                continue;
+                            }
                             let kernel = if d0 == k0 { int_gemm } else { int_gemm_acc };
                             kernel(self.ta, self.tb, rows, cols, d, a, lda, b, ldb, part, rows);
                         }

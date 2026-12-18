@@ -274,6 +274,7 @@ pub(super) fn gemm_prepacked_crt(
 /// A is the only operand packed here. All products are exact integers.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn gram_tile_8x6(
     m: usize,
     n: usize,
@@ -282,6 +283,7 @@ unsafe fn gram_tile_8x6(
     b: &[f64],
     c: &mut [f64],
     packed: &mut [f64],
+    offset: usize,
 ) {
     use std::arch::x86_64::*;
     debug_assert!(m > 0 && n > 0 && k > 0);
@@ -293,7 +295,7 @@ unsafe fn gram_tile_8x6(
         pack_a_panel_t_avx2::<8>(m, k, a.as_ptr(), k, 0, 0, packed.as_mut_ptr());
         for start in (0..n).step_by(6) {
             let cols = (n - start).min(6);
-            for row in (0..m).step_by(8) {
+            for row in (0..m.min(offset + start + cols)).step_by(8) {
                 let mut pa = packed.as_ptr().add(row * k);
                 let mut pb = b.as_ptr().add(start * k);
                 let mut sums = [_mm256_setzero_pd(); 12];
@@ -341,6 +343,34 @@ unsafe fn gram_tile_8x6(
     }
 }
 
+/// Tightly decoded AᵀB on AVX2. Output column j retains the first
+/// min(m, offset + j + 1) entries. Use offset = m for a rectangle.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn try_gram_tile(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    offset: usize,
+) -> bool {
+    if !crate::algebra::has_avx2_fma() || crate::algebra::has_avx512f() {
+        return false;
+    }
+    PACK.try_with(|cell| {
+        let Ok(mut buf) = cell.try_borrow_mut() else {
+            return false;
+        };
+        buf.ensure(m.next_multiple_of(8) * k, 0);
+        // SAFETY: the kernel checks the contiguous panel extents, and AVX2/FMA
+        // has been detected. Missing rows in the last vector are padded.
+        unsafe { gram_tile_8x6(m, n, k, a, b, c, &mut buf.a, offset) };
+        true
+    })
+    .unwrap_or(false)
+}
+
 /// Column-major `c = op(a) * op(b)` (or `c +=` when `accumulate`).
 /// Caller has already bounds-checked `a`, `b`, `c` and verified `m > 0, n > 0, k > 0`.
 #[allow(clippy::too_many_arguments)]
@@ -371,22 +401,9 @@ pub(super) fn gemm_f64(
         && lda == k
         && ldb == k
         && ldc == m
-        && crate::algebra::has_avx2_fma()
-        && !crate::algebra::has_avx512f()
+        && try_gram_tile(m, n, k, a, b, c, m)
     {
-        let ran = PACK.try_with(|cell| {
-            let Ok(mut buf) = cell.try_borrow_mut() else {
-                return false;
-            };
-            buf.ensure(m.next_multiple_of(8) * k, 0);
-            // SAFETY: local_gemm checked the extents; the three leading
-            // dimensions above imply contiguous storage, and AVX2/FMA was detected.
-            unsafe { gram_tile_8x6(m, n, k, a, b, c, &mut buf.a) };
-            true
-        });
-        if matches!(ran, Ok(true)) {
-            return;
-        }
+        return;
     }
     gemm_f64_scaled(ta, tb, m, n, k, 1.0, a, lda, b, ldb, c, ldc, accumulate);
 }
@@ -2318,6 +2335,31 @@ mod tests {
                 }
             }
             assert_eq!(c[m * n], 1234.0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn upper_product_keeps_partial_diagonal_tiles_and_offset_panels() {
+        for (m, n, k, offset) in [
+            (9, 7, 1, 0),
+            (97, 113, 19, 0),
+            (419, 163, 33, 256),
+            (512, 256, 7, 256),
+        ] {
+            let a: Vec<_> = (0..m * k).map(|i| (i % 317) as f64 - 151.0).collect();
+            let b: Vec<_> = (0..n * k).map(|i| (i % 137) as f64 - 40.0).collect();
+            let mut c = vec![f64::NAN; m * n + 1];
+            if !try_gram_tile(m, n, k, &a, &b, &mut c[..m * n], offset) {
+                return;
+            }
+            for j in 0..n {
+                for i in 0..m.min(offset + j + 1) {
+                    let dot: f64 = (0..k).map(|p| a[i * k + p] * b[j * k + p]).sum();
+                    assert_eq!(c[j * m + i], dot);
+                }
+            }
+            assert!(c[m * n].is_nan());
         }
     }
 
