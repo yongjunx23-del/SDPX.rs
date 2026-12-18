@@ -1671,7 +1671,15 @@ fn row_product<const N: usize>(
     // This buffer is shared, unlike the private operand stream. Let a
     // multi-worker team use two workers' scratch budgets (one 16 MiB CCX):
     // fewer encode / multiply barriers without scaling the table with cores.
-    let batch = stream_group_cap(len.div_ceil(total_ways.min(2)));
+    // The two short-residue planes together use half a double per entry.
+    // Balance their batches so the final barrier does not wait on a nearly
+    // empty team, and keep the smallest table with this many passes.
+    let capacity = stream_group_cap(extent.div_ceil(total_ways.min(2)));
+    let batch = if narrow && count > 0 {
+        count.div_ceil(count.div_ceil(capacity))
+    } else {
+        capacity
+    };
     for q0 in (0..count).step_by(batch) {
         let q1 = (q0 + batch).min(count);
         let g_cnt = q1 - q0;
