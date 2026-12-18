@@ -1006,13 +1006,75 @@ impl<T: FloatT> Solver<T> {
                 || self.info.gap_rel < self.settings.tol_gap_rel * margin)
     }
 
-    fn try_feasibility_step(&mut self) -> bool {
-        let rhs = &mut self.step_rhs;
-        rhs.x.copy_from_slice(&self.residuals.rx);
-        rhs.z.copy_from_slice(&self.residuals.rz);
+    /// Produce a candidate (x,z) for a separate sampled feasibility proof.
+    /// Use the NT metric at the final interior iterate as a right inverse for
+    /// the two linear residuals. This is an orthogonal projection in that
+    /// metric. It neither replaces the solution nor certifies cone membership.
+    /// The caller must verify positivity and sign on the original input.
+    #[cfg(feature = "serde")]
+    pub fn project_sampled_witness(&mut self) -> Option<(Vec<T>, Vec<T>)> {
+        if self.solution.status != SolverStatus::Solved
+            || self.data.sampled.is_none()
+            || self.data.presolver.is_some()
+            || self.data.P.nnz() != 0
+            || self.last_iterate_meta.is_none()
+            || !self.cones.is_symmetric()
+            || crate::mpi::World::get().is_some()
+        {
+            return None;
+        }
+        // finish() retained this copy in solver coordinates for warm starts.
+        // Keep it intact, even on an unsuccessful projection.
+        let mut point = self.step_lhs.new_like();
+        point.copy_from(&self.step_lhs);
+        point.fixed_tau = true;
+        let mut residual = DefaultResiduals::new(self.data.n, self.data.m);
+        let pool = self.cones.thread_pool();
+        residual.update_with_pool(&point, &self.data, pool.clone());
+        let mu = point.calc_mu(&residual, &self.cones);
+        self.prescaled = None;
+        if !point.scale_cones(&mut self.cones, mu, ScalingStrategy::PrimalDual)
+            || !self
+                .kktsystem
+                .update(&self.data, &self.cones, &self.settings)
+        {
+            return None;
+        }
+        // With fixed tau, Δs + H Δz = 0. Reuse the factor once more to
+        // remove the rounding error in the first correction.
+        for pass in 0..2 {
+            if pass != 0 {
+                residual.update_with_pool(&point, &self.data, pool.clone());
+            }
+            Self::feasibility_rhs(&mut self.step_rhs, &residual);
+            if !self.kktsystem.solve(
+                &mut self.prev_vars,
+                &self.step_rhs,
+                &self.data,
+                &point,
+                &mut self.cones,
+                StepDirection::Combined,
+                &self.settings,
+            ) {
+                return None;
+            }
+            point.add_step(&self.prev_vars, T::one());
+        }
+        point.unscale(&self.data, false);
+        (point.x.is_finite() && point.z.is_finite()).then_some((point.x, point.z))
+    }
+
+    fn feasibility_rhs(rhs: &mut DefaultVariables<T>, residual: &DefaultResiduals<T>) {
+        rhs.x.copy_from_slice(&residual.rx);
+        rhs.z.copy_from_slice(&residual.rz);
         rhs.s.fill(T::zero());
         rhs.τ = T::zero();
         rhs.κ = T::zero();
+    }
+
+    fn try_feasibility_step(&mut self) -> bool {
+        let rhs = &mut self.step_rhs;
+        Self::feasibility_rhs(rhs, &self.residuals);
 
         // The previous point is dead after the iteration's stop/retry checks.
         // advance_from overwrites it whether or not this trial succeeds.

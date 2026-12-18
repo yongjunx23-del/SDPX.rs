@@ -24,6 +24,10 @@ pub struct DefaultProblemData<T> {
     pub(crate) sampled_matrix_stats: Option<(T, usize)>,
     pub(crate) sampled: Option<std::sync::Arc<SampledOperator<T>>>,
     pub(crate) sampled_input: bool,
+    /// Normalize feasibility by the input data alone. Set before solving when
+    /// the audit must be independent of the size of the primal and dual
+    /// iterates. High-precision sampled and boosted problems already do this.
+    pub data_scaled_residuals: bool,
     /// The vector b in the constraints
     pub b: Vec<T>,
     /// Retain the pre-boost problem only when a Q3 transformation was used.
@@ -305,6 +309,7 @@ where
             // install_sampled runs *after* equilibration. A boost on the
             // temporary CSC would be lost when installing its linear rows.
             sampled_input: sampled.is_some(),
+            data_scaled_residuals: false,
             b: b_new,
             boost_input: None,
             cones: cones_new,

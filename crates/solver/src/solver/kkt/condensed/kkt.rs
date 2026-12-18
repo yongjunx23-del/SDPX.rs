@@ -32,6 +32,36 @@ impl<T: FloatT> HasLinearSolverInfo for CondensedKKTSolver<T> {
 }
 
 impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
+    #[cfg(feature = "serde")]
+    fn refresh_sampled(&mut self, operator: Arc<SampledOperator<T>>, new_basis: bool) -> bool {
+        if self.sampled.is_none()
+            || self.mpi_world().is_some()
+            || !self.blocks.iter().all(|b| match &b.scaling {
+                Scaling::Psd(p) => p.sampled.is_some(),
+                Scaling::Zero => true,
+                _ => false,
+            })
+        {
+            return false;
+        }
+        // All retained rows are equalities, in their original order. Their
+        // CSC offsets agree with the equality-only linear operator.
+        if !self.reduced.replace_border(&operator.linear().nzval) {
+            return false;
+        }
+        if new_basis {
+            // Duplicate-column maps and cached residues depend on Q.
+            self.set_sampled_operator(operator);
+        } else {
+            for b in &mut self.blocks {
+                if let Scaling::Psd(p) = &mut b.scaling {
+                    p.sampled.as_mut().unwrap().operator = Arc::clone(&operator);
+                }
+            }
+            self.sampled.as_mut().unwrap().0 = operator;
+        }
+        true
+    }
     fn set_sampled_operator(&mut self, operator: Arc<SampledOperator<T>>) {
         self.matching_psd = None;
         // Condense and recover through Rinv and apply H through G. The

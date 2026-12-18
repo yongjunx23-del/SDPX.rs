@@ -298,6 +298,38 @@ impl<T: FloatT> SampledOperator<T> {
         }
     }
 
+    /// Maximum entry of the svec operator, without materializing its
+    /// rank-one columns. A diagonal tile needs only the two largest |Q_i|.
+    #[cfg(feature = "serde")]
+    pub(crate) fn max_entry(&self) -> T {
+        let mut peak = self.linear.nzval.norm_inf();
+        for b in &self.blocks {
+            for k in 0..b.basis_cols {
+                let (mut hi, mut lo) = (T::zero(), T::zero());
+                for x in &b.basis[k * b.basis_rows..(k + 1) * b.basis_rows] {
+                    let v = x.abs();
+                    if v > hi {
+                        lo = hi;
+                        hi = v;
+                    } else if v > lo {
+                        lo = v;
+                    }
+                }
+                for (j, &w) in b.weights[k..].iter().step_by(b.basis_cols).enumerate() {
+                    let (r, s) = level_pair(j);
+                    let y = w.abs() * hi;
+                    let v = if r == s {
+                        (y * hi).max(y * lo * T::SQRT_2())
+                    } else {
+                        y * hi * T::FRAC_1_SQRT_2()
+                    };
+                    peak = peak.max(v);
+                }
+            }
+        }
+        peak
+    }
+
     /// Materialize at T's working precision without changing factor semantics.
     pub fn materialize(&self) -> CscMatrix<T> {
         self.materialize_pooled(None)
@@ -585,7 +617,7 @@ use split::*;
 #[cfg(feature = "serde")]
 mod json;
 #[cfg(feature = "serde")]
-pub use json::{read_sdpb_sampled, SampledGramLayout, SampledJsonProblem};
+pub use json::{read_sdpb_sampled, sampled_from_numeric, SampledGramLayout, SampledJsonProblem};
 
 #[cfg(test)]
 mod tests;

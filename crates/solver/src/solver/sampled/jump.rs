@@ -31,7 +31,7 @@ impl<T: FloatT> SampledOperator<T> {
     /// group passes the shared Weyl spectral certificate, every non-sampled cone
     /// row is dual-feasible, and every column of `q + A^T z_corr` meets the
     /// componentwise residual tolerance.
-    pub(crate) fn dual_jump(
+    pub fn dual_jump(
         &self,
         q: &[T],
         z: &[T],

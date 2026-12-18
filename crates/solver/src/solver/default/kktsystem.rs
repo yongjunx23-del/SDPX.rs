@@ -172,6 +172,15 @@ where
         self.kktsolver.scaled_solution(0).is_some()
     }
 
+    #[cfg(feature = "serde")]
+    pub(super) fn refresh_sampled(
+        &mut self,
+        operator: std::sync::Arc<crate::solver::SampledOperator<T>>,
+        new_basis: bool,
+    ) -> bool {
+        self.kktsolver.refresh_sampled(operator, new_basis)
+    }
+
     pub(crate) fn reset_solve(&mut self) {
         self.kktsolver.reset_solve();
         self.affine_ready = None;

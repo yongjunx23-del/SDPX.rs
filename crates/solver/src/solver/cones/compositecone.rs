@@ -638,7 +638,9 @@ where
         self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0
     }
 
-    pub(crate) fn has_free_ore(&self) -> bool {
+    /// True if at least one operator relative entropy block uses Hessian
+    /// products in place of a dense inverse-Hessian factor.
+    pub fn has_free_ore(&self) -> bool {
         self.free_ore_ranges().next().is_some()
     }
 

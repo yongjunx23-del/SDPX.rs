@@ -3,6 +3,8 @@
 //! Adapted from SDPB 3.1.0 pmp2sdp (MIT); see provenance/SDPB-LICENSE.
 //! Decimal strings are parsed directly at the caller's MPFR precision. No
 //! solver, MPI installation, Julia runtime, or BLAS provider is required.
+mod numeric;
+pub use numeric::{Normalization, SampledColumns, SamplingGrid};
 pub mod post;
 mod resample;
 mod sampling;
@@ -173,27 +175,71 @@ impl PolynomialMatrixProgram {
     }
 }
 
-struct Prepared<T> {
-    norm: Vec<T>,
-    pivot: usize,
-    /// Replace explicit sample points by the SDPB 3.1 rule (the CLI default).
-    resample: bool,
+fn normalization<T: Scalar + FromStr>(
+    objective: &[String],
+    normalization: Option<&[String]>,
+) -> Result<Normalization<T>> {
+    let objective = numbers::<T>(objective)?;
+    require(
+        !objective.is_empty(),
+        "objective must contain a constant coordinate",
+    )?;
+    let norm = match normalization {
+        Some(v) => numbers::<T>(v)?,
+        None => {
+            let mut v = vec![T::zero(); objective.len()];
+            v[0] = T::one();
+            v
+        }
+    };
+    Normalization::new(&objective, norm, None)
 }
 
-fn write_block<T: Scalar + FromStr>(
-    matrix: &PolynomialMatrix,
-    prepared: &Prepared<T>,
-    index: usize,
-    destination: &Path,
-) -> Result<(usize, serde_json::Value)> {
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination.join(format!("block_data_{index}.json")))?;
-    let mut output = BufWriter::with_capacity(1 << 20, file);
+impl PolynomialMatrixProgram {
+    /// Prepare the physical objective and normalization once for typed sampling.
+    pub fn normalization<T: Scalar + FromStr>(&self) -> Result<Normalization<T>> {
+        require(
+            !self.matrices.is_empty(),
+            "PMP must contain at least one matrix",
+        )?;
+        normalization(&self.objective, self.normalization.as_deref())
+    }
+}
+
+impl PolynomialMatrix {
+    /// Sample one parsed block on the same rule as the streaming writer.
+    /// The caller can parallelize across blocks without any temporary files.
+    pub fn sample<T: Scalar + FromStr>(
+        &self,
+        obj: &Normalization<T>,
+        resample: bool,
+    ) -> Result<SampledColumns<T>> {
+        let matrix = sampling_source(self, resample)?;
+        let (grid, _) = rule(
+            matrix.as_ref().unwrap_or(self),
+            &self.polynomials,
+            &obj.norm,
+            None,
+        )?;
+        let dim = self.polynomials.len();
+        let mut entries = Vec::with_capacity(dim * (dim + 1) / 2);
+        for j in 0..dim {
+            for row in &self.polynomials[..=j] {
+                entries.push(
+                    row[j]
+                        .iter()
+                        .map(|s| numbers::<T>(s))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+        }
+        grid.sample(dim, obj, |i, j, k| &entries[j * (j + 1) / 2 + i][k])
+    }
+}
+
+fn sampling_source(matrix: &PolynomialMatrix, resample: bool) -> Result<Option<PolynomialMatrix>> {
     let polynomials = &matrix.polynomials;
-    let resampled;
-    let matrix = if prepared.resample
+    if resample
         && matrix.prefactor.is_none()
         && matrix.sample_points.as_ref().is_some_and(|p| p.len() > 1)
         && matrix.sample_scalings.is_some()
@@ -217,166 +263,21 @@ fn write_block<T: Scalar + FromStr>(
             points.unwrap().len() == count,
             "sample points must match the polynomial degree",
         )?;
-        let prefactor = resample::prefactor(points.unwrap(), scalings.unwrap())
-            .map_err(|e| format!("block {index}: {e}"))?;
-        if let Some(prefactor) = prefactor {
-            resampled = PolynomialMatrix {
-                prefactor: Some(prefactor),
-                ..Default::default()
-            };
-            &resampled
-        } else {
-            matrix
-        }
-    } else {
-        matrix
-    };
-    let (count, info) = convert::<T>(
-        matrix,
-        polynomials,
-        &prepared.norm,
-        prepared.pivot,
-        index,
-        &mut output,
-    )
-    .map_err(|e| format!("block {index}: {e}"))?;
-    output.flush()?;
-    write_json(
-        destination,
-        &format!("block_info_{index}.json"),
-        &serde_json::json!({"dim":info["dim"],"num_points":count}),
-    )?;
-    Ok((index, info))
+        let prefactor = resample::prefactor(points.unwrap(), scalings.unwrap())?;
+        return Ok(prefactor.map(|p| PolynomialMatrix {
+            prefactor: Some(p),
+            ..Default::default()
+        }));
+    }
+    Ok(None)
 }
 
-pub(crate) fn init_output<T: Scalar + FromStr>(
-    objective: &[String],
-    normalization: Option<&[String]>,
-    destination: &Path,
-    resample: bool,
-) -> Result<Prepared<T>> {
-    require(
-        T::precision_bits() >= 128,
-        "PMP conversion requires MPFR precision of at least 128 bits",
-    )?;
-    let objective = numbers::<T>(objective)?;
-    require(
-        !objective.is_empty(),
-        "objective must contain a constant coordinate",
-    )?;
-    let norm = match normalization {
-        Some(v) => numbers::<T>(v)?,
-        None => {
-            let mut v = vec![T::zero(); objective.len()];
-            v[0] = T::one();
-            v
-        }
-    };
-    require(
-        norm.len() == objective.len(),
-        "normalization and objective lengths differ",
-    )?;
-    let mut pivot = 0;
-    for i in 1..norm.len() {
-        if norm[i].abs() > norm[pivot].abs() {
-            pivot = i;
-        }
-    }
-    require(norm[pivot] != T::zero(), "normalization must be nonzero")?;
-    let constant = objective[pivot] / norm[pivot];
-    let b: Vec<_> = objective
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != pivot)
-        .map(|(i, &v)| v - norm[i] * constant)
-        .collect();
-    require(
-        constant.is_finite() && b.iter().all(|v| v.is_finite()),
-        "normalized objective overflow",
-    )?;
-    require(!destination.exists(), "output path already exists")?;
-    fs::create_dir(destination)?;
-    if let Err(err) = write_json(
-        destination,
-        "objectives.json",
-        &serde_json::json!({"constant":constant.decimal_string(),"b":strings(&b)}),
-    ) {
-        let _ = fs::remove_dir_all(destination);
-        return Err(err);
-    }
-    Ok(Prepared {
-        norm,
-        pivot,
-        resample,
-    })
-}
-
-pub(crate) fn finish_output<T: Scalar + FromStr>(
-    prepared: &Prepared<T>,
-    has_normalization: bool,
-    metadata: &[serde_json::Value],
-    destination: &Path,
-) -> Result<()> {
-    require(!metadata.is_empty(), "PMP must contain at least one matrix")?;
-    if has_normalization {
-        write_json(
-            destination,
-            "normalization.json",
-            &serde_json::json!({"normalization":strings(&prepared.norm)}),
-        )?;
-    }
-    write_json(destination, "pmp_info.json", metadata)?;
-    // Publish control last, only after all workers and input validation finish.
-    write_json(
-        destination,
-        "control.json",
-        &serde_json::json!({"num_blocks":metadata.len(),"command":format!("sdpx-pmp2sdp --precision {}", T::precision_bits())}),
-    )
-}
-
-fn write_output<T: Scalar + FromStr>(
-    objective: &[String],
-    normalization: Option<&[String]>,
-    count: usize,
-    destination: &Path,
-    resample: bool,
-    blocks: impl FnOnce(&Prepared<T>) -> Result<Vec<serde_json::Value>>,
-) -> Result<()> {
-    require(count > 0, "PMP must contain at least one matrix")?;
-    let prepared = init_output::<T>(objective, normalization, destination, resample)?;
-    let result = (|| {
-        let metadata = blocks(&prepared)?;
-        require(
-            metadata.len() == count,
-            "matrix count changed while reading input",
-        )?;
-        finish_output::<T>(&prepared, normalization.is_some(), &metadata, destination)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(destination);
-    }
-    result
-}
-
-fn write_json(path: &Path, name: &str, value: &(impl Serialize + ?Sized)) -> Result<()> {
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path.join(name))?;
-    let mut output = BufWriter::with_capacity(1 << 20, file);
-    serde_json::to_writer(&mut output, value)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
-}
-fn convert<T: Scalar + FromStr>(
+fn rule<T: Scalar + FromStr>(
     m: &PolynomialMatrix,
     polynomials: &Polynomials,
     norm: &[T],
-    pivot: usize,
-    index: usize,
-    output: &mut impl Write,
-) -> Result<(usize, serde_json::Value)> {
+    index: Option<usize>,
+) -> Result<(SamplingGrid<T>, Option<serde_json::Value>)> {
     let dim = polynomials.len();
     require(
         dim > 0 && polynomials.iter().all(|row| row.len() == dim),
@@ -491,44 +392,175 @@ fn convert<T: Scalar + FromStr>(
         }
         result
     };
+    let metadata = index.map(|index| serde_json::json!({"index":index,"path":"","dim":dim,"prefactor":prefactor.metadata(),"reducedPrefactor":reduced.metadata(),"samplePoints":strings(&points),"sampleScalings":strings(&scales),"reducedSampleScalings":strings(rscales)}));
+    let grid = SamplingGrid::from_rule(points, scales, reduced_scalings, &basis, degree + 1)?;
+    Ok((grid, metadata))
+}
+
+struct Prepared<T> {
+    norm: Vec<T>,
+    pivot: usize,
+    /// Replace explicit sample points by the SDPB 3.1 rule (the CLI default).
+    resample: bool,
+}
+
+fn write_block<T: Scalar + FromStr>(
+    matrix: &PolynomialMatrix,
+    prepared: &Prepared<T>,
+    index: usize,
+    destination: &Path,
+) -> Result<(usize, serde_json::Value)> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination.join(format!("block_data_{index}.json")))?;
+    let mut output = BufWriter::with_capacity(1 << 20, file);
+    let polynomials = &matrix.polynomials;
+    let resampled =
+        sampling_source(matrix, prepared.resample).map_err(|e| format!("block {index}: {e}"))?;
+    let matrix = resampled.as_ref().unwrap_or(matrix);
+    let (count, info) = convert::<T>(
+        matrix,
+        polynomials,
+        &prepared.norm,
+        prepared.pivot,
+        index,
+        &mut output,
+    )
+    .map_err(|e| format!("block {index}: {e}"))?;
+    output.flush()?;
+    write_json(
+        destination,
+        &format!("block_info_{index}.json"),
+        &serde_json::json!({"dim":info["dim"],"num_points":count}),
+    )?;
+    Ok((index, info))
+}
+
+pub(crate) fn init_output<T: Scalar + FromStr>(
+    objective: &[String],
+    normalization: Option<&[String]>,
+    destination: &Path,
+    resample: bool,
+) -> Result<Prepared<T>> {
+    require(
+        T::precision_bits() >= 128,
+        "PMP conversion requires MPFR precision of at least 128 bits",
+    )?;
+    let Normalization {
+        pivot,
+        constant,
+        norm,
+        rhs: b,
+    } = self::normalization::<T>(objective, normalization)?;
+    require(!destination.exists(), "output path already exists")?;
+    fs::create_dir(destination)?;
+    if let Err(err) = write_json(
+        destination,
+        "objectives.json",
+        &serde_json::json!({"constant":constant.decimal_string(),"b":strings(&b)}),
+    ) {
+        let _ = fs::remove_dir_all(destination);
+        return Err(err);
+    }
+    Ok(Prepared {
+        norm,
+        pivot,
+        resample,
+    })
+}
+
+pub(crate) fn finish_output<T: Scalar + FromStr>(
+    prepared: &Prepared<T>,
+    has_normalization: bool,
+    metadata: &[serde_json::Value],
+    destination: &Path,
+) -> Result<()> {
+    require(!metadata.is_empty(), "PMP must contain at least one matrix")?;
+    if has_normalization {
+        write_json(
+            destination,
+            "normalization.json",
+            &serde_json::json!({"normalization":strings(&prepared.norm)}),
+        )?;
+    }
+    write_json(destination, "pmp_info.json", metadata)?;
+    // Publish control last, only after all workers and input validation finish.
+    write_json(
+        destination,
+        "control.json",
+        &serde_json::json!({"num_blocks":metadata.len(),"command":format!("sdpx-pmp2sdp --precision {}", T::precision_bits())}),
+    )
+}
+
+fn write_output<T: Scalar + FromStr>(
+    objective: &[String],
+    normalization: Option<&[String]>,
+    count: usize,
+    destination: &Path,
+    resample: bool,
+    blocks: impl FnOnce(&Prepared<T>) -> Result<Vec<serde_json::Value>>,
+) -> Result<()> {
+    require(count > 0, "PMP must contain at least one matrix")?;
+    let prepared = init_output::<T>(objective, normalization, destination, resample)?;
+    let result = (|| {
+        let metadata = blocks(&prepared)?;
+        require(
+            metadata.len() == count,
+            "matrix count changed while reading input",
+        )?;
+        finish_output::<T>(&prepared, normalization.is_some(), &metadata, destination)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(destination);
+    }
+    result
+}
+
+fn write_json(path: &Path, name: &str, value: &(impl Serialize + ?Sized)) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path.join(name))?;
+    let mut output = BufWriter::with_capacity(1 << 20, file);
+    serde_json::to_writer(&mut output, value)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+fn convert<T: Scalar + FromStr>(
+    m: &PolynomialMatrix,
+    polynomials: &Polynomials,
+    norm: &[T],
+    pivot: usize,
+    index: usize,
+    output: &mut impl Write,
+) -> Result<(usize, serde_json::Value)> {
+    let dim = polynomials.len();
+    let (grid, metadata) = rule(m, polynomials, norm, Some(index))?;
+    let count = grid.points.len();
+    let points = &grid.points;
+    let scales = &grid.scales;
     output.write_all(b"{\"bilinear_bases_even\":[")?;
-    for parity in 0..2 {
+    for (parity, basis) in grid.bases.iter().enumerate() {
         if parity == 1 {
             output.write_all(b"],\"bilinear_bases_odd\":[")?;
         }
-        let mut first = true;
-        let roots: Vec<_> = points
-            .iter()
-            .enumerate()
-            .map(|(k, &x)| {
-                let s = if parity == 0 {
-                    rscales[k]
-                } else {
-                    rscales[k] * x
-                };
-                s.sqrt()
-            })
-            .collect();
-        for poly in &basis[parity] {
-            if !first {
+        let h = basis.len() / count;
+        for j in 0..h {
+            if j > 0 {
                 output.write_all(b",")?;
             }
-            first = false;
             output.write_all(b"[")?;
-            for (k, &x) in points.iter().enumerate() {
+            for k in 0..count {
                 if k > 0 {
                     output.write_all(b",")?;
                 }
-                let value = roots[k] * evaluate(poly, x);
-                require(value.is_finite(), "sampled basis overflow")?;
-                output.write_all(b"\"")?;
-                output.write_all(value.decimal_string().as_bytes())?;
-                output.write_all(b"\"")?;
+                write!(output, "\"{}\"", basis[k * h + j].decimal_string())?;
             }
             output.write_all(b"]")?;
         }
     }
-    drop(basis);
     output.write_all(b"],\"c\":[")?;
     let inverse = T::one() / norm[pivot];
     let mut first = true;
@@ -602,7 +634,6 @@ fn convert<T: Scalar + FromStr>(
             }
         }
     }
-    let metadata = serde_json::json!({"index":index,"path":"","dim":dim,"prefactor":prefactor.metadata(),"reducedPrefactor":reduced.metadata(),"samplePoints":strings(&points),"sampleScalings":strings(&scales),"reducedSampleScalings":strings(rscales)});
     output.write_all(b"]}\n")?;
-    Ok((count, metadata))
+    Ok((count, metadata.unwrap()))
 }

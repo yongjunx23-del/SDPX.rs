@@ -67,6 +67,16 @@ fn large_iterate_upstream_normalization<T: FloatT>() {
         );
         info.check_convergence_full(&residuals, &settings);
         assert_eq!(info.status, SolverStatus::Solved);
+
+        // An opt-in audit must not be fooled by growth in the null space.
+        data.data_scaled_residuals = true;
+        let mut audit = DefaultInfo::new();
+        audit.update(&mut data, &variables, &residuals, &Timers::default());
+        audit.check_convergence_full(&residuals, &settings);
+        assert_eq!(audit.status, SolverStatus::Unsolved);
+        close(audit.res_primal, residuals.rz.norm());
+        close(audit.res_dual, residuals.rx.norm());
+        data.data_scaled_residuals = false;
     }
 }
 

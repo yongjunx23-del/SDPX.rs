@@ -34,6 +34,115 @@ impl<T> DefaultSolver<T>
 where
     T: FloatT,
 {
+    /// Refresh a fixed-pattern, equality-constrained sampled PSD model
+    /// in original coordinates. Reuse the current Ruiz scales and KKT graph.
+    /// Returns false without modifying the solver if setup must be repeated
+    /// (e.g. presolve changed the layout). Call warm_start_from_self after
+    /// a successful refresh to use the previous centered iterate.
+    #[cfg(feature = "serde")]
+    pub fn try_update_sampled(
+        &mut self,
+        p: &super::JsonProblem<T>,
+    ) -> Result<bool, super::SolverError> {
+        use crate::solver::{SampledOperator, SolverError, SupportedConeT};
+        use std::sync::Arc;
+        let d = &self.data;
+        let Some(old) = &d.sampled else {
+            return Ok(false);
+        };
+        if !self.is_data_update_allowed()
+            || d.jump.is_some()
+            || p.cones != d.cones
+            || d.P.nnz() != 0
+            || p.P.nnz() != 0
+            || p.P.m != d.n
+            || p.P.n != d.n
+            || p.q.len() != d.n
+            || p.b.len() != d.m
+            || p.A.m != d.m
+            || p.A.n != d.n
+            || p.A.colptr != d.A.colptr
+            || p.A.rowval != d.A.rowval
+            || p.sampled.len() != old.blocks().len()
+            || !p.cones.iter().all(|c| {
+                matches!(
+                    c,
+                    SupportedConeT::ZeroConeT(_) | SupportedConeT::PSDTriangleConeT(_)
+                )
+            })
+            || !old.covers_all_psd(&d.cones)
+        {
+            return Ok(false);
+        }
+        if !p.q.iter().chain(&p.b).all(|v| v.is_finite()) {
+            return Err(SolverError::BadInputData(
+                "nonfinite sampled objective or rhs",
+            ));
+        }
+        let mut op = SampledOperator::new(p.A.clone(), p.sampled.clone())
+            .map_err(SolverError::SampledInput)?;
+        let mut new_basis = false;
+        for (a, b) in old.blocks().iter().zip(op.blocks()) {
+            if (
+                a.row_start,
+                a.column_start,
+                a.dim,
+                a.basis_rows,
+                a.basis_cols,
+            ) != (
+                b.row_start,
+                b.column_start,
+                b.dim,
+                b.basis_rows,
+                b.basis_cols,
+            ) || a
+                .weights
+                .iter()
+                .zip(&b.weights)
+                .any(|(v, w)| v.is_zero() != w.is_zero())
+                || a.basis
+                    .iter()
+                    .zip(&b.basis)
+                    .any(|(v, w)| v.is_zero() != w.is_zero())
+            {
+                return Ok(false);
+            }
+            new_basis |= a.basis != b.basis;
+        }
+        if op.linear().rowval != d.A.rowval {
+            return Ok(false);
+        }
+        let eq = &d.equilibration;
+        op.scale(&eq.d, &eq.e);
+        let peak = op.max_entry();
+        let valid = peak.is_finite()
+            && op.linear().nzval.iter().all(|v| v.is_finite())
+            && p.q
+                .iter()
+                .zip(&eq.d)
+                .all(|(&x, &s)| (x * s * eq.c).is_finite())
+            && p.b.iter().zip(&eq.e).all(|(&x, &s)| (x * s).is_finite());
+        if !valid {
+            return Ok(false);
+        }
+        let op = Arc::new(op);
+        if !self.kktsystem.refresh_sampled(Arc::clone(&op), new_basis) {
+            return Ok(false);
+        }
+        let d = &mut self.data;
+        d.A.nzval.copy_from_slice(&op.linear().nzval);
+        d.sampled_matrix_stats.as_mut().unwrap().0 = peak;
+        d.sampled = Some(op);
+        if new_basis {
+            self.residuals.sampled_workspace = None;
+            self.residuals.prepare_sparse(d, self.cones.thread_pool());
+        }
+        // Shapes and the update policy were checked before changing the KKT.
+        self.update_q(&p.q[..]).expect("valid sampled objective");
+        self.update_b(&p.b[..]).expect("valid sampled rhs");
+        Ok(true)
+    }
+
     /// Overwrites the `q` vector data in an existing solver object. No action is taken if the input is empty.
     pub fn update_q<Data: VectorProblemDataUpdate<T> + ?Sized>(
         &mut self,

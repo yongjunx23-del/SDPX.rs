@@ -174,25 +174,14 @@ where
     }
     let objective: Objectives<T> = read(directory, "objectives.json")?;
     let objective_constant = objective.constant.0;
-    let mut rhs: Vec<T> = objective.b.into_iter().map(|v| v.0).collect();
+    let rhs: Vec<T> = objective.b.into_iter().map(|v| v.0).collect();
     let equalities = rhs.len();
-    let mut cones = Vec::new();
-    if equalities > 0 {
-        cones.push(SupportedConeT::ZeroConeT(equalities));
-    }
-    let mut q = Vec::new();
-    let mut colptr = vec![0];
-    let mut rowval = Vec::new();
-    let mut nzval = Vec::new();
-    let mut sampled = Vec::new();
-    let mut grams = Vec::new();
-    let mut rows = equalities;
     // Parsing wide decimals dominates loading; parse a batch of block files
     // in parallel, then append them in block order (identical result). The
     // batch bounds how many parsed-but-unappended blocks are alive at once.
     let batch = rayon::current_num_threads().max(1);
     let mut parsed = Vec::new();
-    for block_index in 0..control.num_blocks {
+    let blocks = (0..control.num_blocks).map(|block_index| {
         if block_index % batch == 0 {
             use rayon::prelude::*;
             let end = (block_index + batch).min(control.num_blocks);
@@ -208,35 +197,109 @@ where
             parsed.reverse();
         }
         let (info, data) = parsed.pop().unwrap();
+        if data.b.iter().any(|r| r.width != equalities) {
+            return Err(bad("sampled B width mismatch"));
+        }
+        let mut bases = [Vec::new(), Vec::new()];
+        for (dst, basis) in bases
+            .iter_mut()
+            .zip([data.bilinear_bases_even, data.bilinear_bases_odd])
+        {
+            if basis.iter().any(|r| r.len() != info.num_points) {
+                return Err(bad("sampled basis width mismatch"));
+            }
+            let size = basis
+                .len()
+                .checked_mul(info.num_points)
+                .ok_or_else(|| bad("sampled basis size overflow"))?;
+            dst.reserve(size);
+            if !basis.is_empty() {
+                for k in 0..info.num_points {
+                    dst.extend(basis.iter().map(|r| r[k].0));
+                }
+            }
+        }
+        Ok(sdpx_pmp::SampledColumns {
+            dim: info.dim,
+            points: info.num_points,
+            width: equalities,
+            bases,
+            b: data.b.into_iter().map(|r| r.entries).collect(),
+            c: data.c.into_iter().map(|d| d.0).collect(),
+        })
+    });
+    assemble(objective_constant, rhs, blocks)
+}
+
+/// Build the same structured conic input as `read_sdpb_sampled`, without a
+/// serialization round trip. Columns use the normalization's pivot ordering.
+pub fn sampled_from_numeric<T: FloatT>(
+    objective: &sdpx_pmp::Normalization<T>,
+    blocks: impl IntoIterator<Item = sdpx_pmp::SampledColumns<T>>,
+) -> Result<SampledJsonProblem<T>, SolverError> {
+    assemble(
+        objective.constant,
+        objective.rhs.clone(),
+        blocks.into_iter().map(Ok),
+    )
+}
+
+fn assemble<T: FloatT>(
+    objective_constant: T,
+    mut rhs: Vec<T>,
+    blocks: impl Iterator<Item = Result<sdpx_pmp::SampledColumns<T>, SolverError>>,
+) -> Result<SampledJsonProblem<T>, SolverError> {
+    let equalities = rhs.len();
+    let mut cones = Vec::new();
+    if equalities > 0 {
+        cones.push(SupportedConeT::ZeroConeT(equalities));
+    }
+    let mut q = Vec::new();
+    let mut colptr = vec![0];
+    let mut rowval = Vec::new();
+    let mut nzval = Vec::new();
+    let mut sampled = Vec::new();
+    let mut grams = Vec::new();
+    let mut rows = equalities;
+    for (block_index, block) in blocks.enumerate() {
+        let data = block?;
+        let info = BlockInfo {
+            dim: data.dim,
+            num_points: data.points,
+        };
         let count = triangle(info.dim)?
             .checked_mul(info.num_points)
             .ok_or_else(|| bad("sampled column count overflow"))?;
         if info.dim == 0 || info.num_points == 0 || data.c.len() != count || data.b.len() != count {
             return Err(bad("inconsistent sampled block dimensions"));
         }
+        if data.width != equalities {
+            return Err(bad("sampled B width mismatch"));
+        }
         let column_start = q.len();
-        for (Decimal(c), b) in data.c.into_iter().zip(data.b) {
-            if b.width != equalities {
-                return Err(bad("sampled B width mismatch"));
+        for (c, b) in data.c.into_iter().zip(data.b) {
+            if !c.is_finite()
+                || b.last().is_some_and(|e| e.0 >= equalities)
+                || b.windows(2).any(|w| w[0].0 >= w[1].0)
+                || b.iter().any(|v| !v.1.is_finite())
+            {
+                return Err(bad("invalid sampled column"));
             }
             q.push(c);
-            for (row, value) in b.entries {
+            for (row, value) in b {
                 rowval.push(row);
                 nzval.push(value);
             }
             colptr.push(nzval.len());
         }
-        for (parity, basis) in [data.bilinear_bases_even, data.bilinear_bases_odd]
-            .into_iter()
-            .enumerate()
-        {
-            if basis.is_empty() {
+        for (parity, values) in data.bases.into_iter().enumerate() {
+            if values.is_empty() {
                 continue;
             }
-            let height = basis.len();
-            if basis.iter().any(|r| r.len() != info.num_points) {
-                return Err(bad("sampled basis width mismatch"));
+            if values.len() % info.num_points != 0 || !values.iter().all(|x| x.is_finite()) {
+                return Err(bad("invalid sampled basis"));
             }
+            let height = values.len() / info.num_points;
             let side = info
                 .dim
                 .checked_mul(height)
@@ -244,15 +307,6 @@ where
             let end = rows
                 .checked_add(triangle(side)?)
                 .ok_or_else(|| bad("sampled row count overflow"))?;
-            let size = height
-                .checked_mul(info.num_points)
-                .ok_or_else(|| bad("sampled basis size overflow"))?;
-            let mut values = Vec::with_capacity(size);
-            for k in 0..info.num_points {
-                for row in &basis {
-                    values.push(row[k].0);
-                }
-            }
             sampled.push(SampledBlock {
                 row_start: rows,
                 column_start,

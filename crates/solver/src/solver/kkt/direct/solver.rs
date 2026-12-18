@@ -612,6 +612,15 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         (&k.colptr[..=self.n], &k.rowval[..len], &mut k.nzval[..len])
     }
 
+    #[cfg(feature = "serde")]
+    pub(crate) fn replace_border(&mut self, values: &[T]) -> bool {
+        if self.map.A.len() != values.len() {
+            return false;
+        }
+        _update_values(&mut self.ldlsolver, &mut self.KKT, &self.map.A, values);
+        true
+    }
+
     pub(crate) fn kkt_matrix(&self) -> &CscMatrix<T> {
         &self.KKT
     }

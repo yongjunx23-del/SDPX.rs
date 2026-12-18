@@ -199,18 +199,33 @@ fn forward_solve<T: Scalar>(l_hat: &[T], np: usize, rhs: &[T]) -> Option<Vec<T>>
 fn chol_solve<T: Scalar>(scale: T, l_hat: &[T], np: usize, rhs: &[T]) -> Option<Vec<T>> {
     let mut w = forward_solve(l_hat, np, rhs)?;
     for i in (0..np).rev() {
-        let mut acc = w[i];
+        // Solve L_hatᵀ w = u / scale. The tail of w is already scaled.
+        let mut acc = w[i] / scale;
         for k in i + 1..np {
             acc -= l_hat[k * np + i] * w[k];
         }
         acc /= l_hat[i * np + i];
-        acc /= scale;
         if !acc.is_finite() {
             return None;
         }
         w[i] = acc;
     }
     Some(w)
+}
+
+/// Solve a positive-definite normal system and bound its smallest eigenvalue.
+/// Only the lower triangle is read. Callers that assembled the Gram matrix
+/// numerically must subtract their own formation-error allowance.
+pub fn solve_gram_with_bound<T: Scalar>(g: &[T], n: usize, rhs: &[T]) -> Option<(Vec<T>, T)> {
+    if rhs.len() != n {
+        return None;
+    }
+    let (scale, l, _, inv_frob_sq) = scaled_cholesky_with_inv_frob_sq(g, n, false)?;
+    let lower = scale * (T::one() / inv_frob_sq - T::from_usize(4 * n * n)? * T::epsilon());
+    if !lower.is_finite() || lower <= T::zero() {
+        return None;
+    }
+    Some((chol_solve(scale, &l, n, rhs)?, lower))
 }
 
 /// Evaluate `q_k^T ((Y_{rs} + Y_{sr})/2) q_k` and an absolute-value sum for
@@ -529,6 +544,22 @@ mod tests {
             e >>= 1;
         }
         out
+    }
+
+    #[test]
+    fn non_unit_gram_scale_must_not_rescale_the_completed_tail() {
+        // G=[[4,2],[2,3]], x=(1,2). A unit diagonal Gram or a single
+        // sample cannot expose a second division by the scale.
+        for scale in [0.125, 1.0, 32.0] {
+            let (x, lb) = solve_gram_with_bound(
+                &[4. * scale, 0., 2. * scale, 3. * scale],
+                2,
+                &[8. * scale, 8. * scale],
+            )
+            .unwrap();
+            assert!((x[0] - 1.0_f64).abs() < 1e-14 && (x[1] - 2.0_f64).abs() < 1e-14);
+            assert!(lb > 0.0 && lb < 1.44 * scale);
+        }
     }
 
     #[test]

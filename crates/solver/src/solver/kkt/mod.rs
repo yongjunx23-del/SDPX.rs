@@ -118,6 +118,16 @@ pub trait KKTSolver<T: FloatT>: HasLinearSolverInfo {
     fn escalate_regularization(&mut self) -> bool {
         false
     }
+    /// Replace the numerical equality border without changing the elimination
+    /// tree or the symbolic KKT layout. Unsupported forms return false.
+    #[cfg(feature = "serde")]
+    fn refresh_sampled(
+        &mut self,
+        _operator: std::sync::Arc<crate::solver::SampledOperator<T>>,
+        _new_basis: bool,
+    ) -> bool {
+        false
+    }
     fn set_sampled_operator(
         &mut self,
         _operator: std::sync::Arc<crate::solver::SampledOperator<T>>,

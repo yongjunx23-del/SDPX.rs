@@ -116,8 +116,9 @@ where
             ],
         };
         let summary = ResidualSummary::compute(owner, pool.as_deref());
-        let data_norm =
-            (data.sampled_input || data.boost_input.is_some()) && T::epsilon() < (1e-20).as_T();
+        let data_norm = data.data_scaled_residuals
+            || ((data.sampled_input || data.boost_input.is_some())
+                && T::epsilon() < (1e-20).as_T());
         self.update_from_summary(
             &summary,
             variables.τ,
