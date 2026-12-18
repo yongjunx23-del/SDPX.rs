@@ -22,9 +22,9 @@ One unified solver spans the five main cone families of the numerical bootstrap:
 
 | Conic Family | Cone $\mathcal{K}$ | Physics Bootstrap Applications | Precision Regime |
 | :--- | :--- | :--- | :--- |
-| **LP** | $\mathcal{K}_0 \times \mathbb{R}_+^m$ | 4D EFT dispersive positivity bounds & crossing null constraints | `f64`, 128–256-bit |
+| **LP** | $\mathcal{K}_0 \times \mathbb{R}_+^m$ | Smeared EFT bounds with a gravitational pole ($D\geq 5$) | `f64`, 128–256-bit |
 | **SOCP** | $\prod_k \mathcal{Q}_{d_k}$ (auto $SO^+(1,1)$ boost + 2-row $\mathcal{Q}_3$) | Nonperturbative 4D $S$-matrix bootstrap ($\|S_\ell(s)\|^2 \le 1$) | `f64`, 256–512-bit |
-| **SDP** | $\prod_b \mathbb{S}_+^{r_b}$ (`svec` upper-triangular) | Quantum mechanics, matrix models, 3D $\mathrm{SU}(2)$ lattice Yang–Mills | `f64` & 128–512-bit |
+| **SDP** | $\prod_b \mathbb{S}_+^{r_b}$ (`svec` upper-triangular) | Planar two-matrix quantum mechanics and 3D/4D $\mathrm{SU}(2)$ lattice Yang–Mills | `f64` & 128–512-bit |
 | **PMP** | Continuous $M_j(\Delta) \succeq 0 \xrightarrow{\text{SOS}}$ sampled $\mathbb{S}_+^{r_b}$ | Conformal & modular bootstraps (`sdpx-pmp2sdp` + factored solve) | 256–1024-bit (+ MPI) |
 | **ORE / ORL** | $\mathcal{K}_{\mathrm{ORE}}(r)$, $\mathcal{K}_{\mathrm{ORL}}(r, m)$ (nonsymmetric) | Finite-temperature KMS thermal bootstrap ($T \succeq D_{\mathrm{op}}(A\|\tilde{B})$) | `f64`, 128–256-bit |
 
@@ -122,14 +122,15 @@ Use `sdpx_arithmetic::Bits256` / `Bits512` / `MpFloat<N>` in place of `f64` for 
 
 ## Physics Benchmarks
 
-All six physics benchmark suites from Section 4 of the accompanying JHEP paper are packaged in [`benchmarks/`](benchmarks/):
+[Build and run the six benchmarks](benchmarks/README.md) with one driver. It can solve from memory, export JSON and compact binary inputs, or replay a saved problem with its original objective convention.
 
-- [`benchmarks/lp_eft/`](benchmarks/lp_eft/) — 4D scalar EFT dispersive positivity LP (`f64`, 128, 256-bit vs. MOSEK 11.1)
-- [`benchmarks/socp_smatrix4d/`](benchmarks/socp_smatrix4d/) — Single-center 4D scalar $S$-matrix SOCP ($N_{\max}=20$–$52$, built-in `RNS-BLAS` QR) & 2D warm-start scan (vs. `scone 0.2.0`)
-- [`benchmarks/sdp_matrix_quartic/`](benchmarks/sdp_matrix_quartic/) — 512-bit ground-state ($T=0$) 1D quartic oscillator SDP ($L=8,12,16$ vs. `SDPA-OMP`)
-- [`benchmarks/ore_thermal_mqm/`](benchmarks/ore_thermal_mqm/) — Finite-temperature ($\beta=1$) 1D quartic oscillator KMS bootstrap via $\mathcal{K}_{\mathrm{ORE}}$ ($L=4$–$16$ vs. `QICS`)
-- [`benchmarks/sdp_su2_lym/`](benchmarks/sdp_su2_lym/) — 3D $\mathrm{SU}(2)$ lattice Yang–Mills Wilson-loop SDP ($L=10,12,14$ vs. MOSEK 11.2.2)
-- [`benchmarks/pmp_ising3d/`](benchmarks/pmp_ising3d/) — 3D Ising $(\sigma,\epsilon)$ conformal bootstrap PMP: $\Lambda=27$ precision ablation & scaling (vs. `SDPB 3.1`) + $\Lambda=11$ 81-point 2D island scan
+```sh
+python3 benchmarks/build.py
+python3 benchmarks/bench.py sdp_matrix_quartic --L 8 --mass 1 --lambda 1 --precision 256 --threads 4
+python3 benchmarks/bench.py ore_thermal_mqm --L 8 --mass 1 --lambda 1 --beta 1 --bound upper
+```
+
+The ground-state and thermal tests bound the internal energy per $N^2$ of a massive large-N bosonic **two-matrix** Hamiltonian. The ground state obeys Gauss's law. The thermal test takes the ungauged Gibbs trace. The other models cover smeared gravitational positivity, raw-basis S-matrix unitarity, SU(2) Wilson loops and Ising PMPs. The [Rust Ising navigator](benchmarks/README.md#ising-navigator) traces the mixed-correlator island in memory.
 
 ## Documentation
 

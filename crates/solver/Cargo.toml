@@ -17,6 +17,7 @@ amd            = "0.2.2"
 enum_dispatch  = "0.3.8"
 num-traits     = "0.2"
 sdpx-arithmetic = { path = "../arithmetic" }
+sdpx-pmp = { path = "../pmp", optional = true }
 thiserror      = "1.0"
 
 
@@ -40,7 +41,7 @@ system-gmp = ["sdpx-arithmetic/system-gmp"]
 extra-cones = []
 
 # enable reading / writing of problems from json files 
-serde = ["dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
+serde = ["dep:sdpx-pmp", "dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
 
 # BLAS/LAPACK are always linked. Without one of these provider features,
 # build.rs links Accelerate on macOS and the system dynamic OpenBLAS on other
@@ -125,6 +126,11 @@ name = "bootstrap"
 path = "examples/rust/example_bootstrap.rs"
 
 [[example]]
+name = "physics"
+path = "../../benchmarks/native.rs"
+required-features = ["serde"]
+
+[[example]]
 name = "json"
 path = "examples/rust/example_json.rs"
 required-features = ["serde"]
@@ -172,6 +178,5 @@ required-features = ["serde"]
 # ------------------------------
 [dev-dependencies]
 tempfile = "3"
-sdpx-pmp = { path = "../pmp" }
 
 

@@ -37,7 +37,9 @@
 
 #include <gmp.h>
 #include <mpfr.h>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 #include "sdpx.h"
 
 namespace {
@@ -93,6 +95,13 @@ inline void write_le_u64(uint8_t *dst, uint64_t u) {
 }
 
 void encode_mpfr_wire(const mpfr_t x_in, mpfr_prec_t target_prec, int n_limbs, uint8_t *out) {
+    if (target_prec == 53) {
+        const double x = mpfr_get_d(x_in, MPFR_RNDN);
+        uint64_t raw;
+        std::memcpy(&raw, &x, sizeof(raw));
+        write_le_u64(out, raw);
+        return;
+    }
     mpfr_t x;
     mpfr_init2(x, target_prec);
     mpfr_set(x, x_in, MPFR_RNDN);
@@ -885,7 +894,7 @@ PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta
     pk.n = prob.n_var;
     pk.m = 3 * prob.n_disc;
     pk.n_limbs = prec_bits / 64;
-    pk.elem_bytes = 12 + static_cast<size_t>(pk.n_limbs) * 8;
+    pk.elem_bytes = prec_bits == 53 ? 8 : 12 + static_cast<size_t>(pk.n_limbs) * 8;
 
     encode_q_angle(prob, theta_rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
 
@@ -931,6 +940,35 @@ PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta
     }
     mpfr_clears(one, zero, neg_re, (mpfr_ptr)0);
     return pk;
+}
+
+// Stream the existing FFI buffers straight into the native benchmark driver.
+// SDPXB v1 uses little endian, 64-bit CSC indices, and no settings here.
+void emit_problem(const PackedProblem &pk, int bits) {
+    uint64_t tag = 0;
+    uint32_t width = 0;
+    if (sdpx_wire_info(bits, &tag, &width) || width != pk.elem_bytes)
+        throw std::runtime_error("unsupported SDPX scalar layout");
+    auto bytes = [](const void *p, size_t size) {
+        if (size && std::fwrite(p, 1, size, stdout) != size)
+            throw std::runtime_error("failed to write SDPXB stream");
+    };
+    auto u32 = [&](uint32_t x) { uint8_t b[4]; write_le_i32(b, x); bytes(b, 4); };
+    auto u64 = [&](uint64_t x) { uint8_t b[8]; write_le_u64(b, x); bytes(b, 8); };
+    bytes("SDPXB\0\1\0", 8);
+    u32(bits == 53 ? 0 : 2);
+    u32(width);
+    u64(bits == 53 ? 0 : tag);
+    u64(pk.n); u64(pk.m); u64(0); u64(pk.a_rowval.size());
+    u64(pk.cones.size()); u64(0); u64(0);
+    for (auto &cone : pk.cones) { u32(cone.kind); u32(0); u64(cone.dim); }
+    for (auto x : pk.p_colptr) u64(x);
+    bytes(pk.q_buf.data(), pk.q_buf.size());
+    for (auto x : pk.a_colptr) u64(x);
+    for (auto x : pk.a_rowval) u64(x);
+    bytes(pk.a_nzval.data(), pk.a_nzval.size());
+    bytes(pk.b_buf.data(), pk.b_buf.size());
+    if (std::fflush(stdout)) throw std::runtime_error("failed to flush SDPXB stream");
 }
 
 bool audit_wire(sdpx_handle *solver, const PackedProblem &pk, const Problem &prob,
@@ -1207,13 +1245,14 @@ int main(int argc, char **argv) try {
     int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
     int prec = 256, guard_prec = 768, threads = 64, use_qr = 0, max_iter = 250;
     int warm_scan = 0, scan_angles = 6;
-    bool primal_start = false;
+    bool primal_start = false, emit = false;
     double gap_tol = 1e-12, feas_tol = -1.0, scan_step = 3.0, scan_gamma = 10.0;
     std::string tag = "rho", dump_raw = "", dump_qr = "", precs_csv = "";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--nmax" && i + 1 < argc) Nmax = std::atoi(argv[++i]);
+        if (a == "--emit-sdpxb") emit = true;
+        else if (a == "--nmax" && i + 1 < argc) Nmax = std::atoi(argv[++i]);
         else if (a == "--lcut" && i + 1 < argc) Lcut = std::atoi(argv[++i]);
         else if (a == "--ngrid" && i + 1 < argc) Ngrid = std::atoi(argv[++i]);
         else if (a == "--nq" && i + 1 < argc) Nq = std::atoi(argv[++i]);
@@ -1256,10 +1295,23 @@ int main(int argc, char **argv) try {
         return 1e-80;
     };
 
+    if (emit && (prec_list.size() != 1 || !precs_csv.empty() || guard_prec < prec || use_qr))
+        throw std::runtime_error("emit requires one precision, guard >= precision, original basis");
+    if (!emit && std::find(prec_list.begin(), prec_list.end(), 53) != prec_list.end())
+        throw std::runtime_error("use --emit-sdpxb for Float64");
+#ifdef _OPENMP
     omp_set_num_threads(threads);
+#endif
     auto tg0 = Clock::now();
     Problem prob = build_rho_problem(Nmax, Lcut, Ngrid, Nq, guard_prec);
     auto tg1 = Clock::now();
+    if (emit) {
+        const auto pk = pack_sdpx_problem(prob, prec);
+        auto end = Clock::now();
+        emit_problem(pk, prec);
+        std::fprintf(stderr, "RHO_GEN %.9f %zu\n", elapsed_sec(tg0, end), prob.spins.size());
+        return 0;
+    }
     std::printf("GEN_RHO tag=%s Nmax=%d Lcut=%d Lmax=%d n_spins=%zu Ngrid=%d n_var=%d n_disc=%d guard_prec=%d gen_s=%.3f\n",
                 tag.c_str(), Nmax, Lcut, prob.spins.back(), prob.spins.size(), Ngrid,
                 prob.n_var, prob.n_disc, guard_prec, elapsed_sec(tg0, tg1));

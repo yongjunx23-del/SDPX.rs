@@ -1,65 +1,170 @@
-# SDPX.rs Physics Bootstrap Benchmark Suite
+# Physics benchmarks
 
-Self-contained generators and benchmark drivers covering every conic family in the
-`SDPX.rs` hierarchy (**LP → SOCP → SDP → PMP → ORE**), matching Section 4 (Tables 2–8
-and Figures 6–8) of the accompanying JHEP paper.
-
-| Directory | Cone Family | Physics Problem | Precision | Reference Solver(s) |
-| :--- | :--- | :--- | :--- | :--- |
-| [`lp_eft/`](lp_eft/) | **LP** ($\mathcal{K}_0 \times \mathbb{R}_+^m$) | 4D massless scalar EFT dispersive positivity bounds (high-order null constraints, Table 2) | `f64`, 128, 256-bit | MOSEK 11.1 |
-| [`socp_smatrix4d/`](socp_smatrix4d/) | **SOCP** ($\mathcal{Q}_3$ unitarity discs) | 4D massive scalar $S$-matrix bootstrap: single-center $\rho$-ansatz + $\alpha_{\mathrm{th}}$ ($N_{\max}=20$–$52$, Table 3) & 2D $(-c_0, c_2)$ warm-start scan (Figure 6) | 256, 512-bit MPFR (original basis by default) | `scone 0.2.0` |
-| [`sdp_matrix_quartic/`](sdp_matrix_quartic/) | **SDP** ($\mathbb{S}_+^r$, ill-conditioned) | Ground-state ($T=0$) 1D quartic oscillator ($H = -Q^2 + x^2 + g x^4$, $L=8,12,16$, Table 4) | 512-bit MPFR | `SDPA-OMP` (`sdpa-gmp-omp`) |
-| [`ore_thermal_mqm/`](ore_thermal_mqm/) | **ORE** ($\mathcal{K}_{\mathrm{ORE}}$) | Finite-temperature ($\beta=1$) 1D quartic oscillator KMS bootstrap ($L=4$–$16$, Table 5) | `f64`, 128, 256-bit | `QICS` |
-| [`sdp_su2_lym/`](sdp_su2_lym/) | **SDP** ($\mathbb{S}_+^r$, well-conditioned) | 3D $\mathrm{SU}(2)$ lattice Yang–Mills Wilson-loop bootstrap ($L=10,12,14$, Table 6) | `f64` | MOSEK 11.2.2 |
-| [`pmp_ising3d/`](pmp_ising3d/) | **PMP** (sampled PSD) | 3D Ising $(\sigma,\epsilon)$ conformal bootstrap: $\Lambda=27$ precision ablation (Table 7, Figure 7), $1024$-bit scaling (Table 8), & $\Lambda=19$ closed-island warm-started $\Sigma$-navigator trace (Figure 8) | 256, 512, 1024-bit MPFR | `SDPB 3.1` |
-
-## Quick Build & Run
-
-Build `sdpx`, `sdpx-pmp2sdp`, `sdpx-bootstrap`, and the C-ABI v4 shared library `libsdpx`:
+All six families use [bench.py](bench.py). Build from the repository root
+with Python 3.10+, `mpmath`, Rust, the locked crates and a C++17 compiler.
+The S-matrix generator links the MPFR and GMP archives built by Cargo.
+Linux also needs OpenMP. On macOS pass `--omp-root PATH` for parallel
+generation. Solver thread selection is independent.
 
 ```sh
-cargo build --release -p sdpx-solver --bin sdpx
-cargo build --release -p sdpx-pmp
-cargo build --release -p sdpx-ffi
+python3 benchmarks/build.py
+python3 benchmarks/bench.py lp_eft --dim 5 --degree 8 --precision 128
+python3 benchmarks/bench.py socp_smatrix4d --nmax 28 --lcut 12 --ngrid 300 --precision 256 --threads 32
+python3 benchmarks/bench.py sdp_su2_lym --dim 4 --lambda 2 --beta 2 --bound upper --threads 16
+python3 benchmarks/bench.py sdp_matrix_quartic --L 8 --mass 1 --lambda 1 --precision 256
+python3 benchmarks/bench.py ore_thermal_mqm --L 9 --mass 1 --lambda 1 --beta 1 --precision 512
+python3 benchmarks/bench.py pmp_ising3d --input ising.xml --threads 64 --precision 1024
 ```
 
-- **C++ zero-copy FFI benchmarks** (`lp_eft`, `socp_smatrix4d`, `sdp_matrix_quartic`):
-  link against `libsdpx` and Cargo's bundled MPFR and GMP. The 4D scalar
-  S-matrix benchmark sends the original unitarity rows to SDPX by default.
-  Set `--lcut` to a nonnegative even integer to preserve the even-spin
-  schedule through the high-spin tail. Use `--qr 1` or `--dump-qr PATH`
-  to compare with external QR. Both routes
-  audit the returned point against the original rows.
-  ```sh
-  mpfr=$(find target/release/build -path '*/gmp-mpfr-sys-*/out/lib/libmpfr.a' -print -quit)
-  test -n "$mpfr" || exit 1
-  gmp=${mpfr%/lib/libmpfr.a}
-  g++ -O3 -std=c++17 -fopenmp -Iinclude -I"$gmp/include" benchmarks/socp_smatrix4d/smatrix_rho_bench.cpp \
-      -Ltarget/release -Wl,-rpath,'$ORIGIN/target/release' -lsdpx "$mpfr" "$gmp/lib/libgmp.a" -lm -o smatrix_rho_bench
-  ./smatrix_rho_bench --nmax 28 --lcut 12 --ngrid 300 --prec 256 --threads 64 --warm-scan 1
-  ```
-- **3D $\mathrm{SU}(2)$ Lattice Yang–Mills** (`sdp_su2_lym`):
-  ```sh
-  python3 benchmarks/sdp_su2_lym/generate_su2_lym.py --dim 3 --L 12 --beta 2.0 --out su2_L12.json
-  target/release/sdpx su2_L12.json --precision 53 --threads 16 --output su2_L12.out.json
-  ```
-- **Thermal Quantum Mechanics** (`ore_thermal_mqm`):
-  based on the `QICS` thermal bootstrap formulation kindly shared by Yuan Xin; run:
-  ```sh
-  python3 benchmarks/ore_thermal_mqm/run_thermal_mqm.py target/release/sdpx ./work_thermal 16
-  ```
-- **3D Ising Conformal Bootstrap PMPs** (`pmp_ising3d`):
-  ```sh
-  # Lambda=27 end-to-end precision ablation (256 / 512 / 1024 bits) or multi-core scaling
-  ./benchmarks/pmp_ising3d/run_ising3d_pmp_e2e.sh /path/to/ising_L27_pmp.xml 64 256
-  ./benchmarks/pmp_ising3d/run_ising3d_pmp_e2e.sh /path/to/ising_L27_pmp.xml 64 1024
+Run `python3 benchmarks/bench.py --help` for the catalogue or `--list` for
+the JSON version with the default precisions. The six commands cover seven
+workloads.
 
-  # Lambda=11 81-point 2D (Delta_sigma, Delta_eps) island scan (16 workers x 4 cores)
-  python3 benchmarks/pmp_ising3d/run_ising3d_island_scan.py \
-      --pycftboot-dir /path/to/pycftboot --workers 16 --threads-per-worker 4
+| Command | Problem | Observable | Main resolution controls |
+|---|---|---|---|
+| `lp_eft` | LP, smeared gravity | $g_2$ or $g_3$ | `--degree`, energy, spin and impact grids |
+| `socp_smatrix4d` | SOCP, identical scalars | $T(4/3,4/3,4/3)/(32\pi)$ | `--nmax`, `--lcut`, `--ngrid`, `--nq` |
+| `sdp_su2_lym` | SDP, lattice SU(2) | plaquette | `--dim`, `--L` or `--lambda` |
+| `sdp_matrix_quartic` | SDP, massive planar singlet | ground energy $E_0/N^2$ | `--L` |
+| `ore_thermal_mqm` | ORE, ungauged massive planar Gibbs state | internal energy $E(\beta)/N^2$ | `--L`, `--beta` |
+| `pmp_ising3d --input FILE` | fixed PMP | supplied objective | supplied truncation |
+| `pmp_ising3d` | repeated PMP, Rust navigator | zero contour in $(\Delta_\sigma,\Delta_\epsilon)$ | `--lambda`, `--nav-tol` |
 
-  # Lambda=19 (512-bit, unfixed OPE ratio) closed-island Sigma-navigator + cold-vs-warm trace (Figure 8)
-  cd benchmarks/pmp_ising3d/ising3d_navigator_rs
-  cargo run --release -- --lambda 19 --threads 64 --tol-gap 1e-16 --tol-feas 1e-26 --out navigator_L19.json
-  cargo run --release -- --lambda 19 --threads 64 --tol-gap 1e-16 --tol-feas 1e-26 --warm-only --trace-only --dir -1 --start-ds 0.518229 --start-de 1.413168 --out navigator_L19_se.json
-  ```
+## Generate, solve and replay
+
+```sh
+python3 benchmarks/bench.py sdp_matrix_quartic --L 8 --bound upper --precision 256 \
+  --export h.json --export h.sdpxb --solve --point solution.json --result run.json
+python3 benchmarks/bench.py sdp_matrix_quartic --read h.sdpxb --threads 8
+```
+
+* Without `--export`, solve directly. With one or more exports, add `--solve`
+  to solve the same in-memory problem. Keep the SHA-256 checked
+  `FILE.bench.json` alongside each export to preserve the sign, objective
+  offset and precision on replay. A bare conic file has only the solver's
+  objective convention. Use `--read` for a saved problem and `--input` for a
+  PMP (XML, JSON or a sampled directory).
+* `--bound lower|upper` refers to the physical quantity. Most models support
+  `--precision 53|128|256|512|1024`, `--threads N`, `--tol-feas`, `--tol-gap`,
+  `--max-iter` and `--settings FILE`. Use `MODEL --help` for model defaults.
+  For development, give both build and run `--profile fast`.
+* The Python models stream coefficients once to the native Rust driver.
+  The C++ generator streams binary rows, and the Rust PMP driver samples
+  directly in memory. No problem file is needed for a solve.
+* The driver prints a single `sdpx.benchmark.v1` JSON object. `value` and
+  `dual_value` include the physical sign and all offsets. High-precision
+  numbers are decimal strings. `gen_s` measures generation, `prep_s`
+  solver construction, `solve_s` the solve and `audit_s` the external
+  check. `total_s` includes orchestration. Piped generation can overlap
+  loading. `peak_rss_bytes` is the largest observed process high-water
+  mark, not a simultaneous process-tree measurement.
+* A solve exits with 0 only for an accepted result, 2 for a failed numerical
+  check and 1 for an execution error. Generation alone has null solve fields.
+  `residuals` uses the **unequilibrated** original conic data. Both
+  `||Ax+s-b||∞/(1+||b||∞)` and `||Aᵀz+q||∞/(1+||q||∞)` must pass, as
+  must the objective gap and `|sᵀz|`. `AlmostSolved` is insufficient.
+  A numerical audit is distinct from a rigorous bound in the continuum
+  theory. Model-specific diagnostics are computed during direct solves.
+
+## Smeared gravitational positivity
+
+[gravity.py](lp_eft/gravity.py) uses the improved twice-subtracted kernel
+of [Caron-Huot et al., eq. (3.8)](https://arxiv.org/pdf/2102.08951#page=14).
+Set `--gravity` to $8\pi G_N$ and `--mass` to the gap $M$. The low-energy
+polynomial is $8\pi G_N/p^2+2g_2+g_3p^2$. Bound $g_2$ from below at fixed
+`--g3`, or use `--observable g3 --g2 VALUE` for either side.
+
+For $D\ge5$ and $x=p/M$ the measure is
+$x^{D-3}(1-x)^\beta q(x)\,dx$. The pole leaves the integrable weight
+$x^{D-5}(1-x)^\beta$. The coefficients multiply shifted
+$P_j^{(\beta,D-5)}(2x-1)$. Gauss–Jacobi quadrature uses guard bits and
+checks polynomial moments against exact rationals. The smallest integer
+$\beta>(D-1)/2$ is $\lceil D/2\rceil$. This makes the upper-endpoint
+oscillation subleading to the first possible nonlocal term, proportional
+to $-[(1-x)^\beta q(x)]'_{x=0}$.
+
+The tail is constrained even if that derivative vanishes. In the first odd
+$d\ge D-2$, integration by parts gives the exact radial transform times
+a positive factor as $A+B\cos k+C\sin k$, $k=bM$. Bernstein coefficients
+of $A\pm B\pm C$ certify the entire interval $0\le k_{\rm cut}/k\le1$.
+In even transverse dimension the sufficient condition follows by restricting
+a positive-definite radial kernel from one dimension higher. The report
+separates the raw minimum, the size of any witness repair and the independently
+renormalized rational witness. `--b-max` sets the junction, `--tail-splits`
+subdivides the certificate. Finite masses, spins and finite impact parameters
+are **sampled**. Refine `--mass-nodes`, `--jmax` and `--b-nodes` to check
+sensitivity. The analytic tail does not fill gaps in these grids.
+
+## S-matrix and Wilson loops
+
+* [S-matrix](socp_smatrix4d/smatrix_rho_bench.cpp) uses the original
+  single-centre rho basis and partial-wave unitarity discs. The native
+  stream skips external QR. The standalone C++ driver retains its C-ABI
+  scan and comparison modes.
+* [SU(2)](sdp_su2_lym/generate_su2_lym.py) supports `--L` and the recursive
+  `--lambda` hierarchy of [Kazakov and Zheng](https://arxiv.org/abs/2404.16925)
+  with $L_{\max}=8\Lambda$. Use `--dim 3` or `4`. Dimension 2 also
+  reports $I_2(\beta)/I_1(\beta)$ for the infinite-lattice plaquette.
+  The construction includes site, link and diagonal reflections, a
+  hyperoctahedral little-group decomposition and path reversal at zero
+  displacement. Loop and backtrack equations are eliminated over the
+  rationals. Quaternion samples guide facial reduction. A rank decision
+  alone cannot delete a direction. Full rows are reconstructed for
+  `checks.sd_residual`.
+
+## Massive two-matrix quantum mechanics
+
+[The model and its sectors](MATRIX_MODEL.md) are shared by the ground-state
+SDP and the thermal operator-relative-entropy (ORE) problem. Both optimize
+**internal energy per $N^2$**. Use `--mass` for $m>0$, `--lambda` for
+$g_{\rm YM}^2N\ge0$, and `--L` for weighted degree. The ground state obeys
+Gauss's law. The thermal trace is ungauged, with `--beta` the inverse
+temperature. `checks` includes the kinetic term, extent, commutator term
+and virial residual. At zero coupling the two exact answers are $m$ and
+$m\coth(\beta m/2)$. Larger ORE blocks automatically use the solver's
+matrix-free path. Inspect `matrix_free_ore` in the report.
+
+Add `--certify` on a direct solve for an outward energy bound. Read
+`certificate.energy` after checking `accepted`. The extra time is reported
+as `cert_s`. The replay command rebuilds the rational pencils and verifies
+the saved dual weights independently of the numerical solution.
+
+```sh
+python3 benchmarks/bench.py ore_thermal_mqm --L 8 --mass 1 --lambda 1 --beta 1 \
+  --precision 256 --bound upper --certify --result energy.json
+python3 benchmarks/matrix_certificate.py energy.json
+```
+
+## Ising navigator
+
+Omit `--input` to run the [Rust navigator](pmp_ising3d/ising3d_navigator_rs/)
+or call `target/release/ising3d_navigator` directly. Use `--nav-help` for
+the full CLI. Each saved point is a sampled conic problem.
+
+```sh
+python3 benchmarks/bench.py pmp_ising3d --lambda 11 --mode point --precision 512 --export one.sdpxb --solve
+python3 benchmarks/bench.py pmp_ising3d --lambda 11 --check-optimum --threads 16 --result gradient.json
+python3 benchmarks/bench.py pmp_ising3d --lambda 19 --precision 512 --threads 64 --certify --result island.json
+```
+
+The cutoff is inclusive, $m+2n\le\Lambda$, with $\Lambda=11,19,27$.
+A typed sampling grid feeds a reusable solver. The envelope derivative
+holds the physical functional fixed and differentiates the crossing vector
+and normalization together. See [Navigator Function for the Conformal
+Bootstrap](https://arxiv.org/abs/2104.09518). The optional 1D Chebyshev
+cache for $g_2,g_3$ depends only on $\Delta_\epsilon-\Delta_\sigma$.
+Use `--cheb-nodes 0` for a direct baseline. `--cruise-precision 256` and
+looser search tolerances apply only to predictions. Boundary acceptance
+uses direct recursion, target precision and the original-coordinate audit.
+`--certify` adds opposite-sign checks on both normal offsets. The
+certificates apply to the truncated bootstrap, not the infinite CFT.
+`--replay island.json` holds the coordinates fixed for an A/B timing.
+
+## Checks
+
+```sh
+python3 benchmarks/test_models.py
+python3 benchmarks/sdp_su2_lym/test_generate_su2_lym.py
+python3 benchmarks/test_e2e.py --navigator
+cargo test --workspace --locked --offline --profile fast
+```

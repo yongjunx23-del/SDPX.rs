@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/solver", "crates/ffi", "crates/arithmetic", "crates/pmp"]
+members = ["crates/solver", "crates/ffi", "crates/arithmetic", "crates/pmp", "benchmarks/pmp_ising3d/ising3d_navigator_rs"]
 resolver = "2"
 
 [profile.dev]
