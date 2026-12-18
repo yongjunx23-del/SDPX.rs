@@ -6,6 +6,15 @@ use crate::solver::{
 };
 use rayon::prelude::*;
 
+/// Only internally captured, nearby disc iterates keep their centering
+/// through a change of objective. File checkpoints remain ordinary starts.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RestartKind {
+    Exact,
+    Warm,
+    CenteredDisc,
+}
+
 // ---------------
 // Variables type for default problem format
 // ---------------
@@ -228,7 +237,8 @@ where
         let (n, m) = (self.x.len(), self.s.len());
         let ck = checkpoint::read::<T>(path, n, m)?;
         let mut cones = CompositeCone::new(&data.cones);
-        self.apply_checkpoint(data, &mut cones, None, &ck)
+        self.apply_checkpoint(data, &mut cones, None, &ck, false)
+            .map(|kind| kind == RestartKind::Exact)
     }
 
     /// Validate that `ck` is structurally and numerically compatible with `data`
@@ -305,7 +315,8 @@ where
         cones: &mut CompositeCone<T>,
         residuals: Option<&mut DefaultResiduals<T>>,
         ck: &Checkpoint<T>,
-    ) -> std::io::Result<bool> {
+        centered_disc: bool,
+    ) -> std::io::Result<RestartKind> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         let id = data.checkpoint_identity();
         let (n, m) = (self.x.len(), self.s.len());
@@ -339,7 +350,7 @@ where
             self.τ = ck.tau;
             self.κ = ck.kappa;
             self.fixed_tau = false;
-            return Ok(true);
+            return Ok(RestartKind::Exact);
         }
 
         // Map old variables through original coordinates into the new scaling:
@@ -490,6 +501,22 @@ where
             res_new = max_viol / b_new_scale;
         }
         let perturbation = T::max(res_rx, T::max(res_rz_old, res_new));
+
+        // A centered iterate is already interior. A trace pullback here
+        // can swamp its small complementarity after a nearby objective
+        // change. Check the mapped point, not the old scaling or objective.
+        if centered_disc
+            && m_old == m
+            && ck.structure == id.structure
+            && data.has_wide_disc_boost()
+            && perturbation.is_finite()
+            && perturbation <= (1e-2).as_T()
+            && [&self.s, &self.z]
+                .iter()
+                .all(|v| v.chunks_exact(3).all(|w| w[0] > w[1..].norm()))
+        {
+            return Ok(RestartKind::CenteredDisc);
+        }
 
         // Degree of the old prefix cones (rows 0..m_old).
         let (old_cone_end, merged_nn_tail, first_new_cone) = match cone_match {
@@ -674,7 +701,7 @@ where
             }
         }
 
-        Ok(false)
+        Ok(RestartKind::Warm)
     }
 
     pub(crate) fn calc_mu(

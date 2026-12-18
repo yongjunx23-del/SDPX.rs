@@ -6,7 +6,7 @@ use crate::algebra::*;
 use crate::solver::cones::{CompositeCone, Cone};
 use crate::solver::default::{
     DefaultInfo, DefaultKKTSystem, DefaultProblemData, DefaultResiduals, DefaultSettings,
-    DefaultSolution, DefaultVariables,
+    DefaultSolution, DefaultVariables, RestartKind,
 };
 use crate::solver::kkt::HasLinearSolverInfo;
 #[cfg(feature = "serde")]
@@ -148,11 +148,11 @@ pub struct Solver<T: FloatT> {
     /// (`evaluate`), with its success and strategy, for the next `scale`.
     pub(crate) prescaled: Option<(bool, ScalingStrategy)>,
     /// Optional in-memory warm-start checkpoint (zero-disk warm start for FFI/Rust).
-    pub(crate) restart_checkpoint: Option<Box<crate::solver::core::Checkpoint<T>>>,
+    pub(crate) restart_checkpoint: Option<Box<WarmStart<T>>>,
     /// `(iter, identity)` of the pre-unscale internal iterate preserved in
     /// `self.step_lhs` at the end of the last `solve()`.
     pub(crate) last_iterate_meta: Option<(u32, Identity)>,
-    /// Well-centered mid-solve checkpoint (`1e-6 <= gap_rel <= 1e-2`) captured
+    /// Well-centered mid-solve checkpoint captured
     /// before the solver dives deep onto the cone boundary, used automatically
     /// for nearby-parameter hot starts (`q` / `b` updates) to avoid boundary
     /// sticking while keeping exact continuation on the final iterate.
@@ -220,7 +220,14 @@ impl<T: FloatT> Solver<T> {
     /// Start the next `solve` from an in-memory [`Checkpoint`] (exact
     /// continuation, nearby hot start, or append-cone warm start).
     pub fn set_restart_checkpoint(&mut self, checkpoint: crate::solver::core::Checkpoint<T>) {
-        self.restart_checkpoint = Some(Box::new(checkpoint));
+        self.set_warm_start(WarmStart {
+            checkpoint,
+            centered_disc: false,
+        });
+    }
+
+    fn set_warm_start(&mut self, start: WarmStart<T>) {
+        self.restart_checkpoint = Some(Box::new(start));
         self.callbacks.checkpoint.restart = None;
     }
 
@@ -272,17 +279,23 @@ impl<T: FloatT> Solver<T> {
         &self,
         target_values: u64,
         same_structure: bool,
-    ) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
+    ) -> std::io::Result<WarmStart<T>> {
         let same_values = self
             .last_iterate_meta
             .is_some_and(|(_, id)| id.values == target_values);
         let deep_boundary = self.info.gap_rel.is_finite() && self.info.gap_rel < (1e-10).as_T();
         if same_structure && !same_values && deep_boundary {
             if let Some(ref centered) = self.centered_warm_snapshot {
-                return Ok((**centered).clone());
+                return Ok(WarmStart {
+                    checkpoint: (**centered).clone(),
+                    centered_disc: self.data.has_wide_disc_boost(),
+                });
             }
         }
-        self.snapshot_checkpoint()
+        Ok(WarmStart {
+            checkpoint: self.snapshot_checkpoint()?,
+            centered_disc: false,
+        })
     }
 
     /// Configure this solver to warm-start from `src`'s last solved iterate
@@ -291,14 +304,14 @@ impl<T: FloatT> Solver<T> {
     ///
     /// For exact same-problem continuation (`values_hash` matches), uses the
     /// final solved iterate; for nearby-parameter scans (`q`/`b` changed),
-    /// prefers the centered mid-solve snapshot (`gap_rel ~ 1e-5`) if available
+    /// prefers the centered mid-solve snapshot if available
     /// so boundary overshoots do not stall the next parameter step.
     pub fn warm_start_from(&mut self, src: &Self) -> std::io::Result<()> {
         let same_structure = self.data.n == src.data.n && self.data.m == src.data.m;
         let ckpt =
             src.select_warm_checkpoint(self.data.checkpoint_identity().values, same_structure)?;
-        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
-        self.set_restart_checkpoint(ckpt);
+        DefaultVariables::validate_checkpoint(&self.data, &ckpt.checkpoint)?;
+        self.set_warm_start(ckpt);
         Ok(())
     }
 
@@ -306,8 +319,8 @@ impl<T: FloatT> Solver<T> {
     /// (typically after `update_q` / `update_b` on a persistent handle).
     pub fn warm_start_from_self(&mut self) -> std::io::Result<()> {
         let ckpt = self.select_warm_checkpoint(self.data.checkpoint_identity().values, true)?;
-        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
-        self.set_restart_checkpoint(ckpt);
+        DefaultVariables::validate_checkpoint(&self.data, &ckpt.checkpoint)?;
+        self.set_warm_start(ckpt);
         Ok(())
     }
 
@@ -329,8 +342,8 @@ impl<T: FloatT> Solver<T> {
     /// this problem (exact structure, nearby same-cone structure, or compatible
     /// cone prefix) and precision.
     pub fn check_restart(&self) -> std::io::Result<()> {
-        if let Some(ckpt) = &self.restart_checkpoint {
-            return DefaultVariables::validate_checkpoint(&self.data, ckpt);
+        if let Some(start) = &self.restart_checkpoint {
+            return DefaultVariables::validate_checkpoint(&self.data, &start.checkpoint);
         }
         match &self.callbacks.checkpoint.restart {
             None => Ok(()),
@@ -399,9 +412,16 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.chase_sides = None;
         self.last_iterate_meta = None;
         self.centered_warm_snapshot = None;
+        // Strong Lorentz boosts leave very little dual headroom near the
+        // boundary. Save the earlier interior point for parameter changes.
+        let (lo, hi, residual_limit) = if self.data.has_wide_disc_boost() {
+            ((1e-2).as_T(), T::one(), (1e-2).as_T())
+        } else {
+            ((1e-5).as_T(), (1e-2).as_T(), (1e-3).as_T())
+        };
         self.last_checkpoint_iter = None;
         timeit! {"default start"; {
-            state.continuation = self.start_point();
+            state.restart = self.start_point();
         }}
         timeit! {"IP iteration"; {
         'attempts: loop {
@@ -413,13 +433,10 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         let mut last_residual = None;
         loop {
             self.evaluate(&mut state, &timers);
-            // Record the last well-centered mid-solve iterate (`1e-5 <= gap_rel <= 1e-2`,
-            // or `1e-6 <= gap_rel <= 1e-2` if none yet captured) before deep boundary
-            // convergence / fixed-tau polish so nearby-parameter warm starts avoid
-            // boundary sticking without extra solves.
+            // Keep a fallback if the gap skips the preferred interval.
             let in_sweet_spot = self.info.gap_rel.is_finite()
-                && self.info.gap_rel <= (1e-2).as_T()
-                && (self.info.gap_rel >= (1e-5).as_T()
+                && self.info.gap_rel <= hi
+                && (self.info.gap_rel >= lo
                     || (self.centered_warm_snapshot.is_none()
                         && self.info.gap_rel >= (1e-6).as_T()));
             if state.iter >= 1
@@ -429,8 +446,8 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 && self.variables.τ.is_finite()
                 && self.variables.κ.is_finite()
                 && in_sweet_spot
-                && self.info.res_primal <= (1e-3).as_T()
-                && self.info.res_dual <= (1e-3).as_T()
+                && self.info.res_primal <= residual_limit
+                && self.info.res_dual <= residual_limit
             {
                 let id = *snapshot_id.get_or_insert_with(|| self.data.checkpoint_identity());
                 if let Ok(snap) = self.variables.snapshot_checkpoint(&self.data, state.iter, id) {
@@ -499,7 +516,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             }
             if self.settings.fixed_tau_phase
                 && !self.variables.fixed_tau
-                && !self.has_restart()
+                && matches!(state.restart, None | Some(RestartKind::CenteredDisc))
                 && switch.observe(
                     gap,
                     tau,
@@ -634,10 +651,17 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
     }
 }
 
+/// The source of an in-memory point matters. User-supplied and file
+/// checkpoints never acquire the internal centering hint.
+pub(crate) struct WarmStart<T: FloatT> {
+    checkpoint: crate::solver::core::Checkpoint<T>,
+    centered_disc: bool,
+}
+
 /// Scalars carried from one interior-point iteration to the next.
 struct IterationState<T> {
     iter: u32,
-    continuation: bool,
+    restart: Option<RestartKind>,
     μ: T,
     σ: T,
     α: T,
@@ -648,7 +672,7 @@ impl<T: FloatT> IterationState<T> {
     fn new(primal_dual: bool) -> Self {
         Self {
             iter: 0,
-            continuation: false,
+            restart: None,
             μ: T::zero(),
             σ: T::one(),
             α: T::zero(),
@@ -678,26 +702,34 @@ impl Flow {
 }
 
 impl<T: FloatT> Solver<T> {
-    /// Only an accepted iterate of this exact model and scaling has
-    /// already taken its (damped) first corrector. Keep the iteration
-    /// budget and counters local to the new invocation.
-    fn start_point(&mut self) -> bool {
+    /// Keep the iteration budget local even for exact continuation.
+    fn start_point(&mut self) -> Option<RestartKind> {
         let from_file;
-        let ckpt = if let Some(ckpt) = self.restart_checkpoint.as_deref() {
-            ckpt
+        let (ckpt, centered_disc) = if let Some(start) = self.restart_checkpoint.as_deref() {
+            (&start.checkpoint, start.centered_disc)
         } else if let Some(path) = self.callbacks.checkpoint.restart.as_deref() {
             from_file = super::checkpoint::read(path, self.data.n, self.data.m)
                 .unwrap_or_else(|e| panic!("restart from {}: {e}", path.display()));
-            &from_file
+            (&from_file, false)
         } else {
             self.default_start();
-            return false;
+            return None;
         };
-        let exact = self
+        let kind = self
             .variables
-            .apply_checkpoint(&self.data, &mut self.cones, Some(&mut self.residuals), ckpt)
+            .apply_checkpoint(
+                &self.data,
+                &mut self.cones,
+                Some(&mut self.residuals),
+                ckpt,
+                centered_disc,
+            )
             .unwrap_or_else(|e| panic!("warm start failed: {e}"));
-        exact && ckpt.iter != 0
+        Some(if ckpt.iter == 0 {
+            RestartKind::Warm
+        } else {
+            kind
+        })
     }
 
     /// Residuals, μ and convergence measures of the current iterate.
@@ -902,7 +934,11 @@ impl<T: FloatT> Solver<T> {
             if let Some(affine) = ore_affine {
                 affine.copy_from(&self.step_lhs);
             }
-            let full_corrector = state.iter > 1 || state.continuation;
+            let full_corrector = state.iter > 1
+                || matches!(
+                    state.restart,
+                    Some(RestartKind::Exact | RestartKind::CenteredDisc)
+                );
             timeit! {"affine step len"; {
             state.α = if full_corrector {
                 self.variables.prepare_affine_step_length(&mut self.step_lhs, &mut self.cones, &self.settings)
@@ -1703,6 +1739,35 @@ fn disc_centering_limits_only_a_wide_boost_and_keeps_the_requested_floor() {
     let plain = make(false);
     assert!(!plain.data.has_wide_disc_boost());
     assert_eq!(plain.centering_parameter(z), o);
+
+    // Use the unit point to isolate a controlled objective perturbation in
+    // the working coordinates. Only an internal nearby snapshot is trusted.
+    disc.variables.unit_initialization(&disc.cones);
+    disc.data.b.copy_from_slice(&disc.variables.s);
+    disc.data
+        .A
+        .t()
+        .gemv(&mut disc.data.q, &disc.variables.z, -o, z);
+    let id = disc.data.checkpoint_identity();
+    let snap = disc
+        .variables
+        .snapshot_checkpoint(&disc.data, 7, id)
+        .unwrap();
+    disc.centered_warm_snapshot = Some(Box::new(snap.clone()));
+    disc.last_iterate_meta = Some((12, id));
+    disc.info.gap_rel = z;
+    disc.set_restart_checkpoint(snap.clone());
+    assert_eq!(disc.start_point(), Some(RestartKind::Exact));
+    disc.data.q[0] += o.scale_pow2(-10);
+    disc.set_restart_checkpoint(snap);
+    assert_eq!(disc.start_point(), Some(RestartKind::Warm));
+    disc.warm_start_from_self().unwrap();
+    assert_eq!(disc.start_point(), Some(RestartKind::CenteredDisc));
+    let change = o + disc.data.q.norm_inf();
+    disc.data.q[0] += change;
+    assert_eq!(disc.start_point(), Some(RestartKind::Warm));
+    disc.clear_restart();
+    assert!(!disc.has_restart());
 }
 
 #[cfg(test)]
