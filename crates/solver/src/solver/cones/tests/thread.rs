@@ -57,7 +57,8 @@ fn repeated_psd_scaling_rechecks_both_inputs() {
             if got {
                 for (a, b) in actual.iter().zip(reference.iter()) {
                     if let (PSDTriangleCone(a), PSDTriangleCone(b)) = (a, b) {
-                        let (mut x, mut y) = (Vec::new(), Vec::new());
+                        let mut x = vec![T::zero(); a.scaling_state_len()];
+                        let mut y = vec![T::zero(); b.scaling_state_len()];
                         a.pack_scaling_state(&mut x);
                         b.pack_scaling_state(&mut y);
                         x.extend_from_slice(a.scaling_gram().data());

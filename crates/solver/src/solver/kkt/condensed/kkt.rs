@@ -1418,32 +1418,36 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             for &n in &gram_lens {
                 offsets.push(offsets.last().unwrap() + n);
             }
-            let mut all = Vec::new();
-            let parts = owners.as_ref().unwrap();
-            world.gather_blocks(parts, &offsets, &mut all, |local| {
-                for block in &self.blocks[owned_range.clone()] {
-                    if let Scaling::Psd(p) = &block.scaling {
-                        if let Some(s) = &p.sampled {
-                            s.work.pack_gram(local);
+            crate::algebra::scratch::with_scratch(|all: &mut Vec<T>| {
+                let parts = owners.as_ref().unwrap();
+                world.gather_blocks(parts, &offsets, all, |local| {
+                    for i in owned_range.clone() {
+                        let block = &self.blocks[i];
+                        if let Scaling::Psd(p) = &block.scaling {
+                            if let Some(s) = &p.sampled {
+                                s.work.pack_gram(&mut local[offsets[i]..offsets[i + 1]]);
+                            }
                         }
                     }
+                });
+                let unpack = |(i, block): (usize, &mut Block<T>)| {
+                    if gram_lens[i] > 0 && !owned_range.contains(&i) {
+                        if let Scaling::Psd(p) = &mut block.scaling {
+                            p.sampled
+                                .as_mut()
+                                .unwrap()
+                                .work
+                                .set_gram(&all[offsets[i]..offsets[i + 1]]);
+                        }
+                    }
+                };
+                match pool {
+                    Some(p) => {
+                        p.install(|| self.blocks.par_iter_mut().enumerate().for_each(unpack))
+                    }
+                    None => self.blocks.iter_mut().enumerate().for_each(unpack),
                 }
             });
-            let unpack = |(i, block): (usize, &mut Block<T>)| {
-                if gram_lens[i] > 0 && !owned_range.contains(&i) {
-                    if let Scaling::Psd(p) = &mut block.scaling {
-                        p.sampled
-                            .as_mut()
-                            .unwrap()
-                            .work
-                            .set_gram(&all[offsets[i]..offsets[i + 1]]);
-                    }
-                }
-            };
-            match pool {
-                Some(p) => p.install(|| self.blocks.par_iter_mut().enumerate().for_each(unpack)),
-                None => self.blocks.iter_mut().enumerate().for_each(unpack),
-            }
         }
         crate::receipt::finish("sync", sync_timer);
         // `valid` folds this rank's owned blocks only; a failing owner

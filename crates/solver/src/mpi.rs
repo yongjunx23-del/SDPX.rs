@@ -821,14 +821,14 @@ impl World {
         crate::receipt::finish("mpi.bcast", timer);
     }
 
-    /// Concatenate variable-width blocks once, directly in their receive slots.
-    /// The owner appends exactly its blocks to the supplied prefix.
+    /// Pack into the local rank's slots of a reusable, fully initialized
+    /// staging buffer. A smaller exchange leaves the unused tail untouched.
     pub(crate) fn gather_blocks<T: Scalar>(
         &self,
         blocks: &[(usize, usize)],
         offsets: &[usize],
-        out: &mut Vec<T>,
-        pack: impl FnOnce(&mut Vec<T>),
+        storage: &mut Vec<T>,
+        pack: impl FnOnce(&mut [T]),
     ) {
         let ranges: Vec<_> = blocks
             .iter()
@@ -836,12 +836,12 @@ impl World {
             .collect();
         let (lo, len) = ranges[self.rank()];
         let total = *offsets.last().unwrap();
-        out.truncate(lo);
-        out.reserve(total - out.len());
-        out.resize(lo, T::zero());
+        if storage.len() < total {
+            storage.reserve_exact(total - storage.len());
+            storage.resize(total, T::zero());
+        }
+        let out = &mut storage[..total];
         pack(out);
-        assert_eq!(out.len(), lo + len);
-        out.resize(total, T::zero());
         self.gather_subslice(out, lo..lo + len, &ranges);
     }
 
@@ -1623,6 +1623,19 @@ mod tests {
         world.gather_subslice(&mut in_place, off..off + len, &layout);
         assert_eq!(in_place, reference);
         for w in [world, portable] {
+            // Reuse the same backing storage as the owner and total field
+            // widths change, including a completely empty round.
+            let parts = [(0, 1), (1, 1)];
+            let mut fields = Vec::new();
+            for offsets in [[0, 1, 2], [0, 0, 1], [0, 0, 0], [0, 2, 2]] {
+                let i = w.rank();
+                w.gather_blocks(&parts, &offsets, &mut fields, |out| {
+                    out[offsets[i]..offsets[i + 1]].fill(pair[i]);
+                });
+                assert_eq!(fields.len(), 2);
+                assert!(fields[..offsets[1]].iter().all(|&v| v == pair[0]));
+                assert!(fields[offsets[1]..offsets[2]].iter().all(|&v| v == pair[1]));
+            }
             let mut values = all_mpfr.clone();
             if w.rank() == 0 {
                 values.fill(Default::default());

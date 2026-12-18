@@ -1225,7 +1225,9 @@ where
 
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], work: &mut [T]) {
         if let Some(world) = self.mpi_world() {
-            return self.mul_Hs_sharded(world, y, x);
+            return self.mpi_vector(world, y, work, |cone, rows, y, work| {
+                cone.mul_Hs(y, &x[rows], work);
+            });
         }
         if self
             .dispatch_parallel((&mut *y, &mut *work), |cone, rows, (y, work)| {
@@ -1255,7 +1257,9 @@ where
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], work: &mut [T], z: &[T]) {
         if let Some(world) = self.mpi_world() {
-            return self.Δs_sharded(world, out, ds, z);
+            return self.mpi_vector(world, out, work, |cone, rows, out, work| {
+                cone.Δs_from_Δz_offset(out, &ds[rows.clone()], work, &z[rows]);
+            });
         }
         if self
             .dispatch_parallel((&mut *out, &mut *work), |cone, rows, (out, work)| {

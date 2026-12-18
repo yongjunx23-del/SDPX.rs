@@ -1296,8 +1296,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
             let (i, n) = owners[w.rank()];
             w.gather_blocks(&owners, &offsets, &mut all, |local| {
-                for s in self.blocks[i..i + n].iter().filter_map(sampled) {
-                    local.extend_from_slice(&s.adjoint);
+                for j in i..i + n {
+                    if let Some(s) = sampled(&self.blocks[j]) {
+                        local[offsets[j]..offsets[j + 1]].copy_from_slice(&s.adjoint);
+                    }
                 }
             });
         }

@@ -117,15 +117,16 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
     pub(crate) fn gram_len(&self) -> usize {
         triangular_number(self.dim * self.count)
     }
-    /// Append the upper Gram triangle, column by column.
-    pub(crate) fn pack_gram(&self, out: &mut Vec<T>) {
+    /// Store the upper Gram triangle, column by column.
+    pub(crate) fn pack_gram(&self, out: &mut [T]) {
         if T::IS_MPFR {
-            out.extend_from_slice(&self.gram);
+            out.copy_from_slice(&self.gram);
             return;
         }
         let n = self.dim * self.count;
         for j in 0..n {
-            out.extend_from_slice(&self.gram[j * n..j * n + j + 1]);
+            let lo = triangular_number(j);
+            out[lo..lo + j + 1].copy_from_slice(&self.gram[j * n..j * n + j + 1]);
         }
     }
     /// Republish a gathered upper triangle (`pack_gram` layout).

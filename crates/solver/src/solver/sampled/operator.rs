@@ -424,10 +424,11 @@ impl<T: FloatT> SampledOperator<T> {
                 for i in b0..b0 + len {
                     let b = &self.blocks[i];
                     let n = b.column_count();
+                    let slot = &mut local[offsets[i]..offsets[i + 1]];
                     if b.basis_cols == 0 {
-                        local.resize(local.len() + n, T::zero());
+                        slot.fill(T::zero());
                     } else {
-                        local.extend_from_slice(&work.blocks[i].adjoint[..n]);
+                        slot.copy_from_slice(&work.blocks[i].adjoint[..n]);
                     }
                 }
             });

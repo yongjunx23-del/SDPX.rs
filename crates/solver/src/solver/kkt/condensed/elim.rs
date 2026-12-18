@@ -195,7 +195,8 @@ impl<T: FloatT> GramWorkspace<T> {
             let (j0, n) = parts[world.rank()];
             world.gather_blocks(parts, &offsets, &mut self.total_tri, |local| {
                 for j in j0..j0 + n {
-                    local.extend_from_slice(&self.gram.data()[j * d..j * d + j + 1]);
+                    local[offsets[j]..offsets[j + 1]]
+                        .copy_from_slice(&self.gram.data()[j * d..j * d + j + 1]);
                 }
             });
             for (&index, &value) in out.iter().zip(&self.total_tri) {

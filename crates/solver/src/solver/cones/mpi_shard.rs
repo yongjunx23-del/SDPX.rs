@@ -37,7 +37,7 @@ impl<T: FloatT> CompositeCone<T> {
         crate::mpi::cost_ranges(&costs, world.size())
     }
 
-    fn pack_scaling_state(cone: &SupportedCone<T>, out: &mut Vec<T>) {
+    fn pack_scaling_state(cone: &SupportedCone<T>, out: &mut [T]) {
         if let SupportedCone::PSDTriangleCone(c) = cone {
             c.pack_scaling_state(out);
         }
@@ -66,47 +66,38 @@ impl<T: FloatT> CompositeCone<T> {
         offsets
     }
 
-    /// Runs `eval` on every cone this rank is responsible for under MPI —
-    /// the owned range plus all stateless cones, which are cheap and
-    /// needed locally on every rank — collecting `(index, fields)` pairs.
-    /// `eval` receives the cone's slice range inside the shared vectors.
-    fn mpi_eval_cones(
+    /// Split caller-owned rows before entering the pool. A stateful cone
+    /// runs on its owner; replicated cones run locally on every rank.
+    fn mpi_eval_cones<B: cone_parallel::RowBuffers, R: Send>(
         &mut self,
-        owned: &std::ops::Range<usize>,
-        eval: impl Fn(usize, &mut SupportedCone<T>, std::ops::Range<usize>) -> Vec<T> + Sync,
-    ) -> Vec<(usize, Vec<T>)> {
-        let mask =
-            |i: usize, c: &SupportedCone<T>| owned.contains(&i) || Self::scaling_state_len(c) == 0;
-        let pool = self.threading.as_ref().map(|t| t.pool.clone());
-        let (inner, paired) = self
-            .threading
-            .as_ref()
-            .map_or((false, false), |t| (t.inner_parallel, t.paired));
-        let rng = &self.rng_cones;
-        let cones = &mut self.cones;
-        match pool {
-            Some(pool) => pool.install(|| {
-                cones
-                    .par_iter_mut()
-                    .enumerate()
-                    .filter(|(i, c)| mask(*i, c))
-                    .map(|(i, c)| {
-                        // Owned blocks can outnumber free workers; let heavy
-                        // kernels offer inner work to the ambient pool when
-                        // spare workers exist.
-                        let _inner = (inner || paired).then(|| {
+        owned: &Range<usize>,
+        mut buffers: B,
+        eval: impl Fn(usize, &mut SupportedCone<T>, Range<usize>, B) -> R + Sync,
+    ) -> Vec<R> {
+        let mut jobs = Vec::new();
+        for (i, (c, r)) in self.cones.iter_mut().zip(&self.rng_cones).enumerate() {
+            let (current, next) = buffers.split(r.len());
+            buffers = next;
+            if owned.contains(&i) || Self::scaling_state_len(c) == 0 {
+                jobs.push((i, c, r.clone(), current));
+            }
+        }
+        if let Some(t) = &self.threading {
+            let (inner, paired) = (t.inner_parallel, t.paired);
+            t.pool.install(|| {
+                jobs.into_par_iter()
+                    .map(|(i, cone, r, current)| {
+                        let _guard = (inner || paired).then(|| {
                             sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired)
                         });
-                        (i, eval(i, c, rng[i].clone()))
+                        eval(i, cone, r, current)
                     })
                     .collect()
-            }),
-            None => cones
-                .iter_mut()
-                .enumerate()
-                .filter(|(i, c)| mask(*i, c))
-                .map(|(i, c)| (i, eval(i, c, rng[i].clone())))
-                .collect(),
+            })
+        } else {
+            jobs.into_iter()
+                .map(|(i, c, r, current)| eval(i, c, r, current))
+                .collect()
         }
     }
 
@@ -179,30 +170,36 @@ impl<T: FloatT> CompositeCone<T> {
             return false;
         }
         let offsets = Self::field_offsets(&lens);
-        let all = &mut self.mpi_state;
-        let timer = crate::receipt::start();
-        world.gather_blocks(&blocks, &offsets, all, |local| {
-            for i in owned.clone() {
-                Self::pack_scaling_state(&self.cones[i], local);
+        // Scaling and sampled Gram exchanges run in sequence on the MPI
+        // thread. Reuse the same staging area for these two large fields.
+        crate::algebra::scratch::with_scratch(|all: &mut Vec<T>| {
+            let timer = crate::receipt::start();
+            world.gather_blocks(&blocks, &offsets, all, |local| {
+                for i in owned.clone() {
+                    Self::pack_scaling_state(
+                        &self.cones[i],
+                        &mut local[offsets[i]..offsets[i + 1]],
+                    );
+                }
+            });
+            crate::receipt::finish("mpi.scale_exchange", timer);
+            // Reconstruct G = R R' and the inverse square roots on the cone
+            // pool. Doing every remote SYRK on the MPI thread serializes the
+            // entire end of a distributed scaling phase.
+            let timer = crate::receipt::start();
+            let unpack = |(i, cone): (usize, &mut SupportedCone<T>)| {
+                if lens[i] > 0 && !owned.contains(&i) {
+                    Self::unpack_scaling_state(cone, &all[offsets[i]..offsets[i + 1]]);
+                }
+            };
+            match &self.threading {
+                Some(t) => t
+                    .pool
+                    .install(|| self.cones.par_iter_mut().enumerate().for_each(unpack)),
+                None => self.cones.iter_mut().enumerate().for_each(unpack),
             }
+            crate::receipt::finish("mpi.scale_restore", timer);
         });
-        crate::receipt::finish("mpi.scale_exchange", timer);
-        // Reconstruct G = R R' and the inverse square roots on the cone
-        // pool. Doing every remote SYRK on the MPI thread serializes the
-        // entire end of a distributed scaling phase.
-        let timer = crate::receipt::start();
-        let unpack = |(i, cone): (usize, &mut SupportedCone<T>)| {
-            if lens[i] > 0 && !owned.contains(&i) {
-                Self::unpack_scaling_state(cone, &all[offsets[i]..offsets[i + 1]]);
-            }
-        };
-        match &self.threading {
-            Some(t) => t
-                .pool
-                .install(|| self.cones.par_iter_mut().enumerate().for_each(unpack)),
-            None => self.cones.iter_mut().enumerate().for_each(unpack),
-        }
-        crate::receipt::finish("mpi.scale_restore", timer);
         // Share measured costs periodically (steps 0, 1, 2, then every 8th
         // iteration) to avoid a per-iteration timing allgatherv once balanced.
         // Never gate this collective on process-local SDPX_PROFILE env state.
@@ -263,7 +260,7 @@ impl<T: FloatT> CompositeCone<T> {
             let (b0, len) = blocks[world.rank()];
             b0..b0 + len
         };
-        let results = self.mpi_eval_cones(&owned, eval);
+        let results = self.mpi_eval_cones(&owned, (), |i, c, r, ()| (i, eval(i, c, r)));
         let widths: Vec<usize> = self
             .cones
             .iter()
@@ -276,11 +273,12 @@ impl<T: FloatT> CompositeCone<T> {
             })
             .collect();
         let offsets = Self::field_offsets(&widths);
-        let mut all = Vec::new();
+        let mut all = std::mem::take(&mut self.mpi_state);
         world.gather_blocks(&blocks, &offsets, &mut all, |local| {
             for (i, data) in &results {
                 if widths[*i] > 0 {
-                    local.extend_from_slice(&data[data.len() - widths[*i]..]);
+                    local[offsets[*i]..offsets[*i + 1]]
+                        .copy_from_slice(&data[data.len() - widths[*i]..]);
                 }
             }
         });
@@ -309,44 +307,69 @@ impl<T: FloatT> CompositeCone<T> {
                 absorb(self, i, &all[offsets[i]..offsets[i] + widths[i]], true);
             }
         }
+        self.mpi_state = all;
     }
 
-    /// Rank-sharded `mul_Hs`: each rank evaluates only its owned PSD
-    /// cones (two congruence products each) plus every stateless cone,
-    /// then exchanges the `y` slices so all ranks hold the full output.
-    pub(super) fn mul_Hs_sharded(&mut self, world: crate::mpi::World, y: &mut [T], x: &[T]) {
-        self.mpi_sharded_gather(
-            world,
-            |c| c.numel(),
-            |_i, cone, r| {
-                let mut buf = vec![T::zero(); r.len()];
-                let mut w = vec![T::zero(); r.len()];
-                cone.mul_Hs(&mut buf, &x[r], &mut w);
-                buf
-            },
-            |this, i, data, _| y[this.rng_cones[i].clone()].copy_from_slice(data),
-        );
-    }
-
-    /// Rank-sharded `Δs_from_Δz_offset` with the same gather pattern.
-    pub(super) fn Δs_sharded(
+    /// Split caller-owned buffers at cone boundaries. Stateful blocks run on
+    /// their owner and the cheap, replicated fields stay on each rank.
+    pub(super) fn mpi_vector<B: cone_parallel::RowBuffers>(
         &mut self,
         world: crate::mpi::World,
         out: &mut [T],
-        ds: &[T],
-        z: &[T],
+        work: B,
+        kernel: impl Fn(&mut SupportedCone<T>, Range<usize>, &mut [T], B) + Sync,
     ) {
-        self.mpi_sharded_gather(
-            world,
-            |c| c.numel(),
-            |_i, cone, r| {
-                let mut buf = vec![T::zero(); r.len()];
-                let mut w = vec![T::zero(); r.len()];
-                cone.Δs_from_Δz_offset(&mut buf, &ds[r.clone()], &mut w, &z[r]);
-                buf
-            },
-            |this, i, data, _| out[this.rng_cones[i].clone()].copy_from_slice(data),
-        );
+        let blocks = self.mpi_blocks(world);
+        let (first, count) = blocks[world.rank()];
+        let owned = first..first + count;
+        self.mpi_eval_cones(&owned, (&mut *out, work), |_, c, r, (y, tmp)| {
+            kernel(c, r, y, tmp)
+        });
+
+        // Gather contiguous PSD outputs directly in place. At most one
+        // interval per rank can be represented by MPI_Allgatherv.
+        let widths: Vec<_> = self
+            .cones
+            .iter()
+            .map(|c| {
+                if Self::scaling_state_len(c) == 0 {
+                    0
+                } else {
+                    c.numel()
+                }
+            })
+            .collect();
+        let offsets = Self::field_offsets(&widths);
+        let mut ranges = Vec::with_capacity(blocks.len());
+        for &(a, n) in &blocks {
+            let width = offsets[a + n] - offsets[a];
+            let mut rows = (a..a + n)
+                .filter(|&i| widths[i] > 0)
+                .map(|i| &self.rng_cones[i]);
+            let start = rows.next().map_or(0, |r| r.start);
+            if rows.next_back().is_some_and(|r| r.end - start != width) {
+                break;
+            }
+            ranges.push((start, width));
+        }
+        if ranges.len() == blocks.len() {
+            let (start, width) = ranges[world.rank()];
+            world.gather_subslice(out, start..start + width, &ranges);
+        } else {
+            // Interleaved cones: keep the replicated holes off the wire.
+            let rows = &self.rng_cones;
+            world.gather_blocks(&blocks, &offsets, &mut self.mpi_state, |buf| {
+                for i in owned.clone().filter(|&i| widths[i] > 0) {
+                    buf[offsets[i]..offsets[i + 1]].copy_from_slice(&out[rows[i].clone()]);
+                }
+            });
+            for i in 0..widths.len() {
+                if widths[i] > 0 && !owned.contains(&i) {
+                    out[rows[i].clone()]
+                        .copy_from_slice(&self.mpi_state[offsets[i]..offsets[i + 1]]);
+                }
+            }
+        }
     }
 
     /// A prepared PSD shift reads its owner's transformed directions
@@ -360,26 +383,22 @@ impl<T: FloatT> CompositeCone<T> {
         σμ: T,
         prepared: bool,
     ) {
+        if prepared {
+            return self.mpi_vector(world, shift, (step_z, step_s), |cone, _, sh, (sz, ss)| {
+                Self::shift_one(cone, sh, sz, ss, σμ, true);
+            });
+        }
         let (results, all, widths, offsets) = self.mpi_sharded_eval(
             world,
-            |c| if prepared { c.numel() } else { 3 * c.numel() },
+            |c| 3 * c.numel(),
             |_i, cone, r| {
                 let n = r.len();
-                if prepared {
-                    if let SupportedCone::PSDTriangleCone(psd) = cone {
-                        let mut shift = vec![T::zero(); n];
-                        psd.combined_shift_prepared(&mut shift, &step_z[r.clone()], &step_s[r], σμ);
-                        return shift;
-                    }
-                }
                 let mut buf = vec![T::zero(); 3 * n];
                 let (sh, rest) = buf.split_at_mut(n);
                 let (sz, ss) = rest.split_at_mut(n);
-                // step_z/step_s carry the affine directions as inputs in both
-                // prepared and unprepared modes; shift is pure scratch.
                 sz.copy_from_slice(&step_z[r.clone()]);
                 ss.copy_from_slice(&step_s[r]);
-                Self::shift_one(cone, sh, sz, ss, σμ, prepared);
+                cone.combined_ds_shift(sh, sz, ss, σμ);
                 buf
             },
         );
@@ -387,10 +406,8 @@ impl<T: FloatT> CompositeCone<T> {
             let r = self.rng_cones[i].clone();
             let n = r.len();
             shift[r.clone()].copy_from_slice(&data[..n]);
-            if data.len() > n {
-                step_z[r.clone()].copy_from_slice(&data[n..2 * n]);
-                step_s[r].copy_from_slice(&data[2 * n..3 * n]);
-            }
+            step_z[r.clone()].copy_from_slice(&data[n..2 * n]);
+            step_s[r].copy_from_slice(&data[2 * n..3 * n]);
         };
         for (i, data) in &results {
             if widths[*i] == 0 {
@@ -402,6 +419,7 @@ impl<T: FloatT> CompositeCone<T> {
                 scatter(i, &all[offsets[i]..offsets[i] + widths[i]]);
             }
         }
+        self.mpi_state = all;
     }
 
     /// Rank-sharded `margins`: per-cone `(αi, βi)` exchanged and folded
@@ -523,6 +541,7 @@ impl<T: FloatT> CompositeCone<T> {
                 self.sym_step_bounds[i] = (all[offsets[i]], all[offsets[i] + 1]);
             }
         }
+        self.mpi_state = all;
         local.retain_mut(|(_, values)| {
             if values.len() <= 2 {
                 return false;
@@ -531,5 +550,52 @@ impl<T: FloatT> CompositeCone<T> {
             true
         });
         local
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "run on two MPI ranks"]
+    fn mpi_probe_two_rank_cone_rows() {
+        use SupportedConeT::{NonnegativeConeT as N, PSDTriangleConeT as P};
+        let mpi = crate::MpiContext::initialize();
+        assert_eq!(mpi.size(), 2);
+        let rank = mpi.rank();
+        let world = crate::mpi::World::get().unwrap();
+        // Contiguous ranges, replicated holes inside both ranges, then a
+        // rank with no stateful output at all. Gaps must stay rank-local.
+        for kinds in [
+            vec![N(2), P(3), P(3), N(2)],
+            vec![P(2), N(3), P(2), P(2), N(3), P(2)],
+            vec![N(7), P(2)],
+        ] {
+            let mut cones = CompositeCone::<f64>::new(&kinds);
+            cones.mpi_costs = Some(vec![1; kinds.len()]);
+            let parts = cones.mpi_blocks(world);
+            let mut out = vec![-1.; cones.numel()];
+            let mut work = out.clone();
+            for workers in [1, 2] {
+                cones.configure_threads(workers).unwrap();
+                out.fill(-1.);
+                cones.mpi_vector(world, &mut out, &mut work[..], |_, r, dst, tmp| {
+                    tmp.fill((100 * rank + r.start) as f64);
+                    dst.copy_from_slice(tmp);
+                });
+                for (i, r) in cones.rng_cones.iter().enumerate() {
+                    let owner = if matches!(kinds[i], P(_)) {
+                        usize::from(i >= parts[1].0)
+                    } else {
+                        mpi.rank()
+                    };
+                    assert!(out[r.clone()]
+                        .iter()
+                        .all(|&v| v == (100 * owner + r.start) as f64));
+                }
+            }
+        }
+        mpi.finish();
     }
 }

@@ -848,10 +848,10 @@ impl<T: Sync> RowBuffers for (&[T], &[T]) {
         ((a, c), (b, d))
     }
 }
-impl<T: Send> RowBuffers for (&mut [T], &mut [T]) {
+impl<T: Send, B: RowBuffers> RowBuffers for (&mut [T], B) {
     fn split(self, at: usize) -> (Self, Self) {
         let (a, b) = self.0.split_at_mut(at);
-        let (c, d) = self.1.split_at_mut(at);
+        let (c, d) = self.1.split(at);
         ((a, c), (b, d))
     }
 }

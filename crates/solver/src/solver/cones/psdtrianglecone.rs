@@ -208,10 +208,12 @@ where
         dst.G.data_mut().copy_from_slice(src.G.data());
     }
 
-    pub(crate) fn pack_scaling_state(&self, out: &mut Vec<T>) {
-        out.extend_from_slice(self.data.R.data());
-        out.extend_from_slice(self.data.Rinv.data());
-        out.extend_from_slice(&self.data.λ);
+    pub(crate) fn pack_scaling_state(&self, out: &mut [T]) {
+        let (r, tail) = out.split_at_mut(self.n * self.n);
+        let (ri, lambda) = tail.split_at_mut(self.n * self.n);
+        r.copy_from_slice(self.data.R.data());
+        ri.copy_from_slice(self.data.Rinv.data());
+        lambda.copy_from_slice(&self.data.λ);
     }
 
     /// Install a scaling state produced by another rank's `update_scaling`,
