@@ -1676,9 +1676,9 @@ fn row_group_tiles_partition_non_aligned_rank_ranges() {
 
 #[test]
 fn shared_row_groups_match_serial_across_panels_and_tile_edges() {
-    // Four exponent groups in flight. A non-aligned off-diagonal
-    // rectangle is cut into tiles, including a final one-column tail.
-    let (m, k) = (289, 781);
+    // At least five groups for four potential tables. The last round
+    // is short and the rectangular tiles end with a one-column tail.
+    let (m, k) = (289, 1037);
     let mut rng = Lcg(0x9c6e_d24f_7865_5a11);
     let mut b = random::<2>(&mut rng, k * m, 18);
     b[17 * m..18 * m].fill(F::zero());

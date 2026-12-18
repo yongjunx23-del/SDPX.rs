@@ -1380,20 +1380,26 @@ fn accumulate_rows<const N: usize>(
         } else {
             1
         };
-        // Give the largest groups stable scratch slots. Otherwise a wide
-        // exponent band can grow a different table to peak size each step.
+        // Use the fewest live tables that still cover the groups in the
+        // same number of rounds. Start big groups in stable scratch slots
+        // so the largest table does not migrate between steps.
+        let rounds = groups.len().div_ceil(teams);
+        let teams = groups.len().div_ceil(rounds);
         let next = std::sync::atomic::AtomicUsize::new(teams);
         let share = groups.iter().map(|g| g.cost).sum::<f64>() / total_ways as f64;
         let tiles = row_group_tiles(columns);
         let run = |(i, buf): (usize, &mut RowBuffers)| {
             let rest = std::iter::from_fn(|| {
-                groups.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (j < groups.len()).then_some(j)
             });
-            for group in std::iter::once(&groups[i]).chain(rest) {
-                // Heavy groups expose extra inner tiles for idle workers.
-                // A nested call keeps its caller's grant, even on the tail.
+            for idx in std::iter::once(i).chain(rest) {
+                let group = &groups[idx];
+                // Expose more tiles to idle workers in a short last round.
+                let active = teams.min(groups.len() - (idx / teams) * teams);
+                // Even a heavy group stays within the caller's grant.
                 let ways = total_ways
-                    .div_ceil(teams)
+                    .div_ceil(active)
                     .max((group.cost / share).ceil() as usize)
                     .min(total_ways);
                 let sub = Split::Ways(ways);
