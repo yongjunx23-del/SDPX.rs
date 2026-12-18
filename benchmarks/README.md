@@ -44,8 +44,10 @@ cargo build --release -p sdpx-ffi
   target/release/sdpx su2_L12.json --precision 53 --threads 16 --output su2_L12.out.json
   ```
 - **Thermal Quantum Mechanics** (`ore_thermal_mqm`):
-  based on the `QICS` thermal bootstrap formulation kindly shared by Yuan Xin; run
-  `python3 benchmarks/ore_thermal_mqm/run_thermal_mqm.py` with `sdpx` on `PATH`.
+  based on the `QICS` thermal bootstrap formulation kindly shared by Yuan Xin; run:
+  ```sh
+  python3 benchmarks/ore_thermal_mqm/run_thermal_mqm.py target/release/sdpx ./work_thermal 16
+  ```
 - **3D Ising Conformal Bootstrap PMPs** (`pmp_ising3d`):
   ```sh
   # Lambda=27 end-to-end precision ablation (256 / 512 / 1024 bits) or multi-core scaling

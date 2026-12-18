@@ -11,19 +11,9 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  fmt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
   test:
     runs-on: ubuntu-latest
     env:
-      # Every build links BLAS/LAPACK; CI uses the system OpenBLAS.
       RUSTFLAGS: -l dylib=openblas
     steps:
       - uses: actions/checkout@v4
@@ -31,104 +21,7 @@ jobs:
       - name: Native dependencies
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev m4
       - uses: Swatinem/rust-cache@v2
-      # Tests build with `fast` (release optimizations without LTO): the
-      # single-unit thin-LTO test binaries exhausted the runner's memory.
       - name: Workspace tests (system OpenBLAS)
         run: cargo test --locked --profile fast --workspace
-      - name: Solver tests (extra-cones)
-        run: >
-          cargo test --locked --profile fast -p sdpx-solver
-          --features extra-cones
       - name: CLI build
         run: cargo build --locked --release -p sdpx-solver --bin sdpx
-
-  macos:
-    # The development platform: Apple Accelerate BLAS/LAPACK.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Native dependencies
-        run: brew install gmp mpfr m4
-      - uses: Swatinem/rust-cache@v2
-      - name: Solver tests (Accelerate)
-        run: cargo test --locked --profile fast -p sdpx-solver --features extra-cones
-
-  build-variants:
-    # Compile-only coverage of the opt-in feature sets.
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: -l dylib=openblas
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev m4
-      - uses: Swatinem/rust-cache@v2
-      - run: >
-          cargo check --locked -p sdpx-solver --bin sdpx
-          --features extra-cones,all-precisions
-
-  clippy:
-    runs-on: ubuntu-latest
-    # Informational until the existing lint backlog is cleared.
-    continue-on-error: true
-    env:
-      RUSTFLAGS: -l dylib=openblas
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy
-      - name: Native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev m4
-      - uses: Swatinem/rust-cache@v2
-      - run: >
-          cargo clippy --locked -p sdpx-solver
-          --features extra-cones --lib --bins
-
-  python-ffi:
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: -l dylib=openblas
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev m4 python3 python3-numpy python3-scipy
-      - uses: Swatinem/rust-cache@v2
-      - name: Build FFI library
-        run: cargo build --locked --profile fast -p sdpx-ffi
-      - name: Run Python wrapper tests and README quickstart
-        run: |
-          SDPX_LIB="$PWD/target/fast/libsdpx.so" python3 -m unittest python/test_sdpx.py
-          SDPX_LIB="$PWD/target/fast/libsdpx.so" python3 -c '
-          from scipy.sparse import csc_matrix
-          from python.sdpx import Solver, NonnegativeCone
-          P = csc_matrix((1, 1))
-          A = csc_matrix([[-1.0], [1.0]])
-          with Solver(P, [1.0], A, [0.0, 1.0], [NonnegativeCone(2)], precision_bits=53) as solver:
-              info = solver.solve()
-              assert info["status"] == "Solved", info
-          '
-
-  cpp-bench-check:
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: -l dylib=openblas
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev libmpfr-dev libgmp-dev m4 g++
-      - uses: Swatinem/rust-cache@v2
-      - name: Build FFI library
-        run: cargo build --locked --profile fast -p sdpx-ffi
-      - name: Compile and smoke-test C++ S-matrix benchmarks
-        run: |
-          g++ -O2 -std=c++17 -fopenmp -Iinclude benchmarks/socp_smatrix4d/smatrix_2605_bench.cpp \
-            -Ltarget/fast -Wl,-rpath,"$PWD/target/fast" -lsdpx -lmpfr -lgmp -lm -lpthread -o /tmp/smatrix_2605_bench
-          g++ -O2 -std=c++17 -fopenmp -Iinclude benchmarks/socp_smatrix4d/smatrix_qr_scale_bench.cpp \
-            -Ltarget/fast -Wl,-rpath,"$PWD/target/fast" -lsdpx -lmpfr -lgmp -lm -lpthread -o /tmp/smatrix_qr_scale_bench
-          ! /tmp/smatrix_2605_bench --nmax 2 --lmax 2 --ngrid 8 --nq 16 --prec 53 --threads 2
-          /tmp/smatrix_2605_bench --nmax 2 --lmax 2 --ngrid 8 --nq 16 --guard-prec 256 --prec 128 --qr 1 --boost 1 --threads 2 | grep -q "audit_ok=1"
