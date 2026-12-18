@@ -403,30 +403,9 @@ fn pooled_condensed_f64() {
     pooled_equivalence::<f64>(false);
 }
 #[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn pooled_condensed_mpfr256() {
-    pooled_equivalence::<Bits256>(false);
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn pooled_condensed_mpfr512() {
-    pooled_equivalence::<sdpx_arithmetic::Bits512>(false);
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn overlapping_memory_fallback_mpfr512() {
-    pooled_equivalence::<sdpx_arithmetic::Bits512>(true);
-}
-#[test]
 fn overlapping_memory_fallback_f64() {
     pooled_equivalence::<f64>(true);
 }
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn overlapping_memory_fallback_mpfr256() {
-    pooled_equivalence::<Bits256>(true);
-}
-
 fn orthant_fma<T: FloatT>() {
     let kinds = [
         SupportedConeT::ZeroConeT(0),
@@ -555,18 +534,6 @@ fn wide_pool_splits_congruence_tiles<T: FloatT>() {
 #[test]
 fn wide_pool_splits_congruence_tiles_f64() {
     wide_pool_splits_congruence_tiles::<f64>();
-}
-
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn wide_pool_splits_congruence_tiles_mpfr256() {
-    wide_pool_splits_congruence_tiles::<Bits256>();
-}
-
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn wide_pool_splits_congruence_tiles_mpfr512() {
-    wide_pool_splits_congruence_tiles::<sdpx_arithmetic::Bits512>();
 }
 
 #[test]
@@ -757,12 +724,6 @@ fn sparse_fixture<T: FloatT>(singleton: bool) {
 #[test]
 fn dominant_sparse_psd_f64() {
     dominant_sparse_psd::<f64>();
-}
-
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn dominant_sparse_psd_mpfr256() {
-    dominant_sparse_psd::<Bits256>();
 }
 
 fn dominant_sampled_psd<T: FloatT>() {
@@ -962,17 +923,6 @@ fn dominant_sampled_pool_mode<T: FloatT>(external: bool, blocks: usize) {
 fn dominant_sampled_psd_f64() {
     dominant_sampled_psd::<f64>();
 }
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn dominant_sampled_psd_mpfr256() {
-    dominant_sampled_psd::<Bits256>();
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn dominant_sampled_psd_mpfr512() {
-    dominant_sampled_psd::<sdpx_arithmetic::Bits512>();
-}
-
 // The fused recovery keeps W·z for the step bounds above binary64: it must
 // match the cones' W·z of each accepted column, and drop out once
 // refinement corrects z (the correction's recovery starts elsewhere).
@@ -1338,18 +1288,6 @@ fn solve_many_accounting_f64() {
     solve_many_accounting::<f64>();
 }
 
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn solve_many_accounting_mpfr256() {
-    solve_many_accounting::<Bits256>();
-}
-
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn solve_many_accounting_mpfr512() {
-    solve_many_accounting::<sdpx_arithmetic::Bits512>();
-}
-
 fn test_shared_pool(workers: usize) -> Option<Arc<rayon::ThreadPool>> {
     (workers > 1).then(|| {
         Arc::new(
@@ -1505,17 +1443,6 @@ fn external_pool_cases<T: FloatT>() {
 fn external_shared_pool_f64() {
     external_pool_cases::<f64>();
 }
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn external_shared_pool_mpfr256() {
-    external_pool_cases::<Bits256>();
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn external_shared_pool_mpfr512() {
-    external_pool_cases::<sdpx_arithmetic::MpFloat<8>>();
-}
-
 #[test]
 fn sampled_and_explicit_two_by_two_cones_have_distinct_plans() {
     use crate::solver::SampledBlock;

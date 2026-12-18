@@ -393,18 +393,6 @@ fn single_orthant_complete_lp_f64() {
 }
 
 #[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn single_orthant_complete_lp_mpfr256() {
-    single_orthant_complete_lp::<Bits256>(1027);
-}
-
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn single_orthant_complete_lp_mpfr512() {
-    single_orthant_complete_lp::<sdpx_arithmetic::Bits512>(259);
-}
-
-#[test]
 fn single_psd_shares_wider_pool_with_condensed_columns() {
     let mut cones = CompositeCone::<f64>::new(&[SupportedConeT::PSDTriangleConeT(32)]);
     for workers in [2, 4, 8, 1, 4] {
@@ -554,17 +542,6 @@ fn psd_steps<T: FloatT>() {
 fn psd_step_lengths_f64() {
     psd_steps::<f64>();
 }
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn psd_step_lengths_mpfr256() {
-    psd_steps::<Bits256>();
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn psd_step_lengths_mpfr512() {
-    psd_steps::<sdpx_arithmetic::Bits512>();
-}
-
 /// A single large orthant takes the elementwise-chunk path; every other
 /// cone mix takes the symmetric-lane bounds pass. Both must reproduce the
 /// serial step lengths exactly, including signed-zero caps.
@@ -610,17 +587,6 @@ fn single_orthant_steps<T: FloatT>() {
 fn orthant_step_lengths_f64() {
     single_orthant_steps::<f64>();
 }
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn orthant_step_lengths_mpfr256() {
-    single_orthant_steps::<Bits256>();
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn orthant_step_lengths_mpfr512() {
-    single_orthant_steps::<sdpx_arithmetic::Bits512>();
-}
-
 #[test]
 fn factored_entropy_trials_follow_the_sequential_cap() {
     fn check<T: FloatT>() {

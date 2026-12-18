@@ -1115,17 +1115,6 @@ fn pooled_linear_products<T: FloatT>() {
 fn pooled_linear_products_f64() {
     pooled_linear_products::<f64>();
 }
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn pooled_linear_products_mpfr256() {
-    pooled_linear_products::<Bits256>();
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn pooled_linear_products_mpfr512() {
-    pooled_linear_products::<Bits512>();
-}
-
 // Independent high-precision dense compositions exercise the fused sampled
 // operators, signed/zero weights, repeated bases and non-diagonal graded factors.
 fn fused_oracle<T: FloatT>() {

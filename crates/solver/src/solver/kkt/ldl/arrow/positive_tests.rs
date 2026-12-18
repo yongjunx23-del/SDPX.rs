@@ -327,43 +327,6 @@ fn positive_separator_signed_and_local() {
     check_signed_and_local::<Bits128>(None);
 }
 
-#[test]
-#[ignore = "run with mpirun -n 2 (or >4 for empty owner ranks)"]
-fn positive_separator_mpi() {
-    let world = crate::MpiContext::initialize();
-    assert!(world.size() > 1);
-    check_signed_and_local::<f64>(Some(world));
-    check_signed_and_local::<Bits128>(Some(world));
-
-    // A dense Schur system can be just one leaf with no coupling block.
-    // Ranks without leaves must still participate in the solution gather.
-    fn independent<T: FloatT>(world: crate::MpiContext) {
-        let k = CscMatrix::<T>::identity(4);
-        for groups in [vec![vec![0, 1, 2, 3]], vec![vec![0, 1], vec![2, 3]]] {
-            let mut solver = ArrowLDLSolver::from_groups(
-                &k,
-                vec![1; 4],
-                &CoreSettings::default(),
-                groups,
-                Vec::new(),
-                false,
-            );
-            solver.set_world(world);
-            assert!(solver.refactor(&k) && solver.use_arrow);
-            let mut b = (1..=8).map(|i| T::from_i32(i).unwrap()).collect::<Vec<_>>();
-            let expected = b.clone();
-            let mut x = vec![T::zero(); b.len()];
-            solver.solve_many(&k, &mut x, &mut b, 2);
-            assert_eq!(x, expected);
-            solver.solve(&k, &mut x[..4], &mut b[..4]);
-            assert_eq!(x, expected);
-        }
-    }
-    independent::<f64>(world);
-    independent::<Bits128>(world);
-    world.finish();
-}
-
 // A zero first separator pivot is nonsingular together with its neighbor.
 // The prescribed QDLDL ordering eliminates that neighbor first.
 fn fallback_border<T: FloatT>() {

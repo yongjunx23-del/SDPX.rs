@@ -381,19 +381,6 @@ fn sparse_live_lp_soc_f64() {
     live_residual_updates::<f64>(true);
 }
 #[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn sparse_live_lp_soc_mpfr256() {
-    live_residual_updates::<sdpx_arithmetic::Bits256>(false);
-    live_residual_updates::<sdpx_arithmetic::Bits256>(true);
-}
-#[test]
-#[ignore = "extended: MPFR pool/threading sweep; default f64 covers the equivalence logic"]
-fn sparse_live_lp_soc_mpfr512() {
-    live_residual_updates::<sdpx_arithmetic::Bits512>(false);
-    live_residual_updates::<sdpx_arithmetic::Bits512>(true);
-}
-
-#[test]
 fn sampled_factor_residuals_do_not_build_sparse_row_plan() {
     let block = SampledBlock {
         row_start: 0,

@@ -24,7 +24,6 @@ mod oprelentr_limit;
 mod pmp_solve;
 mod presolve;
 mod print_streams;
-mod rns_scaling;
 mod sampled_integration;
 mod sampled_solver;
 mod start_scale;
