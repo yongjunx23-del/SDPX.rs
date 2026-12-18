@@ -175,7 +175,8 @@ impl SparseParallel {
             let grain = sdpx_arithmetic::inner_parallel::grain().max(1);
             let work = (self.entries.len() as u128 + (self.packed as u128).pow(2))
                 * sdpx_arithmetic::inner_parallel::weight(T::precision_bits());
-            let lanes = workers.min((work / grain).max(1).min(usize::MAX as u128) as usize);
+            let grains = (work / grain).max(1).min(usize::MAX as u128) as usize;
+            let lanes = workers.min(grains);
             self.row_lanes = if self.packed == 0 {
                 partitions(&self.rowptr, lanes)
             } else {
@@ -187,7 +188,18 @@ impl SparseParallel {
                     .collect();
                 partitions(&work, lanes)
             };
-            self.column_lanes = partitions(&a.colptr, lanes);
+            // Columns with the same nnz can differ greatly in MPFR dot
+            // cost. Keep one complete dot per output but allow work stealing.
+            let columns = if cfg!(target_arch = "x86_64")
+                && T::IS_MPFR
+                && std::mem::size_of::<T>() > 64
+                && workers > 1
+            {
+                workers.saturating_mul(16).min(grains)
+            } else {
+                lanes
+            };
+            self.column_lanes = partitions(&a.colptr, columns);
             self.active_lanes = if self.active.is_empty() {
                 Vec::new()
             } else {
@@ -848,9 +860,22 @@ impl SparseParallel {
             }
         } else {
             let row = &self.entries[self.rowptr[output]..self.rowptr[output + 1]];
-            let terms = row
-                .iter()
-                .map(|e| (&a.nzval[e.position as usize], &x[e.column as usize]));
+            let terms = row.iter().enumerate().map(|(_i, e)| {
+                // Row indices are contiguous, their CSC values are not.
+                #[cfg(target_arch = "x86_64")]
+                if T::IS_MPFR && std::mem::size_of::<T>() > 64 {
+                    if let Some(next) = row.get(_i + 8) {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        let ptr = (&a.nzval[next.position as usize] as *const T).cast::<i8>();
+                        // SAFETY: both hints address bytes within a live entry.
+                        unsafe {
+                            _mm_prefetch::<_MM_HINT_T0>(ptr);
+                            _mm_prefetch::<_MM_HINT_T0>(ptr.add(64));
+                        }
+                    }
+                }
+                (&a.nzval[e.position as usize], &x[e.column as usize])
+            });
             if wide && a.nnz() >= 4 * a.m {
                 exact_output(y, terms, alpha);
             } else {
