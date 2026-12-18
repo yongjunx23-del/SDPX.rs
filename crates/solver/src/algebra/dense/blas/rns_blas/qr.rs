@@ -398,10 +398,13 @@ pub fn blocked_householder_qr<const N: usize>(
 // One reflector has a dot and an update per remaining column. Reflectors
 // in a panel are sequential, so count a single wave, not the entire QR.
 fn qr_tasks<const N: usize>(m: usize, n: usize) -> usize {
-    use sdpx_arithmetic::inner_parallel::{tasks_if, weight};
+    use sdpx_arithmetic::inner_parallel::weight;
+    // These wrappers create a new pool per call. Spawning OS threads costs
+    // more than splitting a panel on the existing solver pool.
+    const POOL_GRAIN: u128 = 1 << 15;
     let Some(area) = m.checked_mul(n) else { return 1 };
     let work = 2 * area as u128 * weight(N * 64);
-    tasks_if(true, work, n)
+    (work / POOL_GRAIN).min(n as u128).max(1) as usize
 }
 
 fn build_qr_pool<const N: usize>(
