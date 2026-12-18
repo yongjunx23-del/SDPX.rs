@@ -108,13 +108,12 @@ fn congruence_upper<T: FloatT>(
     work: &mut Matrix<T>,
     gemm: Option<(&rayon::ThreadPool, usize)>,
 ) {
-    let pool = gemm.map(|(p, _)| p);
     if transpose_a {
         pooled_gemm(work, &a.t(), x, gemm);
-        gemm_sym_upper_pool(c, work, a, pool);
+        pooled_gemm_upper(c, work, a, gemm, None);
     } else {
         pooled_gemm(work, x, &a.t(), gemm);
-        gemm_sym_upper_pool(c, a, work, pool);
+        pooled_gemm_upper(c, a, work, gemm, None);
     }
 }
 

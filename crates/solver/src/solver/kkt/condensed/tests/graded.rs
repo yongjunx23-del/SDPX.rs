@@ -6,6 +6,10 @@ fn check<T: FloatT>() {
     let x = vec![a, -T::one(), a];
     let expected = (((a * t) * t) * t) * t;
     let mut failures = 0;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
     for inverse in [false, true] {
         let mut p = PsdBlock::<T>::new(2, &CscMatrix::zeros((3, 0)), &(0..3));
         let (r, rinv) = if inverse {
@@ -30,6 +34,9 @@ fn check<T: FloatT>() {
         }
         let mut actual = vec![T::zero(); 3];
         p.apply(&mut actual, &x, inverse, None);
+        let mut parallel = vec![T::zero(); 3];
+        p.apply(&mut parallel, &x, inverse, Some((&pool, 2)));
+        assert_eq!(parallel, actual);
         let relative = (actual[2] - expected).abs() / expected;
         let pass = relative <= T::epsilon() * T::from_usize(128).unwrap();
         println!(

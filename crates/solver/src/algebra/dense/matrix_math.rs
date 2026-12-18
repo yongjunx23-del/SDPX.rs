@@ -336,7 +336,7 @@ where
 /// [`gemm_sym_upper`] with optional thread-pool parallelism across disjoint
 /// upper-triangle column panels. Both serial and pooled paths execute the
 /// exact same panel boundaries, preserving bitwise invariance.
-pub(crate) fn gemm_sym_upper_pool<T: FloatT, MATA, MATB>(
+fn gemm_sym_upper_pool<T: FloatT, MATA, MATB>(
     c: &mut Matrix<T>,
     a: &MATA,
     b: &MATB,
@@ -408,6 +408,22 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
     MATA: DenseMatrix<T>,
     MATB: DenseMatrix<T>,
 {
+    pooled_gemm_upper(c, a, b, gemm, cache_b);
+    mirror_upper_to_lower(c.data_mut(), b.ncols());
+}
+
+/// Upper triangle only. The primitive panel kernel assumes hardware floats.
+/// MPFR uses the same exact product for symmetric and factor-based actions.
+pub(crate) fn pooled_gemm_upper<T: FloatT, MATA, MATB>(
+    c: &mut Matrix<T>,
+    a: &MATA,
+    b: &MATB,
+    gemm: Option<(&rayon::ThreadPool, usize)>,
+    cache_b: Option<&mut ResidueCache>,
+) where
+    MATA: DenseMatrix<T>,
+    MATB: DenseMatrix<T>,
+{
     let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
     debug_assert_eq!(m, n);
     let (ta, tb) = (a.shape().as_blas_char(), b.shape().as_blas_char());
@@ -415,10 +431,7 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
     let ldb = if b.shape() == MatrixShape::N { k } else { n };
     let (adata, bdata) = (a.data(), b.data());
     if !T::IS_MPFR {
-        // Primitive floats: mirror the upper triangle so the result is
-        // exactly symmetric.
         gemm_sym_upper_pool(c, a, b, gemm.map(|(p, _)| p));
-        mirror_upper_to_lower(c.data_mut(), n);
         return;
     }
     // Exact residue-BLAS product: same correctly rounded values as the
@@ -437,7 +450,6 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
         gemm.map(|(p, _)| p),
         cache_b,
     ) {
-        mirror_upper_to_lower(c.data_mut(), n);
         return;
     }
     let ae =
@@ -494,7 +506,6 @@ pub(crate) fn pooled_gemm_sym_cached<T: FloatT, MATA, MATB>(
             column(j, &mut c.data_mut()[j * m..(j + 1) * m]);
         }
     }
-    mirror_upper_to_lower(c.data_mut(), n);
 }
 
 #[test]
