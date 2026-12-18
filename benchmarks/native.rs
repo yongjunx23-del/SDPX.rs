@@ -32,9 +32,11 @@ struct Request {
     metadata: Value,
     #[serde(default)]
     pmp: bool,
+    growth: Option<growth::Plan>,
 }
 
 mod audit;
+mod growth;
 fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
     o: Request,
 ) -> Result<Value> {
@@ -66,6 +68,11 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
         }
         Some(path) => {
             JsonProblem::<T>::read_auto(BufReader::with_capacity(4 << 20, File::open(path)?))?
+        }
+        None if o.growth.as_ref().is_some_and(|g| g.discs.is_none()) => {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            serde_json::from_str(&line)?
         }
         None => JsonProblem::<T>::read_auto(BufReader::with_capacity(4 << 20, io::stdin().lock()))?,
     };
@@ -106,6 +113,17 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
         "tol_feas":p.settings.tol_feas,"tol_gap_abs":p.settings.tol_gap_abs,"tol_gap_rel":p.settings.tol_gap_rel,
         "threads":o.threads,"status":"Generated","accepted":null,"iterations":null,"solve_s":null,
         "prep_s":null,"audit_s":null,"residuals":null});
+    let step = if !o.solve {
+        None
+    } else if let Some(ref plan) = o.growth {
+        let s = growth::solve(&mut p, offset, plan)?;
+        out["m"] = json!(p.b.len());
+        out["nnz"] = json!(p.A.nzval.len());
+        out["cone_count"] = json!(p.cones.len());
+        Some(s)
+    } else {
+        Some(optimize(&p, offset, None, false)?)
+    };
     let now = Instant::now();
     for path in &o.export {
         let mut meta = o.metadata.clone();
@@ -113,11 +131,53 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
         audit::export(&p, path, meta).map_err(|err| err.to_string())?;
     }
     out["export_s"] = json!(now.elapsed().as_secs_f64());
-    if !o.solve {
-        out["peak_rss_bytes"] = json!(peak_rss_bytes());
-        return Ok(out);
+    if let Some(step) = step {
+        out.as_object_mut()
+            .unwrap()
+            .extend(step.info.as_object().unwrap().clone());
+        let s = step.solution;
+        if s.x.iter().chain(&s.z).chain(&s.s).all(|v| v.is_finite()) {
+            if o.return_x {
+                out["x"] = json!(s.x);
+            }
+            if o.return_z {
+                out["z"] = json!(s.z);
+            }
+            if let Some(path) = o.point {
+                audit::write_point(&path, &s)?;
+            }
+        }
     }
+    out["peak_rss_bytes"] = json!(peak_rss_bytes());
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct Prediction<T> {
+    x: Vec<T>,
+    z: Vec<T>,
+    mu: T,
+}
+
+enum Start<T> {
+    Snapshot(Checkpoint<T>),
+    Prediction(Prediction<T>),
+}
+
+struct Step<T> {
+    solution: DefaultSolution<T>,
+    info: Value,
+    checkpoint: Option<Checkpoint<T>>,
+}
+
+fn optimize<T: PrecompiledSolver + Serialize + DeserializeOwned>(
+    p: &JsonProblem<T>,
+    offset: T,
+    start: Option<Start<T>>,
+    capture: bool,
+) -> Result<Step<T>> {
     let now = Instant::now();
+    let mut out = json!({"n":p.q.len(),"m":p.b.len(),"warm":start.is_some()});
     // The independent check also bounds s'z, not just the objective gap.
     // A central iterate can have s'z of order nu times its gap. Use a
     // stricter internal stopping floor and report both sets of thresholds.
@@ -146,6 +206,17 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
     // The external audit still reconstructs both residuals independently.
     solver.data.data_scaled_residuals = true;
     out["residual_scaling"] = json!("data");
+    match start {
+        Some(Start::Snapshot(ck)) => {
+            solver.set_restart_checkpoint(ck);
+            solver.check_restart()?;
+        }
+        Some(Start::Prediction(v)) => {
+            solver.set_initial_lp_point(&v.x, &v.z, v.mu)?;
+            out["predictor"] = json!(true);
+        }
+        None => {}
+    }
     solver.print_to_sink();
     out["prep_s"] = json!(now.elapsed().as_secs_f64());
     let now = Instant::now();
@@ -156,29 +227,34 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
     out["matrix_free_ore"] = json!(solver.cones.has_free_ore());
     out["cone_threads"] = json!(solver.cones.cone_threads());
     out["backend_threads"] = json!(solver.info.linsolver.threads);
+    let ck = if capture && solver.solution.status == SolverStatus::Solved {
+        Some(
+            if p.cones
+                .iter()
+                .all(|c| matches!(c, ZeroConeT(_) | NonnegativeConeT(_)))
+            {
+                solver.snapshot_checkpoint()?
+            } else {
+                solver.warm_checkpoint()?
+            },
+        )
+    } else {
+        None
+    };
     let s = solver.solution;
     out["iterations"] = json!(s.iterations);
     out["status"] = json!(format!("{:?}", s.status));
-    out["accepted"] = json!(false);
     let now = Instant::now();
-    if s.x.iter().chain(&s.z).chain(&s.s).all(|v| v.is_finite()) {
-        let a = audit::audit(&p, &s, offset)?;
-        out.as_object_mut()
-            .unwrap()
-            .extend(a.as_object().unwrap().clone());
-        if o.return_x {
-            out["x"] = json!(s.x);
-        }
-        if o.return_z {
-            out["z"] = json!(s.z);
-        }
-        out["audit_s"] = json!(now.elapsed().as_secs_f64());
-        if let Some(path) = o.point {
-            audit::write_point(&path, &s)?;
-        }
-    }
-    out["peak_rss_bytes"] = json!(peak_rss_bytes());
-    Ok(out)
+    let checked = audit::audit(p, &s, offset)?;
+    out.as_object_mut()
+        .unwrap()
+        .extend(checked.as_object().unwrap().clone());
+    out["audit_s"] = json!(now.elapsed().as_secs_f64());
+    Ok(Step {
+        solution: s,
+        info: out,
+        checkpoint: ck,
+    })
 }
 macro_rules! dispatch {
     ([] $(($bits:literal, $variant:ident, $ty:ty),)*) => {

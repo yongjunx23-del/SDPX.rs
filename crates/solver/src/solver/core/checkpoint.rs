@@ -112,6 +112,38 @@ impl<T> Checkpoint<T> {
 }
 
 impl<T: FloatT> Checkpoint<T> {
+    /// Embed the old columns into a strictly larger primal space. Entry
+    /// `columns[j]` is the new index of old column j. New coordinates start
+    /// at zero. Row prefixes and cone interiors are handled by the ordinary
+    /// checkpoint restore, including changes to the equilibration and boosts.
+    /// The column layout must be the original one (no presolve eliminations).
+    pub fn extend_columns(mut self, n: usize, columns: &[usize]) -> io::Result<Self> {
+        if self.presolved || n <= self.n() || columns.len() != self.n() {
+            return Err(bad(
+                "expected one destination per original column and a larger, unreduced problem",
+            ));
+        }
+        let mut x = vec![T::zero(); n];
+        let mut d = vec![T::zero(); n];
+        for (i, &j) in columns.iter().enumerate() {
+            if j >= n || d[j] != T::zero() {
+                return Err(bad("column embedding must be injective and in range"));
+            }
+            x[j] = self.x[i];
+            d[j] = self.d[i];
+        }
+        for v in &mut d {
+            if *v == T::zero() {
+                *v = T::one();
+            }
+        }
+        self.x = x;
+        self.d = d;
+        // Preserve the source identity. The dimension change forces the
+        // normal warm remap, never exact same-problem continuation.
+        Ok(self)
+    }
+
     /// Atomically serialize this snapshot to disk (`SDPXCKP3`, or `SDPXCKP4` when
     /// exact row automorphisms are active so boosted `(s, z)` are preserved losslessly).
     pub(crate) fn write_file(

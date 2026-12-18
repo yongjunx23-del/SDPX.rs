@@ -596,3 +596,55 @@ fn legacy_v2_checkpoint_file_is_still_readable() {
     assert_eq!(second.solution.status, SolverStatus::Solved);
     assert!((second.solution.obj_val + 3.).abs() <= 1e-8);
 }
+
+#[test]
+fn grow_and_permute_primal_columns_in_one_warm_start() {
+    // Project the four-dimensional unit ball onto the old coordinates 2 and 0.
+    // A change of column order also tests the transfer of Ruiz scales.
+    let cfg = DefaultSettings {
+        verbose: false,
+        presolve_enable: false,
+        ..tight()
+    };
+    let cone = [SecondOrderConeT(5)];
+    let b = [1., 0., 0., 0., 0.];
+    let an = CscMatrix::new(5, 2, vec![0, 1, 2], vec![3, 1], vec![4., 0.25]);
+    let mut small = DefaultSolver::new(
+        &CscMatrix::zeros((2, 2)),
+        &[4., 0.25],
+        &an,
+        &b,
+        &cone,
+        cfg.clone(),
+    )
+    .unwrap();
+    small.solve();
+    assert_eq!(small.solution.status, SolverStatus::Solved);
+    let ck = small.warm_checkpoint().unwrap();
+    for invalid in [&[1, 1][..], &[4, 1], &[1], &[1, 2, 3]] {
+        assert!(ck.clone().extend_columns(4, invalid).is_err());
+    }
+    assert!(ck.clone().extend_columns(2, &[1, 0]).is_err());
+    let a = CscMatrix::new(
+        5,
+        4,
+        vec![0, 1, 2, 3, 4],
+        vec![1, 2, 3, 4],
+        vec![0.25, 1., 4., 1.],
+    );
+    let mut full = DefaultSolver::new(
+        &CscMatrix::zeros((4, 4)),
+        &[0.25, 1., 4., 1.],
+        &a,
+        &b,
+        &cone,
+        cfg,
+    )
+    .unwrap();
+    full.set_restart_checkpoint(ck.extend_columns(4, &[2, 0]).unwrap());
+    full.check_restart().unwrap();
+    full.solve();
+    assert_eq!(full.solution.status, SolverStatus::Solved);
+    assert!((full.solution.obj_val + 2.).abs() < 1e-8);
+    assert!(full.solution.r_prim < 1e-8 && full.solution.r_dual < 1e-8);
+}

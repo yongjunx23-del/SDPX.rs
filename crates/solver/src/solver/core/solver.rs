@@ -237,7 +237,18 @@ impl<T: FloatT> Solver<T> {
     /// fixed columns take the values implied by the problem. This replaces
     /// a configured restart only on success. Clear with [`Self::clear_restart`].
     pub fn set_initial_primal(&mut self, x: &[T]) -> std::io::Result<()> {
-        let v = DefaultVariables::from_primal(&self.data, x)?;
+        self.set_initial_guess(DefaultVariables::from_primal(&self.data, x)?)
+    }
+
+    /// Warm-start a model with equality and nonnegative rows in original
+    /// coordinates. `mu` sets the starting complementarity per inequality.
+    /// Active duals and inactive affine slacks are moved to the central path.
+    /// Requires that presolve has not changed the row or column space.
+    pub fn set_initial_lp_point(&mut self, x: &[T], z: &[T], mu: T) -> std::io::Result<()> {
+        self.set_initial_guess(DefaultVariables::from_guess(&self.data, x, Some((z, mu)))?)
+    }
+
+    fn set_initial_guess(&mut self, v: DefaultVariables<T>) -> std::io::Result<()> {
         let point = v.snapshot_checkpoint(&self.data, 0, self.data.checkpoint_identity())?;
         self.set_restart_checkpoint(point);
         Ok(())
@@ -260,6 +271,16 @@ impl<T: FloatT> Solver<T> {
             ));
         };
         self.step_lhs.snapshot_checkpoint(&self.data, iter, id)
+    }
+
+    /// Capture the interior iterate for a related problem without retaining
+    /// the source solver or its factorization. A final snapshot is used when
+    /// the solve finished before an interior checkpoint was captured.
+    pub fn warm_checkpoint(&self) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
+        match &self.centered_warm_snapshot {
+            Some(ck) => Ok((**ck).clone()),
+            None => self.snapshot_checkpoint(),
+        }
     }
 
     /// Write the centered mid-solve warm-start snapshot (if captured before

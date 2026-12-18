@@ -132,7 +132,9 @@ class Conic:
 
     def __init__(self, bits, n=0):
         self.bits = bits
-        self.cols = [[] for _ in range(n)]
+        # Two contiguous pointer arrays per column. A tuple per nonzero
+        # can otherwise outweigh the entire coefficient matrix.
+        self.cols = [([], []) for _ in range(n)]
         self.b = []
         self.cones = []
         self.q = [0] * n
@@ -140,7 +142,7 @@ class Conic:
         self.exact = None
 
     def variable(self):
-        self.cols.append([])
+        self.cols.append(([], []))
         self.q.append(0)
         return {len(self.q) - 1: 1}
 
@@ -150,16 +152,22 @@ class Conic:
                 self.q[k] = sign * c
         return row.get(None, 0)
 
-    def cone(self, name, order, entries):
+    def _scaled(self, value, factor):
+        return scalar(number(value) * factor, self.bits)
+
+    def cone(self, name, order, entries, scaled=None):
+        scaled = scaled or self._scaled
         start = len(self.b)
         for row, factor in entries:
             if self.exact is not None:
                 self.exact.append((row, factor))
             i = len(self.b)
-            self.b.append(scalar(number(row.get(None, 0)) * factor, self.bits))
+            self.b.append(scaled(row.get(None, 0), factor))
             for k, c in row.items():
                 if k is not None and c:
-                    self.cols[k].append((i, scalar(-number(c) * factor, self.bits)))
+                    indices, values = self.cols[k]
+                    indices.append(i)
+                    values.append(scaled(-c, factor))
         size = len(self.b) - start
         if order is None:
             order = size
@@ -200,10 +208,9 @@ class Conic:
     def problem(self):
         n = len(self.q)
         colptr, rowval, nzval = [0], [], []
-        for col in self.cols:
-            for i, c in col:
-                rowval.append(i)
-                nzval.append(c)
+        for indices, values in self.cols:
+            rowval.extend(indices)
+            nzval.extend(values)
             colptr.append(len(rowval))
         return {
             "P": dict(m=n, n=n, colptr=[0] * (n + 1), rowval=[], nzval=[]),

@@ -110,6 +110,14 @@ where
     /// Keep the affine slack wherever possible and move boundary blocks
     /// strictly inside before forming their Jordan inverses.
     pub(crate) fn from_primal(data: &DefaultProblemData<T>, x: &[T]) -> std::io::Result<Self> {
+        Self::from_guess(data, x, None)
+    }
+
+    pub(crate) fn from_guess(
+        data: &DefaultProblemData<T>,
+        x: &[T],
+        linear: Option<(&[T], T)>,
+    ) -> std::io::Result<Self> {
         use crate::solver::SupportedConeT::*;
         let bad = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
         let keep = data
@@ -145,6 +153,28 @@ where
         if !v.s.is_finite() {
             return Err(bad("nonfinite affine slack at the supplied primal point"));
         }
+        if let Some((z, mu)) = linear {
+            if data.presolver.is_some()
+                || z.len() != data.m
+                || !z.is_finite()
+                || !mu.is_finite()
+                || mu <= zero
+                || data.cones.iter().any(|c| matches!(c, SecondOrderConeT(_)))
+            {
+                return Err(bad(
+                    "expected an unreduced orthant model, a finite dual and positive centrality",
+                ));
+            }
+            let eq = &data.equilibration;
+            v.z.copy_from_slice(z);
+            eq.apply_row_unboost(&mut v.z);
+            v.z.hadamard(&eq.einv).scale(eq.c);
+            v.κ = mu * eq.c;
+            if !v.z.is_finite() || !v.κ.is_finite() || v.κ <= zero {
+                return Err(bad("invalid equilibrated primal-dual guess"));
+            }
+        }
+        let scale = v.κ.sqrt();
         let mut offset = 0;
         for cone in &data.cones {
             let end = offset + cone.nvars();
@@ -155,8 +185,17 @@ where
                 ZeroConeT(_) => s.fill(zero),
                 NonnegativeConeT(_) => {
                     for (si, zi) in s.iter_mut().zip(z) {
-                        *si = T::max(*si, one);
-                        *zi = si.recip();
+                        // Keep a predicted active multiplier or the inactive
+                        // affine slack, with the other coordinate on s*z=μ.
+                        if linear.is_some() && *zi > scale {
+                            *si = v.κ / *zi;
+                        } else {
+                            *si = T::max(*si, scale);
+                            *zi = v.κ / *si;
+                        }
+                        if !(*si > zero && *zi > zero) {
+                            return Err(bad("cannot form a positive orthant pair at this scale"));
+                        }
                     }
                 }
                 SecondOrderConeT(_) => {

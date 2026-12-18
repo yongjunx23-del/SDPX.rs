@@ -23,7 +23,7 @@ workloads.
 | Command | Problem | Observable | Main resolution controls |
 |---|---|---|---|
 | `lp_eft` | LP, smeared gravity | $g_2$ or $g_3$ | `--degree`, energy, spin and impact grids |
-| `socp_smatrix4d` | SOCP, identical scalars | $T(4/3,4/3,4/3)/(32\pi)$ | `--nmax`, `--lcut`, `--ngrid`, `--nq` |
+| `socp_smatrix4d` | SOCP, identical scalars | $-T(4/3,4/3,4/3)/(32\pi)$ | `--nmax`, `--lcut`, `--ngrid`, `--nq` |
 | `sdp_su2_lym` | SDP, lattice SU(2) | plaquette | `--dim`, `--L` or `--lambda` |
 | `sdp_matrix_quartic` | SDP, massive planar singlet | ground energy $E_0/N^2$ | `--L` |
 | `ore_thermal_mqm` | ORE, ungauged massive planar Gibbs state | internal energy $E(\beta)/N^2$ | `--L`, `--beta` |

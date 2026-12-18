@@ -85,6 +85,62 @@ class Benchmarks(unittest.TestCase):
             self.assertTrue(r["checks"]["tail_certified"])
             self.assertTrue(r["checks"]["grid_nonnegative"])
 
+    def test_continuous_gravity_and_nested_discs(self):
+        lp = self.solve(
+            "lp_eft",
+            "--dim",
+            "5",
+            "--degree",
+            "8",
+            "--mass-nodes",
+            "6",
+            "--jmax",
+            "12",
+            "--b-nodes",
+            "80",
+            "--precision",
+            "256",
+            "--refine",
+            "10",
+            "--cold-compare",
+        )
+        for key in ("continuous_certified", "infinite_spin_certified", "within_gap"):
+            self.assertTrue(lp["checks"][key])
+        self.assertTrue(any(s["phase"] == "rows" and s["warm"] for s in lp["stages"]))
+
+        discs = self.solve(
+            "socp_smatrix4d",
+            "--start-nmax",
+            "4",
+            "--nmax",
+            "6",
+            "--lcut",
+            "2",
+            "--ngrid",
+            "20",
+            "--nq",
+            "36",
+            "--precision",
+            "128",
+            "--bound",
+            "upper",
+            "--refine",
+            "6",
+            "--cold-compare",
+        )
+        self.assertTrue(discs["checks"]["threshold_checked"])
+        self.assertTrue(discs["checks"]["disc_ok"])
+        self.assertEqual(discs["checks"]["all_discs_checked"], 3 * 20 * 6 + 1)
+        self.assertEqual({"columns", "rows"}, {s["phase"] for s in discs["stages"] if s["warm"]})
+        for model in (lp, discs):
+            for stage in model["stages"]:
+                if stage["warm"]:
+                    self.assertTrue(stage["accepted"] and stage["cold"]["accepted"])
+                    self.assertFalse(stage["retry"])
+                    delta = abs(Decimal(str(stage["objective_delta"])))
+                    gap = Decimal(str(stage["residuals"]["gap_limit"]))
+                    self.assertLessEqual(delta, 2 * gap)
+
     def test_disc(self):
         for side in ("lower", "upper"):
             r = self.round_trip(

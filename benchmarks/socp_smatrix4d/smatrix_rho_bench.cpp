@@ -221,7 +221,73 @@ struct BasisTerm {
     int a, b;
 };
 
+struct PackedProblem {
+    int n = 0;
+    int m = 0;
+    int n_limbs = 0;
+    size_t elem_bytes = 0;
+    std::vector<uint64_t> p_colptr;
+    std::vector<uint64_t> a_colptr;
+    std::vector<uint64_t> a_rowval;
+    std::vector<uint8_t> a_nzval;
+    std::vector<uint8_t> b_buf;
+    std::vector<uint8_t> q_buf;
+    std::vector<sdpx_cone> cones;
+};
+
+// A streamed solve needs target-precision CSC values only. Encode the two
+// variable coefficients of each disc as they are computed. Compress this
+// single buffer in place, without ever keeping an MPFR copy of the grid.
+struct WireRows {
+    int bits = 0, head = 0;
+    size_t width = 0, stride = 0;
+    std::vector<uint8_t> active, bytes;
+    void prepare(int prec, int n, int m, int discs) {
+        bits = prec; head = m;
+        width = bits == 53 ? 8 : 12 + bits / 8;
+        stride = head + 2ull * discs;
+        if (stride > bytes.max_size() / width / n)
+            throw std::length_error("rho grid is too large");
+        active.resize(n * stride);
+        bytes.resize(n * stride * width);
+    }
+    void put(int j, size_t i, mpfr_srcptr x) {
+        if (mpfr_zero_p(x)) return;
+        const size_t k = j * stride + i;
+        active[k] = 1;
+        encode_mpfr_wire(x, bits, bits / 64, bytes.data() + k * width);
+    }
+    void compact(PackedProblem &pk) {
+        pk.a_rowval.reserve(std::count(active.begin(), active.end(), uint8_t{1}));
+        for (int j = 0; j < pk.n; ++j) {
+            pk.a_colptr[j] = pk.a_rowval.size();
+            for (size_t i = 0; i < stride; ++i) {
+                const size_t k = j * stride + i;
+                if (!active[k]) continue;
+                const size_t d = i < size_t(head) ? 0 : i - head;
+                const size_t row = i < size_t(head) ? i : head + 3*(d/2) + 1 + d%2;
+                const size_t w = pk.a_rowval.size();
+                if (k != w) std::memmove(bytes.data()+w*width, bytes.data()+k*width, width);
+                pk.a_rowval.push_back(row);
+            }
+        }
+        pk.a_colptr[pk.n] = pk.a_rowval.size();
+        bytes.resize(pk.a_rowval.size() * width);
+        pk.a_nzval = std::move(bytes);
+    }
+};
+
+// At s -> infinity the S wave of a finite rho ansatz tends to a real
+// constant. Its unitarity disc forces that constant to vanish. The return
+// value is the coefficient of this term in the eliminated variable a_0.
+int subtraction(const BasisTerm &term) {
+    if (term.kind == 3) return 0;
+    const int count = (term.kind == 1 || term.a == term.b) ? 3 : 6;
+    return (term.a + term.b) % 2 ? count : -count;
+}
+
 struct Problem {
+    WireRows wire;
     int n_var = 0;
     int n_disc = 0;
     mpfr_prec_t prec = 768;
@@ -232,7 +298,28 @@ struct Problem {
     std::vector<Mp> disc_im;  // [n_disc * n_var]: Im(rho_2(s) * f_l(s))
 };
 
-std::vector<int> build_spin_schedule(int Lcut) {
+void legendre(std::vector<Mp> &p, int last, mpfr_srcptr z, mpfr_ptr t, mpfr_ptr u) {
+    mpfr_set_ui(p[0].v, 1, MPFR_RNDN);
+    if (last > 0) mpfr_set(p[1].v, z, MPFR_RNDN);
+    for (int l = 2; l <= last; ++l) {
+        mpfr_mul_ui(t, z, 2*l-1, MPFR_RNDN);
+        mpfr_mul(t, t, p[l-1].v, MPFR_RNDN);
+        mpfr_mul_ui(u, p[l-2].v, l-1, MPFR_RNDN);
+        mpfr_sub(t, t, u, MPFR_RNDN);
+        mpfr_div_ui(p[l].v, t, l, MPFR_RNDN);
+    }
+}
+
+void rho_powers(std::vector<Mp> &p, mpfr_srcptr root, mpfr_srcptr scale, mpfr_ptr num, mpfr_ptr den) {
+    mpfr_set_ui(p[0].v, 1, MPFR_RNDN);
+    mpfr_sub(num, scale, root, MPFR_RNDN);
+    mpfr_add(den, scale, root, MPFR_RNDN);
+    mpfr_div(p[1].v, num, den, MPFR_RNDN);
+    for (size_t i = 2; i < p.size(); ++i)
+        mpfr_mul(p[i].v, p[i-1].v, p[1].v, MPFR_RNDN);
+}
+
+std::vector<int> build_spin_schedule(int Lcut, bool complete) {
     // The high-spin series starts at Lcut + 4. An odd cut would add
     // odd partial waves to an identical-scalar amplitude.
     if (Lcut < 0 || Lcut % 2 != 0) {
@@ -240,12 +327,16 @@ std::vector<int> build_spin_schedule(int Lcut) {
     }
     std::vector<int> spins;
     for (int l = 0; l <= Lcut; l += 2) spins.push_back(l);
-    for (int l = Lcut + 4; l <= 3 * Lcut; l += 4) spins.push_back(l);
+    const int step=complete ? 2 : 4;
+    for (int l = Lcut + step; l <= 3*Lcut+(complete ? 4 : 0); l+=step) spins.push_back(l);
     return spins;
 }
 
-Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t store_prec) {
-    std::vector<int> spins = build_spin_schedule(Lcut);
+Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t store_prec,
+                          int wire_bits, bool complete) {
+    const double transfer[] = {0.,2.,3.75};
+    constexpr int nt = sizeof(transfer)/sizeof(transfer[0]);
+    std::vector<int> spins = build_spin_schedule(Lcut,complete);
     const int n_spins = static_cast<int>(spins.size());
     const int Lmax = spins.back();
 
@@ -256,7 +347,7 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
     const int Nq = std::max(Nq_req, Lmax + 64);
 
     std::vector<BasisTerm> basis;
-    basis.push_back({0, 0, 0}); // a_0
+    if (!complete) basis.push_back({0, 0, 0}); // a_0
     basis.push_back({3, 0, 0}); // a_th: 1/sqrt(4-s) + 1/sqrt(4-t) + 1/sqrt(4-u)
     for (int a = 1; a <= Nmax; ++a) basis.push_back({1, a, 0});
     for (int a = 1; a <= Nmax; ++a) {
@@ -266,13 +357,17 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
 
     Problem prob;
     prob.n_var = n_var;
-    prob.n_disc = Ngrid * n_spins;
+    prob.n_disc = Ngrid * n_spins + int(complete);
     prob.prec = store_prec;
     prob.spins = spins;
     prob.c_obj.assign(n_var, Mp(store_prec));
     prob.c2_obj.assign(n_var, Mp(store_prec));
-    prob.disc_re.assign(static_cast<size_t>(prob.n_disc) * n_var, Mp(store_prec));
-    prob.disc_im.assign(static_cast<size_t>(prob.n_disc) * n_var, Mp(store_prec));
+    if (wire_bits) {
+        prob.wire.prepare(wire_bits,n_var,complete ? nt*Ngrid : 0,prob.n_disc);
+    } else {
+        prob.disc_re.assign(static_cast<size_t>(prob.n_disc) * n_var, Mp(store_prec));
+        prob.disc_im.assign(static_cast<size_t>(prob.n_disc) * n_var, Mp(store_prec));
+    }
 
     // Exact low-energy Taylor functionals around s = t = u = 4/3 (where rho(4/3) = 0):
     //   -c_0 = -(a_0 + 3*sqrt(3/8)*a_th) / (32*pi)
@@ -310,6 +405,12 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
                 mpfr_div_ui(tmp, tmp, 2048, MPFR_RNDN);
                 mpfr_neg(prob.c2_obj[j].v, tmp, MPFR_RNDN);
             }
+            if (complete && bt.kind != 3)
+                mpfr_mul_si(prob.c_obj[j].v, inv32pi, -subtraction(bt), MPFR_RNDN);
+        }
+        if (complete) {
+            // At threshold only a_th survives: Im(rho_2 f_0)=a_th/(32 pi).
+            prob.wire.put(0,prob.wire.head + 2ull*(prob.n_disc-1),inv32pi);
         }
         mpfr_clears(pi, inv32pi, sq38, tmp, (mpfr_ptr)0);
     }
@@ -390,9 +491,15 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
             }
         }
 
-        std::vector<Mp> I1(n_spins * (Nmax + 1), Mp(quad_prec));
-        std::vector<Mp> I2(n_spins * (Nmax + 1) * (Nmax + 1), Mp(quad_prec));
-        std::vector<Mp> Ith(n_spins, Mp(quad_prec));
+        // All spins share the same angular basis. Form each t,u product
+        // once per node, then take a weighted outer product. The packed
+        // columns have exactly the same order as the physical variables.
+        const int first = complete ? 0 : 1; // skip the analytic constant
+        std::vector<Mp> values(n_var, Mp(quad_prec));
+        std::vector<Mp> integrals(size_t(n_spins) * n_var, Mp(quad_prec));
+        auto integral = [&](int li, int j) -> mpfr_srcptr {
+            return integrals[size_t(li) * n_var + j].v;
+        };
         std::vector<Mp> Pl(Lmax + 1, Mp(quad_prec));
         std::vector<Mp> rhot_pow(Nmax + 1, Mp(quad_prec));
         std::vector<Mp> rhou_pow(Nmax + 1, Mp(quad_prec));
@@ -420,64 +527,81 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
                 mpfr_mul(wt, wt, dz_dw, MPFR_RNDN);
 
                 // Legendre P_0..P_{Lmax}(z)
-                mpfr_set_ui(Pl[0].v, 1, MPFR_RNDN);
-                if (Lmax >= 1) mpfr_set(Pl[1].v, z, MPFR_RNDN);
-                for (int l = 2; l <= Lmax; ++l) {
-                    mpfr_mul_ui(tmp, z, 2 * l - 1, MPFR_RNDN);
-                    mpfr_mul(tmp, tmp, Pl[l - 1].v, MPFR_RNDN);
-                    mpfr_mul_ui(tmp2, Pl[l - 2].v, l - 1, MPFR_RNDN);
-                    mpfr_sub(tmp, tmp, tmp2, MPFR_RNDN);
-                    mpfr_div_ui(Pl[l].v, tmp, l, MPFR_RNDN);
-                }
-
-                // sqrt(4 - u) = sqrt(4 + s - w^2)
+                legendre(Pl, Lmax, z, tmp, tmp2);
                 mpfr_add_ui(tmp, s, 4, MPFR_RNDN);
                 mpfr_sub(tmp, tmp, w2, MPFR_RNDN);
                 mpfr_sqrt(sq_4mu, tmp, MPFR_RNDN);
+                rho_powers(rhot_pow, w, sq_8_3.v, num, den);
+                rho_powers(rhou_pow, sq_4mu, sq_8_3.v, num, den);
 
-                mpfr_set_ui(rhot_pow[0].v, 1, MPFR_RNDN);
-                mpfr_set_ui(rhou_pow[0].v, 1, MPFR_RNDN);
-                mpfr_sub(num, sq_8_3.v, w, MPFR_RNDN);
-                mpfr_add(den, sq_8_3.v, w, MPFR_RNDN);
-                mpfr_div(rhot_pow[1].v, num, den, MPFR_RNDN);
-                mpfr_sub(num, sq_8_3.v, sq_4mu, MPFR_RNDN);
-                mpfr_add(den, sq_8_3.v, sq_4mu, MPFR_RNDN);
-                mpfr_div(rhou_pow[1].v, num, den, MPFR_RNDN);
-                for (int a = 2; a <= Nmax; ++a) {
-                    mpfr_mul(rhot_pow[a].v, rhot_pow[a - 1].v, rhot_pow[1].v, MPFR_RNDN);
-                    mpfr_mul(rhou_pow[a].v, rhou_pow[a - 1].v, rhou_pow[1].v, MPFR_RNDN);
-                }
-
-                for (int li = 0; li < n_spins; ++li) {
-                    const int l = spins[li];
-                    mpfr_mul(tmp, wt, Pl[l].v, MPFR_RNDN);
-                    // Threshold t,u-channel integral: 2 * int_0^1 P_l(z) (1/w + 1/sqrt(4-u)) dz
-                    mpfr_ui_div(num, 1, w, MPFR_RNDN);
-                    mpfr_ui_div(den, 1, sq_4mu, MPFR_RNDN);
-                    mpfr_add(tmp2, num, den, MPFR_RNDN);
-                    mpfr_mul_ui(tmp2, tmp2, 2, MPFR_RNDN);
-                    mpfr_mul(num, tmp, tmp2, MPFR_RNDN);
-                    mpfr_add(Ith[li].v, Ith[li].v, num, MPFR_RNDN);
-
-                    const int base1 = li * (Nmax + 1);
-                    const int base2 = li * (Nmax + 1) * (Nmax + 1);
-                    for (int a = 1; a <= Nmax; ++a) {
-                        mpfr_add(tmp2, rhot_pow[a].v, rhou_pow[a].v, MPFR_RNDN);
-                        mpfr_mul_ui(tmp2, tmp2, 2, MPFR_RNDN);
-                        mpfr_mul(num, tmp, tmp2, MPFR_RNDN);
-                        mpfr_add(I1[base1 + a].v, I1[base1 + a].v, num, MPFR_RNDN);
-                        for (int b = a; a + b <= Nmax; ++b) {
-                            mpfr_mul(tmp2, rhot_pow[a].v, rhou_pow[b].v, MPFR_RNDN);
-                            if (a != b) {
-                                mpfr_mul(num, rhot_pow[b].v, rhou_pow[a].v, MPFR_RNDN);
-                                mpfr_add(tmp2, tmp2, num, MPFR_RNDN);
-                            }
-                            mpfr_mul_ui(tmp2, tmp2, 2, MPFR_RNDN);
-                            mpfr_mul(num, tmp, tmp2, MPFR_RNDN);
-                            mpfr_add(I2[base2 + a * (Nmax + 1) + b].v,
-                                     I2[base2 + a * (Nmax + 1) + b].v, num, MPFR_RNDN);
-                        }
+                mpfr_ui_div(num, 1, w, MPFR_RNDN);
+                mpfr_ui_div(den, 1, sq_4mu, MPFR_RNDN);
+                mpfr_add(values[first].v, num, den, MPFR_RNDN);
+                for (int a = 1; a <= Nmax; ++a)
+                    mpfr_add(values[first+a].v, rhot_pow[a].v, rhou_pow[a].v, MPFR_RNDN);
+                for (int j = first + Nmax + 1; j < n_var; ++j) {
+                    const int a = basis[j].a, b = basis[j].b;
+                    mpfr_mul(values[j].v, rhot_pow[a].v, rhou_pow[b].v, MPFR_RNDN);
+                    if (a != b) {
+                        mpfr_mul(num, rhot_pow[b].v, rhou_pow[a].v, MPFR_RNDN);
+                        mpfr_add(values[j].v, values[j].v, num, MPFR_RNDN);
                     }
+                }
+                // P_l is even. The common factor two restores [-1,1].
+                for (int li = 0; li < n_spins; ++li) {
+                    mpfr_mul(tmp, wt, Pl[spins[li]].v, MPFR_RNDN);
+                    mpfr_mul_2ui(tmp, tmp, 1, MPFR_RNDN);
+                    Mp *row = integrals.data() + size_t(li) * n_var;
+                    for (int j = first; j < n_var; ++j) {
+                        mpfr_mul(num, tmp, values[j].v, MPFR_RNDN);
+                        mpfr_add(row[j].v, row[j].v, num, MPFR_RNDN);
+                    }
+                }
+            }
+        }
+
+        if (complete && prob.wire.head) {
+            // Subtracted positivity, arXiv:2210.01502 (A.11). Only the
+            // two-variable terms have imaginary partial waves above Lcut.
+            // Reuse the unrounded quadrature. Normalizing a positive row by
+            // its largest entry keeps the suppressed forward tail visible.
+            std::vector<Mp> tail(Nmax+1, Mp(quad_prec)), row(n_var, Mp(quad_prec));
+            for (int h=0; h<nt; ++h) {
+                mpfr_set_d(tmp, transfer[h], MPFR_RNDN);
+                mpfr_ui_sub(w, 4, tmp, MPFR_RNDN);
+                mpfr_sqrt(w, w, MPFR_RNDN);
+                mpfr_add(sq_4mu, s, tmp, MPFR_RNDN);
+                mpfr_sqrt(sq_4mu, sq_4mu, MPFR_RNDN);
+                rho_powers(rhot_pow, w, sq_8_3.v, num, den);
+                rho_powers(rhou_pow, sq_4mu, sq_8_3.v, num, den);
+                mpfr_mul_ui(z, tmp, 2, MPFR_RNDN);
+                mpfr_div(z, z, sm4, MPFR_RNDN);
+                mpfr_add_ui(z, z, 1, MPFR_RNDN);
+                legendre(Pl, Lcut, z, tmp, tmp2);
+                for (int a=1; a<=Nmax; ++a) {
+                    mpfr_add(tail[a].v, rhot_pow[a].v, rhou_pow[a].v, MPFR_RNDN);
+                    for (int l=0; l<=Lcut; l+=2) {
+                        mpfr_mul_ui(tmp, Pl[l].v, 2*l+1, MPFR_RNDN);
+                        mpfr_div_2ui(tmp, tmp, 1, MPFR_RNDN);
+                        mpfr_fms(tmp2, tmp, integral(l/2,first+a), tail[a].v, MPFR_RNDN);
+                        mpfr_neg(tail[a].v, tmp2, MPFR_RNDN);
+                    }
+                }
+                mpfr_set_zero(den, 1);
+                for (int j=0; j<n_var; ++j) {
+                    if (basis[j].kind != 2) continue;
+                    const int a=basis[j].a, b=basis[j].b;
+                    mpfr_mul(row[j].v, rhos_im[a].v, tail[b].v, MPFR_RNDN);
+                    if (a!=b) mpfr_fma(row[j].v, rhos_im[b].v, tail[a].v, row[j].v, MPFR_RNDN);
+                    mpfr_abs(tmp, row[j].v, MPFR_RNDN);
+                    mpfr_max(den, den, tmp, MPFR_RNDN);
+                }
+                if (mpfr_zero_p(den)) continue;
+                for (int j=0; j<n_var; ++j) {
+                    if (basis[j].kind != 2) continue;
+                    mpfr_div(tmp, row[j].v, den, MPFR_RNDN);
+                    mpfr_neg(tmp, tmp, MPFR_RNDN);
+                    prob.wire.put(j, nt*k+h, tmp);
                 }
             }
         }
@@ -495,14 +619,14 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
                     if (is_l0) mpfr_set_ui(re_s, 2, MPFR_RNDN);
                 } else if (bt.kind == 3) {
                     // 1/sqrt(4 - (s+i0)) = i/sqrt(s-4) (l=0 only) + int_{-1}^1 P_l (1/sqrt(4-t)+1/sqrt(4-u)) dz
-                    mpfr_set(re_s, Ith[li].v, MPFR_RNDN);
+                    mpfr_set(re_s, integral(li, first), MPFR_RNDN);
                     if (is_l0) {
                         // prefac * (2 / sqrt(s-4)) = (rho2_s / (32*pi)) * (2 / sqrt(s-4)) = 1 / (16*pi*sqrt(s))
                         // Store im_s = 2 / sqrt(s-4); multiplying by prefac below cancels sqrt(s-4) exactly.
                         mpfr_ui_div(im_s, 2, sq_sm4, MPFR_RNDN);
                     }
                 } else if (bt.kind == 1) {
-                    mpfr_set(re_s, I1[li * (Nmax + 1) + bt.a].v, MPFR_RNDN);
+                    mpfr_set(re_s, integral(li, j), MPFR_RNDN);
                     if (is_l0) {
                         mpfr_mul_ui(tmp, rhos_re[bt.a].v, 2, MPFR_RNDN);
                         mpfr_add(re_s, re_s, tmp, MPFR_RNDN);
@@ -510,17 +634,28 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
                     }
                 } else {
                     const int a = bt.a, b = bt.b;
-                    const auto &I1_b = I1[li * (Nmax + 1) + b].v;
+                    const auto I1_b = integral(li, first+b);
                     mpfr_mul(re_s, rhos_re[a].v, I1_b, MPFR_RNDN);
                     mpfr_mul(im_s, rhos_im[a].v, I1_b, MPFR_RNDN);
                     if (a != b) {
-                        const auto &I1_a = I1[li * (Nmax + 1) + a].v;
+                        const auto I1_a = integral(li, first+a);
                         mpfr_mul(tmp, rhos_re[b].v, I1_a, MPFR_RNDN);
                         mpfr_add(re_s, re_s, tmp, MPFR_RNDN);
                         mpfr_mul(tmp, rhos_im[b].v, I1_a, MPFR_RNDN);
                         mpfr_add(im_s, im_s, tmp, MPFR_RNDN);
                     }
-                    mpfr_add(re_s, re_s, I2[li * (Nmax + 1) * (Nmax + 1) + a * (Nmax + 1) + b].v, MPFR_RNDN);
+                    mpfr_add(re_s, re_s, integral(li, j), MPFR_RNDN);
+                }
+                if (complete && is_l0)
+                    mpfr_add_si(re_s, re_s, 2*subtraction(bt), MPFR_RNDN);
+                if (wire_bits) {
+                    size_t place = prob.wire.head + 2ull*d_idx;
+                    mpfr_mul(tmp, im_s, prefac, MPFR_RNDN);
+                    prob.wire.put(j, place, tmp);
+                    mpfr_mul(tmp, re_s, prefac, MPFR_RNDN);
+                    mpfr_neg(tmp,tmp,MPFR_RNDN);
+                    prob.wire.put(j, place+1, tmp);
+                    continue;
                 }
                 mpfr_mul(tmp, re_s, prefac, MPFR_RNDN);
                 mpfr_set(prob.disc_re[row_off + j].v, tmp, MPFR_RNDN);
@@ -855,20 +990,6 @@ bool recover_raw_solution(const Problem &raw_prob, const std::vector<Mp> &qr_R,
     return ok;
 }
 
-struct PackedProblem {
-    int n = 0;
-    int m = 0;
-    int n_limbs = 0;
-    size_t elem_bytes = 0;
-    std::vector<uint64_t> p_colptr;
-    std::vector<uint64_t> a_colptr;
-    std::vector<uint64_t> a_rowval;
-    std::vector<uint8_t> a_nzval;
-    std::vector<uint8_t> b_buf;
-    std::vector<uint8_t> q_buf;
-    std::vector<sdpx_cone> cones;
-};
-
 void encode_q_angle(const Problem &prob, double theta_rad, double gamma,
                     int prec_bits, int n_limbs, size_t elem_bytes, std::vector<uint8_t> &q_buf) {
     // Maximize cos(theta)*(-c_0) - gamma*sin(theta)*c_2
@@ -889,10 +1010,12 @@ void encode_q_angle(const Problem &prob, double theta_rad, double gamma,
     mpfr_clears(ct, st, t1, t2, val, (mpfr_ptr)0);
 }
 
-PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta_rad = 0.0, double gamma = 10.0) {
+PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta_rad = 0.0, double gamma = 10.0,
+                                WireRows *wire = nullptr) {
+    const int head = wire ? wire->head : 0;
     PackedProblem pk;
     pk.n = prob.n_var;
-    pk.m = 3 * prob.n_disc;
+    pk.m = head + 3 * prob.n_disc;
     pk.n_limbs = prec_bits / 64;
     pk.elem_bytes = prec_bits == 53 ? 8 : 12 + static_cast<size_t>(pk.n_limbs) * 8;
 
@@ -903,41 +1026,45 @@ PackedProblem pack_sdpx_problem(const Problem &prob, int prec_bits, double theta
     mpfr_inits2(prec_bits, one, zero, neg_re, (mpfr_ptr)0);
     mpfr_set_ui(one, 1, MPFR_RNDN);
     mpfr_set_ui(zero, 0, MPFR_RNDN);
+    for (int i = 0; i < head; ++i)
+        encode_mpfr_wire(zero,prec_bits,pk.n_limbs,pk.b_buf.data()+static_cast<size_t>(i)*pk.elem_bytes);
     for (int d = 0; d < prob.n_disc; ++d) {
-        encode_mpfr_wire(one,  prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(3 * d + 0) * pk.elem_bytes);
-        encode_mpfr_wire(one,  prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(3 * d + 1) * pk.elem_bytes);
-        encode_mpfr_wire(zero, prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(3 * d + 2) * pk.elem_bytes);
+        encode_mpfr_wire(one,  prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(head + 3 * d + 0) * pk.elem_bytes);
+        encode_mpfr_wire(one,  prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(head + 3 * d + 1) * pk.elem_bytes);
+        encode_mpfr_wire(zero, prec_bits, pk.n_limbs, pk.b_buf.data() + static_cast<size_t>(head + 3 * d + 2) * pk.elem_bytes);
     }
 
     // Raw unboosted Q_3 rows: s_0 = 1, s_1 = 1 - Im, s_2 = Re (SDPX.rs applies internal light-cone boost).
     pk.a_colptr.assign(pk.n + 1, 0);
-    pk.a_rowval.reserve(static_cast<size_t>(pk.n) * 2 * prob.n_disc);
-    pk.a_nzval.reserve(static_cast<size_t>(pk.n) * 2 * prob.n_disc * pk.elem_bytes);
-    std::vector<uint8_t> enc(pk.elem_bytes);
+    if (wire) {
+        wire->compact(pk);
+    } else {
+        pk.a_rowval.reserve(static_cast<size_t>(pk.n) * 2 * prob.n_disc);
+        pk.a_nzval.reserve(static_cast<size_t>(pk.n) * 2 * prob.n_disc * pk.elem_bytes);
+        std::vector<uint8_t> enc(pk.elem_bytes);
 
-    for (int j = 0; j < pk.n; ++j) {
-        pk.a_colptr[j] = pk.a_rowval.size();
-        for (int d = 0; d < prob.n_disc; ++d) {
-            size_t off = static_cast<size_t>(d) * pk.n + j;
-            if (!mpfr_zero_p(prob.disc_im[off].v)) {
-                pk.a_rowval.push_back(3 * d + 1);
-                encode_mpfr_wire(prob.disc_im[off].v, prec_bits, pk.n_limbs, enc.data());
-                pk.a_nzval.insert(pk.a_nzval.end(), enc.begin(), enc.end());
-            }
-            if (!mpfr_zero_p(prob.disc_re[off].v)) {
-                mpfr_neg(neg_re, prob.disc_re[off].v, MPFR_RNDN);
-                pk.a_rowval.push_back(3 * d + 2);
-                encode_mpfr_wire(neg_re, prec_bits, pk.n_limbs, enc.data());
-                pk.a_nzval.insert(pk.a_nzval.end(), enc.begin(), enc.end());
+        for (int j = 0; j < pk.n; ++j) {
+            pk.a_colptr[j] = pk.a_rowval.size();
+            for (int d = 0; d < prob.n_disc; ++d) {
+                size_t off = static_cast<size_t>(d) * pk.n + j;
+                if (!mpfr_zero_p(prob.disc_im[off].v)) {
+                    pk.a_rowval.push_back(3 * d + 1);
+                    encode_mpfr_wire(prob.disc_im[off].v, prec_bits, pk.n_limbs, enc.data());
+                    pk.a_nzval.insert(pk.a_nzval.end(), enc.begin(), enc.end());
+                }
+                if (!mpfr_zero_p(prob.disc_re[off].v)) {
+                    mpfr_neg(neg_re, prob.disc_re[off].v, MPFR_RNDN);
+                    pk.a_rowval.push_back(3 * d + 2);
+                    encode_mpfr_wire(neg_re, prec_bits, pk.n_limbs, enc.data());
+                    pk.a_nzval.insert(pk.a_nzval.end(), enc.begin(), enc.end());
+                }
             }
         }
+        pk.a_colptr[pk.n] = pk.a_rowval.size();
     }
-    pk.a_colptr[pk.n] = pk.a_rowval.size();
     pk.p_colptr.assign(pk.n + 1, 0);
-    pk.cones.resize(prob.n_disc);
-    for (int d = 0; d < prob.n_disc; ++d) {
-        pk.cones[d] = sdpx_cone{2, 0, 3, sdpx_scalars{}};
-    }
+    if (head) pk.cones.push_back(sdpx_cone{1,0,static_cast<uint64_t>(head),sdpx_scalars{}});
+    pk.cones.resize(pk.cones.size() + prob.n_disc, sdpx_cone{2,0,3,sdpx_scalars{}});
     mpfr_clears(one, zero, neg_re, (mpfr_ptr)0);
     return pk;
 }
@@ -1245,13 +1372,14 @@ int main(int argc, char **argv) try {
     int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
     int prec = 256, guard_prec = 768, threads = 64, use_qr = 0, max_iter = 250;
     int warm_scan = 0, scan_angles = 6;
-    bool primal_start = false, emit = false;
+    bool primal_start = false, emit = false, complete = false;
     double gap_tol = 1e-12, feas_tol = -1.0, scan_step = 3.0, scan_gamma = 10.0;
     std::string tag = "rho", dump_raw = "", dump_qr = "", precs_csv = "";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--emit-sdpxb") emit = true;
+        else if (a == "--complete-grid") complete = true;
         else if (a == "--nmax" && i + 1 < argc) Nmax = std::atoi(argv[++i]);
         else if (a == "--lcut" && i + 1 < argc) Lcut = std::atoi(argv[++i]);
         else if (a == "--ngrid" && i + 1 < argc) Ngrid = std::atoi(argv[++i]);
@@ -1303,10 +1431,12 @@ int main(int argc, char **argv) try {
     omp_set_num_threads(threads);
 #endif
     auto tg0 = Clock::now();
-    Problem prob = build_rho_problem(Nmax, Lcut, Ngrid, Nq, guard_prec);
+    if ((complete && (!emit || Nmax < 2)) || Nmax < 1 || Ngrid < 1 || Nq < 1)
+        throw std::invalid_argument("invalid rho grid or basis");
+    Problem prob = build_rho_problem(Nmax,Lcut,Ngrid,Nq,guard_prec,emit ? prec : 0,complete);
     auto tg1 = Clock::now();
     if (emit) {
-        const auto pk = pack_sdpx_problem(prob, prec);
+        const auto pk = pack_sdpx_problem(prob,prec,0.0,10.0,&prob.wire);
         auto end = Clock::now();
         emit_problem(pk, prec);
         std::fprintf(stderr, "RHO_GEN %.9f %zu\n", elapsed_sec(tg0, end), prob.spins.size());

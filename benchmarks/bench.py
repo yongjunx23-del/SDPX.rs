@@ -18,7 +18,7 @@ from common import number, scalar
 HERE = Path(__file__).resolve().parent
 MODELS = {
     "lp_eft": ("LP", "Smeared gravitational positivity in D>=5", "g2 or g3", 128, "lower"),
-    "socp_smatrix4d": ("SOCP", "Massive 4D scalar S-matrix", "T(4/3,4/3,4/3)/(32*pi)", 256, "upper"),
+    "socp_smatrix4d": ("SOCP", "Massive 4D scalar S-matrix", "-T(4/3,4/3,4/3)/(32*pi)", 256, "upper"),
     "sdp_su2_lym": ("SDP", "SU(2) lattice gauge theory", "plaquette", 53, "lower"),
     "sdp_matrix_quartic": ("SDP", "Massive planar two-matrix singlet", "E0/N^2", 512, "lower"),
     "ore_thermal_mqm": (
@@ -90,7 +90,19 @@ def parse(argv):
         p.add_argument("--tol-gap")
         p.add_argument("--max-iter", type=positive)
         p.add_argument("--settings", type=Path, help="solver settings JSON, before CLI overrides")
+        if name in ("lp_eft", "socp_smatrix4d"):
+            p.add_argument(
+                "--refine", type=positive, help="maximum rounds of adaptive constraint additions"
+            )
+            p.add_argument(
+                "--cold-compare", action="store_true", help="also solve each expanded problem cold"
+            )
         if name == "lp_eft":
+            p.add_argument(
+                "--audit-jmax",
+                type=positive,
+                help="largest even spin for the interval check, default max(jmax,32)",
+            )
             for option, default in [
                 ("dim", 5),
                 ("degree", 8),
@@ -133,6 +145,14 @@ def parse(argv):
                 p.add_argument("--beta", default="1")
         elif name == "socp_smatrix4d":
             p.add_argument("--nmax", type=positive, default=28)
+            p.add_argument(
+                "--start-nmax",
+                type=positive,
+                help="embed the solution of this smaller rho basis in one step",
+            )
+            p.add_argument(
+                "--grid-factor", type=positive, help="odd refinement factor for energy nodes (default 3)"
+            )
             p.add_argument("--lcut", type=int, default=12)
             p.add_argument("--ngrid", type=positive, default=300)
             p.add_argument("--nq", type=positive, default=96)
@@ -144,6 +164,26 @@ def parse(argv):
             p.epilog = "Run bench.py pmp_ising3d --nav-help for in-memory island tracing."
     a = parser.parse_args(argv)
     a.solve |= not a.export
+    if a.model == "socp_smatrix4d":
+        if a.read and a.start_nmax:
+            parser.error("a starting basis requires direct generation")
+        if a.grid_factor is not None and (not a.refine or a.grid_factor < 3 or a.grid_factor % 2 == 0):
+            parser.error("--grid-factor needs --refine and an odd integer >= 3")
+        a.grid_factor = (a.grid_factor or 3) if a.refine else 1
+    if a.model == "socp_smatrix4d" and not a.read:
+        if a.lcut < 0 or a.lcut % 2 or (a.refine and a.nmax < 2):
+            parser.error("need nonnegative even lcut and nmax>=2 for refinement")
+        if a.start_nmax and (a.start_nmax >= a.nmax or not a.solve or (a.refine and a.start_nmax < 2)):
+            parser.error("need a smaller starting basis and a direct solve")
+    if getattr(a, "refine", None):
+        if a.read or not a.solve:
+            parser.error("refinement needs a direct solve")
+        if a.model == "lp_eft" and a.dim != 5:
+            parser.error("continuous positivity refinement uses D=5")
+    elif (getattr(a, "cold_compare", False) and not getattr(a, "start_nmax", None)) or getattr(
+        a, "audit_jmax", None
+    ):
+        parser.error("this option requires --refine")
     if getattr(a, "certify", False) and (a.read or not a.solve):
         parser.error("energy certificates require a direct solve of the physical model")
     if a.point and not a.solve:
@@ -196,6 +236,10 @@ def settings(a):
             opts.update(json.loads((HERE / "pmp_ising3d/settings_ising3d.json").read_text()))
         if a.model == "socp_smatrix4d":
             opts["max_iter"] = 250
+        if a.model == "lp_eft" and a.refine:
+            # The refined LP has far more cuts than variables. Eliminate
+            # the diagonal orthant rows before factoring the short border.
+            opts["kkt_form"] = "condensed"
         if a.model == "sdp_su2_lym" and bits == 53:
             # Exact elimination leaves a PSD-only pencil. Avoid an augmented
             # indefinite system even at the smallest Wilson truncations.
@@ -256,6 +300,7 @@ def generate(a):
 
 def rho(a, native):
     guard = a.guard_prec or max(a.precision, 768)
+    stride = a.grid_factor
     args = [
         binary(a.profile, "SDPX_SMATRIX", "smatrix_rho_bench"),
         "--emit-sdpxb",
@@ -264,7 +309,7 @@ def rho(a, native):
         "--lcut",
         str(a.lcut),
         "--ngrid",
-        str(a.ngrid),
+        str(a.ngrid * stride),
         "--nq",
         str(a.nq),
         "--prec",
@@ -274,6 +319,8 @@ def rho(a, native):
         "--threads",
         str(a.threads),
     ]
+    if a.refine:
+        args.append("--complete-grid")
     with (
         tempfile.TemporaryFile() as log,
         subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log) as src,
@@ -299,7 +346,12 @@ def rho(a, native):
             nq=a.nq,
             guard_bits=guard,
             spins=int(spins),
-            basis="raw",
+            basis="rho-subtracted" if a.refine else "raw",
+            observable="-c0",
+            energy_nodes=a.ngrid * stride,
+            endpoint_discs=int(bool(a.refine)),
+            subtracted_t=["0", "2", "3.75"] if a.refine else [],
+            initial_nmax=a.start_nmax,
             stream_overlaps_load=True,
         ),
     )
@@ -346,9 +398,23 @@ def trial(a):
         a.saved, benchmark=a.model, bound=bound, value_factor=factor, value_offset=reported_offset
     )
     gen = perf_counter() - t0 if not a.read else 0.0
+    if getattr(a, "refine", None) or getattr(a, "start_nmax", None):
+        growth = cfg["growth"] = dict(rounds=a.refine or 0, compare=a.cold_compare)
+        if a.model == "socp_smatrix4d":
+            growth["discs"] = dict(
+                spins=3 * a.lcut // 2 + 3 if a.refine else a.lcut + 1, cut=a.lcut, stride=a.grid_factor
+            )
+            if a.start_nmax:
+                degree = ([0] if a.refine else [0, 0]) + list(range(1, a.nmax + 1))
+                degree += [u + v for u in range(1, a.nmax + 1) for v in range(u, a.nmax - u + 1)]
+                growth["columns"] = [i for i, d in enumerate(degree) if d <= a.start_nmax]
     native = [binary(a.profile, "SDPX_BENCH_BIN", "examples/physics"), json.dumps(cfg)]
     if not a.read and a.model == "socp_smatrix4d":
         result, gen, meta = rho(a, native)
+    elif a.model == "lp_eft" and a.refine:
+        from lp_eft.separate import refine
+
+        result = refine(native, payload, a, meta, cfg["settings"])
     else:
         result = json.loads(subprocess.check_output(native, input=payload))
     if a.model == "pmp_ising3d" and not a.read:
@@ -356,7 +422,8 @@ def trial(a):
     result.pop("pmp_s", None)
     x = result.pop("x", None)
     if model and model.inspect and x is not None and result["status"] == "Solved":
-        result["checks"] = model.inspect(x)
+        if "checks" not in result:
+            result["checks"] = model.inspect(x)
     if getattr(a, "certify", False) and result.get("accepted"):
         from matrix_certificate import certify
 
