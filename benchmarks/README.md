@@ -7,7 +7,7 @@ and Figures 6–8) of the accompanying JHEP paper.
 | Directory | Cone Family | Physics Problem | Precision | Reference Solver(s) |
 | :--- | :--- | :--- | :--- | :--- |
 | [`lp_eft/`](lp_eft/) | **LP** ($\mathcal{K}_0 \times \mathbb{R}_+^m$) | 4D massless scalar EFT dispersive positivity bounds (high-order null constraints, Table 2) | `f64`, 128, 256-bit | MOSEK 11.1 |
-| [`socp_smatrix4d/`](socp_smatrix4d/) | **SOCP** ($\mathcal{Q}_3$ unitarity discs) | 4D massive scalar $S$-matrix bootstrap: single-center $\rho$-ansatz + $\alpha_{\mathrm{th}}$ ($N_{\max}=20$–$52$, Table 3) & 2D $(-c_0, c_2)$ warm-start scan (Figure 6) | 256, 512-bit MPFR (built-in `RNS-BLAS` QR) | `scone 0.2.0` |
+| [`socp_smatrix4d/`](socp_smatrix4d/) | **SOCP** ($\mathcal{Q}_3$ unitarity discs) | 4D massive scalar $S$-matrix bootstrap: single-center $\rho$-ansatz + $\alpha_{\mathrm{th}}$ ($N_{\max}=20$–$52$, Table 3) & 2D $(-c_0, c_2)$ warm-start scan (Figure 6) | 256, 512-bit MPFR (original basis by default) | `scone 0.2.0` |
 | [`sdp_matrix_quartic/`](sdp_matrix_quartic/) | **SDP** ($\mathbb{S}_+^r$, ill-conditioned) | Ground-state ($T=0$) 1D quartic oscillator ($H = -Q^2 + x^2 + g x^4$, $L=8,12,16$, Table 4) | 512-bit MPFR | `SDPA-OMP` (`sdpa-gmp-omp`) |
 | [`ore_thermal_mqm/`](ore_thermal_mqm/) | **ORE** ($\mathcal{K}_{\mathrm{ORE}}$) | Finite-temperature ($\beta=1$) 1D quartic oscillator KMS bootstrap ($L=4$–$16$, Table 5) | `f64`, 128, 256-bit | `QICS` |
 | [`sdp_su2_lym/`](sdp_su2_lym/) | **SDP** ($\mathbb{S}_+^r$, well-conditioned) | 3D $\mathrm{SU}(2)$ lattice Yang–Mills Wilson-loop bootstrap ($L=10,12,14$, Table 6) | `f64` | MOSEK 11.2.2 |
@@ -26,7 +26,9 @@ cargo build --release -p sdpx-ffi
 - **C++ zero-copy FFI benchmarks** (`lp_eft`, `socp_smatrix4d`, `sdp_matrix_quartic`):
   link against `libsdpx` and Cargo's bundled MPFR and GMP. The 4D scalar
   S-matrix benchmark sends the original unitarity rows to SDPX by default.
-  Use `--qr 1` or `--dump-qr PATH` to compare with external QR. Both routes
+  Set `--lcut` to a nonnegative even integer to preserve the even-spin
+  schedule through the high-spin tail. Use `--qr 1` or `--dump-qr PATH`
+  to compare with external QR. Both routes
   audit the returned point against the original rows.
   ```sh
   mpfr=$(find target/release/build -path '*/gmp-mpfr-sys-*/out/lib/libmpfr.a' -print -quit)

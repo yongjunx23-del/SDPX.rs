@@ -28,6 +28,7 @@
 #include <chrono>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #if defined(__APPLE__)
@@ -223,6 +224,11 @@ struct Problem {
 };
 
 std::vector<int> build_spin_schedule(int Lcut) {
+    // The high-spin series starts at Lcut + 4. An odd cut would add
+    // odd partial waves to an identical-scalar amplitude.
+    if (Lcut < 0 || Lcut % 2 != 0) {
+        throw std::invalid_argument("--lcut must be a nonnegative even integer");
+    }
     std::vector<int> spins;
     for (int l = 0; l <= Lcut; l += 2) spins.push_back(l);
     for (int l = Lcut + 4; l <= 3 * Lcut; l += 4) spins.push_back(l);
@@ -1197,7 +1203,7 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
 
 } // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
     int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
     int prec = 256, guard_prec = 768, threads = 64, use_qr = 0, max_iter = 250;
     int warm_scan = 0, scan_angles = 6;
@@ -1303,4 +1309,7 @@ int main(int argc, char **argv) {
         }
     }
     return any_fail;
+} catch (const std::invalid_argument &e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 2;
 }
