@@ -2003,6 +2003,52 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         );
     }
 
+    /// Estimate the centering parameter in the current local metric.
+    /// This is only for the affine predictor. A step actually taken by
+    /// the IPM still needs the full primal and dual cone tests.
+    pub(super) fn affine_estimate(
+        &mut self,
+        dz: &[T],
+        ds: &[T],
+        z: &[T],
+        s: &[T],
+        settings: &CoreSettings<T>,
+        mut alpha: T,
+    ) -> Option<T> {
+        if !T::IS_MPFR || self.matrix_free() || self.data.s0l.lower.is_empty() {
+            return None;
+        }
+        let mu = self.data.μ;
+        let mut hz = std::mem::take(&mut self.data.work);
+        self.hs_prod(&mut hz, z);
+        self.data.work = hz;
+        let p = s.dot(z);
+        let dp = s.dot(dz);
+        let a = mu * z.dot(&self.data.work);
+        let b = mu * dz.dot(&self.data.work);
+        // Hs dz = -s - ds for the affine direction. One application of
+        // Hs therefore suffices for the entire quadratic in alpha.
+        let c = -mu * (dp + ds.dot(dz));
+        if !(p > T::zero() && a > T::zero() && c > T::zero() && b.is_finite()) {
+            return None;
+        }
+        // The squared distance to the central ray is nu - (s'z)^2/q.
+        // 3/2 is a predictor target, never a dual feasibility threshold.
+        let weight = self.nu() - T::from_f64(1.5).unwrap();
+        // A zero user cutoff must not turn an unattainable predictor
+        // target into an unbounded search through the MPFR exponent range.
+        let floor = settings.min_terminate_step_length.max(T::epsilon());
+        while alpha > floor {
+            let dot = p + alpha * dp;
+            let norm = a + alpha * (b + b + alpha * c);
+            if norm > T::zero() && dot > T::zero() && weight * norm < dot * dot {
+                return Some(alpha);
+            }
+            alpha *= settings.linesearch_backtrack_step;
+        }
+        None
+    }
+
     pub(crate) fn rows(&self) -> &OpRelEntropyRows<T> {
         &self.data.rows
     }

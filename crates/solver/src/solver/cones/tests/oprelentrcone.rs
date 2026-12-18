@@ -376,6 +376,41 @@ fn dual_ok_matches_factor_near_threshold() {
 }
 
 #[test]
+fn affine_estimate_uses_the_existing_factor_without_certifying_a_step() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let mut cone = OpRelEntropyCone::<F>::new(3);
+    let mut s = vec![F::zero(); cone.numel()];
+    let mut z = s.clone();
+    cone.unit_initialization(&mut z, &mut s);
+    let one = F::one();
+    let settings = CoreSettings::default();
+    let dz: Vec<_> = z.iter().map(|v| -*v - *v).collect();
+    // At the centre Hs z = s. This predictor would reverse the dual ray
+    // at alpha = 1/2. Its estimate must stay on the positive side.
+    assert_eq!(cone.affine_estimate(&dz, &s, &z, &s, &settings, one), None);
+    assert!(cone.update_scaling(&s, &z, one, ScalingStrategy::Dual));
+    let alpha = cone
+        .affine_estimate(&dz, &s, &z, &s, &settings, one)
+        .unwrap();
+    assert!(alpha > F::zero() && alpha + alpha < one);
+    assert_eq!(cone.take_certified(), F::zero());
+    let mut zero_floor = settings.clone();
+    zero_floor.min_terminate_step_length = F::zero();
+    let off_center: Vec<_> = s.iter().map(|v| *v / (one + one)).collect();
+    let correction: Vec<_> = s.iter().zip(&off_center).map(|(x, y)| -*x - *y).collect();
+    // Collinear predictors cannot reach the target on this ray. Even
+    // with the normal step cutoff disabled we must fall back promptly.
+    assert!(cone
+        .affine_estimate(&z, &correction, &z, &off_center, &zero_floor, one)
+        .is_none());
+    // A nonpositive quadratic coefficient must use the ordinary search.
+    assert!(cone
+        .affine_estimate(&z, &s, &z, &s, &settings, one)
+        .is_none());
+}
+
+#[test]
 fn unit_initialization_is_central() {
     for n in [1usize, 3] {
         let cone = OpRelEntropyCone::<f64>::new(n);

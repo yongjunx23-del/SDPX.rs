@@ -494,6 +494,15 @@ where
             .iter()
             .any(|c| matches!(c, SupportedCone::PSDTriangleCone(_)))
         {
+            let estimate =
+                |cone: &mut SupportedCone<T>, dz: &[T], ds: &[T], z: &[T], s: &[T], cap: T| {
+                    if let SupportedCone::OpRelEntropyCone(c) = cone {
+                        if let Some(a) = c.affine_estimate(dz, ds, z, s, settings, cap) {
+                            return (a, a);
+                        }
+                    }
+                    cone.step_length(dz, ds, z, s, settings, cap)
+                };
             if let Some(world) = self.mpi_world() {
                 let writes = self.mpi_step_bounds(world, dz, ds, z, s, settings, αmax, true);
                 for (i, values) in writes {
@@ -503,12 +512,12 @@ where
                     ds[r].copy_from_slice(ws);
                 }
                 return self.fold_step_bounds(αmax, true, None, |cone, rows, cap| {
-                    cone.step_length(
+                    estimate(
+                        cone,
                         &dz[rows.clone()],
                         &ds[rows.clone()],
                         &z[rows.clone()],
                         &s[rows],
-                        settings,
                         cap,
                     )
                 });
@@ -553,27 +562,26 @@ where
             return self.fold_step_bounds(αmax, cached, None, |cone, rows, cap| {
                 if let SupportedCone::PSDTriangleCone(cone) = cone {
                     cone.prepare_affine_bounds(&mut dz[rows.clone()], &mut ds[rows], cap)
-                } else if let (Some(pool), true) = (&idle, cone.is_ore()) {
-                    pool.install(|| {
-                        let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                        cone.step_length(
+                } else {
+                    let pool = idle.as_ref().filter(|_| cone.is_ore());
+                    let check = || {
+                        estimate(
+                            cone,
                             &dz[rows.clone()],
                             &ds[rows.clone()],
                             &z[rows.clone()],
                             &s[rows],
-                            settings,
                             cap,
                         )
-                    })
-                } else {
-                    cone.step_length(
-                        &dz[rows.clone()],
-                        &ds[rows.clone()],
-                        &z[rows.clone()],
-                        &s[rows],
-                        settings,
-                        cap,
-                    )
+                    };
+                    if let Some(pool) = pool {
+                        pool.install(|| {
+                            let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                            check()
+                        })
+                    } else {
+                        check()
+                    }
                 }
             });
         }
