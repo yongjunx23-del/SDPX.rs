@@ -522,27 +522,28 @@ where
             .map_or(unit, |disc| unit.min(disc))
     }
 
-    /// For a product of affine discs the KKT start can look well-scaled
-    /// *after* a Lorentz boost even when a light-cone coordinate was below
-    /// working epsilon. Give the primal side headroom before the first step.
-    /// Round down to a power of two and reserve at least 3/4 of the bits.
-    pub(crate) fn disc_start_tau(&self, gap: T) -> Option<T> {
-        if !T::IS_MPFR || self.P.nnz() != 0 || !(gap > T::zero() && gap < T::one()) {
-            return None;
-        }
-        let bits = T::precision_bits() as i64;
-        if !self
-            .equilibration
-            .soc3_boosts
-            .iter()
-            .any(|b| 2 * i64::from(b.shift) >= bits)
-            || !self
+    /// A Lorentz boost can make the KKT start look balanced even when a
+    /// light-cone coordinate in the original disc was below working epsilon.
+    pub(crate) fn has_wide_disc_boost(&self) -> bool {
+        T::IS_MPFR
+            && self.P.nnz() == 0
+            && self
+                .equilibration
+                .soc3_boosts
+                .iter()
+                .any(|b| 2 * i64::from(b.shift) >= T::precision_bits() as i64)
+            && self
                 .cones
                 .iter()
                 .all(|k| matches!(k, SupportedConeT::SecondOrderConeT(3)))
-        {
+    }
+
+    /// Give the primal start headroom, keeping at least 3/4 of the bits.
+    pub(crate) fn disc_start_tau(&self, gap: T) -> Option<T> {
+        if !self.has_wide_disc_boost() || !(gap > T::zero() && gap < T::one()) {
             return None;
         }
+        let bits = T::precision_bits() as i64;
         let (_, e) = gap.frexp_f64()?;
         Some(T::one().scale_pow2((e - 1).max(-bits / 4)))
     }

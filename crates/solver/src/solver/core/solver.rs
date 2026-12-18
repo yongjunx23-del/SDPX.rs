@@ -1471,7 +1471,13 @@ impl<T: FloatT> Solver<T> {
     }
 
     fn centering_parameter(&self, α: T) -> T {
-        T::max(T::powi(T::one() - α, 3), self.settings.centering_floor)
+        let mut σ = T::powi(T::one() - α, 3);
+        // A nearly tangent disc can limit the affine step for the whole
+        // product. Avoid spending several correctors only re-centering.
+        if self.data.has_wide_disc_boost() {
+            σ = σ.min((0.04).as_T());
+        }
+        σ.max(self.settings.centering_floor)
     }
 
     fn get_step_length(&mut self, step_direction: StepDirection, scaling: ScalingStrategy) -> T {
@@ -1600,6 +1606,45 @@ impl<T: FloatT> Solver<T> {
             StrategyCheckpoint::Fail
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn disc_centering_limits_only_a_wide_boost_and_keeps_the_requested_floor() {
+    use crate::solver::{DefaultSolver, SupportedConeT::SecondOrderConeT};
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (z, o) = (F::zero(), F::one());
+    let make = |wide| {
+        let col = if wide {
+            vec![o.scale_pow2(-401), o.scale_pow2(-201)]
+        } else {
+            vec![o, o]
+        };
+        DefaultSolver::new(
+            &CscMatrix::zeros((1, 1)),
+            &[o],
+            &CscMatrix::new(3, 1, vec![0, 2], vec![1, 2], col),
+            &[o, o, z],
+            &[SecondOrderConeT(3)],
+            DefaultSettings {
+                verbose: false,
+                presolve_enable: false,
+                ..DefaultSettings::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut disc = make(true);
+    assert!(disc.data.has_wide_disc_boost());
+    assert_eq!(disc.centering_parameter(z), F::from_f64(0.04).unwrap());
+    let quarter = o.scale_pow2(-2);
+    assert_eq!(disc.centering_parameter(o - quarter), o.scale_pow2(-6));
+    disc.settings.centering_floor = quarter;
+    assert_eq!(disc.centering_parameter(z), quarter);
+    let plain = make(false);
+    assert!(!plain.data.has_wide_disc_boost());
+    assert_eq!(plain.centering_parameter(z), o);
 }
 
 #[cfg(test)]
