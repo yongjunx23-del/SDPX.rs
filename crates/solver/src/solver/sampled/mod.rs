@@ -335,22 +335,20 @@ impl<T: FloatT> SampledOperator<T> {
         self.materialize_pooled(None)
     }
 
-    /// True when every PSD cone of `cones` (in row order) is one of this
-    /// operator's blocks and every other cone is a zero or nonnegative cone.
+    /// Setup validates that disjoint blocks each occupy a whole PSD cone.
+    /// Presolve retains all sampled rows. Counting the cones is then enough
+    /// even when their row offsets shift or the blocks are out of order.
     pub(crate) fn covers_all_psd(&self, cones: &[crate::solver::SupportedConeT]) -> bool {
-        use crate::solver::SupportedConeT;
-        let mut row = 0;
-        cones.iter().all(|cone| {
-            let start = row;
-            row += cone.nvars();
+        use crate::solver::SupportedConeT::*;
+        let mut count = 0;
+        for cone in cones {
             match cone {
-                SupportedConeT::ZeroConeT(_) | SupportedConeT::NonnegativeConeT(_) => true,
-                SupportedConeT::PSDTriangleConeT(n) => self.blocks.iter().any(|b| {
-                    b.row_start == start && b.row_count() == cone.nvars() && b.side() == *n
-                }),
-                _ => false,
+                ZeroConeT(_) | NonnegativeConeT(_) => (),
+                PSDTriangleConeT(_) => count += 1,
+                _ => return false,
             }
-        })
+        }
+        count == self.blocks.len()
     }
 
     /// [`Self::materialize`] with columns assembled on `pool`.

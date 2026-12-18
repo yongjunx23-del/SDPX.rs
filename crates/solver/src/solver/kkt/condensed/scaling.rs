@@ -229,8 +229,10 @@ pub(super) fn apply_block<T: FloatT>(
                 let a = action_index(&action);
                 let start = std::time::Instant::now();
                 with_split_hint(block.ways[a], || match action {
-                    ScalingAction::Condense if p.sampled.is_some() => p.condense_rhs(x, gemm),
-                    ScalingAction::Recover(primal) if p.sampled.is_some() => {
+                    ScalingAction::Condense if p.kind.sampled().is_some() => {
+                        p.condense_rhs(x, gemm)
+                    }
+                    ScalingAction::Recover(primal) if p.kind.sampled().is_some() => {
                         p.recover_rhs(y, primal, gemm)
                     }
                     _ => p.apply(y, x, inverse, gemm),

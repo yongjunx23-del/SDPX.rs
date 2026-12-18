@@ -131,20 +131,18 @@ impl<T: FloatT> PreparedProblem<T> {
         let operator = SampledOperator::new(A_linear.into_owned(), blocks)
             .map_err(SolverError::SampledInput)?;
         let mut row = 0;
-        let ranges: Vec<_> = cones
+        let ends: Vec<_> = cones
             .iter()
             .map(|cone| {
-                let start = row;
                 row += cone.nvars();
-                (start, row, cone)
+                row
             })
             .collect();
         for block in operator.blocks() {
-            if !ranges.iter().any(|(start, end, cone)| {
-                *start == block.row_start
-                    && *end == block.row_start + block.row_count()
-                    && matches!(cone, SupportedConeT::PSDTriangleConeT(n) if *n == block.side())
-            }) {
+            let i = ends.partition_point(|&end| end <= block.row_start);
+            if !matches!(cones.get(i), Some(SupportedConeT::PSDTriangleConeT(n)) if *n == block.side())
+                || ends[i] != block.row_start + block.row_count()
+            {
                 return Err(SolverError::BadInputData(
                     "sampled rows must cover a complete PSD cone",
                 ));

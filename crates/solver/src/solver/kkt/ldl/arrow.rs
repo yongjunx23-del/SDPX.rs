@@ -13,7 +13,7 @@
 //! leaves also admit mixed signs, with explicit signs for the retained border.
 use crate::algebra::*;
 use crate::solver::core::CoreSettings;
-use crate::solver::kkt::direct::{BoxedDirectLDLSolver, DirectLDLSolver};
+use crate::solver::kkt::direct::DirectLDLSolver;
 use crate::solver::kkt::{HasLinearSolverInfo, LinearSolverInfo};
 use rayon::prelude::*;
 use std::sync::{
@@ -192,7 +192,7 @@ pub struct ArrowLDLSolver<T: FloatT> {
     batch_tx: Vec<T>,
     pool: Option<Arc<rayon::ThreadPool>>,
     regularize_count: usize,
-    fallback: Option<BoxedDirectLDLSolver<T>>,
+    fallback: Option<Box<super::qdldl::QDLDLDirectLDLSolver<T>>>,
     // the caller's ordering for the fallback (None: QDLDL's own AMD)
     fallback_perm: Option<Vec<usize>>,
     // Factors −K ([`Negated`]).
@@ -734,13 +734,6 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         T::IS_MPFR && !self.local_cones && self.leaves.iter().all(|l| l.ids.len() == 1)
     }
 
-    fn reg(&self) -> Option<(T, T)> {
-        self.settings.dynamic_regularization_enable.then_some((
-            self.settings.dynamic_regularization_eps,
-            self.settings.dynamic_regularization_delta,
-        ))
-    }
-
     /// Whether the QDLDL fallback meets a zero pivot as well: its ordering
     /// eliminates a singleton leaf before every border column, so that pivot
     /// is the leaf's unmodified diagonal entry, under the same dynamic
@@ -757,7 +750,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             .map(|&k| pos[k])
             .min()
             .unwrap_or(perm.len());
-        let reg = self.reg();
+        let reg = super::pivot_rule(&self.settings);
         self.leaves.iter().any(|leaf| {
             let &[row] = leaf.ids.as_slice() else {
                 return false;
@@ -810,7 +803,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             negate: self.negated,
         });
         let source = source.as_ref();
-        let reg = self.reg();
+        let reg = super::pivot_rule(&self.settings);
         let t = self.trunk.len();
         let owned = self.owned_leaves();
         let timer = crate::receipt::start();
@@ -1089,7 +1082,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     }
 
     fn factor_border(&mut self) -> bool {
-        let reg = self.reg();
+        let reg = super::pivot_rule(&self.settings);
         let mut border_count = 0usize;
         let timer = crate::receipt::start();
         // Every pool thread is idle during the border factor.
@@ -1126,28 +1119,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         } else {
             std::borrow::Cow::Borrowed(kkt)
         };
-        if self.fallback.is_none() {
-            let solver: BoxedDirectLDLSolver<T> =
-                Box::new(super::qdldl::QDLDLDirectLDLSolver::new(
-                    &matrix,
-                    &self.signs,
-                    &self.settings,
-                    self.fallback_perm.clone(),
-                ));
-            self.fallback = Some(solver);
-        }
-        let solver = self.fallback.as_mut().unwrap();
-        // The fallback's internal permuted copy must observe the current
-        // values, including the caller's temporary regularization shifts.
-        solver.update_prefix(&matrix.nzval);
-        solver.set_pool(self.pool.clone());
-        // A failed fallback would keep its whole sparse factor for the rest
-        // of the solve (Hubbard all3 at 128 bits: 6.2 GiB).
-        let ok = solver.refactor(&matrix);
-        if !ok {
-            self.fallback = None;
-        }
-        ok
+        super::qdldl::QDLDLDirectLDLSolver::refactor_fallback(
+            &mut self.fallback,
+            &matrix,
+            &self.signs,
+            &self.settings,
+            self.fallback_perm.as_deref(),
+        )
     }
 
     fn solve_arrow(&mut self, x: &mut [T], b: &[T]) {
@@ -1449,7 +1427,7 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         // zero the leaf phase fails as well, but only after every other
         // leaf's factor and product (the Zero-cone singletons of an ORE −K
         // before the MPFR shift escalates).
-        let reg = self.reg();
+        let reg = super::pivot_rule(&self.settings);
         let zero = self.leaves.iter().any(|leaf| {
             let sign = T::from_i8(leaf.signs[0]).unwrap();
             self.first_entry(leaf, kkt)

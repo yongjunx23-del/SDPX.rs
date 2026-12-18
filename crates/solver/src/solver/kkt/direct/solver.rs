@@ -621,6 +621,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn kkt_matrix(&self) -> &CscMatrix<T> {
         &self.KKT
     }

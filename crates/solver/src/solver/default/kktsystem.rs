@@ -105,18 +105,14 @@ where
             solver.set_world(crate::mpi::World::get());
             Box::new(solver)
         };
-        let mut kktsolver: BoxedKKTSolver<T> = if use_condensed {
-            let fully_sampled = data
-                .sampled
-                .as_ref()
-                .is_some_and(|op| op.covers_all_psd(&data.cones));
-            Box::new(CondensedKKTSolver::new_with_values(
+        let kktsolver: BoxedKKTSolver<T> = if use_condensed {
+            Box::new(CondensedKKTSolver::new_with_operator(
                 &data.P,
                 &data.A,
                 &data.cones,
                 cones,
                 settings,
-                !fully_sampled,
+                data.sampled.clone(),
                 border,
             ))
         } else {
@@ -124,10 +120,6 @@ where
         };
 
         crate::receipt::memory_mark("kkt built");
-        if let Some(operator) = &data.sampled {
-            kktsolver.set_sampled_operator(std::sync::Arc::clone(operator));
-            crate::receipt::memory_mark("kkt sampled installed");
-        }
 
         Self {
             kktsolver,

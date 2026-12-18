@@ -36,29 +36,35 @@ fn dense_panels_are_lazy_and_reused() {
         let mut block = PsdBlock::new(side, &a, &(0..rows));
         block.columns[0].schur_positions = vec![0u32];
         block.Ginv = Matrix::identity(side);
-        assert!(block.mat3c.data().is_empty());
-        assert!(block.transform_lanes.is_empty());
+        assert!(matches!(block.kind, PsdKind::Explicit(_)));
+        assert!(block.kind.explicit().transform_lanes.is_empty());
         let mut value = T::zero();
         block.compute_schur(&a.nzval, |_, _, _, v| value = v);
         assert!((value - (rows as f64).as_T()).abs() < (1e-12).as_T());
         // The batched dense path keeps its panels in a lazily allocated lane
         // set that is reused in place; the sampled recovery workspace stays
         // empty so unrelated blocks never reserve it.
-        assert!(block.mat3c.data().is_empty());
+        assert!(matches!(block.kind, PsdKind::Explicit(_)));
         assert_eq!(
             block
+                .kind
+                .explicit()
                 .transform_lanes
                 .first()
                 .map_or(0, |panels| panels.mat2c.data().len()),
             if batched { side * side } else { 0 }
         );
         let storage = block
+            .kind
+            .explicit()
             .transform_lanes
             .first()
             .map(|panels| panels.mat2c.data().as_ptr());
         block.compute_schur(&a.nzval, |_, _, _, v| assert_eq!(v, value));
         assert_eq!(
             block
+                .kind
+                .explicit()
                 .transform_lanes
                 .first()
                 .map(|panels| panels.mat2c.data().as_ptr()),
@@ -107,7 +113,10 @@ fn dense_dot_tiles_match_the_serial_store_loop() {
         column.schur_positions = (0..count as u32).collect();
     }
     block.compute_schur(&a.nzval, |_, _, _, _| {});
-    assert!(block.dense_indices.len() > 256, "dense axis must tile");
+    assert!(
+        block.kind.explicit().dense_indices.len() > 256,
+        "dense axis must tile"
+    );
     let mut serial = vec![f64::NAN; triangular_number(count)];
     block.compute_schur_selected(
         &a.nzval,
@@ -132,8 +141,8 @@ fn dense_dot_tiles_match_the_serial_store_loop() {
     }
     let mut expected = vec![0.25; triangular_number(count)];
     let mut actual = expected.clone();
-    block.dense_vectors = Vec::new();
-    block.transform_lanes = Vec::new();
+    block.kind.explicit_mut().dense_vectors = Vec::new();
+    block.kind.explicit_mut().transform_lanes = Vec::new();
     let mut work = TransformWorkspace::default();
     block.add_schur(&a.nzval, &mut expected, None, &mut work);
     assert!(!work.0.is_empty() && !work.1.is_empty());
@@ -141,7 +150,10 @@ fn dense_dot_tiles_match_the_serial_store_loop() {
     work.0.resize(work.0.len() + 13, f64::NAN);
     block.add_schur(&a.nzval, &mut actual, Some(&pool), &mut work);
     assert_eq!(actual, expected);
-    assert!(block.dense_vectors.is_empty() && block.transform_lanes.is_empty());
+    assert!(
+        block.kind.explicit().dense_vectors.is_empty()
+            && block.kind.explicit().transform_lanes.is_empty()
+    );
 }
 
 // The chunk-parallel dense transform must reproduce the serial chunk loop bit
@@ -175,7 +187,10 @@ fn dense_transform_lanes_match_the_serial_chunk_loop() {
     }
     // Warm the derived plans and row offsets the way an assembly does.
     block.compute_schur(&a.nzval, |_, _, _, _| {});
-    assert!(block.dense_indices.len() >= 2, "fixture must split chunks");
+    assert!(
+        block.kind.explicit().dense_indices.len() >= 2,
+        "fixture must split chunks"
+    );
     let mut serial = vec![f64::NAN; columns];
     block.compute_schur_selected(&a.nzval, false, |b, _, _, v| serial[b] = v, None);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -355,13 +370,13 @@ fn check_compact_panel(n: usize) {
                 c.sparse = j % 7 == 0;
             }
         }
-        p.coefficient_plan_valid = false;
-        p.dense_vectors.fill(f64::NAN);
+        p.kind.explicit_mut().coefficient_plan_valid = false;
+        p.kind.explicit_mut().dense_vectors.fill(f64::NAN);
         let mut got = vec![f64::NAN; triangular_number(cols)];
         p.compute_schur(&a.nzval, |_, _, pos, v| got[pos] = v);
-        assert!(p.dense_indices.len() < previous_width);
-        previous_width = p.dense_indices.len();
-        assert!(p.dense_vectors.len() < rows * previous_width / 2);
+        assert!(p.kind.explicit().dense_indices.len() < previous_width);
+        previous_width = p.kind.explicit().dense_indices.len();
+        assert!(p.kind.explicit().dense_vectors.len() < rows * previous_width / 2);
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             for skip in [false, true] {
@@ -452,18 +467,18 @@ fn equal_columns_reuse_matches_explicit_congruence_and_updates() {
             }
         }
         let mut serial = vec![0.; triangular_number(cols)];
-        p.coefficient_plan_valid = false;
-        let groups = std::mem::take(&mut p.column_groups);
+        p.kind.explicit_mut().coefficient_plan_valid = false;
+        let groups = std::mem::take(&mut p.kind.explicit_mut().column_groups);
         p.compute_schur_selected(&A.nzval, false, |_, _, pos, v| serial[pos] = v, None);
-        p.column_groups = groups;
-        p.coefficient_plan_valid = false;
+        p.kind.explicit_mut().column_groups = groups;
+        p.kind.explicit_mut().coefficient_plan_valid = false;
         let mut reused = serial.clone();
         reused.fill(f64::NAN);
         // Unwritten panel cells must never be read, even across A updates.
-        p.dense_vectors.fill(f64::NAN);
+        p.kind.explicit_mut().dense_vectors.fill(f64::NAN);
         p.compute_schur_selected(&A.nzval, false, |_, _, pos, v| reused[pos] = v, None);
         if update == 0 {
-            assert!(p.dense_indices.len() < cols / 2);
+            assert!(p.kind.explicit().dense_indices.len() < cols / 2);
         }
         assert_eq!(serial, reused);
         // Independent full matrix products, including symmetric packing.
@@ -512,16 +527,16 @@ fn streamed_exact_reuse<T: FloatT>() {
         if update == 1 {
             a.nzval[0] += T::one();
         }
-        p.coefficient_plan_valid = false;
-        let groups = std::mem::take(&mut p.column_groups);
+        p.kind.explicit_mut().coefficient_plan_valid = false;
+        let groups = std::mem::take(&mut p.kind.explicit_mut().column_groups);
         let mut expected = vec![T::zero(); triangular_number(cols)];
         p.compute_schur_selected(&a.nzval, false, |_, _, pos, v| expected[pos] = v, None);
-        p.column_groups = groups;
-        p.coefficient_plan_valid = false;
+        p.kind.explicit_mut().column_groups = groups;
+        p.kind.explicit_mut().coefficient_plan_valid = false;
         let mut got = vec![T::nan(); expected.len()];
         p.compute_schur_selected(&a.nzval, false, |_, _, pos, v| got[pos] = v, None);
         assert_eq!(got, expected);
-        assert!(p.dense_indices.len() < cols / 2);
+        assert!(p.kind.explicit().dense_indices.len() < cols / 2);
     }
 }
 #[test]
@@ -1288,7 +1303,7 @@ fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
         unreachable!()
     };
     assert!(
-        !blk.mpfr_a_ready,
+        !blk.kind.explicit().mpfr_a_ready,
         "small MPFR block should stay on tile path"
     );
     let mut serial_batched = vec![T::zero(); kkt_s.schur_nnz];
@@ -1300,7 +1315,7 @@ fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
         0,
     );
     assert!(
-        blk.mpfr_a_ready,
+        blk.kind.explicit().mpfr_a_ready,
         "expected cached MPFR A_blk after direct call"
     );
     let mut pooled_batched = vec![T::zero(); kkt_s.schur_nnz];
@@ -1375,7 +1390,8 @@ fn dominant_soc_stays_in_the_border() {
     let settings = CoreSettings::default();
     let plan = CondensedKKTSolver::auto_plan(&p, &a, &cones, &settings);
     assert_eq!(plan, (true, Some(n / 2)));
-    let kkt = CondensedKKTSolver::new_with_values(&p, &a, &kinds, &cones, &settings, true, plan.1);
+    let kkt =
+        CondensedKKTSolver::new_with_operator(&p, &a, &kinds, &cones, &settings, None, plan.1);
     assert_eq!(kkt.retained_indices, [n / 2]);
     assert_eq!(kkt.retained_rows, [start, start + 1, start + 2]);
     let pattern = sparse_schur_pattern(&p, &kkt.blocks, false).unwrap();
