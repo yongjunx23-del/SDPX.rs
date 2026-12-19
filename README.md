@@ -1,162 +1,188 @@
-# SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap
+# SDPX.rs
 
-SDPX.rs is an open-source solver for the numerical bootstrap. It solves general convex conic programs in standard primal–dual form
+**A high-precision conic solver in Rust for the numerical bootstrap.**
 
-$$
-\min_{x} \; \tfrac{1}{2} x^\top P x + q^\top x
-\qquad\text{subject to}\qquad
-A x + s = b, \qquad s \in \mathcal{K},
-$$
+SDPX.rs computes bounds on physical observables and searches for exclusion functionals.
+The same primal–dual interior-point solver runs in double precision or with MPFR.
+You can change the objective, add constraints or update a sampled problem and reuse
+an interior iterate from the previous solve.
 
-within a single homogeneous self-dual (HSD) interior-point engine supporting native IEEE-754 `Float64` (`53`-bit) and inline stack-allocated `MPFR` arithmetic (`128`, `256`, `512`, `1024`-bit by default; every multiple of `64` up to `2048`-bit via `--features all-precisions`).
+[Build](#build) · [Python example](#change-the-objective-in-python) · [PMP workflow](#polynomial-matrix-programs) · [Benchmarks](#paper-benchmarks) · [Architecture](docs/ARCHITECTURE.md)
 
-<p align="center">
-  <img src="docs/conic_hierarchy.png" alt="Conic Optimization Hierarchy for the Numerical Bootstrap" width="92%">
-</p>
-
-## Conic Hierarchy & Bootstrap Domains
-
-One unified solver spans the five main cone families of the numerical bootstrap:
-
-| Conic Family | Cone $\mathcal{K}$ | Physics Bootstrap Applications | Precision Regime |
-| :--- | :--- | :--- | :--- |
-| **LP** | $\mathcal{K}_0 \times \mathbb{R}_+^m$ | Smeared EFT bounds with a gravitational pole ($D\geq 5$) | `f64`, 128–256-bit |
-| **SOCP** | $\prod_k \mathcal{Q}_{d_k}$ (auto $SO^+(1,1)$ boost + 2-row $\mathcal{Q}_3$) | Nonperturbative 4D $S$-matrix bootstrap ($\|S_\ell(s)\|^2 \le 1$) | `f64`, 256–512-bit |
-| **SDP** | $\prod_b \mathbb{S}_+^{r_b}$ (`svec` upper-triangular) | Planar two-matrix quantum mechanics and 3D/4D $\mathrm{SU}(2)$ lattice Yang–Mills | `f64` & 128–512-bit |
-| **PMP** | Continuous $M_j(\Delta) \succeq 0 \xrightarrow{\text{SOS}}$ sampled $\mathbb{S}_+^{r_b}$ | Conformal & modular bootstraps (`sdpx-pmp2sdp` + factored solve) | 256–1024-bit (+ MPI) |
-| **ORE / ORL** | $\mathcal{K}_{\mathrm{ORE}}(r)$, $\mathcal{K}_{\mathrm{ORL}}(r, m)$ (nonsymmetric) | Finite-temperature KMS thermal bootstrap ($T \succeq D_{\mathrm{op}}(A\|\tilde{B})$) | `f64`, 128–256-bit |
-
-
-## Key Capabilities
-
-- **Linear-scaling multiprecision BLAS (`RNS-BLAS`):** Maps arbitrary-precision MPFR matrix products, symmetric rank-$k$ updates, bilinear congruences, and blocked Householder QR (`sdpx_qr_factor_wire`) onto hardware `Float64` `dgemm`/`dsyrk` via CRT modular arithmetic with single-rounding reconstruction.
-- **Residual-checked mixed-precision KKT refinement:** Factors dense Schur complements in hardware `Float64`, refines solutions against exact $p$-bit residuals (with GMRES escalation), and automatically promotes to full $p$-bit MPFR Cholesky/$LDL^\top$ when late-iteration conditioning tightens.
-- **Bootstrap-aware Schur reductions & auto-routing:** Automatic $SO^+(1,1)$ light-cone boost and 2-row compression for unitarity $\mathcal{Q}_3$ cones; factor-authoritative sampled PMP congruences (`sdpx-pmp2sdp`); exact $\nabla^2 f_{\mathrm{ORE}}$ / matrix-free $O(r^3)$ Hessian–vector products for thermal entropy cones; and automatic selection among dense Schur, bordered/arrow block factorization, and sparse augmented $LDL^\top$.
-- **In-memory warm starts, binary I/O, and lossless FFI:** Compact `.sdpxb` binary format, `--checkpoint` / `--restart` resumption (including append-cone warm starts), centered in-memory warm-starting (`sdpx_warm_start_from`, preserved directly in boosted coordinates), in-memory C-ABI v5 (`include/sdpx.h`), and Python bindings (`python/sdpx.py`).
-- **Residual auditing:** Unscaled original-coordinate KKT and Farkas-ray infeasibility audits, plus Weyl-bounded Cholesky checks for `find_dual_feasible` PMP exclusion scans.
+![Bootstrap constraints and their conic formulations. Smeared EFT bounds use linear inequalities, unitarity discs use Lorentz cones, moment matrices and polynomial matrix programs use PSD blocks, and thermal bounds use operator relative entropy cones.](docs/conic_hierarchy.png)
 
 ## Build
 
-Requires **Rust 1.85+**, a C toolchain for GMP/MPFR, and BLAS/LAPACK (`Accelerate` on macOS, `OpenBLAS` on Linux):
+From the repository root, use Rust 1.85 or later, a C toolchain for GMP and MPFR,
+and BLAS/LAPACK. The default providers are Accelerate on macOS and OpenBLAS on Linux.
+See [build options](docs/ARCHITECTURE.md) for alternative linkage.
 
 ```sh
-# Solver CLI (`sdpx`), PMP converter (`sdpx-pmp2sdp`), and post-processor (`sdpx-bootstrap`)
-cargo build --release -p sdpx-solver --bin sdpx
-cargo build --release -p sdpx-pmp
-
-# Optional C-ABI v5 shared library (`libsdpx.so` / `libsdpx.dylib`) for C++ and Python FFI
-cargo build --release -p sdpx-ffi
+cargo build --locked --release -p sdpx-solver -p sdpx-pmp -p sdpx-ffi
+export PATH="$PWD/target/release:$PATH"
+cargo run --locked --release -p sdpx-solver --example socp
 ```
 
-Add `--features all-precisions` to expose every MPFR width from `128` to `2048` bits in steps of `64`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for BLAS provider features (`sdp-accelerate`, `sdp-openblas`, or `SDPX_BLAS_LINK=none`).
+The build produces `sdpx`, `sdpx-pmp2sdp`, `sdpx-bootstrap` and the shared library
+used by Python and C. The last command runs a small [Rust example](crates/solver/examples/rust/example_socp.rs)
+without an input file.
 
-### CPU API compatibility
+The default frontends support 53 bits (`Float64`) and 128, 256, 512 and 1024 bits (MPFR).
+Add `--features all-precisions` to the build command for every multiple of 64 bits
+from 128 through 2048. In conic JSON, supply noninteger MPFR coefficients as decimal strings.
 
-Cone descriptors are independent of scalar precision. Use `SupportedConeT`
-in Rust. The supported families are equality, nonnegative, second order,
-PSD (explicit or sampled), and operator relative entropy including its
-recession face. Retired exponential and power tags are rejected.
+## Change the objective in Python
 
-Rebuild native clients against `include/sdpx.h` (ABI 5). Use scalar kind 0
-for binary64 or kind 2 with `wire` for exact little-endian data. Read
-high-precision results with `sdpx_result_wire`. Python still accepts decimal
-strings and encodes them before calling the solver. The problem file and
-checkpoint encodings of retained cones are unchanged.
+This example from Appendix A maximizes $x_1+t x_2$ on the unit disc.
+The exact maximum is $\sqrt{1+t^2}$. The solver minimizes, so we negate the
+objective coefficients and the returned value. The second solve keeps the
+constraints, updates the objective and starts from an iterate of the first solve.
 
-## Quickstart
-
-### 1. CLI (Conic JSON / Binary `.sdpxb`)
-
-```sh
-# Float64 (default) or arbitrary-precision MPFR
-sdpx problem.json --output solution.json
-sdpx problem.sdpxb --precision 256 --threads 16 --settings settings.json --output solution.json
-
-# Warm-start a rotated-objective or appended-cone problem
-sdpx step0.sdpxb --precision 128 --threads 16 --checkpoint ckpt0.bin --output sol0.json
-sdpx step1.sdpxb --precision 128 --threads 16 --restart ckpt0.bin --output sol1.json
-```
-
-### 2. Conformal Bootstrap PMP Workflow
-
-```sh
-# Convert SDPB XML/JSON PMP into factored sampled blocks (256, 512, or 1024-bit)
-sdpx-pmp2sdp --input ising_pmp.xml --output ising_sdp --precision 1024 --threads 64
-
-# Solve on one multi-core node (Rayon) or across nodes (runtime-loaded MPI + Rayon)
-sdpx ising_sdp --precision 1024 --threads 64 --settings settings.json --output sol.json
-
-# Extract extremal spectrum zeros, certify dual-jump exclusion, or export SDPB files
-sdpx-bootstrap spectrum --sdp ising_sdp --solution sol.json > spectrum.json
-sdpx-bootstrap certify  --sdp ising_sdp --solution sol.json > audit.json
-sdpx-bootstrap sdpb-out --sdp ising_sdp --solution sol.json --out sdpb_out
-```
-
-### 3. Zero-Copy Python & Rust APIs
+Run this from the repository root with NumPy and SciPy installed.
 
 ```python
-import numpy as np
+from fractions import Fraction
 from scipy.sparse import csc_matrix
-from python.sdpx import Solver, NonnegativeCone, write_sdpxb
+from python.sdpx import Solver, SecondOrderCone, write_sdpxb
 
-P = csc_matrix((2, 2), dtype=float)
-A = csc_matrix([[1., 0.], [-1., 0.], [0., 1.], [0., -1.]])
-b = np.ones(4)
-cones = [NonnegativeCone(4)]
-q0 = np.array([1., 0.])
-write_sdpxb("box.sdpxb", P, q0, A, b, cones)
+P = csc_matrix((2, 2))
+A = csc_matrix([[0., 0.], [-1., 0.], [0., -1.]])
+b = [1, 0, 0]
+cones = [SecondOrderCone(3)]
+q = [[-1, 0], [-1, -Fraction(3, 4)]]
 
-with Solver(P, q0, A, b, cones, precision_bits=128,
-            max_threads=16, presolve=False) as solver:
-    print(solver.solve())
-    for t in np.linspace(0., 2. * np.pi, 36, endpoint=False)[1:]:
-        solver.update(np.array([np.cos(t), np.sin(t)]), b)
-        solver.warm_start_from(solver)
-        print(solver.solve())
+with Solver(P, q[0], A, b, cones, precision_bits=256,
+            presolve=False) as solver:
+    for i, cost in enumerate(q):
+        if i:
+            solver.update(cost, b)
+            solver.warm_start_from(solver)
+        info = solver.solve()
+        if info["status"] != "Solved":
+            raise RuntimeError(info["status"])
+        h = -solver.result_wire(as_fraction=True)["objective"]
+        print(float(h))
+        write_sdpxb(f"disc{i}.sdpxb", P, cost, A, b, cones,
+                    precision_bits=256, wire_scalars=True)
 ```
 
-```rust
-use sdpx_solver::algebra::CscMatrix;
-use sdpx_solver::solver::*;
+The two printed values should be close to `1.0` and `1.25`.
+`result_wire(as_fraction=True)` preserves the stored MPFR result up to the final
+conversion for display. Use `SDPX_LIB_PATH` if the shared library is outside the
+default build directory.
 
-let p = CscMatrix::<f64>::zeros((1, 1));
-let q = vec![1.0];
-let a = CscMatrix::from(&[[-1.0], [1.0]]);
-let b = vec![0.0, 1.0];
-let cones = [NonnegativeConeT(2)];
-let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, DefaultSettings::default())?;
-solver.solve();
+### Command line and checkpoints
+
+The example writes two binary inputs. To repeat the scan in separate processes, run
+
+```sh
+sdpx disc0.sdpxb --precision 256 --warm-checkpoint disc.ckpt \
+    --output sol0.json
+sdpx disc1.sdpxb --precision 256 --restart disc.ckpt \
+    --output sol1.json
 ```
 
-Use `sdpx_arithmetic::Bits256` / `Bits512` / `MpFloat<N>` in place of `f64` for native high-precision Rust solves. See [`crates/solver/examples/rust/`](crates/solver/examples/rust/) for full examples.
+Use `--warm-checkpoint` to save an interior iterate for a nearby problem when
+available. For an interrupted run, use `--checkpoint` to save accepted iterates
+periodically and `--restart` to resume. The CLI also reads conic JSON and sampled
+SDP directories. Check `status`, both residuals and the objective gap before using a result.
 
-## Physics Benchmarks
+## Polynomial matrix programs
 
-The [paper benchmark guide](benchmarks/PAPER.md) covers inputs, core counts,
-precisions, stopping criteria and timing conventions. The measurements used [solver revision `8a03552`](https://github.com/yongjunx23-del/SDPX.rs/commit/8a03552485dbb81254c6ed0f6e0ef2038e2c0d54).
-This checkout includes a parallel Wilson-loop generator and a Rust Ising XML writer.
-Both the mixed-correlator generator and the navigator leave the OPE ratio free.
-See the guide for the scope of the Table 7 comparison and the Figure 8 replay.
-Rebuild the binaries and native clients together when upgrading from v1.0.0.
+Given a polynomial matrix program in SDPB XML or JSON format, convert it to a
+new directory and solve at the same working precision. For an Ising
+feasibility problem saved as `pmp.xml`, run
 
-[Build and run the six benchmarks](benchmarks/README.md) with one driver. It can solve from memory, export JSON and compact binary inputs, or replay a saved problem with its original objective convention.
+```sh
+sdpx-pmp2sdp --input pmp.xml --output sampled \
+    --precision 512 --threads 64
+sdpx sampled --precision 512 --threads 64 \
+    --settings benchmarks/pmp_ising3d/settings_ising3d.json \
+    --output point.json
+```
+
+The [Ising settings](benchmarks/pmp_ising3d/settings_ising3d.json) disable early
+feasibility termination and request primal and dual errors and a gap below $10^{-30}$.
+Choose settings appropriate to your own input. For a candidate exclusion
+functional, `sdpx-bootstrap certify --sdp sampled --solution point.json` checks
+the corrected Gram matrices. For an extremal solution, use `sdpx-bootstrap spectrum`
+to locate zeros. See the [converter guide](crates/pmp/README.md) for sampling and normalization.
+
+## Paper benchmarks
+
+The [benchmark guide](benchmarks/PAPER.md) records the settings for Sections 4.2–4.6
+and Appendix B. The measurements used [CPU solver revision `8a03552`](https://github.com/yongjunx23-del/SDPX.rs/commit/8a03552485dbb81254c6ed0f6e0ef2038e2c0d54)
+on single nodes with two 64-core AMD EPYC 7742 processors. Each row below gives
+one measured comparison. The two time columns use seconds.
+
+| Problem and measured case | Cores | Bits | SDPX.rs (s) | Reference | Time (s) |
+| --- | ---: | ---: | ---: | --- | ---: |
+| [Gravitational EFT](benchmarks/PAPER.md#gravitational-eft), 589,985 inequalities | 1 | 53 | 7.119 | MOSEK | 12.438 |
+| [Scalar scattering](benchmarks/PAPER.md#scalar-scattering), $N_{\max}=52$ | 64 | 256 / auto | 54.27 | scone | 139.66 |
+| [Two matrices, ground state](benchmarks/PAPER.md#ground-state), $L=12$, both bounds | 32 | 512 | 3.67 | SDPA-OMP | 28.94 |
+| [Two matrices, thermal state](benchmarks/PAPER.md#thermal-state), $L=7$, lower bound | 32 | 53 | 0.09969 | QICS | 0.88042 |
+| [Lattice SU(2)](benchmarks/PAPER.md#wilson-loops), $L=14$, all endpoint sectors | 64 | 53 | 587.06 | MOSEK | 513.13 |
+| [Ising M27](benchmarks/PAPER.md#mixed-ising-feasibility), fixed OPE ratio | 64 | 512 | 211.90 | SDPB | 1,897.85 |
+
+These are solve times. The M27 timings exclude PMP conversion. Both solvers
+use the indicated precision except for scone, which selects its precision
+automatically. At the smallest scattering truncation ($N_{\max}=20$), scone took 0.83 s
+and SDPX.rs took 3.48 s at 256 bits. For the lattice case MOSEK finished sooner,
+while peak RSS was
+11.06 GiB for SDPX.rs and 164.77 GiB for MOSEK. See the guide for repeated
+trials, memory limits, acceptance checks and unsuccessful configurations.
+
+**Matching the paper inputs.** The general EFT example fixes $g_3$ when bounding
+$g_2$. Table 2 eliminates the $g_3$ term with a second equality. The public mixed-correlator
+Ising generator and navigator leave the OPE ratio free. The XML example uses
+$\Delta_\epsilon=1.412625$. Table 7 and Figure 7 use $\Delta_\epsilon=1.415$
+and a fixed ratio of $1.456889$. The example illustrates the timing procedure
+on a different input.
+
+### Warm starts
+
+Each pair of scans includes the first cold solve. The timing scope varies with the experiment.
+
+| Change between solves | Cold | Warm | Included in the comparison |
+| --- | ---: | ---: | --- |
+| Two added EFT inequalities, Figure 4 | 2.083 s | 1.269 s | Solver calls, excluding the search for violations |
+| Six scattering objectives, Figure 6 | 43.86 s | 34.23 s | Preparation, objective updates, iterate transfers and solves |
+| [32 Ising navigator evaluations](benchmarks/PAPER.md#ising-island), Figure 8 | 72.40 min | 29.01 min | All solve attempts, including retries, excluding setup and gradients |
+
+The [recorded coordinates](benchmarks/pmp_ising3d/coords32.json) let you compare
+cold and warm solves along the same free-ratio trajectory. For small examples
+and model generation, follow the [benchmark manual](benchmarks/README.md).
 
 ```sh
 python3 benchmarks/build.py
-python3 benchmarks/bench.py sdp_matrix_quartic --L 8 --mass 1 --lambda 1 --precision 256 --threads 4
-python3 benchmarks/bench.py ore_thermal_mqm --L 8 --mass 1 --lambda 1 --beta 1 --bound upper
+python3 benchmarks/bench.py sdp_matrix_quartic --L 8 --mass 1 --lambda 1 \
+    --bound lower --precision 512 --threads 4 --tol-feas 1e-12 --tol-gap 1e-12
 ```
 
-The ground-state and thermal tests bound the internal energy per $N^2$ of a massive large-N bosonic **two-matrix** Hamiltonian. The ground state obeys Gauss's law. The thermal test takes the ungauged Gibbs trace. The other models cover smeared gravitational positivity, raw-basis S-matrix unitarity, SU(2) Wilson loops and Ising PMPs. The [Rust Ising navigator](benchmarks/README.md#ising-navigator) traces the mixed-correlator island in memory.
+This small run uses four threads. Table 4 allocates 32 physical cores and sums the times for both bounds.
 
-## Documentation
+## Solver and interfaces
 
-- [Architecture & Build Features](docs/ARCHITECTURE.md)
-- [PMP Converter Guide](crates/pmp/README.md)
-- [Benchmark Suite Index](benchmarks/README.md)
-- [Changelog](CHANGELOG.md)
+For a positive semidefinite matrix $P$, SDPX.rs solves
 
-## Citation & Attribution
+$$
+\min_{x,s}\ \frac{1}{2} x^\top P x+q^\top x
+\qquad\text{subject to}\qquad Ax+s=b,\quad s\in\mathcal K.
+$$
+
+- **Cone structure.** The solver can assemble a unitarity disc from two variable rows,
+  apply sampled PSD operators in factored form and compute matrix-free Hessian
+  products for large operator relative entropy blocks.
+- **Precision.** RNS-BLAS uses modular arithmetic to accumulate dot products exactly
+  before rounding once. Mixed-precision refinement checks the residual at working precision and
+  falls back to a full-precision factorization when needed.
+- **Parallelism.** Use `--threads` for one process. Under MPI, it sets the number of
+  workers per rank. The paper's SDPX.rs scaling study used one process on one node.
+- **Interfaces.** See the [Rust examples](crates/solver/examples/rust/), [Python wrapper](python/sdpx.py)
+  and [C header](include/sdpx.h). Rebuild C clients against ABI 5. Use `sdpx_result_wire`
+  for full-precision output. See the [changelog](CHANGELOG.md) for compatibility notes.
+
+## Citation and attribution
 
 ```bibtex
 @software{sdpx_rs,
@@ -168,4 +194,7 @@ The ground-state and thermal tests bound the internal energy per $N^2$ of a mass
 }
 ```
 
-The HSD interior-point core is derived from [Clarabel.rs](https://github.com/oxfordcontrol/Clarabel.rs); sampled PMP reduction is adapted from [SDPB](https://github.com/davidsd/sdpb). Solver, arithmetic, and FFI crates are licensed under **Apache-2.0**; `sdpx-pmp` is licensed under **MIT** (see [NOTICE](NOTICE) and [provenance/](provenance/)).
+The interior-point solver derives from [Clarabel.rs](https://github.com/oxfordcontrol/Clarabel.rs).
+The PMP converter adapts sampling and conversion algorithms from [SDPB](https://github.com/davidsd/sdpb).
+The solver, arithmetic and FFI crates use Apache-2.0. The `sdpx-pmp` crate uses MIT.
+See [NOTICE](NOTICE) and [provenance](provenance/) for credits and license details.
