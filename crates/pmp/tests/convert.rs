@@ -13,6 +13,16 @@ const PMP: &str = r#"{
   ]
 }"#;
 
+#[test]
+fn omit_unset_sampling_fields_for_sdpb() {
+    // SDPB's streaming parser rejects JSON null for optional fields.
+    let program: PolynomialMatrixProgram = serde_json::from_str(PMP).unwrap();
+    assert_eq!(
+        serde_json::to_value(&program).unwrap(),
+        serde_json::from_str::<serde_json::Value>(PMP).unwrap()
+    );
+}
+
 fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fs::read_dir(dir)
         .unwrap()

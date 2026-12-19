@@ -1,6 +1,9 @@
 //! Three-dimensional crossing vectors and radial pole recursion.
 use crate::{jet::Field, NavConfig};
 use rayon::prelude::*;
+pub(crate) mod mixed;
+pub(crate) mod single;
+mod xml;
 pub(crate) fn r_cross<T: Field>() -> T {
     T::i(3) - T::i(2) * T::i(2).root()
 }
@@ -386,44 +389,55 @@ pub(crate) fn radial_seeds<T: Field>(
 
     // Zamolodchikov recursion k = 1..=k_max
     for _step in 1..=k_max {
-        for l in 0..l_tot {
-            for i in 0..res_list[l].len() {
-                if pow_list[l][i] >= k_max {
-                    continue;
-                }
-                let pi = pol_list[l][i];
-                pow_list[l][i] = new_pow_list[l][i];
-                let mv = mat_vec4(&r_powers[pi.n_shift], &res_list[l][i]);
-                for m in 0..4 {
-                    res_list[l][i][m] = mv[m] * pi.residue;
-                }
-            }
-        }
-        let mut next_res: Vec<Vec<[T; 4]>> = res_list.clone();
-        for l in 0..l_tot {
-            for i in 0..res_list[l].len() {
-                if pow_list[l][i] >= k_max {
-                    continue;
-                }
-                let pi = pol_list[l][i];
-                let l_new = pi.l_new;
-                let mut acc = leading[l_new];
-                let pole1 = pi.pole_val + T::u(pi.n_shift);
-                let mut min_n = k_max;
-                for (i_new, p2) in pol_list[l_new].iter().enumerate() {
-                    if p2.n_shift < min_n {
-                        min_n = p2.n_shift;
+        // Different spins read the same previous layer. Keep the sum over
+        // poles strictly ordered, including in the mixed-correlator case.
+        res_list
+            .par_iter_mut()
+            .zip(&mut pow_list)
+            .enumerate()
+            .for_each(|(l, (row, powers))| {
+                for (i, value) in row.iter_mut().enumerate() {
+                    if powers[i] >= k_max {
+                        continue;
                     }
-                    let inv_dp = T::one() / (pole1 - p2.pole_val);
-                    let rv = &res_list[l_new][i_new];
+                    let pi = pol_list[l][i];
+                    powers[i] = new_pow_list[l][i];
+                    let mv = mat_vec4(&r_powers[pi.n_shift], value);
                     for m in 0..4 {
-                        acc[m] += rv[m] * inv_dp;
+                        value[m] = mv[m] * pi.residue;
                     }
                 }
-                next_res[l][i] = acc;
-                new_pow_list[l][i] = pow_list[l][i] + min_n;
-            }
+            });
+        if pow_list.iter().flatten().all(|&power| power >= k_max) {
+            break;
         }
+        let mut next_res = res_list.clone();
+        next_res
+            .par_iter_mut()
+            .zip(&mut new_pow_list)
+            .enumerate()
+            .for_each(|(l, (row, powers))| {
+                for (i, value) in row.iter_mut().enumerate() {
+                    if pow_list[l][i] >= k_max {
+                        continue;
+                    }
+                    let pi = pol_list[l][i];
+                    let l_new = pi.l_new;
+                    let mut acc = leading[l_new];
+                    let pole1 = pi.pole_val + T::u(pi.n_shift);
+                    let mut min_n = k_max;
+                    for (i_new, p2) in pol_list[l_new].iter().enumerate() {
+                        min_n = min_n.min(p2.n_shift);
+                        let inv_dp = T::one() / (pole1 - p2.pole_val);
+                        let rv = &res_list[l_new][i_new];
+                        for m in 0..4 {
+                            acc[m] += rv[m] * inv_dp;
+                        }
+                    }
+                    *value = acc;
+                    powers[i] = pow_list[l][i] + min_n;
+                }
+            });
         res_list = next_res;
     }
 
@@ -997,7 +1011,7 @@ pub(crate) fn build_ising_blocks<T: Field>(
         })
         .collect();
 
-    // 4. Merged isolated (sigma, epsilon) 2x2 block (UNFIXED OPE RATIO — pure KPS 2014 Eq. (2.21)):
+    // 4. Merged isolated (sigma, epsilon) 2x2 block (free OPE ratio, KPS 2014 Eq. (2.21)):
     //    M_iso = V_{even,0}(de) + diag(V_{odd,0}(ds), 0) with exact (4*r_cross)^Delta prefactor.
     let ep_blk = &even_blocks[0];
     let sg_blk = &odd_even_blocks[0];

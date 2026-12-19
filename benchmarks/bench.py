@@ -123,6 +123,7 @@ def parse(argv):
         elif name == "sdp_su2_lym":
             p.add_argument("--dim", choices=[2, 3, 4], type=int, default=3)
             p.add_argument("--beta", default="2")
+            p.add_argument("--gen-workers", type=positive, default=1, help="parallel frame processes")
             p.add_argument(
                 "--mode",
                 choices=["primary", "all", "origin_link"],
@@ -161,7 +162,10 @@ def parse(argv):
             p.add_argument(
                 "--input", help="PMP XML/JSON or sampled directory. Omit for the Rust navigator."
             )
-            p.epilog = "Run bench.py pmp_ising3d --nav-help for in-memory island tracing."
+            p.epilog = (
+                "Use --generate-single --help or --generate-mixed --help to generate a PMP. "
+                "Use --nav-help for in-memory island tracing."
+            )
     a = parser.parse_args(argv)
     a.solve |= not a.export
     if a.model == "socp_smatrix4d":
@@ -488,8 +492,18 @@ def main(argv):
                 bound=None,
             )
         )
+        rows.append(dict(
+            benchmark="pmp_ising3d", cone="PMP", description="--generate-single (PMP JSON or XML)",
+            observable="squared stress-tensor OPE coefficient", precision=768, bound="upper",
+        ))
+        rows.append(dict(
+            benchmark="pmp_ising3d", cone="PMP", description="--generate-mixed (PMP XML)",
+            observable="mixed-correlator feasibility", precision=1216, bound=None,
+        ))
         print(json.dumps(rows))
         return 0
+    if len(argv) >= 2 and argv[0] == "pmp_ising3d" and argv[1] in ("--generate-single", "--generate-mixed"):
+        navigator(argv[1:])
     if (
         argv
         and argv[0] == "pmp_ising3d"

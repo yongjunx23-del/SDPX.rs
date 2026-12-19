@@ -125,6 +125,19 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(info["samples"], count)
             self.assertEqual((len(v), len(p)), (n - 1, n - 1))
 
+    def test_parallel_all_endpoints(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(dim=3, L=8, level=None, beta="2", precision=53,
+                               bound="lower", mode="all")
+        serial = gen.build(args)
+        args.gen_workers = 2
+        parallel = gen.build(args)
+        self.assertEqual(serial.data, parallel.data)
+        for model in (serial, parallel):
+            model.meta.pop("build_s")
+        self.assertEqual(serial.meta, parallel.meta)
+
     def test_L_endpoint_filter(self):
         endpoints = {(0, 0, 0), (0, 0, 1), (0, 1, 1)}
         selected = gen.generate_paths_by_endpoint(3, 5, endpoints)

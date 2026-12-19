@@ -96,6 +96,18 @@ pub struct SamplingGrid<T> {
 }
 impl<T: Scalar + FromStr> SamplingGrid<T> {
     pub fn new(count: usize, constant: T, base: T, poles: Vec<T>) -> Result<Self> {
+        Ok(Self::with_polynomials(count, constant, base, poles)?.0)
+    }
+
+    /// Retain the two polynomial bases for exporters that need coefficients
+    /// instead of just their weighted values at the sample points.
+    pub fn with_polynomials(
+        count: usize,
+        constant: T,
+        base: T,
+        poles: Vec<T>,
+    ) -> Result<(Self, [Vec<Vec<T>>; 2])> {
+        require(count > 0, "empty sampling rule")?;
         require(
             constant.is_finite()
                 && base.is_finite()
@@ -112,7 +124,7 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
         let points = sampling::points(count, &pref)?;
         let scales = pref.scalings(&points)?;
         let polys = sampling::basis(&points, &scales)?;
-        Self::from_rule(points, scales, None, &polys, count)
+        Ok((Self::from_rule(points, scales, None, &polys, count)?, polys))
     }
     pub(crate) fn from_rule(
         points: Vec<T>,

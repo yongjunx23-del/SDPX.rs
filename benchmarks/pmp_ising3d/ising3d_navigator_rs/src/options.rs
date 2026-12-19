@@ -18,7 +18,10 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
   --check-gradient                         check the fixed-solution derivative
   --check-optimum                          also re-solve four perturbed points
   --replay FILE                            previous navigator JSON, ordered coordinates
-  --cold-compare                           additional cold solves, excluded from warm_s";
+  --cold-compare                           additional cold solves, excluded from warm_s
+
+ising3d_navigator --generate-mixed --help    generate mixed XML
+ising3d_navigator --generate-single --help   generate a single-correlator PMP";
 
 #[derive(Clone)]
 pub struct Options {

@@ -15,8 +15,7 @@
 //       l in {0, 2, 4, ..., L_cut} U {L_cut + 4, L_cut + 8, ..., 3 * L_cut}
 //     (|L| = L_cut + 1 spins, N_disc = N_grid * (L_cut + 1) Q_3 cones, 0 linear rows).
 //   - Geometric-panel w = sqrt(4 - t) Gauss-Legendre quadrature in high guard precision.
-//   - Original coordinates by default, with SDPX's internal Q_3 Lorentz boosts.
-//     --qr 1 enables the optional blocked Householder QR comparison.
+//   - Original coordinates, with SDPX's internal Q_3 Lorentz boosts.
 //   - Optional 2D (-c_0, c_2) warm-start boundary scan (--warm-scan 1).
 
 #include <algorithm>
@@ -671,171 +670,6 @@ Problem build_rho_problem(int Nmax, int Lcut, int Ngrid, int Nq_req, mpfr_prec_t
     return prob;
 }
 
-struct QrResult {
-    Problem qr;
-    std::vector<Mp> R;
-    bool full_rank = false;
-    double min_r_diag = 0.0;
-    double max_orth_err = 0.0;
-};
-
-void solve_rt_rhs(int n, mpfr_prec_t prec, const std::vector<Mp> &R,
-                  const Mp *src, Mp *dst) {
-    mpfr_t acc, tmp;
-    mpfr_inits2(prec, acc, tmp, (mpfr_ptr)0);
-    for (int i = 0; i < n; ++i) {
-        mpfr_set(acc, src[i].v, MPFR_RNDN);
-        for (int k = 0; k < i; ++k) {
-            mpfr_mul(tmp, R[static_cast<size_t>(k) * n + i].v, dst[k].v, MPFR_RNDN);
-            mpfr_sub(acc, acc, tmp, MPFR_RNDN);
-        }
-        mpfr_div(dst[i].v, acc, R[static_cast<size_t>(i) * n + i].v, MPFR_RNDN);
-    }
-    mpfr_clears(acc, tmp, (mpfr_ptr)0);
-}
-
-QrResult qr_precondition(const Problem &src, int threads = 0) {
-    const int n = src.n_var;
-    const int md = src.n_disc;
-    const int rows = 2 * md;
-    const mpfr_prec_t prec = src.prec;
-
-    QrResult out;
-    out.full_rank = (rows >= n && n > 0);
-    if (!out.full_rank) return out;
-
-    std::vector<Mp> R(static_cast<size_t>(n) * n, Mp(prec));
-    mpfr_t dot, tmp_s;
-    mpfr_inits2(prec, dot, tmp_s, (mpfr_ptr)0);
-
-    double min_diag = std::numeric_limits<double>::infinity();
-    const int n_limbs = static_cast<int>(prec / 64);
-    const size_t elem_bytes = 12 + static_cast<size_t>(n_limbs) * 8;
-    const size_t mn = static_cast<size_t>(rows) * n;
-    const size_t nn = static_cast<size_t>(n) * n;
-    std::vector<uint8_t> q_wire(mn * elem_bytes, 0);
-    std::vector<uint8_t> r_wire(nn * elem_bytes, 0);
-
-    #pragma omp parallel for schedule(static)
-    for (int j = 0; j < n; ++j) {
-        size_t col_off = static_cast<size_t>(j) * rows;
-        for (int d = 0; d < md; ++d) {
-            encode_mpfr_wire(src.disc_re[static_cast<size_t>(d) * n + j].v, prec, n_limbs,
-                             q_wire.data() + (col_off + 2 * d) * elem_bytes);
-            encode_mpfr_wire(src.disc_im[static_cast<size_t>(d) * n + j].v, prec, n_limbs,
-                             q_wire.data() + (col_off + 2 * d + 1) * elem_bytes);
-        }
-    }
-
-    int qr_rc = sdpx_qr_factor_wire(
-        static_cast<uint32_t>(prec),
-        static_cast<uint32_t>(threads > 0 ? threads : 0),
-        static_cast<uint64_t>(rows),
-        static_cast<uint64_t>(n),
-        q_wire.data(),
-        r_wire.data());
-    if (qr_rc != 0) {
-        char err[512] = {};
-        sdpx_last_error(err, sizeof(err));
-        std::fprintf(stderr, "sdpx_qr_factor_wire failed rc=%d: %s\n", qr_rc, err);
-        out.full_rank = false;
-        mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
-        return out;
-    }
-
-    // Decode Q directly into its final layout. A second full guard-precision
-    // matrix would overlap the QR workspace as well as the input and output.
-    Problem dst;
-    dst.n_var = n; dst.n_disc = md; dst.prec = prec; dst.spins = src.spins;
-    dst.disc_re.assign(static_cast<size_t>(md) * n, Mp(prec));
-    dst.disc_im.assign(static_cast<size_t>(md) * n, Mp(prec));
-    auto entry = [&](int j, int r) -> Mp & {
-        return (r % 2 ? dst.disc_im : dst.disc_re)[static_cast<size_t>(r / 2) * n + j];
-    };
-    int invalid = 0;
-    #pragma omp parallel for schedule(static) reduction(|:invalid)
-    for (int j = 0; j < n; ++j) {
-        const size_t col_off = static_cast<size_t>(j) * rows;
-        for (int r = 0; r < rows; ++r) {
-            invalid |= !decode_mpfr_wire(q_wire.data() + (col_off + r) * elem_bytes, prec, n_limbs, entry(j, r).v);
-        }
-        for (int i = 0; i <= j; ++i) {
-            invalid |= !decode_mpfr_wire(r_wire.data() + (static_cast<size_t>(j) * n + i) * elem_bytes,
-                                        prec, n_limbs, R[static_cast<size_t>(i) * n + j].v);
-        }
-    }
-    std::vector<uint8_t>().swap(q_wire);
-    std::vector<uint8_t>().swap(r_wire);
-    if (invalid) {
-        out.full_rank = false;
-        mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
-        return out;
-    }
-    for (int j = 0; j < n; ++j) {
-        const Mp &diag = R[static_cast<size_t>(j) * n + j];
-        if (!mpfr_number_p(diag.v) || mpfr_sgn(diag.v) <= 0) {
-            out.full_rank = false;
-            mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
-            return out;
-        }
-        min_diag = std::min(min_diag, mpfr_get_d(diag.v, MPFR_RNDN));
-    }
-
-    // Forming Q from I - V T Vᵀ is backward stable in matrix norm, but
-    // absolute roundoff can replace a near-threshold row entirely. A later
-    // Lorentz boost magnifies that error. Restore such rows from the original
-    // amplitudes in the same basis, by solving Rᵀ qᵢ = aᵢ at guard precision.
-    int restored = 0;
-    #pragma omp parallel for schedule(dynamic, 1) reduction(+:restored)
-    for (int r = 0; r < rows; ++r) {
-        const size_t off = static_cast<size_t>(r / 2) * n;
-        const Mp *raw = (r % 2 ? src.disc_im : src.disc_re).data() + off;
-        Mp *q = &entry(0, r);
-        bool small = true;
-        for (int j = 0; j < n; ++j) {
-            if (!mpfr_zero_p(q[j].v) && mpfr_get_exp(q[j].v) > -(prec / 3)) {
-                small = false;
-                break;
-            }
-        }
-        if (small) {
-            solve_rt_rhs(n, prec, R, raw, q);
-            ++restored;
-        }
-    }
-    std::printf("QR_ROWS restored=%d\n", restored);
-
-    // Spot-check orthogonality
-    double max_orth = 0.0;
-    std::vector<int> probe_cols;
-    for (int p = 0; p < n; p += std::max(1, n / 16)) probe_cols.push_back(p);
-    if (probe_cols.back() != n - 1) probe_cols.push_back(n - 1);
-    for (size_t a = 0; a < probe_cols.size(); ++a) {
-        for (size_t b = a; b < probe_cols.size(); ++b) {
-            int ci = probe_cols[a], cj = probe_cols[b];
-            mpfr_set_ui(dot, 0, MPFR_RNDN);
-            for (int r = 0; r < rows; ++r) {
-                mpfr_mul(tmp_s, entry(ci, r).v, entry(cj, r).v, MPFR_RNDN);
-                mpfr_add(dot, dot, tmp_s, MPFR_RNDN);
-            }
-            if (ci == cj) mpfr_sub_ui(dot, dot, 1, MPFR_RNDN);
-            double err = std::fabs(mpfr_get_d(dot, MPFR_RNDN));
-            if (err > max_orth) max_orth = err;
-        }
-    }
-
-    dst.c_obj.assign(n, Mp(prec));
-    dst.c2_obj.assign(n, Mp(prec));
-    solve_rt_rhs(n, prec, R, src.c_obj.data(), dst.c_obj.data());
-    solve_rt_rhs(n, prec, R, src.c2_obj.data(), dst.c2_obj.data());
-    mpfr_clears(dot, tmp_s, (mpfr_ptr)0);
-    out.qr = std::move(dst);
-    out.R = std::move(R);
-    out.min_r_diag = min_diag;
-    out.max_orth_err = max_orth;
-    return out;
-}
-
 void write_scone_file(const Problem &prob, const std::string &path) {
     std::ofstream out(path);
     out << "scone-cone-problem 3\n";
@@ -970,26 +804,6 @@ AuditMetrics audit_problem(const Problem &p, const std::vector<Mp> &x,
     return a;
 }
 
-bool recover_raw_solution(const Problem &raw_prob, const std::vector<Mp> &qr_R,
-                          const std::vector<Mp> &u_sol, std::vector<Mp> &alpha_out) {
-    const int n = raw_prob.n_var;
-    alpha_out.assign(n, Mp(raw_prob.prec));
-    mpfr_t acc, tmp_r;
-    mpfr_inits2(raw_prob.prec, acc, tmp_r, (mpfr_ptr)0);
-    bool ok = true;
-    for (int i = n - 1; i >= 0; --i) {
-        mpfr_set(acc, u_sol[i].v, MPFR_RNDN);
-        for (int k = i + 1; k < n; ++k) {
-            mpfr_mul(tmp_r, qr_R[static_cast<size_t>(i) * n + k].v, alpha_out[k].v, MPFR_RNDN);
-            mpfr_sub(acc, acc, tmp_r, MPFR_RNDN);
-        }
-        mpfr_div(alpha_out[i].v, acc, qr_R[static_cast<size_t>(i) * n + i].v, MPFR_RNDN);
-        if (!mpfr_number_p(alpha_out[i].v)) ok = false;
-    }
-    mpfr_clears(acc, tmp_r, (mpfr_ptr)0);
-    return ok;
-}
-
 void encode_q_angle(const Problem &prob, double theta_rad, double gamma,
                     int prec_bits, int n_limbs, size_t elem_bytes, std::vector<uint8_t> &q_buf) {
     // Maximize cos(theta)*(-c_0) - gamma*sin(theta)*c_2
@@ -1099,8 +913,7 @@ void emit_problem(const PackedProblem &pk, int bits) {
 }
 
 bool audit_wire(sdpx_handle *solver, const PackedProblem &pk, const Problem &prob,
-                const Problem *raw, const std::vector<Mp> *r, double theta, double gamma,
-                AuditMetrics &qr_check, AuditMetrics &raw_check) {
+                double theta, double gamma, AuditMetrics &raw_check) {
     uint64_t len = 0;
     const size_t count = static_cast<size_t>(pk.n) + 2 * pk.m;
     if (sdpx_result_wire(solver, nullptr, 0, &len) != 0 || len < count * pk.elem_bytes) return false;
@@ -1112,45 +925,8 @@ bool audit_wire(sdpx_handle *solver, const PackedProblem &pk, const Problem &pro
         if (!decode_mpfr_wire(out.data() + j * pk.elem_bytes, 64 * pk.n_limbs, pk.n_limbs, v.v)
             || !mpfr_number_p(v.v)) return false;
     }
-    qr_check = audit_problem(prob, x, zs.data(), zs.data() + pk.m, theta, gamma);
-    if (raw && r) {
-        std::vector<Mp> alpha;
-        if (!recover_raw_solution(*raw, *r, x, alpha)) return false;
-        raw_check = audit_problem(*raw, alpha, zs.data(), zs.data() + pk.m, theta, gamma);
-    } else {
-        raw_check = qr_check;
-    }
+    raw_check = audit_problem(prob, x, zs.data(), zs.data() + pk.m, theta, gamma);
     return true;
-}
-
-// A_raw = A_qr R, so r_d(raw) = Rᵀ r_d(qr) before input rounding.
-// Convert the requested *original* feasibility tolerance into QR units.
-// Bound ||R||₂ by its Frobenius norm, and ||q_qr||∞ uniformly over a
-// scan. This never loosens the QR test. The guard audit still evaluates
-// both bases independently, including errors in tiny rows and in the wire.
-std::string qr_feasibility(const Problem &p, const std::vector<Mp> *r,
-                           const char *requested, double gamma = 0) {
-    if (!r) return requested;
-    Mp norm(p.prec), scale(p.prec), t(p.prec), u(p.prec);
-    for (const auto &v : *r) mpfr_fma(norm.v, v.v, v.v, norm.v, MPFR_RNDU);
-    mpfr_sqrt(norm.v, norm.v, MPFR_RNDU);
-    mpfr_set_ui(scale.v, 1, MPFR_RNDN);
-    for (int j = 0; j < p.n_var; ++j) {
-        mpfr_abs(t.v, p.c_obj[j].v, MPFR_RNDU);
-        mpfr_abs(u.v, p.c2_obj[j].v, MPFR_RNDU);
-        mpfr_mul_d(u.v, u.v, std::abs(gamma), MPFR_RNDU);
-        mpfr_add(t.v, t.v, u.v, MPFR_RNDU);
-        mpfr_max(scale.v, scale.v, t.v, MPFR_RNDU);
-    }
-    mpfr_mul(scale.v, scale.v, norm.v, MPFR_RNDU);
-    if (mpfr_cmp_ui(scale.v, 1) <= 0) return requested;
-    mpfr_set_str(t.v, requested, 10, MPFR_RNDN);
-    mpfr_div_2si(t.v, t.v, mpfr_get_exp(scale.v), MPFR_RNDD);
-    char buf[64];
-    mpfr_snprintf(buf, sizeof(buf), "%.20RDe", t.v);
-    std::printf("QR_TOL original=%s internal=%s guard_bits=%ld\n", requested, buf,
-                static_cast<long>(mpfr_get_exp(scale.v)));
-    return buf;
 }
 
 // The free amplitude is on the boundary of each disc. The solver applies
@@ -1169,7 +945,7 @@ bool start_at_origin(sdpx_handle *h, const PackedProblem &pk) {
 
 int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
                       double gap_tol, double feas_tol, int max_iter, const std::string &tag,
-                      bool primal_start, const Problem *raw_prob = nullptr, const std::vector<Mp> *qr_R = nullptr) {
+                      bool primal_start) {
     auto t0 = Clock::now();
     PackedProblem pk = pack_sdpx_problem(prob, prec_bits);
 
@@ -1191,8 +967,7 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     settings.max_iter = static_cast<uint32_t>(max_iter);
     settings.tol_gap_abs = gap_str;
     settings.tol_gap_rel = gap_str;
-    const auto internal_feas = qr_feasibility(prob, qr_R, feas_str);
-    settings.tol_feas = internal_feas.c_str();
+    settings.tol_feas = feas_str;
     settings.verbose = 0;
 
     auto t1 = Clock::now();
@@ -1217,18 +992,18 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     sdpx_info res{};
     int32_t info_err = sdpx_get_info(solver, &res);
 
-    AuditMetrics qr_audit, raw_audit;
+    AuditMetrics raw_audit;
     bool wire_ok = false;
     std::string err_reason = "ok";
     if (solve_err != 0) err_reason = "solve_failed";
     else if (info_err != 0) err_reason = "info_failed";
 
     if (solve_err == 0 && info_err == 0) {
-        wire_ok = audit_wire(solver, pk, prob, raw_prob, qr_R, 0.0, 0.0, qr_audit, raw_audit);
+        wire_ok = audit_wire(solver, pk, prob, 0.0, 0.0, raw_audit);
         if (!wire_ok) err_reason = "invalid_wire";
     }
     const bool status_ok = res.status == 1;
-    const bool audit_ok = wire_ok && qr_audit.passes(feas_str, gap_str) && raw_audit.passes(feas_str, gap_str);
+    const bool audit_ok = wire_ok && raw_audit.passes(feas_str, gap_str);
     if (err_reason == "ok" && !status_ok) err_reason = "status_not_solved";
     else if (err_reason == "ok" && !audit_ok) err_reason = "audit_failed";
 
@@ -1237,23 +1012,23 @@ int solve_sdpx_single(const Problem &prob, int prec_bits, int threads,
     mpfr_printf("SDPX_RHO tag=%s prec=%d n_var=%d n_disc=%d status=%u iters=%u audit_ok=%d err_reason=%s "
                 "pack_s=%.4f prep_s=%.4f solve_s=%.4f neg_c0=%.12f neg_c0_dual=%.12f "
                 "raw_neg_c0=%.12Rf raw_c2=%.12Rf pres=%.3e dres=%.3e gap_rel=%.3e "
-                "qr_dv=%.15Re raw_dv=%.15Re peak_rss_mib=%.1f raw_obj_guard=%.50Rg "
-                "raw_rp=%.8Re raw_rd=%.8Re raw_gap=%.8Re raw_comp=%.8Re qr_ok=%d raw_ok=%d\n",
+                "raw_dv=%.15Re peak_rss_mib=%.1f raw_obj_guard=%.50Rg "
+                "raw_rp=%.8Re raw_rd=%.8Re raw_gap=%.8Re raw_comp=%.8Re raw_ok=%d\n",
                 tag.c_str(), prec_bits, pk.n, prob.n_disc, res.status, res.iterations,
                 audit_ok ? 1 : 0, err_reason.c_str(),
                 elapsed_sec(t0, t1), elapsed_sec(t1, t2), elapsed_sec(t2, t3),
                 -res.objective, -res.dual_objective,
                 raw_audit.neg_c0.v, raw_audit.c2.v,
                 res.primal_residual, res.dual_residual, res.gap_rel,
-                qr_audit.disc_viol.v, raw_audit.disc_viol.v, hwm, raw_audit.neg_c0.v,
+                raw_audit.disc_viol.v, hwm, raw_audit.neg_c0.v,
                 raw_audit.rp.v, raw_audit.rd.v, raw_audit.gap.v, raw_audit.comp.v,
-                qr_audit.passes(feas_str, gap_str), raw_audit.passes(feas_str, gap_str));
+                raw_audit.passes(feas_str, gap_str));
     std::fflush(stdout);
     sdpx_destroy(solver);
     return (solve_err == 0 && info_err == 0 && status_ok && audit_ok) ? 0 : 1;
 }
 
-int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vector<Mp> *qr_R,
+int run_warm_scan(const Problem &prob,
                   int prec_bits, int threads, double gap_tol, double feas_tol, int max_iter,
                   int n_angles, double step_deg, double gamma, const std::string &tag, bool primal_start) {
     PackedProblem pk = pack_sdpx_problem(prob, prec_bits, 0.0, gamma);
@@ -1275,8 +1050,7 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
     settings.preprocessing_flags = SDPX_PREPROCESS_RUIZ; // enable sdpx_update
     settings.tol_gap_abs = gap_str;
     settings.tol_gap_rel = gap_str;
-    const auto internal_feas = qr_feasibility(prob, qr_R, feas_str, gamma);
-    settings.tol_feas = internal_feas.c_str();
+    settings.tol_feas = feas_str;
     settings.verbose = 0;
 
     std::printf("=== WARM_SCAN tag=%s prec=%d n_angles=%d step_deg=%.2f gamma=%.2f ===\n",
@@ -1285,59 +1059,68 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
     int warm_tot_it = 0, cold_tot_it = 0;
 
     bool scan_ok = true;
-    auto record = [&](sdpx_handle *h, int rc, const char *phase, int k, double deg, double dt) {
+    auto record = [&](sdpx_handle *h, int rc, const char *phase, int k, double deg, double dt, double wall) {
         sdpx_info inf{};
         const bool have_info = sdpx_get_info(h, &inf) == 0;
-        AuditMetrics qr, am;
-        const bool valid = audit_wire(h, pk, prob, raw_prob, qr_R, deg * M_PI / 180.0, gamma, qr, am);
+        AuditMetrics am;
+        const bool valid = audit_wire(h, pk, prob, deg * M_PI / 180.0, gamma, am);
         const bool pass = rc == 0 && have_info && inf.status == 1 && valid &&
-                          qr.passes(feas_str, gap_str) && am.passes(feas_str, gap_str);
+                          am.passes(feas_str, gap_str);
         scan_ok &= pass;
-        mpfr_printf("SCAN_%s k=%d deg=%.1f rc=%d status=%u iters=%u solve_s=%.4f obj=%.12f "
-                    "neg_c0=%.12Rf c2=%.12Rf gap_rel=%.3e raw_dv=%.15Re audit_ok=%d "
+        mpfr_printf("SCAN_%s k=%d deg=%.1f rc=%d status=%u iters=%u solve_s=%.6f wall_s=%.6f obj=%.17g "
+                    "neg_c0=%.28Rg c2=%.28Rg gap_rel=%.3e raw_dv=%.15Re audit_ok=%d "
                     "pres=%.3e dres=%.3e raw_rp=%.8Re raw_rd=%.8Re raw_gap=%.8Re raw_comp=%.8Re\n",
-                    phase, k, deg, rc, inf.status, inf.iterations, dt, -inf.objective,
+                    phase, k, deg, rc, inf.status, inf.iterations, dt, wall, -inf.objective,
                     am.neg_c0.v, am.c2.v, inf.gap_rel, am.disc_viol.v, pass ? 1 : 0,
                     inf.primal_residual, inf.dual_residual, am.rp.v, am.rd.v, am.gap.v, am.comp.v);
         std::fflush(stdout);
         return static_cast<int>(inf.iterations);
     };
 
-    // 1. Warm chain on a single persistent handle
-    sdpx_handle *h_warm = nullptr;
-    {
-        sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
-        if (sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &h_warm) != 0) {
-            std::fprintf(stderr, "warm scan prepare failed\n");
+    // Reuse the prepared model, with and without a centered restart.
+    for (bool warm : {false, true}) {
+        auto begin = Clock::now();
+        encode_q_angle(prob, 0.0, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
+        sdpx_handle *h_warm = nullptr;
+        {
+            sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
+            if (sdpx_prepare(&P_csc, &q_sc, &A_csc, &b_sc, pk.cones.data(), pk.cones.size(), &settings, &h_warm) != 0) {
+                std::fprintf(stderr, "warm scan prepare failed\n");
+                return 1;
+            }
+        }
+        if (primal_start && !start_at_origin(h_warm, pk)) {
+            sdpx_destroy(h_warm);
             return 1;
         }
-    }
-    if (primal_start && !start_at_origin(h_warm, pk)) {
-        sdpx_destroy(h_warm);
-        return 1;
-    }
-    for (int k = 0; k < n_angles; ++k) {
-        double deg = k * step_deg;
-        double rad = deg * M_PI / 180.0;
-        if (k > 0) {
-            encode_q_angle(prob, rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
-            sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
-            int32_t urc = sdpx_update(h_warm, &q_sc, &b_sc);
-            if (urc != 0) { std::fprintf(stderr, "sdpx_update fail rc=%d\n", urc); return 1; }
-            int32_t wrc = sdpx_warm_start_from(h_warm, h_warm);
-            if (wrc != 0) { std::fprintf(stderr, "sdpx_warm_start_from fail rc=%d\n", wrc); return 1; }
+        for (int k = 0; k < n_angles; ++k) {
+            double deg = k * step_deg;
+            double rad = deg * M_PI / 180.0;
+            if (k > 0) {
+                begin = Clock::now();
+                encode_q_angle(prob, rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
+                sdpx_scalars q_sc{2, static_cast<uint32_t>(pk.elem_bytes), static_cast<uint64_t>(pk.n), nullptr, reinterpret_cast<const char *const *>(pk.q_buf.data())};
+                int32_t urc = sdpx_update(h_warm, &q_sc, &b_sc);
+                if (urc != 0) { std::fprintf(stderr, "sdpx_update fail rc=%d\n", urc); return 1; }
+                int32_t wrc = warm ? sdpx_warm_start_from(h_warm, h_warm) : sdpx_set_restart(h_warm, nullptr);
+                if (wrc != 0) { std::fprintf(stderr, "sdpx_warm_start_from fail rc=%d\n", wrc); return 1; }
+            }
+            auto ts0 = Clock::now();
+            int32_t src = sdpx_solve(h_warm);
+            auto ts1 = Clock::now();
+            const double dt = elapsed_sec(ts0, ts1);
+            int it = record(h_warm, src, warm ? "WARM" : "REUSE", k, deg, dt, elapsed_sec(begin, ts1));
+            if (warm) {
+                warm_tot_s += dt;
+                warm_tot_it += it;
+            }
         }
-        auto ts0 = Clock::now();
-        int32_t src = sdpx_solve(h_warm);
-        auto ts1 = Clock::now();
-        const double dt = elapsed_sec(ts0, ts1);
-        warm_tot_s += dt;
-        warm_tot_it += record(h_warm, src, "WARM", k, deg, dt);
+        sdpx_destroy(h_warm);
     }
-    sdpx_destroy(h_warm);
 
     // 2. Independent cold starts for every angle
     for (int k = 0; k < n_angles; ++k) {
+        auto begin = Clock::now();
         double deg = k * step_deg;
         double rad = deg * M_PI / 180.0;
         encode_q_angle(prob, rad, gamma, prec_bits, pk.n_limbs, pk.elem_bytes, pk.q_buf);
@@ -1353,7 +1136,7 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
         auto ts1 = Clock::now();
         const double dt = elapsed_sec(ts0, ts1);
         cold_tot_s += dt;
-        cold_tot_it += record(h_cold, src, "COLD", k, deg, dt);
+        cold_tot_it += record(h_cold, src, "COLD", k, deg, dt, elapsed_sec(begin, ts1));
         sdpx_destroy(h_cold);
     }
 
@@ -1370,11 +1153,11 @@ int run_warm_scan(const Problem &prob, const Problem *raw_prob, const std::vecto
 
 int main(int argc, char **argv) try {
     int Nmax = 28, Lcut = 12, Ngrid = 300, Nq = 96;
-    int prec = 256, guard_prec = 768, threads = 64, use_qr = 0, max_iter = 250;
+    int prec = 256, guard_prec = 768, threads = 64, max_iter = 250;
     int warm_scan = 0, scan_angles = 6;
     bool primal_start = false, emit = false, complete = false;
     double gap_tol = 1e-12, feas_tol = -1.0, scan_step = 3.0, scan_gamma = 10.0;
-    std::string tag = "rho", dump_raw = "", dump_qr = "", precs_csv = "";
+    std::string tag = "rho", dump_raw = "", precs_csv = "";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1388,18 +1171,17 @@ int main(int argc, char **argv) try {
         else if (a == "--guard-prec" && i + 1 < argc) guard_prec = std::atoi(argv[++i]);
         else if (a == "--precs" && i + 1 < argc) precs_csv = argv[++i];
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
-        else if (a == "--qr" && i + 1 < argc) use_qr = std::atoi(argv[++i]);
         else if (a == "--max-iter" && i + 1 < argc) max_iter = std::atoi(argv[++i]);
         else if (a == "--gap" && i + 1 < argc) gap_tol = std::atof(argv[++i]);
         else if (a == "--feas" && i + 1 < argc) feas_tol = std::atof(argv[++i]);
         else if (a == "--tag" && i + 1 < argc) tag = argv[++i];
         else if (a == "--dump-raw" && i + 1 < argc) dump_raw = argv[++i];
-        else if (a == "--dump-qr" && i + 1 < argc) dump_qr = argv[++i];
         else if (a == "--primal-start" && i + 1 < argc) primal_start = std::atoi(argv[++i]) != 0;
         else if (a == "--warm-scan" && i + 1 < argc) warm_scan = std::atoi(argv[++i]);
         else if (a == "--scan-angles" && i + 1 < argc) scan_angles = std::atoi(argv[++i]);
         else if (a == "--scan-step" && i + 1 < argc) scan_step = std::atof(argv[++i]);
         else if (a == "--scan-gamma" && i + 1 < argc) scan_gamma = std::atof(argv[++i]);
+        else throw std::invalid_argument("unknown or incomplete option: " + a);
     }
 
     std::vector<int> prec_list;
@@ -1423,7 +1205,7 @@ int main(int argc, char **argv) try {
         return 1e-80;
     };
 
-    if (emit && (prec_list.size() != 1 || !precs_csv.empty() || guard_prec < prec || use_qr))
+    if (emit && (prec_list.size() != 1 || !precs_csv.empty() || guard_prec < prec))
         throw std::runtime_error("emit requires one precision, guard >= precision, original basis");
     if (!emit && std::find(prec_list.begin(), prec_list.end(), 53) != prec_list.end())
         throw std::runtime_error("use --emit-sdpxb for Float64");
@@ -1450,37 +1232,10 @@ int main(int argc, char **argv) try {
     if (!dump_raw.empty()) write_scone_file(prob, dump_raw);
 
     int any_fail = 0;
-    if (use_qr || !dump_qr.empty()) {
-        auto tq0 = Clock::now();
-        QrResult qres = qr_precondition(prob, threads);
-        auto tq1 = Clock::now();
-        std::printf("QR_RHO tag=%s qr_s=%.3f full_rank=%d min_r_diag=%.3e max_orth_err=%.3e\n",
-                    tag.c_str(), elapsed_sec(tq0, tq1), qres.full_rank ? 1 : 0,
-                    qres.min_r_diag, qres.max_orth_err);
-        std::fflush(stdout);
-        if (!qres.full_rank) return 1;
-        if (!dump_qr.empty()) write_scone_file(qres.qr, dump_qr);
-
-        if (warm_scan) {
-            int p = prec_list.empty() ? 256 : prec_list[0];
-            double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
-            return run_warm_scan(qres.qr, &prob, &qres.R, p, threads, gap_tol, ft, max_iter,
-                                 scan_angles, scan_step, scan_gamma, tag, primal_start);
-        }
-        for (int p : prec_list) {
-            double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
-            std::string t = (prec_list.size() > 1) ? (tag + "_p" + std::to_string(p)) : tag;
-            if (solve_sdpx_single(qres.qr, p, threads, gap_tol, ft, max_iter, t, primal_start, &prob, &qres.R) != 0) {
-                any_fail = 1;
-            }
-        }
-        return any_fail;
-    }
-
     if (warm_scan) {
         int p = prec_list.empty() ? 256 : prec_list[0];
         double ft = (feas_tol > 0.0) ? feas_tol : default_feas(p);
-        return run_warm_scan(prob, nullptr, nullptr, p, threads, gap_tol, ft, max_iter,
+        return run_warm_scan(prob, p, threads, gap_tol, ft, max_iter,
                              scan_angles, scan_step, scan_gamma, tag, primal_start);
     }
     for (int p : prec_list) {

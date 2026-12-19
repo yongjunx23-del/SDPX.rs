@@ -27,7 +27,7 @@ class Benchmarks(unittest.TestCase):
     def test_catalog(self):
         rows = json.loads(subprocess.check_output([sys.executable, DRIVER, "--list"]))
         self.assertEqual(len(set(r["benchmark"] for r in rows)), 6)
-        self.assertEqual({r["precision"] for r in rows if r["benchmark"] == "pmp_ising3d"}, {512, 1024})
+        self.assertEqual({r["precision"] for r in rows if r["benchmark"] == "pmp_ising3d"}, {512, 768, 1024, 1216})
         self.assertEqual({r["cone"] for r in rows}, {"LP", "SOCP", "SDP", "PMP", "ORE"})
 
     def solve(self, *args):

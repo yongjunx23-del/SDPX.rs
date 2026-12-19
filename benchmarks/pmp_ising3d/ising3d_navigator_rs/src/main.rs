@@ -1,4 +1,4 @@
-//! 3D Ising mixed-correlator Σ navigator (unfixed OPE ratio).
+//! 3D Ising mixed-correlator Σ navigator (free OPE ratio).
 mod blocks;
 mod jet;
 #[derive(Clone, Copy)]
@@ -21,6 +21,10 @@ impl NavConfig {
             27 => (26, 30),
             _ => panic!("Unsupported --lambda {lambda}; supported: 11, 19, 27"),
         };
+        Self::with_cutoffs(lambda, k_max, l_max)
+    }
+
+    fn with_cutoffs(lambda: usize, k_max: usize, l_max: usize) -> Self {
         // A derivative (m,n) has total order m+2n. Include all of
         // Lambda, with the same spin and radial cutoffs at each point.
         let (m_max, n_max) = (lambda % 2, lambda / 2);
@@ -475,6 +479,11 @@ fn execute<S: Number>(opts: Options) -> Result<bool> {
 }
 
 fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--generate-single") => return blocks::single::run(std::env::args().skip(2)),
+        Some("--generate-mixed") => return blocks::mixed::run(std::env::args().skip(2)),
+        _ => (),
+    }
     let opts = Options::parse()?;
     rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads)

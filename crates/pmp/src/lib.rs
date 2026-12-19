@@ -55,21 +55,33 @@ pub struct PolynomialMatrixProgram {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PolynomialMatrix {
     pub polynomials: Polynomials,
-    #[serde(default, alias = "DampedRational")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "DampedRational"
+    )]
     pub prefactor: Option<Prefactor>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_prefactor: Option<Prefactor>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_points: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_scalings: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_sample_scalings: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bilinear_basis: Option<Vec<Vec<String>>>,
-    #[serde(default, rename = "bilinearBasis_0")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "bilinearBasis_0"
+    )]
     pub bilinear_basis_even: Option<Vec<Vec<String>>>,
-    #[serde(default, rename = "bilinearBasis_1")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "bilinearBasis_1"
+    )]
     pub bilinear_basis_odd: Option<Vec<Vec<String>>>,
 }
 impl PolynomialMatrixProgram {

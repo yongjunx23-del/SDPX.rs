@@ -641,6 +641,41 @@ def emit_blocks(conic, decomposed, eliminator, bits):
     return info
 
 
+def project_frame(frame):
+    """Reduce an independent endpoint or reflection sector before global elimination."""
+    plane, ep, paths = frame
+    D = len(ep)
+    lookup = PairOrbits(paths, plane, LoopCanonicalizer(D))
+    blocks, loops = [], set()
+    for label, d, vectors in decompose(paths, ep, plane):
+        m = projected_matrix(vectors, lookup)
+        info = dict(
+            plane=plane,
+            endpoint=ep,
+            paths=len(paths),
+            irrep=label,
+            dimension=d,
+            multiplicity=len(vectors),
+        )
+        blocks.append((label, vectors, m, info))
+        for col in m:
+            for row in col:
+                loops.update(k for k in row if k)
+    del lookup
+    return loops, exact_facial_reduction(paths, blocks, D)
+
+
+def project_frames(sectors, workers):
+    if workers == 1:
+        yield from map(project_frame, sectors)
+        return
+    from concurrent.futures import ProcessPoolExecutor
+
+    # Consume in canonical frame order so block numbers and CSC entries are stable.
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        yield from pool.map(project_frame, sectors)
+
+
 def build(args):
     start = time.perf_counter()
     D, level, bits = args.dim, args.level, args.precision
@@ -652,28 +687,12 @@ def build(args):
     plaq = canon.canonical((1, 2, -1, -2))
     loops = {plaq}
     decomposed = []
-    for plane, ep, paths in frames(D, L, level, getattr(args, "mode", "primary")):
-        lookup, blocks = PairOrbits(paths, plane, canon), []
-        for label, d, vectors in decompose(paths, ep, plane):
-            m = projected_matrix(vectors, lookup)
-            info = dict(
-                plane=plane,
-                endpoint=ep,
-                paths=len(paths),
-                irrep=label,
-                dimension=d,
-                multiplicity=len(vectors),
-            )
-            blocks.append((label, vectors, m, info))
-            for col in m:
-                for row in col:
-                    loops.update(k for k in row if k)
-        decomposed.extend(exact_facial_reduction(paths, blocks, D))
+    sectors = frames(D, L, level, getattr(args, "mode", "primary"))
+    for keys, reduced in project_frames(sectors, getattr(args, "gen_workers", 1)):
+        loops.update(keys)
+        decomposed.extend(reduced)
     if any(len(c) > L for c in loops):
         raise ArithmeticError("path product exceeds the requested truncation")
-    # Release the path-pair tables before the elimination workspaces.
-    del lookup, blocks
-    canon.cache.clear()
     decomposed = remove_copies(decomposed)
     rows, kinds = equations(loops, D, L, beta, canon, bool(level))
     canon.cache.clear()

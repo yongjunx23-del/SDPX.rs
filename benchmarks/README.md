@@ -1,5 +1,9 @@
 # Physics benchmarks
 
+See the [paper benchmark guide](PAPER.md) for the specific experiments in
+Sections 4.2–4.6. The examples below demonstrate the general interface.
+Some paper runs use different model constraints or a separate timing harness.
+
 All six families use [bench.py](bench.py). Build from the repository root
 with Python 3.10+, `mpmath`, Rust, the locked crates and a C++17 compiler.
 The S-matrix generator links the MPFR and GMP archives built by Cargo.
@@ -17,8 +21,7 @@ python3 benchmarks/bench.py pmp_ising3d --input ising.xml --threads 64 --precisi
 ```
 
 Run `python3 benchmarks/bench.py --help` for the catalogue or `--list` for
-the JSON version with the default precisions. The six commands cover seven
-workloads.
+the JSON version with the default precisions and available generator modes.
 
 | Command | Problem | Observable | Main resolution controls |
 |---|---|---|---|
@@ -27,6 +30,8 @@ workloads.
 | `sdp_su2_lym` | SDP, lattice SU(2) | plaquette | `--dim`, `--L` or `--lambda` |
 | `sdp_matrix_quartic` | SDP, massive planar singlet | ground energy $E_0/N^2$ | `--L` |
 | `ore_thermal_mqm` | ORE, ungauged massive planar Gibbs state | internal energy $E(\beta)/N^2$ | `--L`, `--beta` |
+| `pmp_ising3d --generate-single` | PMP generation | stress tensor | `--lambda`, `--l-max`, `--k-max` |
+| `pmp_ising3d --generate-mixed` | PMP generation | mixed-correlator feasibility | `--lambda`, scalar dimensions |
 | `pmp_ising3d --input FILE` | fixed PMP | supplied objective | supplied truncation |
 | `pmp_ising3d` | repeated PMP, Rust navigator | zero contour in $(\Delta_\sigma,\Delta_\epsilon)$ | `--lambda`, `--nav-tol` |
 
@@ -106,9 +111,8 @@ expanded problem independently as well.
 ## S-matrix and Wilson loops
 
 * [S-matrix](socp_smatrix4d/smatrix_rho_bench.cpp) uses the original
-  single-centre rho basis and partial-wave unitarity discs. The native
-  stream skips external QR. The standalone C++ driver retains its C-ABI
-  scan and comparison modes. Use `--start-nmax 4 --nmax 6` to embed a
+  single-centre rho basis and partial-wave unitarity discs. The standalone C++ driver compares
+  fresh solves, model reuse and centered warm starts via the C ABI. Use `--start-nmax 4 --nmax 6` to embed a
   smaller basis in the larger one. With `--refine 6 --grid-factor 3`,
   the solver adds violated discs and audits the full **finite** refined
   grid including threshold. This check does not cover the continuum.
@@ -122,7 +126,12 @@ expanded problem independently as well.
   displacement. Loop and backtrack equations are eliminated over the
   rationals. Quaternion samples guide facial reduction. A rank decision
   alone cannot delete a direction. Full rows are reconstructed for
-  `checks.sd_residual`.
+  `checks.sd_residual`. With `--mode all`, use e.g. `--gen-workers 8`
+  to project independent endpoint and reflection sectors concurrently.
+  The default is one process. Workers keep private projection workspaces,
+  so size the pool for available memory. Blocks are merged in the original
+  order before exact elimination. Solver parallelism uses `--threads`
+  separately after generation.
 
 ## Massive two-matrix quantum mechanics
 
@@ -146,6 +155,58 @@ python3 benchmarks/bench.py ore_thermal_mqm --L 8 --mass 1 --lambda 1 --beta 1 \
   --precision 256 --bound upper --certify --result energy.json
 python3 benchmarks/matrix_certificate.py energy.json
 ```
+
+## Single-correlator Ising PMP
+
+Generate the squared stress-tensor OPE coefficient bound for four identical
+scalars in three dimensions. The first argument after `pmp_ising3d` selects
+the generator. It writes one scalar polynomial vector per even spin.
+Use a `.json` extension to retain the stress-tensor normalization at
+$(\Delta,\ell)=(3,2)$ or `.xml` to eliminate it in the generator and include
+the sampling grid, weights and polynomial basis. Use the same file for both
+solvers.
+
+```sh
+python3 benchmarks/bench.py pmp_ising3d --generate-single --lambda 27 --l-max 50 \
+  --k-max 60 --delta-sigma 0.5181489 --scalar-gap 1.412625 \
+  --precision 1216 --threads 64 --output single27.xml
+target/release/sdpx-pmp2sdp --input single27.xml --output single27_sdp --precision 1024 --threads 64
+```
+
+Use `--lambda 35 --l-max 70` for the larger case. The cutoff includes all
+odd-$m$ derivatives with $m+2n\leq\Lambda$ and both endpoints of
+$\ell=0,2,\ldots,\ell_{\max}$. Generation supports 768, 1024 or 1216 bits.
+Conversion at a higher precision preserves the accuracy of the supplied
+coefficients. To isolate a change in the spin set, generate once with the
+largest cutoff and take prefixes of `PositiveMatrixWithPrefactorArray`.
+The radial recursion itself uses the maximum spin to size its intermediate
+tables. The JSON retains the damped rational prefactors and lets the
+converter choose a sampling rule. Legacy XML can specify a different grid.
+
+## Mixed Ising PMP with a free OPE ratio
+
+The mixed-correlator generator uses a zero objective, identity normalization
+and a scalar gap of 3 in both parity sectors. It leaves the ratio
+$\lambda_{\epsilon\epsilon\epsilon}/\lambda_{\sigma\sigma\epsilon}$ free.
+The isolated even and odd contributions enter a single $2\times2$ matrix
+with their respective $(4\rho)^\Delta$ prefactors. The navigator uses the
+same matrix positivity condition.
+
+```sh
+python3 benchmarks/bench.py pmp_ising3d --generate-mixed --lambda 27 --precision 1216 \
+  --delta-sigma 0.5181489 --delta-epsilon 1.412625 \
+  --threads 64 --output mixed27.xml
+target/release/sdpx-pmp2sdp --input mixed27.xml --output mixed27_sdp --precision 1024 --threads 64
+```
+
+The 1216-bit generator uses $k_{\max}=40$ and spins 0 through 64,
+followed by 67, 68, 71, 72, 75, 76, 79, 80, 83, 84, 87 and 88.
+At $\Lambda=27$ there are 525 components and 117 blocks, comprising 39
+matrix continua, 77 scalar continua and one isolated matrix.
+Use `--lambda 11` for a small input with spins 0 through 8, or
+`--lambda 35` for a larger derivative set. XML includes the normalization
+elimination, sample points, positive weights and bilinear basis. Generation
+and solve precision are independent. Give the same XML to each converter.
 
 ## Ising navigator
 

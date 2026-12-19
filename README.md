@@ -1,8 +1,6 @@
 # SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap
 
-**`SDPX.rs` v1.0.0** — an open-source, high-precision conic optimization solver in Rust for the numerical bootstrap.
-
-SDPX.rs v1.0.0 solves general convex conic programs in standard primal–dual form
+SDPX.rs is an open-source solver for the numerical bootstrap. It solves general convex conic programs in standard primal–dual form
 
 $$
 \min_{x} \; \tfrac{1}{2} x^\top P x + q^\top x
@@ -133,6 +131,13 @@ solver.solve();
 Use `sdpx_arithmetic::Bits256` / `Bits512` / `MpFloat<N>` in place of `f64` for native high-precision Rust solves. See [`crates/solver/examples/rust/`](crates/solver/examples/rust/) for full examples.
 
 ## Physics Benchmarks
+
+The [paper benchmark guide](benchmarks/PAPER.md) covers inputs, core counts,
+precisions, stopping criteria and timing conventions. The measurements used [solver revision `8a03552`](https://github.com/yongjunx23-del/SDPX.rs/commit/8a03552485dbb81254c6ed0f6e0ef2038e2c0d54).
+This checkout includes a parallel Wilson-loop generator and a Rust Ising XML writer.
+Both the mixed-correlator generator and the navigator leave the OPE ratio free.
+See the guide for the scope of the Table 7 comparison and the Figure 8 replay.
+Rebuild the binaries and native clients together when upgrading from v1.0.0.
 
 [Build and run the six benchmarks](benchmarks/README.md) with one driver. It can solve from memory, export JSON and compact binary inputs, or replay a saved problem with its original objective convention.
 
