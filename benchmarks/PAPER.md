@@ -152,8 +152,10 @@ variables and the native formulation has 10.
   one warm-up and report the median of three trials per endpoint, alternating
   order. Report a pair only when both solvers pass. At $L=6,7$ only the lower
   endpoint passed for both. Neither produced a complete interval at $L=8$.
-* **Table 5(b)** uses the native reductions and the matrix-free path for
-  large ORE blocks. Repeat the following command at $L=7,\ldots,11$ for
+* **Table 5(b)** projects out common recession directions and uses operator
+  relative entropy limit (ORL) blocks. The largest ordinary ORE block has
+  order 15. All reported runs have `matrix_free_ore=false`.
+  Repeat the following command at $L=7,\ldots,11$ for
   both endpoints at 128, 256 and 512 bits. Keep the default 0.95 step
   fraction, 0.2 centering floor and disabled fixed-$\tau$ phase.
 
@@ -197,10 +199,11 @@ The functional has 525 components before normalization and 524 free
 coefficients after elimination. Check for `isolated_dim=2` and `k_max=40`.
 
 **Scope of the comparison.** The following example uses the precision
-and scaling protocol of Table 7 and Figure 7. The extra OPE restriction
-in those measurements changes the feasibility problem. Their exclusion
-result, minimum successful precisions and timings do not apply to this
-example. Use the same generated XML for both solvers and record its digest.
+and scaling protocol of Table 7 and Figure 7. Those measurements used
+$\Delta_\epsilon=1.415$ and a fixed OPE ratio of $1.456889$. The command
+below uses $\Delta_\epsilon=1.412625$ and a free ratio. The exclusion result,
+minimum successful precisions and timings need not carry over to this input.
+Use the same generated XML for both solvers and record its digest.
 
 ```sh
 python3 benchmarks/bench.py pmp_ising3d --generate-mixed --lambda 27 \
