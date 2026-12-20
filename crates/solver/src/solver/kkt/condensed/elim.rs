@@ -724,6 +724,408 @@ impl NullAxis {
     }
 }
 
+// Each column restricted to one cone can be eliminated locally. A change
+// of variables separates the scalar pivots from the dense Schur system.
+// No sparse coupling or second weighted Gram has to be formed.
+struct Single<T> {
+    block: usize,
+    local: usize,
+    basis: NullAxis,
+    tail: T,
+    aux: [usize; 3],
+    pos: Vec<[usize; 2]>,
+    pivot: usize,
+    diag: T,
+    cross: Vec<T>,
+}
+
+struct Ortho {
+    block: usize,
+    row: usize,
+}
+pub(super) struct Projected<T> {
+    fixed: Vec<Ortho>,
+    sparse: Vec<Ortho>,
+    number: Vec<usize>,
+    global: Vec<usize>,
+    single: Vec<Single<T>>,
+    secondary: Vec<(Vec<usize>, Vec<usize>)>,
+    extra: Vec<T>,
+    gram: GramWorkspace<T>,
+    panel: Vec<T>,
+    out: Vec<usize>,
+}
+
+impl<T: FloatT> Projected<T> {
+    pub(super) fn new(a: &CscMatrix<T>, blocks: &[Block<T>]) -> Option<Self> {
+        let mut private = vec![usize::MAX; a.n];
+        let mut count = 0;
+        let mut first_row = 0usize;
+        for (idx, b) in blocks.iter().enumerate() {
+            let rows = match &b.scaling {
+                Scaling::SocElim { rows, .. } if rows.len() == 3 => rows,
+                Scaling::Orthant { .. } => continue,
+                _ => return None,
+            };
+            first_row += rows[0].len();
+            let mut p = None;
+            for &(j, _) in rows.iter().flatten() {
+                let r = &a.rowval[a.colptr[j]..a.colptr[j + 1]];
+                if r[0] >= b.rows.start && r[r.len() - 1] < b.rows.end {
+                    if p.is_some_and(|i| i != j) {
+                        return None;
+                    }
+                    p = Some(j);
+                }
+            }
+            private[p?] = idx;
+            count += 1;
+        }
+        let n = a.n;
+        let t = n - count;
+        // Only build a rectangular panel when the independent pivots
+        // outnumber the shared variables and touch most of them.
+        if t < 2 || count < 16 || count < t || 2 * first_row < count * t {
+            return None;
+        }
+        let mut global = Vec::with_capacity(t);
+        let mut number = vec![t; n];
+        for (j, &i) in private.iter().enumerate() {
+            if i == usize::MAX {
+                number[j] = global.len();
+                global.push(j);
+            }
+        }
+
+        let mut single = Vec::with_capacity(count);
+        let mut wide = Vec::new();
+        let mut links = 0;
+        for (j, &block) in private.iter().enumerate() {
+            if block == usize::MAX {
+                continue;
+            }
+            let Scaling::SocElim { rows, .. } = &blocks[block].scaling else {
+                unreachable!()
+            };
+            let mut pos = vec![usize::MAX; 3 * (t + 1)];
+            for (r, row) in rows.iter().enumerate() {
+                for &(col, q) in row {
+                    pos[r * (t + 1) + number[col]] = q;
+                }
+            }
+            let (basis, rank) = NullAxis::detect(&pos, &a.nzval, t + 1, |i| i < t)?;
+            links += pos[..t].iter().filter(|&&q| q != usize::MAX).count();
+            let aux = [t, t + basis.axis * (t + 1), t + (3 - basis.axis) * (t + 1)].map(|i| pos[i]);
+            if aux.iter().all(|&q| q == usize::MAX || a.nzval[q].is_zero()) {
+                return None;
+            }
+            let pos = (0..t)
+                .map(|i| [pos[i], pos[i + (3 - basis.axis) * (t + 1)]])
+                .collect();
+            let s = Single {
+                block,
+                local: j,
+                basis,
+                pos,
+                aux,
+                tail: T::zero(),
+                pivot: 0,
+                diag: T::zero(),
+                cross: vec![T::zero(); t],
+            };
+            if rank == 1 {
+                single.push(s);
+            } else {
+                wide.push(s);
+            }
+        }
+        if links * 2 < count * t {
+            return None;
+        }
+        let split = single.len();
+        single.append(&mut wide);
+        if crate::receipt::profile_requested() {
+            eprintln!(
+                "LOCAL_GRAM pivots={count} shared={t} rows={}",
+                2 * count - split
+            );
+        }
+        let mut fixed = Vec::new();
+        let mut sparse = Vec::new();
+        let mut entries = 0usize;
+        for (block, b) in blocks.iter().enumerate() {
+            if let Scaling::Orthant { rows, .. } = &b.scaling {
+                for (row, items) in rows.iter().enumerate() {
+                    if items.len() <= t.isqrt() {
+                        sparse.push(Ortho { block, row });
+                    } else {
+                        fixed.push(Ortho { block, row });
+                        entries += items.len();
+                    }
+                }
+            }
+        }
+        if 4 * entries < t * fixed.len() {
+            return None;
+        }
+        let panel = vec![T::zero(); t * (count + fixed.len())];
+        // The second projected row is a multiple of a fixed input row.
+        // Group identical supports so a narrow row never pays for a
+        // full-width Gram. Cap fragmented plans at one dense tail.
+        let mut groups = std::collections::BTreeMap::<Vec<usize>, Vec<usize>>::new();
+        for (i, s) in single.iter().enumerate().skip(split) {
+            let col = s
+                .pos
+                .iter()
+                .enumerate()
+                .filter_map(|(j, p)| (p[1] != usize::MAX).then_some(j))
+                .collect();
+            groups.entry(col).or_default().push(i);
+        }
+        let secondary: Vec<_> = if groups.values().map(Vec::len).sum::<usize>() >= groups.len() * 2
+        {
+            groups.into_iter().collect()
+        } else {
+            vec![((0..t).collect(), (split..count).collect())]
+        };
+        let extra = vec![
+            T::zero();
+            secondary
+                .iter()
+                .map(|(c, r)| c.len() * r.len())
+                .max()
+                .unwrap_or(0)
+        ];
+        Some(Self {
+            global,
+            single,
+            secondary,
+            extra,
+            gram: GramWorkspace::new(t, true, false),
+            number,
+            fixed,
+            sparse,
+            panel,
+            out: Vec::new(),
+        })
+    }
+
+    pub(super) fn pattern(&mut self) -> (Vec<usize>, Vec<usize>) {
+        let n = self.global.len() + self.single.len();
+        let mut ptr = vec![0];
+        let mut rows = Vec::new();
+        let mut g = 0;
+        for j in 0..n {
+            if self.global.get(g) == Some(&j) {
+                self.out.extend(rows.len()..rows.len() + g + 1);
+                rows.extend_from_slice(&self.global[..=g]);
+                g += 1;
+            } else {
+                rows.push(j);
+            }
+            ptr.push(rows.len());
+        }
+        for s in &mut self.single {
+            s.pivot = ptr[s.local];
+        }
+        (ptr, rows)
+    }
+
+    pub(super) fn accumulate(
+        &mut self,
+        schur: &mut [T],
+        blocks: &[Block<T>],
+        a: &[T],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> bool {
+        let t = self.global.len();
+        let n = self.single.len();
+        let timer = crate::receipt::start();
+        let project = |(s, panel): (&mut Single<T>, &mut [T])| {
+            let Scaling::SocElim { w, eta, .. } = &blocks[s.block].scaling else {
+                unreachable!()
+            };
+            let basis = s.basis;
+            let rotate = basis.rotate(w, eta.recip());
+            let value = |q: usize| if q == usize::MAX { T::zero() } else { a[q] };
+            // For a private column p and a shared panel G, use
+            // d=pᵀp, V=pᵀG/d and ĜᵀĜ=Gᵀ(I−ppᵀ/d)G. Build Ĝ through
+            // two orthogonal directions normal to p, avoiding downdates.
+            let [x, y, z] = s.aux.map(value);
+            let [ax, b, c] = rotate(x, y, z);
+            let r2 = b.mul_add(b, c * c);
+            let d = ax.mul_add(ax, r2);
+            if !(d > T::zero()) {
+                return false;
+            }
+            s.diag = d;
+            let inv = d.recip();
+            let (u, v, w) = if r2.is_zero() {
+                (T::zero(), T::one(), T::zero())
+            } else {
+                let r = r2.sqrt();
+                let h = d.sqrt().recip();
+                (r * h, -ax * h * (b / r), c / r)
+            };
+            // All shared columns are (x, ±x, z) before rotation.
+            // Compose the two maps once, then read only x and z.
+            let one = T::one();
+            let zero = T::zero();
+            let sx = rotate(one, if basis.negative { -one } else { one }, zero)[0];
+            let [zx, zy, _] = rotate(zero, zero, one);
+            let (xx, xz, zz) = (u * sx, T::dot_slices(&[u, v], &[zx, zy]), w * zy);
+            let (cx, cz) = (ax * sx * inv, T::dot_slices(&[ax, b], &[zx, zy]) * inv);
+            s.tail = zz;
+            let left = panel;
+            for (j, &[x, z]) in s.pos.iter().enumerate() {
+                let x = value(x);
+                if z == usize::MAX {
+                    left[j] = xx * x;
+                    s.cross[j] = cx * x;
+                } else {
+                    let z = value(z);
+                    left[j] = xx.mul_add(x, xz * z);
+                    s.cross[j] = cx.mul_add(x, cz * z);
+                }
+            }
+            true
+        };
+        let (top, bottom) = self.panel.split_at_mut(t * n);
+        let ok = match pool {
+            Some(pool) => pool.install(|| {
+                self.single
+                    .par_iter_mut()
+                    .zip(top.par_chunks_mut(t))
+                    .all(project)
+            }),
+            None => self.single.iter_mut().zip(top.chunks_mut(t)).all(project),
+        };
+        if !ok {
+            return false;
+        }
+        for s in &self.single {
+            schur[s.pivot] = s.diag;
+        }
+        crate::receipt::finish("elim.project", timer);
+        let timer = crate::receipt::start();
+        let linear = |(o, dst): (&Ortho, &mut [T])| {
+            let Scaling::Orthant { rows, w } = &blocks[o.block].scaling else {
+                unreachable!()
+            };
+            let v = w[o.row].recip();
+            for &(j, q) in &rows[o.row] {
+                dst[self.number[j]] = v * a[q];
+            }
+        };
+        match pool {
+            Some(pool) => pool.install(|| {
+                self.fixed
+                    .par_iter()
+                    .zip(bottom.par_chunks_mut(t))
+                    .for_each(linear)
+            }),
+            None => self.fixed.iter().zip(bottom.chunks_mut(t)).for_each(linear),
+        }
+        for o in &self.sparse {
+            let Scaling::Orthant { rows, w } = &blocks[o.block].scaling else {
+                unreachable!()
+            };
+            let v = w[o.row].recip();
+            let items = &rows[o.row];
+            for (k, &(j, q)) in items.iter().enumerate() {
+                let x = a[q] * v;
+                let col = triangular_number(self.number[j]);
+                for &(i, p) in &items[..=k] {
+                    let h = self.out[col + self.number[i]];
+                    schur[h] = x.mul_add(a[p] * v, schur[h]);
+                }
+            }
+        }
+        crate::receipt::finish("elim.orthant", timer);
+        let timer = crate::receipt::start();
+        let rows = n + self.fixed.len();
+        self.gram
+            .add_upper(rows, &GramSplit::Local, &self.out, schur, pool, |dst| {
+                exact_gram_upper(
+                    t,
+                    rows,
+                    &self.panel,
+                    GramLayout::Rows,
+                    None,
+                    dst,
+                    pool,
+                    None,
+                );
+            });
+        crate::receipt::finish("elim.panel", timer);
+        let timer = crate::receipt::start();
+        for (cols, ids) in &self.secondary {
+            let d = cols.len();
+            let k = ids.len();
+            let vals = &mut self.extra[..d * k];
+            let fill = |(&i, dst): (&usize, &mut [T])| {
+                let s = &self.single[i];
+                for (&j, v) in cols.iter().zip(dst) {
+                    let q = s.pos[j][1];
+                    *v = if q == usize::MAX {
+                        T::zero()
+                    } else {
+                        s.tail * a[q]
+                    };
+                }
+            };
+            match pool {
+                Some(p) => p.install(|| ids.par_iter().zip(vals.par_chunks_mut(d)).for_each(fill)),
+                None => ids.iter().zip(vals.chunks_mut(d)).for_each(fill),
+            }
+            let g = &mut self.gram.gram.data_mut()[..d * d];
+            exact_gram_upper(d, k, vals, GramLayout::Rows, None, g, pool, None);
+            for (j, &b) in cols.iter().enumerate() {
+                for (i, &a) in cols[..=j].iter().enumerate() {
+                    schur[self.out[triangular_number(b) + a]] += g[j * d + i];
+                }
+            }
+        }
+        crate::receipt::finish("elim.tail", timer);
+        true
+    }
+
+    /// In the new variables u' = u + Vx, the local system is
+    /// diag(ĜᵀĜ, d). Apply bₓ − Vᵀ bᵤ on entry and u' − Vx on exit.
+    pub(super) fn transform(&self, x: &mut [T], adjoint: bool, pool: Option<&rayon::ThreadPool>) {
+        let timer = crate::receipt::start();
+        let vals: Vec<T> = if adjoint {
+            self.single.iter().map(|s| x[s.local]).collect()
+        } else {
+            self.global.iter().map(|&j| x[j]).collect()
+        };
+        let dot = |i: usize| {
+            if adjoint {
+                T::dot_fma(self.single.iter().zip(&vals).map(|(s, a)| (&s.cross[i], a)))
+            } else {
+                T::dot_slices(&self.single[i].cross, &vals)
+            }
+        };
+        let n = if adjoint {
+            self.global.len()
+        } else {
+            self.single.len()
+        };
+        let shifts: Vec<_> = match pool {
+            Some(pool) => pool.install(|| (0..n).into_par_iter().map(dot).collect()),
+            None => (0..n).map(dot).collect(),
+        };
+        for (i, v) in shifts.into_iter().enumerate() {
+            x[if adjoint {
+                self.global[i]
+            } else {
+                self.single[i].local
+            }] -= v;
+        }
+        crate::receipt::finish("elim.transform", timer);
+    }
+}
+
 pub(super) enum Source {
     /// Orthant block `block`: row `r` uses `positions[r]` (A positions).
     Orthant {

@@ -1545,3 +1545,92 @@ fn packing_a_nearly_dense_schur_preserves_the_missing_pair() {
         }
     }
 }
+
+#[test]
+fn private_lorentz_pivots_preserve_original_augmented_system() {
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::{Bits512 as T, Scalar};
+    let (t, k) = (7, 42);
+    let (m, n) = (3 * k + t, k + t);
+    let mut kinds = vec![SupportedConeT::SecondOrderConeT(3); k];
+    kinds.push(SupportedConeT::NonnegativeConeT(t));
+    let mut cones = CompositeCone::<T>::new(&kinds);
+    let one = T::one();
+    let two = one + one;
+    let tol = two.powi(-425);
+    let number = |i: usize| T::from_usize(i).unwrap();
+    let mut a = CscMatrix::zeros((m, n));
+    // Put the shared variables in the middle of the ordering.
+    let global = |j: usize| j + k / 2;
+    for j in 0..t {
+        a.set_entry((3 * k + j, global(j)), one);
+    }
+    for i in 0..k {
+        let row = 3 * i;
+        let axis = 1 + (i % 2);
+        let sign = if i % 4 < 2 { one } else { -one };
+        let id = if i < k / 2 { i } else { i + t };
+        a.set_entry((row, id), one);
+        if i % 5 != 0 {
+            a.set_entry((row + axis, id), if i % 7 == 0 { sign } else { -sign });
+        }
+        for j in 0..t {
+            if (i + 2 * j) % 6 == 0 {
+                continue;
+            }
+            let x = number(1 + (3 * i + 2 * j) % 7);
+            a.set_entry((row, global(j)), x);
+            a.set_entry((row + axis, global(j)), sign * x);
+            if i % 3 == 0 {
+                a.set_entry((row + 3 - axis, global(j)), number(j + 1));
+            }
+        }
+    }
+    let settings = CoreSettings::<T>::default();
+    let p = CscMatrix::zeros((n, n));
+    let mut solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
+    assert!(solver.projected.is_some());
+    assert_eq!(solver.schur_nnz, k + triangular_number(t));
+    let mut s = vec![T::zero(); m];
+    let mut z = s.clone();
+    for threads in [1, 4] {
+        cones.configure_threads(threads).unwrap();
+        cones.unit_initialization(&mut z, &mut s);
+        if threads > 1 {
+            for i in 0..k {
+                s[3 * i + 1] = one / number(3);
+                z[3 * i + 2] = one / number(5);
+            }
+        }
+        assert!(cones.update_scaling(&s, &z, one, ScalingStrategy::PrimalDual));
+        assert!(solver.update(&cones, &settings));
+        let rhs: Vec<T> = (0..3 * (n + m))
+            .map(|i| number((i * 7 + 1) % 17) / two)
+            .collect();
+        let mut batch = vec![T::zero(); rhs.len()];
+        assert_eq!(
+            KKTSolver::solve_many(&mut solver, n, &rhs, &mut batch, 3, &settings),
+            vec![true; 3]
+        );
+        for (b, x) in rhs.chunks(m + n).zip(batch.chunks(m + n)) {
+            let mut err = vec![T::zero(); m + n];
+            assert!(solver.residual(&mut err, b, x, false) < tol);
+            let mut y = vec![T::zero(); n + m];
+            assert!(solver.solve_raw(&mut y, b, &settings));
+            assert!(y.norm_inf_diff(x) < tol);
+        }
+    }
+    // A quadratic coupling or even a tiny violation of the dense identity
+    // must retain the full system.
+    assert!(
+        CondensedKKTSolver::new(&CscMatrix::identity(n), &a, &kinds, &cones, &settings)
+            .projected
+            .is_none()
+    );
+    let j = global(1);
+    let off = a.colptr[j];
+    a.nzval[off] += tol;
+    assert!(CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings)
+        .projected
+        .is_none());
+}

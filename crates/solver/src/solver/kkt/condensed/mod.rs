@@ -268,6 +268,7 @@ pub(crate) struct CondensedKKTSolver<T: FloatT> {
     blocks: Vec<Block<T>>,
     /// Schur plan of the orthant and eliminated SOC rows (first assembly).
     eliminated: Option<EliminatedRows<T>>,
+    projected: Option<Projected<T>>,
     /// Binary64 products with A through a dense panel of its dense columns.
     a_panel: Option<DenseColumns<T>>,
     retained_indices: Vec<usize>,
@@ -653,7 +654,24 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     _ => None,
                 }),
             );
-        let pattern = if compact {
+        let mut projected = if T::IS_MPFR
+            && operator.is_none()
+            && crate::mpi::World::get().is_none()
+            && P.nnz() == 0
+            && nr == 0
+            && settings.direct_solve_method == "auto"
+            && (!settings.static_regularization_enable
+                || (settings.static_regularization_constant.is_zero()
+                    && settings.static_regularization_proportional.is_zero()))
+            && !settings.dynamic_regularization_enable
+        {
+            Projected::new(A, &blocks)
+        } else {
+            None
+        };
+        let pattern = if let Some(p) = &mut projected {
+            Some(p.pattern())
+        } else if compact {
             None
         } else {
             sparse_schur_pattern(P, &blocks, may_pack)
@@ -760,6 +778,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             },
             blocks,
             eliminated: None,
+            projected,
             a_panel: if operator.is_none() {
                 DenseColumns::new(A)
             } else {
@@ -1182,10 +1201,16 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::receipt::finish("assemble.publish", timer);
         let timer = crate::receipt::start();
         // Orthant and eliminated SOC rows form one Gram BᵀB.
-        let elim = self.eliminated.get_or_insert_with(|| {
-            EliminatedRows::new(&self.blocks, &self.A.nzval, position, pool.as_deref())
-        });
-        elim.accumulate(schur, &self.blocks, &self.A.nzval, pool.as_deref());
+        if let Some(p) = &mut self.projected {
+            if !p.accumulate(schur, &self.blocks, &self.A.nzval, pool.as_deref()) {
+                return false;
+            }
+        } else {
+            let elim = self.eliminated.get_or_insert_with(|| {
+                EliminatedRows::new(&self.blocks, &self.A.nzval, position, pool.as_deref())
+            });
+            elim.accumulate(schur, &self.blocks, &self.A.nzval, pool.as_deref());
+        }
         crate::receipt::finish("assemble.elim", timer);
         let timer = crate::receipt::start();
         for block in &mut self.blocks {
@@ -1449,6 +1474,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         for (v, &row) in self.retained_rhs.iter_mut().zip(&self.retained_rows) {
             *v = bz[row];
         }
+        if let Some(p) = &self.projected {
+            p.transform(&mut self.workx, true, self.pool.as_deref());
+        }
         crate::receipt::finish("prepare_rhs", phase_timer);
     }
 
@@ -1456,7 +1484,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     /// Local and rank-owned rows both include the RHS in the same dot.
     fn exact_forward(&self) -> bool {
         T::IS_MPFR
-            && self.eliminated.is_some()
+            && (self.projected.is_some() || self.eliminated.is_some())
             && self.sampled.is_none()
             && self.A.nnz() >= 4 * self.A.m
     }
@@ -1466,6 +1494,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let phase_timer = crate::receipt::start();
         let bz = &rhs[self.n..];
         let (x, z) = out.split_at_mut(self.n);
+        if let Some(p) = &self.projected {
+            p.transform(x, false, self.pool.as_deref());
+        }
         let fused = self.fused_sampled();
         if fused {
             // `L x - bz` feeds only blocks recovered from `workz`; sampled PSD,
@@ -1591,7 +1622,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // A correction or a Krylov trial always requests a fresh product.
         let reuse_forward = reuse_forward
             && !self.fused_sampled()
-            && (self.eliminated.is_none() || self.exact_forward());
+            && ((self.projected.is_none() && self.eliminated.is_none()) || self.exact_forward());
         // Aligned partitions: forward and scaling fill only this rank's rows
         // of ez, exchanged once at the end instead of twice.
         let aligned = self.align_sampled_parts();

@@ -1440,6 +1440,16 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
     }
 
     fn prefer_direct_factor(&self) -> bool {
+        // A local projection leaves just one dense factor and a set
+        // of independent diagonal entries. Keep the factor in MPFR.
+        if T::IS_MPFR
+            && self.trunk.is_empty()
+            && self.leaves.len() > 1
+            && self.leaves.len() * 2 >= self.n
+            && self.leaves.iter().filter(|l| l.ids.len() > 1).count() == 1
+        {
+            return true;
+        }
         // Independent pivots reduce directly to a dense weighted Gram.
         // A generic sparse factor would repeat the elimination serially.
         self.scalar_leaves()
