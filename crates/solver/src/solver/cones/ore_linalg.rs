@@ -1285,6 +1285,10 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
 ) -> (T, T) {
     let mut wz = vec![T::zero(); work.len()];
     let pool_ways = rayon::current_thread_index().map_or(1, |_| rayon::current_num_threads());
+    // A trial builds an oracle and may factor a dense Schur block.
+    // Probe a short prefix before committing the whole pool to a long
+    // backtrack. Several cones can already be searching concurrently.
+    let window = if T::IS_MPFR { 4 } else { pool_ways };
     let mut at = None;
     let αs = if αmax <= αmin {
         T::zero()
@@ -1296,12 +1300,14 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
         } else if pool_ways > 1 {
             let mut α = αmax * step;
             let mut found = T::zero();
+            let mut width = window.min(pool_ways);
             while α > αmin {
-                let mut batch = Vec::with_capacity(pool_ways);
-                while batch.len() < pool_ways && α > αmin {
+                let mut batch = Vec::with_capacity(width);
+                while batch.len() < width && α > αmin {
                     batch.push(α);
                     α *= step;
                 }
+                width = (2 * width).min(pool_ways);
                 let mut trials: Vec<Option<O>> = batch
                     .par_iter()
                     .map(|&a| {
@@ -1339,7 +1345,7 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
     // Exact pairs (`set_kkt`) start at αs so the certified pair can be taken as is.
     let mut α = if exact_pairs { αs } else { αmax };
     let mut αz = T::zero();
-    while α > αmin {
+    'search: while α > αmin {
         if α >= αs || ways == 1 {
             let _inner = (split && rayon::current_thread_index().is_some())
                 .then(sdpx_arithmetic::inner_parallel::Guard::enter);
@@ -1362,26 +1368,39 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
             α *= step;
         }
         let start = *cg;
-        let inner_trials = split && batch.len() < pool_ways;
-        let trials: Vec<(bool, u32)> = batch
-            .par_iter()
-            .map(|&a| {
-                let _inner = inner_trials.then(sdpx_arithmetic::inner_parallel::Guard::enter);
-                let mut p = vec![T::zero(); s.len()];
-                p.waxpby(T::one(), s, a, ds);
-                let mut q = vec![T::zero(); z.len()];
-                q.waxpby(T::one(), z, a, dz);
-                let mut local_cg = start;
-                let ok =
-                    make_oracle(&p).is_some_and(|mut o| dual_ok(&mut o, &p, &q, &mut local_cg));
-                (ok, local_cg)
-            })
-            .collect();
-        if let Some(i) = trials.iter().position(|t| t.0) {
-            (αz, *cg) = (batch[i], trials[i].1);
-            break;
+        // Every trial in the original batch must see the same CG hint.
+        // Propagate the first success, or the maximum only if all fail.
+        let mut remaining = &batch[..];
+        let mut width = window;
+        let mut failed = None;
+        while !remaining.is_empty() {
+            let (part, rest) = remaining.split_at(width.min(remaining.len()));
+            remaining = rest;
+            width *= 2;
+            let inner_trials = split && part.len() < pool_ways;
+            let trials: Vec<(bool, u32)> = part
+                .par_iter()
+                .map(|&a| {
+                    let _inner = inner_trials.then(sdpx_arithmetic::inner_parallel::Guard::enter);
+                    let mut p = vec![T::zero(); s.len()];
+                    p.waxpby(T::one(), s, a, ds);
+                    let mut q = vec![T::zero(); z.len()];
+                    q.waxpby(T::one(), z, a, dz);
+                    let mut local_cg = start;
+                    let ok =
+                        make_oracle(&p).is_some_and(|mut o| dual_ok(&mut o, &p, &q, &mut local_cg));
+                    (ok, local_cg)
+                })
+                .collect();
+            for (&a, (ok, hint)) in part.iter().zip(trials) {
+                if ok {
+                    (αz, *cg) = (a, hint);
+                    break 'search;
+                }
+                failed = failed.max(Some(hint));
+            }
         }
-        *cg = trials.iter().map(|t| t.1).max().unwrap_or(*cg);
+        *cg = failed.unwrap_or(start);
     }
     (αz, αs)
 }

@@ -624,3 +624,56 @@ fn dense_ore_retry_omits_only_the_third_order_term() {
     cone.combined_ds_shift(&mut shift, &mut dz, &mut ds, sigma * mu);
     assert_eq!(shift, corrected);
 }
+
+#[test]
+fn speculative_backtracking_keeps_batch_hint_and_first_success() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::{Bits256 as T, Scalar};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    let (one, zero) = (T::one(), T::zero());
+    let half = one / (one + one);
+    let run = |limit| {
+        let checks = AtomicUsize::new(0);
+        let mut hint = 3;
+        let (az, as_) = pool.install(|| {
+            ore_step_length(
+                1,
+                1,
+                false,
+                &[one],
+                &[zero],
+                &[zero],
+                &[one],
+                half,
+                half.powi(9),
+                one,
+                &mut [zero],
+                &mut hint,
+                &|_| Oracle::new(1, &[one; 3]),
+                &|_, _, z, cg| {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(*cg, 3);
+                    if z[0] == half {
+                        *cg = 97;
+                    }
+                    if z[0] <= limit {
+                        *cg = 12;
+                        return true;
+                    }
+                    false
+                },
+            )
+        });
+        assert_eq!(as_, one);
+        (az, hint, checks.into_inner())
+    };
+    // The initial cap is tested alone, then a prefix of four trials.
+    assert_eq!(run(half), (half, 12, 5));
+    assert_eq!(run(half.powi(5)), (half.powi(5), 12, 9));
+    assert_eq!(run(zero), (zero, 97, 9));
+}
