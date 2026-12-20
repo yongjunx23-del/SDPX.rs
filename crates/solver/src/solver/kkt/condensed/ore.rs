@@ -28,6 +28,61 @@ pub(super) fn ore_order<T: FloatT>(c: &SupportedCone<T>) -> Option<usize> {
     }
 }
 
+// A panel contains whole rows of Lᵀ, so each output is still a single
+// correctly rounded dot. The upper triangle of L can hold other data.
+// Pack only the lower triangle and skip the previous panels' zero columns.
+fn apply_lt_panels<T: FloatT>(
+    l: &[T],
+    n: usize,
+    buf: &mut [T],
+    ld: usize,
+    offset: usize,
+    pool: &rayon::ThreadPool,
+) {
+    const PANEL: usize = 512;
+    let cols = buf.len() / ld;
+    let mut a = Vec::new();
+    let mut product = Vec::new();
+    for start in (0..n).step_by(PANEL) {
+        let k = n - start;
+        let rows = PANEL.min(k);
+        a.resize(k * rows, T::zero());
+        product.resize(rows * cols, T::zero());
+        pool.install(|| {
+            a.par_chunks_mut(k).enumerate().for_each(|(j, v)| {
+                v[..j].fill(T::zero());
+                let col = start + j;
+                v[j..].copy_from_slice(&l[col * (n + 1)..(col + 1) * n]);
+            })
+        });
+        T::xgemm_pool(
+            b'T',
+            b'N',
+            rows as i32,
+            cols as i32,
+            k as i32,
+            T::one(),
+            &a,
+            k as i32,
+            &buf[offset + start..],
+            ld as i32,
+            T::zero(),
+            &mut product,
+            rows as i32,
+            pool,
+            16,
+        );
+        // Later rows read only the suffix below the current panel.
+        pool.install(|| {
+            buf.par_chunks_exact_mut(ld)
+                .zip(product.par_chunks_exact(rows))
+                .for_each(|(v, x)| {
+                    v[offset + start..offset + start + rows].copy_from_slice(x);
+                })
+        });
+    }
+}
+
 /// Apply `X[row_off..row_off+m2, :] = L₀ᵀ · X[row_off..row_off+m2, :]` in column chunks
 /// for `L₀` (`m2 × m2` lower triangular) and `X` (`ldx × ncols`).
 fn apply_lt<T: FloatT>(
@@ -40,6 +95,12 @@ fn apply_lt<T: FloatT>(
     pool: Option<&rayon::ThreadPool>,
 ) {
     if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        // At small orders exact dots cost less than packing a panel.
+        if let Some(pool) = pool.filter(|p| {
+            T::precision_bits() >= 512 && m2 >= 1024 && ncols >= 256 && p.current_num_threads() > 1
+        }) {
+            return apply_lt_panels(s0l, m2, &mut buf[..ldx * ncols], ldx, row_off, pool);
+        }
         // Ascending rows overwrite only entries that later dots never read.
         // Each dot rounds once, independently of the column partition.
         let column = |x: &mut [T]| {
@@ -379,4 +440,28 @@ impl<T: FloatT> OreElimBlock<T> {
             }
         }
     }
+}
+
+#[test]
+fn triangular_panels_preserve_exact_dots_and_padding() {
+    use num_traits::FromPrimitive;
+    use sdpx_arithmetic::Bits256 as F;
+    let (n, columns, off) = (553, 31, 3);
+    let ld = n + off + 4;
+    let sample = |i: usize| {
+        F::from_f64(((i * 37 % 103) as f64 - 51.0) / 17.0)
+            .unwrap()
+            .scale_pow2((i % 61) as i64 - 30)
+    };
+    // Neither the strict upper triangle of L nor the padding is zero.
+    let l: Vec<_> = (0..n * n).map(sample).collect();
+    let mut x: Vec<_> = (0..ld * columns).map(|i| sample(i * 11)).collect();
+    let mut expected = x.clone();
+    apply_lt(&l, n, &mut expected, ld, off, columns, None);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    apply_lt_panels(&l, n, &mut x, ld, off, &pool);
+    assert_eq!(x, expected);
 }
