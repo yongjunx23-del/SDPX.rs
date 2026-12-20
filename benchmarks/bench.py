@@ -264,13 +264,13 @@ def settings(a):
             # Stay in the homogeneous system on asymmetric cones. Near
             # a flat KMS face, a modest centering floor protects the
             # predictor from crossing it during the corrector solve.
-            # A factored entropy block benefits from the augmented arrow
-            # system. Matrix-free ORE always takes the condensed path.
+            # MPFR can eliminate both full and limit blocks from their
+            # existing factors. Price the two KKT forms on the actual model.
             opts.update(
                 max_step_fraction="0.95",
                 centering_floor="0.2",
                 fixed_tau_phase=False,
-                kkt_form="augmented",
+                kkt_form="auto" if bits > 53 else "augmented",
             )
         else:
             f = g = "1e-30"

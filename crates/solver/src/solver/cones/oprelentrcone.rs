@@ -181,7 +181,8 @@ fn first_kernels<T: FloatT>(lam: &[T], ln: &[T], g: &[T]) -> (Vec<T>, Vec<T>) {
 /// Keep the permutation with its factor, including for the CG preconditioner.
 #[derive(Clone, Default)]
 pub(crate) struct SchurFactor<T> {
-    pub(crate) lower: Vec<T>,
+    /// Immutable across the cone and the KKT snapshot of one scaling.
+    pub(crate) lower: std::sync::Arc<Vec<T>>,
     order: Vec<usize>,
 }
 
@@ -210,7 +211,7 @@ impl<T: FloatT> SchurFactor<T> {
     }
 
     fn inverse(self, d: usize) -> Option<Vec<T>> {
-        let mut inv = spd_inverse(d, self.lower)?;
+        let mut inv = spd_inverse(d, std::sync::Arc::unwrap_or_clone(self.lower))?;
         if !self.order.is_empty() {
             let mut tmp = vec![T::zero(); d];
             for col in inv.chunks_exact_mut(d) {
@@ -230,6 +231,46 @@ impl<T: FloatT> SchurFactor<T> {
         }
         Some(inv)
     }
+
+    /// In the eigenbasis the two ORE cones differ only in the size and
+    /// ordering of the trailing block. Apply μ diag(W ⊗_s W, S₀) directly.
+    pub(super) fn apply_scaling(&self, n: usize, lzi: &[T], mu: T, y: &mut [T]) {
+        let m = triangular_number(n);
+        let nn = n * n;
+        let ny = y.len() - m;
+        crate::algebra::scratch::with_scratch(
+            |(a, tmp, b, u): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
+                a.resize(nn, T::zero());
+                tmp.resize(nn, T::zero());
+                b.resize(nn, T::zero());
+                smat(n, &y[..m], &mut a[..nn]);
+                // W M W = L_Z⁻ᵀ (L_Z⁻¹ M L_Z⁻ᵀ) L_Z⁻¹
+                congruence(n, lzi, &a[..nn], false, &mut tmp[..nn], &mut b[..nn]);
+                congruence(n, lzi, &b[..nn], true, &mut tmp[..nn], &mut a[..nn]);
+                svec(n, &a[..nn], &mut y[..m]);
+                u.resize(ny, T::zero());
+                self.transform(&mut y[m..], &mut u[..ny], cholesky_apply);
+                y[m..].copy_from_slice(&u[..ny]);
+                for v in y {
+                    *v *= mu;
+                }
+            },
+        );
+    }
+}
+
+/// Transform a column of the T-block in eigen coordinates by `L_Z⁻¹ · smat(v) · L_Z⁻ᵀ`
+/// so `Fᵀ F = A_Tᵀ (W ⊗_s W) A_T`.
+pub(crate) fn ore_factor_t_column<T: FloatT>(n: usize, lzi: &[T], eigen_t: &[T], out: &mut [T]) {
+    let nn = n * n;
+    crate::algebra::scratch::with_scratch(|(a, tmp, b): &mut (Vec<T>, Vec<T>, Vec<T>)| {
+        a.resize(nn, T::zero());
+        tmp.resize(nn, T::zero());
+        b.resize(nn, T::zero());
+        smat(n, eigen_t, &mut a[..nn]);
+        congruence(n, lzi, &a[..nn], false, &mut tmp[..nn], &mut b[..nn]);
+        svec(n, &b[..nn], out);
+    });
 }
 
 /// Barrier oracle at an interior point, in the generalized eigenbasis.
@@ -952,7 +993,10 @@ impl<T: FloatT> Oracle<T> {
             spectral_cholesky(self.n, &mut lower)
         };
         crate::receipt::finish("ore.schur_cholesky", timer);
-        ok.then_some(SchurFactor { lower, order })
+        ok.then_some(SchurFactor {
+            lower: lower.into(),
+            order,
+        })
     }
 
     /// The limit cone embeds this submatrix in natural svec order.
@@ -1880,65 +1924,18 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         Oracle::new(self.n, &p).is_some_and(|mut o| self.dual_ok(&mut o, &p, &q, &mut cg))
     }
 
-    /// Factored inverse scaling `y = Hs⁻¹ x = N⁻ᵀ · μ diag(W ⊗_s W, S₀) · N⁻¹ x`,
-    /// applying `L_Z⁻¹` and `L₀` directly without squaring condition numbers.
+    /// Apply the factored inverse in the eigenbasis without forming S₀⁻¹.
     pub(crate) fn hs_inv_prod(&self, y: &mut [T], x: &[T]) {
-        let n = self.n;
-        let m = triangular_number(n);
-        let nn = n * n;
-        let m2 = 2 * m;
         let data = &self.data;
-        let rows = &data.rows;
-        y[..3 * m].copy_from_slice(&x[..3 * m]);
-        rows.to_eigen(&mut y[..3 * m]);
-        crate::algebra::scratch::with_scratch(
-            |(a, tmp, b, u): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
-                a.resize(nn, T::zero());
-                tmp.resize(nn, T::zero());
-                b.resize(nn, T::zero());
-                smat(n, &y[..m], &mut a[..nn]);
-                // W M W = L_Z⁻ᵀ (L_Z⁻¹ M L_Z⁻ᵀ) L_Z⁻¹
-                congruence(n, &data.lzi, &a[..nn], false, &mut tmp[..nn], &mut b[..nn]);
-                congruence(n, &data.lzi, &b[..nn], true, &mut tmp[..nn], &mut a[..nn]);
-                svec(n, &a[..nn], &mut y[..m]);
-                u.resize(m2, T::zero());
-                data.s0l
-                    .transform(&mut y[m..3 * m], &mut u[..m2], cholesky_apply);
-                y[m..3 * m].copy_from_slice(&u[..m2]);
-                let mu = data.μ;
-                for v in &mut y[..3 * m] {
-                    *v *= mu;
-                }
-            },
-        );
-        rows.from_eigen(&mut y[..3 * m]);
+        let y = &mut y[..self.dim()];
+        y.copy_from_slice(&x[..y.len()]);
+        data.rows.to_eigen(y);
+        data.s0l.apply_scaling(self.n, &data.lzi, data.μ, y);
+        data.rows.from_eigen(y);
     }
 
-    /// Scaling data for the condensed ORE Schur product.
-    pub(crate) fn condensed_factors(&self) -> (&OpRelEntropyRows<T>, &SchurFactor<T>, T) {
-        (&self.data.rows, &self.data.s0l, self.data.μ)
-    }
-
-    /// Transform a column of the T-block in eigen coordinates by `L_Z⁻¹ · smat(v) · L_Z⁻ᵀ`
-    /// so `Fᵀ F = A_Tᵀ (W ⊗_s W) A_T`.
-    pub(crate) fn factor_t_column(&self, eigen_t: &[T], out: &mut [T]) {
-        let n = self.n;
-        let nn = n * n;
-        crate::algebra::scratch::with_scratch(|(a, tmp, b): &mut (Vec<T>, Vec<T>, Vec<T>)| {
-            a.resize(nn, T::zero());
-            tmp.resize(nn, T::zero());
-            b.resize(nn, T::zero());
-            smat(n, eigen_t, &mut a[..nn]);
-            congruence(
-                n,
-                &self.data.lzi,
-                &a[..nn],
-                false,
-                &mut tmp[..nn],
-                &mut b[..nn],
-            );
-            svec(n, &b[..nn], out);
-        });
+    pub(crate) fn condensed_factors(&self) -> (&SchurFactor<T>, &[T], T) {
+        (&self.data.s0l, &self.data.lzi, self.data.μ)
     }
 
     fn dim(&self) -> usize {

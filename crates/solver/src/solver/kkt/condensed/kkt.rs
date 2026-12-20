@@ -988,9 +988,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     *eta = c.η;
                 }
                 (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.copy_scaling_from(c),
-                (Scaling::OreElim(b), SupportedCone::OpRelEntropyCone(c)) => {
-                    b.cone.copy_scaling_from(c)
-                }
+                (Scaling::OreElim(b), c) => b.cone.update(c),
                 (Scaling::OreLimit(o), SupportedCone::OpRelEntropyLimitCone(c)) => {
                     o.as_mut().clone_from(c)
                 }

@@ -956,13 +956,15 @@ fn condensed_ore_phase_coordinates_mpfr128() {
     ore_phase_coordinates::<Bits128>();
 }
 
-fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
+fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, rank: usize, sparse_schur: bool) {
     let m = triangular_number(n_mat);
-    let dim = 3 * m;
-    let kinds = [
-        SupportedConeT::OpRelEntropyConeT(n_mat),
-        SupportedConeT::NonnegativeConeT(2),
-    ];
+    let ore = if rank == 0 {
+        SupportedConeT::OpRelEntropyConeT(n_mat)
+    } else {
+        SupportedConeT::OpRelEntropyLimitConeT(n_mat, rank)
+    };
+    let dim = ore.nvars();
+    let kinds = [ore, SupportedConeT::NonnegativeConeT(2)];
     let mut cones = CompositeCone::<T>::new(&kinds);
     let (mut s, mut z) = (vec![T::zero(); dim + 2], vec![T::zero(); dim + 2]);
     cones.unit_initialization(&mut z, &mut s);
@@ -972,20 +974,37 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
             let k = j * (j + 1) / 2 + i;
             let eps = (0.03 * ((i + 2 * j + 1) as f64) / (n_mat as f64)).as_T();
             s[k] += eps;
-            s[m + k] += eps * (0.5).as_T();
-            s[2 * m + k] -= eps * (0.4).as_T();
+            let side = n_mat - rank;
+            if j < side {
+                let offset = m + rank * side + k;
+                s[offset] += eps * (0.5).as_T();
+                s[offset + triangular_number(side)] -= eps * (0.4).as_T();
+            }
         }
+    }
+    for i in 0..rank * (n_mat - rank) {
+        s[m + i] = (0.01 * ((i % 5) as f64 - 2.)).as_T();
     }
     let mu = (0.37).as_T();
     assert!(cones.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
     // Verify Hs * Hs⁻¹ = I on the ORE cone directly.
-    if let Some(SupportedCone::OpRelEntropyCone(c)) = cones.iter_mut().next() {
+    {
+        let mut probe_cone = cones.iter_mut();
+        let c = probe_cone.next().unwrap();
         let probe: Vec<T> = (0..dim)
             .map(|i| ((((i * 17 + 3) % 13) as f64 - 6.0) * 0.1).as_T())
             .collect();
         let mut inv = vec![T::zero(); dim];
         let mut back = vec![T::zero(); dim];
-        c.hs_inv_prod(&mut inv, &probe);
+        match &*c {
+            SupportedCone::OpRelEntropyCone(o) => o.hs_inv_prod(&mut inv, &probe),
+            SupportedCone::OpRelEntropyLimitCone(o) => {
+                let mut snapshot = OpRelEntropyLimitCone::new(n_mat, rank);
+                snapshot.copy_scaling_from(o);
+                snapshot.hs_inv_prod(&mut inv, &probe);
+            }
+            _ => unreachable!(),
+        }
         c.mul_Hs(&mut back, &inv, &mut []);
         let tol = T::epsilon() * (4096.).as_T();
         for (&got, &want) in back.iter().zip(&probe) {
@@ -999,7 +1018,8 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
     let mut nzval = Vec::new();
     for col in 0..n_vars {
         if col < ore_cols {
-            for r in (col..dim).step_by(3) {
+            let end = if rank > 0 && col == 0 { m } else { dim };
+            for r in (col..end).step_by(3) {
                 rowval.push(r);
                 let val = (((col * 7 + r * 5 + 1) % 11) as f64 - 5.0) * 0.25;
                 nzval.push(val.as_T());
@@ -1044,16 +1064,23 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, sparse_schur: bool) {
 
 #[test]
 fn condensed_ore_elim_matches_exact_kkt_f64() {
-    ore_elim_matches_exact_kkt::<f64>(4, false);
-    ore_elim_matches_exact_kkt::<f64>(6, true);
+    ore_elim_matches_exact_kkt::<f64>(4, 0, false);
+    ore_elim_matches_exact_kkt::<f64>(6, 0, true);
     // 3m > 64, so the original BLAS path is exercised as well.
-    ore_elim_matches_exact_kkt::<f64>(7, true);
+    ore_elim_matches_exact_kkt::<f64>(7, 0, true);
 }
 
 #[test]
 fn condensed_ore_elim_matches_exact_kkt_mpfr128() {
-    ore_elim_matches_exact_kkt::<Bits128>(4, false);
-    ore_elim_matches_exact_kkt::<Bits128>(6, true);
+    ore_elim_matches_exact_kkt::<Bits128>(4, 0, false);
+    ore_elim_matches_exact_kkt::<Bits128>(6, 0, true);
+}
+
+#[test]
+fn condensed_limit_elimination_matches_exact_kkt() {
+    ore_elim_matches_exact_kkt::<Bits128>(5, 2, false);
+    ore_elim_matches_exact_kkt::<Bits128>(8, 2, true);
+    ore_elim_matches_exact_kkt::<Bits128>(6, 5, true);
 }
 
 #[test]

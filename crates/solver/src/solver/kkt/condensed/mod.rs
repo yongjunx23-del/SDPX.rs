@@ -443,7 +443,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     soc_starts.push(rows.start);
                     soc_entries.push(vec![Vec::new(); rows.len()]);
                 }
-                SupportedCone::OpRelEntropyCone(c) if keep_values && eliminated_ore::<T>(c.n) => {
+                c if keep_values && ore_order(c).is_some() => {
                     let ore = ore_starts.len();
                     row_ore[rows.clone()].fill(ore as u32);
                     ore_starts.push(rows.start);
@@ -593,16 +593,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     w: c.w.clone(),
                     eta: c.η,
                 },
-                SupportedCone::OpRelEntropyCone(c) if keep_values && eliminated_ore::<T>(c.n) => {
+                c if keep_values && ore_order(c).is_some() => {
                     let (((columns, ptr), nz), a_pos) =
                         ore_taken.next().expect("one column set per eliminated ORE");
-                    Scaling::OreElim(Box::new(OreElimBlock::new(
-                        c.clone(),
-                        columns,
-                        ptr,
-                        nz,
-                        a_pos,
-                    )))
+                    Scaling::OreElim(Box::new(OreElimBlock::new(c, columns, ptr, nz, a_pos)))
                 }
                 SupportedCone::OpRelEntropyCone(c) => Scaling::Ore(Box::new(c.clone())),
                 SupportedCone::OpRelEntropyLimitCone(c) => Scaling::OreLimit(Box::new(c.clone())),
@@ -1922,7 +1916,7 @@ mod elim;
 use elim::*;
 
 mod ore;
-use ore::{eliminated_ore, OreElimBlock};
+use ore::{ore_order, OreElimBlock};
 
 mod selector;
 pub(super) use selector::effective_memory_bytes;

@@ -277,9 +277,7 @@ pub(super) fn schur_degrees<T: FloatT>(
             SupportedCone::SecondOrderCone(c) if eliminated_soc(c.dim) => {
                 row_owner[rows.clone()].fill(ci)
             }
-            SupportedCone::OpRelEntropyCone(c) if eliminated_ore::<T>(c.n) => {
-                row_owner[rows.clone()].fill(ci)
-            }
+            c if ore_order(c).is_some() => row_owner[rows.clone()].fill(ci),
             SupportedCone::NonnegativeCone(_) => {
                 let start = orthant_degrees.len();
                 orthant_degrees.resize(start + rows.len(), 0usize);
@@ -401,6 +399,15 @@ pub(super) fn auto_plan<T: FloatT>(
     let mut factor_cells = 0u128;
     let mut only_psd = true;
     for cone in cones.iter() {
+        if let Some(n) = ore_order(cone) {
+            only_psd = false;
+            ore_elim = ore_elim.saturating_add(cone.numel());
+            let m = triangular_number(n) as u128;
+            let h = cone.numel() as u128 - m;
+            // Two packed blocks of order m and h plus S₀⁻¹.
+            augmented_cells += m * (m + 1) / 2 + h * (h + 1) / 2 + h * h;
+            continue;
+        }
         match cone {
             SupportedCone::PSDTriangleCone(c) => {
                 psd = psd.saturating_add(c.numel());
@@ -412,13 +419,6 @@ pub(super) fn auto_plan<T: FloatT>(
             SupportedCone::SecondOrderCone(c) if eliminated_soc(c.dim) => {
                 only_psd = false;
                 elim_soc = elim_soc.saturating_add(c.numel());
-            }
-            SupportedCone::OpRelEntropyCone(c) if eliminated_ore::<T>(c.n) => {
-                only_psd = false;
-                ore_elim = ore_elim.saturating_add(c.numel());
-                let m = triangular_number(c.n) as u128;
-                // Augmented KKT stores block-diagonal [m, 2m] D plus S₀⁻¹ (4m²).
-                augmented_cells += m * (m + 1) / 2 + (2 * m) * (2 * m + 1) / 2 + 4 * m * m;
             }
             // Retained ORE / ORE-limit cones sit alike in both forms (−D and N⁻¹A).
             SupportedCone::OpRelEntropyCone(_) | SupportedCone::OpRelEntropyLimitCone(_) => {
@@ -496,16 +496,14 @@ pub(super) fn auto_plan<T: FloatT>(
         }
     }
     for (ci, cone) in cones.iter().enumerate() {
-        if let SupportedCone::OpRelEntropyCone(c) = cone {
-            if eliminated_ore::<T>(c.n) {
-                let d = degrees[ci] as u128;
-                let m = triangular_number(c.n) as u128;
-                // Augmented `ore_pattern` densifies N⁻¹A (3m·d) and its leaf
-                // elimination fills the touching d×d clique in L. The factored
-                // condensed path holds Z, an active XY panel and its Gram.
-                augmented_cells += 6 * m * d + d * (d + 1) / 2;
-                factor_cells += 5 * m * d + d * d;
-            }
+        if let Some(n) = ore_order(cone) {
+            let d = degrees[ci] as u128;
+            let m = triangular_number(n) as u128;
+            let h = cone.numel() as u128 - m;
+            // Dense transformed columns and the leaf clique versus Z,
+            // a packed active panel and its Gram.
+            augmented_cells += 2 * (m + h) * d + d * (d + 1) / 2;
+            factor_cells += (m + 2 * h) * d + d * d;
         }
     }
     for degree in degrees.iter().copied().chain(orthant_degrees) {
@@ -560,16 +558,15 @@ pub(super) fn auto_plan<T: FloatT>(
     let fill = schur_upper as f64 / dense_upper.max(1) as f64;
     let (mut condensed, mut augmented, _) = psd_form_costs(&blocks, A.n, reduced - A.n, fill);
     for (ci, cone) in cones.iter().enumerate() {
-        if let SupportedCone::OpRelEntropyCone(c) = cone {
-            if eliminated_ore::<T>(c.n) {
-                let d = degrees[ci] as f64;
-                let m = triangular_number(c.n) as f64;
-                let side = c.n as f64;
-                // Condensed: T-block congruence (2 d n³) + U = L₀ᵀ B (2 m² d) + μ Zᵀ Z (1.5 m d²).
-                // Augmented: S₀⁻¹ (8/3 m³) + [m, 2m] leaves (3 m³) + border solves/update (5 m² d + 3 m d²).
-                condensed += 2.0 * d * side * side * side + 2.0 * m * m * d + 1.5 * m * d * d;
-                augmented += (17.0 / 3.0) * m * m * m + 5.0 * m * m * d + 3.0 * m * d * d;
-            }
+        if let Some(n) = ore_order(cone) {
+            let d = degrees[ci] as f64;
+            let m = triangular_number(n) as f64;
+            let h = cone.numel() as f64 - m;
+            // T congruences, L₀ᵀ B and the Gram versus S₀⁻¹, two leaf
+            // factorizations and the border solves and update.
+            condensed += 2.0 * d * (n as f64).powi(3) + 0.5 * h * h * d + 0.5 * (m + h) * d * d;
+            augmented +=
+                (m * m * m + 2.0 * h * h * h) / 3.0 + (m * m + h * h) * d + (m + h) * d * d;
         }
     }
     if crate::receipt::profile_requested() {

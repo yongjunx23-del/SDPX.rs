@@ -4,17 +4,28 @@
 //! and `S₀ = L₀ L₀ᵀ`, the inverse Hessian factors as
 //! `Hs⁻¹ = N⁻ᵀ · μ diag(W ⊗_s W, S₀) · N⁻¹` (`W = L_Z⁻ᵀ L_Z⁻¹`).
 //! Letting `Ã = N⁻¹ A`, `F_c = svec(L_Z⁻¹ smat(Ã_{T,c}) L_Z⁻ᵀ)`, and
-//! `U = L₀ᵀ Ã_{XY}`, stacking `Z = [F; U]` (`3m × d`) yields
+//! `U = L₀ᵀ Ã_{XY}`, stacking `Z = [F; U]` (`dim × d`) yields
 //! `Aᵀ Hs⁻¹ A = μ Zᵀ Z` in BLAS-3 SYRK without forming `S₀⁻¹` or factoring the
-//! `m`/`2m` KKT leaves.
+//! two KKT leaves.
 
 use super::*;
 
-/// Eliminate matrix-free ORE cones (`matrix_free`: binary64 `n >= 64` or
-/// wide-precision `S₀ > 1 GiB`, any rank configuration) and single-process
-/// factored ORE cones (`n >= 4`, via `L₀ᵀ` + SYRK at the working precision).
-pub(super) fn eliminated_ore<T: FloatT>(n: usize) -> bool {
-    crate::solver::cones::matrix_free::<T>(n) || (n >= 4 && crate::mpi::World::get().is_none())
+/// Eliminate matrix-free ORE on any rank layout. With a single process,
+/// use the existing factor for full cones and for nontrivial MPFR limit
+/// faces. The trailing order is n(n+1) or (n−m)(n+1), respectively.
+pub(super) fn ore_order<T: FloatT>(c: &SupportedCone<T>) -> Option<usize> {
+    let factored = |n| n >= 4 && crate::mpi::World::get().is_none();
+    match c {
+        SupportedCone::OpRelEntropyCone(c)
+            if crate::solver::cones::matrix_free::<T>(c.n) || factored(c.n) =>
+        {
+            Some(c.n)
+        }
+        SupportedCone::OpRelEntropyLimitCone(c) if T::IS_MPFR && c.m < c.n && factored(c.n) => {
+            Some(c.n)
+        }
+        _ => None,
+    }
 }
 
 /// Apply `X[row_off..row_off+m2, :] = L₀ᵀ · X[row_off..row_off+m2, :]` in column chunks
@@ -77,22 +88,58 @@ fn apply_lt<T: FloatT>(
     }
 }
 
+pub(super) enum OreScaling<T> {
+    Full(OpRelEntropyCone<T>),
+    Limit(OpRelEntropyLimitCone<T>),
+}
+
+impl<T: FloatT> OreScaling<T> {
+    pub(super) fn update(&mut self, src: &SupportedCone<T>) {
+        match (self, src) {
+            (Self::Full(c), SupportedCone::OpRelEntropyCone(s)) => c.copy_scaling_from(s),
+            (Self::Limit(c), SupportedCone::OpRelEntropyLimitCone(s)) => c.copy_scaling_from(s),
+            _ => unreachable!(),
+        }
+    }
+    pub(super) fn matrix_free(&self) -> bool {
+        matches!(self, Self::Full(c) if c.matrix_free())
+    }
+    pub(super) fn hess_mul(&self, y: &mut [T], x: &[T]) {
+        let Self::Full(c) = self else { unreachable!() };
+        c.hess_mul(y, x)
+    }
+    pub(super) fn hs_prod(&self, y: &mut [T], x: &[T]) {
+        match self {
+            Self::Full(c) => c.hs_prod(y, x),
+            Self::Limit(c) => c.hs_prod(y, x),
+        }
+    }
+    pub(super) fn hs_inv_prod(&self, y: &mut [T], x: &[T]) {
+        match self {
+            Self::Full(c) => c.hs_inv_prod(y, x),
+            Self::Limit(c) => c.hs_inv_prod(y, x),
+        }
+    }
+}
+
 pub(super) struct OreElimBlock<T> {
-    pub(super) cone: OpRelEntropyCone<T>,
+    pub(super) cone: OreScaling<T>,
+    n: usize,
+    dim: usize,
     /// Sorted global primal columns touching this ORE cone's rows.
     pub(super) columns: Vec<usize>,
-    /// Indices into `columns` whose `A` entries touch rows `m..3m` (`X` or `Y`).
+    /// Indices into `columns` whose `A` entries touch rows `m..dim` (the non-T coordinates).
     xy_cols: Vec<usize>,
     /// Per-column spans into `nz` and `a_pos` (`ptr.len() == columns.len() + 1`).
     ptr: Vec<usize>,
-    /// Cone-local row indices (`0..3m`), strictly ascending within each column.
+    /// Cone-local row indices (`0..dim`), strictly ascending within each column.
     nz: Vec<usize>,
     /// Positions into `A.nzval` corresponding to `nz`.
     a_pos: Vec<usize>,
     /// Sparse Schur mapping (empty when the Schur matrix is dense).
     pub(super) schur_start: Vec<usize>,
     pub(super) schur_positions: Vec<Vec<u32>>,
-    /// Reusable workspaces (`Z = [F; U]` `3m × d`, packed active `B_xy` `2m × d_xy`, `gram`).
+    /// Reusable workspaces (`Z = [F; U]` `dim × d`, packed active `B_xy` `ny × d_xy`, `gram`).
     z_mat: Vec<T>,
     b_xy: Vec<T>,
     gram: Vec<T>,
@@ -100,19 +147,29 @@ pub(super) struct OreElimBlock<T> {
 
 impl<T: FloatT> OreElimBlock<T> {
     pub(super) fn new(
-        cone: OpRelEntropyCone<T>,
+        source: &SupportedCone<T>,
         columns: Vec<usize>,
         ptr: Vec<usize>,
         nz: Vec<usize>,
         a_pos: Vec<usize>,
     ) -> Self {
         debug_assert_eq!(ptr.len(), columns.len() + 1);
-        let m = triangular_number(cone.n);
+        let n = ore_order(source).unwrap();
+        let m = triangular_number(n);
+        let cone = match source {
+            SupportedCone::OpRelEntropyCone(_) => OreScaling::Full(OpRelEntropyCone::new(n)),
+            SupportedCone::OpRelEntropyLimitCone(c) => {
+                OreScaling::Limit(OpRelEntropyLimitCone::new(n, c.m))
+            }
+            _ => unreachable!(),
+        };
         let xy_cols: Vec<usize> = (0..columns.len())
             .filter(|&c| nz[ptr[c]..ptr[c + 1]].last().is_some_and(|&r| r >= m))
             .collect();
         Self {
             cone,
+            n,
+            dim: source.numel(),
             columns,
             xy_cols,
             ptr,
@@ -140,7 +197,7 @@ impl<T: FloatT> OreElimBlock<T> {
     /// `G = Vᵀ U` symmetrized by averaging both halves.
     fn add_schur_free(&mut self, values: &[T], schur: &mut [T], pool: Option<&rayon::ThreadPool>) {
         let d = self.columns.len();
-        let dim = 3 * triangular_number(self.cone.n);
+        let dim = self.dim;
         if d == 0 || dim == 0 {
             return;
         }
@@ -198,47 +255,53 @@ impl<T: FloatT> OreElimBlock<T> {
             return self.add_schur_free(values, schur, pool);
         }
         let d = self.columns.len();
-        let n = self.cone.n;
+        let n = self.n;
         let m = triangular_number(n);
         if d == 0 || m == 0 {
             return;
         }
-        let m2 = 2 * m;
-        let m3 = 3 * m;
-        self.z_mat.resize(m3 * d, T::zero());
+        let dim = self.dim;
+        let ny = dim - m;
+        self.z_mat.resize(dim * d, T::zero());
 
         let cone = &self.cone;
-        let (rows, factor, mu) = cone.condensed_factors();
+        let (factor, lzi, mu) = match cone {
+            OreScaling::Full(c) => c.condensed_factors(),
+            OreScaling::Limit(c) => c.condensed_factors(),
+        };
         let s0l = &factor.lower;
         let ptr = &self.ptr;
         let nz = &self.nz;
         let a_pos = &self.a_pos;
 
-        // Stage 1: per-column eigen transform + T-block factor; store B_xy in-place in z_mat[m..m3].
+        // Stage 1: per-column eigen transform + T-block factor; store the trailing block in z_mat[m..dim].
         let transform_col = |(c, z_col): (usize, &mut [T])| {
             let span = ptr[c]..ptr[c + 1];
             crate::algebra::scratch::with_scratch(|v: &mut Vec<T>| {
-                v.resize(m3, T::zero());
-                v[..m3].fill(T::zero());
+                v.resize(dim, T::zero());
+                v[..dim].fill(T::zero());
                 for (&loc, &ap) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
                     v[loc] = values[ap];
                 }
-                rows.to_eigen_sparse(&mut v[..m3], &nz[span]);
-                cone.factor_t_column(&v[..m], &mut z_col[..m]);
-                factor.gather(&v[m..m3], &mut z_col[m..m3]);
+                match cone {
+                    OreScaling::Full(c) => c.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
+                    OreScaling::Limit(c) => c.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
+                }
+                ore_factor_t_column(n, lzi, &v[..m], &mut z_col[..m]);
+                factor.gather(&v[m..dim], &mut z_col[m..dim]);
             });
         };
-        let small = d <= 16 && m3 <= 64;
+        let small = d <= 16 && dim <= 64;
         match pool.filter(|p| !small && p.current_num_threads() > 1 && d >= 4) {
             Some(pool) => pool.install(|| {
                 self.z_mat
-                    .par_chunks_exact_mut(m3)
+                    .par_chunks_exact_mut(dim)
                     .enumerate()
                     .for_each(transform_col)
             }),
             None => self
                 .z_mat
-                .chunks_exact_mut(m3)
+                .chunks_exact_mut(dim)
                 .enumerate()
                 .for_each(transform_col),
         }
@@ -248,12 +311,12 @@ impl<T: FloatT> OreElimBlock<T> {
         // i leaves every unread tail of the in-place L^T product intact.
         if small {
             for &c in &self.xy_cols {
-                let v = &mut self.z_mat[c * m3 + m..(c + 1) * m3];
-                for i in 0..m2 {
-                    v[i] = T::dot_slices(&s0l[i * m2 + i..(i + 1) * m2], &v[i..]);
+                let v = &mut self.z_mat[c * dim + m..(c + 1) * dim];
+                for i in 0..ny {
+                    v[i] = T::dot_slices(&s0l[i * ny + i..(i + 1) * ny], &v[i..]);
                 }
             }
-            let col = |j: usize| &self.z_mat[j * m3..(j + 1) * m3];
+            let col = |j: usize| &self.z_mat[j * dim..(j + 1) * dim];
             for b in 0..d {
                 for a in 0..=b {
                     schur[self.schur_pos(b, a)] += mu * T::dot_slices(col(a), col(b));
@@ -262,29 +325,29 @@ impl<T: FloatT> OreElimBlock<T> {
             return;
         }
 
-        // Stage 2: U = L₀ᵀ · B_xy on columns touching (X, Y) only.
+        // Stage 2: U = L₀ᵀ · B_xy on columns touching the trailing block.
         let d_xy = self.xy_cols.len();
         if d_xy == d {
-            apply_lt(s0l, m2, &mut self.z_mat, m3, m, d, pool);
+            apply_lt(s0l, ny, &mut self.z_mat, dim, m, d, pool);
         } else if d_xy > 0 {
-            self.b_xy.resize(m2 * d_xy, T::zero());
+            self.b_xy.resize(ny * d_xy, T::zero());
             for (k, &c) in self.xy_cols.iter().enumerate() {
-                self.b_xy[k * m2..(k + 1) * m2]
-                    .copy_from_slice(&self.z_mat[c * m3 + m..(c + 1) * m3]);
+                self.b_xy[k * ny..(k + 1) * ny]
+                    .copy_from_slice(&self.z_mat[c * dim + m..(c + 1) * dim]);
             }
-            apply_lt(s0l, m2, &mut self.b_xy[..m2 * d_xy], m2, 0, d_xy, pool);
+            apply_lt(s0l, ny, &mut self.b_xy[..ny * d_xy], ny, 0, d_xy, pool);
         }
 
         // Stage 3: G = μ · Zᵀ Z (upper triangle) and scatter.
         self.gram.resize(d * d, T::zero());
-        let k_main = if d_xy == d { m3 } else { m };
+        let k_main = if d_xy == d { dim } else { m };
         crate::algebra::syrk_upper_dispatch(
             b'T',
             d,
             k_main,
             mu,
             &self.z_mat,
-            m3,
+            dim,
             &mut self.gram,
             pool,
             32,
@@ -299,10 +362,10 @@ impl<T: FloatT> OreElimBlock<T> {
             crate::algebra::syrk_upper_dispatch(
                 b'T',
                 d_xy,
-                m2,
+                ny,
                 mu,
-                &self.b_xy[..m2 * d_xy],
-                m2,
+                &self.b_xy[..ny * d_xy],
+                ny,
                 &mut self.gram[..d_xy * d_xy],
                 pool,
                 32,

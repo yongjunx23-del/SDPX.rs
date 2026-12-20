@@ -265,7 +265,7 @@ pub(super) fn apply_block<T: FloatT>(
                         if inverse {
                             b.cone.hs_inv_prod(y, x);
                         } else {
-                            b.cone.mul_Hs(y, x, &mut []);
+                            b.cone.hs_prod(y, x);
                         }
                     });
                     block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;

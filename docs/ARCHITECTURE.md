@@ -155,8 +155,12 @@ cone plus a rank-m recession ray (0, W, W), in reduced coordinates
 (T, B, A, C), k = n − m: `T ⪰ [0 B; Bᵀ A−C] + E·N(A,C)·Eᵀ`, E = [B; A − C].
 It shares the ORE eigenbasis of (A, C), the barrier form (ν = n + 2k), the
 `N D Nᵀ` rows and every ORE-only KKT and step rule (`SupportedCone::is_ore`).
-Its Schur block S₀ has order mk + k(k+1). There is no cheap dual bound, so a
-trial that the T part does not reject factors S₀. m = 0 is the ORE cone.
+Its Schur block S₀ has order mk + k(k+1). In a single-process MPFR
+condensed solve, nontrivial limit blocks of order n ≥ 4 share the current
+Cholesky factor with the KKT system. The same Gram construction as for
+full ORE applies to the smaller trailing block, without forming S₀⁻¹.
+The dual test can use the rectangular block and the logdet metric to
+avoid a full factorization. The m = 0 case is ordinary ORE.
 
 ## KKT formulation and backends
 

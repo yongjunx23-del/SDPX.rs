@@ -1575,7 +1575,9 @@ pub struct OpRelEntropyLimitConeData<T> {
     rows: OpRelEntropyLimitRows<T>,
     p: Vec<T>,
     sh: Vec<T>,
-    s0l: Vec<T>,
+    s0l: SchurFactor<T>,
+    /// Inverse triangular factor of Ŝ for the condensed Gram product.
+    lzi: Vec<T>,
     s0i: LazyInverse<T>,
     work: Vec<T>,
     /// The scaling's oracle at s (kernels built), for the corrector's ∇²F(s).
@@ -1602,7 +1604,8 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
                 rows: OpRelEntropyLimitRows::default(),
                 p: Vec::new(),
                 sh: Vec::new(),
-                s0l: Vec::new(),
+                s0l: SchurFactor::default(),
+                lzi: Vec::new(),
                 s0i: LazyInverse::default(),
                 work: vec![T::zero(); d],
                 at_s: None,
@@ -1614,6 +1617,34 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
     pub(crate) fn size(n: usize, m: usize) -> usize {
         let k = n - m;
         triangular_number(n) + m * k + 2 * triangular_number(k)
+    }
+
+    /// The condensed block needs the scaling, not the higher derivatives
+    /// kept by the current-point oracle for the corrector.
+    pub(crate) fn copy_scaling_from(&mut self, other: &Self) {
+        let (src, dst) = (&other.data, &mut self.data);
+        dst.μ = src.μ;
+        dst.rows.clone_from(&src.rows);
+        dst.p.clone_from(&src.p);
+        dst.sh.clone_from(&src.sh);
+        dst.s0l.clone_from(&src.s0l);
+        // Only condensed snapshots need the inverse triangular factor.
+        dst.lzi.resize(self.n * self.n, T::zero());
+        let oracle = src.at_s.as_ref().expect("current limit-cone scaling");
+        lower_inverse(self.n, &oracle.ls, &mut dst.lzi);
+    }
+
+    pub(crate) fn condensed_factors(&self) -> (&SchurFactor<T>, &[T], T) {
+        (&self.data.s0l, &self.data.lzi, self.data.μ)
+    }
+
+    pub(crate) fn hs_inv_prod(&self, y: &mut [T], x: &[T]) {
+        let data = &self.data;
+        let y = &mut y[..Self::size(self.n, self.m)];
+        y.copy_from_slice(&x[..y.len()]);
+        data.rows.to_eigen(y);
+        data.s0l.apply_scaling(self.n, &data.lzi, data.μ, y);
+        data.rows.from_eigen(y);
     }
 
     fn nu(&self) -> T {
@@ -1686,7 +1717,7 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
             svec(k, &c, &mut sc.v[mk + tk..ny]);
             let inv = data.μ.recip();
             sc.u.resize(ny, T::zero());
-            cholesky_solve(ny, &data.s0l, &sc.v[..ny], &mut sc.u[..ny]);
+            cholesky_solve(ny, &data.s0l.lower, &sc.v[..ny], &mut sc.u[..ny]);
             sc.u[..ny].iter_mut().for_each(|u| *u *= inv);
             sc.tmp.resize(nn, T::zero());
             sc.b.resize(nn, T::zero());
@@ -1795,7 +1826,7 @@ where
         _scaling_strategy: ScalingStrategy,
     ) -> bool {
         // As for the ORE cone: the previous factor, inverse, and oracle are dead here.
-        self.data.s0l = Vec::new();
+        self.data.s0l = SchurFactor::default();
         self.data.s0i = LazyInverse::default();
         self.data.at_s = None;
         let Some(mut oracle) = Oracle::new(self.n, self.m, s) else {
@@ -1809,7 +1840,7 @@ where
         data.p.clone_from(&oracle.p);
         data.sh.clone_from(&oracle.sh);
         data.at_s = Some(oracle);
-        data.s0l = s0l;
+        data.s0l.lower = s0l.into();
         data.μ = μ;
         data.s.copy_from(s);
         data.z.copy_from(z);
@@ -1824,7 +1855,7 @@ where
         let ny = self.numel() - triangular_number(self.n);
         let s0i = self.data.s0i.0.get_or_init(|| {
             let timer = crate::receipt::start();
-            let inv = spd_inverse(ny, self.data.s0l.clone()).unwrap_or_default();
+            let inv = spd_inverse(ny, self.data.s0l.lower.to_vec()).unwrap_or_default();
             crate::receipt::finish("ore.schur_inverse", timer);
             inv
         });
