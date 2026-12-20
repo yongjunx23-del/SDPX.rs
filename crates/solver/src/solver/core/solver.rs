@@ -137,6 +137,9 @@ pub struct Solver<T: FloatT> {
     pub info: DefaultInfo<T>,
     pub solution: DefaultSolution<T>,
     pub(crate) settings: DefaultSettings<T>, // not public to avoid unchecked modifications
+    /// Original sampled complementarity limits when the caller applies a
+    /// tighter guard to the objective gap. Cleared on a settings update.
+    pub(crate) sampled_gap_limits: Option<(T, T)>,
     pub timers: Option<Timers>,
     pub(crate) callbacks: SolverCallbacks<DefaultInfo<T>>,
     /// Starting τ of the current attempt (`initial_tau` until a restart).
@@ -356,6 +359,26 @@ impl<T: FloatT> Solver<T> {
     pub fn update_settings(&mut self, settings: DefaultSettings<T>) -> Result<(), SettingsError> {
         settings.validate_as_update(&self.settings)?;
         self.settings = settings;
+        self.sampled_gap_limits = None;
+        Ok(())
+    }
+
+    /// Require a smaller objective gap while keeping the sampled PSD
+    /// complementarity check at the requested tolerances. A central iterate
+    /// can have s'z much larger than the difference of objective values.
+    /// The guard lasts until the next `update_settings` call.
+    pub fn tighten_objective_gap(&mut self, factor: usize) -> Result<(), SettingsError> {
+        if factor == 0 {
+            return Err(SettingsError::BadFieldValue("gap guard"));
+        }
+        let factor = T::from_usize(factor).unwrap();
+        let s = &mut self.settings;
+        if self.data.sampled.is_some() && self.data.audit_input().is_none() {
+            self.sampled_gap_limits
+                .get_or_insert((s.tol_gap_abs, s.tol_gap_rel));
+        }
+        s.tol_gap_abs /= factor;
+        s.tol_gap_rel /= factor;
         Ok(())
     }
 
@@ -1378,11 +1401,12 @@ impl<T: FloatT> Solver<T> {
     }
 
     fn complementarity_ok(&self, sz: T) -> bool {
-        let scale = T::max(
-            T::one(),
-            T::min(self.info.cost_primal.abs(), self.info.cost_dual.abs()),
-        );
-        sz.abs() < self.settings.tol_gap_abs || sz.abs() / scale < self.settings.tol_gap_rel
+        let mag = T::min(self.info.cost_primal.abs(), self.info.cost_dual.abs());
+        if let Some((abs, rel)) = self.sampled_gap_limits {
+            return sz.abs() < T::max(abs, mag * rel);
+        }
+        sz.abs() < self.settings.tol_gap_abs
+            || sz.abs() / T::max(T::one(), mag) < self.settings.tol_gap_rel
     }
 
     /// Two opposite leading entries can round to equality while a
@@ -1800,6 +1824,49 @@ fn sampled_stop_checks_the_dehomogenized_complementarity() {
     solver.residuals.products.sz = o.scale_pow2(-54);
     assert!(solver.terminate(&mut state, &affinity, false).stop());
     assert_eq!(solver.info.status, SolverStatus::Solved);
+}
+
+#[test]
+fn sampled_gap_guard_does_not_tighten_complementarity_twice() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (z, o) = (F::zero(), F::one());
+    let mut solver = sampled_test_problem(o);
+    let mut settings = solver.settings().clone();
+    settings.tol_gap_abs = o.scale_pow2(-40);
+    settings.tol_gap_rel = o.scale_pow2(-38);
+    solver.update_settings(settings.clone()).unwrap();
+    assert!(solver.tighten_objective_gap(0).is_err());
+    solver.tighten_objective_gap(1024).unwrap();
+    assert_eq!(solver.settings().tol_gap_abs, o.scale_pow2(-50));
+    assert_eq!(solver.settings().tol_gap_rel, o.scale_pow2(-48));
+    let mut state = IterationState::new(true);
+    let affinity = crate::solver::cones::SolveAffinityGuard::enter(1);
+    solver.variables.τ = o;
+    solver.data.equilibration.c = o;
+    let info = &mut solver.info;
+    info.res_primal = z;
+    info.res_dual = z;
+    info.ktratio = z;
+    info.cost_primal = o.scale_pow2(-5);
+    info.cost_dual = o.scale_pow2(-5);
+    info.gap_abs = o.scale_pow2(-45);
+    info.gap_rel = o.scale_pow2(-40);
+    // A passing outer product cannot override the tighter objective test.
+    solver.residuals.products.sz = o.scale_pow2(-43);
+    assert!(!solver.terminate(&mut state, &affinity, false).stop());
+    solver.info.gap_abs = o.scale_pow2(-51);
+    solver.info.gap_rel = o.scale_pow2(-46);
+    solver.residuals.products.sz = o.scale_pow2(-39);
+    assert!(!solver.terminate(&mut state, &affinity, false).stop());
+    solver.residuals.products.sz = o.scale_pow2(-43);
+    assert!(solver.terminate(&mut state, &affinity, false).stop());
+    assert_eq!(solver.info.status, SolverStatus::Solved);
+    // A new, stricter solve must not inherit the old audit limits.
+    settings.tol_gap_abs = o.scale_pow2(-50);
+    settings.tol_gap_rel = o.scale_pow2(-48);
+    solver.update_settings(settings).unwrap();
+    assert!(!solver.complementarity_ok(o.scale_pow2(-43)));
 }
 
 #[test]

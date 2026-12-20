@@ -314,6 +314,7 @@ impl<T: FloatT> DefaultSolver<T> {
             last_iterate_meta: None,
             centered_warm_snapshot: None,
             last_checkpoint_iter: None,
+            sampled_gap_limits: None,
         };
         timers.stop_setup();
         output.timers.replace(timers);

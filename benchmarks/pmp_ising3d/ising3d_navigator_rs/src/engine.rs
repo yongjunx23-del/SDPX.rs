@@ -131,11 +131,6 @@ impl<S: Number> Engine<S> {
         // case continue at tighter internal tolerances, keeping the gate.
         for attempt in 0..3 {
             let mut inner = p.settings.clone();
-            if attempt > 0 || !warm {
-                let guard = S::i(if attempt < 2 { 1024 } else { 1048576 });
-                inner.tol_gap_abs /= guard;
-                inner.tol_gap_rel /= guard;
-            }
             if attempt > 0 {
                 let reset = Instant::now();
                 if solver.solution.status == SolverStatus::Solved && attempt == 1 {
@@ -153,6 +148,9 @@ impl<S: Number> Engine<S> {
                 prep_s += reset.elapsed().as_secs_f64();
             }
             solver.update_settings(inner)?;
+            if attempt > 0 || !warm {
+                solver.tighten_objective_gap(if attempt < 2 { 1024 } else { 1048576 })?;
+            }
             let now = Instant::now();
             solver.solve();
             let elapsed = now.elapsed().as_secs_f64();

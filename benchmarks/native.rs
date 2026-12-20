@@ -191,17 +191,24 @@ fn optimize<T: PrecompiledSolver + Serialize + DeserializeOwned>(
             _ => 1,
         })
         .sum();
-    let mut inner = p.settings.clone();
-    let guard = T::from_usize(4 * (nu + 1)).unwrap();
-    inner.tol_gap_abs /= guard;
-    inner.tol_gap_rel /= guard;
+    let settings = p.settings.clone();
+    let mut solver = if p.sampled.is_empty() {
+        T::precompiled_new(&p.P, &p.q, &p.A, &p.b, &p.cones, settings)?
+    } else {
+        T::precompiled_new_sampled(
+            &p.P,
+            &p.q,
+            &p.A,
+            &p.b,
+            &p.cones,
+            p.sampled.clone(),
+            settings,
+        )?
+    };
+    solver.tighten_objective_gap(4 * (nu + 1))?;
+    let inner = solver.settings();
     out["internal_tolerances"] =
         json!({"gap_abs":inner.tol_gap_abs,"gap_rel":inner.tol_gap_rel,"feas":inner.tol_feas});
-    let mut solver = if p.sampled.is_empty() {
-        T::precompiled_new(&p.P, &p.q, &p.A, &p.b, &p.cones, inner)?
-    } else {
-        T::precompiled_new_sampled(&p.P, &p.q, &p.A, &p.b, &p.cones, p.sampled.clone(), inner)?
-    };
     // Use the strict original-data scaling for every physical benchmark.
     // The external audit still reconstructs both residuals independently.
     solver.data.data_scaled_residuals = true;
