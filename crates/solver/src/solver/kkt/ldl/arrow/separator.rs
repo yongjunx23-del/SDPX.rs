@@ -12,6 +12,7 @@ struct Cost {
     leaves: usize,
     leaf3: u128,
     coupling: u128,
+    links: u128,
     cells: u128,
 }
 
@@ -21,7 +22,17 @@ impl Cost {
         self.leaves += 1;
         self.leaf3 += g * g * g;
         self.coupling += g * q * (g + q);
+        self.links += g * q;
         self.cells += 2 * g * g + 2 * g * q + 8 * g;
+    }
+
+    /// Scalar pivots cost O(1), but eliminating k of them against
+    /// a dense border takes O(k t²) work in the parallel Gram kernel.
+    fn scalar_gram<T: FloatT>(self, t: usize) -> bool {
+        T::IS_MPFR
+            && self.leaves > 1
+            && self.leaf3 == self.leaves as u128
+            && 2 * self.links >= self.leaves as u128 * t as u128
     }
 
     fn work3(self, t: usize) -> u128 {
@@ -315,10 +326,12 @@ pub(super) fn choose<T: FloatT>(
                     amd.get_or_insert_with(|| super::super::amd_order(k)).2.lnz,
                 ))
     };
-    // Promotion can only increase t and decrease the sum of leaf cubes.
+    // Promotion can expose a dense coupling to independent scalar leaves.
+    // The leaf cubes alone cannot rule out such cuts before measuring them.
     if groups.is_empty()
         || (groups.len() == 1 && !single && !search)
-        || (t0 as u128).pow(3) > 24 * leaf3
+        || ((t0 as u128).pow(3) > 24 * leaf3
+            && !(T::IS_MPFR && (search || leaf3 == groups.len() as u128)))
         || !fits(4 * (t0 as u128).pow(2) + 8 * k.n as u128, amd)
     {
         return None;
@@ -326,7 +339,10 @@ pub(super) fn choose<T: FloatT>(
     let feasible = |cost: Cost, t: usize, amd: &mut Option<AmdOrdering>| {
         (cost.leaves >= 2 || single)
             && (T::IS_MPFR || t == 0 || cost.leaf3 > cost.leaves as u128)
-            && (t as u128).pow(3) <= 24 * cost.leaf3
+            && ((t as u128).pow(3) <= 24 * cost.leaf3
+                || (cost.scalar_gram::<T>(t)
+                    && (t as u128).pow(3) <= 24 * (cost.leaf3 + cost.coupling)
+                    && beats_sparse(k, cost.work3(t), amd)))
             && fits(cost.cells(k.n, t), amd)
     };
     let mut owner = vec![NONE; k.n];

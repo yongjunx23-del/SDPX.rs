@@ -66,6 +66,12 @@ pub trait DirectLDLSolver<T: FloatT>: HasLinearSolverInfo {
     ) -> Option<T> {
         None
     }
+    /// The structured factor costs less than preparing a generic
+    /// preconditioner. Keep full working-precision refinement active.
+    fn prefer_direct_factor(&self) -> bool {
+        false
+    }
+
     fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool;
     /// A factor-only perturbation must never bypass the original-system test.
     fn requires_residual_check(&self) -> bool {

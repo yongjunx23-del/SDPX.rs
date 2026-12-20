@@ -885,6 +885,7 @@ where
         self.mixed_active = false;
         self.deferred_shift = None;
         let try_mixed = T::precision_bits() >= 128
+            && !self.ldlsolver.prefer_direct_factor()
             && settings.iterative_refinement_enable
             && self.residual_world.is_none()
             && settings.direct_solve_method == "auto";

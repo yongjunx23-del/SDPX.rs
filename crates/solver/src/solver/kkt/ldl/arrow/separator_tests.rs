@@ -171,6 +171,37 @@ fn positive_separator_articulation_and_non_twin_pair() {
 }
 
 #[test]
+fn mpfr_separator_counts_dense_scalar_coupling() {
+    use sdpx_arithmetic::Bits512;
+
+    // The shared clique has to be promoted first. Cubes of scalar
+    // pivots alone would reject the resulting separator.
+    let (leaves, width) = (320usize, 32usize);
+    assert!(width.pow(3) > 24 * leaves);
+    let (k, mut signs, shared) = shared_kkt::<Bits512>(leaves, 1, width, 0);
+    let plan = ArrowLDLSolver::plan(&k, &signs, 0, &mut None).unwrap();
+    assert_eq!(plan.trunk, shared);
+    assert_eq!(plan.groups.len(), leaves);
+    assert!(plan.groups.iter().all(|g| g.len() == 1));
+    // An existing border must pass the same test even without a cut.
+    for &id in &shared {
+        signs[id] = -1;
+    }
+    let plan = ArrowLDLSolver::plan(&k, &signs, 0, &mut None).unwrap();
+    assert_eq!(plan.trunk, shared);
+    assert_eq!(plan.groups.len(), leaves);
+
+    let mut cost = Cost::default();
+    for _ in 0..leaves {
+        cost.add(1, width / 2 - 1);
+    }
+    assert!(!cost.scalar_gram::<Bits512>(width));
+    assert!(!cost.scalar_gram::<f64>(width / 2));
+    cost.add(2, width);
+    assert!(!cost.scalar_gram::<Bits512>(width / 2));
+}
+
+#[test]
 fn positive_separator_admission_edges() {
     for (s, yes) in [(15, false), (16, true)] {
         let (k, signs, _) = shared_kkt::<f64>(4, 60, s, 0);

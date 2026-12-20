@@ -1422,6 +1422,17 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         }
     }
 
+    fn prefer_direct_factor(&self) -> bool {
+        // Independent pivots reduce directly to a dense weighted Gram.
+        // A generic sparse factor would repeat the elimination serially.
+        let t = self.trunk.len();
+        t > 0
+            && self.leaves.len() > 1
+            && self.scalar_leaves()
+            && 2 * self.leaves.iter().map(|l| l.coupled.len()).sum::<usize>()
+                >= self.leaves.len() * t
+    }
+
     fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool {
         // A leaf's first pivot is its unmodified (0, 0) entry. When that is
         // zero the leaf phase fails as well, but only after every other
