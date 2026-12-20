@@ -306,7 +306,11 @@ fn bordered_logdet_bound_brackets_the_factor_and_skips_central_trials() {
             for seed in 1..=7 {
                 let w: Vec<T> = cast(&direction(s.len(), seed * 17));
                 let (t, r) = central.dual_parts(&w);
-                let (lo, hi) = central.schur_bounds(&r).unwrap();
+                let Reduction {
+                    lower: lo,
+                    upper: hi,
+                    ..
+                } = central.schur_bounds(&r).unwrap();
                 let bound = t + hi;
                 let exact = reference.dual_form(&w).unwrap();
                 assert!(t + lo <= exact * (T::one() + guard));
@@ -701,4 +705,109 @@ fn matches_prototype_fixtures() {
     };
     check::<f64>(ulps);
     check::<Mp2>(ulps);
+}
+
+#[test]
+fn border_minimum_matches_dense() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    for (n, m) in [
+        (2usize, 0),
+        (2, 1),
+        (4, 1),
+        (7, 2),
+        (10, 4),
+        (11, 6),
+        (8, 7),
+        (17, 3),
+    ] {
+        let s = cast::<F>(&point(n, m, 19 + n as u64));
+        let dim = s.len();
+        let mut oracle = Oracle::<F>::new(n, m, &s).unwrap();
+        let ops = LimitKernels::new(&mut oracle);
+        for seed in [5, 11, 17] {
+            let mut v = cast::<F>(&direction(dim, seed));
+            let mut d = v.clone();
+            let mut b = v.clone();
+            oracle.hess_prod(&v, &mut d);
+            oracle.rows.to_eigen(&mut v);
+            ops.product(&oracle.rows, &v, &mut b, F::one());
+            assert!(
+                d.norm_inf_diff(&b) < (1e-60).as_T(),
+                "n {n}, m {m}, err {}, order {}",
+                d.norm_inf_diff(&b),
+                d.norm_inf()
+            );
+        }
+
+        for seed in [1, 7, 13] {
+            let w = cast::<F>(&direction(oracle.ny(), seed));
+            let red = oracle.schur_bounds(&w).unwrap();
+            let q = oracle.schur_norm(w.clone()).unwrap();
+            let delta: F = "1e-42".parse().unwrap();
+            assert!(red.lower <= q + delta && q <= red.upper + delta);
+            for sign in [true, false] {
+                let threshold = if sign { q + delta } else { q - delta };
+                assert_eq!(
+                    oracle.column_test(F::zero(), &red, |v| v < threshold),
+                    Some(sign),
+                    "n {n},m {m},seed {seed}"
+                );
+            }
+        }
+    }
+}
+
+/// Exercise the actual dispatch and the condensed snapshot without ever
+/// building a dense reduced Schur factor.
+#[test]
+fn limit_matrix_free_scaling_and_step() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits512 as F;
+    let (n, m) = (28, 2);
+    let mut c = OpRelEntropyLimitCone::<F>::new(n, m);
+    assert!(c.matrix_free());
+    assert!(!OpRelEntropyLimitCone::<F>::new(n, n - 1).matrix_free());
+    assert!(!OpRelEntropyLimitCone::<f64>::new(n, m).matrix_free());
+    let dim = c.numel();
+    let mut s = cast::<F>(&point(n, m, 41));
+    let mut z = vec![F::zero(); dim];
+    let mut oracle = Oracle::new(n, m, &s).unwrap();
+    let mu: F = (0.73).as_T();
+    oracle.gradient(&mut z);
+    z.scale(-mu);
+    assert!(c.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+    let mut snapshot = OpRelEntropyLimitCone::new(n, m);
+    snapshot.copy_scaling_from(&c);
+    assert!(Arc::ptr_eq(
+        c.data.kernels.as_ref().unwrap(),
+        snapshot.data.kernels.as_ref().unwrap()
+    ));
+    assert!(c.data.s0l.lower.is_empty() && snapshot.data.s0l.lower.is_empty());
+    let v = cast::<F>(&direction(dim, 11));
+    let mut y = v.clone();
+    let mut want = v.clone();
+    oracle.hess_prod(&v, &mut want);
+    want.scale(mu);
+    snapshot.hess_mul(&mut y, &v);
+    assert!(rel(&y, &want) < (1e-130).as_T());
+    let nz: Vec<_> = (0..dim).step_by(29).collect();
+    let mut x = vec![F::zero(); dim];
+    for &i in &nz {
+        x[i] = v[i];
+    }
+    snapshot.hess_mul(&mut y, &x);
+    let mut col = vec![F::zero(); dim];
+    snapshot.column_product(&mut x, &mut col, &nz);
+    assert!(rel(&col, &y) < (1e-130).as_T());
+    let zero = vec![F::zero(); dim];
+    assert!(c.certifies(&zero, &zero, &z, &s, F::one()));
+    let a: F = (0.99).as_T();
+    c.set_kkt(Some(a));
+    let (az, as_) = c.step_length(&zero, &zero, &z, &s, &CoreSettings::default(), F::one());
+    assert_eq!((az, as_, c.take_certified()), (a, a, a));
+    c.unit_initialization(&mut z, &mut s);
+    assert!(c.update_scaling(&s, &z, F::one(), ScalingStrategy::Dual));
+    snapshot.hess_mul(&mut y, &v);
+    assert!(rel(&y, &want) < (1e-130).as_T());
 }

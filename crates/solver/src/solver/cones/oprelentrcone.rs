@@ -26,7 +26,7 @@
 //! of the quadratic form in O(n³) (`dual_form`); it is exact on the central
 //! path, where z ∝ −∇f(s).
 
-mod matrix_free;
+pub(super) mod matrix_free;
 
 use super::ore_linalg::*;
 use super::*;
@@ -1874,30 +1874,19 @@ impl<T: FloatT> OpRelEntropyCone<T> {
     /// `Hs⁻¹ ds = z − (σμ/μ) Hs⁻¹ s − ½(1 − σ^{1/3}) ∇³f(s)[Δs, μ Hs Δz]`.
     fn combined_ds_shift_free(&mut self, shift: &mut [T], step_s: &[T], σμ: T) {
         let n = self.n;
-        let mu = self.data.μ;
-        let s = &self.data.s;
-        self.hess_mul(shift, s);
-        let c = σμ / mu;
-        for ((o, &z), &s) in shift.iter_mut().zip(&self.data.z).zip(s) {
-            *o = z - c * *o - s;
-        }
-        if !self.data.corrector {
-            return;
-        }
-        let w: Vec<T> = step_s.iter().zip(s).map(|(&d, &s)| -mu * (d + s)).collect();
-        let paired = sdpx_arithmetic::inner_parallel::paired();
-        let mut at_s = self.data.at_s.take();
-        let points = ore_mixed_points(s, at_s.as_mut(), step_s, paired, &|v| Oracle::new(n, v));
-        self.data.at_s = at_s;
-        if let Some(v) = points.and_then(|p| ore_third_mixed_at(p, &w, paired)) {
-            let σ = (σμ / mu).max(T::zero()).min(T::one());
-            let half: T = (0.5).as_T();
-            let weight = half * (T::one() - σ.cbrt());
-            shift
-                .iter_mut()
-                .zip(&v)
-                .for_each(|(o, &v)| *o -= weight * v);
-        }
+        self.hess_mul(shift, &self.data.s);
+        let data = &mut self.data;
+        ore_free_shift(
+            shift,
+            &data.s,
+            &data.z,
+            step_s,
+            data.μ,
+            σμ,
+            data.corrector,
+            data.at_s.as_mut(),
+            &|x| Oracle::new(n, x),
+        );
     }
 
     pub(crate) fn set_corrector(&mut self, on: bool) {

@@ -630,7 +630,7 @@ where
     }
 
     pub(crate) fn has_ore(&self) -> bool {
-        self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0
+        self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0 || self.has_free_ore()
     }
 
     /// True if at least one operator relative entropy block uses Hessian
@@ -641,18 +641,20 @@ where
 
     pub(crate) fn ore_corrector(&mut self, on: bool) {
         for c in self.iter_mut() {
-            if let SupportedCone::OpRelEntropyCone(c) = c {
-                c.set_corrector(on);
+            match c {
+                SupportedCone::OpRelEntropyCone(c) => c.set_corrector(on),
+                SupportedCone::OpRelEntropyLimitCone(c) if c.matrix_free() => c.set_corrector(on),
+                _ => {}
             }
         }
     }
 
     pub(crate) fn free_ore_kkt(&mut self, fraction: Option<T>) {
         for cone in self.cones.iter_mut() {
-            if let SupportedCone::OpRelEntropyCone(c) = cone {
-                if c.matrix_free() {
-                    c.set_kkt(fraction);
-                }
+            match cone {
+                SupportedCone::OpRelEntropyCone(c) if c.matrix_free() => c.set_kkt(fraction),
+                SupportedCone::OpRelEntropyLimitCone(c) if c.matrix_free() => c.set_kkt(fraction),
+                _ => {}
             }
         }
     }
@@ -661,9 +663,10 @@ where
         self.cones
             .iter()
             .zip(&self.rng_cones)
-            .filter_map(|(cone, rows)| {
-                matches!(cone, SupportedCone::OpRelEntropyCone(c) if c.matrix_free())
-                    .then_some(rows)
+            .filter_map(|(cone, rows)| match cone {
+                SupportedCone::OpRelEntropyCone(c) if c.matrix_free() => Some(rows),
+                SupportedCone::OpRelEntropyLimitCone(c) if c.matrix_free() => Some(rows),
+                _ => None,
             })
     }
 
@@ -679,13 +682,15 @@ where
         let mut trials = Vec::new();
         for (block, [dz, ds, z, s]) in blocks {
             for (cone, rows) in block.cones.iter_mut().zip(&block.rng_cones) {
-                if let SupportedCone::OpRelEntropyCone(c) = cone {
-                    if c.matrix_free() {
-                        let accepted = c.take_certified();
-                        let values = [dz, ds, z, s].map(|v| &v[rows.clone()]);
-                        trials.push((&*c, accepted, values));
+                let accepted = match cone {
+                    SupportedCone::OpRelEntropyCone(c) if c.matrix_free() => c.take_certified(),
+                    SupportedCone::OpRelEntropyLimitCone(c) if c.matrix_free() => {
+                        c.take_certified()
                     }
-                }
+                    _ => continue,
+                };
+                let values = [dz, ds, z, s].map(|v| &v[rows.clone()]);
+                trials.push((&*cone, accepted, values));
             }
         }
         if !(kkt && alpha > T::zero() && trials.iter().any(|(_, a, _)| *a == alpha)) {
@@ -697,7 +702,11 @@ where
                 if *accepted == alpha {
                     return true;
                 }
-                let test = || cone.certifies(dz, ds, z, s, alpha);
+                let test = || match cone {
+                    SupportedCone::OpRelEntropyCone(c) => c.certifies(dz, ds, z, s, alpha),
+                    SupportedCone::OpRelEntropyLimitCone(c) => c.certifies(dz, ds, z, s, alpha),
+                    _ => unreachable!(),
+                };
                 match pool {
                     Some(pool) => pool.install(|| {
                         let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();

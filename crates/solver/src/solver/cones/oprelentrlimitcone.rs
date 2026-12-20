@@ -30,8 +30,12 @@
 //!       L₁ = −φ[λₚ,λᵣ,λ_q,1].
 //! ∇²F = Lᵀ·diag(Ŵ⊗Ŵ, S₀)·L with L = [I −DĜ; 0 I] as for the ORE; S₀ has
 //! order mk + 2t(k). Eliminate its rectangular border before bounding
-//! the remaining curvature by the log determinants. Ambiguous dual
-//! trials still use the full S₀ factor.
+//! the remaining curvature by the log determinants. Large MPFR blocks
+//! use the projected column kernels for ambiguous trials.
+
+mod matrix_free;
+use matrix_free::LimitKernels;
+use std::sync::Arc;
 
 use super::oprelentrcone::{atanh_ratio, central_point, OpRelEntropyRows, Oracle as Ore};
 use super::ore_linalg::*;
@@ -857,6 +861,16 @@ pub(crate) struct Oracle<T> {
     pub barrier: T,
 }
 
+/// Complete the square in the rectangular coordinates once per trial.
+/// The remaining quadratic form is anchor + rhsᵀ S_reduced⁻¹ rhs.
+struct Reduction<T> {
+    lower: T,
+    upper: T,
+    anchor: T,
+    rhs: Vec<T>,
+    chol: Vec<T>,
+}
+
 impl<T: FloatT> Oracle<T> {
     /// None unless s is interior.
     pub(crate) fn new(n: usize, m: usize, s: &[T]) -> Option<Self> {
@@ -1476,7 +1490,8 @@ impl<T: FloatT> Oracle<T> {
     /// U=2 diag(ñ) ⊗ Ŵ_UU the remaining Hessian dominates the logdet
     /// Hessian D. Complete the square before dropping the curvature. Simply
     /// ignoring H or the off-diagonal blocks would give an unsafe dual test.
-    fn schur_bounds(&mut self, v: &[T]) -> Option<(T, T)> {
+    fn schur_bounds(&mut self, v: &[T]) -> Option<Reduction<T>> {
+        let mut chol = Vec::new();
         let (m, k) = (self.rows.m, self.rows.k());
         let (mk, tk) = (m * k, triangular_number(k));
         let mut reduced = v[mk..].to_vec();
@@ -1498,6 +1513,7 @@ impl<T: FloatT> Oracle<T> {
                 }
                 w.scale(half / d);
             }
+            chol = l;
             upper = T::dot_slices(&v[..mk], &h);
             if !(upper >= T::zero()) {
                 return None;
@@ -1529,6 +1545,7 @@ impl<T: FloatT> Oracle<T> {
         // the logdet metric 2 ||a||². Restricting the variational maximum
         // of 2 vᵀx − xᵀ S₀ x therefore gives a lower bound.
         let half: T = (0.5).as_T();
+        let anchor = upper;
         let mut lower = upper;
         for j in 0..k {
             let p = tri(j, j);
@@ -1540,30 +1557,41 @@ impl<T: FloatT> Oracle<T> {
                 upper += a * a + (c * self.vv.lam[i]) * (c * self.vv.lam[j]);
             }
         }
-        upper.is_finite().then_some((lower, upper))
+        upper.is_finite().then_some(Reduction {
+            lower,
+            upper,
+            anchor,
+            rhs: reduced,
+            chol,
+        })
     }
 
     /// `ok(⟨z, (∇²F)⁻¹z⟩)` for a monotone `ok` (true below a limit): the
-    /// T term alone can reject. Factor S₀ only if the bounds overlap the limit.
+    /// T term alone can reject. Only test the projected norm for overlapping bounds.
     pub(crate) fn dual_ok(&mut self, z: &[T], ok: impl Fn(T) -> bool) -> bool {
         let (t, v) = self.dual_parts(z);
         if !ok(t) {
             return false;
         }
+        let free = matrix_free::use_columns::<T>(self.rows.n, self.rows.m);
         if self.s0l.is_none() {
-            if let Some((lo, hi)) = self.schur_bounds(&v) {
+            if let Some(reduced) = self.schur_bounds(&v) {
                 let guard: T = (8 * self.ny() + 16).as_T();
-                let upper = (t + hi) * (T::one() + guard * T::epsilon());
+                let upper = (t + reduced.upper) * (T::one() + guard * T::epsilon());
                 if upper.is_finite() && ok(upper) {
                     return true;
                 }
-                let lower = (t + lo) * (T::one() - guard * T::epsilon());
+                let lower = (t + reduced.lower) * (T::one() - guard * T::epsilon());
                 if lower.is_finite() && lower <= upper && !ok(lower) {
                     return false;
                 }
+                if free {
+                    return self.column_test(t, &reduced, ok).unwrap_or(false);
+                }
             }
         }
-        self.schur_norm(v).is_some_and(|q| ok(t + q))
+        // A failed reduction must not trigger a dense allocation.
+        !free && self.schur_norm(v).is_some_and(|q| ok(t + q))
     }
 }
 
@@ -1596,6 +1624,11 @@ pub struct OpRelEntropyLimitConeData<T> {
     work: Vec<T>,
     /// The scaling's oracle at s (kernels built), for the corrector's ∇²F(s).
     at_s: Option<Oracle<T>>,
+    /// Matrix-free column kernels shared with the condensed snapshot.
+    kernels: Option<Arc<LimitKernels<T>>>,
+    corrector: bool,
+    kkt: Option<T>,
+    certified: T,
 }
 
 #[derive(Clone)]
@@ -1623,6 +1656,10 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
                 s0i: LazyInverse::default(),
                 work: vec![T::zero(); d],
                 at_s: None,
+                kernels: None,
+                corrector: true,
+                kkt: None,
+                certified: T::zero(),
             }),
         }
     }
@@ -1639,6 +1676,10 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         let (src, dst) = (&other.data, &mut self.data);
         dst.μ = src.μ;
         dst.rows.clone_from(&src.rows);
+        dst.kernels.clone_from(&src.kernels);
+        if other.matrix_free() {
+            return;
+        }
         dst.p.clone_from(&src.p);
         dst.sh.clone_from(&src.sh);
         dst.s0l.clone_from(&src.s0l);
@@ -1659,6 +1700,70 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         data.rows.to_eigen(y);
         data.s0l.apply_scaling(self.n, &data.lzi, data.μ, y);
         data.rows.from_eigen(y);
+    }
+
+    fn combined_ds_shift_free(&mut self, shift: &mut [T], step_s: &[T], σμ: T) {
+        let (n, m) = (self.n, self.m);
+        self.hess_mul(shift, &self.data.s);
+        let data = &mut self.data;
+        ore_free_shift(
+            shift,
+            &data.s,
+            &data.z,
+            step_s,
+            data.μ,
+            σμ,
+            data.corrector,
+            data.at_s.as_mut(),
+            &|x| Oracle::new(n, m, x),
+        );
+    }
+
+    pub(crate) fn set_corrector(&mut self, on: bool) {
+        self.data.corrector = on;
+    }
+
+    pub(crate) fn matrix_free(&self) -> bool {
+        matrix_free::use_columns::<T>(self.n, self.m)
+    }
+
+    /// Apply μ ∇²f(s) in the original cone coordinates.
+    pub(crate) fn hess_mul(&self, y: &mut [T], x: &[T]) {
+        let mut v = x.to_vec();
+        self.data.rows.to_eigen(&mut v);
+        self.data
+            .kernels
+            .as_ref()
+            .expect("matrix-free scaling")
+            .product(&self.data.rows, &v, y, self.data.μ);
+    }
+
+    /// Consume one sparse Schur column in place.
+    pub(crate) fn column_product(&self, x: &mut [T], y: &mut [T], nz: &[usize]) {
+        self.data.rows.to_eigen_sparse(x, nz);
+        self.data
+            .kernels
+            .as_ref()
+            .expect("matrix-free scaling")
+            .product(&self.data.rows, x, y, self.data.μ);
+    }
+
+    pub(crate) fn set_kkt(&mut self, fraction: Option<T>) {
+        self.data.kkt = fraction;
+    }
+
+    /// The step of the last combined search's certified exact pair, cleared.
+    pub(crate) fn take_certified(&mut self) -> T {
+        std::mem::replace(&mut self.data.certified, T::zero())
+    }
+
+    /// Whether the pair at step `α` is certified (`r < 1`).
+    pub(crate) fn certifies(&self, dz: &[T], ds: &[T], z: &[T], s: &[T], α: T) -> bool {
+        let mut p = vec![T::zero(); s.len()];
+        p.waxpby(T::one(), s, α, ds);
+        let mut q = vec![T::zero(); z.len()];
+        q.waxpby(T::one(), z, α, dz);
+        Oracle::new(self.n, self.m, &p).is_some_and(|mut o| self.dual_ok(&mut o, &p, &q))
     }
 
     fn nu(&self) -> T {
@@ -1843,11 +1948,18 @@ where
         self.data.s0l = SchurFactor::default();
         self.data.s0i = LazyInverse::default();
         self.data.at_s = None;
+        self.data.kernels = None;
         let Some(mut oracle) = Oracle::new(self.n, self.m, s) else {
             return false;
         };
-        let Some(s0l) = oracle.schur_factor() else {
-            return false;
+        let s0l = if self.matrix_free() {
+            self.data.kernels = Some(Arc::new(LimitKernels::new(&mut oracle)));
+            Vec::new()
+        } else {
+            let Some(s0l) = oracle.schur_factor() else {
+                return false;
+            };
+            s0l
         };
         let data = &mut self.data;
         data.rows.clone_from(&oracle.rows);
@@ -1885,6 +1997,9 @@ where
     }
 
     fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
+        if self.matrix_free() {
+            return self.combined_ds_shift_free(shift, step_s, σμ);
+        }
         let (n, m) = (self.n, self.m);
         let mut hz = std::mem::take(&mut self.data.work);
         let mut at_s = self.data.at_s.take();
@@ -1922,13 +2037,21 @@ where
         let (n, m) = (self.n, self.m);
         let k = n - m;
         let ny = m * k + k * (k + 1);
+        let kkt = self.data.kkt;
+        let αmax = kkt.map_or(αmax, |f| f * αmax);
         let mut work = std::mem::take(&mut self.data.work);
         let mut cg = 0u32;
         let this = &*self;
         let res = ore_step_length(
             n,
-            2 * ny * ny * std::mem::size_of::<T>(),
-            false,
+            if self.matrix_free() {
+                // Five border coefficients plus the ORE kernel, projections
+                // and block-Jacobi work for each trial.
+                (10 * k * k * k + 3 * n * n) * std::mem::size_of::<T>()
+            } else {
+                2 * ny * ny * std::mem::size_of::<T>()
+            },
+            kkt.is_some(),
             dz,
             ds,
             z,
@@ -1942,6 +2065,9 @@ where
             &|o, ws, wz, _| this.dual_ok(o, ws, wz),
         );
         self.data.work = work;
+        if kkt.is_some() {
+            self.data.certified = res.0;
+        }
         res
     }
 }

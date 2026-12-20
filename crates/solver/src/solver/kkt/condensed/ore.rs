@@ -21,7 +21,9 @@ pub(super) fn ore_order<T: FloatT>(c: &SupportedCone<T>) -> Option<usize> {
         {
             Some(c.n)
         }
-        SupportedCone::OpRelEntropyLimitCone(c) if T::IS_MPFR && c.m < c.n && factored(c.n) => {
+        SupportedCone::OpRelEntropyLimitCone(c)
+            if c.matrix_free() || (T::IS_MPFR && c.m < c.n && factored(c.n)) =>
+        {
             Some(c.n)
         }
         _ => None,
@@ -163,11 +165,16 @@ impl<T: FloatT> OreScaling<T> {
         }
     }
     pub(super) fn matrix_free(&self) -> bool {
-        matches!(self, Self::Full(c) if c.matrix_free())
+        match self {
+            Self::Full(c) => c.matrix_free(),
+            Self::Limit(c) => c.matrix_free(),
+        }
     }
     pub(super) fn hess_mul(&self, y: &mut [T], x: &[T]) {
-        let Self::Full(c) = self else { unreachable!() };
-        c.hess_mul(y, x)
+        match self {
+            Self::Full(c) => c.hess_mul(y, x),
+            Self::Limit(c) => c.hess_mul(y, x),
+        }
     }
     pub(super) fn hs_prod(&self, y: &mut [T], x: &[T]) {
         match self {
@@ -264,10 +271,10 @@ impl<T: FloatT> OreElimBlock<T> {
         }
         let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
         self.gram.resize(d * d, T::zero());
-        let OreScaling::Full(full) = cone else {
-            unreachable!()
+        let products = match cone {
+            OreScaling::Full(full) if T::IS_MPFR => Some(full.column_products()),
+            _ => None,
         };
-        let products = T::IS_MPFR.then(|| full.column_products());
         let scratch = || (vec![T::zero(); dim], vec![T::zero(); dim]);
         let column = |(v, u): &mut (Vec<T>, Vec<T>), (k, g): (usize, &mut [T])| {
             let span = ptr[k]..ptr[k + 1];
@@ -276,6 +283,9 @@ impl<T: FloatT> OreElimBlock<T> {
             }
             if let Some(product) = &products {
                 product(v, u, &nz[span]);
+                v.fill(T::zero());
+            } else if let OreScaling::Limit(c) = cone {
+                c.column_product(v, u, &nz[span]);
                 v.fill(T::zero());
             } else {
                 cone.hess_mul(u, v);

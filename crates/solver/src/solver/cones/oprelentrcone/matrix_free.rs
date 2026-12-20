@@ -5,13 +5,13 @@ use super::*;
 // 2 R (ΛH−K) R (HΛ−K) R for R=(Λ+uI)⁻¹. Integrate for −log:
 // S₀=B⁻¹+VᵀDV, V(H,K)=√2 (ΛH−K). D acts on each column j by a
 // positive semidefinite kernel W[i,k] g⁽²⁾(λ_i,λ_j,λ_k).
-pub(super) struct Curvature<'a, T> {
+pub(in crate::solver::cones) struct Curvature<'a, T> {
     lam: &'a [T],
-    kernels: Vec<T>,
+    pub(in crate::solver::cones) kernels: Vec<T>,
 }
 
 impl<'a, T: FloatT> Curvature<'a, T> {
-    pub(super) fn new(oracle: &'a Oracle<T>) -> Self {
+    pub(in crate::solver::cones) fn new(oracle: &'a Oracle<T>) -> Self {
         let n = oracle.n;
         let mut kernels = zeros(n * n * n);
         pieces::<T>(&mut kernels, n * n, n * n * n, |j, d| {
@@ -150,7 +150,13 @@ impl<'a, T: FloatT> Curvature<'a, T> {
     // weighted transpose. η=h−dZh provides a witness without applying D⁻¹.
     // A failed preconditioner or loss of positive curvature falls back
     // to the primal CG test. An inconclusive step at the cap is rejected.
-    pub(super) fn test(&self, t: T, w: &[T], b: &[T], ok: impl Fn(T) -> bool) -> Option<bool> {
+    pub(in crate::solver::cones) fn test(
+        &self,
+        t: T,
+        w: &[T],
+        b: &[T],
+        ok: impl Fn(T) -> bool,
+    ) -> Option<bool> {
         let n = self.lam.len();
         let m = triangular_number(n);
         let mut d = vec![T::zero(); n * n];

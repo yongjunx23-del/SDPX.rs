@@ -1214,6 +1214,41 @@ pub(super) fn ore_third_mixed_at<T: FloatT, O: OreOracle<T>>(
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
+/// Finish the matrix-free combined shift. The caller supplied Hs⁻¹s in
+/// `shift`. Use μ Hs Δz = −μ(Δs+s) from the affine equation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_free_shift<T: FloatT, O: OreOracle<T>>(
+    shift: &mut [T],
+    s: &[T],
+    z: &[T],
+    step_s: &[T],
+    mu: T,
+    σμ: T,
+    corrector: bool,
+    at_s: Option<&mut O>,
+    make: &(impl Fn(&[T]) -> Option<O> + Sync),
+) {
+    let c = σμ / mu;
+    for ((o, &z), &s) in shift.iter_mut().zip(z).zip(s) {
+        *o = z - c * *o - s;
+    }
+    if !corrector {
+        return;
+    }
+    let w: Vec<T> = step_s.iter().zip(s).map(|(&d, &s)| -mu * (d + s)).collect();
+    let paired = sdpx_arithmetic::inner_parallel::paired();
+    let points = ore_mixed_points(s, at_s, step_s, paired, make);
+    if let Some(v) = points.and_then(|p| ore_third_mixed_at(p, &w, paired)) {
+        let σ = (σμ / mu).max(T::zero()).min(T::one());
+        let half: T = (0.5).as_T();
+        let weight = half * (T::one() - σ.cbrt());
+        shift
+            .iter_mut()
+            .zip(&v)
+            .for_each(|(o, &v)| *o -= weight * v);
+    }
+}
+
 /// Shared `combined_ds_shift` for ORE and ORE-limit cones:
 /// `ds = Hs z − (1 + σμ/μ)s − ½(1 − σ^{1/3}) Hs ∇³f(s)[Δs, H⁻¹Δz]`.
 #[allow(clippy::too_many_arguments)]
