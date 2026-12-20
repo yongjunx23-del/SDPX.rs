@@ -56,3 +56,47 @@ fn triangular_partitions_preserve_budget_and_balance() {
         }
     }
 }
+
+#[test]
+fn scaled_upper_gram_matches_rounded_dots() {
+    use num_traits::FromPrimitive;
+    type T = F<8>;
+    let (n, k) = (65, 68);
+    let elem = |i: i32| T::from_i32(i).unwrap();
+    let a: Vec<_> = (0..n * k)
+        .map(|i| elem((i % 31) as i32 - 17) / elem((i % 11) as i32 + 3))
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let sentinel = elem(43);
+    assert!(residue_product_profitable::<8>(n, n, k));
+    for (packed, alpha) in [(true, -T::one()), (false, elem(2) / elem(7))] {
+        let len = if packed { n * (n + 1) / 2 } else { n * n };
+        let mut c = vec![sentinel; len];
+        syrk(
+            b'U',
+            b'T',
+            n as i32,
+            k as i32,
+            alpha,
+            &a,
+            k as i32,
+            T::zero(),
+            &mut c,
+            n as i32,
+            Some((&pool, 13)),
+        );
+        for j in 0..n {
+            let offset = if packed { j * (j + 1) / 2 } else { j * n };
+            for i in 0..=j {
+                let dot = T::dot_slices(&a[i * k..(i + 1) * k], &a[j * k..(j + 1) * k]);
+                assert_eq!(c[offset + i], alpha * dot);
+            }
+            if !packed {
+                assert!(c[offset + j + 1..offset + n].iter().all(|x| *x == sentinel));
+            }
+        }
+    }
+}

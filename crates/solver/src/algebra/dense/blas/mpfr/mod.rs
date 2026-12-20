@@ -753,7 +753,7 @@ fn syrk<const N: usize>(
     // rounds each dot once, just like the per-entry exact path below.
     if upper(u) == b'U'
         && ldc == n
-        && alpha == F::<N>::one()
+        && alpha != F::<N>::zero()
         && beta == F::<N>::zero()
         && residue_product_profitable::<N>(n as usize, n as usize, k as usize)
         && super::rns_blas::gemm(
@@ -772,6 +772,14 @@ fn syrk<const N: usize>(
             None,
         )
     {
+        // Scale after the correctly rounded dot, just as the scalar loop does.
+        if alpha != F::<N>::one() {
+            syrk_output_columns(c, n as usize, ldc as usize, true, 1, parallel, |j, col| {
+                for v in &mut col[..=j] {
+                    *v *= alpha;
+                }
+            });
+        }
         return;
     }
     let (nu, ku, lda_u) = (n as usize, k as usize, lda as usize);
