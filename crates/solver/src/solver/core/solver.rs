@@ -1202,6 +1202,15 @@ impl<T: FloatT> Solver<T> {
         self.step_lhs.copy_from(affine);
         self.step_rhs
             .affine_step_rhs(&self.residuals, &self.variables, &self.cones);
+        // Removing only the entropy correction can leave the same short
+        // step on a matrix-free block. In wide precision also drop the
+        // affine products on the symmetric cones and the τκ pair. Keep σ
+        // and use the same factorization and interior tests for both trials.
+        let correction = if T::IS_MPFR && self.cones.has_free_ore() {
+            T::zero()
+        } else {
+            T::one()
+        };
         self.cones.ore_corrector(false);
         self.step_rhs.combined_step_rhs(
             &self.residuals,
@@ -1210,7 +1219,7 @@ impl<T: FloatT> Solver<T> {
             &mut self.step_lhs,
             state.σ,
             state.μ,
-            T::one(),
+            correction,
         );
         self.cones.ore_corrector(true);
         let ok = self.kktsystem.solve(
