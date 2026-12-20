@@ -854,12 +854,12 @@ impl<T: FloatT> Solver<T> {
             self.info.status = SolverStatus::DualFeasible;
             return Flow::Stop;
         }
-        // Boosts and equality projection also bound s'z. At a
-        // nonzero affine residual this can slightly exceed the objective
-        // gap. Use the existing homogeneous dot to continue the IPM while
-        // there is budget, without repeatedly unscaling the whole point.
+        // A nonzero affine residual can leave s'z above tolerance even
+        // when the objective gap is small. Sampled problems also check
+        // complementarity at the output. Continue in place using the
+        // existing homogeneous dot while there is iteration and time budget.
         if self.info.status == SolverStatus::Solved
-            && self.data.audit_input().is_some()
+            && (self.data.audit_input().is_some() || self.data.sampled.is_some())
             && state.iter < self.settings.max_iter
             && self.info.solve_time <= self.settings.time_limit
         {
@@ -1742,42 +1742,80 @@ impl<T: FloatT> Solver<T> {
 }
 
 #[cfg(test)]
-#[test]
-fn sampled_centering_uses_a_square_only_for_a_homogeneous_rhs() {
+fn sampled_test_problem(rhs: sdpx_arithmetic::Bits256) -> Solver<sdpx_arithmetic::Bits256> {
     use crate::solver::{DefaultSolver, SampledBlock, SupportedConeT::PSDTriangleConeT};
     use num_traits::{One, Zero};
     use sdpx_arithmetic::Bits256 as F;
     let (z, o) = (F::zero(), F::one());
-    let make = |rhs| {
-        DefaultSolver::new_sampled(
-            &CscMatrix::zeros((1, 1)),
-            &[o],
-            &CscMatrix::zeros((3, 1)),
-            &[rhs, z, rhs],
-            &[PSDTriangleConeT(2)],
-            vec![SampledBlock {
-                row_start: 0,
-                column_start: 0,
-                dim: 1,
-                basis_rows: 2,
-                basis_cols: 1,
-                basis: vec![o, o],
-                weights: vec![-o],
-            }],
-            DefaultSettings {
-                verbose: false,
-                presolve_enable: false,
-                ..DefaultSettings::default()
-            },
-        )
-        .unwrap()
-    };
+    DefaultSolver::new_sampled(
+        &CscMatrix::zeros((1, 1)),
+        &[o],
+        &CscMatrix::zeros((3, 1)),
+        &[rhs, z, rhs],
+        &[PSDTriangleConeT(2)],
+        vec![SampledBlock {
+            row_start: 0,
+            column_start: 0,
+            dim: 1,
+            basis_rows: 2,
+            basis_cols: 1,
+            basis: vec![o, o],
+            weights: vec![-o],
+        }],
+        DefaultSettings {
+            verbose: false,
+            presolve_enable: false,
+            ..DefaultSettings::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn sampled_stop_checks_the_dehomogenized_complementarity() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (z, o) = (F::zero(), F::one());
+    let mut solver = sampled_test_problem(o);
+    assert!(solver.data.audit_input().is_none());
+    let mut state = IterationState::new(true);
+    let affinity = crate::solver::cones::SolveAffinityGuard::enter(1);
+    let info = &mut solver.info;
+    info.res_primal = z;
+    info.res_dual = z;
+    info.gap_abs = z;
+    info.gap_rel = z;
+    info.ktratio = z;
+    info.cost_primal = o;
+    info.cost_dual = o;
+    solver.settings.tol_gap_abs = o.scale_pow2(-40);
+    solver.settings.tol_gap_rel = solver.settings.tol_gap_abs;
+    solver.variables.τ = o.scale_pow2(-8);
+    solver.data.equilibration.c = o.scale_pow2(3);
+    // The homogeneous dot is tiny in both cases. After division by
+    // τ² c the first trial misses tolerance by a factor of two.
+    solver.residuals.products.sz = o.scale_pow2(-52);
+    assert!(!solver.terminate(&mut state, &affinity, false).stop());
+    assert_eq!(solver.info.status, SolverStatus::Unsolved);
+    solver.residuals.products.sz = o.scale_pow2(-54);
+    assert!(solver.terminate(&mut state, &affinity, false).stop());
+    assert_eq!(solver.info.status, SolverStatus::Solved);
+}
+
+#[test]
+fn sampled_centering_uses_a_square_only_for_a_homogeneous_rhs() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let (z, o) = (F::zero(), F::one());
     let half = o.scale_pow2(-1);
-    let mut homogeneous = make(z);
+    let mut homogeneous = sampled_test_problem(z);
     assert_eq!(homogeneous.centering_parameter(half), o.scale_pow2(-2));
     homogeneous.settings.centering_floor = half;
     assert_eq!(homogeneous.centering_parameter(half), half);
-    assert_eq!(make(o).centering_parameter(half), o.scale_pow2(-3));
+    assert_eq!(
+        sampled_test_problem(o).centering_parameter(half),
+        o.scale_pow2(-3)
+    );
 }
 
 #[test]
