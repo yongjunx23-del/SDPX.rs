@@ -30,9 +30,19 @@ impl Cost {
     /// a dense border takes O(k t²) work in the parallel Gram kernel.
     fn scalar_gram<T: FloatT>(self, t: usize) -> bool {
         T::IS_MPFR
-            && self.leaves > 1
             && self.leaf3 == self.leaves as u128
-            && 2 * self.links >= self.leaves as u128 * t as u128
+            && super::dense_scalar_panel(self.leaves, t, self.links)
+    }
+
+    fn with_panel<T: FloatT>(mut self, t: usize) -> Self {
+        if self.scalar_gram::<T>(t) {
+            // Scalar leaves keep one sparse Y and one padded Gram panel.
+            // The Gram kernel visits every row of every border column.
+            let slots = self.leaves as u128 * t as u128;
+            self.cells += slots - self.links;
+            self.coupling = slots * (t as u128 + 1);
+        }
+        self
     }
 
     fn work3(self, t: usize) -> u128 {
@@ -358,6 +368,7 @@ pub(super) fn choose<T: FloatT>(
         for (group, cols) in groups.iter().zip(external(k, &owner, groups.len())) {
             cost.add(group.len(), cols.len());
         }
+        let cost = cost.with_panel::<T>(t0);
         if !feasible(cost, t0, amd) {
             return None;
         }
@@ -394,7 +405,7 @@ pub(super) fn choose<T: FloatT>(
         };
         let mut removed = vec![false; nodes.len()];
         let mut labels = vec![NONE; nodes.len()];
-        let base = graph.measure(&removed, &mut labels);
+        let base = graph.measure(&removed, &mut labels).with_panel::<T>(t0);
         // An infeasible baseline must never veto a feasible cut.
         let mut best = feasible(base, t0, amd).then_some((base, t0));
         let mut best_labels = labels.clone();
@@ -413,7 +424,7 @@ pub(super) fn choose<T: FloatT>(
                 t += weight;
             }
             if valid {
-                let score = graph.measure(&removed, &mut labels);
+                let score = graph.measure(&removed, &mut labels).with_panel::<T>(t);
                 let work3 = score.work3(t);
                 if score.leaves > base.leaves
                     && best.is_none_or(|(c, b)| work3 < c.work3(b))

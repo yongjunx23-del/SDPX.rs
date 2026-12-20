@@ -660,6 +660,7 @@ pub(super) fn subtract_contributions<T: FloatT>(
     s: &mut [T],
     t: usize,
     pool: Option<&rayon::ThreadPool>,
+    panel: &mut Vec<T>,
 ) {
     if t == 0 {
         return;
@@ -747,10 +748,11 @@ pub(super) fn subtract_contributions<T: FloatT>(
     // Scalar leaves over a densely coupled border (the singleton subtrees of
     // an elimination-tree arrow): one exact Gram `Yᵀdiag(d⁻¹)Y`, each entry
     // rounded once, replaces a rounded term per leaf and entry.
-    if all_scalar && leaves.len() > 1 && leaves.iter().all(|l| l.product.is_empty()) {
-        let coupled: usize = leaves.iter().map(|l| l.coupled.len()).sum();
-        if 2 * coupled >= leaves.len() * t {
-            return subtract_scalar_leaves(leaves, s, t, pool);
+    if all_scalar {
+        let coupled = leaves.iter().map(|l| l.coupled.len() as u128).sum();
+        if dense_scalar_panel(leaves.len(), t, coupled) {
+            debug_assert!(leaves.iter().all(|l| l.product.is_empty()));
+            return subtract_scalar_leaves(leaves, s, t, pool, panel);
         }
     }
     // Wide-precision residue products: each entry rounds its exact sum once.
@@ -802,20 +804,36 @@ fn subtract_scalar_leaves<T: FloatT>(
     s: &mut [T],
     t: usize,
     pool: Option<&rayon::ThreadPool>,
+    y: &mut Vec<T>,
 ) {
     let k = leaves.len();
-    let mut y = vec![T::zero(); k * t];
-    for (r, leaf) in leaves.iter().enumerate() {
-        for (c, &j) in leaf.coupled.iter().enumerate() {
-            y[r + j * k] = leaf.y[c];
+    // The structural pattern is fixed. Column tiles give each worker
+    // exclusive output and keep each short leaf input contiguous.
+    let timer = crate::receipt::start();
+    y.resize(k * t, T::zero());
+    let tile = pool.map_or(t, |p| t.div_ceil(p.current_num_threads()).max(1));
+    let fill = |(b, dst): (usize, &mut [T])| {
+        let lo = b * tile;
+        let hi = lo + dst.len() / k;
+        for (r, leaf) in leaves.iter().enumerate() {
+            let mut i = leaf.coupled.partition_point(|&c| c < lo);
+            while let Some(&col) = leaf.coupled.get(i).filter(|&&c| c < hi) {
+                dst[(col - lo) * k + r] = leaf.y[i];
+                i += 1;
+            }
         }
+    };
+    match pool {
+        Some(p) => p.install(|| y.par_chunks_mut(k * tile).enumerate().for_each(fill)),
+        None => fill((0, y)),
     }
+    crate::receipt::finish("arrow.scalar_pack", timer);
     let dinv: Vec<T> = leaves.iter().map(|l| l.factor.dinv[0]).collect();
     let mut gram = vec![T::zero(); t * t];
     exact_gram_upper(
         t,
         k,
-        &y,
+        y,
         GramLayout::Columns,
         Some(&dinv[..]),
         &mut gram,

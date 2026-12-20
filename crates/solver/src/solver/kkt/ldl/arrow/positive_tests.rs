@@ -395,3 +395,51 @@ fn positive_separator_fallback() {
     fallback_border::<f64>();
     fallback_border::<Bits128>();
 }
+
+#[test]
+fn scalar_gram_panel_updates_and_rhs_match_qdldl() {
+    type T = sdpx_arithmetic::Bits512;
+    use sdpx_arithmetic::Scalar;
+    let (mut k, signs, _) = shared_kkt::<T>(272, 1, 27, 0);
+    let cfg = CoreSettings::<T>::default();
+    let mut a = ArrowLDLSolver::try_new(&k, &signs, &cfg, 0).unwrap();
+    let mut ref_ldl = QDLDLDirectLDLSolver::new(&k, &signs, &cfg, None);
+    assert!(a.prefer_direct_factor());
+    for threads in [1, 3] {
+        let pool = (threads > 1).then(|| {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap(),
+            )
+        });
+        a.set_pool(pool);
+        for (i, v) in k.nzval.iter_mut().enumerate() {
+            if i % 7 == 0 {
+                *v += T::from_f64(0.00001).unwrap();
+            }
+        }
+        assert!(a.refactor(&k) && a.use_arrow);
+        let ix: Vec<_> = (0..k.nnz()).collect();
+        ref_ldl.update_values(&ix, &k.nzval);
+        assert!(ref_ldl.refactor(&k));
+        for cols in [1, 2, 3] {
+            let b = shared_rhs(k.n, cols);
+            let mut z = vec![T::zero(); k.n * cols];
+            let mut x = z.clone();
+            ref_ldl.solve_many(&k, &mut z, &mut b.clone(), cols);
+            a.solve_many(&k, &mut x, &mut b.clone(), cols);
+            for (sol, rhs) in x.chunks(k.n).zip(b.chunks(k.n)) {
+                let mut err = rhs.to_vec();
+                let one = T::from_i32(1).unwrap();
+                k.sym_up().symv(&mut err, sol, -one, one);
+                assert!(err.norm_inf() < T::from_i32(2).unwrap().powi(-430));
+                let mut one_x = vec![T::zero(); k.n];
+                a.solve(&k, &mut one_x, &mut rhs.to_vec());
+                assert_eq!(one_x, sol);
+            }
+            check_shared_solves(&k, &b, &x, &z);
+        }
+    }
+}

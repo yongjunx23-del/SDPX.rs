@@ -40,6 +40,11 @@ const ARROW_MAX_BYTES: u128 = 512 * 1024 * 1024;
 const ARROW_KKT_FACTOR: u128 = 8;
 /// Smallest single dense leaf admitted to the arrow backend.
 const SINGLE_LEAF_MIN: usize = 16;
+/// Shared by the separator cost, factor choice and scalar Schur update.
+fn dense_scalar_panel(k: usize, t: usize, links: u128) -> bool {
+    t > 0 && k > 1 && 2 * links >= k as u128 * t as u128
+}
+
 /// Trailing columns below which a split factor step runs serially.
 const SPLIT_FACTOR_MIN: usize = 32;
 /// Pivots per panel of the split leaf factor (one join per panel).
@@ -190,6 +195,8 @@ pub struct ArrowLDLSolver<T: FloatT> {
     tf: DenseLeaf<T>,
     tx: Vec<T>,
     batch_tx: Vec<T>,
+    // Dense scalar leaves reuse the exact Gram input for every border RHS.
+    scalar_y: Vec<T>,
     pool: Option<Arc<rayon::ThreadPool>>,
     regularize_count: usize,
     fallback: Option<Box<super::qdldl::QDLDLDirectLDLSolver<T>>>,
@@ -630,6 +637,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             tf: DenseLeaf::new(t, FORWARD_BLOCK),
             tx: vec![T::zero(); t],
             batch_tx: Vec::new(),
+            scalar_y: Vec::new(),
             pool: None,
             regularize_count: 0,
             fallback: None,
@@ -1042,7 +1050,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             let s = &mut self.tf.l;
             let mut apply = |s: &mut [T]| {
                 let timer = crate::receipt::start();
-                subtract_contributions(leaves, scalar, s, t, pool);
+                subtract_contributions(leaves, scalar, s, t, pool, &mut self.scalar_y);
                 crate::receipt::finish("arrow.contribution", timer);
             };
             if let Some(ranks) = &self.ranks {
@@ -1161,6 +1169,12 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // the same leaf order at every thread count.
         let scalar = self.scalar_leaves();
         let leaves = &self.leaves;
+        let panel = &self.scalar_y;
+        let vcol: Vec<T> = if panel.is_empty() {
+            Vec::new()
+        } else {
+            leaves.iter().map(|l| l.v[0]).collect()
+        };
         let partial = self.ranks.as_ref().is_some_and(|r| !r.is_root());
         let couple = |(j, v): (usize, &mut T)| {
             if !partial {
@@ -1168,6 +1182,9 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
             if self.local_cones {
                 *v -= T::dot_fma(class_terms(&self.classes, leaves, j, |leaf, i| &leaf.v[i]));
+            } else if !panel.is_empty() {
+                let k = leaves.len();
+                *v -= T::dot_slices(&panel[j * k..(j + 1) * k], &vcol);
             } else if scalar {
                 *v -= T::dot_fma(
                     leaves[owned.clone()]
@@ -1425,12 +1442,12 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
     fn prefer_direct_factor(&self) -> bool {
         // Independent pivots reduce directly to a dense weighted Gram.
         // A generic sparse factor would repeat the elimination serially.
-        let t = self.trunk.len();
-        t > 0
-            && self.leaves.len() > 1
-            && self.scalar_leaves()
-            && 2 * self.leaves.iter().map(|l| l.coupled.len()).sum::<usize>()
-                >= self.leaves.len() * t
+        self.scalar_leaves()
+            && dense_scalar_panel(
+                self.leaves.len(),
+                self.trunk.len(),
+                self.leaves.iter().map(|l| l.coupled.len() as u128).sum(),
+            )
     }
 
     fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool {
@@ -1507,6 +1524,14 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         let scalar = self.scalar_leaves();
         let tx = &mut self.batch_tx;
         let (leaves, trunk) = (&self.leaves, &self.trunk);
+        let panel = &self.scalar_y;
+        let vcols: Vec<T> = if panel.is_empty() {
+            Vec::new()
+        } else {
+            (0..cols)
+                .flat_map(|c| leaves.iter().map(move |l| l.batch_v[c]))
+                .collect()
+        };
         let rhs: &[T] = b;
         let partial = self.ranks.as_ref().is_some_and(|r| !r.is_root());
         let couple = |(j, row): (usize, &mut [T])| {
@@ -1520,6 +1545,11 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                     *v -= T::dot_fma(class_terms(&self.classes, leaves, j, |leaf, i| {
                         &leaf.batch_v[i * cols + c]
                     }));
+                }
+            } else if !panel.is_empty() {
+                let k = leaves.len();
+                for (v, rhs) in row.iter_mut().zip(vcols.chunks_exact(k)) {
+                    *v -= T::dot_slices(&panel[j * k..(j + 1) * k], rhs);
                 }
             } else if scalar {
                 for (c, v) in row.iter_mut().enumerate() {
