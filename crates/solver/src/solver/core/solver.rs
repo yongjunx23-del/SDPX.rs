@@ -438,7 +438,16 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         let (lo, hi, residual_limit) = if self.data.has_wide_disc_boost() {
             ((1e-2).as_T(), T::one(), (1e-2).as_T())
         } else {
-            ((1e-5).as_T(), (1e-2).as_T(), (1e-3).as_T())
+            // For sampled PSD operators, keep the restart away from a
+            // nearly singular face. A changed interpolation map can turn
+            // a tiny eigenvalue into a short step and extra refinement.
+            let residual = (1e-3).as_T();
+            let floor = if T::IS_MPFR && self.data.sampled.is_some() {
+                residual
+            } else {
+                (1e-5).as_T()
+            };
+            (floor, (1e-2).as_T(), residual)
         };
         self.last_checkpoint_iter = None;
         timeit! {"default start"; {

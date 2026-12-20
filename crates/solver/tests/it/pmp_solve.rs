@@ -75,6 +75,16 @@ fn numeric_sampling_and_refresh_match_file_and_cold_solver() {
     let mut solver = p.into_solver().unwrap();
     solver.solve();
     assert_eq!(solver.solution.status, SolverStatus::Solved);
+    // A parameter change can use an earlier interior point. A continuation
+    // of the identical sampled problem must still take the final iterate.
+    let centered = solver.warm_checkpoint().unwrap().iter();
+    assert!(centered > 0 && centered < solver.snapshot_checkpoint().unwrap().iter());
+    let mut same = make(one, one, one, &grid).into_solver().unwrap();
+    same.warm_start_from(&solver).unwrap();
+    same.solve();
+    assert_eq!(same.solution.status, SolverStatus::Solved);
+    assert_eq!(same.solution.iterations, 0);
+
     let second = SamplingGrid::new(3, one, number("0.42"), vec![]).unwrap();
     for rule in [&grid, &second] {
         let mut q = make(number("1.1"), number("1.3"), number("1.6"), rule);
