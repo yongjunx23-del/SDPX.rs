@@ -2245,12 +2245,34 @@ impl<T: FloatT> PsdBlock<T> {
                 &plan.dense_row_offsets
             } else {
                 slab_offsets_buf.clear();
-                slab_offsets_buf.extend((0..=svec_n).map(|r| r * width));
+                // Columns are sorted by entry count. Keep the full rectangle
+                // whenever any tile could reach accumulate_tile's BLAS cutoff.
+                let last = plan.dense_indices[s1 - 1];
+                if !T::IS_MPFR
+                    && svec_n >= 64
+                    && width >= 8
+                    && self.columns[last].entries.len().saturating_mul(20) >= svec_n
+                {
+                    slab_offsets_buf.extend((0..=svec_n).map(|r| r * width));
+                } else {
+                    slab_suffix_offsets(
+                        &plan.dense_row_offsets,
+                        total_width - s1,
+                        width,
+                        &mut slab_offsets_buf,
+                    );
+                }
                 &slab_offsets_buf
             };
             // Every active row suffix is overwritten; avoid zero-filling the
             // same large tail again when consecutive cones differ in size.
             let needed = dense_row_offsets[svec_n];
+            if !single_slab && needed > plan.dense_vectors.capacity() {
+                // A later slab can contain longer active suffixes. Avoid
+                // doubling the allocation beyond the slab budget.
+                plan.dense_vectors
+                    .reserve_exact(needed - plan.dense_vectors.len());
+            }
             if plan.dense_vectors.len() < needed || !matches!(sink, SchurSink::Add(_)) {
                 plan.dense_vectors.resize(needed, T::zero());
             }
@@ -2643,4 +2665,40 @@ impl<T: FloatT> PsdBlock<T> {
             mat_to_svec(y, &w.mat3);
         })
     }
+}
+
+/// Intersect every active row suffix with a dense slab. `after` columns
+/// of the full axis lie to its right.
+fn slab_suffix_offsets(full: &[usize], after: usize, width: usize, out: &mut Vec<usize>) {
+    out.push(0);
+    let mut end = 0;
+    for row in full.windows(2) {
+        end += (row[1] - row[0]).saturating_sub(after).min(width);
+        out.push(end);
+    }
+}
+
+#[test]
+fn slabs_preserve_all_active_suffixes() {
+    // Empty, full, overlapping and repeated suffixes, including the
+    // final short slab.
+    let starts = [13, 0, 7, 2, 7, 12, 1, 8, 5];
+    let mut full = vec![0usize];
+    for start in starts {
+        full.push(full.last().unwrap() + 13 - start);
+    }
+    let mut seen = [0usize; 9];
+    let mut out = Vec::new();
+    for lo in (0..13).step_by(5) {
+        let hi = (lo + 5).min(13);
+        out.clear();
+        slab_suffix_offsets(&full, 13 - hi, hi - lo, &mut out);
+        assert_eq!(out.len(), full.len());
+        for (i, &start) in starts.iter().enumerate() {
+            let n = out[i + 1] - out[i];
+            assert_eq!(n, (lo..hi).filter(|&c| c >= start).count());
+            seen[i] += n;
+        }
+    }
+    assert_eq!(seen, starts.map(|s| 13 - s));
 }
