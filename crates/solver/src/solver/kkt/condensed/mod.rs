@@ -823,20 +823,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         plan: Option<&crate::algebra::sparse_parallel::SparseParallel>,
         a: &CscMatrix<T>,
         panel: Option<&DenseColumns<T>>,
-        transpose_pool: Option<&rayon::ThreadPool>,
         transpose: bool,
         y: &mut [T],
         x: &[T],
         alpha: T,
         beta: T,
     ) {
-        if transpose
-            && world.is_none()
-            && transpose_pool.is_some()
-            && parallel_csc_transpose_gemv(a, y, x, alpha, beta, transpose_pool)
-        {
-            return;
-        }
         if let (None, Some(panel)) = (world, panel) {
             panel.gemv(transpose, y, x, alpha, beta);
         } else if let (Some(world), Some(plan)) = (world, plan) {
@@ -1446,7 +1438,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 self.sparse_products.as_ref(),
                 &self.A,
                 self.a_panel.as_ref(),
-                self.pool.as_deref().filter(|_| self.eliminated.is_some()),
                 true,
                 &mut self.workx,
                 &self.workz,
@@ -1503,7 +1494,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 self.sparse_products.as_ref(),
                 &self.A,
                 self.a_panel.as_ref(),
-                None,
                 false,
                 &mut self.workz,
                 x,
@@ -1756,7 +1746,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     sparse_products.as_ref(),
                     A,
                     a_panel.as_ref(),
-                    None,
                     true,
                     ex,
                     z,
@@ -1769,7 +1758,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         sparse_products.as_ref(),
                         A,
                         a_panel.as_ref(),
-                        None,
                         false,
                         ez,
                         x,

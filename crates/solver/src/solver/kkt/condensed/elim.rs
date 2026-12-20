@@ -661,6 +661,69 @@ pub(super) fn scale_soc_panel_block<T: FloatT>(
     }
 }
 
+/// Null direction shared by the dense columns of a Lorentz block.
+/// Private columns are free to have all three components.
+#[derive(Copy, Clone)]
+pub(super) struct NullAxis {
+    axis: usize,
+    negative: bool,
+}
+
+impl NullAxis {
+    fn detect<T: FloatT>(
+        pos: &[usize],
+        a: &[T],
+        width: usize,
+        dense: impl Fn(usize) -> bool,
+    ) -> Option<(Self, usize)> {
+        if !T::IS_MPFR || width == 0 || pos.len() != 3 * width {
+            return None;
+        }
+        let entry = |r: usize, c: usize| match pos[r * width + c] {
+            usize::MAX => T::zero(),
+            i => a[i],
+        };
+        let first = (0..width).find(|&j| dense(j) && !entry(0, j).is_zero())?;
+        for axis in [1, 2] {
+            let negative = entry(axis, first) == -entry(0, first);
+            let signed = |x: T| if negative { -x } else { x };
+            if (0..width).all(|j| !dense(j) || signed(entry(axis, j)) == entry(0, j)) {
+                let other = (0..width).any(|j| dense(j) && !entry(3 - axis, j).is_zero());
+                return Some((Self { axis, negative }, 1 + usize::from(other)));
+            }
+        }
+        None
+    }
+
+    /// Rotate the square root of W⁻² so the last coordinate vanishes
+    /// on the dense panel. Writing (x,y,z) in signed axis order, set
+    /// a = w₀ − wᵧ, h = (x − y)/a, r = z − w_z h. The rows
+    /// [(a(x+y) − w_z(z+r))/√2, r, h/√2] / η have squared norm
+    /// (2(w₀x − wᵧy − w_z z)² − x² + y² + z²) / η².
+    fn rotate<T: FloatT>(self, w: &[T], inv: T) -> impl Fn(T, T, T) -> [T; 3] {
+        let signed = move |x: T| if self.negative { -x } else { x };
+        let wy = signed(w[self.axis]);
+        let wz = w[3 - self.axis];
+        let a = if wy > T::zero() {
+            (T::one() + wz * wz) / (w[0] + wy)
+        } else {
+            w[0] - wy
+        };
+        let ai = a.recip();
+        let half = T::FRAC_1_SQRT_2() * inv;
+        let scale = T::SQRT_2() * inv;
+        move |x, y, z| {
+            let y = signed(y);
+            if x == y {
+                return [scale * a.mul_add(x, -(wz * z)), z * inv, T::zero()];
+            }
+            let h = (x - y) * ai;
+            let r = (-wz).mul_add(h, z);
+            [half * a.mul_add(x + y, -(wz * (z + r))), r * inv, half * h]
+        }
+    }
+}
+
 pub(super) enum Source {
     /// Orthant block `block`: row `r` uses `positions[r]` (A positions).
     Orthant {
@@ -671,6 +734,7 @@ pub(super) enum Source {
     /// SOC block `block` with `dim` rows over the union of its columns;
     /// `positions[r·width + c]` is the A position or `usize::MAX`.
     Soc {
+        light: Option<NullAxis>,
         block: usize,
         first: usize,
         width: usize,
@@ -790,6 +854,7 @@ impl<T: FloatT> EliminatedRows<T> {
                         orthant_of.push(None);
                     }
                     sources.push(Source::Soc {
+                        light: None,
                         block: bi,
                         first,
                         width,
@@ -948,6 +1013,7 @@ impl<T: FloatT> EliminatedRows<T> {
             for source in sources {
                 match source {
                     Source::Soc {
+                        light: _,
                         block,
                         first,
                         width,
@@ -993,6 +1059,7 @@ impl<T: FloatT> EliminatedRows<T> {
                             });
                         } else {
                             kept.push(Source::Soc {
+                                light: None,
                                 block,
                                 first,
                                 width,
@@ -1079,6 +1146,30 @@ impl<T: FloatT> EliminatedRows<T> {
         for &i in &owned_fixed_members {
             owned_fixed_row[i] = true;
         }
+        let has_soc_panel = soc_row.iter().any(|&v| v);
+        // Mixed blocks still feed the sparse plan, including their
+        // diagonal and off-panel couplings. Only omit proven zero rows
+        // from the dense Gram matrix.
+        if T::IS_MPFR && !dense.is_empty() {
+            for source in &mut sources {
+                if let Source::Soc {
+                    light,
+                    first,
+                    width,
+                    positions,
+                    ..
+                } = source
+                {
+                    let start = rows[*first].0;
+                    if let Some((basis, count)) =
+                        NullAxis::detect(positions, a_values, *width, |c| in_panel(start + c))
+                    {
+                        *light = Some(basis);
+                        soc_row[*first + count..*first + 3].fill(true);
+                    }
+                }
+            }
+        }
         // Panel rows (rebuilt every assembly), fixed rows, and SOC/PSD2 panel
         // rows are numbered apart.
         let mut index = vec![usize::MAX; rows.len()];
@@ -1122,7 +1213,7 @@ impl<T: FloatT> EliminatedRows<T> {
             filled: false,
             sharded: fixed_sharded,
         });
-        let has_soc_panel = soc_row.iter().any(|&v| v);
+
         let soc_panel = has_soc_panel.then(|| {
             let uniform_dim = soc_blocks
                 .first()
@@ -1302,6 +1393,7 @@ impl<T: FloatT> EliminatedRows<T> {
                 }
             }
             Source::Soc {
+                light,
                 block,
                 first,
                 width,
@@ -1319,6 +1411,20 @@ impl<T: FloatT> EliminatedRows<T> {
                     usize::MAX => T::zero(),
                     q => a[q],
                 };
+                if let Some(basis) = light {
+                    let rotate = basis.rotate(w, inv);
+                    for c in 0..*width {
+                        let col =
+                            rotate(entry(0, c), entry(basis.axis, c), entry(3 - basis.axis, c));
+                        for (r, v) in col.into_iter().enumerate() {
+                            // SAFETY: the block owns these three row spans.
+                            unsafe {
+                                values.put(start + r * width + c, v);
+                            }
+                        }
+                    }
+                    return;
+                }
                 for c in 0..*width {
                     let a0 = entry(0, c);
                     let mut t = T::zero();
@@ -1630,64 +1736,6 @@ impl<T: FloatT> EliminatedRows<T> {
         }
         crate::receipt::finish("elim.plan", timer);
     }
-}
-
-/// Column-parallel exact MPFR `y = alpha * A^T * x + beta * y` directly over
-/// the original CSC matrix `a`. Bit-for-bit identical to `a.t().gemv` for
-/// every worker count, avoiding both compressed-panel discrepancies and
-/// worker-dependent chunk reductions.
-pub(super) fn parallel_csc_transpose_gemv<T: FloatT>(
-    a: &CscMatrix<T>,
-    y: &mut [T],
-    x: &[T],
-    alpha: T,
-    beta: T,
-    pool: Option<&rayon::ThreadPool>,
-) -> bool {
-    if !T::IS_MPFR || a.nnz() < 4 * a.m {
-        return false;
-    }
-    let Some(pool) = pool.filter(|p| p.current_num_threads() > 1) else {
-        return false;
-    };
-    let zero = T::zero();
-    let one = T::one();
-    let eval_col = |(j, yj): (usize, &mut T)| {
-        if beta == zero {
-            *yj = zero;
-        } else if beta == -one {
-            *yj = -*yj;
-        } else if beta != one {
-            *yj *= beta;
-        }
-        if alpha == zero {
-            return;
-        }
-        let (s, e) = (a.colptr[j], a.colptr[j + 1]);
-        if e - s < 4 {
-            for k in s..e {
-                let (v, xv) = (a.nzval[k], x[a.rowval[k]]);
-                if alpha == one {
-                    *yj += v * xv;
-                } else if alpha == -one {
-                    *yj -= v * xv;
-                } else {
-                    *yj += alpha * v * xv;
-                }
-            }
-            return;
-        }
-        let terms = (s..e).map(|k| (&a.nzval[k], &x[a.rowval[k]]));
-        *yj = crate::algebra::wide_output(*yj, terms, alpha, one);
-    };
-    pool.install(|| {
-        y.par_iter_mut()
-            .enumerate()
-            .take(a.n)
-            .with_min_len(a.n.div_ceil(4 * pool.current_num_threads()).clamp(1, 4))
-            .for_each(eval_col);
-    });
-    true
 }
 
 /// Shortest eliminated row a `RowPanel` considers.
@@ -2004,6 +2052,63 @@ impl OrthantPlan {
 mod soc3_rank2_tests {
     use super::*;
     #[test]
+    fn mixed_soc_null_axis_preserves_all_gram_entries() {
+        use num_traits::{FloatConst, One, Zero};
+        use sdpx_arithmetic::{Bits512 as T, Scalar};
+        let one = T::one();
+        let zero = T::zero();
+        let two = one + one;
+        let eps = two.powi(-430);
+        let pos: Vec<_> = (0..9).collect();
+        for axis in [1, 2] {
+            for sign in [one, -one] {
+                let mut a = vec![zero; 9];
+                a[..3].copy_from_slice(&[one, -two, one]);
+                a[axis * 3..axis * 3 + 3].copy_from_slice(&[sign, -sign * two, -sign]);
+                let other = 3 - axis;
+                a[other * 3 + 2] = two;
+                let dense = |j| j < 2;
+                let (_, rank) = NullAxis::detect(&pos, &a, 3, dense).unwrap();
+                assert_eq!(rank, 1);
+                a[other * 3 + 1] = -one;
+                let (basis, rank) = NullAxis::detect(&pos, &a, 3, dense).unwrap();
+                assert_eq!(rank, 2);
+                assert_eq!(basis.axis, axis);
+                assert!(NullAxis::detect(&pos, &a, 3, |_| true).is_none());
+                let mut w = [zero, two, -one];
+                w[0] = (one + w[1] * w[1] + w[2] * w[2]).sqrt();
+                let inv = one / two;
+                let rotate = basis.rotate(&w, inv);
+                let cols: Vec<_> = (0..3)
+                    .map(|c| rotate(a[c], a[axis * 3 + c], a[other * 3 + c]))
+                    .collect();
+                for i in 0..3 {
+                    if i < 2 {
+                        assert_eq!(cols[i][2], zero);
+                    }
+                    let r = |j| w[0] * a[j] - w[1] * a[j + 3] - w[2] * a[j + 6];
+                    for j in 0..3 {
+                        let full = inv
+                            * inv
+                            * (two * r(i) * r(j) - a[i] * a[j]
+                                + a[i + 3] * a[j + 3]
+                                + a[i + 6] * a[j + 6]);
+                        assert!((full - T::dot_slices(&cols[i], &cols[j])).abs() < eps);
+                    }
+                }
+                // Near a null direction, direct subtraction would lose the leading term.
+                let h = two.powi(300);
+                let mut w = [h, zero, zero];
+                w[axis] = sign * h;
+                let v = basis.rotate(&w, one)(one, sign, zero);
+                assert_eq!(v[0], T::SQRT_2() / (h + h));
+                a[axis * 3] += eps;
+                assert!(NullAxis::detect(&pos, &a, 3, dense).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn cyclic_owners_cover_triangle_once() {
         for ranks in 2..=11 {
             for n in [ranks, ranks + 1, 31, 67, 192] {
@@ -2253,10 +2358,10 @@ mod soc3_rank2_tests {
     }
 
     #[test]
-    fn transpose_gemv_exact_across_worker_counts_4a() {
+    fn transpose_gemv_balances_dense_and_short_columns() {
         use num_traits::{One, Zero};
         use sdpx_arithmetic::Scalar;
-        // Review 4a counterexample at 256 bits:
+        // A long dot with catastrophic cancellation, followed by singletons.
         // 64 consecutive 3D SOC blocks, 4 dense columns, a_0 = a_1, a_2[0] = 1,
         // x has H = 2^260 at row 3*0+2, -H at row 3*32+2, 1 at row 3*33+2.
         // Exact dot product = 1; must be bit-for-bit identical for 1, 2, 4 workers
@@ -2264,7 +2369,7 @@ mod soc3_rank2_tests {
         type T = sdpx_arithmetic::Bits256;
         let n_blocks = 64usize;
         let m = 3 * n_blocks;
-        let n = 4usize;
+        let n = 260usize;
         let one = T::one();
         let zero = T::zero();
         let two = one + one;
@@ -2274,7 +2379,7 @@ mod soc3_rank2_tests {
         let mut rowval = Vec::new();
         let mut nzval = Vec::new();
         colptr.push(0);
-        for c in 0..n {
+        for c in 0..4 {
             for b in 0..n_blocks {
                 rowval.push(3 * b);
                 nzval.push(one);
@@ -2282,6 +2387,13 @@ mod soc3_rank2_tests {
                 nzval.push(one);
                 rowval.push(3 * b + 2);
                 nzval.push(if c == 0 { one } else { zero });
+            }
+            colptr.push(rowval.len());
+        }
+        for j in 4..n {
+            if j % 5 != 0 {
+                rowval.push(j % m);
+                nzval.push(one);
             }
             colptr.push(rowval.len());
         }
@@ -2303,10 +2415,19 @@ mod soc3_rank2_tests {
                     .build()
                     .unwrap();
                 let mut y = vec![init0; n];
-                let handled = parallel_csc_transpose_gemv(&a, &mut y, &x, alpha, beta, Some(&pool));
-                if !handled {
-                    a.t().gemv(&mut y, &x, alpha, beta);
-                }
+                let mut plan = crate::algebra::sparse_parallel::SparseParallel::new(&a);
+                plan.configure(&a, Some(Arc::new(pool)));
+                CondensedKKTSolver::sparse_gemv(
+                    None,
+                    Some(&plan),
+                    &a,
+                    None,
+                    true,
+                    &mut y,
+                    &x,
+                    alpha,
+                    beta,
+                );
                 assert_eq!(
                     y, y_ref,
                     "transpose gemv mismatch for workers={workers}, alpha={alpha}, beta={beta}"
