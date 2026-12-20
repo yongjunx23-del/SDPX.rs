@@ -1470,13 +1470,13 @@ impl<T: FloatT> Oracle<T> {
         Some(cholesky_norm(w.len(), l, w))
     }
 
-    /// An upper bound on v' S₀⁻¹ v that costs only O(m³ + m² k + m k²).
+    /// Bounds on vᵀ S₀⁻¹ v in O(m³ + m²k + mk² + k²) work.
     /// Partition S₀ by the rectangular H and symmetric (A,C) coordinates.
     /// The curvature of G is PSD, so after eliminating its positive H block
     /// U=2 diag(ñ) ⊗ Ŵ_UU the remaining Hessian dominates the logdet
     /// Hessian D. Complete the square before dropping the curvature. Simply
     /// ignoring H or the off-diagonal blocks would give an unsafe dual test.
-    fn schur_upper(&mut self, v: &[T]) -> Option<T> {
+    fn schur_bounds(&mut self, v: &[T]) -> Option<(T, T)> {
         let (m, k) = (self.rows.m, self.rows.k());
         let (mk, tk) = (m * k, triangular_number(k));
         let mut reduced = v[mk..].to_vec();
@@ -1523,29 +1523,43 @@ impl<T: FloatT> Oracle<T> {
                 }
             }
         }
+        // Restrict the remaining solve to A = diag(a), C = Λ diag(a).
+        // H = B̂ diag(a) makes the perspective affine along each column
+        // ray. After eliminating H its curvature vanishes there, leaving
+        // the logdet metric 2 ||a||². Restricting the variational maximum
+        // of 2 vᵀx − xᵀ S₀ x therefore gives a lower bound.
+        let half: T = (0.5).as_T();
+        let mut lower = upper;
         for j in 0..k {
+            let p = tri(j, j);
+            let sum = self.vv.lam[j].mul_add(reduced[tk + p], reduced[p]);
+            lower += (half * sum) * sum;
             for i in 0..=j {
                 let p = tri(i, j);
                 let (a, c) = (reduced[p], reduced[tk + p]);
                 upper += a * a + (c * self.vv.lam[i]) * (c * self.vv.lam[j]);
             }
         }
-        upper.is_finite().then_some(upper)
+        upper.is_finite().then_some((lower, upper))
     }
 
     /// `ok(⟨z, (∇²F)⁻¹z⟩)` for a monotone `ok` (true below a limit): the
-    /// T part t is a lower bound, else S₀'s factor decides.
+    /// T term alone can reject. Factor S₀ only if the bounds overlap the limit.
     pub(crate) fn dual_ok(&mut self, z: &[T], ok: impl Fn(T) -> bool) -> bool {
         let (t, v) = self.dual_parts(z);
         if !ok(t) {
             return false;
         }
         if self.s0l.is_none() {
-            if let Some(q) = self.schur_upper(&v) {
+            if let Some((lo, hi)) = self.schur_bounds(&v) {
                 let guard: T = (8 * self.ny() + 16).as_T();
-                let upper = (t + q) * (T::one() + guard * T::epsilon());
+                let upper = (t + hi) * (T::one() + guard * T::epsilon());
                 if upper.is_finite() && ok(upper) {
                     return true;
+                }
+                let lower = (t + lo) * (T::one() - guard * T::epsilon());
+                if lower.is_finite() && lower <= upper && !ok(lower) {
+                    return false;
                 }
             }
         }

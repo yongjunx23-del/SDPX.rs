@@ -306,8 +306,17 @@ fn bordered_logdet_bound_brackets_the_factor_and_skips_central_trials() {
             for seed in 1..=7 {
                 let w: Vec<T> = cast(&direction(s.len(), seed * 17));
                 let (t, r) = central.dual_parts(&w);
-                let bound = t + central.schur_upper(&r).unwrap();
+                let (lo, hi) = central.schur_bounds(&r).unwrap();
+                let bound = t + hi;
                 let exact = reference.dual_form(&w).unwrap();
+                assert!(t + lo <= exact * (T::one() + guard));
+                if lo > guard * exact {
+                    // The T term passes, but the restricted direction
+                    // already excludes this trial without a factor.
+                    let threshold = t + lo / (2.).as_T();
+                    assert!(!central.dual_ok(&w, |q| q < threshold));
+                    assert!(central.s0l.is_none() && central.k3.is_empty());
+                }
                 assert!(
                     bound >= exact * (T::one() - guard),
                     "({n},{m}): {bound} < {exact}"
