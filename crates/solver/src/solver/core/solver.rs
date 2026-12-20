@@ -434,9 +434,10 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.last_iterate_meta = None;
         self.centered_warm_snapshot = None;
         // Strong Lorentz boosts leave very little dual headroom near the
-        // boundary. Save the earlier interior point for parameter changes.
+        // boundary. For repeated objective changes prefer a checkpoint
+        // with at least 10% relative gap under the same residual gate.
         let (lo, hi, residual_limit) = if self.data.has_wide_disc_boost() {
-            ((1e-2).as_T(), T::one(), (1e-2).as_T())
+            ((1e-1).as_T(), T::one(), (1e-2).as_T())
         } else {
             // For sampled PSD operators, keep the restart away from a
             // nearly singular face. A changed interpolation map can turn
