@@ -26,6 +26,8 @@
 //! of the quadratic form in O(n³) (`dual_form`); it is exact on the central
 //! path, where z ∝ −∇f(s).
 
+mod matrix_free;
+
 use super::ore_linalg::*;
 use super::*;
 use crate::algebra::*;
@@ -36,7 +38,7 @@ use crate::algebra::*;
 /// cone uses only Hessian products Hs⁻¹ = μ∇²f (O(n³)): the condensed KKT
 /// eliminates it with its rows scaled by Hs⁻¹ (`hess_mul`), its combined
 /// shift is returned so scaled, and its dual test brackets the exact form
-/// by conjugate gradients on S₀ (`Oracle::dual_ok`) without a factor.
+/// by conjugate gradients without factoring S₀.
 pub(crate) fn matrix_free<T: FloatT>(n: usize) -> bool {
     let m2 = (n * (n + 1)) as u128;
     (!T::IS_MPFR && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 30
@@ -1336,12 +1338,17 @@ impl<T: FloatT> Oracle<T> {
         self.schur_norm(w).is_some_and(|q| ok(t + q))
     }
 
-    /// `ok(t + wᵀS₀⁻¹w)` for a matrix-free cone, which never factors S₀:
-    /// conjugate gradients on `S₀ x = w` preconditioned by `B`, with Gauss
-    /// (lower) and Gauss–Radau (upper) quadrature bounds of `wᵀS₀⁻¹w`
-    /// (Meurant & Tichý, CGQ). `S₀ ⪰ B⁻¹` puts `B S₀`'s spectrum at or above 1,
-    /// the prescribed node; bounds take one `S₀` product per step.
+    /// Matrix-free inverse norm test. MPFR uses the dual minimum and
+    /// verifies the bounds directly. The fallback and binary64 use CG
+    /// on S₀ preconditioned by B, with Gauss and Gauss–Radau bounds
+    /// (Meurant & Tichý, CGQ). S₀ ⪰ B⁻¹ fixes the prescribed node at 1.
     fn dual_ok_free(&mut self, t: T, w: &[T], b: &[T], ok: impl Fn(T) -> bool) -> bool {
+        if T::IS_MPFR {
+            self.ensure_d2();
+            if let Some(answer) = matrix_free::Curvature::new(self).test(t, w, b, &ok) {
+                return answer;
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if crate::algebra::has_avx2_fma() {
             // SAFETY: CPU supports AVX2 and FMA.
@@ -2256,7 +2263,10 @@ where
         let αmax = kkt.map_or(αmax, |f| f * αmax);
         let m2 = n * (n + 1);
         let trial_bytes = if self.matrix_free() {
-            2 * n.pow(3) * std::mem::size_of::<T>()
+            // The MPFR dual test also holds the column kernels and their
+            // block preconditioner while building the trial witness.
+            let cubes = if T::IS_MPFR { 4 } else { 2 };
+            cubes * n.pow(3) * std::mem::size_of::<T>()
         } else {
             2 * m2 * m2 * std::mem::size_of::<T>()
         };

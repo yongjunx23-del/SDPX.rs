@@ -264,15 +264,24 @@ impl<T: FloatT> OreElimBlock<T> {
         }
         let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
         self.gram.resize(d * d, T::zero());
+        let OreScaling::Full(full) = cone else {
+            unreachable!()
+        };
+        let products = T::IS_MPFR.then(|| full.column_products());
         let scratch = || (vec![T::zero(); dim], vec![T::zero(); dim]);
         let column = |(v, u): &mut (Vec<T>, Vec<T>), (k, g): (usize, &mut [T])| {
             let span = ptr[k]..ptr[k + 1];
             for (&r, &p) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
                 v[r] = values[p];
             }
-            cone.hess_mul(u, v);
-            for &r in &nz[span] {
-                v[r] = T::zero();
+            if let Some(product) = &products {
+                product(v, u, &nz[span]);
+                v.fill(T::zero());
+            } else {
+                cone.hess_mul(u, v);
+                for &r in &nz[span] {
+                    v[r] = T::zero();
+                }
             }
             for (i, gi) in g.iter_mut().enumerate() {
                 let ispan = ptr[i]..ptr[i + 1];
