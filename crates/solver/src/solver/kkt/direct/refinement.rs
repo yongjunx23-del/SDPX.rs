@@ -422,8 +422,37 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// 4 eps(T) ‖ |K| |x| ‖∞. Compute the scale in T, including the
     /// symmetric mirrors, without keeping a binary64 copy of K.
     fn rounding_floor(&mut self, x: &[T]) -> T {
+        let mut acc = vec![T::zero(); self.KKT.n];
+        self.absolute_product(x, &mut acc);
+        if !acc.is_finite() {
+            return T::nan();
+        }
+        acc.norm_inf() * (T::epsilon() * (4.0).as_T())
+    }
+
+    fn absolute_product(&mut self, x: &[T], acc: &mut [T]) {
         let kkt = &self.KKT;
-        let mut acc = vec![T::zero(); kkt.n];
+        if let (Some(rows), Some(pool), MatrixTriangle::Triu) = (
+            self.exact_rows.as_ref().filter(|r| r.packed == 0),
+            self.residual_pool.as_deref(),
+            self.KKTuplo,
+        ) {
+            // The upper CSC scatter visits each row's own column first,
+            // then incoming mirrors in increasing column order. Keep that
+            // rounding order while assigning independent rows to workers.
+            use rayon::prelude::*;
+            pool.install(|| {
+                acc.par_iter_mut().enumerate().for_each(|(i, sum)| {
+                    for p in kkt.colptr[i]..kkt.colptr[i + 1] {
+                        *sum += kkt.nzval[p].abs() * x[kkt.rowval[p]].abs();
+                    }
+                    for &(p, j) in &rows.entries[rows.ptr[i]..rows.ptr[i + 1]] {
+                        *sum += kkt.nzval[p as usize].abs() * x[j as usize].abs();
+                    }
+                });
+            });
+            return;
+        }
         let mut start = 0;
         if let Some((ptr, values)) = self.ldlsolver.packed_schur_mut() {
             start = ptr.len() - 1;
@@ -447,10 +476,6 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 }
             }
         }
-        if !acc.is_finite() {
-            return T::nan();
-        }
-        acc.norm_inf() * (T::epsilon() * (4.0).as_T())
     }
 
     /// `e = b − K·x` (or `−K·x` when `b` is `None`) and its infinity norm for
@@ -1016,6 +1041,49 @@ mod tests {
     use crate::solver::kkt::KKTSolver;
     use num_traits::{One, Zero};
     use sdpx_arithmetic::{Bits256, Scalar};
+
+    #[test]
+    fn parallel_rounding_floor_preserves_csc_order() {
+        type T = Bits256;
+        let n = 4;
+        let half = T::one() / (T::one() + T::one());
+        let small = half * T::epsilon();
+        let p = CscMatrix::new(
+            n,
+            n,
+            vec![0, 1, 3, 5, 7],
+            vec![0, 0, 1, 1, 2, 1, 3],
+            vec![half, -half, half, small, -half, -small, half],
+        );
+        let a = CscMatrix::zeros((0, n));
+        let cones = CompositeCone::new(&[]);
+        let mut solver = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &CoreSettings::default());
+        assert_eq!(solver.KKTuplo, MatrixTriangle::Triu);
+        solver.exact_rows = Some(ExactRows::new(&solver.KKT, 0));
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        // Row 1 adds two half-ulp terms after reaching one. Regrouping
+        // the mirrors would change the sum by one ulp.
+        let mut x = vec![-T::one(), T::one(), T::one(), -T::one()];
+        for scale in [T::one(), half.powi(-1500), half.powi(1500)] {
+            x[0] = -scale;
+            solver.residual_pool = None;
+            let mut serial = vec![T::zero(); n];
+            solver.absolute_product(&x, &mut serial);
+            let expected = solver.rounding_floor(&x);
+            solver.residual_pool = Some(pool.clone());
+            let mut parallel = vec![T::zero(); n];
+            solver.absolute_product(&x, &mut parallel);
+            assert_eq!(serial, parallel);
+            assert_eq!(expected, solver.rounding_floor(&x));
+        }
+        x[2] = T::nan();
+        assert!(solver.rounding_floor(&x).is_nan());
+    }
 
     #[test]
     fn mixed_refinement_handles_extreme_exponents_around_f64_max_over_4() {
