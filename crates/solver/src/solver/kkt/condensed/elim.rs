@@ -1165,9 +1165,17 @@ impl<T: FloatT> EliminatedRows<T> {
                 pool.and_then(|p| crate::algebra::scratch::spread_vec(len, |_| T::zero(), p))
                     .unwrap_or_else(|| vec![T::zero(); len])
             };
-            // Stream both operands. Keep indices into the original CSC
-            // instead of a second MPFR copy of every coefficient.
-            let indexed = panel_rows < k_soc;
+            // Rank-two blocks read directly from CSC. When they cover most
+            // rows, gather the remaining blocks into per-worker scratch
+            // instead of caching a second MPFR copy of the whole panel.
+            let indexed = panel_rows < k_soc
+                || (T::IS_MPFR
+                    && soc_blocks
+                        .iter()
+                        .filter(|b| b.kind == PanelBlockKind::Soc3Rank2)
+                        .map(|b| b.dim)
+                        .sum::<usize>()
+                        > k_soc / 2);
             SocPanel {
                 blocks: soc_blocks,
                 k: k_soc,

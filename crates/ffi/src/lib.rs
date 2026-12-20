@@ -421,7 +421,21 @@ impl<T: Scalar> Typed<T> {
                 sampled_blocks(blocks)?,
                 settings,
             ),
-            None => T::precompiled_new(&p, &q, &a, &b, &cones, settings),
+            // The wire decoder already owns these arrays. Move them into
+            // setup so equilibration can reuse their storage, especially
+            // for dense wide-precision constraint matrices.
+            None => T::precompiled_binary_into_solver(
+                BinaryProblem {
+                    P: p,
+                    q,
+                    A: a,
+                    b,
+                    cones,
+                    sampled: Vec::new(),
+                    settings_json: Vec::new(),
+                },
+                settings,
+            ),
         }
         .map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
