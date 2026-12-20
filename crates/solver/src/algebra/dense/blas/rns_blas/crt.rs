@@ -2104,6 +2104,16 @@ impl ChunkedSlots {
         })
     }
 
+    /// Maximum number of upper-triangle entries in this exponent window.
+    pub(super) fn capacity(
+        groups: impl Iterator<Item = (i128, usize)> + Clone,
+        max_slots: usize,
+    ) -> Option<usize> {
+        let base = groups.clone().map(|(e, _)| e).min().unwrap_or(0);
+        i64::try_from(base).ok()?;
+        Some(max_slots / Self::width(base, groups)?)
+    }
+
     fn width(base: i128, groups: impl Iterator<Item = (i128, usize)>) -> Option<usize> {
         let mut top = 0;
         for (exp, bits) in groups {

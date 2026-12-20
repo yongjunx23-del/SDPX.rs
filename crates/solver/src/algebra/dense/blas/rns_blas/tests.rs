@@ -1771,3 +1771,32 @@ fn row_panel_odd_depth_and_partial_columns_match_exact_dots() {
         }
     }
 }
+
+#[test]
+fn syrk_replays_complete_dots_under_a_small_slot_budget() {
+    let (m, k) = (37, 549);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    type T = F<8>;
+    let mut b = vec![T::zero(); k * m];
+    for (p, v) in b.iter_mut().enumerate() {
+        let value = T::from_f64((p % 19) as f64 - 9.25).unwrap() / T::from_f64(3.).unwrap();
+        *v = value.scale_pow2([0, 79, -131, 299, -9][p / m % 5]);
+    }
+    let marker = T::from_f64(-123.5).unwrap();
+    let mut expected = vec![marker; m * m];
+    for j in 0..m {
+        for i in 0..=j {
+            expected[j * m + i] = T::dot_fma((0..k).map(|r| (&b[r * m + i], &b[r * m + j])));
+        }
+    }
+    for lanes in [None, Some(&pool)] {
+        let mut got = vec![marker; m * m];
+        // This many slots cannot store even the unshifted triangle.
+        assert!(gemm::syrk_rows_bounded(m, &b, &mut got, lanes, 4096));
+        assert_eq!(got, expected);
+        assert!(!gemm::syrk_rows_bounded(m, &b, &mut got, lanes, 1));
+    }
+}

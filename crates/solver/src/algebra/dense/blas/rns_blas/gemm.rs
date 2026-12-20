@@ -1156,7 +1156,41 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     if m == 0 {
         return true;
     }
-    syrk_panels(m, 0..m, out, pool, 0, |push| push(b))
+    syrk_rows_bounded(m, b, out, pool, SLOT_BUDGET)
+}
+
+/// A resident operand can be replayed. If the exact exponent window
+/// exceeds the slot budget, split the output triangle into column slabs
+/// of similar area. Each entry still sees every input row before rounding.
+pub(super) fn syrk_rows_bounded<const N: usize>(
+    m: usize,
+    b: &[F<N>],
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+    budget: usize,
+) -> bool {
+    let tri = |n: usize| n * (n + 1) / 2;
+    let (mut start, mut end) = (0, m);
+    let mut capacity = tri(m);
+    while start < m {
+        match syrk_columns(m, start..end, out, pool, budget, |push| push(b)) {
+            Ok(()) => start = end,
+            // A column cannot be split. A non-budget failure has no
+            // suggested capacity and goes directly to exact dots.
+            Err(limit) if limit >= m && limit < tri(end) - tri(start) => capacity = limit,
+            Err(_) => return false,
+        }
+        if start == m {
+            break;
+        }
+        let remaining = tri(m) - tri(start);
+        let target = remaining.div_ceil(remaining.div_ceil(capacity));
+        end = start + 1;
+        while end < m && tri(end + 1) - tri(start) <= target {
+            end += 1;
+        }
+    }
+    true
 }
 
 /// Feed consecutive row panels into one integer accumulator. A window
@@ -1173,13 +1207,33 @@ pub(crate) fn syrk_panels<const N: usize>(
     if columns.is_empty() {
         return true;
     }
+    // A streamed operand can trade its saved bytes for a wider accumulator.
+    let max_slots = SLOT_BUDGET.saturating_add(saved_bytes / std::mem::size_of::<i128>());
+    syrk_columns(m, columns, out, pool, max_slots, generate).is_ok()
+}
+
+fn syrk_columns<const N: usize>(
+    m: usize,
+    columns: std::ops::Range<usize>,
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+    max_slots: usize,
+    generate: impl FnOnce(&mut dyn FnMut(&[F<N>]) -> bool) -> bool,
+) -> Result<(), usize> {
     let timer = crate::receipt::start();
     let mut acc = None;
-    // The exact accumulator can use the memory saved by streaming the
-    // operand. Wider windows must obey the same limit as the first one.
-    let max_slots = SLOT_BUDGET.saturating_add(saved_bytes / std::mem::size_of::<i128>());
-    let ok =
-        generate(&mut |rows| accumulate_rows(m, columns.clone(), rows, pool, &mut acc, max_slots));
+    let mut limit = 0;
+    let ok = generate(&mut |rows| {
+        accumulate_rows(
+            m,
+            columns.clone(),
+            rows,
+            pool,
+            &mut acc,
+            max_slots,
+            &mut limit,
+        )
+    });
     if ok {
         if let Some(slots) = acc {
             slots.finish(out, &split_plan(pool, u128::MAX));
@@ -1190,7 +1244,7 @@ pub(crate) fn syrk_panels<const N: usize>(
         }
     }
     crate::receipt::finish("rns.syrk_rows", timer);
-    ok
+    ok.then_some(()).ok_or(limit)
 }
 
 struct RowGroup {
@@ -1208,6 +1262,7 @@ fn accumulate_rows<const N: usize>(
     pool: Option<&rayon::ThreadPool>,
     acc: &mut Option<ChunkedSlots>,
     max_slots: usize,
+    limit: &mut usize,
 ) -> bool {
     debug_assert!(m > 0 && b.len() % m == 0);
     let k = b.len() / m;
@@ -1345,7 +1400,10 @@ fn accumulate_rows<const N: usize>(
             return false;
         }
     } else {
-        *acc = ChunkedSlots::for_columns(m, columns.clone(), bounds, &split, max_slots);
+        *acc = ChunkedSlots::for_columns(m, columns.clone(), bounds.clone(), &split, max_slots);
+        if acc.is_none() {
+            *limit = ChunkedSlots::capacity(bounds, max_slots).unwrap_or(0);
+        }
     }
     let Some(slots) = acc.as_ref() else {
         return false;
