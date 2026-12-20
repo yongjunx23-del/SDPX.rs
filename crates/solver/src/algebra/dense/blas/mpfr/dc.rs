@@ -406,10 +406,6 @@ fn dc_recurse<const N: usize>(
 
     // Active problem in ascending order of d_act: D_act + rho_s * z_act * z_act^T.
     let d_act: Vec<F<N>> = act_idx.iter().map(|&j| d_s[j]).collect();
-    let d_f64: Vec<f64> = d_act
-        .iter()
-        .map(|v| v.to_f64().unwrap_or(f64::NAN))
-        .collect();
     let z_act: Vec<F<N>> = act_idx.iter().map(|&j| v_all[j]).collect();
     let z2_act: Vec<F<N>> = z_act.iter().map(|&v| v * v).collect();
     let z2_f64: Vec<f64> = z2_act
@@ -470,7 +466,7 @@ fn dc_recurse<const N: usize>(
     // private and retain the same split granularity and collection order.
     let root = |sc: &mut SecularScratch<N>, (k, u_col): (usize, &mut [F<N>])| {
         let (orig, tau, cached_invs) = solve_secular_root(
-            &d_act, &d_f64, &z2_act, &z2_f64, &z2_m2, &z2_m4, &z2_m8, rho_s, rho_f64, k, eps,
+            &d_act, &z2_act, &z2_f64, &z2_m2, &z2_m4, &z2_m8, rho_s, rho_f64, k, eps,
             &order_act, u_col, sc,
         )?;
         let lam = d_act[orig] + tau;
@@ -1163,7 +1159,6 @@ fn warm_start_f64(
 #[allow(clippy::too_many_arguments)]
 fn solve_secular_root<const N: usize>(
     d: &[F<N>],
-    d_f64: &[f64],
     z2: &[F<N>],
     z2_f64: &[f64],
     z2_m2: &[F<2>],
@@ -1339,70 +1334,29 @@ fn solve_secular_root<const N: usize>(
             }
             tau = next;
         }
-        return Ok((orig, (lo + hi) * half, false));
+        return Err(());
     }
 
-    // Interior root: λ in (d[k], d[k+1]).
-    // Certify the sign of `f(mid)` in f64 first; only fall back to MPFR when
-    // `f(mid)` is near zero or ill-conditioned in f64.
-    let gap = d[k + 1] - d[k];
-    let f_mid_nonneg = {
-        let mid_f64 = d_f64[k] + 0.5 * (d_f64[k + 1] - d_f64[k]);
-        let mut s_f64 = 0.0f64;
-        let mut abs_f64 = 0.0f64;
-        let mut ok_f64 = mid_f64.is_finite()
-            && mid_f64 > d_f64[k]
-            && mid_f64 < d_f64[k + 1]
-            && rho_f64.is_finite();
-        if ok_f64 {
-            for j in 0..r {
-                let den = d_f64[j] - mid_f64;
-                if den == 0.0 || !den.is_finite() {
-                    ok_f64 = false;
-                    break;
-                }
-                let term = z2_f64[j] / den;
-                s_f64 += term;
-                abs_f64 += term.abs();
-            }
-        }
-        let val_f64 = 1.0 + rho_f64 * s_f64;
-        let scale_f64 = 1.0 + rho_f64 * abs_f64;
-        if ok_f64 && val_f64.is_finite() && scale_f64.is_finite() && val_f64.abs() > 1e-6 * scale_f64 {
-            val_f64 >= 0.0
-        } else {
-            let mid = d[k] + gap * half;
-            // Only this rare midpoint fallback needs denominators at N <= 16.
-            sc.denoms.resize(r, F::zero());
-            for j in 0..r {
-                sc.denoms[j] = d[j] - mid;
-            }
-            let f_mid = if batch_recip(&sc.denoms, &mut sc.prefix, &mut sc.invs) {
-                let mut s = F::zero();
-                for j in 0..r {
-                    s += z2[j] * sc.invs[j];
-                }
-                F::one() + rho * s
-            } else {
-                let mut s = F::one();
-                for j in 0..r {
-                    s += (rho * z2[j]) / sc.denoms[j];
-                }
-                s
-            };
-            f_mid >= F::zero()
-        }
-    };
-
-    let (orig, mut lo, mut hi) = if f_mid_nonneg {
-        (k, F::zero(), gap * half)
+    // Choose the half interval at working precision. Absolute f64 poles
+    // can be only a few ulps apart. Subtracting their rounded midpoint
+    // can then reverse the sign, permanently excluding the desired root.
+    // Shift first so even a tight gap retains its two opposite half-widths.
+    let mid = (d[k + 1] - d[k]) * half;
+    for (delta, &pole) in sc.delta.iter_mut().zip(d) {
+        *delta = pole - d[k];
+    }
+    sc.shifted_inverses(mid)?;
+    let sign = F::one() + rho * F::dot_slices(z2, &sc.invs);
+    let (orig, mut lo, mut hi) = if sign >= F::zero() {
+        (k, F::zero(), mid)
     } else {
-        (k + 1, -(gap * half), F::zero())
+        for (delta, &pole) in sc.delta.iter_mut().zip(d) {
+            *delta = pole - d[k + 1];
+        }
+        (k + 1, -mid, F::zero())
     };
-    for j in 0..r {
-        let dj = d[j] - d[orig];
-        sc.delta[j] = dj;
-        sc.delta_f64[j] = dj.to_f64().unwrap_or(f64::NAN);
+    for (dst, delta) in sc.delta_f64.iter_mut().zip(&sc.delta) {
+        *dst = delta.to_f64().unwrap_or(f64::NAN);
     }
     let lo_f64 = lo.to_f64().unwrap_or(f64::NAN);
     let hi_f64 = hi.to_f64().unwrap_or(f64::NAN);
@@ -1574,5 +1528,47 @@ fn solve_secular_root<const N: usize>(
         }
         tau = next;
     }
-    Ok((orig, (lo + hi) * half, false))
+    // Let the caller use QL if the secular iteration exhausted its budget.
+    Err(())
+}
+
+#[test]
+fn secular_bracket_keeps_the_root_between_clustered_poles() {
+    // The midpoint of an odd three-ulp gap rounds towards one endpoint
+    // in f64. A sign test on that rounded value selects the wrong half.
+    type T = F<8>;
+    let zero = T::zero();
+    let one = T::one();
+    let two = one + one;
+    let rho = T::from_f64(0.25).unwrap();
+    let z2 = [T::from_f64(0.5625).unwrap(), T::from_f64(0.4375).unwrap()];
+    for offset in [0, 1] {
+        let a = one + T::from_f64(offset as f64 * f64::EPSILON).unwrap();
+        let gap = T::from_f64(3.0 * f64::EPSILON).unwrap();
+        let d = [a, a + gap];
+        let mut sc = SecularScratch::new(2);
+        let mut u = [zero; 2];
+        let (pole, tau, _) = solve_secular_root(
+            &d,
+            &z2,
+            &[0.5625, 0.4375],
+            &[],
+            &[],
+            &[],
+            rho,
+            0.25,
+            0,
+            T::epsilon(),
+            &[0, 1],
+            &mut u,
+            &mut sc,
+        )
+        .unwrap();
+        let delta = (d[pole] - a) + tau;
+        assert!(delta > gap / two && delta < gap);
+        let left = rho * z2[0] / delta;
+        let right = rho * z2[1] / (gap - delta);
+        let scale = one + left + right;
+        assert!((one - left + right).abs() <= T::from_f64(32.0).unwrap() * T::epsilon() * scale);
+    }
 }
