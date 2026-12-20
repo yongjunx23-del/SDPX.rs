@@ -1247,8 +1247,18 @@ fn accumulate_rows<const N: usize>(
         partial || (m >= 96 && total_ways >= 8 && (wide_pool || k < total_ways.saturating_mul(64)));
     let likely_shared =
         by_prime || (total_ways > 1 && est_primes.saturating_mul(outputs) > TILED_PROD_LIMIT);
-    let max_group_rows = if likely_shared {
+    // Paired AVX2 products accumulate two signed i16 planes in i32.
+    // Their exact dot-product bound allows deeper groups per CRT pass.
+    #[cfg(target_arch = "x86_64")]
+    let shared_depth = if by_prime && paired::supported() {
+        paired::MAX_DEPTH
+    } else {
         256
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let shared_depth = 256;
+    let max_group_rows = if likely_shared {
+        shared_depth
     } else {
         ids.len()
             .div_ceil(total_ways.saturating_mul(2))
@@ -1375,11 +1385,20 @@ fn accumulate_rows<const N: usize>(
         // budget over all teams. Nested board callers keep their grant.
         let teams = if matches!(split, Split::Pool(_)) {
             let budget = total_ways.saturating_mul(TILED_PROD_LIMIT);
+            // A paired team holds the CRT table and up to half its
+            // input planes. Charge both in i32 units and reserve half
+            // the workspace for tiles and the rest of the solver.
+            let team_limit = if shared_depth > 256 && by_prime {
+                let planes = max_group_rows * m * max_count.div_ceil(2);
+                (budget / 2) / table.saturating_add(planes).max(1)
+            } else {
+                budget / table.max(1)
+            };
             // Keep several ways per table. More simultaneous groups
             // multiply both the high-water RSS and last-level cache traffic.
             (total_ways / 4)
                 .min(groups.len())
-                .min(budget / table.max(1))
+                .min(team_limit)
                 .max(1)
         } else {
             1
@@ -1587,6 +1606,13 @@ struct RowBuffers {
     product: Vec<i32>,
 }
 
+// Balance at least two passes to limit live residue planes. Subdivide
+// wider operands to keep the buffer within 64 MiB (or one plane).
+pub(super) fn paired_batch(count: usize, extent: usize) -> usize {
+    let capacity = (8 * GROUP_SCRATCH_BYTES / (extent * std::mem::size_of::<f64>())).max(1);
+    count.div_ceil(count.div_ceil(capacity).max(2))
+}
+
 /// A team owns one residue table, reused across row groups. Exact signed
 /// CRT sums commute, so only the chunk updates need to synchronize.
 fn row_product<const N: usize>(
@@ -1608,7 +1634,6 @@ fn row_product<const N: usize>(
         residues: br,
         product: prod_i32,
     } = buffers;
-    let col_blocks = m.div_ceil(PANEL);
     let n_tiles = tiles.len();
     let (kr, plan) = (group.rows.len(), &group.plan);
     #[cfg(target_arch = "x86_64")]
@@ -1620,45 +1645,48 @@ fn row_product<const N: usize>(
     let len = kr * m;
     let extent = if narrow { len / 2 } else { len };
     let (cb_chunks, cb_width) = ChunkMatrix::layout::<N>(group.spread, plan);
-    let digit_len = len.next_multiple_of(PANEL) * cb_chunks;
-    if digits.len() < digit_len {
-        *digits = vec![0.0; digit_len];
-    }
-    let cb_ptr = SendValues(digits.as_mut_ptr());
-    let fill_ways = total_ways.min(col_blocks).max(1);
-    run_ways(split, fill_ways, |w| {
-        let b0 = w * col_blocks / fill_ways;
-        let b1 = (w + 1) * col_blocks / fill_ways;
-        for blk in b0..b1 {
-            let j0 = blk * PANEL;
-            let j1 = (j0 + PANEL).min(m);
-            let r0 = j0 * kr;
-            let r1 = j1 * kr;
-            let e_start = r0 * cb_chunks;
-            let e_end = r1.div_ceil(PANEL) * PANEL * cb_chunks;
-            // SAFETY: `j0` is a multiple of `PANEL` (hence `r0` is a multiple of `PANEL`),
-            // and `j1` is either a multiple of `PANEL` or `m`, so each block `blk` owns
-            // a strictly disjoint panel range `[e_start, e_end)` of `digits`.
-            let blk_e = unsafe {
-                std::slice::from_raw_parts_mut(cb_ptr.get().add(e_start), e_end - e_start)
-            };
-            // Zero only the panel about to receive sparse digits.
-            blk_e.fill(0.0);
-            for (i, &r) in group.rows.iter().enumerate() {
-                let row = &b[r * stride..r * stride + j1];
-                for j in j0..j1 {
-                    let b0_slot = chunk_slot(j * kr + i, cb_chunks);
-                    fill_chunk(
-                        &row[j],
-                        &mut blk_e[b0_slot - e_start..],
-                        cb_chunks,
-                        group.lo,
-                        cb_width,
-                    );
+    if !narrow {
+        let col_blocks = m.div_ceil(PANEL);
+        let digit_len = len.next_multiple_of(PANEL) * cb_chunks;
+        if digits.len() < digit_len {
+            *digits = vec![0.0; digit_len];
+        }
+        let cb_ptr = SendValues(digits.as_mut_ptr());
+        let fill_ways = total_ways.min(col_blocks).max(1);
+        run_ways(split, fill_ways, |w| {
+            let b0 = w * col_blocks / fill_ways;
+            let b1 = (w + 1) * col_blocks / fill_ways;
+            for blk in b0..b1 {
+                let j0 = blk * PANEL;
+                let j1 = (j0 + PANEL).min(m);
+                let r0 = j0 * kr;
+                let r1 = j1 * kr;
+                let e_start = r0 * cb_chunks;
+                let e_end = r1.div_ceil(PANEL) * PANEL * cb_chunks;
+                // SAFETY: `j0` is a multiple of `PANEL` (hence `r0` is a multiple of `PANEL`),
+                // and `j1` is either a multiple of `PANEL` or `m`, so each block `blk` owns
+                // a strictly disjoint panel range `[e_start, e_end)` of `digits`.
+                let blk_e = unsafe {
+                    std::slice::from_raw_parts_mut(cb_ptr.get().add(e_start), e_end - e_start)
+                };
+                // Zero only the panel about to receive sparse digits.
+                blk_e.fill(0.0);
+                for (i, &r) in group.rows.iter().enumerate() {
+                    let row = &b[r * stride..r * stride + j1];
+                    for j in j0..j1 {
+                        let b0_slot = chunk_slot(j * kr + i, cb_chunks);
+                        fill_chunk(
+                            &row[j],
+                            &mut blk_e[b0_slot - e_start..],
+                            cb_chunks,
+                            group.lo,
+                            cb_width,
+                        );
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     debug_assert!(kr <= plan.k_chunk);
     let wb = weights(plan, cb_width, cb_chunks);
     let count = plan.count();
@@ -1668,17 +1696,10 @@ fn row_product<const N: usize>(
     }
     let prod_ptr = SendValues(prod_i32.as_mut_ptr());
     let res_ways = total_ways.min(len.div_ceil(PANEL)).max(1);
-    // This buffer is shared, unlike the private operand stream. Let a
-    // multi-worker team use two workers' scratch budgets (one 16 MiB CCX):
-    // fewer encode / multiply barriers without scaling the table with cores.
-    // The two short-residue planes together use half a double per entry.
-    // Balance their batches so the final barrier does not wait on a nearly
-    // empty team, and keep the smallest table with this many passes.
-    let capacity = stream_group_cap(extent.div_ceil(total_ways.min(2)));
-    let batch = if narrow && count > 0 {
-        count.div_ceil(count.div_ceil(capacity))
+    let batch = if narrow {
+        paired_batch(count, extent)
     } else {
-        capacity
+        stream_group_cap(extent.div_ceil(total_ways.min(2)))
     };
     for q0 in (0..count).step_by(batch) {
         let q1 = (q0 + batch).min(count);
@@ -1694,6 +1715,56 @@ fn row_product<const N: usize>(
             }
             // Each worker owns the same disjoint panel interval of
             // every prime. Emit each residue once into its final slice.
+            #[cfg(target_arch = "x86_64")]
+            if narrow {
+                // Reuse a small transposed panel instead of retaining all
+                // digits alongside the two signed residue planes.
+                let mut tmp = take_scratch(PANEL * cb_chunks);
+                for r in (r0..r1).step_by(PANEL) {
+                    let take = PANEL.min(r1 - r);
+                    tmp.fill(0.0);
+                    let mut offset = 0;
+                    // A flattened panel can cross a padded column boundary.
+                    while offset < take {
+                        let column = (r + offset) / kr;
+                        let row = (r + offset) % kr;
+                        let width = (take - offset).min(kr - row);
+                        let used = group.rows.len().saturating_sub(row).min(width);
+                        for t in 0..used {
+                            let j = group.rows[row + t] * stride + column;
+                            fill_chunk(
+                                &b[j],
+                                &mut tmp[offset + t..],
+                                cb_chunks,
+                                group.lo,
+                                cb_width,
+                            );
+                        }
+                        offset += width;
+                    }
+                    let stream = ChunkView {
+                        e: &tmp,
+                        len: take,
+                        chunks: cb_chunks,
+                        width: cb_width,
+                    };
+                    panel_residues_with_weights(stream, plan, &wb, q0, q1, |qi, start, values| {
+                        // SAFETY: disjoint panels, prime planes and worker
+                        // intervals. All strides and tails are 8-aligned.
+                        unsafe {
+                            paired::encode(
+                                values,
+                                br_ptr.get().add(qi * extent),
+                                r + start,
+                                len,
+                                q0 + qi,
+                            );
+                        }
+                    });
+                }
+                release_buffer(tmp);
+                return;
+            }
             let view = ChunkView {
                 e: &digits[r0 * cb_chunks..r1.next_multiple_of(PANEL) * cb_chunks],
                 len: r1 - r0,
@@ -1702,16 +1773,6 @@ fn row_product<const N: usize>(
             };
             panel_residues_with_weights(view, plan, &wb, q0, q1, |qi, offset, values| {
                 debug_assert!(qi < g_cnt && offset + values.len() <= r1 - r0);
-                #[cfg(target_arch = "x86_64")]
-                if narrow {
-                    // SAFETY: streams own disjoint planes. The worker's
-                    // panel starts on a PANEL boundary, padded k is a
-                    // multiple of eight, and only the tail may be short.
-                    unsafe {
-                        paired::encode(values, br_ptr.get().add(qi * extent), r0 + offset, len, q0 + qi);
-                    }
-                    return;
-                }
                 // SAFETY: [r0, r1) is exclusive to this worker, and
                 // values is a temporary independent of the output.
                 unsafe {

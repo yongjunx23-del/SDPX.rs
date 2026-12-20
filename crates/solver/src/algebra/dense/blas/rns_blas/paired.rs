@@ -21,6 +21,12 @@ struct Table {
     factors: Vec<PairMod>,
 }
 
+pub(super) const MAX_DEPTH: usize = 512;
+
+pub(super) fn supported() -> bool {
+    crate::algebra::has_avx2_fma() && !crate::algebra::has_avx512f()
+}
+
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| {
@@ -40,6 +46,11 @@ fn table() -> &'static Table {
             let a = symmetric(hi * inverse(hi, lo), modulus);
             let b = 1. - a;
             assert!(a.abs() < (1 << 22) as f64 && b.abs() < (1 << 22) as f64);
+            // Each dot fits i32 since 512·2047² < 2³¹. Bound the CRT
+            // combination with this pair's actual centered coefficients
+            // and radii, including every padded row, before using f64.
+            let bound = (a.abs() as u64) * (lo / 2).pow(2) + (b.abs() as u64) * (hi / 2).pow(2);
+            assert!(bound * (MAX_DEPTH as u64) < 1 << 53);
             moduli.push(modulus);
             factors.push(PairMod {
                 p: lo as f64,
@@ -54,8 +65,7 @@ fn table() -> &'static Table {
 }
 
 pub(super) fn try_plan(k: usize, needed: f64) -> Option<Plan> {
-    if !(129..=256).contains(&k) || !crate::algebra::has_avx2_fma() || crate::algebra::has_avx512f()
-    {
+    if !(129..=MAX_DEPTH).contains(&k) || !supported() {
         return None;
     }
     Plan::from_basis(23, &table().moduli, needed)
@@ -101,7 +111,7 @@ pub(super) fn multiply(
     tmp: &mut Vec<i32>,
 ) {
     assert!(crate::algebra::has_avx2_fma());
-    assert!(k > 0 && k <= 256 && k % 8 == 0 && m > 0 && n > 0);
+    assert!(k > 0 && k <= MAX_DEPTH && k % 8 == 0 && m > 0 && n > 0);
     let cols = encoded.len() / (k / 2);
     assert!(i0 <= cols && m <= cols - i0 && j0 <= cols && n <= cols - j0);
     assert!(out.len() / m >= n);
@@ -214,8 +224,7 @@ unsafe fn product_narrow(
                 }
                 for c in 0..nc {
                     let write = out.as_mut_ptr().add((col + c) * m + row);
-                    // |sum| < 256 * 2048^2 = 2^30, both centered
-                    // CRT coefficients < 2^22, combination < 2^53.
+                    // Each product and the sum are exact by table()'s bound.
                     let combine = |x: __m128i, y: __m128i| {
                         _mm256_fmadd_pd(
                             _mm256_cvtepi32_pd(x),
@@ -277,7 +286,7 @@ fn independent_moduli_reconstruct_signed_products() {
         weights(&standard, 22, 6).as_slice()
     );
     let m = 19;
-    for k in [8, 136, 248, 256] {
+    for k in [8, 136, 248, 256, 264, 504, MAX_DEPTH] {
         let mut state = 0xf73e_b81c_8415_7b44u64;
         for qi in [0, t.moduli.len() / 2, t.moduli.len() - 1] {
             let p = t.moduli[qi] as i64;

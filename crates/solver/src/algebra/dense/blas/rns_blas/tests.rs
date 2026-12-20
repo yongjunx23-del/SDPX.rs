@@ -1145,6 +1145,54 @@ fn syrk_column_owners_round_once_and_leave_other_columns_untouched() {
 }
 
 #[test]
+fn paired_passes_are_balanced_within_the_workspace() {
+    let limit = 8 * GROUP_SCRATCH_BYTES / std::mem::size_of::<f64>();
+    assert_eq!(gemm::paired_batch(63, limit / 64), 32);
+    assert_eq!(gemm::paired_batch(63, limit / 25), 21);
+    assert_eq!(gemm::paired_batch(1, 2 * limit), 1);
+}
+
+#[test]
+fn streamed_row_groups_match_exact_dots_at_padded_and_full_depth() {
+    let mut rng = Lcg(0x0d7b_d199_76d3_4cbe);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let m = 35;
+    let marker = F::<8>::from_f64(3.25).unwrap();
+    for depth in [257, 503, 511, 512] {
+        // Drop one zero row. Odd strides cross panel and column boundaries.
+        let mut rows = random::<8>(&mut rng, (depth + 1) * m, 12);
+        for (r, row) in rows.chunks_exact_mut(m).enumerate() {
+            row[3] = F::zero();
+            if r == 9 {
+                row.fill(F::zero());
+            } else if r % 13 == 0 {
+                row[4] = row[4].scale_pow2(-11);
+            }
+        }
+        let mut expected = vec![marker; m * m];
+        let columns = 3..m;
+        for j in columns.clone() {
+            for i in 0..=j {
+                expected[j * m + i] = F::dot_fma(rows.chunks_exact(m).map(|r| (&r[i], &r[j])));
+            }
+        }
+        let mut result = vec![marker; m * m];
+        assert!(syrk_panels(
+            m,
+            columns,
+            &mut result,
+            Some(&pool),
+            0,
+            |push| push(&rows)
+        ));
+        assert_eq!(expected, result, "depth {depth}");
+    }
+}
+
+#[test]
 fn syrk_rows_upper_matches_exact_dots_serial_and_pooled() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     let mut rng = Lcg(0x51a7_128);
