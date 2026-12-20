@@ -530,6 +530,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let offset = self.blocks.first().map_or(0, |b| b.rows.start);
         let a = self.linear_rows();
         let linear = std::sync::OnceLock::new();
+        // Run the row plan before launching block checks. A matrix-free
+        // ORE row couples every scale in its block through |Hs⁻¹|.
+        if self.sampled.is_none() && self.mpi_world().is_none() {
+            if let Some(plan) = &self.sparse_products {
+                let coupled = self.blocks.iter().any(
+                    |block| matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free()),
+                );
+                linear
+                    .get_or_init(|| plan.abs_forward_local(a, x, |i| coupled || e[i].abs() > tol));
+            }
+        }
         let check = |block: &Block<T>| {
             let r = block.rows.start - offset..block.rows.end - offset;
             let zero = || &linear.get_or_init(|| abs_product(a, x))[r.clone()];

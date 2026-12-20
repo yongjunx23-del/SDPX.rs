@@ -66,6 +66,18 @@ fn kernel_equivalence<T: FloatT>() {
         assert_eq!(plan.row_lanes.as_ptr(), lanes);
         assert_eq!(plan.entries.as_ptr(), entry_pointer);
         assert_eq!(plan.rowptr.as_ptr(), row_pointer);
+        let x: Vec<T> = (0..a.n).map(|j| -num::<T>(j + 1)).collect();
+        let mut expected = vec![T::zero(); a.m];
+        for (j, xj) in x.iter().enumerate() {
+            for p in a.colptr[j]..a.colptr[j + 1] {
+                expected[a.rowval[p]] += a.nzval[p].abs() * xj.abs();
+            }
+        }
+        same(&plan.abs_forward_local(&a, &x, |_| true), &expected);
+        for i in (1..a.m).step_by(2) {
+            expected[i] = T::zero();
+        }
+        same(&plan.abs_forward_local(&a, &x, |i| i % 2 == 0), &expected);
         for transpose in [false, true] {
             for alpha in scales {
                 for beta in scales {

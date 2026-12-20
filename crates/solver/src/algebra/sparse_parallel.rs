@@ -540,6 +540,32 @@ impl SparseParallel {
         }
     }
 
+    /// Selected rows of |A| |x| for a nonsymmetric CSC plan. Keep the
+    /// original row sum order and rounding of every product and addition.
+    pub(crate) fn abs_forward_local<T: FloatT>(
+        &self,
+        a: &CscMatrix<T>,
+        x: &[T],
+        needed: impl Fn(usize) -> bool + Sync,
+    ) -> Vec<T> {
+        debug_assert_eq!(self.packed, 0);
+        let mut ax = vec![T::zero(); a.m];
+        let mut run = || {
+            split_outputs(&mut ax, &self.row_lanes, &|i, value| {
+                if needed(i) {
+                    for e in &self.entries[self.rowptr[i]..self.rowptr[i + 1]] {
+                        *value += a.nzval[e.position as usize].abs() * x[e.column as usize].abs();
+                    }
+                }
+            })
+        };
+        match &self.pool {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }
+        ax
+    }
+
     /// Forward `y = alpha·A·x + beta·y` on the sorted `rows` only, through
     /// this plan's pool; every other output is left unchanged. Each listed
     /// output equals the full product's.
