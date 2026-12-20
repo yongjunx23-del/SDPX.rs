@@ -281,6 +281,9 @@ def reduce_pencils(pencil, protected, args, degree):
 
         # A zero diagonal in a PSD increment forces the entire row to zero.
         def reduce(row):
+            # The pencil rows are read-only throughout this pass.
+            if unchanged(row):
+                return row
             out = {}
             for k, c in row.items():
                 axpy(out, c, expand.get(k, {k: 1}))
@@ -288,6 +291,7 @@ def reduce_pencils(pencil, protected, args, degree):
 
         while True:
             expand = {}
+            unchanged = expand.keys().isdisjoint  # live as pivots are inserted
             for k, r in sorted(linear.items()):
                 expand[k] = reduce(r)
             views = [transform(m, reduce) for m in views]
