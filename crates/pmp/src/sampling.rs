@@ -48,12 +48,23 @@ impl<T: Scalar + FromStr> Damped<T> {
     pub fn scalings(&self, points: &[T]) -> Result<Vec<T>> {
         let floor = decimal::<T>("1e-16")?;
         let mut out = Vec::with_capacity(points.len());
+        let is_unit_base = self.base == T::one();
+        let ln_base = if !points.is_empty() && !is_unit_base {
+            Some(self.base.ln())
+        } else {
+            None
+        };
         for &x in points {
             let denominator = self
                 .poles
                 .iter()
                 .fold(T::one(), |d, &p| d * (x - p).max(floor));
-            let value = self.constant * self.base.powf(x) / denominator;
+            let base_pow = if is_unit_base || x.is_zero() {
+                T::one()
+            } else {
+                (x * ln_base.unwrap()).exp()
+            };
+            let value = self.constant * base_pow / denominator;
             require(
                 value.is_finite() && value > T::zero(),
                 "prefactor scaling overflow or underflow",
@@ -74,17 +85,17 @@ fn number<T: Scalar>(n: usize) -> T {
     T::from_usize(n).unwrap()
 }
 fn acos<T: Scalar>(x: T) -> T {
-    let x = x.max(-T::one()).min(T::one());
-    ((T::one() - x) * (T::one() + x)).sqrt().atan2(x)
+    x.max(-T::one()).min(T::one()).acos()
 }
 // Bisect a tight verified bracket `[lo, hi]` around a Newton iterate down to
 // neighboring representable values (at most ~24 steps for a `<= 65536ε` span).
+// Uses value-only `f_val` so bisection skips derivative/slope work.
 fn polish_bracket<T: Scalar>(
     mut lo: T,
     mut hi: T,
     mut x: T,
     val: T,
-    f: &impl Fn(T) -> (T, T),
+    f_val: &impl Fn(T) -> T,
 ) -> Result<T> {
     let two = number::<T>(2);
     let mut radius = number::<T>(8) * T::epsilon() * x.abs().max(T::one());
@@ -92,7 +103,7 @@ fn polish_bracket<T: Scalar>(
     for _ in 0..5 {
         if val < T::zero() {
             let b = hi.min(x + radius);
-            let fb = f(b).0;
+            let fb = f_val(b);
             if fb.is_finite() && fb >= T::zero() {
                 lo = x;
                 hi = b;
@@ -105,7 +116,7 @@ fn polish_bracket<T: Scalar>(
             }
         } else {
             let a = lo.max(x - radius);
-            let fa = f(a).0;
+            let fa = f_val(a);
             if fa.is_finite() && fa <= T::zero() {
                 lo = a;
                 hi = x;
@@ -127,7 +138,7 @@ fn polish_bracket<T: Scalar>(
         if mid == lo || mid == hi {
             return Ok(mid);
         }
-        let v = f(mid).0;
+        let v = f_val(mid);
         require(v.is_finite(), "non-finite sampling density")?;
         if v == T::zero() {
             return Ok(mid);
@@ -144,13 +155,14 @@ fn polish_bracket<T: Scalar>(
 // Safeguarded Newton iteration followed by representable-neighbor bisection.
 // No relative-tolerance exit: keep the original full-precision stopping rule.
 fn root<T: Scalar>(lo: T, hi: T, f: impl Fn(T) -> (T, T)) -> Result<T> {
-    root_with_seed(lo, hi, None, f)
+    root_with_seed(lo, hi, None, |z| f(z).0, &f)
 }
 
 fn root_with_seed<T: Scalar>(
     mut lo: T,
     mut hi: T,
     seed: Option<T>,
+    f_val: impl Fn(T) -> T,
     f: impl Fn(T) -> (T, T),
 ) -> Result<T> {
     let two = number::<T>(2);
@@ -178,7 +190,7 @@ fn root_with_seed<T: Scalar>(
             let next = x - step;
             let radius = number::<T>(8) * T::epsilon() * x.abs().max(T::one());
             if next == x || step.abs() <= radius {
-                return polish_bracket(lo, hi, x, value, &f);
+                return polish_bracket(lo, hi, x, value, &f_val);
             }
             if next.is_finite()
                 && next > lo
@@ -192,7 +204,7 @@ fn root_with_seed<T: Scalar>(
             break;
         }
     }
-    let (left, right) = (f(lo).0, f(hi).0);
+    let (left, right) = (f_val(lo), f_val(hi));
     require(
         left.is_finite() && right.is_finite() && left <= T::zero() && right >= T::zero(),
         "sampling root is not bracketed",
@@ -218,7 +230,7 @@ fn root_with_seed<T: Scalar>(
             let next = x - step;
             let radius = number::<T>(8) * T::epsilon() * x.abs().max(T::one());
             if next == x || step.abs() <= radius {
-                return polish_bracket(lo, hi, x, value, &f);
+                return polish_bracket(lo, hi, x, value, &f_val);
             }
             if next.is_finite()
                 && next > lo
@@ -333,20 +345,26 @@ pub(crate) fn points<T: Scalar + FromStr>(n: usize, p: &Damped<T>) -> Result<Vec
     let mut out = vec![T::zero(); n];
     let mut lower = threshold;
     // These full-precision constants are identical for every density
-    // evaluation. Preserve the original operation and summation order.
+    // evaluation. Hoist `1/pi` and `2/b` outside the pole loop.
     let pi = T::PI();
-    let density_scale = -log / pi;
+    let inv_pi = T::one() / pi;
+    let density_scale = -log * inv_pi;
     let half_b = b / two;
     let half = T::one() / two;
+    let two_over_b = two / b;
     let pole_terms: Vec<_> = p
         .poles
         .iter()
-        .map(|&pole| (pole, b - pole, (-pole / (b - pole)).sqrt()))
+        .map(|&pole| {
+            let distance = b - pole;
+            let ratio = (-pole / distance).sqrt();
+            (pole, distance, ratio, two_over_b * distance)
+        })
         .collect();
     let seeds_f64 = (|| -> Option<Vec<f64>> {
         let poles_f: Vec<(f64, f64, f64)> = pole_terms
             .iter()
-            .map(|&(p, d, r)| Some((p.to_f64()?, d.to_f64()?, r.to_f64()?)))
+            .map(|&(p, d, r, _)| Some((p.to_f64()?, d.to_f64()?, r.to_f64()?)))
             .collect::<Option<Vec<_>>>()?;
         if !poles_f
             .iter()
@@ -357,20 +375,33 @@ pub(crate) fn points<T: Scalar + FromStr>(n: usize, p: &Damped<T>) -> Result<Vec
         points_seeds_f64(n, small, 1e-10, b.to_f64()?, log.to_f64()?, &poles_f)
     })();
     for (i, slot) in out.iter_mut().enumerate().skip(small) {
-        let index = number::<T>(i);
+        let target = number::<T>(i) + half;
         let seed = seeds_f64.as_ref().and_then(|s| T::from_f64(s[i]));
-        *slot = root_with_seed(lower, b, seed, |z| {
-            let angle = acos(T::one() - two * z / b);
+        let density_only = |z: T| {
+            let angle = acos(T::one() - z * two_over_b);
             let mut density = density_scale * (((b - z) * z).sqrt() + half_b * angle);
-            let mut slope = -log;
-            for &(pole, distance, ratio) in &pole_terms {
-                density +=
-                    (acos(T::one() - two * z * distance / (b * (z - pole))) - ratio * angle) / pi;
-                slope += ratio / (z - pole);
+            let mut pole_sum = T::zero();
+            for &(pole, _, ratio, two_dist_over_b) in &pole_terms {
+                pole_sum += acos(T::one() - z * two_dist_over_b / (z - pole)) - ratio * angle;
             }
-            let derivative = ((b - z) / z).sqrt() / pi * slope;
-            (density - index - half, derivative)
-        })?;
+            density += pole_sum * inv_pi;
+            density - target
+        };
+        let density_and_deriv = |z: T| {
+            let angle = acos(T::one() - z * two_over_b);
+            let mut density = density_scale * (((b - z) * z).sqrt() + half_b * angle);
+            let mut pole_sum = T::zero();
+            let mut slope = -log;
+            for &(pole, _, ratio, two_dist_over_b) in &pole_terms {
+                let inv_zp = T::one() / (z - pole);
+                pole_sum += acos(T::one() - z * two_dist_over_b * inv_zp) - ratio * angle;
+                slope += ratio * inv_zp;
+            }
+            density += pole_sum * inv_pi;
+            let derivative = ((b - z) / z).sqrt() * inv_pi * slope;
+            (density - target, derivative)
+        };
+        *slot = root_with_seed(lower, b, seed, density_only, density_and_deriv)?;
         lower = *slot;
     }
     let end = if small == n { b } else { out[small] };

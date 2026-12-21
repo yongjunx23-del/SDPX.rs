@@ -281,8 +281,24 @@ pub fn convert_file<T: Scalar + FromStr>(
     resample: bool,
 ) -> Result<(usize, usize)> {
     let (input, destination) = (input.as_ref(), destination.as_ref());
-    if threads > 0 && input.extension().and_then(|v| v.to_str()) == Some("xml") {
-        if let Some(done) = convert_xml_single_pass::<T>(input, destination, threads, resample)? {
+    if input.extension().and_then(|v| v.to_str()) == Some("xml") {
+        let xml_threads = if threads > 0 {
+            threads
+        } else {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mem = effective_memory();
+            if mem == 0 {
+                1
+            } else {
+                let file_bytes = std::fs::metadata(input).map_or(0, |m| m.len());
+                let per_worker = file_bytes.saturating_mul(3).clamp(32 << 20, 256 << 20);
+                let slots = (mem / 2 / per_worker).max(1).min(usize::MAX as u64) as usize;
+                cores.min(slots)
+            }
+        };
+        if let Some(done) =
+            convert_xml_single_pass::<T>(input, destination, xml_threads, resample)?
+        {
             return Ok(done);
         }
     }

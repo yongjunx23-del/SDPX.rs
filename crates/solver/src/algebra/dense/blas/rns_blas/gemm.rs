@@ -156,6 +156,7 @@ pub(crate) fn gemm<const N: usize>(
     // prime groups and re-read/re-chunk `A` on every group. Stream bounded
     // row tiles into `syrk_panels` instead so every entry of `A` is read once.
     if cache_b.is_none()
+        && scales.is_none()
         && same_operand
         && !ta_n
         && tb_n
@@ -2523,6 +2524,7 @@ impl GemmShape {
                                 part,
                                 rows,
                                 false,
+                                upper_only.then_some(j0 as isize - i0 as isize),
                             );
                         }
                     } else {

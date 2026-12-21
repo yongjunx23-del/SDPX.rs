@@ -93,6 +93,11 @@ pub struct SamplingGrid<T> {
     max_len: usize,
     pub(crate) scales: Vec<T>,
     pub(crate) bases: [Vec<T>; 2],
+    /// Precomputed scaled Vandermonde rows (`count × max_len`), where row `k`
+    /// holds `[scales[k] * x_k^0, scales[k] * x_k^1, ...]`. Used on MPFR types
+    /// to evaluate polynomials via `Scalar::dot_slices` (exact fixed-point
+    /// accumulation rounded once) identically in both `sample()` and `convert()`.
+    vandermonde: Vec<T>,
 }
 impl<T: Scalar + FromStr> SamplingGrid<T> {
     pub fn new(count: usize, constant: T, base: T, poles: Vec<T>) -> Result<Self> {
@@ -146,12 +151,54 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
                 }
             }
         }
+        let vandermonde = if T::IS_MPFR
+            && max_len >= 3
+            && count.saturating_mul(max_len) <= 131_072
+        {
+            let mut table = Vec::with_capacity(count * max_len);
+            let mut ok = true;
+            for (&x, &s) in points.iter().zip(&scales) {
+                let mut cur = s;
+                table.push(cur);
+                for _ in 1..max_len {
+                    cur = cur * x;
+                    if !cur.is_finite() || (!x.is_zero() && cur.is_zero()) {
+                        ok = false;
+                        break;
+                    }
+                    table.push(cur);
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok { table } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             points,
             scales,
             bases,
             max_len,
+            vandermonde,
         })
+    }
+    /// Evaluate `scales[k] * p(points[k])` using exact dot-product against the
+    /// precomputed scaled Vandermonde row on MPFR types (fallback to Horner).
+    #[inline]
+    pub(crate) fn eval_scaled(&self, k: usize, coeff: &[T]) -> T {
+        if coeff.is_empty() {
+            return T::zero();
+        }
+        if coeff.len() == 1 {
+            return self.scales[k] * coeff[0];
+        }
+        if !self.vandermonde.is_empty() && coeff.len() <= self.max_len {
+            let row = &self.vandermonde[k * self.max_len..k * self.max_len + coeff.len()];
+            return T::dot_slices(row, coeff);
+        }
+        self.scales[k] * evaluate(coeff, self.points[k])
     }
     pub fn nodes(&self) -> impl ExactSizeIterator<Item = (T, T)> + '_ {
         self.points.iter().copied().zip(self.scales.iter().copied())
@@ -184,8 +231,8 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
                     .collect();
                 require(cp.len() <= self.max_len, "sampling grid too short")?;
                 let start = c.len();
-                for (x, s) in self.nodes() {
-                    let v = s * evaluate(&cp, x);
+                for k in 0..count {
+                    let v = self.eval_scaled(k, &cp);
                     require(v.is_finite(), "constraint constant overflow")?;
                     c.push(v);
                 }
@@ -207,8 +254,8 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
                         continue;
                     }
                     let j = if i < pivot { i } else { i - 1 };
-                    for (k, (x, s)) in self.nodes().enumerate() {
-                        let v = -s * evaluate(&adjusted, x);
+                    for k in 0..count {
+                        let v = -self.eval_scaled(k, &adjusted);
                         require(v.is_finite(), "constraint coefficient overflow")?;
                         if !v.is_zero() {
                             b[start + k].push((j, v));

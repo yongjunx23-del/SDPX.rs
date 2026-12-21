@@ -226,6 +226,24 @@ fn workspace<T: FloatT>(buf: &mut Vec<T>, n: usize) -> &mut [T] {
     &mut buf[..n]
 }
 
+/// Destination for ORE Schur accumulation: either direct scatter into the
+/// global Schur complement (serial single-block path) or into a block-local
+/// packed upper triangle (for parallel cross-block assembly).
+enum SchurDst<'a, T> {
+    Global(&'a mut [T]),
+    Packed(&'a mut [T]),
+}
+
+impl<T: FloatT> SchurDst<'_, T> {
+    #[inline(always)]
+    fn add(&mut self, block: &OreElimBlock<T>, b: usize, a: usize, v: T) {
+        match self {
+            SchurDst::Global(s) => s[block.schur_pos(b, a)] += v,
+            SchurDst::Packed(p) => p[triangular_number(b) + a] += v,
+        }
+    }
+}
+
 impl<T: FloatT> OreElimBlock<T> {
     pub(super) fn new(
         source: &SupportedCone<T>,
@@ -279,7 +297,7 @@ impl<T: FloatT> OreElimBlock<T> {
     fn add_schur_free_eigen(
         &self,
         values: &[T],
-        schur: &mut [T],
+        dst: &mut SchurDst<'_, T>,
         pool: Option<&rayon::ThreadPool>,
         work: &mut OreWorkspace<T>,
     ) -> bool {
@@ -303,14 +321,14 @@ impl<T: FloatT> OreElimBlock<T> {
         }
 
         let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
-        let (lzi, mu, lam, kernels, kernel_scale) = match cone {
+        let (lzi, mu, lam, kernels, kernel_scale): (&[T], T, &[T], &[T], T) = match cone {
             OreScaling::Full(c) => {
-                let (curv, lzi, mu) = c.free_factors();
-                (lzi, mu, curv.lam.to_vec(), curv.kernels, mu)
+                let (lam, kernels, lzi, mu) = c.free_factors();
+                (lzi, mu, lam, kernels, mu)
             }
             OreScaling::Limit(c) => {
                 let (lk, lzi, mu) = c.free_factors();
-                (lzi, mu, lk.lam.clone(), lk.kernels.clone(), mu + mu)
+                (lzi, mu, &lk.lam, &lk.kernels, mu + mu)
             }
         };
         let inv_sqrt_lam: Vec<T> = lam.iter().map(|&l| l.sqrt().recip()).collect();
@@ -481,7 +499,7 @@ impl<T: FloatT> OreElimBlock<T> {
         for b in 0..d {
             let col = &gram[b * d..b * d + b + 1];
             for (a, &v) in col.iter().enumerate() {
-                schur[self.schur_pos(b, a)] += v;
+                dst.add(self, b, a, v);
             }
         }
 
@@ -504,7 +522,7 @@ impl<T: FloatT> OreElimBlock<T> {
         for (kb, &cb) in self.xy_cols.iter().enumerate() {
             let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
             for (ka, &v) in col.iter().enumerate() {
-                schur[self.schur_pos(cb, self.xy_cols[ka])] += v;
+                dst.add(self, cb, self.xy_cols[ka], v);
             }
         }
 
@@ -539,6 +557,9 @@ impl<T: FloatT> OreElimBlock<T> {
                 &x_slab[..slab_rows * d_xy]
             };
             let y_ptr = y_slab.as_mut_ptr() as usize;
+            let per_j_ways = pool
+                .map(|p| p.current_num_threads().div_ceil(sb).max(1))
+                .unwrap_or(1);
             let apply_j = |jl: usize| {
                 let j = j0 + jl;
                 let kj = &kernels[j * n * n..(j + 1) * n * n];
@@ -551,21 +572,23 @@ impl<T: FloatT> OreElimBlock<T> {
                             &x_ref[c * slab_rows + x_off..c * slab_rows + x_off + n],
                         );
                     }
-                    T::xgemm(
-                        b'N',
-                        b'N',
-                        n as i32,
-                        d_xy as i32,
-                        n as i32,
-                        T::one(),
-                        kj,
-                        n as i32,
-                        &xj[..n * d_xy],
-                        n as i32,
-                        T::zero(),
-                        &mut yj[..n * d_xy],
-                        n as i32,
-                    );
+                    crate::algebra::with_split_hint(per_j_ways, || {
+                        T::xgemm(
+                            b'N',
+                            b'N',
+                            n as i32,
+                            d_xy as i32,
+                            n as i32,
+                            T::one(),
+                            kj,
+                            n as i32,
+                            &xj[..n * d_xy],
+                            n as i32,
+                            T::zero(),
+                            &mut yj[..n * d_xy],
+                            n as i32,
+                        );
+                    });
                     // SAFETY: each `jl` owns strictly disjoint rows `[jl*n..(jl+1)*n)` in every column.
                     unsafe {
                         for c in 0..d_xy {
@@ -634,7 +657,7 @@ impl<T: FloatT> OreElimBlock<T> {
         for (kb, &cb) in self.xy_cols.iter().enumerate() {
             let row0 = triangular_number(kb);
             for (ka, &ca) in self.xy_cols[..=kb].iter().enumerate() {
-                schur[self.schur_pos(cb, ca)] += kernel_scale * packed_acc[row0 + ka];
+                dst.add(self, cb, ca, kernel_scale * packed_acc[row0 + ka]);
             }
         }
         true
@@ -647,7 +670,7 @@ impl<T: FloatT> OreElimBlock<T> {
     fn add_schur_free(
         &self,
         values: &[T],
-        schur: &mut [T],
+        dst: &mut SchurDst<'_, T>,
         pool: Option<&rayon::ThreadPool>,
         buf: &mut Vec<T>,
     ) {
@@ -723,11 +746,11 @@ impl<T: FloatT> OreElimBlock<T> {
                 if T::IS_MPFR {
                     let x = order[b];
                     for (&y, &value) in order[b..].iter().zip(&col[b..]) {
-                        schur[self.schur_pos(x.max(y), x.min(y))] += value;
+                        dst.add(self, x.max(y), x.min(y), value);
                     }
                 } else {
                     for a in 0..=b {
-                        schur[self.schur_pos(b, a)] += half * (col[a] + buf[b + a * d]);
+                        dst.add(self, b, a, half * (col[a] + buf[b + a * d]));
                     }
                 }
             }
@@ -740,6 +763,53 @@ impl<T: FloatT> OreElimBlock<T> {
         &self,
         values: &[T],
         schur: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+        work: &mut OreWorkspace<T>,
+    ) {
+        self.add_schur_into(values, &mut SchurDst::Global(schur), pool, work);
+    }
+
+    /// Compute this block's upper-triangular Schur contribution into a local
+    /// packed buffer of length `t(self.columns.len())` for parallel cross-block
+    /// ORE assembly, then scatter into `schur` via [`Self::scatter_packed`].
+    pub(super) fn compute_schur_packed(
+        &self,
+        values: &[T],
+        pool: Option<&rayon::ThreadPool>,
+        work: &mut OreWorkspace<T>,
+    ) -> Vec<T> {
+        let mut packed = vec![T::zero(); triangular_number(self.columns.len())];
+        self.add_schur_into(values, &mut SchurDst::Packed(&mut packed), pool, work);
+        packed
+    }
+
+    pub(super) fn scatter_packed(&self, packed: &[T], schur: &mut [T]) {
+        let d = self.columns.len();
+        for b in 0..d {
+            let row0 = triangular_number(b);
+            for a in 0..=b {
+                let v = packed[row0 + a];
+                if !v.is_zero() {
+                    schur[self.schur_pos(b, a)] += v;
+                }
+            }
+        }
+    }
+
+    pub(super) fn order(&self) -> usize {
+        self.n
+    }
+
+    pub(super) fn work_estimate(&self) -> u128 {
+        let d = self.columns.len() as u128;
+        let n = self.n as u128;
+        d.saturating_mul(d).saturating_mul(n.saturating_mul(n)).max(1)
+    }
+
+    fn add_schur_into(
+        &self,
+        values: &[T],
+        dst: &mut SchurDst<'_, T>,
         pool: Option<&rayon::ThreadPool>,
         work: &mut OreWorkspace<T>,
     ) {
@@ -769,11 +839,11 @@ impl<T: FloatT> OreElimBlock<T> {
                     + rns_speedup
                         * (d_xy as u128 * kern_rows * n as u128
                             + (d as u128 * self.nz.len() as u128) / 2);
-                if eigen_cost < free_cost && self.add_schur_free_eigen(values, schur, pool, work) {
+                if eigen_cost < free_cost && self.add_schur_free_eigen(values, dst, pool, work) {
                     return;
                 }
             }
-            return self.add_schur_free(values, schur, pool, &mut work.gram);
+            return self.add_schur_free(values, dst, pool, &mut work.gram);
         }
         let d = self.columns.len();
         let n = self.n;
@@ -847,7 +917,7 @@ impl<T: FloatT> OreElimBlock<T> {
             let col = |j: usize| &z_mat[j * dim..(j + 1) * dim];
             for b in 0..d {
                 for a in 0..=b {
-                    schur[self.schur_pos(b, a)] += mu * T::dot_slices(col(a), col(b));
+                    dst.add(self, b, a, mu * T::dot_slices(col(a), col(b)));
                 }
             }
             return;
@@ -872,7 +942,7 @@ impl<T: FloatT> OreElimBlock<T> {
         for b in 0..d {
             let col = &gram[b * d..b * d + b + 1];
             for (a, &v) in col.iter().enumerate() {
-                schur[self.schur_pos(b, a)] += v;
+                dst.add(self, b, a, v);
             }
         }
         if d_xy < d && d_xy > 0 {
@@ -891,7 +961,7 @@ impl<T: FloatT> OreElimBlock<T> {
                 let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
                 for (ka, &v) in col.iter().enumerate() {
                     let ca = self.xy_cols[ka];
-                    schur[self.schur_pos(cb, ca)] += v;
+                    dst.add(self, cb, ca, v);
                 }
             }
         }

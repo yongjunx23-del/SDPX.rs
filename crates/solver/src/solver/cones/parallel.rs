@@ -51,12 +51,26 @@ const F64_LANE_WORK: u128 = 1 << 20;
 fn cone_cost<T: FloatT>(cone: &SupportedCone<T>) -> u128 {
     let dimension_cost = match cone {
         SupportedCone::PSDTriangleCone(k) => (k.n as u128).saturating_pow(3),
-        // S₀'s factor and inverse, order 2m = n(n+1)
-        SupportedCone::OpRelEntropyCone(k) => ((k.n * (k.n + 1)) as u128).saturating_pow(3) / 2,
-        // S₀ of order mk + 2t(k), k = n − m
+        // Matrix-free ORE uses O(n^3) Hessian products; factored builds S₀ of order n(n+1).
+        SupportedCone::OpRelEntropyCone(k) => {
+            if k.matrix_free() {
+                12u128.saturating_mul((k.n as u128).saturating_pow(3))
+            } else {
+                ((k.n * (k.n + 1)) as u128).saturating_pow(3) / 2
+            }
+        }
+        // Matrix-free ORL uses O(k^3 + n^3) LimitKernels; factored builds S₀ of order mk + k(k+1).
         SupportedCone::OpRelEntropyLimitCone(c) => {
             let k = c.n - c.m;
-            ((c.m * k + k * (k + 1)) as u128).saturating_pow(3) / 2
+            if c.matrix_free() {
+                16u128.saturating_mul(
+                    (k as u128)
+                        .saturating_pow(3)
+                        .saturating_add((c.n as u128).saturating_pow(3)),
+                )
+            } else {
+                ((c.m * k + k * (k + 1)) as u128).saturating_pow(3) / 2
+            }
         }
         _ => cone.numel() as u128,
     };

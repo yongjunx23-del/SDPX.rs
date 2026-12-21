@@ -609,6 +609,35 @@ where
                                 }
                             },
                         );
+                    } else if T::IS_MPFR {
+                        // Put upper-triangular L1ᵀ on the right so `rns_blas::inner_reach`
+                        // skips the strictly lower zero triangle (50% fewer GEMM FLOPs):
+                        // `Rᵀ = Vt · L1ᵀ`, then transpose into `R`.
+                        crate::algebra::scratch::with_scratch(|rt: &mut Vec<T>| {
+                            rt.resize(n * n, T::zero());
+                            let ni = n as i32;
+                            T::xgemm(
+                                b'N',
+                                b'T',
+                                ni,
+                                ni,
+                                ni,
+                                T::one(),
+                                svd.Vt.data(),
+                                ni,
+                                L1.data(),
+                                ni,
+                                T::zero(),
+                                &mut rt[..n * n],
+                                ni,
+                            );
+                            for j in 0..n {
+                                let dst = R.col_slice_mut(j);
+                                for i in 0..n {
+                                    dst[i] = rt[j + i * n];
+                                }
+                            }
+                        });
                     } else {
                         R.mul(L1, &svd.Vt.t(), T::one(), T::zero());
                     }

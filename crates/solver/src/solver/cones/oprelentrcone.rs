@@ -41,7 +41,7 @@ use crate::algebra::*;
 /// by conjugate gradients without factoring S₀.
 pub(crate) fn matrix_free<T: FloatT>(n: usize) -> bool {
     let m2 = (n * (n + 1)) as u128;
-    (!T::IS_MPFR && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 30
+    (!T::IS_MPFR && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 24
 }
 
 /// Conjugate-gradient step cap of a matrix-free cone's dual test.
@@ -1511,8 +1511,6 @@ impl<T: FloatT> OreOracle<T> for Oracle<T> {
 pub(crate) struct OpRelEntropyRows<T> {
     n: usize,
     q: Vec<T>,
-    /// Shared RNS residue cache of `q` across all columns of `A` in one iteration.
-    q_cache: ResidueCache,
     /// DD in svec form: the X (c) and Y (g⁽¹⁾) coefficients
     dc: Vec<T>,
     dk: Vec<T>,
@@ -1568,13 +1566,15 @@ impl<T: FloatT> OpRelEntropyRows<T> {
             self.minus_dd(v);
             return;
         }
-        for (p, part) in v.chunks_exact_mut(m).enumerate() {
-            let lo = nz.partition_point(|&k| k < p * m);
-            let hi = nz.partition_point(|&k| k < (p + 1) * m);
-            if lo < hi {
-                congruence_sparse(n, &self.q, Some(&self.q_cache), &nz[lo..hi], p * m, part);
+        crate::algebra::scratch::with_scratch(|q_cache: &mut ResidueCache| {
+            for (p, part) in v.chunks_exact_mut(m).enumerate() {
+                let lo = nz.partition_point(|&k| k < p * m);
+                let hi = nz.partition_point(|&k| k < (p + 1) * m);
+                if lo < hi {
+                    congruence_sparse(n, &self.q, Some(q_cache), &nz[lo..hi], p * m, part);
+                }
             }
-        }
+        });
         self.minus_dd(v);
     }
 
@@ -1662,10 +1662,10 @@ fn congruence_parts_cached<T: FloatT>(
 /// One part's `v ← BᵀMB` (as [`congruence_parts`]) for an M whose nonzeros
 /// lie at the sorted svec indices `nz` (offset by `base`). M·B vanishes
 /// outside the rows R those entries touch, so both products sum over R.
-fn congruence_sparse<T: FloatT>(
+pub(super) fn congruence_sparse<T: FloatT>(
     n: usize,
     b: &[T],
-    b_cache: Option<&ResidueCache>,
+    mut b_cache: Option<&mut ResidueCache>,
     nz: &[usize],
     base: usize,
     v: &mut [T],
@@ -1764,7 +1764,7 @@ fn congruence_sparse<T: FloatT>(
                 out.resize(n * n, T::zero());
                 let exact = if T::IS_MPFR && n > 0 && r > 0 {
                     let ways = tasks::<T>(n * r * (n + r), usize::MAX);
-                    let mut cache = dense_b.then(|| b_cache.cloned()).flatten();
+                    let cache = if dense_b { b_cache.as_deref_mut() } else { None };
                     crate::algebra::with_split_hint(ways, || {
                         T::xcongruence_exact(
                             b'T',
@@ -1777,7 +1777,7 @@ fn congruence_sparse<T: FloatT>(
                             &mut out[..n * n],
                             true,
                             None,
-                            cache.as_mut(),
+                            cache,
                         )
                     })
                 } else {
@@ -1831,6 +1831,8 @@ pub struct OpRelEntropyConeData<T> {
     cg: u32,
     /// The scaling's oracle at s (g⁽²⁾ built), for the corrector's ∇²f(s).
     at_s: Option<Oracle<T>>,
+    /// Cached matrix-free curvature `(lam, kernels)` built once per `update_scaling`.
+    free_kernels: Option<std::sync::Arc<(Vec<T>, Vec<T>)>>,
     /// Whether the combined shift takes the third-order corrector
     /// (`CompositeCone::ore_corrector`).
     corrector: bool,
@@ -1864,6 +1866,7 @@ impl<T: FloatT> OpRelEntropyCone<T> {
                 work: vec![T::zero(); d],
                 cg: 0,
                 at_s: None,
+                free_kernels: None,
                 corrector: true,
                 kkt: None,
                 certified: T::zero(),
@@ -1886,8 +1889,10 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         dst.s0i = LazyInverse::default();
         if other.matrix_free() {
             dst.at_s.clone_from(&src.at_s);
+            dst.free_kernels.clone_from(&src.free_kernels);
         } else {
             dst.at_s = None;
+            dst.free_kernels = None;
         }
     }
 
@@ -2045,7 +2050,29 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         settings: &CoreSettings<T>,
         alpha: T,
     ) -> Option<T> {
-        if !T::IS_MPFR || self.matrix_free() || self.data.s0l.lower.is_empty() {
+        if !T::IS_MPFR {
+            return None;
+        }
+        if self.matrix_free() {
+            self.data.at_s.as_ref()?;
+            let mut work = std::mem::take(&mut self.data.work);
+            let res = ore_affine_estimate_free(
+                self.data.μ,
+                self.nu(),
+                dz,
+                ds,
+                z,
+                s,
+                &mut work,
+                settings.min_terminate_step_length,
+                settings.linesearch_backtrack_step,
+                alpha,
+                |w, x| self.hess_mul(w, x),
+            );
+            self.data.work = work;
+            return res;
+        }
+        if self.data.s0l.lower.is_empty() {
             return None;
         }
         let mut hz = std::mem::take(&mut self.data.work);
@@ -2066,9 +2093,13 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         res
     }
 
-    pub(crate) fn free_factors(&self) -> (matrix_free::Curvature<'_, T>, &[T], T) {
-        let oracle = self.data.at_s.as_ref().expect("scaling oracle");
-        (matrix_free::Curvature::new(oracle), &self.data.lzi, self.data.μ)
+    pub(crate) fn free_factors(&self) -> (&[T], &[T], &[T], T) {
+        let (lam, kernels) = self
+            .data
+            .free_kernels
+            .as_deref()
+            .expect("matrix-free curvature kernels");
+        (lam, kernels, &self.data.lzi, self.data.μ)
     }
 
     pub(crate) fn rows(&self) -> &OpRelEntropyRows<T> {
@@ -2151,17 +2182,22 @@ where
         self.data.s0l = SchurFactor::default();
         self.data.s0i = LazyInverse::default();
         self.data.at_s = None;
+        self.data.free_kernels = None;
         let Some(mut oracle) = Oracle::new(self.n, s) else {
             return false;
         };
-        let s0l = if self.matrix_free() {
+        let (s0l, free_kernels) = if self.matrix_free() {
             oracle.ensure_d2();
-            SchurFactor::default()
+            let curv = matrix_free::Curvature::new(&oracle);
+            (
+                SchurFactor::default(),
+                Some(std::sync::Arc::new((curv.lam.to_vec(), curv.kernels))),
+            )
         } else {
             let Some(s0l) = oracle.schur_factor() else {
                 return false;
             };
-            s0l
+            (s0l, None)
         };
         let n = self.n;
         let m = triangular_number(n);
@@ -2179,11 +2215,11 @@ where
             }
         }
         rows.q = oracle.q.clone();
-        rows.q_cache = ResidueCache::default();
         data.p = oracle.p.clone();
         data.zh = oracle.zh.clone();
         data.lzi = lzi;
         data.at_s = Some(oracle);
+        data.free_kernels = free_kernels;
         data.s0l = s0l;
         // the next searches have a fresh preconditioner: forgive one open test
         data.cg = data.cg.saturating_sub(1);

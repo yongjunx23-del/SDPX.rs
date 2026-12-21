@@ -1370,8 +1370,57 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         crate::receipt::finish("assemble.elim", timer);
         let timer = crate::receipt::start();
-        for block in &self.blocks {
-            if let Scaling::OreElim(ore) = &block.scaling {
+        let ore_blocks: Vec<&OreElimBlock<T>> = self
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.scaling {
+                Scaling::OreElim(ore) => Some(ore.as_ref()),
+                _ => None,
+            })
+            .collect();
+        if ore_blocks.len() >= 2
+            && pool.as_ref().is_some_and(|p| p.current_num_threads() > 1)
+        {
+            let pool_ref = pool.as_deref().unwrap();
+            let workers = pool_ref.current_num_threads();
+            let mut order: Vec<usize> = (0..ore_blocks.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                ore_blocks[b]
+                    .work_estimate()
+                    .cmp(&ore_blocks[a].work_estimate())
+            });
+            let per_block_ways = workers.div_ceil(ore_blocks.len()).max(1);
+            let mut results: Vec<Vec<T>> = vec![Vec::new(); ore_blocks.len()];
+            let res_slots: Vec<std::sync::Mutex<Vec<T>>> = (0..ore_blocks.len())
+                .map(|_| std::sync::Mutex::new(Vec::new()))
+                .collect();
+            let jobs: Vec<crate::algebra::Job<'_>> = order
+                .iter()
+                .map(|&idx| {
+                    let ore = ore_blocks[idx];
+                    let slot = &res_slots[idx];
+                    let cost = ore.work_estimate() as f64;
+                    let size = ore.order();
+                    let work_fn: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                        let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                        let mut ws = ore::OreWorkspace::default();
+                        let packed = crate::algebra::with_split_hint(per_block_ways, || {
+                            ore.compute_schur_packed(&a_mat.nzval, None, &mut ws)
+                        });
+                        *slot.lock().unwrap() = packed;
+                    });
+                    (cost, size, work_fn)
+                })
+                .collect();
+            pool_ref.install(|| crate::algebra::run_queue(jobs, workers));
+            for (slot, dst) in res_slots.into_iter().zip(&mut results) {
+                *dst = slot.into_inner().unwrap();
+            }
+            for (ore, packed) in ore_blocks.iter().zip(&results) {
+                ore.scatter_packed(packed, schur);
+            }
+        } else {
+            for ore in ore_blocks {
                 ore.add_schur(
                     &a_mat.nzval,
                     schur,

@@ -440,6 +440,14 @@ impl WindowLane {
             add_term_nx1::<N>(dst, &a.limbs, y.limbs[N - 1], shift, fast);
         } else if a_single.unwrap_or_else(|| N >= 4 && is_single_limb(&a.limbs)) {
             add_term_nx1::<N>(dst, &y.limbs, a.limbs[N - 1], shift, fast);
+        } else if std::ptr::eq(a, y) && (N == 4 || N == 8 || N == 12 || N == 16) && fast {
+            let mut prod = [0u64; 2 * MAX_N];
+            let prod = &mut prod[..2 * N];
+            sqr_limbs::<N>(&a.limbs, prod);
+            #[cfg(target_arch = "x86_64")]
+            x86::chain_limbs(dst, prod, shift);
+            #[cfg(not(target_arch = "x86_64"))]
+            add_chain(dst, prod, shift);
         } else if use_ifma {
             batch.push::<N>(a.limbs.as_ptr(), y.limbs.as_ptr(), dst, shift);
         } else if fast {
@@ -2672,16 +2680,48 @@ unsafe fn add_term<const N: usize>(
     debug_assert!(limb + 2 * N < len);
     // SAFETY: `limb < len`; the bound on `len` covers the shifted product.
     let dst = accs[negative].add(limb);
+    if N >= 4 && is_single_limb(&b.limbs) {
+        let mut prod = [0u64; MAX_N + 1];
+        let top = b.limbs[N - 1] as u128;
+        let mut carry = 0u128;
+        for i in 0..N {
+            let p = a.limbs[i] as u128 * top + carry;
+            prod[i] = p as u64;
+            carry = p >> 64;
+        }
+        prod[N] = carry as u64;
+        add_shifted(dst.add(N - 1), &prod[..=N], shift);
+        return;
+    }
+    if N >= 4 && is_single_limb(&a.limbs) {
+        let mut prod = [0u64; MAX_N + 1];
+        let top = a.limbs[N - 1] as u128;
+        let mut carry = 0u128;
+        for i in 0..N {
+            let p = b.limbs[i] as u128 * top + carry;
+            prod[i] = p as u64;
+            carry = p >> 64;
+        }
+        prod[N] = carry as u64;
+        add_shifted(dst.add(N - 1), &prod[..=N], shift);
+        return;
+    }
     if inline && N <= INLINE_N {
         // A local product buffer stays in registers.
         let mut prod = [0u64; 2 * INLINE_N];
-        mul_limbs::<N>(&a.limbs, &b.limbs, &mut prod[..2 * N]);
+        if std::ptr::eq(a, b) {
+            sqr_limbs::<N>(&a.limbs, &mut prod[..2 * N]);
+        } else {
+            mul_limbs::<N>(&a.limbs, &b.limbs, &mut prod[..2 * N]);
+        }
         add_shifted(dst, &prod[..2 * N], shift);
         return;
     }
-    // SAFETY: `scratch` holds 2N <= 2*MAX_N limbs and does not overlap the
-    // inputs.
-    mpn_mul_n::<N>(scratch.as_mut_ptr(), a.limbs.as_ptr(), b.limbs.as_ptr());
+    if std::ptr::eq(a, b) {
+        sqr_limbs::<N>(&a.limbs, &mut scratch[..2 * N]);
+    } else {
+        mul_limbs::<N>(&a.limbs, &b.limbs, &mut scratch[..2 * N]);
+    }
     add_shifted(dst, &scratch[..2 * N], shift);
 }
 

@@ -987,8 +987,10 @@ const fn potrf_rec_base<const N: usize>() -> usize {
         192
     } else if N <= 4 {
         128
+    } else if N <= 8 {
+        64
     } else {
-        96
+        48
     }
 }
 

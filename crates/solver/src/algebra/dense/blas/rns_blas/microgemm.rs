@@ -24,15 +24,22 @@ pub(super) fn crt_nr() -> usize {
 }
 
 #[cfg(target_arch = "x86_64")]
-const MC: usize = 144; // 12 * 12: covers m <= 144 in a single ic pass
+const MC: usize = 96; // 8 * 12: pack_a = 96 * 192 * 8 = 144 KiB fits comfortably inside Zen 2's 512 KiB L2
 #[cfg(not(target_arch = "x86_64"))]
 const MC: usize = 128; // 16 * 8
 
+#[cfg(target_arch = "x86_64")]
+const NC: usize = 512; // 4× less A repacking vs NC=128; pack_b = 768 KiB streams in 16 MiB CCX L3
+#[cfg(not(target_arch = "x86_64"))]
 const NC: usize = 128;
+
+#[cfg(target_arch = "x86_64")]
+const KC: usize = 192; // NR=4 panel of B = 6 KiB (fits 5× in 32 KiB L1D)
+#[cfg(not(target_arch = "x86_64"))]
 const KC: usize = 256;
 
-pub(super) const CRT_MC: usize = 288;
-pub(super) const CRT_KC: usize = KC;
+pub(super) const CRT_MC: usize = 1024;
+pub(super) const CRT_KC: usize = 1024;
 
 struct PackBuf {
     a: Vec<f64>,
@@ -1485,14 +1492,43 @@ pub(super) fn gemm_cached(
     c: &mut [f64],
     ldc: usize,
     accumulate: bool,
+    upper_diag_offset: Option<isize>,
 ) {
     if use_avx512 {
         gemm_cached_impl::<MC512, NC512, MR512, NR512, true>(
-            ta, tb, m, n, k, ra, a_off, lda, rb, b_off, ldb, c, ldc, accumulate,
+            ta,
+            tb,
+            m,
+            n,
+            k,
+            ra,
+            a_off,
+            lda,
+            rb,
+            b_off,
+            ldb,
+            c,
+            ldc,
+            accumulate,
+            upper_diag_offset,
         );
     } else {
         gemm_cached_impl::<MC, NC, MR, NR, false>(
-            ta, tb, m, n, k, ra, a_off, lda, rb, b_off, ldb, c, ldc, accumulate,
+            ta,
+            tb,
+            m,
+            n,
+            k,
+            ra,
+            a_off,
+            lda,
+            rb,
+            b_off,
+            ldb,
+            c,
+            ldc,
+            accumulate,
+            upper_diag_offset,
         );
     }
 }
@@ -1520,6 +1556,7 @@ fn gemm_cached_impl<
     c: &mut [f64],
     ldc: usize,
     accumulate: bool,
+    upper_diag_offset: Option<isize>,
 ) {
     let (ta, tb) = (ta.to_ascii_uppercase(), tb.to_ascii_uppercase());
     assert!(matches!(ta, b'N' | b'T') && matches!(tb, b'N' | b'T'));
@@ -1612,9 +1649,23 @@ fn gemm_cached_impl<
                         );
                     }
                 }
+                // When only the upper triangle `row <= col + diag_off` is read,
+                // cap rows to `min(m, jc + nc + diag_off)` so dead lower-triangle
+                // strips of `A` are never packed or multiplied.
+                let m_active = match upper_diag_offset {
+                    Some(off) => {
+                        let lim = (jc + nc) as isize + off;
+                        if lim <= 0 {
+                            0
+                        } else {
+                            m.min(lim as usize)
+                        }
+                    }
+                    None => m,
+                };
                 let mut ic = 0;
-                while ic < m {
-                    let mc = (m - ic).min(P_MC);
+                while ic < m_active {
+                    let mc = (m_active - ic).min(P_MC);
                     unsafe {
                         if ta == b'N' {
                             if AVX512 {
@@ -1654,8 +1705,19 @@ fn gemm_cached_impl<
                     while jr < nc {
                         let rn = (nc - jr).min(P_NR);
                         let pb = &pack_b[(jr / P_NR) * (kc * P_NR)..];
+                        let ir_limit = match upper_diag_offset {
+                            Some(off) => {
+                                let lim = (jc + jr + rn) as isize + off - ic as isize;
+                                if lim <= 0 {
+                                    0
+                                } else {
+                                    mc.min(lim as usize)
+                                }
+                            }
+                            None => mc,
+                        };
                         let mut ir = 0;
-                        while ir < mc {
+                        while ir < ir_limit {
                             let rm = (mc - ir).min(P_MR);
                             let pa = &pack_a[(ir / P_MR) * (kc * P_MR)..];
                             let c_off = (ic + ir) + (jc + jr) * ldc;

@@ -258,8 +258,10 @@ where
         };
         if few {
             // Factored and matrix-free ORE trials evaluate the common cap α0
-            // concurrently, sharing the pool via per-cone split hints, then
-            // reconcile in cone order if any cone shrinks the cap.
+            // concurrently, sharing the pool via per-cone split hints. If any
+            // cone shrinks the cap to `αstar < α0`, confirm all remaining ORE
+            // cones at `αstar` in parallel before falling back to sequential
+            // reconciliation on rare non-monotone Dikin disagreements.
             let per_cone_ways = threading.cone_workers.div_ceil(count).max(1);
             return Some(threading.pool.install(|| {
                 let trials: Vec<_> = cones
@@ -277,20 +279,58 @@ where
                         (i, hint, trial)
                     })
                     .collect();
-                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                let mut cap = α0;
-                for (i, hint, trial) in trials {
-                    if cap == α0 {
-                        cap = trial;
-                    } else {
+                let αstar = trials
+                    .iter()
+                    .fold(α0, |acc, &(_, _, tr)| T::min(acc, tr));
+                if αstar == α0 {
+                    return α0;
+                }
+                let mut need_confirm = vec![false; cones.len()];
+                let mut saved_hints = vec![0u32; cones.len()];
+                let mut confirm_count = 0usize;
+                for &(i, hint, trial) in &trials {
+                    saved_hints[i] = hint;
+                    if trial != αstar {
+                        need_confirm[i] = true;
+                        confirm_count += 1;
+                    }
+                }
+                if confirm_count > 0 {
+                    let confirm_ways = threading.cone_workers.div_ceil(confirm_count).max(1);
+                    let confirms: Vec<_> = cones
+                        .par_iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| need_confirm[*i])
+                        .map(|(i, c)| {
+                            let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                            if let SupportedCone::OpRelEntropyCone(o) = c {
+                                *o.trial_hint() = saved_hints[i];
+                            }
+                            let tr = crate::algebra::with_split_hint(confirm_ways, || {
+                                step_at(i, c, αstar)
+                            });
+                            (i, tr)
+                        })
+                        .collect();
+                    let min_confirm = confirms
+                        .iter()
+                        .fold(αstar, |acc, &(_, tr)| T::min(acc, tr));
+                    if min_confirm == αstar {
+                        return αstar;
+                    }
+                    // Rare non-monotone shrink below αstar: reconcile sequentially.
+                    let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                    let mut cap = min_confirm;
+                    for &(i, hint, _) in &trials {
                         let c = &mut cones[i];
                         if let SupportedCone::OpRelEntropyCone(o) = c {
                             *o.trial_hint() = hint;
                         }
                         cap = step_at(i, c, cap);
                     }
+                    return cap;
                 }
-                cap
+                αstar
             }));
         }
         let αstar = threading.pool.install(|| {
@@ -552,7 +592,69 @@ where
             } else {
                 false
             };
-            // As in `step_length`: an operator relative entropy search on the
+            // Parallelize ORE affine predictor estimates across cones when
+            // multiple ORE cones exist on a multi-worker pool (these only
+            // feed Mehrotra centering σ and never accept an actual step).
+            let ore_count = self.cones.iter().filter(|c| c.is_ore()).count();
+            if ore_count >= 2 {
+                if let Some(threading) =
+                    self.threading.as_ref().filter(|t| t.cone_workers > 1)
+                {
+                    let (mut αz, mut αs) = (αmax, αmax);
+                    for (i, (cone, rows)) in
+                        self.cones.iter_mut().zip(self.rng_cones.iter()).enumerate()
+                    {
+                        if cone.is_ore() {
+                            continue;
+                        }
+                        let (a, b) = if cached && cone.is_symmetric() {
+                            self.sym_step_bounds[i]
+                        } else if let SupportedCone::PSDTriangleCone(cone) = cone {
+                            let cap = T::min(αz, αs);
+                            cone.prepare_affine_bounds(&mut dz[rows.clone()], &mut ds[rows.clone()], cap)
+                        } else {
+                            let cap = T::min(αz, αs);
+                            estimate(
+                                cone,
+                                &dz[rows.clone()],
+                                &ds[rows.clone()],
+                                &z[rows.clone()],
+                                &s[rows.clone()],
+                                cap,
+                            )
+                        };
+                        αz = T::min(αz, a);
+                        αs = T::min(αs, b);
+                    }
+                    let cap0 = T::min(αz, αs);
+                    let per_cone_ways = threading.cone_workers.div_ceil(ore_count).max(1);
+                    let rng = &self.rng_cones;
+                    let ore_cap = threading.pool.install(|| {
+                        self.cones
+                            .par_iter_mut()
+                            .enumerate()
+                            .filter(|(_, c)| c.is_ore())
+                            .map(|(i, c)| {
+                                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                                let r = rng[i].clone();
+                                let (a, b) = crate::algebra::with_split_hint(per_cone_ways, || {
+                                    estimate(
+                                        c,
+                                        &dz[r.clone()],
+                                        &ds[r.clone()],
+                                        &z[r.clone()],
+                                        &s[r],
+                                        cap0,
+                                    )
+                                });
+                                T::min(cap0, T::min(a, b))
+                            })
+                            .reduce(|| cap0, |a, b| T::min(a, b))
+                    });
+                    return (T::min(αz, ore_cap), T::min(αs, ore_cap));
+                }
+            }
+            // As in `step_length`: a single operator relative entropy search on the
             // idle pool batches its trial chain and splits its kernels.
             let idle = self
                 .threading

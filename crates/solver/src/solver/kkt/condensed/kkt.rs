@@ -784,10 +784,17 @@ impl<T: FloatT> LocalRefinement<'_, T> {
                 }
             }
             if !shift.is_empty() {
-                self.kernel
-                    .linear_rows(self.a_mat)
-                    .t()
-                    .gemv(ex, &shift, T::one(), T::one());
+                CondensedKKTSolver::<T>::sparse_gemv(
+                    self.kernel.mpi_world(),
+                    self.kernel.sparse_products.as_ref(),
+                    self.a_mat,
+                    self.kernel.a_panel.as_ref(),
+                    true,
+                    ex,
+                    &shift,
+                    T::one(),
+                    T::one(),
+                );
             }
         }
         if !self.kernel.solve_raw_with_a(self.a_mat, self.candidate, self.error, settings) {

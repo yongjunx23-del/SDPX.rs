@@ -64,6 +64,11 @@ pub trait Scalar:
     fn decimal_string(&self) -> String {
         self.to_string()
     }
+    /// Write decimal text matching `decimal_string()` directly to `out`,
+    /// avoiding intermediate `String` and MPFR heap allocations.
+    fn write_decimal<W: std::io::Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
+        out.write_all(self.decimal_string().as_bytes())
+    }
     /// Compile-time precision in significant binary digits.
     const PRECISION_BITS: usize;
     /// MPFR storage at any width (64 bits included); `f64` is the only
@@ -183,6 +188,11 @@ pub trait Scalar:
     fn cos(self) -> Self;
     fn atan(self) -> Self;
     fn atan2(self, other: Self) -> Self;
+    fn acos(self) -> Self {
+        let one = Self::one();
+        let x = self.max(-one).min(one);
+        ((one - x) * (one + x)).sqrt().atan2(x)
+    }
     fn powi(self, n: i32) -> Self;
     fn powf(self, n: Self) -> Self;
     fn recip(self) -> Self {
@@ -310,6 +320,10 @@ macro_rules! primitive_scalar {
             #[inline]
             fn atan2(self, other: Self) -> Self {
                 self.atan2(other)
+            }
+            #[inline]
+            fn acos(self) -> Self {
+                self.acos()
             }
             #[inline]
             fn powi(self, n: i32) -> Self {
@@ -3649,58 +3663,139 @@ impl<const N: usize> MpFloat<N> {
         if s.is_empty() || s.trim() != s {
             return Err(error("invalid number"));
         }
-        let s = CString::new(s).map_err(|_| error("embedded NUL in number"))?;
+        let bytes = s.as_bytes();
         let mut status = 0;
-        let value = Self::try_output(|r| unsafe {
-            status = mpfr::set_str(r, s.as_ptr(), radix as _, ROUND);
-        });
+        let value = if bytes.len() < 1024 {
+            if bytes.contains(&0) {
+                return Err(error("embedded NUL in number"));
+            }
+            let mut buf = [0u8; 1024];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            buf[bytes.len()] = 0;
+            Self::try_output(|r| unsafe {
+                status = mpfr::set_str(r, buf.as_ptr().cast(), radix as _, ROUND);
+            })
+        } else {
+            let cs = CString::new(s).map_err(|_| error("embedded NUL in number"))?;
+            Self::try_output(|r| unsafe {
+                status = mpfr::set_str(r, cs.as_ptr(), radix as _, ROUND);
+            })
+        };
         if status != 0 {
             Err(error("invalid number"))
         } else {
             value.ok_or_else(|| error("exponent outside the i32 range"))
         }
     }
-    /// Decimal scientific notation; absent digit count guarantees binary round-trip.
-    pub fn to_decimal(self, digits: Option<usize>) -> String {
+    /// Write decimal scientific notation directly to `out` without heap
+    /// allocations (for precision <= 2048 bits). Absent digit count guarantees
+    /// exact binary round-trip and matches `to_decimal(None)` byte-for-byte.
+    pub fn write_decimal_digits<W: std::io::Write + ?Sized>(
+        self,
+        digits: Option<usize>,
+        out: &mut W,
+    ) -> std::io::Result<()> {
         if self.is_nan() {
-            return "NaN".into();
+            return out.write_all(b"NaN");
         }
         if self.is_infinite() {
-            return if self.is_sign_negative() {
-                "-inf"
+            return out.write_all(if self.is_sign_negative() {
+                b"-inf"
             } else {
-                "inf"
-            }
-            .into();
+                b"inf"
+            });
         }
         if self.is_zero() {
-            return if self.is_sign_negative() { "-0" } else { "0" }.into();
+            return out.write_all(if self.is_sign_negative() { b"-0" } else { b"0" });
         }
         let d = self.descriptor();
-        let mut exponent = 0;
-        unsafe {
-            let ptr = mpfr::get_str(
-                std::ptr::null_mut(),
-                &mut exponent,
-                10,
-                digits.map(|n| n.max(1)).unwrap_or(0),
-                &d,
-                ROUND,
-            );
-            assert!(!ptr.is_null(), "MPFR decimal formatting failed");
-            let mantissa = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-            mpfr::free_str(ptr);
-            let (sign, m) = if let Some(m) = mantissa.strip_prefix('-') {
-                ("-", m)
-            } else {
-                ("", mantissa.as_str())
+        let mut exponent: mpfr::exp_t = 0;
+        let req_digits = digits.map(|n| n.max(1)).unwrap_or(0);
+        let ndigits = if req_digits > 0 {
+            req_digits
+        } else {
+            unsafe { mpfr::get_str_ndigits(10, Self::PRECISION_BITS as _) }
+        };
+        let needed = ndigits.max(5) + 3;
+        let write_formatted =
+            |raw: &[u8], exp: mpfr::exp_t, out: &mut W| -> std::io::Result<()> {
+                let (neg, m) = if let Some(rest) = raw.strip_prefix(b"-") {
+                    (true, rest)
+                } else {
+                    (false, raw)
+                };
+                if neg {
+                    out.write_all(b"-")?;
+                }
+                if m.len() <= 1 {
+                    out.write_all(m)?;
+                } else {
+                    out.write_all(&m[..1])?;
+                    out.write_all(b".")?;
+                    out.write_all(&m[1..])?;
+                }
+                let mut ebuf = [0u8; 32];
+                let e = (exp as i64) - 1;
+                let mut idx = ebuf.len();
+                let mut mag = e.unsigned_abs();
+                if mag == 0 {
+                    idx -= 1;
+                    ebuf[idx] = b'0';
+                } else {
+                    while mag > 0 {
+                        idx -= 1;
+                        ebuf[idx] = b'0' + (mag % 10) as u8;
+                        mag /= 10;
+                    }
+                }
+                if e < 0 {
+                    idx -= 1;
+                    ebuf[idx] = b'-';
+                }
+                idx -= 1;
+                ebuf[idx] = b'e';
+                out.write_all(&ebuf[idx..])
             };
-            if m.len() == 1 {
-                format!("{}{}e{}", sign, m, exponent - 1)
-            } else {
-                format!("{}{}.{}e{}", sign, &m[..1], &m[1..], exponent - 1)
-            }
+        if needed <= 1024 {
+            let mut stack = [0u8; 1024];
+            let ptr = unsafe {
+                mpfr::get_str(
+                    stack.as_mut_ptr().cast(),
+                    &mut exponent,
+                    10,
+                    req_digits,
+                    &d,
+                    ROUND,
+                )
+            };
+            assert!(!ptr.is_null(), "MPFR decimal formatting failed");
+            let raw = unsafe { CStr::from_ptr(ptr).to_bytes() };
+            write_formatted(raw, exponent, out)
+        } else {
+            let mut heap = vec![0u8; needed];
+            let ptr = unsafe {
+                mpfr::get_str(
+                    heap.as_mut_ptr().cast(),
+                    &mut exponent,
+                    10,
+                    req_digits,
+                    &d,
+                    ROUND,
+                )
+            };
+            assert!(!ptr.is_null(), "MPFR decimal formatting failed");
+            let raw = unsafe { CStr::from_ptr(ptr).to_bytes() };
+            write_formatted(raw, exponent, out)
         }
+    }
+    /// Decimal scientific notation; absent digit count guarantees binary round-trip.
+    pub fn to_decimal(self, digits: Option<usize>) -> String {
+        let cap = digits.unwrap_or((Self::PRECISION_BITS * 302) / 1000 + 24);
+        let mut buf = Vec::with_capacity(cap);
+        self.write_decimal_digits(digits, &mut buf)
+            .expect("Vec write cannot fail");
+        // SAFETY: `write_decimal_digits` emits only ASCII digits, '-', '.', 'e', "NaN", "inf".
+        unsafe { String::from_utf8_unchecked(buf) }
     }
 }
 impl<const N: usize> FromStr for MpFloat<N> {
@@ -4068,6 +4163,10 @@ impl<const N: usize> Scalar for MpFloat<N> {
         self.to_decimal(None)
     }
 
+    fn write_decimal<W: std::io::Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
+        self.write_decimal_digits(None, out)
+    }
+
     fn mersenne31(&self) -> Option<u32> {
         let view = self.dyadic_view();
         match view.kind {
@@ -4241,6 +4340,9 @@ impl<const N: usize> Scalar for MpFloat<N> {
     }
     fn atan2(self, other: Self) -> Self {
         self.binary(other, mpfr::atan2)
+    }
+    fn acos(self) -> Self {
+        self.unary(mpfr::acos)
     }
     fn powi(self, n: i32) -> Self {
         let d = self.descriptor();

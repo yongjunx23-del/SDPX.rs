@@ -148,12 +148,15 @@ fn xml_single_pass_matches_two_pass_and_handles_reversed_order() {
     let f_rev = root.join("rev.xml");
     fs::write(&f_norm, xml_normal).unwrap();
     fs::write(&f_rev, xml_reversed).unwrap();
+    let d0 = root.join("out_t0");
     let d1 = root.join("out_t1");
     let d2 = root.join("out_t2");
     let dr = root.join("out_rev");
+    sdpx_pmp::convert_file::<Bits128>(&f_norm, &d0, 0, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&f_norm, &d1, 1, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&f_norm, &d2, 2, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&f_rev, &dr, 2, false).unwrap();
+    assert_eq!(read_dir(&d1), read_dir(&d0));
     assert_eq!(read_dir(&d1), read_dir(&d2));
     assert_eq!(read_dir(&d1), read_dir(&dr));
     fs::remove_dir_all(root).unwrap();

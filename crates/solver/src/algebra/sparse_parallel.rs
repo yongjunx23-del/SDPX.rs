@@ -907,7 +907,22 @@ impl SparseParallel {
         let wide = T::IS_MPFR;
         if transpose {
             let (s, e) = (a.colptr[output], a.colptr[output + 1]);
-            let terms = (s..e).map(|p| (&a.nzval[p], &x[a.rowval[p]]));
+            let terms = (s..e).map(|p| {
+                #[cfg(target_arch = "x86_64")]
+                if T::IS_MPFR && std::mem::size_of::<T>() > 64 && p + 6 < e {
+                    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                    let xptr = (&x[a.rowval[p + 6]] as *const T).cast::<i8>();
+                    // SAFETY: prefetch hint within live slice `x`.
+                    unsafe {
+                        _mm_prefetch::<_MM_HINT_T0>(xptr);
+                        _mm_prefetch::<_MM_HINT_T0>(xptr.add(64));
+                        if std::mem::size_of::<T>() > 128 {
+                            _mm_prefetch::<_MM_HINT_T0>(xptr.add(128));
+                        }
+                    }
+                }
+                (&a.nzval[p], &x[a.rowval[p]])
+            });
             if wide && e - s >= 4 {
                 exact_output(y, terms, alpha);
             } else {
@@ -926,6 +941,9 @@ impl SparseParallel {
                         unsafe {
                             _mm_prefetch::<_MM_HINT_T0>(ptr);
                             _mm_prefetch::<_MM_HINT_T0>(ptr.add(64));
+                            if std::mem::size_of::<T>() > 128 {
+                                _mm_prefetch::<_MM_HINT_T0>(ptr.add(128));
+                            }
                         }
                     }
                 }

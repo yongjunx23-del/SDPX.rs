@@ -1373,6 +1373,57 @@ pub(super) fn ore_affine_estimate<T: FloatT>(
     None
 }
 
+/// Primal local-metric affine predictor step estimate for matrix-free ORE and
+/// ORE-limit cones using a single `O(n³)` Hessian product `Hs⁻¹ Δs = μ ∇²f(s) Δs`.
+/// Computes the exact scale-invariant central-ray distance in the `∇²f(s)` metric
+/// (exact primal counterpart of [`ore_affine_estimate`]) without any eigensolve or PCG.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_affine_estimate_free<T: FloatT>(
+    mu: T,
+    nu: T,
+    dz: &[T],
+    ds: &[T],
+    z: &[T],
+    s: &[T],
+    work: &mut [T],
+    min_step: T,
+    backtrack: T,
+    mut alpha: T,
+    hess_mul: impl FnOnce(&mut [T], &[T]),
+) -> Option<T> {
+    if !(mu > T::zero()) {
+        return None;
+    }
+    hess_mul(work, ds);
+    let inv_mu = mu.recip();
+    let bp = s.dot(work) * inv_mu;
+    let cp = ds.dot(work) * inv_mu;
+    let sz = s.dot(z);
+    let s_dz = s.dot(dz);
+    let ds_z = ds.dot(z);
+    let ds_dz = ds.dot(dz);
+    if !(sz > T::zero() && cp > T::zero() && bp.is_finite() && cp.is_finite()) {
+        return None;
+    }
+    let weight = nu - T::from_f64(1.5).unwrap();
+    let floor = min_step.max(T::epsilon());
+    while alpha > floor {
+        let gp = nu + alpha * bp;
+        let qp = nu + alpha * (bp + bp + alpha * cp);
+        let pair_sz = sz + alpha * (s_dz + ds_z + alpha * ds_dz);
+        if gp > T::zero()
+            && qp > T::zero()
+            && pair_sz > T::zero()
+            && sz + alpha * s_dz > T::zero()
+            && weight * qp < gp * gp
+        {
+            return Some(alpha);
+        }
+        alpha *= backtrack;
+    }
+    None
+}
+
 /// Shared certification test at trial step `α` for ORE and ORE-limit cones.
 pub(super) fn ore_certifies<T: FloatT, O>(
     dz: &[T],

@@ -210,48 +210,138 @@ fn ldl_rec<T: FloatT>(
         }
     });
     let l21 = &left[n1..];
-    // packed (a, b), a ≤ b, is the Schur term (b, a)
-    let mut packed = zeros(n2 * (n2 + 1) / 2, ways);
-    let upper = crate::algebra::with_split_hint(ways, || {
-        T::xgemm_upper_exact(
-            b'N',
-            b'T',
-            n2,
-            n2,
-            n1,
-            &w,
-            n2,
-            l21,
-            ld,
-            &mut packed,
-            None,
-            None,
-        )
-    });
-    if upper {
-        for_columns(right, ld, n2, n2, ways, |a, column| {
-            for b in a..n2 {
-                column[n1 + b] -= packed[b * (b + 1) / 2 + a];
+    // When all pivots in `d1` share a sign (always true on positive-definite
+    // leaves and on 3D Ising's all-negative ZeroCone border), scale `w` in
+    // place by `sqrt(|d1[j]|)` so `W21 · D1⁻¹ · W21ᵀ = ± U · Uᵀ` uses a single
+    // symmetric operand (half RNS encoding, zero strided `l21` compaction, and
+    // AVX2 paired-i16 `xsyrk_rows_upper_exact` when `n1 >= 64`).
+    let all_pos = d1.iter().all(|d| *d > T::zero());
+    let all_neg = !all_pos && d1.iter().all(|d| *d < T::zero());
+    if T::IS_MPFR && (all_pos || all_neg) {
+        let scales: Vec<T> = d1.iter().map(|d| d.abs().sqrt()).collect();
+        for_columns(&mut w, n2, n1, n2, ways, |j, column| {
+            let sj = scales[j];
+            for v in column.iter_mut() {
+                *v *= sj;
             }
         });
+        let mut done = false;
+        if n1 >= 64 && n2 >= 48 {
+            let mut wt = zeros(n1 * n2, ways);
+            for_columns(&mut wt, n2, n1, n2, ways, |r, row_out| {
+                for c in 0..n2 {
+                    row_out[c] = w[c + r * n2];
+                }
+            });
+            let mut gram = zeros(n2 * n2, ways);
+            if crate::algebra::with_split_hint(ways, || {
+                T::xsyrk_rows_upper_exact(n2, n1, &wt, &mut gram, None)
+            }) {
+                for_columns(right, ld, n2, n2, ways, |a, column| {
+                    if all_pos {
+                        for b in a..n2 {
+                            column[n1 + b] -= gram[a + b * n2];
+                        }
+                    } else {
+                        for b in a..n2 {
+                            column[n1 + b] += gram[a + b * n2];
+                        }
+                    }
+                });
+                done = true;
+            }
+        }
+        if !done {
+            let mut packed = zeros(n2 * (n2 + 1) / 2, ways);
+            let upper = crate::algebra::with_split_hint(ways, || {
+                T::xgemm_upper_exact(
+                    b'N',
+                    b'T',
+                    n2,
+                    n2,
+                    n1,
+                    &w,
+                    n2,
+                    &w,
+                    n2,
+                    &mut packed,
+                    None,
+                    None,
+                )
+            });
+            if upper {
+                for_columns(right, ld, n2, n2, ways, |a, column| {
+                    if all_pos {
+                        for b in a..n2 {
+                            column[n1 + b] -= packed[b * (b + 1) / 2 + a];
+                        }
+                    } else {
+                        for b in a..n2 {
+                            column[n1 + b] += packed[b * (b + 1) / 2 + a];
+                        }
+                    }
+                });
+            } else {
+                let mut s = zeros(n2 * n2, ways);
+                exact_product((b'N', b'T'), (n2, n2, n1), (&w, n2), (&w, n2), &mut s, ways);
+                for_columns(right, ld, n2, n2, ways, |a, column| {
+                    if all_pos {
+                        for b in a..n2 {
+                            column[n1 + b] -= s[a + b * n2];
+                        }
+                    } else {
+                        for b in a..n2 {
+                            column[n1 + b] += s[a + b * n2];
+                        }
+                    }
+                });
+            }
+        }
+        drop(w);
     } else {
-        let mut s = zeros(n2 * n2, ways);
-        exact_product(
-            (b'N', b'T'),
-            (n2, n2, n1),
-            (&w, n2),
-            (l21, ld),
-            &mut s,
-            ways,
-        );
-        for_columns(right, ld, n2, n2, ways, |a, column| {
-            for b in a..n2 {
-                column[n1 + b] -= s[a + b * n2];
-            }
+        // packed (a, b), a ≤ b, is the Schur term (b, a)
+        let mut packed = zeros(n2 * (n2 + 1) / 2, ways);
+        let upper = crate::algebra::with_split_hint(ways, || {
+            T::xgemm_upper_exact(
+                b'N',
+                b'T',
+                n2,
+                n2,
+                n1,
+                &w,
+                n2,
+                l21,
+                ld,
+                &mut packed,
+                None,
+                None,
+            )
         });
+        if upper {
+            for_columns(right, ld, n2, n2, ways, |a, column| {
+                for b in a..n2 {
+                    column[n1 + b] -= packed[b * (b + 1) / 2 + a];
+                }
+            });
+        } else {
+            let mut s = zeros(n2 * n2, ways);
+            exact_product(
+                (b'N', b'T'),
+                (n2, n2, n1),
+                (&w, n2),
+                (l21, ld),
+                &mut s,
+                ways,
+            );
+            for_columns(right, ld, n2, n2, ways, |a, column| {
+                for b in a..n2 {
+                    column[n1 + b] -= s[a + b * n2];
+                }
+            });
+        }
+        // the temporaries would otherwise stay alive through the tail recursion
+        drop((w, packed));
     }
-    // the temporaries would otherwise stay alive through the tail recursion
-    drop((w, packed));
     let tail: Vec<usize> = first[n1..].iter().map(|&f| f.saturating_sub(n1)).collect();
     let sign2 = |k: usize| sign(n1 + k);
     ldl_rec(

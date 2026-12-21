@@ -33,10 +33,21 @@ fn fit<W: Scalar + FromStr>(points: &[String], scalings: &[String]) -> Result<Op
         "sample scalings must be positive",
     )?;
     let base = number(3.0) - number(8.0).sqrt();
+    let ln_base = base.ln();
+    let base_pows: Vec<W> = x
+        .iter()
+        .map(|&xk| {
+            if xk.is_zero() {
+                W::one()
+            } else {
+                (xk * ln_base).exp()
+            }
+        })
+        .collect();
     // Newton divided differences of v_k = r^x_k / s_k.
     let mut dd = Vec::with_capacity(n);
-    for (&xk, &sk) in x.iter().zip(&s) {
-        dd.push(base.powf(xk) / sk);
+    for (&bp, &sk) in base_pows.iter().zip(&s) {
+        dd.push(bp / sk);
     }
     for j in 1..n {
         for i in (j..n).rev() {
@@ -74,12 +85,13 @@ fn fit<W: Scalar + FromStr>(points: &[String], scalings: &[String]) -> Result<Op
     let tolerance = decimal::<W>("1e-60")?;
     let reproduces = |poles: &[W]| {
         poles.iter().all(|q| q.is_finite() && *q <= zero)
-            && x.iter().zip(&s).all(|(&xk, &sk)| {
-                let model = poles
-                    .iter()
-                    .fold(constant * base.powf(xk), |a, &q| a / (xk - q));
-                model.is_finite() && (model / sk - W::one()).abs() <= tolerance
-            })
+            && x.iter()
+                .zip(&s)
+                .zip(&base_pows)
+                .all(|((&xk, &sk), &bp)| {
+                    let model = poles.iter().fold(constant * bp, |a, &q| a / (xk - q));
+                    model.is_finite() && (model / sk - W::one()).abs() <= tolerance
+                })
     };
     let poles = match grid_poles(&dd[..=m], &x).filter(|poles| reproduces(poles)) {
         Some(poles) => poles,
@@ -129,11 +141,19 @@ fn fit<W: Scalar + FromStr>(points: &[String], scalings: &[String]) -> Result<Op
 fn grid_poles<W: Scalar>(dd: &[W], x: &[W]) -> Option<Vec<W>> {
     let number = |n: f64| W::from_f64(n).unwrap();
     let (m, n) = (dd.len() - 1, x.len());
-    let value = |z: W| {
+    let eval_p = |z: W| {
+        let mut p = dd[m];
+        for j in (0..m).rev() {
+            p = p * (z - x[j]) + dd[j];
+        }
+        p
+    };
+    let eval_pd = |z: W| {
         let (mut p, mut dp) = (dd[m], W::zero());
         for j in (0..m).rev() {
-            dp = dp * (z - x[j]) + p;
-            p = p * (z - x[j]) + dd[j];
+            let dx = z - x[j];
+            dp = dp * dx + p;
+            p = p * dx + dd[j];
         }
         (p, dp)
     };
@@ -141,10 +161,10 @@ fn grid_poles<W: Scalar>(dd: &[W], x: &[W]) -> Option<Vec<W>> {
     let lowest = -(x[n - 1] + number(4.0 * n as f64 + 200.0));
     let mut poles = Vec::with_capacity(m);
     let start = x[0] / number(2.0);
-    let (mut hi, mut fhi) = (start, value(start).0);
+    let (mut hi, mut fhi) = (start, eval_p(start));
     while poles.len() < m && hi > lowest {
         let lo = hi - step;
-        let flo = value(lo).0;
+        let flo = eval_p(lo);
         if fhi == W::zero() {
             poles.push(hi);
         } else if (flo < W::zero()) != (fhi < W::zero()) && flo != W::zero() {
@@ -154,7 +174,7 @@ fn grid_poles<W: Scalar>(dd: &[W], x: &[W]) -> Option<Vec<W>> {
             // in ~8 steps instead of paying 64 full 2048-bit bisections.
             for _ in 0..12 {
                 let c = (a + b) / number(2.0);
-                if (value(c).0 < W::zero()) == (fb < W::zero()) {
+                if (eval_p(c) < W::zero()) == (fb < W::zero()) {
                     b = c;
                 } else {
                     a = c;
@@ -163,7 +183,7 @@ fn grid_poles<W: Scalar>(dd: &[W], x: &[W]) -> Option<Vec<W>> {
             let mut q = (a + b) / number(2.0);
             let eps = W::epsilon();
             for _ in 0..16 {
-                let (p, dp) = value(q);
+                let (p, dp) = eval_pd(q);
                 if p == W::zero() {
                     break;
                 }

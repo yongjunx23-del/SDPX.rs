@@ -854,28 +854,44 @@ pub(crate) fn symmetric_bilinear<const N: usize>(
         s.prod.clear();
         s.prod.resize((q1 - q0) * count, 0.0);
         prime_products(split, count, &mut s.prod, &mut s.t, |g, prod, temp| {
-            let (p, pinv) = (plan.p[q0 + g], plan.pinv[q0 + g]);
+            let (p, pinv, pu) = (plan.p[q0 + g], plan.pinv[q0 + g], plan.primes[q0 + g]);
+            let inv2 = symmetric((pu + 1) >> 1, pu);
             let qq = &s.a[g * len_q..(g + 1) * len_q];
             let xx = &s.b[g * len_x..(g + 1) * len_x];
             temp.resize(h * h + h * columns, 0.0);
             let (m, t) = temp.split_at_mut(h * h);
+            // Decompose symmetric X ≡ U + Uᵀ (mod p) with U upper triangular
+            // (diagonal halved via inv2 = (p+1)/2 mod p) so T = U·Q uses
+            // `upper_tri_gemm` (50% fewer FLOPs) and Qᵀ·X·Q = Qᵀ·T + Tᵀ·Q.
             for j in 0..h {
-                for i in 0..=j {
-                    let value = xx[j * (j + 1) / 2 + i];
-                    m[i + j * h] = value;
-                    m[j + i * h] = value;
+                for i in 0..j {
+                    m[i + j * h] = xx[j * (j + 1) / 2 + i];
                 }
+                m[j + j * h] = residue_product(inv2, xx[j * (j + 1) / 2 + j], p, pinv);
+                m[j + 1 + j * h..(j + 1) * h].fill(0.0);
             }
-            int_gemm(b'N', b'N', h, columns, h, m, h, qq, h, t, h);
+            upper_tri_gemm(h, columns, m, h, qq, h, t, h);
             reduce_slice(t, p, pinv);
             for (k, &(a, b)) in pairs.iter().enumerate() {
-                let mut value = 0.0;
                 let qa = &qq[a * h..(a + 1) * h];
                 let tb = &t[b * h..(b + 1) * h];
+                let mut v1 = 0.0;
                 for i in 0..h {
-                    value += qa[i] * tb[i];
+                    v1 += qa[i] * tb[i];
                 }
-                prod[k] = reduce(value, p, pinv);
+                let r1 = reduce(v1, p, pinv);
+                if a == b {
+                    prod[k] = reduce(r1 + r1, p, pinv);
+                } else {
+                    let qb = &qq[b * h..(b + 1) * h];
+                    let ta = &t[a * h..(a + 1) * h];
+                    let mut v2 = 0.0;
+                    for i in 0..h {
+                        v2 += qb[i] * ta[i];
+                    }
+                    let r2 = reduce(v2, p, pinv);
+                    prod[k] = reduce(r1 + r2, p, pinv);
+                }
             }
         });
         acc.add(&plan, q0, q1, &mut s.prod, count, split);

@@ -429,6 +429,18 @@ impl<T: FloatT> Leaf<T> {
             }
         }
         let update = |(i, row): (usize, &mut [T])| {
+            if !lanes && cols == 2 && i >= start && T::IS_MPFR {
+                let (s0, s1) = T::dot_fma_pair(
+                    coupled
+                        .iter()
+                        .enumerate()
+                        .map(|(p, &j)| (&y[i - start + p * width], &xt[j * 2], &xt[j * 2 + 1])),
+                );
+                let d = dinv[i];
+                row[0] = (row[0] - s0) * d;
+                row[1] = (row[1] - s1) * d;
+                return;
+            }
             for (c, v) in row.iter_mut().enumerate() {
                 let s = if i < start {
                     T::zero()
@@ -825,7 +837,163 @@ pub(super) fn subtract_contributions<T: FloatT>(
             return subtract_scalar_leaves(leaves, s, t, pool, panel);
         }
     }
-    // Wide-precision residue products: each entry rounds its exact sum once.
+    // Wide-precision residue products: first batch positive-definite leaves
+    // sharing identical `coupled` column sets into a single streamed
+    // `xsyrk_row_panels_exact` (`W_i = sqrt(D_i⁻¹) Y_i`), collapsing dozens
+    // of separate CRT passes + 2× operand encodings into one paired-AVX2 SYRK
+    // per coupling class. Remaining leaves fall through to `subtract_batched`.
+    if T::IS_MPFR && leaves.iter().any(residue_contribution) {
+        let mut handled = vec![false; leaves.len()];
+        let mut classes: std::collections::BTreeMap<Vec<usize>, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, leaf) in leaves.iter().enumerate() {
+            if leaf.product.is_empty()
+                && leaf.coupling_start == 0
+                && leaf.coupled.len() >= 48
+                && leaf.y.len() == leaf.ids.len() * leaf.coupled.len()
+                && residue_contribution(leaf)
+                && leaf.factor.dinv.iter().all(|d| *d > T::zero())
+            {
+                classes.entry(leaf.coupled.clone()).or_default().push(idx);
+            }
+        }
+        for (coupled, indices) in classes {
+            let total_g: usize = indices.iter().map(|&idx| leaves[idx].ids.len()).sum();
+            let q = coupled.len();
+            if indices.len() < 2 || total_g < 64 {
+                continue;
+            }
+            let mut row_map: Vec<(usize, usize)> = Vec::with_capacity(total_g);
+            let mut sqrt_dinv: Vec<T> = Vec::with_capacity(total_g);
+            for &idx in &indices {
+                let g = leaves[idx].ids.len();
+                for r in 0..g {
+                    row_map.push((idx, r));
+                    sqrt_dinv.push(leaves[idx].factor.dinv[r].sqrt());
+                }
+            }
+            let max_tile_rows =
+                ((64usize << 20) / (q * std::mem::size_of::<T>()).max(1)).clamp(64, total_g);
+            panel.resize(max_tile_rows * q, T::zero());
+            let mut gram = vec![T::zero(); q * q];
+            let leaves_ro: &[Leaf<T>] = &*leaves;
+            let timer = crate::receipt::start();
+            let ok = T::xsyrk_row_panels_exact(
+                q,
+                total_g,
+                0..q,
+                &mut panel[..max_tile_rows * q],
+                &mut gram,
+                pool,
+                &mut |start, dst| {
+                    let rows = (dst.len() / q).min(total_g - start);
+                    let fill_row = |(local_r, row_out): (usize, &mut [T])| {
+                        let global_r = start + local_r;
+                        let (lidx, lr) = row_map[global_r];
+                        let leaf = &leaves_ro[lidx];
+                        let g = leaf.ids.len();
+                        let scale = sqrt_dinv[global_r];
+                        for c in 0..q {
+                            row_out[c] = leaf.y[c * g + lr] * scale;
+                        }
+                    };
+                    match pool.filter(|p| p.current_num_threads() > 1 && rows >= 8) {
+                        Some(p) => p.install(|| {
+                            dst[..rows * q]
+                                .par_chunks_exact_mut(q)
+                                .enumerate()
+                                .for_each(fill_row);
+                        }),
+                        None => dst[..rows * q]
+                            .chunks_exact_mut(q)
+                            .enumerate()
+                            .for_each(fill_row),
+                    }
+                    rows
+                },
+            );
+            crate::receipt::finish("arrow.residue_contribution", timer);
+            if ok {
+                let s_base = crate::algebra::Base(s.as_mut_ptr());
+                let scatter_col = |c: usize| {
+                    let j = coupled[c];
+                    let gcol = &gram[c * q..c * q + c + 1];
+                    // SAFETY: each `c` maps to a unique border column `j = coupled[c]`.
+                    let scol = unsafe { std::slice::from_raw_parts_mut(s_base.ptr(j * t), t) };
+                    for (r, &v) in gcol.iter().enumerate() {
+                        scol[coupled[r]] -= v;
+                    }
+                };
+                match pool.filter(|p| p.current_num_threads() > 1 && q >= 32) {
+                    Some(p) => p.install(|| (0..q).into_par_iter().for_each(scatter_col)),
+                    None => (0..q).for_each(scatter_col),
+                }
+                for idx in indices {
+                    handled[idx] = true;
+                }
+            }
+        }
+        if handled.iter().all(|&h| h) {
+            return;
+        }
+        // Scatter any remaining unhandled leaves via existing paths.
+        let mut cursor = 0usize;
+        while cursor < leaves.len() {
+            if handled[cursor] {
+                cursor += 1;
+                continue;
+            }
+            let start = cursor;
+            while cursor < leaves.len() && !handled[cursor] {
+                cursor += 1;
+            }
+            let slice = &mut leaves[start..cursor];
+            if slice.iter().any(residue_contribution) {
+                subtract_batched(
+                    slice,
+                    s,
+                    t,
+                    pool,
+                    residue_contribution,
+                    |batch| {
+                        let pending: f64 = batch
+                            .iter()
+                            .filter(|l| l.product.is_empty())
+                            .map(product_work)
+                            .sum();
+                        for leaf in batch.iter_mut() {
+                            if leaf.product.is_empty()
+                                && wide_product(product_work(leaf), pending, width)
+                            {
+                                leaf.product = crate::algebra::with_split_hint(width, || {
+                                    contribution_product(leaf, pool)
+                                });
+                            }
+                        }
+                        let narrow = batch.iter().filter(|l| l.product.is_empty()).count();
+                        let ways = width.div_ceil(narrow.max(1)).clamp(1, 8);
+                        let build = |leaf: &mut Leaf<T>| {
+                            if leaf.product.is_empty() {
+                                crate::algebra::with_split_hint(ways, || {
+                                    contribution_product(leaf, None)
+                                })
+                            } else {
+                                std::mem::take(&mut leaf.product)
+                            }
+                        };
+                        match pool {
+                            Some(p) => p.install(|| batch.par_iter_mut().map(build).collect()),
+                            None => batch.iter_mut().map(build).collect(),
+                        }
+                    },
+                    |_leaf, product, c, r| product[r + triangular_number(c)],
+                );
+            } else {
+                subtract_contributions_columns(slice, s, t, pool);
+            }
+        }
+        return;
+    }
     if leaves.iter().any(residue_contribution) {
         subtract_batched(
             leaves,

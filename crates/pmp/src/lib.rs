@@ -12,7 +12,7 @@ mod stream;
 pub use stream::convert_file;
 mod xml;
 pub use sampling::Prefactor;
-use sampling::{evaluate, Damped};
+use sampling::Damped;
 use sdpx_arithmetic::Scalar;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -134,9 +134,22 @@ impl PolynomialMatrixProgram {
                         .map(write_block)
                         .collect::<Result<Vec<_>>>()?
                 } else {
-                    // Blocks have different sizes. Claim the next block only after
-                    // writing the current one, bounding live buffers by workers.
+                    // Dispatch largest blocks first (LPT) to avoid tail stragglers;
+                    // claim the next block only after writing the current one.
+                    let mut order: Vec<usize> = (0..self.matrices.len()).collect();
+                    order.sort_by_key(|&i| {
+                        let m = &self.matrices[i];
+                        let dim = m.polynomials.len();
+                        let deg = m
+                            .polynomials
+                            .first()
+                            .and_then(|r| r.first())
+                            .and_then(|v| v.first())
+                            .map_or(1, Vec::len);
+                        std::cmp::Reverse(dim.saturating_mul(dim).saturating_mul(deg))
+                    });
                     let next = std::sync::atomic::AtomicUsize::new(0);
+                    let order = &order;
                     std::thread::scope(|scope| -> Result<Vec<_>> {
                         let mut handles = Vec::with_capacity(workers);
                         let mut spawn_error = None;
@@ -144,11 +157,11 @@ impl PolynomialMatrixProgram {
                             let task = || -> Result<Vec<_>> {
                                 let mut completed = Vec::new();
                                 loop {
-                                    let index =
+                                    let slot =
                                         next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if index >= self.matrices.len() {
+                                    let Some(&index) = order.get(slot) else {
                                         return Ok(completed);
-                                    }
+                                    };
                                     completed.push(write_block(index)?);
                                 }
                             };
@@ -551,8 +564,6 @@ fn convert<T: Scalar + FromStr>(
     let dim = polynomials.len();
     let (grid, metadata) = rule(m, polynomials, norm, Some(index))?;
     let count = grid.points.len();
-    let points = &grid.points;
-    let scales = &grid.scales;
     output.write_all(b"{\"bilinear_bases_even\":[")?;
     for (parity, basis) in grid.bases.iter().enumerate() {
         if parity == 1 {
@@ -568,7 +579,9 @@ fn convert<T: Scalar + FromStr>(
                 if k > 0 {
                     output.write_all(b",")?;
                 }
-                write!(output, "\"{}\"", basis[k * h + j].decimal_string())?;
+                output.write_all(b"\"")?;
+                basis[k * h + j].write_decimal(output)?;
+                output.write_all(b"\"")?;
             }
             output.write_all(b"]")?;
         }
@@ -583,15 +596,15 @@ fn convert<T: Scalar + FromStr>(
                 .into_iter()
                 .map(|a| a * inverse)
                 .collect();
-            for (k, &x) in points.iter().enumerate() {
-                let value = scales[k] * evaluate(&cp, x);
+            for k in 0..count {
+                let value = grid.eval_scaled(k, &cp);
                 require(value.is_finite(), "constraint constant overflow")?;
                 if !first {
                     output.write_all(b",")?;
                 }
                 first = false;
                 output.write_all(b"\"")?;
-                output.write_all(value.decimal_string().as_bytes())?;
+                value.write_decimal(output)?;
                 output.write_all(b"\"")?;
             }
             cps.push(cp);
@@ -622,7 +635,7 @@ fn convert<T: Scalar + FromStr>(
                 .iter()
                 .map(|p| p.iter().all(|c| c.is_zero()))
                 .collect();
-            for (k, &x) in points.iter().enumerate() {
+            for k in 0..count {
                 if !first {
                     output.write_all(b",")?;
                 }
@@ -635,10 +648,10 @@ fn convert<T: Scalar + FromStr>(
                     if is_zero[ai] {
                         output.write_all(b"\"0\"")?;
                     } else {
-                        let value = -scales[k] * evaluate(p, x);
+                        let value = -grid.eval_scaled(k, p);
                         require(value.is_finite(), "constraint coefficient overflow")?;
                         output.write_all(b"\"")?;
-                        output.write_all(value.decimal_string().as_bytes())?;
+                        value.write_decimal(output)?;
                         output.write_all(b"\"")?;
                     }
                 }

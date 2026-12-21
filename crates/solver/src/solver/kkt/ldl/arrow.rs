@@ -870,8 +870,42 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             let mut admitted = vec![false; owned.len()];
             if !self.local_cones {
                 let leaves = &self.leaves[owned.clone()];
+                // Positive-definite MPFR leaves sharing a coupling column set
+                // are streamed together in `subtract_contributions` via a
+                // single coupling-class `xsyrk_row_panels_exact` (1 CRT +
+                // single-operand encoding + AVX2 paired kernel), so skip
+                // per-leaf `leaf.product` materialization for those classes.
+                let mut class_batched = vec![false; leaves.len()];
+                if T::IS_MPFR {
+                    let mut by_coupled: std::collections::BTreeMap<&[usize], (usize, usize)> =
+                        std::collections::BTreeMap::new();
+                    for leaf in leaves {
+                        if leaf.coupling_start == 0
+                            && leaf.coupled.len() >= 48
+                            && residue_contribution(leaf)
+                            && leaf.signs.iter().all(|&s| s == 1)
+                        {
+                            let e = by_coupled.entry(leaf.coupled.as_slice()).or_insert((0, 0));
+                            e.0 += 1;
+                            e.1 += leaf.ids.len();
+                        }
+                    }
+                    for (k, leaf) in leaves.iter().enumerate() {
+                        if leaf.coupling_start == 0
+                            && leaf.coupled.len() >= 48
+                            && residue_contribution(leaf)
+                            && leaf.signs.iter().all(|&s| s == 1)
+                        {
+                            if let Some(&(cnt, tot_g)) = by_coupled.get(leaf.coupled.as_slice()) {
+                                if cnt >= 2 && tot_g >= 64 {
+                                    class_batched[k] = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut eligible: Vec<usize> = (0..leaves.len())
-                    .filter(|&k| residue_contribution(&leaves[k]))
+                    .filter(|&k| !class_batched[k] && residue_contribution(&leaves[k]))
                     .collect();
                 let total: f64 = eligible.iter().map(|&k| product_work(&leaves[k])).sum();
                 eligible.retain(|&k| !wide_product(product_work(&leaves[k]), total, threads));
@@ -894,10 +928,10 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 .map(|(l, _)| product_work(l))
                 .sum();
             let share = products / threads as f64;
-            // At wide precision the number of independent residue primes
-            // also makes below-average leaves worth helping on the tail.
-            let ways = |l: &Leaf<T>| {
-                if T::precision_bits() >= 1024 || product_work(l) >= share {
+            // Avoid oversubscribing all 64 cores when leaves outnumber threads;
+            // dynamically grant inner ways once the leaf queue drains.
+            let ways = |l: &Leaf<T>, tail: bool| {
+                if tail || product_work(l) >= share {
                     threads
                 } else {
                     1
@@ -905,14 +939,6 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             };
             // Counts are diagnostic only; no per-leaf counter buffer is needed.
             let count = AtomicUsize::new(0);
-            // Lanes serve a leaf that splits its factor (a straggler, whose
-            // joins would let waiting workers steal whole leaves) and the
-            // in-phase products; balanced leaves keep the parallel iterator
-            // (binary64 nb, 797 leaves of g ≤ 6 on two workers: lanes cost
-            // +1.3%). Lanes take every worker, so a factor running inside the
-            // pool (owner blocks of an in-process partitioned solve) keeps the
-            // parallel iterator too: two broadcasts there could wait on each
-            // other through the board.
             let lanes = pool.current_thread_index().is_none()
                 && (products > 0.0
                     || self.leaves[owned.clone()]
@@ -935,13 +961,6 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 self.regularize_count += count.into_inner();
                 ok.is_ok()
             } else {
-                // One lane per worker claims leaves, largest first. Leaves are
-                // not pool tasks, so a worker waiting inside one leaf's split
-                // work steals other leaves' inner pieces, never a whole leaf
-                // (BFSS L11u: over a parallel iterator, g = 10 leaves spent 4 s
-                // in their Y solves and 1785 leaves' factors 3–9 s). Leaves post
-                // their split work on the board, where lanes out of leaves help
-                // until every leaf is done: a poster never waits in a join.
                 let cost = |l: &Leaf<T>| (l.ids.len() as f64).powi(3) + product_work(l);
                 let mut order: Vec<(&mut Leaf<T>, bool)> = self.leaves[owned.clone()]
                     .iter_mut()
@@ -954,42 +973,40 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     .collect();
                 let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
                 let (entered, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let idle_lanes = AtomicUsize::new(0);
                 pool.broadcast(|_| {
-                    // No leaf starts before every worker runs its lane. Rayon
-                    // queues the broadcast job per worker, one after another,
-                    // and a waiting join takes it: a worker that stole a
-                    // leaf's split piece before its job arrived would run its
-                    // lane above that piece and wait for all leaves forever
-                    // (L10/128 at 16 threads: about one run in 30 hung).
-                    // Until then the pool holds no other job, so every lane
-                    // starts at the bottom of its worker's stack.
                     entered.fetch_add(1, Ordering::AcqRel);
                     while entered.load(Ordering::Acquire) < threads {
                         std::thread::yield_now();
                     }
                     let _offer = sdpx_arithmetic::inner_parallel::board::Offer::enter();
                     while !failed.load(Ordering::Relaxed) {
-                        let Some((slot, admit)) = order.get(next.fetch_add(1, Ordering::Relaxed))
-                        else {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((slot, admit)) = order.get(idx) else {
                             break;
                         };
                         let leaf: &mut Leaf<T> = &mut slot.lock().unwrap();
                         let mut n = 0;
-                        let split_factor = split_factor(leaf.ids.len());
-                        let result = leaf.refactor(reg, &mut n, split, split_factor, source);
+                        let tail = idle_lanes.load(Ordering::Relaxed) > 0
+                            || next.load(Ordering::Relaxed) >= order.len();
+                        let do_split = ample || (split_factor(leaf.ids.len()) && (tail || order.len() <= threads));
+                        let result = leaf.refactor(reg, &mut n, split && (tail || order.len() <= threads), do_split, source);
                         if n != 0 {
                             count.fetch_add(n, Ordering::Relaxed);
                         }
                         if result.is_ok() && *admit {
-                            leaf.product = crate::algebra::with_split_hint(ways(leaf), || {
-                                contribution_product(leaf, None)
-                            });
+                            let tail_now = tail || idle_lanes.load(Ordering::Relaxed) > 0;
+                            leaf.product =
+                                crate::algebra::with_split_hint(ways(leaf, tail_now), || {
+                                    contribution_product(leaf, None)
+                                });
                         }
                         if result.is_err() {
                             failed.store(true, Ordering::Relaxed);
                         }
                         finished.fetch_add(1, Ordering::Release);
                     }
+                    idle_lanes.fetch_add(1, Ordering::AcqRel);
                     while finished.load(Ordering::Acquire) < order.len()
                         && !failed.load(Ordering::Relaxed)
                     {
@@ -1401,10 +1418,24 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 for leaf in &leaves[owned.clone()] {
                     if let Some(p) = leaf.column_opt(j) {
                         let g = leaf.ids.len();
-                        for (c, v) in row.iter_mut().enumerate() {
-                            *v -= T::dot_fma(
-                                (0..g).map(|i| (&leaf.y[i + p * g], &leaf.batch_v[i * cols + c])),
-                            );
+                        if cols == 2 && T::IS_MPFR {
+                            let (s0, s1) = T::dot_fma_pair((0..g).map(|i| {
+                                (
+                                    &leaf.y[i + p * g],
+                                    &leaf.batch_v[i * 2],
+                                    &leaf.batch_v[i * 2 + 1],
+                                )
+                            }));
+                            row[0] -= s0;
+                            row[1] -= s1;
+                        } else {
+                            for (c, v) in row.iter_mut().enumerate() {
+                                *v -= T::dot_fma(
+                                    (0..g).map(|i| {
+                                        (&leaf.y[i + p * g], &leaf.batch_v[i * cols + c])
+                                    }),
+                                );
+                            }
                         }
                     }
                 }

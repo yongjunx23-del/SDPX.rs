@@ -203,6 +203,26 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
             self.gemm_tile,
             &mut self.ub_cache,
         );
+        if T::IS_MPFR
+            && self.side >= 12
+            && self.dim * self.count >= 16
+            && T::xgemm_upper_exact(
+                b'T',
+                b'N',
+                self.v.ncols(),
+                self.v.ncols(),
+                self.v.nrows(),
+                self.v.data(),
+                self.v.nrows(),
+                self.v.data(),
+                self.v.nrows(),
+                &mut self.gram,
+                pool,
+                Some(&mut self.adjoint_cache),
+            )
+        {
+            return;
+        }
         sampled_gram(&mut self.gram, &self.v, pool, self.syrk_tile);
     }
     /// A' H^-1 b from U = Rinv * mat(b) * Rinv'. The transformed
@@ -393,8 +413,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
             let v = k(a, d) * k(c, e);
             return b.weights[p] * b.weights[q] * v;
         }
-        let half: T = (0.5).as_T();
-        b.weights[p] * b.weights[q] * half * (k(a, d) * k(c, e) + k(a, e) * k(c, d))
+        (b.weights[p] * b.weights[q] * (k(a, d) * k(c, e) + k(a, e) * k(c, d))).scale_pow2(-1)
     }
 }
 

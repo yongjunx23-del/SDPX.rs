@@ -121,7 +121,11 @@ impl<R: BufRead> Xml<R> {
                         let s = std::str::from_utf8(raw)?;
                         let trimmed = if text.is_empty() { s.trim_start() } else { s };
                         if !trimmed.is_empty() {
-                            text.push_str(trimmed);
+                            if text.is_empty() {
+                                text = trimmed.to_owned();
+                            } else {
+                                text.push_str(trimmed);
+                            }
                         }
                     } else {
                         let unescaped = part.unescape()?;
@@ -280,18 +284,38 @@ pub(crate) fn parse_matrix_bytes(raw: &[u8]) -> Result<PolynomialMatrix> {
     Ok(matrix)
 }
 
-/// Find the first occurrence of `needle` in `haystack` (fast first-byte scan).
+/// Find the first occurrence of `needle` in `haystack`, anchoring the inner
+/// scan on a rare byte inside `needle` (such as `'M'` in `</polynomialVectorMatrix>`
+/// rather than `'<'`, which occurs on every `<coeff>` tag).
 #[inline]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let first = *needle.first()?;
     let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
     if haystack.len() < n {
         return None;
     }
-    let mut pos = 0;
-    let end = haystack.len() - n + 1;
-    while pos < end {
-        let Some(rel) = haystack[pos..end].iter().position(|&b| b == first) else {
+    // Prefer an uppercase ASCII byte (rare in numeric XML bodies) as the scan
+    // anchor; otherwise fall back to the penultimate byte when ending in `'>'`.
+    let anchor = needle
+        .iter()
+        .rposition(|b| b.is_ascii_uppercase())
+        .unwrap_or_else(|| {
+            if n >= 2 && needle[n - 1] == b'>' {
+                n - 2
+            } else {
+                n - 1
+            }
+        });
+    let key = needle[anchor];
+    let mut pos = 0usize;
+    let limit = haystack.len() - n + 1;
+    while pos < limit {
+        let Some(rel) = haystack[pos + anchor..limit + anchor]
+            .iter()
+            .position(|&b| b == key)
+        else {
             return None;
         };
         let i = pos + rel;

@@ -1042,7 +1042,7 @@ fn fill_crt_tile_packed<E: ProdElem>(
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn wide<E: ProdElem>(
+        unsafe fn wide_avx2<E: ProdElem>(
             plan: &Plan,
             crt: &Crt,
             prod: &[E],
@@ -1053,10 +1053,143 @@ fn fill_crt_tile_packed<E: ProdElem>(
             local: &mut [f64],
             frac: &mut [f64],
         ) {
-            body::<E, true, 4>(plan, crt, prod, stride, read, t0, t, local, frac);
+            use std::arch::x86_64::{
+                _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, __m128i, _mm_loadu_si128,
+                _mm256_cvtepi32_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd,
+                _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd, _mm256_set_pd, _mm256_storeu_pd,
+                _mm256_xor_pd,
+            };
+            const NR: usize = 4;
+            let kp = plan.count();
+            let rows = kp + 1;
+            let panel_stride = rows * NR;
+            let n_panels = t.div_ceil(NR);
+            assert!(frac.len() >= t);
+            assert!(local.len() >= n_panels * panel_stride);
+            let local_ptr = local.as_mut_ptr();
+            let frac_ptr = frac.as_mut_ptr();
+
+            if read.is_empty() {
+                for q in 0..kp {
+                    let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                    let vp = _mm256_set1_pd(p);
+                    let vpinv = _mm256_set1_pd(pinv);
+                    let vu = _mm256_set1_pd(u);
+                    let row = &prod[q * stride + t0..q * stride + t0 + t];
+                    let row_ptr = row.as_ptr();
+                    let mut jr = 0usize;
+                    let mut off = q * NR;
+                    while jr + NR <= t {
+                        let x = if E::IS_I32 {
+                            _mm256_cvtepi32_pd(unsafe {
+                                _mm_loadu_si128(row_ptr.add(jr) as *const __m128i)
+                            })
+                        } else {
+                            unsafe { _mm256_loadu_pd(row_ptr.add(jr) as *const f64) }
+                        };
+                        let w = _mm256_mul_pd(x, vu);
+                        let qv = _mm256_round_pd::<
+                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                        >(_mm256_mul_pd(w, vpinv));
+                        let v = _mm256_fnmadd_pd(qv, vp, w);
+                        unsafe { _mm256_storeu_pd(local_ptr.add(off), v) };
+                        let f = unsafe { _mm256_loadu_pd(frac_ptr.add(jr)) };
+                        let f = _mm256_fmadd_pd(v, vpinv, f);
+                        unsafe { _mm256_storeu_pd(frac_ptr.add(jr), f) };
+                        jr += NR;
+                        off += panel_stride;
+                    }
+                    let rn = t - jr;
+                    if rn > 0 {
+                        let dst = &mut local[off..off + NR];
+                        let fslice = &mut frac[jr..jr + rn];
+                        for j in 0..rn {
+                            let v =
+                                residue_product_with_fma::<true>(row[jr + j].to_f64(), u, p, pinv);
+                            dst[j] = v;
+                            fslice[j] = v.mul_add(pinv, fslice[j]);
+                        }
+                        for d in &mut dst[rn..NR] {
+                            *d = 0.0;
+                        }
+                    }
+                }
+            } else {
+                let rslice = &read[t0..t0 + t];
+                for q in 0..kp {
+                    let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
+                    let vp = _mm256_set1_pd(p);
+                    let vpinv = _mm256_set1_pd(pinv);
+                    let vu = _mm256_set1_pd(u);
+                    let row = &prod[q * stride..(q + 1) * stride];
+                    let mut jr = 0usize;
+                    let mut off = q * NR;
+                    while jr + NR <= t {
+                        let x = _mm256_set_pd(
+                            row[rslice[jr + 3]].to_f64(),
+                            row[rslice[jr + 2]].to_f64(),
+                            row[rslice[jr + 1]].to_f64(),
+                            row[rslice[jr]].to_f64(),
+                        );
+                        let w = _mm256_mul_pd(x, vu);
+                        let qv = _mm256_round_pd::<
+                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                        >(_mm256_mul_pd(w, vpinv));
+                        let v = _mm256_fnmadd_pd(qv, vp, w);
+                        unsafe { _mm256_storeu_pd(local_ptr.add(off), v) };
+                        let f = unsafe { _mm256_loadu_pd(frac_ptr.add(jr)) };
+                        let f = _mm256_fmadd_pd(v, vpinv, f);
+                        unsafe { _mm256_storeu_pd(frac_ptr.add(jr), f) };
+                        jr += NR;
+                        off += panel_stride;
+                    }
+                    let rn = t - jr;
+                    if rn > 0 {
+                        let dst = &mut local[off..off + NR];
+                        let fslice = &mut frac[jr..jr + rn];
+                        for j in 0..rn {
+                            let v = residue_product_with_fma::<true>(
+                                row[rslice[jr + j]].to_f64(),
+                                u,
+                                p,
+                                pinv,
+                            );
+                            dst[j] = v;
+                            fslice[j] = v.mul_add(pinv, fslice[j]);
+                        }
+                        for d in &mut dst[rn..NR] {
+                            *d = 0.0;
+                        }
+                    }
+                }
+            }
+
+            let vneg = _mm256_set1_pd(-0.0);
+            let mut jr = 0usize;
+            let mut off = kp * NR;
+            while jr + NR <= t {
+                let f = unsafe { _mm256_loadu_pd(frac_ptr.add(jr)) };
+                let rounded =
+                    _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(f);
+                let neg = _mm256_xor_pd(rounded, vneg);
+                unsafe { _mm256_storeu_pd(local_ptr.add(off), neg) };
+                jr += NR;
+                off += panel_stride;
+            }
+            let rn = t - jr;
+            if rn > 0 {
+                let dst = &mut local[off..off + NR];
+                let fslice = &frac[jr..jr + rn];
+                for j in 0..rn {
+                    dst[j] = -fslice[j].round_ties_even();
+                }
+                for d in &mut dst[rn..NR] {
+                    *d = 0.0;
+                }
+            }
         }
         // SAFETY: CPU supports AVX2 and FMA.
-        return unsafe { wide(plan, crt, prod, stride, read, t0, t, local, frac) };
+        return unsafe { wide_avx2(plan, crt, prod, stride, read, t0, t, local, frac) };
     }
     body::<E, NATIVE_FMA, 4>(plan, crt, prod, stride, read, t0, t, local, frac);
 }
@@ -2346,6 +2479,11 @@ impl ChunkedSlots {
         const ROW_TILE: usize = 128;
         let crt = crt_constants(plan);
         let (rows, chunks) = (plan.count() + 1, crt.chunks);
+        // Stagger starting chunk across concurrent teams so 64-core row groups
+        // don't convoy on `chunks[0]`, `chunks[1]`, ... in lockstep.
+        static TEAM_STAGGER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let stagger = TEAM_STAGGER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n_chunks;
         let ways = split_ways(split).min(n_chunks).max(1);
         run_ways(split, ways, |w| {
             let c0 = w * n_chunks / ways;
@@ -2355,8 +2493,9 @@ impl ChunkedSlots {
             let mut frac = take_scratch(ROW_TILE);
             let mut delta = Vec::new();
             for c in c0..c1 {
+                let chunk_idx = (c + stagger) % n_chunks;
                 self.add_chunk_tiled(
-                    plan, &crt, prod, shift, c, &mut local, &mut y, &mut frac, &mut delta,
+                    plan, &crt, prod, shift, chunk_idx, &mut local, &mut y, &mut frac, &mut delta,
                 );
             }
             for v in [local, y, frac] {

@@ -182,6 +182,17 @@ pub(crate) fn add_assign<T: FloatT>(y: &mut [T], x: &[T]) {
 
 impl<T: FloatT> VectorMath<T> for [T] {
     fn copy_from(&mut self, src: &[T]) -> &mut Self {
+        assert_eq!(self.len(), src.len());
+        if T::IS_MPFR {
+            if let Some(pool) = vector_pool::<T>(self.len()) {
+                pool.install(|| {
+                    self.par_chunks_mut(VECTOR_CHUNK)
+                        .zip(src.par_chunks(VECTOR_CHUNK))
+                        .for_each(|(d, s)| d.copy_from_slice(s));
+                });
+                return self;
+            }
+        }
         self.copy_from_slice(src);
         self
     }
@@ -218,6 +229,15 @@ impl<T: FloatT> VectorMath<T> for [T] {
     }
 
     fn set(&mut self, c: T) -> &mut Self {
+        if T::IS_MPFR {
+            if let Some(pool) = vector_pool::<T>(self.len()) {
+                pool.install(|| {
+                    self.par_chunks_mut(VECTOR_CHUNK)
+                        .for_each(|chunk| chunk.fill(c));
+                });
+                return self;
+            }
+        }
         self.fill(c);
         self
     }
@@ -461,6 +481,20 @@ impl<T: FloatT> VectorMath<T> for [T] {
     //inf-norm of elementwise product self.*v
     fn norm_inf_scaled(&self, v: &Self) -> T {
         assert_eq!(self.len(), v.len());
+        if T::IS_MPFR {
+            if let Some(pool) = vector_pool::<T>(self.len()) {
+                return pool.install(|| {
+                    self.par_chunks(VECTOR_CHUNK)
+                        .zip(v.par_chunks(VECTOR_CHUNK))
+                        .map(|(xs, ys)| {
+                            xs.iter()
+                                .zip(ys)
+                                .fold(T::zero(), |acc, (&x, &y)| T::max(acc, T::abs(x * y)))
+                        })
+                        .reduce(T::zero, T::max)
+                });
+            }
+        }
         zip(self, v).fold(T::zero(), |acc, (&x, &y)| T::max(acc, T::abs(x * y)))
     }
 

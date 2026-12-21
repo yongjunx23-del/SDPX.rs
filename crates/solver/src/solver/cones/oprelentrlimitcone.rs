@@ -58,38 +58,68 @@ fn mul<T: FloatT>(
 
 /// ΠᵀXΠ (`left_t`) or ΠXΠᵀ for Π = I_m ⊕ B (B k×k, X n×n symmetric).
 fn pi_congruence<T: FloatT>(n: usize, m: usize, b: &[T], x: &[T], left_t: bool, out: &mut [T]) {
+    pi_congruence_cached(n, m, b, x, left_t, out, None);
+}
+
+fn pi_congruence_cached<T: FloatT>(
+    n: usize,
+    m: usize,
+    b: &[T],
+    x: &[T],
+    left_t: bool,
+    out: &mut [T],
+    b_cache: Option<&mut crate::algebra::ResidueCache>,
+) {
     let k = n - m;
-    let mut xvv = vec![T::zero(); k * k];
-    for j in 0..k {
-        for i in 0..k {
-            xvv[i + j * k] = x[(m + i) + (m + j) * n];
-        }
-    }
-    let mut tmp = vec![T::zero(); k * k];
-    let mut ovv = vec![T::zero(); k * k];
-    congruence(k, b, &xvv, left_t, &mut tmp, &mut ovv);
-    for j in 0..k {
-        for i in 0..k {
-            out[(m + i) + (m + j) * n] = ovv[i + j * k];
-        }
-    }
-    if m == 0 {
-        return;
-    }
-    for j in 0..m {
-        for i in 0..m {
-            out[i + j * n] = x[i + j * n];
-        }
-    }
-    let xuv: Vec<T> = (0..m * k).map(|e| x[e % m + (m + e / m) * n]).collect();
-    let tb = if left_t { b'N' } else { b'T' };
-    let uv = mul((b'N', tb), (m, k, k), (&xuv, m), (b, k));
-    for j in 0..k {
-        for i in 0..m {
-            out[i + (m + j) * n] = uv[i + j * m];
-            out[(m + j) + i * n] = uv[i + j * m];
-        }
-    }
+    let kk = k * k;
+    let mk = m * k;
+    crate::algebra::scratch::with_scratch(
+        |(xvv, tmp, ovv, xuv, uv): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
+            xvv.resize(kk, T::zero());
+            for j in 0..k {
+                for i in 0..k {
+                    xvv[i + j * k] = x[(m + i) + (m + j) * n];
+                }
+            }
+            tmp.resize(kk, T::zero());
+            ovv.resize(kk, T::zero());
+            congruence_cached(k, b, &xvv[..kk], left_t, &mut tmp[..kk], &mut ovv[..kk], b_cache);
+            for j in 0..k {
+                for i in 0..k {
+                    out[(m + i) + (m + j) * n] = ovv[i + j * k];
+                }
+            }
+            if m == 0 {
+                return;
+            }
+            for j in 0..m {
+                for i in 0..m {
+                    out[i + j * n] = x[i + j * n];
+                }
+            }
+            xuv.resize(mk, T::zero());
+            for j in 0..k {
+                for i in 0..m {
+                    xuv[i + j * m] = x[i + (m + j) * n];
+                }
+            }
+            uv.resize(mk, T::zero());
+            let tb = if left_t { b'N' } else { b'T' };
+            product(
+                (b'N', tb),
+                (m, k, k),
+                (&xuv[..mk], m),
+                (b, k),
+                &mut uv[..mk],
+            );
+            for j in 0..k {
+                for i in 0..m {
+                    out[i + (m + j) * n] = uv[i + j * m];
+                    out[(m + j) + i * n] = uv[i + j * m];
+                }
+            }
+        },
+    );
 }
 
 fn clustered<T: FloatT>(lo: T, hi: T) -> bool {
@@ -623,7 +653,7 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
                 crate::algebra::ResidueCache,
             )| {
                 out.resize(nn, T::zero());
-                pi_congruence(n, m, b, t, left_t, &mut out[..nn]);
+                pi_congruence_cached(n, m, b, t, left_t, &mut out[..nn], Some(b_cache));
                 t.copy_from_slice(&out[..nn]);
                 if m > 0 {
                     let tb = if left_t { b'N' } else { b'T' };
@@ -660,30 +690,53 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
             return;
         }
         let kk = k * k;
-        let (mut n1, mut t1) = (vec![T::zero(); kk], vec![T::zero(); kk]);
-        for ij in 0..kk {
-            n1[ij] = self.ct[ij] * a[ij] + self.at[ij] * c[ij];
-            t1[ij] = self.ea[ij] * a[ij] + self.ec[ij] * c[ij];
-        }
+        let mk = m * k;
+        let mm = m * m;
         let bh = &self.bh;
-        let hn: Vec<T> = (0..m * k).map(|e| h[e] * self.nt[e / m]).collect();
-        let x = mul((b'N', b'T'), (m, m, k), (&hn, m), (bh, m));
-        let y = mul((b'N', b'N'), (m, k, k), (bh, m), (&n1, k));
-        let z = mul((b'N', b'T'), (m, m, k), (&y, m), (bh, m));
-        let bt = mul((b'N', b'N'), (m, k, k), (bh, m), (&t1, k));
         let half: T = (0.5).as_T();
-        for j in 0..m {
-            for i in 0..m {
-                out[i + j * n] = x[i + j * m] + x[j + i * m] + half * (z[i + j * m] + z[j + i * m]);
-            }
-        }
-        for j in 0..k {
-            for i in 0..m {
-                let v = h[i + j * m] * self.mg[j] + bt[i + j * m];
-                out[i + (m + j) * n] = v;
-                out[(m + j) + i * n] = v;
-            }
-        }
+        crate::algebra::scratch::with_scratch(
+            |(n1, t1, hn, x, y, z, bt): &mut (
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+            )| {
+                n1.resize(kk, T::zero());
+                t1.resize(kk, T::zero());
+                for ij in 0..kk {
+                    n1[ij] = self.ct[ij] * a[ij] + self.at[ij] * c[ij];
+                    t1[ij] = self.ea[ij] * a[ij] + self.ec[ij] * c[ij];
+                }
+                hn.resize(mk, T::zero());
+                for e in 0..mk {
+                    hn[e] = h[e] * self.nt[e / m];
+                }
+                x.resize(mm, T::zero());
+                y.resize(mk, T::zero());
+                z.resize(mm, T::zero());
+                bt.resize(mk, T::zero());
+                product((b'N', b'T'), (m, m, k), (&hn[..mk], m), (bh, m), &mut x[..mm]);
+                product((b'N', b'N'), (m, k, k), (bh, m), (&n1[..kk], k), &mut y[..mk]);
+                product((b'N', b'T'), (m, m, k), (&y[..mk], m), (bh, m), &mut z[..mm]);
+                product((b'N', b'N'), (m, k, k), (bh, m), (&t1[..kk], k), &mut bt[..mk]);
+                for j in 0..m {
+                    for i in 0..m {
+                        out[i + j * n] =
+                            x[i + j * m] + x[j + i * m] + half * (z[i + j * m] + z[j + i * m]);
+                    }
+                }
+                for j in 0..k {
+                    for i in 0..m {
+                        let v = h[i + j * m] * self.mg[j] + bt[i + j * m];
+                        out[i + (m + j) * n] = v;
+                        out[(m + j) + i * n] = v;
+                    }
+                }
+            },
+        );
     }
 
     /// DĜᵀ[R] for a symmetric n×n R: the eigen covector (H, A, C).
@@ -749,20 +802,19 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
         }
         let (nn, kk) = (n * n, k * k);
         crate::algebra::scratch::with_scratch(
-            |(t, h, a, c, d, tmp, o): &mut (
+            |(t, h, a, c, d, q_cache): &mut (
                 Vec<T>,
                 Vec<T>,
                 Vec<T>,
                 Vec<T>,
                 Vec<T>,
-                Vec<T>,
-                Vec<T>,
+                crate::algebra::ResidueCache,
             )| {
                 t.resize(nn, T::zero());
                 if has_t {
                     smat(n, &v[..tn], &mut t[..nn]);
                     d.resize(nn, T::zero());
-                    pi_congruence(n, m, &self.q, &t[..nn], true, &mut d[..nn]);
+                    pi_congruence_cached(n, m, &self.q, &t[..nn], true, &mut d[..nn], Some(q_cache));
                     t[..nn].copy_from_slice(&d[..nn]);
                 } else {
                     t[..nn].fill(T::zero());
@@ -783,21 +835,29 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
                 }
                 a.resize(kk, T::zero());
                 if has_a {
+                    super::oprelentrcone::congruence_sparse(
+                        k,
+                        &self.q,
+                        Some(q_cache),
+                        &nz[lo_a..lo_c],
+                        tn + mk,
+                        &mut v[tn + mk..tn + mk + tk],
+                    );
                     smat(k, &v[tn + mk..tn + mk + tk], &mut a[..kk]);
-                    tmp.resize(kk, T::zero());
-                    o.resize(kk, T::zero());
-                    congruence(k, &self.q, &a[..kk], true, &mut tmp[..kk], &mut o[..kk]);
-                    a[..kk].copy_from_slice(&o[..kk]);
                 } else {
                     a[..kk].fill(T::zero());
                 }
                 c.resize(kk, T::zero());
                 if has_c {
+                    super::oprelentrcone::congruence_sparse(
+                        k,
+                        &self.q,
+                        Some(q_cache),
+                        &nz[lo_c..],
+                        tn + mk + tk,
+                        &mut v[tn + mk + tk..],
+                    );
                     smat(k, &v[tn + mk + tk..], &mut c[..kk]);
-                    tmp.resize(kk, T::zero());
-                    o.resize(kk, T::zero());
-                    congruence(k, &self.q, &c[..kk], true, &mut tmp[..kk], &mut o[..kk]);
-                    c[..kk].copy_from_slice(&o[..kk]);
                 } else {
                     c[..kk].fill(T::zero());
                 }
@@ -1936,7 +1996,29 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         settings: &CoreSettings<T>,
         alpha: T,
     ) -> Option<T> {
-        if !T::IS_MPFR || self.matrix_free() || self.data.s0l.lower.is_empty() {
+        if !T::IS_MPFR {
+            return None;
+        }
+        if self.matrix_free() {
+            self.data.kernels.as_ref()?;
+            let mut work = std::mem::take(&mut self.data.work);
+            let res = ore_affine_estimate_free(
+                self.data.μ,
+                self.nu(),
+                dz,
+                ds,
+                z,
+                s,
+                &mut work,
+                settings.min_terminate_step_length,
+                settings.linesearch_backtrack_step,
+                alpha,
+                |w, x| self.hess_mul(w, x),
+            );
+            self.data.work = work;
+            return res;
+        }
+        if self.data.s0l.lower.is_empty() {
             return None;
         }
         let mut hz = std::mem::take(&mut self.data.work);
@@ -1969,18 +2051,61 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
     fn combined_ds_shift_free(&mut self, shift: &mut [T], step_s: &[T], σμ: T) {
         let (n, m) = (self.n, self.m);
         self.hess_mul(shift, &self.data.s);
-        let data = &mut self.data;
-        ore_free_shift(
-            shift,
-            &data.s,
-            &data.z,
-            step_s,
-            data.μ,
-            σμ,
-            data.corrector,
-            data.at_s.as_mut(),
-            &|x| Oracle::new(n, m, x),
-        );
+        let mu = self.data.μ;
+        let c = σμ / mu;
+        for ((o, &z), &s) in shift.iter_mut().zip(&self.data.z).zip(&self.data.s) {
+            *o = z - c * *o - s;
+        }
+        if !self.data.corrector {
+            return;
+        }
+        // Use the already-built `LimitKernels` on `s` to compute `‖Δs‖ₛ²`
+        // (avoiding `at_s.ensure_k3()`), and evaluate `∇²f(s ± t Δs) w` via
+        // 2-field parallel `LimitKernels` instead of 5-field `ensure_k3()` +
+        // serial `schur_border`.
+        let mut ha = vec![T::zero(); step_s.len()];
+        self.hess_mul(&mut ha, step_s);
+        let norm2 = ha.dot(step_s) / mu;
+        if !(norm2 > T::zero()) || !norm2.is_finite() {
+            return;
+        }
+        let eps = T::epsilon().sqrt().sqrt().min((0.1).as_T());
+        let t = eps / norm2.sqrt();
+        let w: Vec<T> = step_s
+            .iter()
+            .zip(&self.data.s)
+            .map(|(&d, &s)| -mu * (d + s))
+            .collect();
+        let s_ref = &self.data.s;
+        let eval_side = |sign: T| -> Option<Vec<T>> {
+            let mut pt = vec![T::zero(); step_s.len()];
+            pt.waxpby(T::one(), s_ref, sign * t, step_s);
+            let mut o = Oracle::new(n, m, &pt)?;
+            let lk = matrix_free::LimitKernels::new(&mut o);
+            let mut v = w.clone();
+            o.rows.to_eigen(&mut v);
+            let mut h = vec![T::zero(); w.len()];
+            lk.product(&o.rows, &v, &mut h, T::one());
+            Some(h)
+        };
+        let paired = sdpx_arithmetic::inner_parallel::paired();
+        let (hp, hm) = join_if(paired, || eval_side(T::one()), || eval_side(-T::one()));
+        if let (Some(hp), Some(hm)) = (hp, hm) {
+            let scale = (t + t).recip();
+            let mut v = vec![T::zero(); w.len()];
+            for ((out, &p), &m_val) in v.iter_mut().zip(&hp).zip(&hm) {
+                *out = (p - m_val) * scale;
+            }
+            if v.iter().all(|x| x.is_finite()) {
+                let σ = (σμ / mu).max(T::zero()).min(T::one());
+                let half: T = (0.5).as_T();
+                let weight = half * (T::one() - σ.cbrt());
+                shift
+                    .iter_mut()
+                    .zip(&v)
+                    .for_each(|(o, &vi)| *o -= weight * vi);
+            }
+        }
     }
 
     pub(crate) fn set_corrector(&mut self, on: bool) {
