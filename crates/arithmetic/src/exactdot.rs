@@ -2433,7 +2433,10 @@ mod x86 {
 
     #[target_feature(enable = "avx512f,avx512ifma")]
     #[inline]
-    unsafe fn load_transpose_ifma<const N: usize>(ptrs: &[*const u64; 8]) -> [__m512i; N] {
+    unsafe fn load_transpose_ifma<const N: usize>(
+        ptrs: &[*const u64; 8],
+    ) -> [std::arch::x86_64::__m512i; N] {
+        use std::arch::x86_64::_mm512_setzero_si512;
         let mut out = [_mm512_setzero_si512(); N];
         let mut off = 0;
         while off + 8 <= N {
