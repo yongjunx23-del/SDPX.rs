@@ -1247,6 +1247,9 @@ fn syrk_columns<const N: usize>(
     ok.then_some(()).ok_or(limit)
 }
 
+// Per-worker allowance measured in i32 entries.
+const TILED_PROD_LIMIT: usize = 8 << 20;
+
 struct RowGroup {
     rows: Vec<usize>,
     lo: i64,
@@ -1291,7 +1294,6 @@ fn accumulate_rows<const N: usize>(
     let cols_f = m as f64;
     let outputs = columns.end * (columns.end + 1) / 2 - columns.start * (columns.start + 1) / 2;
     let total_ways = split_ways(&split).max(1);
-    const TILED_PROD_LIMIT: usize = 8 << 20;
     // A wide pool should not have to choose between too few row groups
     // and small inner products. Share each cache-sized group among a few
     // workers, with independent groups in flight on the same pool.
@@ -1755,7 +1757,18 @@ fn row_product<const N: usize>(
     let prod_ptr = SendValues(prod_i32.as_mut_ptr());
     let res_ways = total_ways.min(len.div_ceil(PANEL)).max(1);
     let batch = if narrow {
-        paired_batch(count, extent)
+        // Splitting the triangle already repeats the encoding of each
+        // prefix. For a single team, keep all paired planes if they and
+        // the product fit in the same half-budget used to size teams.
+        let budget = total_ways.saturating_mul(TILED_PROD_LIMIT / 2);
+        if slots.columns.len() < stride
+            && matches!(split, Split::Pool(_))
+            && len.saturating_add(outputs).saturating_mul(count) <= budget
+        {
+            count
+        } else {
+            paired_batch(count, extent)
+        }
     } else {
         stream_group_cap(extent.div_ceil(total_ways.min(2)))
     };
