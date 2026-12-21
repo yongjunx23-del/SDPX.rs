@@ -1378,26 +1378,41 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 _ => None,
             })
             .collect();
-        if ore_blocks.len() >= 2
-            && pool.as_ref().is_some_and(|p| p.current_num_threads() > 1)
-        {
-            let pool_ref = pool.as_deref().unwrap();
-            let workers = pool_ref.current_num_threads();
-            let mut order: Vec<usize> = (0..ore_blocks.len()).collect();
-            order.sort_unstable_by(|&a, &b| {
-                ore_blocks[b]
-                    .work_estimate()
-                    .cmp(&ore_blocks[a].work_estimate())
+        // Wide ORE blocks (order >= 16 or carrying >= 1/workers of total ORE
+        // work) already saturate the thread pool internally across columns and
+        // RNS-BLAS; give them the full pool and reuse `self.ore_workspace`.
+        // Only dispatch the remaining small blocks concurrently via `run_queue`.
+        let workers = pool.as_ref().map_or(1, |p| p.current_num_threads());
+        let total_work: u128 = ore_blocks.iter().map(|o| o.work_estimate()).sum();
+        let (wide, narrow): (Vec<&OreElimBlock<T>>, Vec<&OreElimBlock<T>>) =
+            ore_blocks.into_iter().partition(|o| {
+                workers <= 1
+                    || o.order() >= 16
+                    || o.work_estimate().saturating_mul(workers as u128) >= total_work
             });
-            let per_block_ways = workers.div_ceil(ore_blocks.len()).max(1);
-            let mut results: Vec<Vec<T>> = vec![Vec::new(); ore_blocks.len()];
-            let res_slots: Vec<std::sync::Mutex<Vec<T>>> = (0..ore_blocks.len())
+        for ore in wide {
+            ore.add_schur(
+                &a_mat.nzval,
+                schur,
+                pool.as_deref(),
+                &mut self.ore_workspace,
+            );
+        }
+        if narrow.len() >= 2 && workers > 1 {
+            let pool_ref = pool.as_deref().unwrap();
+            let mut order: Vec<usize> = (0..narrow.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                narrow[b].work_estimate().cmp(&narrow[a].work_estimate())
+            });
+            let per_block_ways = workers.div_ceil(narrow.len()).max(1);
+            let mut results: Vec<Vec<T>> = vec![Vec::new(); narrow.len()];
+            let res_slots: Vec<std::sync::Mutex<Vec<T>>> = (0..narrow.len())
                 .map(|_| std::sync::Mutex::new(Vec::new()))
                 .collect();
             let jobs: Vec<crate::algebra::Job<'_>> = order
                 .iter()
                 .map(|&idx| {
-                    let ore = ore_blocks[idx];
+                    let ore = narrow[idx];
                     let slot = &res_slots[idx];
                     let cost = ore.work_estimate() as f64;
                     let size = ore.order();
@@ -1416,11 +1431,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             for (slot, dst) in res_slots.into_iter().zip(&mut results) {
                 *dst = slot.into_inner().unwrap();
             }
-            for (ore, packed) in ore_blocks.iter().zip(&results) {
+            for (ore, packed) in narrow.iter().zip(&results) {
                 ore.scatter_packed(packed, schur);
             }
         } else {
-            for ore in ore_blocks {
+            for ore in narrow {
                 ore.add_schur(
                     &a_mat.nzval,
                     schur,
