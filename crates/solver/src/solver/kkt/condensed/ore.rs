@@ -207,10 +207,23 @@ pub(super) struct OreElimBlock<T> {
     /// Sparse Schur mapping (empty when the Schur matrix is dense).
     pub(super) schur_start: Vec<usize>,
     pub(super) schur_positions: Vec<Vec<u32>>,
-    /// Reusable workspaces (`Z = [F; U]` `dim × d`, packed active `B_xy` `ny × d_xy`, `gram`).
+}
+
+/// Blocks are assembled in sequence. Retain only the largest
+/// transform, packed tail and Gram matrix, independent of block count.
+#[derive(Default)]
+pub(super) struct OreWorkspace<T> {
     z_mat: Vec<T>,
     b_xy: Vec<T>,
     gram: Vec<T>,
+}
+
+fn workspace<T: FloatT>(buf: &mut Vec<T>, n: usize) -> &mut [T] {
+    if n > buf.len() {
+        buf.reserve_exact(n - buf.len());
+        buf.resize(n, T::zero());
+    }
+    &mut buf[..n]
 }
 
 impl<T: FloatT> OreElimBlock<T> {
@@ -245,9 +258,6 @@ impl<T: FloatT> OreElimBlock<T> {
             a_pos,
             schur_start: Vec::new(),
             schur_positions: Vec::new(),
-            z_mat: Vec::new(),
-            b_xy: Vec::new(),
-            gram: Vec::new(),
         }
     }
 
@@ -260,23 +270,38 @@ impl<T: FloatT> OreElimBlock<T> {
         }
     }
 
-    /// Accumulate `A_kᵀ Hs⁻¹ A_k` into `schur` without forming `S₀` (matrix-free):
-    /// one Hessian product `U = Hs⁻¹ V` per touching column in parallel, then
-    /// `G = Vᵀ U` symmetrized by averaging both halves.
-    fn add_schur_free(&mut self, values: &[T], schur: &mut [T], pool: Option<&rayon::ThreadPool>) {
+    /// Apply the Hessian once per touching column. In MPFR, order by
+    /// decreasing support so each off-diagonal pair uses the sparser
+    /// column for the final exact dot. Scatter only that triangle.
+    /// Binary64 retains the average of both orientations.
+    fn add_schur_free(
+        &self,
+        values: &[T],
+        schur: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+        buf: &mut Vec<T>,
+    ) {
         let d = self.columns.len();
         let dim = self.dim;
         if d == 0 || dim == 0 {
             return;
         }
         let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
-        self.gram.resize(d * d, T::zero());
+        // Bound the MPFR Gram scratch to a few columns per worker.
+        let mut order: Vec<_> = (0..d).collect();
+        if T::IS_MPFR {
+            order.sort_unstable_by_key(|&i| std::cmp::Reverse(ptr[i + 1] - ptr[i]));
+        }
+        let nthreads = pool.map_or(1, |p| p.current_num_threads());
+        let height = if T::IS_MPFR { (4 * nthreads).min(d) } else { d };
+        let gram = workspace(buf, height * d);
         let products = match cone {
             OreScaling::Full(full) if T::IS_MPFR => Some(full.column_products()),
             _ => None,
         };
         let scratch = || (vec![T::zero(); dim], vec![T::zero(); dim]);
-        let column = |(v, u): &mut (Vec<T>, Vec<T>), (k, g): (usize, &mut [T])| {
+        let column = |(v, u): &mut (Vec<T>, Vec<T>), (b, g): (usize, &mut [T])| {
+            let k = order[b];
             let span = ptr[k]..ptr[k + 1];
             for (&r, &p) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
                 v[r] = values[p];
@@ -293,32 +318,48 @@ impl<T: FloatT> OreElimBlock<T> {
                     v[r] = T::zero();
                 }
             }
-            for (i, gi) in g.iter_mut().enumerate() {
-                let ispan = ptr[i]..ptr[i + 1];
-                *gi = nz[ispan.clone()]
+            let first = if T::IS_MPFR { b } else { 0 };
+            for (&i, gi) in order[first..].iter().zip(&mut g[first..]) {
+                let span = ptr[i]..ptr[i + 1];
+                let terms = nz[span.clone()]
                     .iter()
-                    .zip(&a_pos[ispan])
-                    .fold(T::zero(), |acc, (&r, &p)| acc + values[p] * u[r]);
+                    .zip(&a_pos[span])
+                    .map(|(&r, &p)| (&values[p], &u[r]));
+                *gi = if T::IS_MPFR {
+                    T::dot_fma(terms)
+                } else {
+                    terms.fold(T::zero(), |a, (&x, &y)| a + x * y)
+                };
             }
         };
-        if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1) {
-            pool.install(|| {
-                self.gram[..d * d]
-                    .par_chunks_mut(d)
-                    .enumerate()
-                    .for_each_init(scratch, column)
-            });
-        } else {
-            let mut work = scratch();
-            self.gram[..d * d]
-                .chunks_mut(d)
-                .enumerate()
-                .for_each(|item| column(&mut work, item));
-        }
         let half: T = (0.5).as_T();
-        for b in 0..d {
-            for a in 0..=b {
-                schur[self.schur_pos(b, a)] += half * (self.gram[a + b * d] + self.gram[b + a * d]);
+        for base in (0..d).step_by(height) {
+            let count = (d - base).min(height);
+            let buf = &mut gram[..count * d];
+            if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1) {
+                pool.install(|| {
+                    buf.par_chunks_mut(d)
+                        .enumerate()
+                        .for_each_init(scratch, |work, (i, g)| column(work, (base + i, g)))
+                });
+            } else {
+                let mut work = scratch();
+                for (i, g) in buf.chunks_mut(d).enumerate() {
+                    column(&mut work, (base + i, g));
+                }
+            }
+            for (j, col) in buf.chunks_exact(d).enumerate() {
+                let b = base + j;
+                if T::IS_MPFR {
+                    let x = order[b];
+                    for (&y, &value) in order[b..].iter().zip(&col[b..]) {
+                        schur[self.schur_pos(x.max(y), x.min(y))] += value;
+                    }
+                } else {
+                    for a in 0..=b {
+                        schur[self.schur_pos(b, a)] += half * (col[a] + buf[b + a * d]);
+                    }
+                }
             }
         }
     }
@@ -326,13 +367,14 @@ impl<T: FloatT> OreElimBlock<T> {
     /// Accumulate `μ · (N⁻¹ A_k)ᵀ diag(W ⊗_s W, S₀) (N⁻¹ A_k)` into `schur`
     /// (or matrix-free Hessian products when `self.cone.matrix_free()`).
     pub(super) fn add_schur(
-        &mut self,
+        &self,
         values: &[T],
         schur: &mut [T],
         pool: Option<&rayon::ThreadPool>,
+        work: &mut OreWorkspace<T>,
     ) {
         if self.cone.matrix_free() {
-            return self.add_schur_free(values, schur, pool);
+            return self.add_schur_free(values, schur, pool, &mut work.gram);
         }
         let d = self.columns.len();
         let n = self.n;
@@ -342,7 +384,7 @@ impl<T: FloatT> OreElimBlock<T> {
         }
         let dim = self.dim;
         let ny = dim - m;
-        self.z_mat.resize(dim * d, T::zero());
+        let z_mat = workspace(&mut work.z_mat, dim * d);
 
         let cone = &self.cone;
         let (factor, lzi, mu) = match cone {
@@ -374,13 +416,12 @@ impl<T: FloatT> OreElimBlock<T> {
         let small = d <= 16 && dim <= 64;
         match pool.filter(|p| !small && p.current_num_threads() > 1 && d >= 4) {
             Some(pool) => pool.install(|| {
-                self.z_mat
+                z_mat
                     .par_chunks_exact_mut(dim)
                     .enumerate()
                     .for_each(transform_col)
             }),
-            None => self
-                .z_mat
+            None => z_mat
                 .chunks_exact_mut(dim)
                 .enumerate()
                 .for_each(transform_col),
@@ -391,12 +432,12 @@ impl<T: FloatT> OreElimBlock<T> {
         // i leaves every unread tail of the in-place L^T product intact.
         if small {
             for &c in &self.xy_cols {
-                let v = &mut self.z_mat[c * dim + m..(c + 1) * dim];
+                let v = &mut z_mat[c * dim + m..(c + 1) * dim];
                 for i in 0..ny {
                     v[i] = T::dot_slices(&s0l[i * ny + i..(i + 1) * ny], &v[i..]);
                 }
             }
-            let col = |j: usize| &self.z_mat[j * dim..(j + 1) * dim];
+            let col = |j: usize| &z_mat[j * dim..(j + 1) * dim];
             for b in 0..d {
                 for a in 0..=b {
                     schur[self.schur_pos(b, a)] += mu * T::dot_slices(col(a), col(b));
@@ -408,32 +449,21 @@ impl<T: FloatT> OreElimBlock<T> {
         // Stage 2: U = L₀ᵀ · B_xy on columns touching the trailing block.
         let d_xy = self.xy_cols.len();
         if d_xy == d {
-            apply_lt(s0l, ny, &mut self.z_mat, dim, m, d, pool);
+            apply_lt(s0l, ny, z_mat, dim, m, d, pool);
         } else if d_xy > 0 {
-            self.b_xy.resize(ny * d_xy, T::zero());
+            let b_xy = workspace(&mut work.b_xy, ny * d_xy);
             for (k, &c) in self.xy_cols.iter().enumerate() {
-                self.b_xy[k * ny..(k + 1) * ny]
-                    .copy_from_slice(&self.z_mat[c * dim + m..(c + 1) * dim]);
+                b_xy[k * ny..(k + 1) * ny].copy_from_slice(&z_mat[c * dim + m..(c + 1) * dim]);
             }
-            apply_lt(s0l, ny, &mut self.b_xy[..ny * d_xy], ny, 0, d_xy, pool);
+            apply_lt(s0l, ny, b_xy, ny, 0, d_xy, pool);
         }
 
         // Stage 3: G = μ · Zᵀ Z (upper triangle) and scatter.
-        self.gram.resize(d * d, T::zero());
+        let gram = workspace(&mut work.gram, d * d);
         let k_main = if d_xy == d { dim } else { m };
-        crate::algebra::syrk_upper_dispatch(
-            b'T',
-            d,
-            k_main,
-            mu,
-            &self.z_mat,
-            dim,
-            &mut self.gram,
-            pool,
-            32,
-        );
+        crate::algebra::syrk_upper_dispatch(b'T', d, k_main, mu, z_mat, dim, gram, pool, 32);
         for b in 0..d {
-            let col = &self.gram[b * d..b * d + b + 1];
+            let col = &gram[b * d..b * d + b + 1];
             for (a, &v) in col.iter().enumerate() {
                 schur[self.schur_pos(b, a)] += v;
             }
@@ -444,14 +474,14 @@ impl<T: FloatT> OreElimBlock<T> {
                 d_xy,
                 ny,
                 mu,
-                &self.b_xy[..ny * d_xy],
+                &work.b_xy[..ny * d_xy],
                 ny,
-                &mut self.gram[..d_xy * d_xy],
+                &mut gram[..d_xy * d_xy],
                 pool,
                 32,
             );
             for (kb, &cb) in self.xy_cols.iter().enumerate() {
-                let col = &self.gram[kb * d_xy..kb * d_xy + kb + 1];
+                let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
                 for (ka, &v) in col.iter().enumerate() {
                     let ca = self.xy_cols[ka];
                     schur[self.schur_pos(cb, ca)] += v;
@@ -483,4 +513,77 @@ fn triangular_panels_preserve_exact_dots_and_padding() {
         .unwrap();
     apply_lt_panels(&l, n, &mut x, ld, off, &pool);
     assert_eq!(x, expected);
+}
+
+#[test]
+fn sparse_limit_gram_matches_full_hessian_columns() {
+    use crate::solver::core::ScalingStrategy;
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::{Bits512 as F, Scalar};
+    let mut cone = SupportedCone::OpRelEntropyLimitCone(OpRelEntropyLimitCone::<F>::new(28, 2));
+    let dim = cone.numel();
+    let mut s = vec![F::zero(); dim];
+    let mut z = s.clone();
+    cone.unit_initialization(&mut z, &mut s);
+    assert!(cone.update_scaling(&s, &z, (0.37).as_T(), ScalingStrategy::Dual));
+
+    // A mix of T-only columns, full columns, and singleton trailing entries
+    // with ties in the column lengths and gaps in the global column map.
+    let mut ptr = vec![0];
+    let (mut nz, mut val, mut columns) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..21 {
+        let mut col = vec![F::zero(); dim];
+        let (lo, hi, delta) = match i % 4 {
+            0 => (i, 101, 7),
+            1 => (dim - i, dim, dim),
+            _ => (i, dim, 5 + i),
+        };
+        for j in (lo..hi).step_by(delta) {
+            let a: F = (((i * 7 + j * 3) % 13) as f64 - 5.25).as_T();
+            col[j] = a;
+            nz.push(j);
+            val.push(a);
+        }
+        ptr.push(nz.len());
+        columns.push(col);
+    }
+    let d = columns.len();
+    let mut block = OreElimBlock::new(
+        &cone,
+        (0..d).map(|i| 2 * i).collect(),
+        ptr,
+        nz,
+        (0..val.len()).collect(),
+    );
+    block.cone.update(&cone);
+    assert!(block.cone.matrix_free());
+    let mut expected = vec![F::one(); triangular_number(2 * d)];
+    let mut y = vec![F::zero(); dim];
+    for (j, col) in columns.iter().enumerate() {
+        block.cone.hess_mul(&mut y, col);
+        for (i, v) in columns[..=j].iter().enumerate() {
+            expected[triangular_number(2 * j) + 2 * i] += F::dot_slices(v, &y);
+        }
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let mut workspace = OreWorkspace::default();
+    let mut serial = vec![F::one(); expected.len()];
+    let mut threaded = serial.clone();
+    block.add_schur(&val, &mut serial, None, &mut workspace);
+    block.add_schur(&val, &mut threaded, Some(&pool), &mut workspace);
+    assert_eq!(serial, threaded);
+    assert!(workspace.gram.len() <= 4 * pool.current_num_threads() * d);
+    // An unrelated earlier block may leave arbitrary values in this buffer.
+    workspace.gram.fill(F::one());
+    let mut reused = vec![F::one(); expected.len()];
+    block.add_schur(&val, &mut reused, None, &mut workspace);
+    assert_eq!(serial, reused);
+    let tol: F = (1e-130).as_T();
+    for (&got, &want) in serial.iter().zip(&expected) {
+        assert!((got - want).abs() <= tol * (F::one() + want.abs()));
+    }
 }

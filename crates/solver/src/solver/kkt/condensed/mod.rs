@@ -261,6 +261,7 @@ type TransformWorkspace<T> = (Vec<T>, Vec<TransformPanels<T>>);
 
 pub(crate) struct CondensedKKTSolver<T: FloatT> {
     transform_workspace: TransformWorkspace<T>,
+    ore_workspace: ore::OreWorkspace<T>,
     matching_psd: Option<Vec<(usize, usize)>>,
     n: usize,
     P: CscMatrix<T>,
@@ -764,6 +765,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 .all(|b| matches!(&b.scaling, Scaling::Zero | Scaling::Psd(_)));
         let mut solver = Self {
             transform_workspace: Default::default(),
+            ore_workspace: Default::default(),
             matching_psd: None,
             n,
             P: P.clone(),
@@ -1213,9 +1215,14 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         crate::receipt::finish("assemble.elim", timer);
         let timer = crate::receipt::start();
-        for block in &mut self.blocks {
-            if let Scaling::OreElim(ore) = &mut block.scaling {
-                ore.add_schur(&self.A.nzval, schur, pool.as_deref());
+        for block in &self.blocks {
+            if let Scaling::OreElim(ore) = &block.scaling {
+                ore.add_schur(
+                    &self.A.nzval,
+                    schur,
+                    pool.as_deref(),
+                    &mut self.ore_workspace,
+                );
             }
         }
         crate::receipt::finish("assemble.ore", timer);
