@@ -307,19 +307,47 @@ class Relations:
         return sectors
 
     def element(self, a, b, kind):
+        cache = getattr(self, "_elem_cache", None)
+        if cache is None:
+            cache = {}
+            self._elem_cache = cache
         out = {}
         for (u, t), c in a.items():
             ud = reflect(u[::-1])
+            su_c = star(u) * c
             for (v, s), z in b.items():
-                if kind == "C":
-                    row = {}
-                    for w, h in commutator(v, self.g, self.mu).items():
-                        axpy(row, h, trace(ud + w))
-                else:
-                    row = combine(
-                        (1, trace(ud + v if kind == "A" else v + ud)), (-1, multiply(trace(ud), trace(v)))
-                    )
-                axpy(out, star(u) * c * z, multiply(row, {join(t, s): 1}))
+                ckey = (ud, v, kind)
+                row = cache.get(ckey)
+                if row is None:
+                    if kind == "C":
+                        row = {}
+                        for w, h in commutator(v, self.g, self.mu).items():
+                            axpy(row, h, trace(ud + w))
+                    else:
+                        t_ud = trace(ud)
+                        if t_ud:
+                            t_v = trace(v)
+                            if t_v:
+                                row = combine(
+                                    (1, trace(ud + v if kind == "A" else v + ud)),
+                                    (-1, multiply(t_ud, t_v)),
+                                )
+                            else:
+                                row = trace(ud + v if kind == "A" else v + ud)
+                        else:
+                            row = trace(ud + v if kind == "A" else v + ud)
+                    cache[ckey] = row
+                if not row:
+                    continue
+                coeff = su_c * z
+                ts = join(t, s)
+                for k, rv in row.items():
+                    jk = join(k, ts)
+                    val = out.get(jk, 0) + coeff * rv
+                    if val:
+                        out[jk] = val
+                    else:
+                        out.pop(jk, None)
         return self.reduce(out)
 
     def block(self, ops, kind):
@@ -446,17 +474,29 @@ def build(args, thermal):
     kms_ops = relations.operators(low)
     pencil.psd(relations.hankel(), "singlet", "trace products")
     pencil.blocks[-1]["multiplicity"] = 1
+    a_blocks = {}
     for key, ops in sorted(operators.items()):
         m, f, cparity = key
         sector = f"adjoint.m{m}." + (f"R{f:+d}." if not m else "") + f"C{cparity:+d}"
         smaller = kms_ops.get(key, [])
         start = len(pencil.blocks)
+        full_a = None
         if not smaller or not thermal or len(smaller) < len(ops):
-            pencil.psd(relations.block(ops, "A"), sector, "A")
+            full_a = relations.block(ops, "A")
+            a_blocks[key] = (ops, full_a)
+            pencil.psd(full_a, sector, "A")
         if smaller:
             c = relations.block(smaller, "C")
             if thermal:
-                a, b = (relations.block(smaller, k) for k in "AB")
+                if full_a is not None:
+                    op_pos = {tuple(sorted(op.items())): idx for idx, op in enumerate(ops)}
+                    ids = [op_pos[tuple(sorted(op.items()))] for op in smaller]
+                    a = minor(full_a, ids)
+                else:
+                    a = relations.block(smaller, "A")
+                    if len(smaller) == len(ops):
+                        a_blocks[key] = (ops, a)
+                b = relations.block(smaller, "B")
                 if a == b:
                     # D_op(A || A) = 0 on the closed positive cone. The
                     # larger Gram block already contains A as a principal
@@ -486,6 +526,19 @@ def build(args, thermal):
     local = max((L - 4) // 2, 0)
     local_bounds = {}
     if g:
+        # Precompute or slice each localizing sector's A-block once instead of
+        # rebuilding it for both energy lower and upper localizers.
+        local_ops = list(relations.operators(local).items())
+        local_a = {}
+        for key, ops in local_ops:
+            cached = a_blocks.get(key)
+            if cached is not None:
+                full_ops, full_a = cached
+                op_pos = {tuple(sorted(op.items())): idx for idx, op in enumerate(full_ops)}
+                ids = [op_pos[tuple(sorted(op.items()))] for op in ops]
+                local_a[key] = minor(full_a, ids)
+            else:
+                local_a[key] = relations.block(ops, "A")
         # Exact rational outward endpoints; remove redundant constants.
         for bound, sg in zip(box, (1, -1)):
             scale = combine((sg, energy), (-sg * Q(bound), ONE))
@@ -496,8 +549,8 @@ def build(args, thermal):
             kt = relations.singlets(local)
             h = [[localize({join(s, t): 1}) for s in kt[: j + 1]] for j, t in enumerate(kt)]
             pencil.psd(h, "singlet", "energy lower" if sg > 0 else "energy upper")
-            for key, ops in relations.operators(local).items():
-                a = transform(relations.block(ops, "A"), localize)
+            for key, _ops in local_ops:
+                a = transform(local_a[key], localize)
                 m, f, c = key
                 pencil.psd(
                     a, f"adjoint.m{m}.R{f:+d}.C{c:+d}", "energy lower" if sg > 0 else "energy upper"

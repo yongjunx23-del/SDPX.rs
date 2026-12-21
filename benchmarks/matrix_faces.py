@@ -53,14 +53,28 @@ def nullspace_psd(u):
 
 
 def congruence(m, vectors):
+    r = len(vectors)
+    if not r:
+        return []
+    touched = sorted({i for a in vectors for i in a})
     out = []
     for j, b in enumerate(vectors):
+        w = {}
+        for i in touched:
+            acc = {}
+            for k, t in b.items():
+                entry = at(m, i, k)
+                if entry:
+                    axpy(acc, t, entry)
+            if acc:
+                w[i] = acc
         col = []
         for a in vectors[: j + 1]:
             row = {}
             for i, s in a.items():
-                for k, t in b.items():
-                    axpy(row, s * t, at(m, i, k))
+                wi = w.get(i)
+                if wi:
+                    axpy(row, s, wi)
             col.append(row)
         out.append(col)
     return out
@@ -163,14 +177,25 @@ def split_entropy(ore, z, v):
     sr = congruence(s, z)
     a = congruence(x, v)
     delta = congruence(d, v)
+    z_touched = sorted({i for row in z for i in row})
     cross = []
     for col in v:
+        w = {}
+        for i in z_touched:
+            acc = {}
+            for j, wt in col.items():
+                entry = at(d, i, j) if c is None else c[j][i]
+                if entry:
+                    axpy(acc, wt, entry)
+            if acc:
+                w[i] = acc
         cc = []
         for row in z:
             r = {}
             for i, u in row.items():
-                for j, w in col.items():
-                    axpy(r, u * w, at(d, i, j) if c is None else c[j][i])
+                wi = w.get(i)
+                if wi:
+                    axpy(r, u, wi)
             cc.append(r)
         cross.append(cc)
     if not any(any(col) for col in delta):
@@ -280,38 +305,78 @@ def reduce_pencils(pencil, protected, args, degree):
             echelon(linear, r)
 
         # A zero diagonal in a PSD increment forces the entire row to zero.
-        def reduce(row):
-            # The pencil rows are read-only throughout this pass.
-            if unchanged(row):
-                return row
-            out = {}
-            for k, c in row.items():
-                axpy(out, c, expand.get(k, {k: 1}))
-            return out
+        # Because `views` already contain no prior pivots after each pass, each
+        # iteration only expands and substitutes the newly added pivots.
+        prev_pivots = set()
+        dead_diag = set()
+
+        def reduce_with(expand_map, is_unchanged):
+            def reduce(row):
+                if is_unchanged(row):
+                    return row
+                out = {}
+                for k, c in row.items():
+                    rep = expand_map.get(k)
+                    if rep is None:
+                        v = out.get(k, 0) + c
+                        if v:
+                            out[k] = v
+                        else:
+                            out.pop(k, None)
+                    else:
+                        axpy(out, c, rep)
+                return out
+
+            return reduce
 
         while True:
-            expand = {}
-            unchanged = expand.keys().isdisjoint  # live as pivots are inserted
-            for k, r in sorted(linear.items()):
-                expand[k] = reduce(r)
-            views = [transform(m, reduce) for m in views]
+            new_keys = sorted(linear.keys() - prev_pivots)
+            if new_keys:
+                delta_expand = {}
+                delta_unchanged = delta_expand.keys().isdisjoint
+                reduce = reduce_with(delta_expand, delta_unchanged)
+                for k in new_keys:
+                    delta_expand[k] = reduce(linear[k])
+                views = [transform(m, reduce) for m in views]
+                prev_pivots.update(new_keys)
             # If two diagonal increments cancel, positive semidefiniteness
             # forces both (and their complete rows) to vanish. Discover
             # such pairs after every substitution, even in the last layer.
-            seen = set()
+            seen = {}
             extra = []
-            for m in views:
+            for mi, m in enumerate(views):
+                n_m = len(m)
                 for j, col in enumerate(m):
-                    if not col[j]:
-                        extra.extend(at(m, i, j) for i in range(len(m)) if at(m, i, j))
-                    elif frozenset((k, -v) for k, v in col[j].items()) in seen:
-                        extra.append(col[j])
+                    if (mi, j) in dead_diag:
+                        continue
+                    diag = col[j]
+                    if not diag:
+                        dead_diag.add((mi, j))
+                        for i in range(n_m):
+                            entry = at(m, i, j)
+                            if entry:
+                                extra.append(entry)
                     else:
-                        seen.add(frozenset(col[j].items()))
+                        # Canonicalize sign once so each diagonal creates one key.
+                        first_k = min(diag)
+                        first_v = diag[first_k]
+                        sgn = 1 if first_v > 0 else -1
+                        if sgn == 1:
+                            key = frozenset(diag.items())
+                        else:
+                            key = frozenset((k, -v) for k, v in diag.items())
+                        prev_sgn = seen.get(key)
+                        if prev_sgn is None:
+                            seen[key] = sgn
+                        elif prev_sgn != sgn:
+                            extra.append(diag)
             if not extra:
                 break
+            old_len = len(linear)
             for r in sorted(extra, key=len):
                 echelon(linear, r)
+            if len(linear) == old_len:
+                break
 
         free, cores, bases = {}, [], []
 

@@ -153,6 +153,17 @@ class Conic:
         return row.get(None, 0)
 
     def _scaled(self, value, factor):
+        if self.bits > 53:
+            cache = getattr(self, "_scaled_cache", None)
+            if cache is None:
+                cache = {}
+                self._scaled_cache = cache
+            key = (value, factor)
+            out = cache.get(key)
+            if out is None:
+                out = scalar(number(value) * factor, self.bits)
+                cache[key] = out
+            return out
         return scalar(number(value) * factor, self.bits)
 
     def cone(self, name, order, entries, scaled=None):
