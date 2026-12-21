@@ -1900,24 +1900,40 @@ fn row_product<const N: usize>(
                 for r in (r0..r1).step_by(PANEL) {
                     let take = PANEL.min(r1 - r);
                     tmp.fill(0.0);
-                    let mut offset = 0;
-                    // A flattened panel can cross a padded column boundary.
-                    while offset < take {
-                        let column = (r + offset) / kr;
-                        let row = (r + offset) % kr;
-                        let width = (take - offset).min(kr - row);
-                        let used = group.rows.len().saturating_sub(row).min(width);
+                    let c0 = r / kr;
+                    let c1 = (r + take - 1) / kr;
+                    if c0 < c1 {
+                        // Multiple columns in this panel: iterate rows outer so
+                        // `b[row_r * stride + col]` streams contiguously in L1.
+                        for (row, &row_r) in group.rows.iter().enumerate() {
+                            let brow = &b[row_r * stride..];
+                            for col in c0..=c1 {
+                                let pos = col * kr + row;
+                                if pos >= r && pos < r + take {
+                                    fill_chunk(
+                                        &brow[col],
+                                        &mut tmp[pos - r..],
+                                        cb_chunks,
+                                        group.lo,
+                                        cb_width,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let column = c0;
+                        let row = r % kr;
+                        let used = group.rows.len().saturating_sub(row).min(take);
                         for t in 0..used {
                             let j = group.rows[row + t] * stride + column;
                             fill_chunk(
                                 &b[j],
-                                &mut tmp[offset + t..],
+                                &mut tmp[t..],
                                 cb_chunks,
                                 group.lo,
                                 cb_width,
                             );
                         }
-                        offset += width;
                     }
                     let stream = ChunkView {
                         e: &tmp,

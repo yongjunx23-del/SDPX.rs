@@ -1748,105 +1748,109 @@ pub(super) fn apply_reflectors<const N: usize>(
         });
     }
     if wy_left {
-        let mut v_blk = vec![F::zero(); m * WY_NB];
-        let mut t_mat = vec![F::zero(); WY_NB * WY_NB];
-        let mut w1 = vec![F::zero(); WY_NB * uc];
-        let mut w2 = vec![F::zero(); WY_NB * uc.max(m)];
-        let max_nb_u = WY_NB.min((m / 2).max(24));
-        let mut k_end = tail_start;
-        while k_end > 0 {
-            let blocks = k_end.div_ceil(max_nb_u);
-            let nb = k_end.div_ceil(blocks);
-            let k0 = k_end - nb;
-            let len = m - k0;
-            for j in 0..nb {
-                let k = k0 + j;
-                let dst = &mut v_blk[j * len..(j + 1) * len];
-                dst[..j].fill(F::zero());
-                dst[j] = F::one();
-                dst[j + 1..len].copy_from_slice(&a[k + 1 + k * m..m + k * m]);
-            }
-            build_wy_t(&v_blk[..len * nb], len, nb, &left[k0..k0 + nb], &mut t_mat);
-            F::xgemm(
-                b'T',
-                b'N',
-                nb as i32,
-                uc as i32,
-                len as i32,
-                F::one(),
-                &v_blk[..len * nb],
-                len as i32,
-                &u[k0..],
-                m as i32,
-                F::zero(),
-                &mut w1[..nb * uc],
-                nb as i32,
-            );
-            if len < uc {
-                F::xgemm(
-                    b'N',
-                    b'N',
-                    len as i32,
-                    nb as i32,
-                    nb as i32,
-                    F::one(),
-                    &v_blk[..len * nb],
-                    len as i32,
-                    &t_mat[..nb * nb],
-                    nb as i32,
-                    F::zero(),
-                    &mut w2[..len * nb],
-                    len as i32,
-                );
-                F::xgemm(
-                    b'N',
-                    b'N',
-                    len as i32,
-                    uc as i32,
-                    nb as i32,
-                    -F::one(),
-                    &w2[..len * nb],
-                    len as i32,
-                    &w1[..nb * uc],
-                    nb as i32,
-                    F::one(),
-                    &mut u[k0..],
-                    m as i32,
-                );
-            } else {
-                F::xgemm(
-                    b'N',
-                    b'N',
-                    nb as i32,
-                    uc as i32,
-                    nb as i32,
-                    F::one(),
-                    &t_mat[..nb * nb],
-                    nb as i32,
-                    &w1[..nb * uc],
-                    nb as i32,
-                    F::zero(),
-                    &mut w2[..nb * uc],
-                    nb as i32,
-                );
-                F::xgemm(
-                    b'N',
-                    b'N',
-                    len as i32,
-                    uc as i32,
-                    nb as i32,
-                    -F::one(),
-                    &v_blk[..len * nb],
-                    len as i32,
-                    &w2[..nb * uc],
-                    nb as i32,
-                    F::one(),
-                    &mut u[k0..],
-                    m as i32,
-                );
-            }
-            k_end = k0;
-        }
+        crate::algebra::scratch::with_scratch(
+            |(v_blk, t_mat, w1, w2): &mut (Vec<F<N>>, Vec<F<N>>, Vec<F<N>>, Vec<F<N>>)| {
+                v_blk.resize(m * WY_NB, F::zero());
+                t_mat.resize(WY_NB * WY_NB, F::zero());
+                w1.resize(WY_NB * uc, F::zero());
+                w2.resize(WY_NB * uc.max(m), F::zero());
+                let max_nb_u = WY_NB.min((m / 2).max(24));
+                let mut k_end = tail_start;
+                while k_end > 0 {
+                    let blocks = k_end.div_ceil(max_nb_u);
+                    let nb = k_end.div_ceil(blocks);
+                    let k0 = k_end - nb;
+                    let len = m - k0;
+                    for j in 0..nb {
+                        let k = k0 + j;
+                        let dst = &mut v_blk[j * len..(j + 1) * len];
+                        dst[..j].fill(F::zero());
+                        dst[j] = F::one();
+                        dst[j + 1..len].copy_from_slice(&a[k + 1 + k * m..m + k * m]);
+                    }
+                    build_wy_t(&v_blk[..len * nb], len, nb, &left[k0..k0 + nb], t_mat);
+                    F::xgemm(
+                        b'T',
+                        b'N',
+                        nb as i32,
+                        uc as i32,
+                        len as i32,
+                        F::one(),
+                        &v_blk[..len * nb],
+                        len as i32,
+                        &u[k0..],
+                        m as i32,
+                        F::zero(),
+                        &mut w1[..nb * uc],
+                        nb as i32,
+                    );
+                    if len < uc {
+                        F::xgemm(
+                            b'N',
+                            b'N',
+                            len as i32,
+                            nb as i32,
+                            nb as i32,
+                            F::one(),
+                            &v_blk[..len * nb],
+                            len as i32,
+                            &t_mat[..nb * nb],
+                            nb as i32,
+                            F::zero(),
+                            &mut w2[..len * nb],
+                            len as i32,
+                        );
+                        F::xgemm(
+                            b'N',
+                            b'N',
+                            len as i32,
+                            uc as i32,
+                            nb as i32,
+                            -F::one(),
+                            &w2[..len * nb],
+                            len as i32,
+                            &w1[..nb * uc],
+                            nb as i32,
+                            F::one(),
+                            &mut u[k0..],
+                            m as i32,
+                        );
+                    } else {
+                        F::xgemm(
+                            b'N',
+                            b'N',
+                            nb as i32,
+                            uc as i32,
+                            nb as i32,
+                            F::one(),
+                            &t_mat[..nb * nb],
+                            nb as i32,
+                            &w1[..nb * uc],
+                            nb as i32,
+                            F::zero(),
+                            &mut w2[..nb * uc],
+                            nb as i32,
+                        );
+                        F::xgemm(
+                            b'N',
+                            b'N',
+                            len as i32,
+                            uc as i32,
+                            nb as i32,
+                            -F::one(),
+                            &v_blk[..len * nb],
+                            len as i32,
+                            &w2[..nb * uc],
+                            nb as i32,
+                            F::one(),
+                            &mut u[k0..],
+                            m as i32,
+                        );
+                    }
+                    k_end = k0;
+                }
+            },
+        );
     }
     if !v.is_empty() {
         let total_r = n.saturating_sub(1);
@@ -1870,75 +1874,79 @@ pub(super) fn apply_reflectors<const N: usize>(
             });
         });
         if wy_right {
-            let mut v_blk = vec![F::zero(); n * WY_NB];
-            let mut t_mat = vec![F::zero(); WY_NB * WY_NB];
-            let mut w1 = vec![F::zero(); WY_NB * n];
-            let mut w2 = vec![F::zero(); WY_NB * n];
-            let max_nb_v = WY_NB.min((n / 2).max(24));
-            let mut k_end = tail_start;
-            while k_end > 0 {
-                let blocks = k_end.div_ceil(max_nb_v);
-                let nb = k_end.div_ceil(blocks);
-                let k0 = k_end - nb;
-                let r0 = k0 + 1;
-                let len = n - r0;
-                for j in 0..nb {
-                    let k = k0 + j;
-                    let dst = &mut v_blk[j * len..(j + 1) * len];
-                    dst[..j].fill(F::zero());
-                    dst[j] = F::one();
-                    for r in j + 1..len {
-                        dst[r] = a[k + (r0 + r) * m];
+            crate::algebra::scratch::with_scratch(
+                |(v_blk, t_mat, w1, w2): &mut (Vec<F<N>>, Vec<F<N>>, Vec<F<N>>, Vec<F<N>>)| {
+                    v_blk.resize(n * WY_NB, F::zero());
+                    t_mat.resize(WY_NB * WY_NB, F::zero());
+                    w1.resize(WY_NB * n, F::zero());
+                    w2.resize(WY_NB * n, F::zero());
+                    let max_nb_v = WY_NB.min((n / 2).max(24));
+                    let mut k_end = tail_start;
+                    while k_end > 0 {
+                        let blocks = k_end.div_ceil(max_nb_v);
+                        let nb = k_end.div_ceil(blocks);
+                        let k0 = k_end - nb;
+                        let r0 = k0 + 1;
+                        let len = n - r0;
+                        for j in 0..nb {
+                            let k = k0 + j;
+                            let dst = &mut v_blk[j * len..(j + 1) * len];
+                            dst[..j].fill(F::zero());
+                            dst[j] = F::one();
+                            for r in j + 1..len {
+                                dst[r] = a[k + (r0 + r) * m];
+                            }
+                        }
+                        build_wy_t(&v_blk[..len * nb], len, nb, &right[k0..k0 + nb], t_mat);
+                        F::xgemm(
+                            b'N',
+                            b'N',
+                            len as i32,
+                            nb as i32,
+                            nb as i32,
+                            F::one(),
+                            &v_blk[..len * nb],
+                            len as i32,
+                            &t_mat[..nb * nb],
+                            nb as i32,
+                            F::zero(),
+                            &mut w2[..len * nb],
+                            len as i32,
+                        );
+                        F::xgemm(
+                            b'T',
+                            b'N',
+                            nb as i32,
+                            n as i32,
+                            len as i32,
+                            F::one(),
+                            &v_blk[..len * nb],
+                            len as i32,
+                            &v[r0..],
+                            n as i32,
+                            F::zero(),
+                            &mut w1[..nb * n],
+                            nb as i32,
+                        );
+                        F::xgemm(
+                            b'N',
+                            b'N',
+                            len as i32,
+                            n as i32,
+                            nb as i32,
+                            -F::one(),
+                            &w2[..len * nb],
+                            len as i32,
+                            &w1[..nb * n],
+                            nb as i32,
+                            F::one(),
+                            &mut v[r0..],
+                            n as i32,
+                        );
+                        k_end = k0;
                     }
-                }
-                build_wy_t(&v_blk[..len * nb], len, nb, &right[k0..k0 + nb], &mut t_mat);
-                F::xgemm(
-                    b'N',
-                    b'N',
-                    len as i32,
-                    nb as i32,
-                    nb as i32,
-                    F::one(),
-                    &v_blk[..len * nb],
-                    len as i32,
-                    &t_mat[..nb * nb],
-                    nb as i32,
-                    F::zero(),
-                    &mut w2[..len * nb],
-                    len as i32,
-                );
-                F::xgemm(
-                    b'T',
-                    b'N',
-                    nb as i32,
-                    n as i32,
-                    len as i32,
-                    F::one(),
-                    &v_blk[..len * nb],
-                    len as i32,
-                    &v[r0..],
-                    n as i32,
-                    F::zero(),
-                    &mut w1[..nb * n],
-                    nb as i32,
-                );
-                F::xgemm(
-                    b'N',
-                    b'N',
-                    len as i32,
-                    n as i32,
-                    nb as i32,
-                    -F::one(),
-                    &w2[..len * nb],
-                    len as i32,
-                    &w1[..nb * n],
-                    nb as i32,
-                    F::one(),
-                    &mut v[r0..],
-                    n as i32,
-                );
-                k_end = k0;
-            }
+                },
+            );
         }
     }
 }

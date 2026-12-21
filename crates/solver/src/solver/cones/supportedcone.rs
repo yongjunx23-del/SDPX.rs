@@ -153,9 +153,8 @@ impl SupportedConeT {
 }
 
 // -------------------------------------
-// Here we make a corresponding internal SupportedCone type that
-// uses enum_dispatch to allow for static dispatching against
-// all of our internal cone types
+// Internal SupportedCone enum statically dispatching all cone types
+// via the local `dispatch_cone!` macro.
 // -------------------------------------
 
 impl SupportedConeT {
@@ -334,7 +333,7 @@ impl<T: FloatT> SupportedCone<T> {
 // -------------------------------------
 // we need a tagging enum with no data fields to act
 // as a bridge between the SupportedConeT API types and the
-// internal SupportedCone enum_dispatch wrapper.   This enum
+// internal SupportedCone wrapper.   This enum
 // has no data attached at all, so we can just convert to a u8.
 // This would not be necessary if I could assign matching
 // discriminants to both types, but that feature is not yet
@@ -372,7 +371,7 @@ impl SupportedConeAsTag for SupportedConeT {
     }
 }
 
-// internal enum_dispatch container.   Each of the (_) contains the cone data objects
+// internal cone container.   Each of the (_) contains the cone data objects
 impl<T: FloatT> SupportedConeAsTag for SupportedCone<T> {
     fn as_tag(&self) -> SupportedConeTag {
         match self {

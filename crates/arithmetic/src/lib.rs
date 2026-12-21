@@ -4624,20 +4624,20 @@ pub mod inner_parallel {
         unsafe impl Sync for Post {}
 
         static BOARD: RwLock<Vec<Arc<Post>>> = RwLock::new(Vec::new());
-        // Remaining unclaimed items across listed posts, read lock-free by helpers.
-        static UNCLAIMED: CachePadded = CachePadded(AtomicUsize::new(0));
+        // Number of currently listed posts with potentially unclaimed work,
+        // checked lock-free by helpers without per-item atomic contention.
+        static ACTIVE_POSTS: CachePadded = CachePadded(AtomicUsize::new(0));
 
         struct PostGuard(Arc<Post>);
         impl Drop for PostGuard {
             fn drop(&mut self) {
-                BOARD.write().unwrap().retain(|p| !Arc::ptr_eq(p, &self.0));
+                {
+                    let mut board = BOARD.write().unwrap();
+                    board.retain(|p| !Arc::ptr_eq(p, &self.0));
+                    ACTIVE_POSTS.0.store(board.len(), Ordering::Release);
+                }
                 while self.0.active.0.load(Ordering::Acquire) != 0 {
                     std::hint::spin_loop();
-                }
-                let claimed = self.0.next.0.load(Ordering::Acquire).min(self.0.items);
-                let remaining = self.0.items - claimed;
-                if remaining > 0 {
-                    UNCLAIMED.0.fetch_sub(remaining, Ordering::Release);
                 }
             }
         }
@@ -4678,8 +4678,8 @@ pub mod inner_parallel {
             });
             {
                 let mut board = BOARD.write().unwrap();
-                UNCLAIMED.0.fetch_add(items, Ordering::Release);
                 board.push(post.clone());
+                ACTIVE_POSTS.0.store(board.len(), Ordering::Release);
             }
             let posted = PostGuard(post.clone());
             loop {
@@ -4687,7 +4687,6 @@ pub mod inner_parallel {
                 if i >= items {
                     break;
                 }
-                UNCLAIMED.0.fetch_sub(1, Ordering::Release);
                 job(i);
             }
             drop(posted);
@@ -4704,7 +4703,7 @@ pub mod inner_parallel {
         /// Run one batch of items from the post with the most unclaimed
         /// items; `false` when nothing is posted.
         pub fn help() -> bool {
-            if UNCLAIMED.0.load(Ordering::Acquire) == 0 {
+            if ACTIVE_POSTS.0.load(Ordering::Acquire) == 0 {
                 return false;
             }
             let post = {
@@ -4731,7 +4730,6 @@ pub mod inner_parallel {
                 if i >= post.items {
                     break;
                 }
-                UNCLAIMED.0.fetch_sub(1, Ordering::Release);
                 job(i);
             }
             active.finished = true;
@@ -4760,7 +4758,7 @@ pub mod inner_parallel {
                 let _offer = Offer::enter();
                 assert!(std::panic::catch_unwind(|| run(2, &|_| panic!("poster"))).is_err());
                 assert!(BOARD.read().unwrap().is_empty());
-                assert_eq!(UNCLAIMED.0.load(Ordering::Acquire), 0);
+                assert_eq!(ACTIVE_POSTS.0.load(Ordering::Acquire), 0);
 
                 assert!(std::panic::catch_unwind(|| {
                     run(2, &|i| {
@@ -4773,7 +4771,7 @@ pub mod inner_parallel {
                 })
                 .is_err());
                 assert!(BOARD.read().unwrap().is_empty());
-                assert_eq!(UNCLAIMED.0.load(Ordering::Acquire), 0);
+                assert_eq!(ACTIVE_POSTS.0.load(Ordering::Acquire), 0);
                 assert!(!help());
             }
         }

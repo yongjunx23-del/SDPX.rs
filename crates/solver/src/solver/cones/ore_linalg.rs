@@ -14,31 +14,41 @@ pub(super) const BASE: usize = 64;
 /// inner-parallel gate) or with ways granted to the calling block
 /// (`with_split_hint` on a pool thread). Entries stay one dot each, so
 /// results do not depend on the split.
-pub(super) fn tasks<T: FloatT>(mul_adds: usize, items: usize) -> usize {
+fn tasks_for_bits(prec_bits: usize, mul_adds: usize, items: usize) -> usize {
     use sdpx_arithmetic::inner_parallel as ip;
-    let work = mul_adds as u128 * ip::weight(T::precision_bits() as usize);
+    let work = mul_adds as u128 * ip::weight(prec_bits);
     let hint = rayon::current_thread_index().map_or(1, |_| crate::algebra::split_hint());
     ip::tasks(work, items).max(ip::tasks_if(hint > 1, work, items).min(hint))
 }
 
-/// `f(k)` for `k < count` when [`tasks`] grants a split of `mul_adds`:
-/// posted on the scaling queue's board, whose idle workers only help posts,
-/// else on the pool. Who runs an item never changes it.
-pub(super) fn items<T: FloatT>(count: usize, mul_adds: usize, f: impl Fn(usize) + Sync) {
+pub(super) fn tasks<T: FloatT>(mul_adds: usize, items: usize) -> usize {
+    tasks_for_bits(T::precision_bits() as usize, mul_adds, items)
+}
+
+#[inline(never)]
+fn items_dyn(prec_bits: usize, count: usize, mul_adds: usize, f: &(dyn Fn(usize) + Sync)) {
     use sdpx_arithmetic::inner_parallel::board;
-    let t = tasks::<T>(mul_adds, count);
+    let t = tasks_for_bits(prec_bits, mul_adds, count);
     if t <= 1 {
         (0..count).for_each(f);
     } else if board::offered() {
-        board::run(count, &f);
+        board::run(count, f);
     } else {
         // At most `t` pieces: an n² pass split by items at n = 256 woke
         // every worker for 50 µs of work (0.6 ms per CG step at 32 threads).
         (0..count)
             .into_par_iter()
             .with_min_len(count.div_ceil(t))
-            .for_each(&f);
+            .for_each(f);
     }
+}
+
+/// `f(k)` for `k < count` when [`tasks`] grants a split of `mul_adds`:
+/// posted on the scaling queue's board, whose idle workers only help posts,
+/// else on the pool. Who runs an item never changes it.
+#[inline(always)]
+pub(super) fn items<T: FloatT>(count: usize, mul_adds: usize, f: impl Fn(usize) + Sync) {
+    items_dyn(T::precision_bits() as usize, count, mul_adds, &f);
 }
 
 /// A buffer whose parallel items write disjoint entries.

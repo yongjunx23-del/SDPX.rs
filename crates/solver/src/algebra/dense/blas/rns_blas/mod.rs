@@ -670,7 +670,7 @@ pub(crate) fn measured_ways(cost: f64, share: f64) -> usize {
 }
 
 /// Most ways one block's residue products are split into.
-pub(crate) const MAX_WAYS: usize = 8;
+pub(crate) const MAX_WAYS: usize = 32;
 
 /// Work each extra way adds to its block (joins, thinner panels, per-way CRT).
 const WAY_OVERHEAD: f64 = 0.03;
@@ -944,55 +944,55 @@ fn split_threads(split: &Split<'_>) -> usize {
     }
 }
 
-/// Run `f(0..ways)` on the calling thread, the current pool (`Ways`) or the
-/// given pool (`Pool`).
-fn run_ways(split: &Split<'_>, ways: usize, f: impl Fn(usize) + Sync + Send) {
+#[inline(never)]
+fn run_ways_dyn(split: &Split<'_>, ways: usize, f: &(dyn Fn(usize) + Sync + Send)) {
     if ways <= 1 {
         (0..ways.max(1)).for_each(f);
         return;
     }
     match split {
-        Split::Pool(p) => p.install(|| (0..ways).into_par_iter().for_each(&f)),
-        Split::Ways(_) if board::offered() => board::run(ways, &f),
-        _ => (0..ways).into_par_iter().for_each(&f),
+        Split::Pool(p) => p.install(|| (0..ways).into_par_iter().for_each(f)),
+        Split::Ways(_) if board::offered() => board::run(ways, f),
+        _ => (0..ways).into_par_iter().for_each(f),
     }
+}
+
+/// Run `f(0..ways)` on the calling thread, the current pool (`Ways`) or the
+/// given pool (`Pool`).
+#[inline(always)]
+fn run_ways(split: &Split<'_>, ways: usize, f: impl Fn(usize) + Sync + Send) {
+    run_ways_dyn(split, ways, &f);
 }
 
 /// `f(i, chunk)` over the `len`-element chunks of `out` (the last may be
 /// shorter), as [`run_ways`] runs ways: a granted split under a board offer
 /// posts its chunks, since a cone queue's idle helpers take board items but
 /// never steal a Rayon split. Who runs a chunk never changes it.
+#[inline(always)]
 fn ways_chunks<E: Send>(
     split: &Split<'_>,
     out: &mut [E],
     len: usize,
     f: impl Fn(usize, &mut [E]) + Sync + Send,
 ) {
-    match split {
-        Split::Pool(p) => p.install(|| {
-            out.par_chunks_mut(len)
-                .enumerate()
-                .for_each(|(i, c)| f(i, c))
-        }),
-        Split::Ways(_) if board::offered() => {
-            struct Base<E>(*mut E);
-            // SAFETY: items write disjoint chunks of `out`.
-            unsafe impl<E: Send> Sync for Base<E> {}
-            let (base, total) = (Base(out.as_mut_ptr()), out.len());
-            board::run(total.div_ceil(len), &|i| {
-                let (start, base) = (i * len, &base);
-                let end = (start + len).min(total);
-                // SAFETY: chunk i is [start, end), owned by item i alone.
-                f(i, unsafe {
-                    std::slice::from_raw_parts_mut(base.0.add(start), end - start)
-                });
-            });
-        }
-        _ => out
-            .par_chunks_mut(len)
-            .enumerate()
-            .for_each(|(i, c)| f(i, c)),
+    struct Base<E>(*mut E);
+    // SAFETY: items write disjoint chunks of `out`.
+    unsafe impl<E: Send> Sync for Base<E> {}
+    unsafe impl<E: Send> Send for Base<E> {}
+    let total = out.len();
+    let count = total.div_ceil(len);
+    if count == 0 {
+        return;
     }
+    let base = Base(out.as_mut_ptr());
+    run_ways_dyn(split, count, &|i| {
+        let (start, base) = (i * len, &base);
+        let end = (start + len).min(total);
+        // SAFETY: chunk i is [start, end), owned by item i alone.
+        f(i, unsafe {
+            std::slice::from_raw_parts_mut(base.0.add(start), end - start)
+        });
+    });
 }
 
 fn pow2_mod(e: u64, p: u64) -> u64 {

@@ -9,8 +9,6 @@ use crate::solver::default::{
     DefaultSolution, DefaultVariables, RestartKind,
 };
 use crate::solver::kkt::HasLinearSolverInfo;
-#[cfg(feature = "serde")]
-use crate::solver::SolverError;
 use crate::timers::*;
 use std::io::Write;
 
@@ -82,24 +80,6 @@ impl std::fmt::Display for SolverStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{self:?}")
     }
-}
-
-/// JSON file read/write trait for solver data.
-/// Only available with the "serde" feature enabled.
-#[cfg(feature = "serde")]
-pub trait SolverJSONReadWrite<T>: Sized
-where
-    T: FloatT,
-{
-    /// Write internal problem data to a JSON file. Sampled solvers return
-    /// `Unsupported`; retain and write the original `JsonProblem` to preserve
-    /// authoritative factors.
-    fn save_to_file(&self, file: &mut std::fs::File) -> Result<(), std::io::Error>;
-    /// load problem data from a JSON file previously saved using [`save_to_file`](self::SolverJSONReadWrite::save_to_file)
-    fn load_from_file(
-        file: &mut std::fs::File,
-        settings: Option<crate::solver::DefaultSettings<T>>,
-    ) -> Result<Self, SolverError>;
 }
 
 // ---------------------------------
@@ -1138,16 +1118,19 @@ impl<T: FloatT> Solver<T> {
     ) -> Flow {
         let flow;
         timeit! {"final step len"; {
+        let α_aff = state.α;
         state.α = self.get_step_length(StepDirection::Combined);
         if let Some((corrected, budget)) = corrector {
             self.centrality_correctors(state, corrected, *budget);
         }
         if let Some((affine, spare)) = ore_retry {
-            // In wide precision even the factored ORE path can lose full
-            // iterations to short third-order steps. Reuse its factor to
-            // try the same correction-free direction as matrix-free ORE.
-            let threshold = if T::IS_MPFR || self.cones.has_free_ore() {
-                (0.5).as_T()
+            // Retry without the third-order corrector when the combined step
+            // was materially shortened relative to the affine step (or fell
+            // below the critical floor), avoiding wasted retries when the
+            // affine step itself was already constrained.
+            let threshold: T = if T::IS_MPFR || self.cones.has_free_ore() {
+                let half: T = (0.5).as_T();
+                T::min(half, T::max(half * α_aff, (0.1).as_T()))
             } else {
                 (1e-4).as_T()
             };

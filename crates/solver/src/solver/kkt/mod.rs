@@ -142,8 +142,6 @@ pub struct LinearSolverInfo {
     pub name: String,
     /// Number of threads used by solver
     pub threads: usize,
-    /// Whether the solver used a direct factorisation method
-    pub direct: bool,
     /// Number of nonzeros in the linear system
     pub nnzA: usize, // nnz in A for A = LDL^T
     /// Number of nonzeros in the factored system

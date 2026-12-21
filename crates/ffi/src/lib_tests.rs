@@ -190,7 +190,7 @@ fn sampled_public_abi_scalar_psd() {
             let info = info.assume_init();
             assert_eq!(info.status, 1);
             assert_eq!(info.working_bits, bits);
-            // High precision is checked without f64 conversion in Julia tests.
+            // Lossless wire precision is checked separately in wire tests.
             assert!((info.objective - 1.0).abs() <= 2e-8);
             assert_eq!(sdpx_destroy(h), 0);
         }

@@ -373,26 +373,38 @@ pub(crate) fn frame_blocks_single_pass(
         }
     };
 
-    buf.drain(..mats_start);
+    let mut cursor = mats_start;
     let mut count = 0usize;
     let mut search_from = 0usize;
+    let compact = |buf: &mut Vec<u8>, cursor: &mut usize| {
+        if *cursor >= (1 << 20) && *cursor * 2 >= buf.len() {
+            buf.drain(..*cursor);
+            *cursor = 0;
+        }
+    };
     loop {
         // Trim leading ASCII whitespace before the next tag.
-        let ws = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let ws = buf[cursor..]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
         if ws > 0 {
-            buf.drain(..ws);
+            cursor += ws;
             search_from = search_from.saturating_sub(ws);
         }
-        if buf.len() < CLOSE_MATS.len() && !eof {
+        let avail = buf.len() - cursor;
+        if avail < CLOSE_MATS.len() && !eof {
+            compact(&mut buf, &mut cursor);
             fill(&mut buf, &mut eof)?;
             continue;
         }
-        if buf.starts_with(CLOSE_MATS) {
-            buf.drain(..CLOSE_MATS.len());
+        if buf[cursor..].starts_with(CLOSE_MATS) {
+            cursor += CLOSE_MATS.len();
             break;
         }
-        if !buf.starts_with(OPEN_MAT) {
-            if !eof && buf.len() < OPEN_MAT.len() {
+        if !buf[cursor..].starts_with(OPEN_MAT) {
+            if !eof && avail < OPEN_MAT.len() {
+                compact(&mut buf, &mut cursor);
                 fill(&mut buf, &mut eof)?;
                 continue;
             }
@@ -401,26 +413,29 @@ pub(crate) fn frame_blocks_single_pass(
         // Scan forward for `</polynomialVectorMatrix>`.
         let close_pos = loop {
             let start = search_from.max(OPEN_MAT.len());
-            if start < buf.len() {
-                if let Some(rel) = find_subslice(&buf[start..], CLOSE_MAT) {
+            let view = &buf[cursor..];
+            if start < view.len() {
+                if let Some(rel) = find_subslice(&view[start..], CLOSE_MAT) {
                     break start + rel + CLOSE_MAT.len();
                 }
-                search_from = buf.len().saturating_sub(CLOSE_MAT.len());
+                search_from = view.len().saturating_sub(CLOSE_MAT.len());
             }
+            compact(&mut buf, &mut cursor);
             if !fill(&mut buf, &mut eof)? {
                 return Err("unterminated <polynomialVectorMatrix>".into());
             }
         };
-        let raw = buf[..close_pos].to_vec();
-        buf.drain(..close_pos);
+        let raw = buf[cursor..cursor + close_pos].to_vec();
+        cursor += close_pos;
         search_from = 0;
+        compact(&mut buf, &mut cursor);
         emit_raw(raw)?;
         count = count.checked_add(1).ok_or("too many matrices")?;
     }
 
     // Drain remainder and verify closing `</sdp>` and whitespace only.
     while fill(&mut buf, &mut eof)? {}
-    let tail = std::str::from_utf8(&buf)?.trim();
+    let tail = std::str::from_utf8(&buf[cursor..])?.trim();
     require(tail == "</sdp>", "expected closing </sdp> after matrices")?;
     Ok(Some(count))
 }

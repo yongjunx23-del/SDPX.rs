@@ -52,14 +52,8 @@ pub trait VectorMath<T> {
     /// Vector version of [clip](crate::algebra::ScalarMath::clip)
     fn clip(&mut self, min_thresh: T, max_thresh: T) -> &mut Self;
 
-    /// Normalize, returning the norm.  Do nothing if norm == 0.
-    fn normalize(&mut self) -> T;
-
     /// Dot product
     fn dot(&self, y: &Self) -> T;
-
-    /// computes dot(z + αdz,s + αds) without intermediate allocation
-    fn dot_shifted(z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T;
 
     /// Standard Euclidian or 2-norm distance from `self` to `y`
     fn dist(&self, y: &Self) -> T;

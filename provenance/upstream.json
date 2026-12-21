@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/oxfordcontrol/Clarabel.rs",
   "commit": "b6aa0421ec818a31c7f26ada8f6cef2558c768bf",
-  "source_mapping": "crates/solver/<path> corresponds to upstream <path>",
+  "source_mapping": "Historical initial import mapping: crates/solver/<path> originally corresponded to upstream <path> before module flattening and removal of unused bindings/cones.",
   "sha256": {
     "src/lib.rs": "e380a67c1798f1bdb4671968809b707ce60860d8522f48a540d52c586017ead3",
     "src/python/cones_py.rs": "30a640862000d3e77cc196aec8afa0e093eaf41ffa789128cecf5a962c52edc1",

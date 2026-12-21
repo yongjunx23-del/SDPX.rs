@@ -23,9 +23,6 @@ pub enum SparseFormatError {
     #[error("Bad column pointer values")]
     /// Matrix column pointer values are defective
     BadColptr,
-    #[error("sparsity pattern mismatch")]
-    /// Operation on matrices that have mismatching sparsity patterns
-    SparsityMismatch,
 }
 
 /// Error type returned by BLAS-like dense factorization routines.  Errors

@@ -15,6 +15,10 @@ iteration-limited runs and diagnostics.
   against the original operator at working precision.
 - Use one benchmark CLI for the six physics families. It audits original
   coordinates and supports incremental positivity and unitarity constraints.
+- Simplified workspace build and solver internals: removed unused `rns_blas/qr.rs`,
+  `sdpx_qr_factor_wire`, `dev-precisions`, `sdp-accelerate`, `enum_dispatch`,
+  dead Clarabel legacy APIs/settings, and obsolete examples/docs; unified
+  `benchmarks/build.py` and de-monomorphized hot closure/frontend codegen.
 
 ## [1.0.0] - 2026-12-15
 

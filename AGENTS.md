@@ -14,7 +14,9 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   solver (`solver/default`, `mpi.rs`), cones (`solver/cones`), augmented &
   condensed KKT solvers (`solver/kkt`), sampled PSD operators (`solver/sampled`),
   dense/RNS-BLAS (`algebra/dense/blas`), CLI.
-- `crates/pmp` — PMP JSON/XML reader and `sdpx-pmp2sdp` converter.
+- `crates/pmp` — PMP JSON/XML reader, `sdpx-pmp2sdp` converter, and
+  `sdpx-bootstrap` postprocessing (`spectrum`, `certify`, `sdpb-out`,
+  `approx-objective`).
 - `crates/ffi` — C ABI (`libsdpx.so`, header in `include/sdpx.h`).
 
 ## Engineering Rules
@@ -23,8 +25,10 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    unchanged accuracy. Keep a speed optimization only with measured end-to-end
    gain or a clear correctness/memory benefit.
 2. **No silent precision lowering.** Never lower working precision, use
-   mixed-precision factorizations, or weaken convergence/refinement tolerances.
-   Correctly rounded exact accumulation (`exactdot`, RNS-BLAS) is encouraged.
+   uncertified mixed-precision factorizations, or weaken convergence/refinement
+   tolerances. Correctly rounded exact accumulation (`exactdot`, RNS-BLAS) and
+   strictly certified full-precision refinement (`MixedF64Precond`) are
+   encouraged.
 3. **No over-design or over-defensive code.** Solve the concrete problem. Do not
    add speculative traits, feature flags, config knobs, or runtime fallbacks for
    impossible internal states. Validate external inputs once at the boundary;

@@ -44,6 +44,7 @@ pub struct DyadicView {
     pub mantissa_bits: usize,
 }
 
+#[cfg(test)]
 impl DyadicKind {
     /// True when the value is finite and representable as `M · 2^shift`.
     pub fn is_finite(self) -> bool {
@@ -102,6 +103,7 @@ impl<const N: usize> MpFloat<N> {
     /// Returns the number of significant bits written, or `None` when the value
     /// is not finite. `out` must hold at least `N` limbs; callers that passed a
     /// shorter slice get `None` rather than a partial copy.
+    #[cfg(test)]
     pub fn mantissa_limbs(&self, out: &mut [u64]) -> Option<usize> {
         let view = self.dyadic_view();
         if !view.kind.is_finite() {
@@ -122,6 +124,7 @@ impl<const N: usize> MpFloat<N> {
     /// exponent. Signed: `0` for zero, `None` for non-finite.
     ///
     /// This is the quantity a modular plan needs for its bound on `|C_ij|`.
+    #[cfg(test)]
     pub fn exact_bit_length(&self) -> Option<i64> {
         let view = self.dyadic_view();
         match view.kind {

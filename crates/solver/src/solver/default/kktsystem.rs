@@ -10,9 +10,6 @@ use crate::algebra::*;
 use crate::mpi::all_succeeded;
 use std::iter::zip;
 
-// We require Send/Sync here to allow pyo3 builds to share
-// solver objects between threads.
-
 type BoxedKKTSolver<T> = Box<dyn KKTSolver<T> + Send + Sync>;
 
 /// KKT linear system wrapper for standard-form conic programs.

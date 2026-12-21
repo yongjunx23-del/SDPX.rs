@@ -26,26 +26,39 @@ fn test_json_io() {
 
     let settings = DefaultSettingsBuilder::default().build().unwrap();
 
-    let mut solver = DefaultSolver::<f64>::new(&P, &q, &A, &b, &cones, settings).unwrap();
+    let mut solver = DefaultSolver::<f64>::new(&P, &q, &A, &b, &cones, settings.clone()).unwrap();
     solver.solve();
 
-    // write the problem to a file
+    // write the problem to a file via JsonProblem
+    let problem = JsonProblem {
+        P,
+        q: q.to_vec(),
+        A,
+        b: b.to_vec(),
+        cones,
+        settings,
+        sampled: Vec::new(),
+    };
     let mut file = tempfile::tempfile().unwrap();
-    solver.save_to_file(&mut file).unwrap();
+    problem.write(&mut file).unwrap();
 
     // read the problem from the file
     file.seek(SeekFrom::Start(0)).unwrap();
-    let mut solver2 = DefaultSolver::<f64>::load_from_file(&mut file, None).unwrap();
+    let mut solver2 = JsonProblem::<f64>::read(&mut file)
+        .unwrap()
+        .into_solver()
+        .unwrap();
     solver2.solve();
     assert_eq!(solver.solution.x, solver2.solution.x);
 
     // read the problem from the file with custom settings
     file.seek(SeekFrom::Start(0)).unwrap();
-    let settings = DefaultSettingsBuilder::default()
+    let mut problem3 = JsonProblem::<f64>::read(&mut file).unwrap();
+    problem3.settings = DefaultSettingsBuilder::default()
         .max_iter(1)
         .build()
         .unwrap();
-    let mut solver3 = DefaultSolver::<f64>::load_from_file(&mut file, Some(settings)).unwrap();
+    let mut solver3 = problem3.into_solver().unwrap();
     solver3.solve();
     assert_eq!(solver3.solution.status, SolverStatus::MaxIterations);
 }

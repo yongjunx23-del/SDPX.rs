@@ -584,7 +584,7 @@ fn dot_tiles_parallel<T: FloatT>(
     // Rayon lanes do not inherit the caller's CPU features; see
     // `transform_chunk_avx2`.
     #[cfg(target_arch = "x86_64")]
-    let lanes_fma = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    let lanes_fma = crate::algebra::has_avx2_fma();
     pool.install(|| {
         (0..lanes).into_par_iter().for_each(|lane| {
             crate::algebra::scratch::with_scratch(|acc: &mut Vec<T>| {
@@ -1512,7 +1512,7 @@ impl<T: FloatT> PsdBlock<T> {
         }
         let width = self.kind.explicit().dense_indices.len();
         let svec_n = self.svec_len();
-        if width < 256 || svec_n < 256 {
+        if width < 64 || svec_n < 64 {
             return false;
         }
         if !T::residue_product_applies(width, width, svec_n) {
@@ -1521,7 +1521,7 @@ impl<T: FloatT> PsdBlock<T> {
         let bytes = (svec_n as u128)
             .saturating_mul(width as u128)
             .saturating_mul(std::mem::size_of::<T>() as u128);
-        if bytes > (64 << 20) {
+        if bytes > (128 << 20) {
             return false;
         }
         let dense_nnz: usize = self
@@ -1531,7 +1531,7 @@ impl<T: FloatT> PsdBlock<T> {
             .iter()
             .map(|&ci| self.columns[ci].entries.len())
             .sum();
-        dense_nnz.saturating_mul(6) >= svec_n.saturating_mul(width)
+        dense_nnz.saturating_mul(16) >= svec_n.saturating_mul(width)
     }
 
     pub(super) fn compute_schur_dense_mpfr(
@@ -2153,7 +2153,7 @@ impl<T: FloatT> PsdBlock<T> {
         pool: Option<&rayon::ThreadPool>,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        if crate::algebra::has_avx2_fma() {
             // SAFETY: both required CPU features were checked above.
             return unsafe { self.compute_schur_dense_fma(values, skip_sparse, sink, pool) };
         }

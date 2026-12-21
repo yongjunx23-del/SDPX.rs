@@ -281,11 +281,6 @@ pub(crate) fn ore_factor_t_column_cached<T: FloatT>(
     });
 }
 
-#[allow(dead_code)]
-pub(crate) fn ore_factor_t_column<T: FloatT>(n: usize, lzi: &[T], eigen_t: &[T], out: &mut [T]) {
-    ore_factor_t_column_cached(n, lzi, eigen_t, out, None);
-}
-
 /// Barrier oracle at an interior point, in the generalized eigenbasis.
 #[derive(Clone)]
 pub(crate) struct Oracle<T> {

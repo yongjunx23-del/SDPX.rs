@@ -77,7 +77,6 @@ where
         LinearSolverInfo {
             name: "qdldl".to_string(),
             threads: 1,
-            direct: true,
             nnzA: self.factors.nnzA(),
             nnzL: self.factors.nnzL(),
         }

@@ -254,12 +254,15 @@ impl ConeThreading {
                         return ok;
                     }
                     let mut deadline = start + wait;
+                    let mut idle_spins = 0u32;
                     loop {
                         if sdpx_arithmetic::inner_parallel::board::help() {
                             deadline = deadline.max(std::time::Instant::now() + wait);
+                            idle_spins = 0;
                             continue;
                         }
                         if tail.is_some_and(|tail| tail.run_one()) {
+                            idle_spins = 0;
                             continue;
                         }
                         if done.load(std::sync::atomic::Ordering::Acquire) == total
@@ -267,10 +270,23 @@ impl ConeThreading {
                         {
                             break;
                         }
-                        // Yield the core when nothing is posted: a spinning
-                        // helper on an oversubscribed pool delays the cones.
-                        if !(steal && matches!(rayon::yield_now(), Some(rayon::Yield::Executed))) {
+                        if steal && matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                            idle_spins = 0;
+                            continue;
+                        }
+                        // Back off from brief spin -> yield -> short park so idle
+                        // helpers on 64-core pools do not burn millions of kernel
+                        // sched_yield context switches waiting for the last cone.
+                        idle_spins = idle_spins.saturating_add(1);
+                        if idle_spins <= 16 {
+                            for _ in 0..32 {
+                                std::hint::spin_loop();
+                            }
+                        } else if idle_spins <= 24 {
                             std::thread::yield_now();
+                        } else {
+                            let us = ((idle_spins - 24).min(4) as u64) * 50;
+                            std::thread::sleep(std::time::Duration::from_micros(us));
                         }
                     }
                     ok

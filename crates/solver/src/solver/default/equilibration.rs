@@ -571,20 +571,6 @@ mod tests {
         solver.update_q(&(vec![0], vec![-one - one])).unwrap();
         assert_eq!(solver.data.boost_input.as_ref().unwrap().q, [-one - one]);
 
-        #[cfg(feature = "serde")]
-        {
-            use crate::solver::{JsonProblem, SolverJSONReadWrite};
-            use std::io::Seek;
-            let mut file = tempfile::tempfile().unwrap();
-            solver.save_to_file(&mut file).unwrap();
-            file.rewind().unwrap();
-            let saved = JsonProblem::<F>::read(file).unwrap();
-            assert_eq!(saved.P, p);
-            assert_eq!(saved.A, a);
-            assert_eq!(saved.q, [-one - one]);
-            assert_eq!(saved.b, raw);
-        }
-
         // After a partial update L(1, 0, 0) rounds to an exact boundary
         // ray. Its inverse is feasible in Q3, but violates Ax + s = b.
         solver.update_b(&[one, zero, zero, zero][..]).unwrap();

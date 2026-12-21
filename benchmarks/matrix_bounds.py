@@ -1,7 +1,7 @@
 """Independent outward-rounded bounds for planar D=2 bosonic matrix mechanics.
 
 These bounds use comparison Hamiltonians. They do not use the numerical SDP
-objective, relaxation residuals, or published target values. See README.md.
+objective, relaxation residuals, or published target values. See MATRIX_MODEL.md.
 """
 
 from functools import lru_cache

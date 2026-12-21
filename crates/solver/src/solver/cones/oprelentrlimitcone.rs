@@ -403,7 +403,7 @@ impl<T: FloatT> Nodes<T> {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn new(lam: &[T]) -> Self {
         let g: Vec<T> = lam.iter().map(|&l| -l.ln()).collect();
         let mut nodes = Self::new_partial(lam, &g);
@@ -1532,33 +1532,68 @@ impl<T: FloatT> Oracle<T> {
             rows.dedup();
             active_rows.push(rows);
         }
-        let mut l21_blocks: Vec<Vec<T>> = Vec::with_capacity(k);
-        for l in 0..k {
-            let rows = &active_rows[l];
-            let inv = inv_s_nt[l];
-            let base = l * m;
-            let mut block = vec![T::zero(); rows.len() * m];
-            for (ri, &r_sub) in rows.iter().enumerate() {
-                let r = mk + r_sub;
-                let row = &mut block[ri * m..(ri + 1) * m];
-                for p in 0..m {
-                    row[p] = s0[(base + p) * ny + r];
-                }
-                // Forward solve L_UU * x = rhs, then scale by 1 / √(2ñ_l).
-                for i in 0..m {
-                    let mut sum = row[i];
-                    for p in 0..i {
-                        sum -= l_uu[i + p * m] * row[p];
-                    }
-                    row[i] = sum / l_uu[i + i * m];
-                }
-                for p in 0..m {
-                    let v = row[p] * inv;
-                    row[p] = v;
-                    s0[(base + p) * ny + r] = v;
+        let mut l21_blocks: Vec<Vec<T>> = (0..k)
+            .map(|l| vec![T::zero(); active_rows[l].len() * m])
+            .collect();
+        // Store L_UU rows contiguously when m >= 16 so forward solves use exact `dot_slices`.
+        let mut l_uu_rows: Vec<T> = Vec::new();
+        if T::IS_MPFR && m >= 16 {
+            l_uu_rows.resize(m * (m + 1) / 2, T::zero());
+            for i in 0..m {
+                let off = i * (i + 1) / 2;
+                for p in 0..=i {
+                    l_uu_rows[off + p] = l_uu[i + p * m];
                 }
             }
-            l21_blocks.push(block);
+        }
+        {
+            let s0_ptr = Out(s0.as_mut_ptr());
+            let blk_ptrs: Vec<usize> = l21_blocks.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+            let active_ref = &active_rows;
+            let inv_ref = &inv_s_nt;
+            let l_uu_ref = &l_uu;
+            let l_uu_rows_ref = &l_uu_rows;
+            items::<T>(k, k * (2 * k) * m * m / 2, |l| {
+                let rows = &active_ref[l];
+                let inv = inv_ref[l];
+                let base = l * m;
+                let s0_base = &s0_ptr;
+                // SAFETY: each `l` exclusively owns `l21_blocks[l]` and columns `l*m..(l+1)*m` of `s0`.
+                let block = unsafe {
+                    std::slice::from_raw_parts_mut(blk_ptrs[l] as *mut T, rows.len() * m)
+                };
+                for (ri, &r_sub) in rows.iter().enumerate() {
+                    let r = mk + r_sub;
+                    let row = &mut block[ri * m..(ri + 1) * m];
+                    for p in 0..m {
+                        row[p] = unsafe { *s0_base.0.add((base + p) * ny + r) };
+                    }
+                    // Forward solve L_UU * x = rhs, then scale by 1 / √(2ñ_l).
+                    if !l_uu_rows_ref.is_empty() {
+                        for i in 0..m {
+                            let off = i * (i + 1) / 2;
+                            let mut sum = row[i];
+                            if i > 0 {
+                                sum -= T::dot_slices(&l_uu_rows_ref[off..off + i], &row[..i]);
+                            }
+                            row[i] = sum / l_uu_rows_ref[off + i];
+                        }
+                    } else {
+                        for i in 0..m {
+                            let mut sum = row[i];
+                            for p in 0..i {
+                                sum -= l_uu_ref[i + p * m] * row[p];
+                            }
+                            row[i] = sum / l_uu_ref[i + i * m];
+                        }
+                    }
+                    for p in 0..m {
+                        let v = row[p] * inv;
+                        row[p] = v;
+                        unsafe { *s0_base.0.add((base + p) * ny + r) = v };
+                    }
+                }
+            });
         }
         // 3. Extract lower triangle of S₂₂ and apply sparse update S₂₂ -= Σ_l L₂₁⁽ˡ⁾ (L₂₁⁽ˡ⁾)ᵀ.
         let mut s22 = zeros::<T>(nc * nc);

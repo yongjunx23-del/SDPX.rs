@@ -24,9 +24,6 @@ mod time_limit_serde {
 /// Error returned when [`DefaultSettingsBuilder::build`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DefaultSettingsBuilderError {
-    /// A required field was not initialized.
-    #[error("Field not initialized: {0}")]
-    UninitializedField(&'static str),
     /// A configured field failed settings validation.
     #[error("{0}")]
     ValidationError(String),
@@ -73,11 +70,6 @@ macro_rules! define_default_settings {
         }
 
         impl<T: FloatT> DefaultSettingsBuilder<T> {
-            /// Create an empty builder with all fields unset.
-            pub fn create_empty() -> Self {
-                Self::default()
-            }
-
             $(
                 $(#[doc = $doc])*
                 pub fn $field(&mut self, value: $ty) -> &mut Self {
@@ -244,9 +236,6 @@ define_default_settings! {
     ///line search backtracking
     pub linesearch_backtrack_step: T = (0.8).as_T(),
 
-    ///minimum step size allowed for asymmetric cones with PrimalDual scaling
-    pub min_switch_step_length: T = (1e-1).as_T(),
-
     ///backtracking floor for operator relative entropy cones;
     ///only a zero step ends the solve
     pub min_terminate_step_length: T = step_floor_default(1e-4),
@@ -254,9 +243,6 @@ define_default_settings! {
     ///maximum worker budget for cone phases and multithreaded KKT solvers
     ///0 uses available CPUs, capped by a positive RAYON_NUM_THREADS limit
     pub max_threads: u32 = 0,
-
-    ///use a direct linear solver method (required true)
-    pub direct_kkt_solver: bool = true,
 
     ///direct linear solver method(e.g. "qdldl", "auto")
     pub direct_solve_method: String = "auto".to_string(),
@@ -303,13 +289,6 @@ define_default_settings! {
     ///the few slowly contracting error directions of a nearly singular KKT
     ///in a few steps. Steps count against `iterative_refinement_max_iter`.
     pub iterative_refinement_gmres: bool = false,
-
-    ///binary64: a right-hand side whose stationary refinement stalls above
-    ///its tolerance continues with GMRES-IR from the refined point
-    ///(converged right-hand sides are untouched). Off by default: on the
-    ///58-case Float64 scoreboard it gained hinf3, sched_100_50 and medium
-    ///but lost sched_100_100, gpp100 and gpp124 and doubled csdr3's time.
-    pub iterative_refinement_gmres_fallback: bool = false,
 
     ///enable presolve constraint reduction
     pub presolve_enable: bool = true,
@@ -360,7 +339,7 @@ fn equilibrate_bound_default<T: FloatT>(primitive: f64, upper: bool) -> T {
     }
 }
 
-/// Backtracking floor of the exp/pow cone step searches. Binary64 keeps
+/// Backtracking floor of operator relative entropy cone step searches. Binary64 keeps
 /// upstream's `1e-4`, about `eps^(1/4)`; MPFR uses the same rule at its own
 /// precision. A fixed `1e-4` turns any shorter feasible step into a zero step,
 /// which ends the solve, although high precision resolves far shorter steps.
@@ -443,12 +422,6 @@ where
 {
     /// Check option names and numerical values required for safe control flow.
     pub fn validate(&self) -> Result<(), SettingsError> {
-        // this direct check avoids an internal panic since indirect
-        // solvers are not yet available at all
-        if !self.direct_kkt_solver {
-            return Err(SettingsError::BadFieldValue("direct_kkt_solver"));
-        }
-
         //check that the choice of LDL solver (string) is valid
         validate_direct_solve_method(&self.direct_solve_method)?;
         validate_kkt_form(&self.kkt_form)?;
@@ -479,7 +452,6 @@ where
         check_immutable_setting!(self, prev, equilibrate_min_scaling);
         check_immutable_setting!(self, prev, equilibrate_max_scaling);
         check_immutable_setting!(self, prev, max_threads);
-        check_immutable_setting!(self, prev, direct_kkt_solver);
         check_immutable_setting!(self, prev, direct_solve_method);
         check_immutable_setting!(self, prev, kkt_form);
         check_immutable_setting!(self, prev, dynamic_regularization_enable);
@@ -508,9 +480,6 @@ where
 {
     /// check that all specified builder fields are valid
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if self.direct_kkt_solver == Some(false) {
-            return Err(SettingsError::BadFieldValue("direct_kkt_solver"));
-        }
         if let Some(ref direct_solve_method) = self.direct_solve_method {
             validate_direct_solve_method(direct_solve_method)?;
         }
@@ -572,11 +541,7 @@ fn test_settings_validate() {
         .build()
         .is_err());
 
-    // fail on invalid direct_kkt_solver, centering_floor, and initial_tau
-    assert!(DefaultSettingsBuilder::<f64>::default()
-        .direct_kkt_solver(false)
-        .build()
-        .is_err());
+    // fail on invalid centering_floor and initial_tau
     assert!(DefaultSettingsBuilder::<f64>::default()
         .centering_floor(1.0)
         .build()

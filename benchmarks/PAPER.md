@@ -8,8 +8,9 @@ The CPU solver used for these measurements is
 This checkout includes parallel lattice generation, the S-matrix scan
 and the free-OPE Ising XML writer. The example for Table 7 and Figure 7
 illustrates the measurement protocol with a different input. Figure 8 uses
-the original free-OPE replay coordinates. The solver and arithmetic crates are unchanged from the
-measured revision. Save `git rev-parse HEAD` with any new results.
+the original free-OPE replay coordinates. Later commits on this branch further
+optimized the solver and arithmetic kernels beyond `8a03552`; save
+`git rev-parse HEAD` with any new results.
 
 | Experiment | Paper | Physical cores | SDPX working precision (bits) | Reference |
 |---|---|---:|---|---|

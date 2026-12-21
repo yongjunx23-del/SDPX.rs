@@ -478,25 +478,33 @@ impl<T: Scalar> Typed<T> {
             .warm_start_from(&src.solver)
             .map_err(|e| invalid(e.to_string()))
     }
-    fn wire_result(&self) -> Result<Vec<u8>> {
+    unsafe fn write_wire_result(
+        &self,
+        out: *mut u8,
+        capacity: u64,
+        required: *mut u64,
+    ) -> Result<()> {
         if !self.solved {
             return Err((7, "solve required before reading result".into()));
         }
         let size = T::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
         let s = &self.solver.solution;
         let tail = self.scalars_tail();
-        let total = s.x.len() + s.z.len() + s.s.len() + tail.len();
-        let mut bytes = vec![0u8; total * size];
+        let total = (s.x.len() + s.z.len() + s.s.len() + tail.len()) * size;
+        if !prepare_output(total, out, capacity, required)? {
+            return Ok(());
+        }
+        let dst = slice::from_raw_parts_mut(out, total);
         let mut offset = 0usize;
-        for slice in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
-            for &x in slice {
-                if !x.write_wire(&mut bytes[offset..offset + size]) {
+        for part in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
+            for &x in part {
+                if !x.write_wire(&mut dst[offset..offset + size]) {
                     return Err(invalid("scalar has no binary wire encoding"));
                 }
                 offset += size;
             }
         }
-        Ok(bytes)
+        Ok(())
     }
     fn solve(&mut self) -> Result<()> {
         self.solved = false;
@@ -603,21 +611,15 @@ impl<T: Scalar> Typed<T> {
         if !self.solved {
             return Err((7, "solve required before reading result".into()));
         }
-        pointer(required)?;
         let s = &self.solver.solution;
         let tail = self.scalars_tail();
         let total = s.x.len() + s.z.len() + s.s.len() + tail.len();
-        ptr::write(required, total as u64);
-        if out.is_null() && capacity == 0 {
+        if !prepare_output(total, out, capacity, required)? {
             return Ok(());
         }
-        if capacity < total as u64 {
-            return Err((6, "insufficient output capacity".into()));
-        }
-        pointer(out)?;
         let mut cursor = out;
-        for slice in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
-            for v in slice {
+        for part in [&s.x[..], &s.z[..], &s.s[..], &tail[..]] {
+            for v in part {
                 ptr::write(cursor, v.to_f64().unwrap_or(f64::NAN));
                 cursor = cursor.add(1);
             }
@@ -953,22 +955,33 @@ pub unsafe extern "C" fn sdpx_get_solver_name(
         })
     })
 }
+unsafe fn prepare_output<T>(
+    len: usize,
+    out: *mut T,
+    capacity: u64,
+    required: *mut u64,
+) -> Result<bool> {
+    pointer(required)?;
+    ptr::write(required, len as u64);
+    if out.is_null() && capacity == 0 {
+        return Ok(false);
+    }
+    if capacity < len as u64 {
+        return Err((6, "insufficient output capacity".into()));
+    }
+    if len == 0 {
+        return Ok(false);
+    }
+    pointer(out)?;
+    Ok(true)
+}
 unsafe fn output<T: Copy>(
     values: &[T],
     out: *mut T,
     capacity: u64,
     required: *mut u64,
 ) -> Result<()> {
-    pointer(required)?;
-    ptr::write(required, values.len() as u64);
-    if out.is_null() && capacity == 0 {
-        return Ok(());
-    }
-    if capacity < values.len() as u64 {
-        return Err((6, "insufficient output capacity".into()));
-    }
-    if !values.is_empty() {
-        pointer(out)?;
+    if prepare_output(values.len(), out, capacity, required)? {
         ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
     }
     Ok(())
@@ -995,7 +1008,7 @@ pub unsafe extern "C" fn sdpx_result_wire(
 ) -> i32 {
     boundary(|| {
         operate(h, |e| {
-            output(&dispatch!(e, s, s.wire_result())?, out, capacity, required)
+            dispatch!(e, s, s.write_wire_result(out, capacity, required))
         })
     })
 }

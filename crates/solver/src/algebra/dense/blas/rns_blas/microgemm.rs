@@ -151,9 +151,14 @@ pub(crate) fn concurrent_f64_gemm(
     if m == 0 || n == 0 {
         return;
     }
+    let max_ops: u128 = if rayon::current_num_threads() >= 16 {
+        192u128 * 192 * 192
+    } else {
+        64u128 * 64 * 64
+    };
     let use_micro = !cfg!(target_os = "macos")
         && rayon::current_thread_index().is_some()
-        && (m as u128) * (n as u128) * (k as u128) <= (64u128 * 64 * 64);
+        && (m as u128) * (n as u128) * (k as u128) <= max_ops;
     if use_micro {
         gemm_f64_ab(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     } else {

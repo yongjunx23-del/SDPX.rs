@@ -1,9 +1,32 @@
 //! Symbolic arrow selection. Only the large sparse positive components
 //! need a quotient graph. No KKT values or dense factors are read here.
-use super::{for_each_coupling, ArrowLDLSolver, CscMatrix, FloatT, Plan};
+use super::{ArrowLDLSolver, CscMatrix, FloatT, Plan};
 use crate::solver::kkt::ldl::AmdOrdering;
 use std::collections::HashMap;
 use std::ops::Range;
+
+fn for_each_coupling_csc(
+    n: usize,
+    colptr: &[usize],
+    rowval: &[usize],
+    owner: &[usize],
+    mut f: impl FnMut(usize, usize),
+) {
+    for col in 0..n {
+        let col_owner = owner[col];
+        for &row in &rowval[colptr[col]..colptr[col + 1]] {
+            if row == col {
+                continue;
+            }
+            let row_owner = owner[row];
+            if col_owner != NONE && row_owner == NONE {
+                f(col_owner, row);
+            } else if row_owner != NONE && col_owner == NONE {
+                f(row_owner, col);
+            }
+        }
+    }
+}
 
 const MIN_COMPONENT: usize = 256;
 
@@ -28,14 +51,14 @@ impl Cost {
 
     /// Scalar pivots cost O(1), but eliminating k of them against
     /// a dense border takes O(k t²) work in the parallel Gram kernel.
-    fn scalar_gram<T: FloatT>(self, t: usize) -> bool {
-        T::IS_MPFR
+    fn scalar_gram(self, is_mpfr: bool, t: usize) -> bool {
+        is_mpfr
             && self.leaf3 == self.leaves as u128
             && super::dense_scalar_panel(self.leaves, t, self.links)
     }
 
-    fn with_panel<T: FloatT>(mut self, t: usize) -> Self {
-        if self.scalar_gram::<T>(t) {
+    fn with_panel(mut self, is_mpfr: bool, t: usize) -> Self {
+        if self.scalar_gram(is_mpfr, t) {
             // Scalar leaves keep one sparse Y and one padded Gram panel.
             // The Gram kernel visits every row of every border column.
             let slots = self.leaves as u128 * t as u128;
@@ -72,8 +95,9 @@ struct Node {
     component: usize,
 }
 
-fn twins<T: FloatT>(
-    k: &CscMatrix<T>,
+fn twins(
+    colptr: &[usize],
+    rowval: &[usize],
     group: &[usize],
     component: usize,
     local: &[usize],
@@ -81,7 +105,7 @@ fn twins<T: FloatT>(
 ) {
     let mut rows = vec![Vec::new(); group.len()];
     for (j, &col) in group.iter().enumerate() {
-        for &id in &k.rowval[k.colptr[col]..k.colptr[col + 1]] {
+        for &id in &rowval[colptr[col]..colptr[col + 1]] {
             let i = local[id];
             if i != usize::MAX && i != j {
                 append(&mut rows[i], j);
@@ -123,9 +147,15 @@ fn twins<T: FloatT>(
 /// Actual distinct external ids. In the common [+...+, -...-] order all
 /// hits on one column are consecutive within a node. Interleaved signs can
 /// revisit a column, so sort and deduplicate only the unordered lists.
-fn external<T: FloatT>(k: &CscMatrix<T>, owner: &[usize], count: usize) -> Vec<Vec<usize>> {
+fn external(
+    n: usize,
+    colptr: &[usize],
+    rowval: &[usize],
+    owner: &[usize],
+    count: usize,
+) -> Vec<Vec<usize>> {
     let mut columns = vec![Vec::new(); count];
-    for_each_coupling(k, owner, |v, id| {
+    for_each_coupling_csc(n, colptr, rowval, owner, |v, id| {
         let row = &mut columns[v];
         if row.last() != Some(&id) {
             row.push(id);
@@ -304,29 +334,33 @@ fn sparse_component(g: &[usize], entries: &[usize]) -> bool {
 /// AMD reports divisions and multiply-subtract pairs. Allow up to twice
 /// its real arithmetic count for the dense kernels. Cauchy gives a cheap
 /// lower bound from the stored off-diagonal entries alone.
-fn beats_sparse<T: FloatT>(k: &CscMatrix<T>, work3: u128, amd: &mut Option<AmdOrdering>) -> bool {
-    let off = k.nnz().saturating_sub(k.n) as u128;
-    if work3 * k.n as u128 <= 6 * off * off {
+fn beats_sparse(
+    n: usize,
+    nnz: usize,
+    work3: u128,
+    amd: &mut Option<AmdOrdering>,
+    amd_order: &mut dyn FnMut() -> AmdOrdering,
+) -> bool {
+    let off = nnz.saturating_sub(n) as u128;
+    if work3 * n as u128 <= 6 * off * off {
         return true;
     }
-    let info = &amd.get_or_insert_with(|| super::super::amd_order(k)).2;
+    let info = &amd.get_or_insert_with(amd_order).2;
     work3 <= 6 * (info.n_div as u128 + 2 * info.n_mult_subs_ldl as u128)
 }
 
 pub(super) fn choose<T: FloatT>(
     k: &CscMatrix<T>,
-    mut groups: Vec<Vec<usize>>,
-    mut trunk: Vec<usize>,
+    groups: Vec<Vec<usize>>,
+    trunk: Vec<usize>,
     entries: &[usize],
     ldl_nnz: usize,
     amd: &mut Option<AmdOrdering>,
 ) -> Option<Plan> {
-    let t0 = trunk.len();
-    let leaf3: u128 = groups.iter().map(|g| (g.len() as u128).pow(3)).sum();
-    let search = groups.iter().any(|g| sparse_component(g, entries));
     let single =
         groups.len() == 1 && ArrowLDLSolver::<T>::dense_leaf(groups[0].len(), entries.iter().sum());
-    let fits = |cells, amd: &mut Option<AmdOrdering>| {
+    let mut amd_order = || super::super::amd_order(k);
+    let mut fits = |cells: u128, amd: &mut Option<AmdOrdering>| {
         ArrowLDLSolver::<T>::fits(k, cells, ldl_nnz)
             || (T::IS_MPFR
                 && ldl_nnz == 0
@@ -336,26 +370,67 @@ pub(super) fn choose<T: FloatT>(
                     amd.get_or_insert_with(|| super::super::amd_order(k)).2.lnz,
                 ))
     };
+    choose_impl(
+        k.n,
+        &k.colptr,
+        &k.rowval,
+        T::IS_MPFR,
+        std::mem::size_of::<T>(),
+        single,
+        groups,
+        trunk,
+        entries,
+        ldl_nnz,
+        amd,
+        &mut fits,
+        &mut amd_order,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn choose_impl(
+    k_n: usize,
+    k_colptr: &[usize],
+    k_rowval: &[usize],
+    is_mpfr: bool,
+    scalar_bytes: usize,
+    single: bool,
+    mut groups: Vec<Vec<usize>>,
+    mut trunk: Vec<usize>,
+    entries: &[usize],
+    ldl_nnz: usize,
+    amd: &mut Option<AmdOrdering>,
+    fits: &mut dyn FnMut(u128, &mut Option<AmdOrdering>) -> bool,
+    amd_order: &mut dyn FnMut() -> AmdOrdering,
+) -> Option<Plan> {
+    let k_nnz = k_rowval.len();
+    let t0 = trunk.len();
+    let leaf3: u128 = groups.iter().map(|g| (g.len() as u128).pow(3)).sum();
+    let search = groups.iter().any(|g| sparse_component(g, entries));
     // Promotion can expose a dense coupling to independent scalar leaves.
     // The leaf cubes alone cannot rule out such cuts before measuring them.
     if groups.is_empty()
         || (groups.len() == 1 && !single && !search)
         || ((t0 as u128).pow(3) > 24 * leaf3
-            && !(T::IS_MPFR && (search || leaf3 == groups.len() as u128)))
-        || !fits(4 * (t0 as u128).pow(2) + 8 * k.n as u128, amd)
+            && !(is_mpfr && (search || leaf3 == groups.len() as u128)))
+        || !fits(4 * (t0 as u128).pow(2) + 8 * k_n as u128, amd)
     {
         return None;
     }
-    let feasible = |cost: Cost, t: usize, amd: &mut Option<AmdOrdering>| {
+    let mut feasible = |cost: Cost,
+                        t: usize,
+                        amd: &mut Option<AmdOrdering>,
+                        amd_order: &mut dyn FnMut() -> AmdOrdering| {
         (cost.leaves >= 2 || single)
-            && (T::IS_MPFR || t == 0 || cost.leaf3 > cost.leaves as u128)
+            && (is_mpfr || t == 0 || cost.leaf3 > cost.leaves as u128)
             && ((t as u128).pow(3) <= 24 * cost.leaf3
-                || (cost.scalar_gram::<T>(t)
+                || (cost.scalar_gram(is_mpfr, t)
                     && (t as u128).pow(3) <= 24 * (cost.leaf3 + cost.coupling)
-                    && beats_sparse(k, cost.work3(t), amd)))
-            && fits(cost.cells(k.n, t), amd)
+                    && beats_sparse(k_n, k_nnz, cost.work3(t), amd, amd_order)))
+            && fits(cost.cells(k_n, t), amd)
     };
-    let mut owner = vec![NONE; k.n];
+    let mut owner = vec![NONE; k_n];
     let cost = if !search {
         // The usual disconnected or single dense case: keep the original
         // groups. No quotient, graph labeling or groups × border bitmap.
@@ -365,11 +440,15 @@ pub(super) fn choose<T: FloatT>(
             }
         }
         let mut cost = Cost::default();
-        for (group, cols) in groups.iter().zip(external(k, &owner, groups.len())) {
+        for (group, cols) in
+            groups
+                .iter()
+                .zip(external(k_n, k_colptr, k_rowval, &owner, groups.len()))
+        {
             cost.add(group.len(), cols.len());
         }
-        let cost = cost.with_panel::<T>(t0);
-        if !feasible(cost, t0, amd) {
+        let cost = cost.with_panel(is_mpfr, t0);
+        if !feasible(cost, t0, amd, amd_order) {
             return None;
         }
         cost
@@ -382,7 +461,7 @@ pub(super) fn choose<T: FloatT>(
                 for (i, &id) in g.iter().enumerate() {
                     owner[id] = i;
                 }
-                twins(k, &g, component, &owner, &mut nodes);
+                twins(k_colptr, k_rowval, &g, component, &owner, &mut nodes);
             } else {
                 nodes.push(Node {
                     ids: g,
@@ -396,18 +475,18 @@ pub(super) fn choose<T: FloatT>(
                 owner[id] = v;
             }
         }
-        let external = external(k, &owner, nodes.len());
+        let external = external(k_n, k_colptr, k_rowval, &owner, nodes.len());
         let mut graph = Search {
             nodes: &nodes,
             external: &external,
-            seen: vec![NONE; k.n],
+            seen: vec![NONE; k_n],
             stack: Vec::new(),
         };
         let mut removed = vec![false; nodes.len()];
         let mut labels = vec![NONE; nodes.len()];
-        let base = graph.measure(&removed, &mut labels).with_panel::<T>(t0);
+        let base = graph.measure(&removed, &mut labels).with_panel(is_mpfr, t0);
         // An infeasible baseline must never veto a feasible cut.
-        let mut best = feasible(base, t0, amd).then_some((base, t0));
+        let mut best = feasible(base, t0, amd, amd_order).then_some((base, t0));
         let mut best_labels = labels.clone();
         for trial in proposals(&nodes, &limits) {
             let mut t = t0;
@@ -424,13 +503,13 @@ pub(super) fn choose<T: FloatT>(
                 t += weight;
             }
             if valid {
-                let score = graph.measure(&removed, &mut labels).with_panel::<T>(t);
+                let score = graph.measure(&removed, &mut labels).with_panel(is_mpfr, t);
                 let work3 = score.work3(t);
                 if score.leaves > base.leaves
                     && best.is_none_or(|(c, b)| work3 < c.work3(b))
-                    && 5 * work3 < 3 * (k.n as u128).pow(3)
-                    && feasible(score, t, amd)
-                    && beats_sparse(k, work3, amd)
+                    && 5 * work3 < 3 * (k_n as u128).pow(3)
+                    && feasible(score, t, amd, amd_order)
+                    && beats_sparse(k_n, k_nnz, work3, amd, amd_order)
                 {
                     best = Some((score, t));
                     best_labels.copy_from_slice(&labels);
@@ -463,15 +542,15 @@ pub(super) fn choose<T: FloatT>(
     let t = trunk.len();
     let work3 = cost.work3(t);
     if crate::receipt::profile_requested() {
-        let cells = cost.cells(k.n, t);
+        let cells = cost.cells(k_n, t);
         let mut sizes: Vec<_> = groups.iter().map(Vec::len).collect();
         sizes.sort_unstable();
         let mut coupling = 0usize;
-        for_each_coupling(k, &owner, |_, _| coupling += 1);
+        for_each_coupling_csc(k_n, k_colptr, k_rowval, &owner, |_, _| coupling += 1);
         eprintln!(
             "GROUP_STATS n={} components={} leaf_min={} leaf_med={} leaf_max={} border={t} pos_border={} coupling_nnz={coupling} dense_mib={:.1} kkt_nnz={} ldl_nnz={ldl_nnz} leaf_work={} border_work={} coupled_work={} total_work={} eligible=true",
-            k.n, groups.len(), sizes[0], sizes[sizes.len()/2], sizes[sizes.len()-1], t-t0,
-            cells as f64 * std::mem::size_of::<T>() as f64 / 1048576., k.nnz(),
+            k_n, groups.len(), sizes[0], sizes[sizes.len()/2], sizes[sizes.len()-1], t-t0,
+            cells as f64 * scalar_bytes as f64 / 1048576., k_nnz,
             cost.leaf3/3, (t as u128).pow(3)/3, cost.coupling, work3/3
         );
     }

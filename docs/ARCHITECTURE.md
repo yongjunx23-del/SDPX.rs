@@ -4,8 +4,8 @@ SDPX is one homogeneous self-dual (HSD) interior-point engine, derived from
 Clarabel.rs, generic over the scalar
 `FloatT = Scalar + BlasFloatT + LDLConfiguration`. The same code serves
 Float64 and every MPFR width. The native Rust API, the `sdpx` CLI and the C
-ABI are thin frontends over it; the PMP converter only produces inputs, and
-Julia scripts only generate inputs or audit outputs.
+ABI are thin frontends over it; the PMP converter only produces inputs and
+audits or postprocesses solutions.
 
 This file describes the design. Working rules and numerical contracts are in
 [AGENTS.md](../AGENTS.md).
@@ -16,7 +16,7 @@ This file describes the design. Working rules and numerical contracts are in
 |---|---|
 | `crates/arithmetic` | `Scalar` trait, `MpFloat<N>` (MPFR value with owned limbs), inline rounded arithmetic, `exactdot`, decimal and wire formats. |
 | `crates/solver` | Generic solver, native Rust API, shared pre-monomorphized frontend dispatch (`PrecompiledSolver`) and the `sdpx` CLI. |
-| `crates/pmp` | PMP JSON/XML reader and the `sdpx-pmp2sdp` converter to sampled SDP inputs. |
+| `crates/pmp` | PMP JSON/XML reader, `sdpx-pmp2sdp` converter to sampled SDP inputs, and `sdpx-bootstrap` postprocessing (`spectrum`, `certify`, `sdpb-out`, `approx-objective`). |
 | `crates/ffi` | C ABI and prepared handles; header in `include/sdpx.h`. |
 
 PMP conversion streams blocks and writes rows directly. Each worker releases
@@ -35,7 +35,7 @@ half the effective host, cgroup or PBS memory allocation.
 | `solver/core` | Concrete `Solver<T>` HSD predictor/corrector loop, `IPSolver<T>`, homogenization (`homogenize`), callbacks and checkpoints. |
 | `solver/default` | The unified single-node/MPI solver components (`DefaultSolver<T> = Solver<T>`): `PreparedProblem` setup, Ruiz equilibration, presolve, settings, convergence tests, JSON I/O, `q`/`b` vector updates. |
 | `solver/cones` | Zero, nonnegative, SOC, PSD-triangle and operator-relative-entropy cones (`ore_linalg` dense kernels); the composite cone, worker pool (`parallel`) and MPI block sharding (`mpi_shard`). |
-| `solver/kkt` | Augmented (`direct/{solver,refinement,kkt_assembly,datamaps}`) and condensed (`condensed`) formulations, LDL backends (`ldl`), and shared iterative-refinement primitives (`refinement`). |
+| `solver/kkt` | Augmented (`direct/{solver,refinement,kkt_assembly,datamaps,mixed_precond}`) and condensed (`condensed`) formulations, LDL backends (`ldl`), and shared iterative-refinement primitives (`refinement`). |
 | `solver/sampled` | Factored PSD operators (bases × sample weights) for bootstrap SDPs (`mod`, `operator`, `schur`, `split`, `jump`, `json`). |
 | `mpi.rs` | Runtime-loaded MPI layer powering unified cross-node hybrid MPI+Rayon execution across `default`, `cones`, `condensed`, `sampled`, `arrow`, and exact residuals. |
 | `algebra` | CSC/dense matrices, `BlasFloatT`, MPFR dense kernels (`dense/blas/mpfr/`), exact residue (RNS) products (`dense/blas/rns_blas/`), per-thread scratch. |
@@ -104,10 +104,12 @@ Each HSD iteration:
 4. solves the affine and combined predictor/corrector directions — the
    constant and affine right-hand sides share one batched solve;
 5. chooses the step — symmetric-cone problems with orthant, SOC, or binary64 PSD
-   rows apply up to two Gondzio centrality correctors (pushing complementarity
-   products into [0.1σμ, 10σμ], kept only when the step grows by 1%, skipped
-   once α ≥ 0.9) — and updates the iterate, keeping the previous accepted
-   iterate for rollback recovery.
+   rows apply up to two Gondzio centrality correctors (or up to four for dense
+   condensed MPFR LP/SOCP, configurable via `max_centrality_correctors` /
+   `sdpx_set_max_correctors`; pushing complementarity products into
+   `[0.1σμ, 10σμ]`, kept only when the step grows by 1%, skipped once α ≥ 0.9) —
+   and updates the iterate, keeping the previous accepted iterate for rollback
+   recovery.
 
 Newton solves use iterative refinement against the true, unshifted original
 operator (never compressed elimination panels); batched right-hand sides share
@@ -117,21 +119,19 @@ At MPFR precision every refinement residual row is an exact dot product rounded
 once, so refinement keeps working on badly scaled bootstrap systems.
 Refined right-hand sides use their own residual and measured correction gain;
 stalls from another right-hand side or factorization do not skip refinement.
-MPFR condensed KKT solves may leave the affine predictor unrefined (via
-`skip_refinement` on the marked predictor solve); the combined direction is
-always strictly refined with unchanged tolerances.
 Condensed solves retain the final accepted H·z product in refinement workspace
 and snapshot only earlier right-hand sides. MPI completes the product gather
 before marking it valid; rejected refinement steps restore the accepted product.
 Clarabel stopping rules (with scale-invariant original-coordinate infeasibility
 certificate ratios), reduced tolerances, regularization with escalation and the
 distinct `AlmostSolved` status are part of the engine.
-For eligible large dense MPFR KKT systems (`n >= 64` SPD or `n >= 128`
-indefinite), the direct solver may first factor an equilibrated binary64
-LAPACK preconditioner (`MixedF64Precond`) and run stationary IR + short
-GMRES-IR certified strictly against a fresh full-precision residual `b - K·x`
-with finite rounding-floor targets; any column that fails strict certification
-falls back automatically to the full-precision MPFR factorization.
+For eligible MPFR KKT systems — dense (`n >= 64` SPD or `n >= 128` indefinite)
+via LAPACK Cholesky/LDL or sparse (`128 <= n <= 65536`) via `f64` QDLDL — the
+direct solver may first factor an equilibrated binary64 preconditioner
+(`MixedF64Precond`) and run stationary IR + short GMRES-IR certified strictly
+against a fresh full-precision residual `b - K·x` with finite rounding-floor
+targets; any column that fails strict certification falls back automatically to
+the full-precision MPFR factorization.
 The default MPFR shift starts at zero. After a failed factor, its first retry
 is at least `eps · max|diag(KKT)|`, then follows the existing ×100 escalation;
 refinement still uses the unshifted operator.
@@ -175,12 +175,11 @@ avoid a full factorization. The m = 0 case is ordinary ORE.
   Gram: columns present in at least half the rows form a dense panel (one
   SYRK), the rest use a precomputed pair plan; at MPFR precision every entry
   is an exact sum rounded once, and rows touching only panel columns use a
-  cached exact residue congruence Aᵀdiag(1/w²)A. `auto` condenses
-  ordinary PSD data when it has at least 256 PSD `svec` coordinates and the
-  reduced dimension is at most a quarter of that, comparing structural
-  storage estimates of both forms. Sampled blocks apply their factored
-  operator directly. Condensed assembly writes into the primal prefix of the
-  direct layer's KKT matrix, so there is one authoritative KKT CSC.
+  cached exact residue congruence Aᵀdiag(1/w²)A. `auto` selects condensed form
+  from a storage and per-iteration flop cost model (`psd_form_costs`) covering
+  PSD, tall LP/SOC, MPFR-only-PSD and ORE/ORL elimination. Sampled blocks apply
+  their factored operator directly. Condensed assembly writes into the primal
+  prefix of the direct layer's KKT matrix, so there is one authoritative KKT CSC.
 
 With `direct_solve_method = "auto"`, the direct layer tries the structural
 backends in order, then the scalar's general backend. The active backend is
@@ -189,8 +188,8 @@ reported as `linear_solver`.
 | Order | Backend | Selection |
 |---|---|---|
 | 1 | `local_cone_arrow` | Zero, orthant and SOC cones. Each orthant row or SOC (with its sparse-expansion coordinates) is a unit; variables touching at most four units join them while the leaf stays ≤ 64 coordinates (≥ 8 leaves). Equality rows, other variables and oversized cones form the border, ordered by coupling degree within each sign; workspace ≤ 512 MiB and a dense border of at most 8 × the coupling entries. Float64 additionally requires estimated dense work ≤ twice the AMD sparse LDL work and uses BLAS coupling-class panels. MPFR forms the border with exact residue products and encodes Z = D⁻¹Y. |
-| 2 | `dense_block` | Float64: an eligible dense leading positive block, pooled tiled Cholesky. |
-| 3 | `arrow` | Disconnected positive dense leaves around a negative border, estimated workspace ≤ max(512 MiB, 8 × KKT storage) (Float64 and MPFR). Leaf contributions are recomputed in bounded batches. MPFR also forms the arrow of −K (retained cone Hessian rows such as ORE rows as leaves, primal variables as border) and takes the eligible arrow with less estimated dense work, or promotes a single dense leaf when serial QDLDL would cost more than pooled dense elimination. |
+| 2 | `arrow` (and MPFR elimination-tree `arrow`) | Disconnected positive dense leaves around a negative border (and the negated orientation −K when cheaper), estimated workspace ≤ max(512 MiB, 8 × KKT storage) for both Float64 and MPFR. For Float64 non-packed systems, tried before `dense_block`; for MPFR, also tries elimination-tree nested-dissection arrow (`try_etree`) or promotes a single dense leaf when serial QDLDL would cost more than pooled dense elimination. |
+| 3 | `dense_block` | Float64: an eligible dense leading positive block, pooled tiled Cholesky. |
 | 4 | `qdldl` | General sparse LDL (QDLDL for both Float64 and MPFR). |
 
 Eligible MPFR local cone Schur products encode at most 256 coupling rows per
@@ -280,10 +279,8 @@ weighted by scalar precision. KKT work can admit more workers while cone
 lane plans, orthant chunks and inner split hints retain their narrower size.
 Lane tasks still share the wider pool; the planning width is not a separate
 pool or a hard concurrency cap.
-Backends receive it before initial thread reporting.
-Faer factors and solves run inside that pool at its actual width, with scratch
-resized when the width changes; no global Rayon pool participates. Numeric
-refactors reuse the validated immutable CSC structure.
+Backends receive it before initial thread reporting; no global Rayon pool
+participates. Numeric refactors reuse the validated immutable CSC structure.
 Linux worker binding preserves the caller's CPU mask. When the allocation
 matches the requested budget, the calling thread stays on its first CPU
 during a solve and regains its original mask on return. User termination
@@ -364,11 +361,10 @@ Accelerate on macOS and the system dynamic OpenBLAS on other Unix targets
 
 | Feature | Effect |
 |---|---|
-| `sdp-accelerate`, `sdp-openblas` | BLAS/LAPACK provider (solver and FFI crates). |
+| `sdp-openblas` | Opt-in source-built/static OpenBLAS via `openblas-src` (solver and FFI crates). |
+| `system-gmp` | Link system GMP/MPFR libraries via `gmp-mpfr-sys/use-system-libs` instead of building from source. |
 | `serde` (solver default) | JSON input, output and settings; required by `sdpx`. |
-| `dev-precisions` | Narrow frontend MPFR dispatch to 128 and 1024 bits (plus Float64) for faster development builds. |
 | `all-precisions` | Frontend MPFR dispatch for 128–2048 bits in steps of 64 (default: 128, 256, 512, 1024). Native `MpFloat<N>` types are unaffected. |
 
 The converter dispatches only MPFR widths. Build and verification commands
-are in [AGENTS.md](../AGENTS.md) and the
-[development skill](../.agents/skills/sdpx-development/SKILL.md).
+are in [AGENTS.md](../AGENTS.md).

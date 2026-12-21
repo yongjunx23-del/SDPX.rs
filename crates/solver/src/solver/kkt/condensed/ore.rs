@@ -291,14 +291,14 @@ impl<T: FloatT> OreElimBlock<T> {
         if d == 0 || tn == 0 {
             return true;
         }
-        // Guard transient eigen-space buffers to <= 2 GiB.
+        // Guard transient eigen-space buffers (y is slabbed to <= 256 MiB below).
         let (k_blocks, diag_rows) = match &self.cone {
             OreScaling::Full(_) => (n, 2 * tn),
             OreScaling::Limit(c) => (n - c.m, 2 * triangular_number(n - c.m)),
         };
         let kern_rows = k_blocks * n;
-        let need_elems = tn * d + (diag_rows + 2 * kern_rows) * d_xy + d * d;
-        if need_elems.saturating_mul(std::mem::size_of::<T>()) > (2usize << 30) {
+        let need_elems = tn * d + (diag_rows + kern_rows) * d_xy + d * d;
+        if need_elems.saturating_mul(std::mem::size_of::<T>()) > (4usize << 30) {
             return false;
         }
 
@@ -508,102 +508,133 @@ impl<T: FloatT> OreElimBlock<T> {
             }
         }
 
-        // Stage C: BLAS-3 kernel products `Y_j = K_j X_j` (n × d_xy) across all j in parallel.
-        let mut y_all = vec![T::zero(); kern_rows * d_xy];
-        let y_ptr = y_all.as_mut_ptr() as usize;
-        let apply_j = |j: usize| {
-            let kj = &kernels[j * n * n..(j + 1) * n * n];
-            let x_off = j * n;
-            // Pack contiguous X_j (n × d_xy) and multiply into contiguous Y_j (n × d_xy),
-            // so RNS-BLAS reads and writes unit-stride panels.
-            crate::algebra::scratch::with_scratch(|(xj, yj): &mut (Vec<T>, Vec<T>)| {
-                xj.resize(n * d_xy, T::zero());
-                yj.resize(n * d_xy, T::zero());
+        // Stage C + D: Slabbed BLAS-3 kernel products `Y_j = K_j X_j` and
+        // upper-triangle inner product `Σ_slab X_slabᵀ Y_slab` bounded to <= 256 MiB.
+        drop(diag_mat);
+        const Y_SLAB_BYTES: usize = 256 << 20;
+        let row_bytes = (n * d_xy * std::mem::size_of::<T>()).max(1);
+        let max_slab_blocks = (Y_SLAB_BYTES / row_bytes).clamp(1, k_blocks.max(1));
+        let tri_xy = triangular_number(d_xy);
+        let mut packed_acc = vec![T::zero(); tri_xy];
+        let mut packed_slab = vec![T::zero(); tri_xy];
+        let mut x_slab = Vec::new();
+        let mut y_slab = Vec::new();
+        for j0 in (0..k_blocks).step_by(max_slab_blocks) {
+            let j1 = (j0 + max_slab_blocks).min(k_blocks);
+            let sb = j1 - j0;
+            let slab_rows = sb * n;
+            y_slab.resize(slab_rows * d_xy, T::zero());
+            let use_full_x = j0 == 0 && j1 == k_blocks;
+            if !use_full_x {
+                x_slab.resize(slab_rows * d_xy, T::zero());
                 for c in 0..d_xy {
-                    xj[c * n..(c + 1) * n]
-                        .copy_from_slice(&x_all[c * kern_rows + x_off..c * kern_rows + x_off + n]);
+                    x_slab[c * slab_rows..(c + 1) * slab_rows].copy_from_slice(
+                        &x_all[c * kern_rows + j0 * n..c * kern_rows + j1 * n],
+                    );
                 }
-                T::xgemm(
-                    b'N',
-                    b'N',
-                    n as i32,
-                    d_xy as i32,
-                    n as i32,
-                    T::one(),
-                    kj,
-                    n as i32,
-                    &xj[..n * d_xy],
-                    n as i32,
-                    T::zero(),
-                    &mut yj[..n * d_xy],
-                    n as i32,
-                );
-                // SAFETY: each `j` owns strictly disjoint rows `[j*n..(j+1)*n)` in every column.
-                unsafe {
+            }
+            let x_ref: &[T] = if use_full_x {
+                &x_all
+            } else {
+                &x_slab[..slab_rows * d_xy]
+            };
+            let y_ptr = y_slab.as_mut_ptr() as usize;
+            let apply_j = |jl: usize| {
+                let j = j0 + jl;
+                let kj = &kernels[j * n * n..(j + 1) * n * n];
+                let x_off = jl * n;
+                crate::algebra::scratch::with_scratch(|(xj, yj): &mut (Vec<T>, Vec<T>)| {
+                    xj.resize(n * d_xy, T::zero());
+                    yj.resize(n * d_xy, T::zero());
                     for c in 0..d_xy {
-                        std::ptr::copy_nonoverlapping(
-                            yj.as_ptr().add(c * n),
-                            (y_ptr as *mut T).add(c * kern_rows + x_off),
-                            n,
+                        xj[c * n..(c + 1) * n].copy_from_slice(
+                            &x_ref[c * slab_rows + x_off..c * slab_rows + x_off + n],
                         );
                     }
-                }
-            });
-        };
-        match pool.filter(|p| p.current_num_threads() > 1 && k_blocks > 1) {
-            Some(pool) => pool.install(|| (0..k_blocks).into_par_iter().for_each(apply_j)),
-            None => (0..k_blocks).for_each(apply_j),
-        }
-
-        // Stage D: Single BLAS-3 RNS-BLAS upper-triangle inner product `Xᵀ Y` (1 CRT!).
-        let tri_xy = triangular_number(d_xy);
-        let mut packed = vec![T::zero(); tri_xy];
-        let exact = T::xgemm_upper_exact(
-            b'T',
-            b'N',
-            d_xy,
-            d_xy,
-            kern_rows,
-            &x_all,
-            kern_rows,
-            &y_all,
-            kern_rows,
-            &mut packed,
-            pool,
-            None,
-        );
-        if exact {
-            for (kb, &cb) in self.xy_cols.iter().enumerate() {
-                let row0 = triangular_number(kb);
-                for (ka, &ca) in self.xy_cols[..=kb].iter().enumerate() {
-                    schur[self.schur_pos(cb, ca)] += kernel_scale * packed[row0 + ka];
-                }
-            }
-        } else {
-            let dot_col = |(kb, out): (usize, &mut [T])| {
-                let yb = &y_all[kb * kern_rows..(kb + 1) * kern_rows];
-                for ka in 0..=kb {
-                    let xa = &x_all[ka * kern_rows..(ka + 1) * kern_rows];
-                    out[ka] = kernel_scale * T::dot_slices(xa, yb);
-                }
+                    T::xgemm(
+                        b'N',
+                        b'N',
+                        n as i32,
+                        d_xy as i32,
+                        n as i32,
+                        T::one(),
+                        kj,
+                        n as i32,
+                        &xj[..n * d_xy],
+                        n as i32,
+                        T::zero(),
+                        &mut yj[..n * d_xy],
+                        n as i32,
+                    );
+                    // SAFETY: each `jl` owns strictly disjoint rows `[jl*n..(jl+1)*n)` in every column.
+                    unsafe {
+                        for c in 0..d_xy {
+                            std::ptr::copy_nonoverlapping(
+                                yj.as_ptr().add(c * n),
+                                (y_ptr as *mut T).add(c * slab_rows + x_off),
+                                n,
+                            );
+                        }
+                    }
+                });
             };
-            match pool.filter(|p| p.current_num_threads() > 1 && d_xy >= 4) {
-                Some(pool) => pool.install(|| {
-                    gram[..d_xy * d_xy]
-                        .par_chunks_exact_mut(d_xy)
-                        .enumerate()
-                        .for_each(dot_col)
-                }),
-                None => gram[..d_xy * d_xy]
-                    .chunks_exact_mut(d_xy)
-                    .enumerate()
-                    .for_each(dot_col),
+            match pool.filter(|p| p.current_num_threads() > 1 && sb > 1) {
+                Some(pool) => pool.install(|| (0..sb).into_par_iter().for_each(apply_j)),
+                None => (0..sb).for_each(apply_j),
             }
-            for (kb, &cb) in self.xy_cols.iter().enumerate() {
-                let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
-                for (ka, &v) in col.iter().enumerate() {
-                    schur[self.schur_pos(cb, self.xy_cols[ka])] += v;
+
+            let exact = T::xgemm_upper_exact(
+                b'T',
+                b'N',
+                d_xy,
+                d_xy,
+                slab_rows,
+                x_ref,
+                slab_rows,
+                &y_slab[..slab_rows * d_xy],
+                slab_rows,
+                &mut packed_slab,
+                pool,
+                None,
+            );
+            if exact {
+                for (acc, &v) in packed_acc.iter_mut().zip(&packed_slab) {
+                    *acc += v;
                 }
+            } else {
+                let y_ref = &y_slab[..slab_rows * d_xy];
+                let dot_col = |(kb, out): (usize, &mut [T])| {
+                    let yb = &y_ref[kb * slab_rows..(kb + 1) * slab_rows];
+                    for ka in 0..=kb {
+                        let xa = &x_ref[ka * slab_rows..(ka + 1) * slab_rows];
+                        out[ka] = T::dot_slices(xa, yb);
+                    }
+                };
+                match pool.filter(|p| p.current_num_threads() > 1 && d_xy >= 4) {
+                    Some(pool) => pool.install(|| {
+                        gram[..d_xy * d_xy]
+                            .par_chunks_exact_mut(d_xy)
+                            .enumerate()
+                            .for_each(dot_col)
+                    }),
+                    None => gram[..d_xy * d_xy]
+                        .chunks_exact_mut(d_xy)
+                        .enumerate()
+                        .for_each(dot_col),
+                }
+                for kb in 0..d_xy {
+                    let row0 = triangular_number(kb);
+                    let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
+                    for (ka, &v) in col.iter().enumerate() {
+                        packed_acc[row0 + ka] += v;
+                    }
+                }
+            }
+        }
+        for (kb, &cb) in self.xy_cols.iter().enumerate() {
+            let row0 = triangular_number(kb);
+            for (ka, &ca) in self.xy_cols[..=kb].iter().enumerate() {
+                schur[self.schur_pos(cb, ca)] += kernel_scale * packed_acc[row0 + ka];
             }
         }
         true
@@ -713,17 +744,34 @@ impl<T: FloatT> OreElimBlock<T> {
         work: &mut OreWorkspace<T>,
     ) {
         if self.cone.matrix_free() {
-            // Only use dense eigen-space Gram when A is dense enough that O(d^2*n^2)
-            // beats sparse O(d*nnz); sparse problems (e.g., thermal MQM) stay on
-            // `add_schur_free` with cached W/Q congruences + sparse `dot_fma`.
+            // Compare BLAS-3 eigen-space Gram (eliminating `from_eigen` and
+            // running `FᵀF`, `DᵀD`, `K_j X_j`, `XᵀY` through RNS-BLAS) against
+            // per-column `add_schur_free` (3 congruences in `from_eigen` +
+            // scalar `K_j` + sparse `dot_fma`).
             let d = self.columns.len();
-            if T::IS_MPFR
-                && d > 0
-                && self.dim > 0
-                && self.nz.len().saturating_mul(4) >= d.saturating_mul(self.dim)
-                && self.add_schur_free_eigen(values, schur, pool, work)
-            {
-                return;
+            let d_xy = self.xy_cols.len();
+            let n = self.n;
+            if T::IS_MPFR && n >= 12 && d >= 16 && self.dim > 0 {
+                let tn = triangular_number(n) as u128;
+                let (k_blocks, diag_rows) = match &self.cone {
+                    OreScaling::Full(_) => (n as u128, 2 * tn),
+                    OreScaling::Limit(c) => {
+                        let k = (n - c.m) as u128;
+                        (k, 2 * triangular_number(n - c.m) as u128)
+                    }
+                };
+                let kern_rows = k_blocks * n as u128;
+                let rns_speedup: u128 = if T::precision_bits() >= 256 { 12 } else { 6 };
+                let eigen_cost = (d as u128 * d as u128 * tn) / 2
+                    + (d_xy as u128 * d_xy as u128 * (diag_rows + kern_rows)) / 2
+                    + d_xy as u128 * kern_rows * n as u128;
+                let free_cost = 6 * d as u128 * (n as u128).pow(3)
+                    + rns_speedup
+                        * (d_xy as u128 * kern_rows * n as u128
+                            + (d as u128 * self.nz.len() as u128) / 2);
+                if eigen_cost < free_cost && self.add_schur_free_eigen(values, schur, pool, work) {
+                    return;
+                }
             }
             return self.add_schur_free(values, schur, pool, &mut work.gram);
         }

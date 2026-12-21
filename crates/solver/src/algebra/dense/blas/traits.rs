@@ -385,12 +385,10 @@ impl XgemmScalar for f64 {
                     let j0 = p * tile;
                     let nb = c_slab.len() / ldc_u;
                     let b_off = if b_no_trans { j0 * ldb_u } else { j0 };
-                    unsafe {
-                        dgemm(
-                            transa, transb, m, nb as i32, k, alpha, a, lda,
-                            &b[b_off..], ldb, beta, c_slab, ldc,
-                        );
-                    }
+                    concurrent_f64_gemm(
+                        transa, transb, mu, nb, ku, alpha, a, lda.max(0) as usize,
+                        &b[b_off..], ldb_u, beta, c_slab, ldc_u,
+                    );
                 });
         });
     }
@@ -474,13 +472,13 @@ impl XsyrkScalar for f64 {
                     let j0 = p * tile;
                     let nb = c_slab.len() / ldc_u;
                     let a_j0 = if is_nt { &a[j0..] } else { &a[j0 * lda_u..] };
+                    if j0 > 0 {
+                        concurrent_f64_gemm(
+                            ta, tb, j0, nb, ku, alpha, a, lda_u,
+                            a_j0, lda_u, beta, c_slab, ldc_u,
+                        );
+                    }
                     unsafe {
-                        if j0 > 0 {
-                            dgemm(
-                                ta, tb, j0 as i32, nb as i32, k, alpha, a, lda,
-                                a_j0, lda, beta, c_slab, ldc,
-                            );
-                        }
                         dsyrk(
                             b'U', trans, nb as i32, k, alpha, a_j0, lda,
                             beta, &mut c_slab[j0..], ldc,

@@ -302,15 +302,6 @@ impl<T: FloatT> VectorMath<T> for [T] {
         self.scalarop(|x| x.clip(min_thresh, max_thresh))
     }
 
-    fn normalize(&mut self) -> T {
-        let norm = self.norm();
-        if norm.is_zero() {
-            return T::zero();
-        }
-        self.scale(norm.recip());
-        norm
-    }
-
     fn dot(&self, y: &[T]) -> T {
         assert_eq!(self.len(), y.len());
         if self.is_empty() {
@@ -381,20 +372,6 @@ impl<T: FloatT> VectorMath<T> for [T] {
             return T::dot_slices(self, y);
         }
         zip(self, y).fold(T::zero(), |acc, (&x, &y)| fast_fma(x, y, acc))
-    }
-
-    fn dot_shifted(z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
-        assert_eq!(z.len(), s.len());
-        assert_eq!(z.len(), dz.len());
-        assert_eq!(s.len(), ds.len());
-
-        let mut out = T::zero();
-        for (&s, &ds, &z, &dz) in izip!(s, ds, z, dz) {
-            let si = fast_fma(ds, α, s);
-            let zi = fast_fma(dz, α, z);
-            out = fast_fma(si, zi, out);
-        }
-        out
     }
 
     fn dist(&self, y: &Self) -> T {

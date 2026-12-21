@@ -15,7 +15,7 @@ an interior iterate from the previous solve.
 
 From the repository root, use Rust 1.85 or later, a C toolchain for GMP and MPFR,
 and BLAS/LAPACK. The default providers are Accelerate on macOS and OpenBLAS on Linux.
-See [build options](docs/ARCHITECTURE.md) for alternative linkage.
+See [build options](docs/ARCHITECTURE.md#build-features) for alternative linkage.
 
 ```sh
 cargo build --locked --release -p sdpx-solver -p sdpx-pmp -p sdpx-ffi
@@ -33,7 +33,7 @@ from 128 through 2048. In conic JSON, supply noninteger MPFR coefficients as dec
 
 ## Change the objective in Python
 
-This example from Appendix A maximizes $x_1+t x_2$ on the unit disc.
+This example from the SDPX.rs paper (Appendix A) maximizes $x_1+t x_2$ on the unit disc.
 The exact maximum is $\sqrt{1+t^2}$. The solver minimizes, so we negate the
 objective coefficients and the returned value. The second solve keeps the
 constraints, updates the objective and starts from an iterate of the first solve.

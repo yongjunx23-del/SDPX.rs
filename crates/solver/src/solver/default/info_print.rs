@@ -191,12 +191,7 @@ where
 
         writeln!(out, "settings:")?;
 
-        write!(out, "  linear algebra: ")?;
-        if self.linsolver.direct {
-            write!(out, "direct / {}, ", self.linsolver.name)?;
-        } else {
-            write!(out, "indirect / {}, ", self.linsolver.name)?;
-        }
+        write!(out, "  linear algebra: direct / {}, ", self.linsolver.name)?;
 
         write!(out, "precision: {} bit ", _get_precision_string::<T>())?;
 

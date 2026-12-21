@@ -1309,34 +1309,81 @@ impl<T: FloatT> DenseLeaf<T> {
         }
         let block = self.back;
         let mut r1 = n;
+        let mut done_cols: Vec<T> = Vec::new();
         while r1 > 0 {
             let r0 = r1.saturating_sub(block);
-            for i in (r0..r1).rev() {
-                for k in i + 1..r1 {
-                    let l = -self.l[k + i * n];
-                    for c in 0..cols {
-                        x[i * cols + c] =
-                            crate::algebra::fast_fma(l, x[k * cols + c], x[i * cols + c]);
+            if T::IS_MPFR {
+                for i in (r0..r1).rev() {
+                    if i + 1 < r1 {
+                        let column = &self.l[i + 1 + i * n..r1 + i * n];
+                        if cols == 1 {
+                            x[i] -= T::dot_slices(column, &x[i + 1..r1]);
+                        } else {
+                            for c in 0..cols {
+                                x[i * cols + c] -= T::dot_fma(
+                                    column
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(off, lk)| (lk, &x[(i + 1 + off) * cols + c])),
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in (r0..r1).rev() {
+                    for k in i + 1..r1 {
+                        let l = -self.l[k + i * n];
+                        for c in 0..cols {
+                            x[i * cols + c] =
+                                crate::algebra::fast_fma(l, x[k * cols + c], x[i * cols + c]);
+                        }
                     }
                 }
             }
             let (head, tail) = x.split_at_mut(r0 * cols);
-            let done = &tail[..(r1 - r0) * cols];
+            let blen = r1 - r0;
+            let done = &tail[..blen * cols];
             let rows_per = (block / 2).max(1);
-            head.par_chunks_mut(rows_per * cols)
-                .enumerate()
-                .for_each(|(p, rows)| {
-                    for (j, row) in rows.chunks_mut(cols).enumerate() {
-                        let i = p * rows_per + j;
-                        let column = &self.l[r0 + i * n..r1 + i * n];
-                        for (&lk, xk) in column.iter().zip(done.chunks(cols)) {
-                            let nl = -lk;
-                            for (v, &xk) in row.iter_mut().zip(xk) {
-                                *v = crate::algebra::fast_fma(nl, xk, *v);
-                            }
+            if T::IS_MPFR {
+                // Pack `done` into `cols` contiguous slices so each row update
+                // uses exact Karatsuba/ADX `dot_slices` instead of scalar FMAs.
+                if cols > 1 {
+                    done_cols.resize(cols * blen, T::zero());
+                    for k in 0..blen {
+                        for c in 0..cols {
+                            done_cols[c * blen + k] = done[k * cols + c];
                         }
                     }
-                });
+                }
+                let done_ref = if cols == 1 { done } else { &done_cols[..cols * blen] };
+                head.par_chunks_mut(rows_per * cols)
+                    .enumerate()
+                    .for_each(|(p, rows)| {
+                        for (j, row) in rows.chunks_mut(cols).enumerate() {
+                            let i = p * rows_per + j;
+                            let column = &self.l[r0 + i * n..r1 + i * n];
+                            for (c, v) in row.iter_mut().enumerate() {
+                                *v -= T::dot_slices(column, &done_ref[c * blen..(c + 1) * blen]);
+                            }
+                        }
+                    });
+            } else {
+                head.par_chunks_mut(rows_per * cols)
+                    .enumerate()
+                    .for_each(|(p, rows)| {
+                        for (j, row) in rows.chunks_mut(cols).enumerate() {
+                            let i = p * rows_per + j;
+                            let column = &self.l[r0 + i * n..r1 + i * n];
+                            for (&lk, xk) in column.iter().zip(done.chunks(cols)) {
+                                let nl = -lk;
+                                for (v, &xk) in row.iter_mut().zip(xk) {
+                                    *v = crate::algebra::fast_fma(nl, xk, *v);
+                                }
+                            }
+                        }
+                    });
+            }
             r1 = r0;
         }
     }
@@ -1344,6 +1391,18 @@ impl<T: FloatT> DenseLeaf<T> {
     /// Backward sweep in the `back` order.
     pub(super) fn backward(&self, x: &mut [T]) {
         let n = self.n;
+        if T::IS_MPFR {
+            for i in (0..n).rev() {
+                let mut r1 = n;
+                while r1 > i + 1 {
+                    let r0 = r1.saturating_sub(self.back);
+                    let k0 = r0.max(i + 1);
+                    x[i] -= T::dot_slices(&self.l[k0 + i * n..r1 + i * n], &x[k0..r1]);
+                    r1 = r0;
+                }
+            }
+            return;
+        }
         for i in (0..n).rev() {
             let mut r1 = n;
             while r1 > i + 1 {
@@ -1375,6 +1434,26 @@ impl<T: FloatT> DenseLeaf<T> {
     }
     pub(super) fn backward_many(&self, x: &mut [T], cols: usize) {
         let n = self.n;
+        if T::IS_MPFR {
+            for i in (0..n).rev() {
+                let mut r1 = n;
+                while r1 > i + 1 {
+                    let r0 = r1.saturating_sub(self.back);
+                    let k0 = r0.max(i + 1);
+                    let column = &self.l[k0 + i * n..r1 + i * n];
+                    for c in 0..cols {
+                        x[i * cols + c] -= T::dot_fma(
+                            column
+                                .iter()
+                                .enumerate()
+                                .map(|(off, lk)| (lk, &x[(k0 + off) * cols + c])),
+                        );
+                    }
+                    r1 = r0;
+                }
+            }
+            return;
+        }
         for i in (0..n).rev() {
             let mut r1 = n;
             while r1 > i + 1 {

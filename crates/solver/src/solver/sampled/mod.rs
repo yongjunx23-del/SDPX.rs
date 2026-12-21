@@ -519,6 +519,44 @@ impl<T: FloatT> SampledOperator<T> {
             let h = b.basis_rows;
             let k = p % b.basis_cols;
             let (s, r) = level_pair(p / b.basis_cols);
+            if MAXIMA && !CHECK {
+                // O(h) peak magnitude: max_{i,j} |w * q_i * q_j * scale| depends only
+                // on the top-2 |q_i| (and nonzero count determines `skipped`).
+                let w = b.weights[p].abs();
+                if !w.is_zero() {
+                    let qcol = &b.basis[k * h..(k + 1) * h];
+                    let (mut m1, mut m2, mut nz) = (T::zero(), T::zero(), 0usize);
+                    for &qv in qcol {
+                        let a = qv.abs();
+                        if !a.is_zero() {
+                            nz += 1;
+                            if a >= m1 {
+                                m2 = m1;
+                                m1 = a;
+                            } else if a > m2 {
+                                m2 = a;
+                            }
+                        }
+                    }
+                    if nz > 0 {
+                        let peak = if r != s {
+                            w * m1 * m1 * T::FRAC_1_SQRT_2()
+                        } else {
+                            let diag = w * m1 * m1;
+                            let off = w * m1 * m2 * T::SQRT_2();
+                            T::max(diag, off)
+                        };
+                        let pairs = if r == s { nz * (nz + 1) / 2 } else { nz * nz };
+                        if !peak.is_zero() {
+                            rows[len] = b.row_start;
+                            vals[len] = peak;
+                            len += 1;
+                            skipped += pairs.saturating_sub(1);
+                        }
+                    }
+                }
+                continue;
+            }
             let mut peak = T::zero();
             for j in 0..h {
                 for i in 0..if r == s { j + 1 } else { h } {

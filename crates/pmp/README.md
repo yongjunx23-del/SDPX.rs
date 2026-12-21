@@ -101,3 +101,14 @@ is preserved at the requested precision.
 
 Mathematica `.m`, `.nsv` lists, compressed output, binary output and MPI
 conversion are not supported. Conversion does not evaluate Mathematica code.
+
+## Bootstrap postprocessing (`sdpx-bootstrap`)
+
+This crate also provides `sdpx-bootstrap` for postprocessing solved sampled SDPs:
+
+- `sdpx-bootstrap certify --sdp sampled --solution point.json` — certify a
+  candidate exclusion functional against the corrected Gram matrices.
+- `sdpx-bootstrap spectrum --sdp sampled --solution point.json` — locate
+  extremal functional zeros.
+- `sdpx-bootstrap sdpb-out` / `approx-objective` — SDPB-compatible output and
+  approximate objective helpers (`sdpx-bootstrap --help` for full options).

@@ -35,11 +35,6 @@ impl Timers {
         }
     }
 
-    /// Construction time so far.
-    pub fn setup_time(&self) -> Duration {
-        self.setup
-    }
-
     /// Construction time plus the current or completed solve.
     pub fn total_time(&self) -> Duration {
         self.setup + self.solve_start.map_or(self.solve, |start| start.elapsed())

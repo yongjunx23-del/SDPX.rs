@@ -10,6 +10,10 @@ pub struct PSDConeData<T> {
     Λisqrt: Vec<T>,
     pub(crate) R: Matrix<T>,
     Rinv: Matrix<T>,
+    // Per-iteration RNS residue caches for R and Rinv (invalidated in
+    // `update_scaling` / `set_identity_scaling`; zero cost for binary64).
+    r_cache: ResidueCache,
+    rinv_cache: ResidueCache,
     // G = R R^T, with an authoritative upper triangle. The p-by-p
     // Hessian is generated only into an augmented KKT caller's packed block.
     G: Matrix<T>,
@@ -33,6 +37,8 @@ where
             Λisqrt: vec![T::zero(); n],
             R: Matrix::zeros((n, n)),
             Rinv: Matrix::zeros((n, n)),
+            r_cache: ResidueCache::default(),
+            rinv_cache: ResidueCache::default(),
             G: Matrix::zeros((n, n)),
             offset: Vec::new(),
             use_offset: false,
@@ -139,7 +145,7 @@ const WORK_BYTES_MPFR: usize = 24 << 20;
 pub struct PSDTriangleCone<T> {
     pub(crate) n: usize,                  // matrix dimension, i.e. matrix is n × n
     numel: usize, // total number of elements in (lower triangle of) the matrix
-    pub(crate) data: Box<PSDConeData<T>>, // Boxed so that the PSDCone enum_dispatch variant isn't huge
+    pub(crate) data: Box<PSDConeData<T>>, // Boxed so that the SupportedCone::PSDTriangleCone variant stays small
     /// Step lengths only test whether `αmax` is admissible (binary64).
     pub(crate) admit: bool,
 }
@@ -304,6 +310,10 @@ where
         self.data.R.set_identity();
         self.data.Rinv.set_identity();
         self.data.G.set_identity();
+        if T::IS_MPFR {
+            self.data.r_cache = ResidueCache::default();
+            self.data.rinv_cache = ResidueCache::default();
+        }
     }
 
     fn update_scaling(&mut self, s: &[T], z: &[T], _μ: T) -> bool {
@@ -314,6 +324,10 @@ where
 
         let n = self.n;
         let f = &mut *self.data;
+        if T::IS_MPFR {
+            f.r_cache = ResidueCache::default();
+            f.rinv_cache = ResidueCache::default();
+        }
         if n == 2 {
             // Fast closed-form 2×2 NT scaling: avoids generic BLAS dispatch and
             // scratch lookup overhead when thousands of PSD(2) cones exist.
@@ -704,14 +718,23 @@ where
         αmax: T,
     ) -> (T, T) {
         if self.data.use_offset {
-            let (f, scaled) = (&*self.data, self.scaled_dz());
+            let scaled = self.scaled_dz().map(|s| s.to_vec());
+            let f = &mut *self.data;
             let out = with_work(self.n, |w: &mut PsdWork<T>| {
                 let ds = &mut w
                     .second
                     .get_or_insert_with(|| Box::new(StepWorkspace::new(self.n)))
                     .vector;
                 let mut ds = std::mem::take(ds);
-                let out = kkt_bounds(f, dz, &mut ds, Some(&f.offset), scaled, αmax, w);
+                let out = kkt_bounds(
+                    f,
+                    dz,
+                    &mut ds,
+                    Some(&f.offset.clone()),
+                    scaled.as_deref(),
+                    αmax,
+                    w,
+                );
                 w.second.as_mut().unwrap().vector = ds;
                 out
             });
@@ -721,26 +744,42 @@ where
         if self.admit {
             // A yes/no bound: one Cholesky of I + αmax·Δ per side replaces
             // the eigensolve, about 20× cheaper at n = 100.
-            let f = &*self.data;
+            let f = &mut *self.data;
             let ok = with_work(self.n, |w: &mut PsdWork<T>| {
-                [(dz, false), (ds, true)].into_iter().all(|(d, primal)| {
-                    admits_component(
-                        d,
-                        if primal { &f.Rinv } else { &f.R },
-                        &f.Λisqrt,
-                        primal,
-                        αmax,
-                        &mut w.mat1,
-                        &mut w.mat2,
-                        &mut w.svd.Vt,
-                    )
-                })
+                admits_component(
+                    dz,
+                    &f.R,
+                    Some(&mut f.r_cache),
+                    &f.Λisqrt,
+                    false,
+                    αmax,
+                    &mut w.mat1,
+                    &mut w.mat2,
+                    &mut w.svd.Vt,
+                ) && admits_component(
+                    ds,
+                    &f.Rinv,
+                    Some(&mut f.rinv_cache),
+                    &f.Λisqrt,
+                    true,
+                    αmax,
+                    &mut w.mat1,
+                    &mut w.mat2,
+                    &mut w.svd.Vt,
+                )
             });
             let α = if ok { αmax } else { T::zero() };
             return (α, α);
         }
         if sdpx_arithmetic::inner_parallel::paired() {
-            let (n, f) = (self.n, &*self.data);
+            let (n, f) = (self.n, &mut *self.data);
+            let (r, rinv, r_cache, rinv_cache, lisqrt) = (
+                &f.R,
+                &f.Rinv,
+                &mut f.r_cache,
+                &mut f.rinv_cache,
+                &f.Λisqrt,
+            );
             with_work(n, |w: &mut PsdWork<T>| {
                 let PsdWork {
                     mat1,
@@ -763,8 +802,9 @@ where
                     || {
                         step_component_inner(
                             dz,
-                            &f.R,
-                            &f.Λisqrt,
+                            r,
+                            Some(r_cache),
+                            lisqrt,
                             false,
                             αmax,
                             None,
@@ -776,7 +816,17 @@ where
                     },
                     || {
                         step_component_inner(
-                            ds, &f.Rinv, &f.Λisqrt, true, αmax, None, mat4, mat5, mat6, eig2,
+                            ds,
+                            rinv,
+                            Some(rinv_cache),
+                            lisqrt,
+                            true,
+                            αmax,
+                            None,
+                            mat4,
+                            mat5,
+                            mat6,
+                            eig2,
                         )
                     },
                 )
@@ -797,11 +847,17 @@ where
     T: FloatT,
 {
     fn step_component(&mut self, direction: &[T], primal: bool, αmax: T) -> T {
-        let f = &*self.data;
+        let f = &mut *self.data;
+        let (rx, cache) = if primal {
+            (&f.Rinv, &mut f.rinv_cache)
+        } else {
+            (&f.R, &mut f.r_cache)
+        };
         with_work(self.n, |w: &mut PsdWork<T>| {
             step_component_inner(
                 direction,
-                if primal { &f.Rinv } else { &f.R },
+                rx,
+                Some(cache),
                 &f.Λisqrt,
                 primal,
                 αmax,
@@ -816,9 +872,10 @@ where
 
     pub(crate) fn prepare_affine_bounds(&mut self, dz: &mut [T], ds: &mut [T], αmax: T) -> (T, T) {
         if T::IS_MPFR {
-            let (f, scaled) = (&*self.data, self.scaled_dz());
+            let scaled = self.scaled_dz().map(|s| s.to_vec());
+            let f = &mut *self.data;
             let out = with_work(self.n, |w: &mut PsdWork<T>| {
-                let out = kkt_bounds(f, dz, ds, None, scaled, αmax, w);
+                let out = kkt_bounds(f, dz, ds, None, scaled.as_deref(), αmax, w);
                 dz.copy_from_slice(&w.vector);
                 out
             });
@@ -829,7 +886,14 @@ where
         // With a second scratch set they can run on two ambient workers;
         // without one they fold serially, bitwise identical either way.
         if sdpx_arithmetic::inner_parallel::paired() {
-            let (n, f) = (self.n, &*self.data);
+            let (n, f) = (self.n, &mut *self.data);
+            let (r, rinv, r_cache, rinv_cache, lisqrt) = (
+                &f.R,
+                &f.Rinv,
+                &mut f.r_cache,
+                &mut f.rinv_cache,
+                &f.Λisqrt,
+            );
             with_work(n, |w: &mut PsdWork<T>| {
                 let PsdWork {
                     vector,
@@ -853,8 +917,9 @@ where
                     || {
                         let α = step_component_inner(
                             dz,
-                            &f.R,
-                            &f.Λisqrt,
+                            r,
+                            Some(r_cache),
+                            lisqrt,
                             false,
                             αmax,
                             Some(vector),
@@ -869,8 +934,9 @@ where
                     || {
                         let α = step_component_inner(
                             ds,
-                            &f.Rinv,
-                            &f.Λisqrt,
+                            rinv,
+                            Some(rinv_cache),
+                            lisqrt,
                             true,
                             αmax,
                             Some(vector2),
@@ -885,11 +951,12 @@ where
                 )
             })
         } else {
-            let f = &*self.data;
+            let f = &mut *self.data;
             with_work(self.n, |w: &mut PsdWork<T>| {
                 let αz = step_component_inner(
                     dz,
                     &f.R,
+                    Some(&mut f.r_cache),
                     &f.Λisqrt,
                     false,
                     αmax,
@@ -903,6 +970,7 @@ where
                 let αs = step_component_inner(
                     ds,
                     &f.Rinv,
+                    Some(&mut f.rinv_cache),
                     &f.Λisqrt,
                     true,
                     αz,
@@ -971,11 +1039,27 @@ where
     }
 
     fn mul_W(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
-        mul_Wx_inner(is_transpose, y, x, α, β, &self.data.R, None)
+        mul_Wx_inner(
+            is_transpose,
+            y,
+            x,
+            α,
+            β,
+            &self.data.R,
+            Some(&mut self.data.r_cache),
+        )
     }
 
     fn mul_Winv(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
-        mul_Wx_inner(is_transpose, y, x, α, β, &self.data.Rinv, None)
+        mul_Wx_inner(
+            is_transpose,
+            y,
+            x,
+            α,
+            β,
+            &self.data.Rinv,
+            Some(&mut self.data.rinv_cache),
+        )
     }
 }
 
@@ -1283,7 +1367,7 @@ where
 /// the matrix the recovery Δz = R⁻ᵀ·M·R⁻¹ started from, so it differs from
 /// a recomputed RᵀΔzR only by the rounding of Δz.
 fn kkt_bounds<T: FloatT>(
-    f: &PSDConeData<T>,
+    f: &mut PSDConeData<T>,
     dz: &[T],
     ds: &mut [T],
     offset: Option<&[T]>,
@@ -1313,7 +1397,7 @@ fn kkt_bounds<T: FloatT>(
             T::one(),
             T::zero(),
             &f.R,
-            None,
+            Some(&mut f.r_cache),
             mat1,
             mat2,
             &mut svd.Vt,
@@ -1374,6 +1458,7 @@ fn kkt_bounds<T: FloatT>(
 fn step_component_inner<T>(
     direction: &[T],
     rx: &Matrix<T>,
+    cache_a: Option<&mut ResidueCache>,
     Λisqrt: &[T],
     primal: bool,
     αmax: T,
@@ -1397,7 +1482,7 @@ where
         },
         direction,
         rx,
-        None,
+        cache_a,
         wm1,
         wm2,
         wm3,
@@ -1582,6 +1667,7 @@ pub(crate) fn svec_spectral_f64(a: &[f64], n: usize, t: &[f64]) -> Vec<f64> {
 fn admits_component<T: FloatT>(
     direction: &[T],
     rx: &Matrix<T>,
+    cache_a: Option<&mut ResidueCache>,
     Λisqrt: &[T],
     primal: bool,
     α: T,
@@ -1597,7 +1683,7 @@ fn admits_component<T: FloatT>(
     } else {
         MatrixShape::N
     };
-    mul_Wx_mat(shape, direction, rx, None, wm1, wm2, wm3);
+    mul_Wx_mat(shape, direction, rx, cache_a, wm1, wm2, wm3);
     lrscale_symmetric(wm2, Λisqrt);
     admits(wm2, α, &mut wm1.data)
 }

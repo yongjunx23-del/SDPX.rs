@@ -238,7 +238,7 @@ where
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1)?;
         let count = self.cones.iter().filter(|c| !c.is_symmetric()).count();
         let few = count < MIN_CONES;
-        if few && (!T::IS_MPFR || count < 2 || self.has_free_ore()) {
+        if few && (!T::IS_MPFR || count < 2) {
             return None;
         }
         let (dz, ds, z, s, settings) = args;
@@ -257,10 +257,10 @@ where
             T::min(cap, T::min(a, b))
         };
         if few {
-            // A factored ORE trial may run a dense solve. Try the common
-            // cap concurrently, then apply results in cone order. Once the
-            // cap changes, undo the speculative CG hint and retry at the
-            // actual cap, exactly as in fold_pass.
+            // Factored and matrix-free ORE trials evaluate the common cap α0
+            // concurrently, sharing the pool via per-cone split hints, then
+            // reconcile in cone order if any cone shrinks the cap.
+            let per_cone_ways = threading.cone_workers.div_ceil(count).max(1);
             return Some(threading.pool.install(|| {
                 let trials: Vec<_> = cones
                     .par_iter_mut()
@@ -272,7 +272,9 @@ where
                             SupportedCone::OpRelEntropyCone(o) => *o.trial_hint(),
                             _ => 0,
                         };
-                        (i, hint, step_at(i, c, α0))
+                        let trial =
+                            crate::algebra::with_split_hint(per_cone_ways, || step_at(i, c, α0));
+                        (i, hint, trial)
                     })
                     .collect();
                 let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();

@@ -1661,11 +1661,74 @@ impl CachedResidues {
         #[cfg(target_arch = "x86_64")]
         if avx2() {
             #[target_feature(enable = "avx2")]
-            unsafe fn wide(res: &CachedResidues, start: usize, out: &mut [MaybeUninit<f64>]) {
-                body(res, start, out)
+            unsafe fn wide_avx2(res: &CachedResidues, start: usize, out: &mut [MaybeUninit<f64>]) {
+                use std::arch::x86_64::{
+                    __m128i, _mm_cvtepi8_epi32, _mm_cvtepu16_epi32, _mm_loadl_epi64,
+                    _mm_loadu_ps, _mm_or_si128, _mm_slli_epi32, _mm256_cvtepi32_pd,
+                    _mm256_cvtps_pd, _mm256_storeu_pd,
+                };
+                let len = out.len();
+                let mut op = out.as_mut_ptr().cast::<f64>();
+                let mut rem = len;
+                match res {
+                    CachedResidues::Narrow(lo, hi) => {
+                        let lo_s = &lo[start..start + len];
+                        let hi_s = &hi[start..start + len];
+                        let mut lp = lo_s.as_ptr();
+                        let mut hp = hi_s.as_ptr();
+                        while rem >= 8 {
+                            let vlo0 = _mm_cvtepu16_epi32(unsafe {
+                                _mm_loadl_epi64(lp as *const __m128i)
+                            });
+                            let vlo1 = _mm_cvtepu16_epi32(unsafe {
+                                _mm_loadl_epi64(lp.add(4) as *const __m128i)
+                            });
+                            let h8 = unsafe { _mm_loadl_epi64(hp as *const __m128i) };
+                            let vhi0 = _mm_slli_epi32::<16>(_mm_cvtepi8_epi32(h8));
+                            let h_hi = std::arch::x86_64::_mm_srli_si128::<4>(h8);
+                            let vhi1 = _mm_slli_epi32::<16>(_mm_cvtepi8_epi32(h_hi));
+                            let iv0 = _mm_or_si128(vlo0, vhi0);
+                            let iv1 = _mm_or_si128(vlo1, vhi1);
+                            unsafe {
+                                _mm256_storeu_pd(op, _mm256_cvtepi32_pd(iv0));
+                                _mm256_storeu_pd(op.add(4), _mm256_cvtepi32_pd(iv1));
+                            }
+                            lp = unsafe { lp.add(8) };
+                            hp = unsafe { hp.add(8) };
+                            op = unsafe { op.add(8) };
+                            rem -= 8;
+                        }
+                        for i in 0..rem {
+                            unsafe {
+                                op.add(i)
+                                    .write((((*hp.add(i) as i32) << 16) | *lp.add(i) as i32) as f64);
+                            }
+                        }
+                    }
+                    CachedResidues::Wide(w) => {
+                        let ws = &w[start..start + len];
+                        let mut wp = ws.as_ptr();
+                        while rem >= 8 {
+                            let fv0 = _mm256_cvtps_pd(unsafe { _mm_loadu_ps(wp) });
+                            let fv1 = _mm256_cvtps_pd(unsafe { _mm_loadu_ps(wp.add(4)) });
+                            unsafe {
+                                _mm256_storeu_pd(op, fv0);
+                                _mm256_storeu_pd(op.add(4), fv1);
+                            }
+                            wp = unsafe { wp.add(8) };
+                            op = unsafe { op.add(8) };
+                            rem -= 8;
+                        }
+                        for i in 0..rem {
+                            unsafe {
+                                op.add(i).write(*wp.add(i) as f64);
+                            }
+                        }
+                    }
+                }
             }
             // SAFETY: the CPU supports AVX2.
-            return unsafe { wide(self, start, out) };
+            return unsafe { wide_avx2(self, start, out) };
         }
         body(self, start, out)
     }

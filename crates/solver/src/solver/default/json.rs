@@ -2,7 +2,7 @@ use crate::{algebra::*, solver::*};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::Write;
-use std::{fs::File, io, io::Read};
+use std::io::Read;
 
 /// Portable conic input using Clarabel's CSC JSON layout.
 ///
@@ -153,32 +153,11 @@ fn feed_scalars<T: FloatT>(hash: &mut sha2::Sha256, values: &[T]) {
 fn feed_cones(hash: &mut sha2::Sha256, cones: &[SupportedConeT]) {
     feed_u64(hash, cones.len() as u64);
     for cone in cones {
-        match cone {
-            SupportedConeT::ZeroConeT(n) => {
-                feed_u64(hash, 0);
-                feed_u64(hash, *n as u64);
-            }
-            SupportedConeT::NonnegativeConeT(n) => {
-                feed_u64(hash, 1);
-                feed_u64(hash, *n as u64);
-            }
-            SupportedConeT::SecondOrderConeT(n) => {
-                feed_u64(hash, 2);
-                feed_u64(hash, *n as u64);
-            }
-            SupportedConeT::PSDTriangleConeT(n) => {
-                feed_u64(hash, 6);
-                feed_u64(hash, *n as u64);
-            }
-            SupportedConeT::OpRelEntropyConeT(n) => {
-                feed_u64(hash, 7);
-                feed_u64(hash, *n as u64);
-            }
-            SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
-                feed_u64(hash, 8);
-                feed_u64(hash, *n as u64);
-                feed_u64(hash, *m as u64);
-            }
+        let (kind, aux, dim) = cone.to_wire_record().expect("valid cone record");
+        feed_u64(hash, kind as u64);
+        feed_u64(hash, dim);
+        if aux != 0 {
+            feed_u64(hash, aux as u64);
         }
     }
 }
@@ -359,58 +338,6 @@ mod deferred {
         fn visit_f64<E: de::Error>(self, value: f64) -> Result<Token, E> {
             Ok(Token::F64(value))
         }
-    }
-}
-
-impl<T> SolverJSONReadWrite<T> for DefaultSolver<T>
-where
-    T: FloatT + DeserializeOwned + Serialize,
-{
-    fn save_to_file(&self, file: &mut File) -> Result<(), io::Error> {
-        if self.data.sampled_input {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "sampled solver export cannot preserve original factors; use JsonProblem::write before constructing the solver",
-            ));
-        }
-        // The inverse of an extreme row boost need not be representable.
-        // Reuse the same original data that certifies the returned point.
-        let raw = self.data.boost_input.as_ref();
-        let mut json_data = JsonProblem {
-            P: raw.map_or(&self.data.P, |d| &d.P).clone(),
-            q: raw.map_or(&self.data.q, |d| &d.q).clone(),
-            A: raw.map_or(&self.data.A, |d| &d.A).clone(),
-            b: raw.map_or(&self.data.b, |d| &d.b).clone(),
-            cones: self.data.cones.clone(),
-            settings: self.settings.clone(),
-            sampled: Vec::new(),
-        };
-
-        if raw.is_none() {
-            let eq = &self.data.equilibration;
-            json_data.P.lrscale(&eq.dinv, &eq.dinv);
-            json_data.q.hadamard(&eq.dinv);
-            json_data.P.scale(eq.c.recip());
-            json_data.q.scale(eq.c.recip());
-            json_data.A.lrscale(&eq.einv, &eq.dinv);
-            json_data.b.hadamard(&eq.einv);
-        }
-
-        // write to file
-        let mut writer = io::BufWriter::with_capacity(1 << 20, file);
-        serde_json::to_writer(&mut writer, &json_data)?;
-        writer.flush()
-    }
-
-    fn load_from_file(
-        file: &mut File,
-        settings: Option<DefaultSettings<T>>,
-    ) -> Result<Self, SolverError> {
-        let mut data = JsonProblem::read(io::BufReader::with_capacity(4 << 20, file))?;
-        if let Some(settings) = settings {
-            data.settings = settings;
-        }
-        data.into_solver()
     }
 }
 

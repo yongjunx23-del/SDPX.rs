@@ -15,7 +15,7 @@ Quick start (zero-disk FFI + warm-start):
     b = np.array([1.0, 1.0, -1.0])
     cones = [sdpx.NonnegativeCone(3)]
 
-    with sdpx.Solver(P, q, A, b, cones, precision_bits=53) as s:
+    with sdpx.Solver(P, q, A, b, cones, precision_bits=53, presolve=False) as s:
         s.solve()
         res = s.result_f64()
         # 2D angle scan: update q in place + zero-disk warm start
@@ -23,13 +23,13 @@ Quick start (zero-disk FFI + warm-start):
         s.warm_start_from(s)
         s.solve()
 
-    # Cutting-plane / active-set: append new cones and warm-start in memory
-    A2 = sp.vstack([A, sp.csc_matrix([[1.0, 1.0]])], format="csc")
-    b2 = np.append(b, 1.5)
-    cones2 = [sdpx.NonnegativeCone(3), sdpx.NonnegativeCone(1)]
-    with sdpx.Solver(P, q, A2, b2, cones2, presolve=False) as s2:
-        s2.warm_start_from(s)
-        s2.solve()
+        # Cutting-plane / active-set: append new cones and warm-start in memory
+        A2 = sp.vstack([A, sp.csc_matrix([[1.0, 1.0]])], format="csc")
+        b2 = np.append(b, 1.5)
+        cones2 = [sdpx.NonnegativeCone(3), sdpx.NonnegativeCone(1)]
+        with sdpx.Solver(P, q, A2, b2, cones2, presolve=False) as s2:
+            s2.warm_start_from(s)
+            s2.solve()
 """
 
 import ctypes
@@ -848,9 +848,6 @@ def load_library(lib_path=None):
 
     lib.sdpx_get_info.argtypes = [c_void_p, ctypes.POINTER(_SdpxInfo)]
     lib.sdpx_get_info.restype = c_i32
-
-    lib.sdpx_get_solver_name.argtypes = [c_void_p, ctypes.c_char_p, c_u64, ctypes.POINTER(c_u64)]
-    lib.sdpx_get_solver_name.restype = c_i32
 
     lib.sdpx_result_f64.argtypes = [
         c_void_p,

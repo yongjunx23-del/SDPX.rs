@@ -6,7 +6,6 @@ use sdpx_arithmetic::Scalar;
 use crate::algebra::dense::BlasFloatT;
 
 /// Arithmetic, dense operations and sparse factorization supported by SDPX.
-/// Faer's RealField requirement is local to its provider, not the solver engine.
 pub trait FloatT: Scalar + BlasFloatT + LDLConfiguration {}
 impl<T: Scalar + BlasFloatT + LDLConfiguration> FloatT for T {}
 

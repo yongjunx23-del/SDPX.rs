@@ -1244,7 +1244,6 @@ impl HasLinearSolverInfo for DenseBlockSolver {
                     1
                 }
             }),
-            direct: true,
             nnzA: self.nnz,
             nnzL: self.n * (self.n + 1) / 2 + self.n * self.m + self.m * (self.m + 1) / 2,
         }

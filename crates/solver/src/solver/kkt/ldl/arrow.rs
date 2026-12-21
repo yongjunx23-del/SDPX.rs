@@ -210,7 +210,7 @@ pub struct ArrowLDLSolver<T: FloatT> {
     fallback: Option<Box<super::qdldl::QDLDLDirectLDLSolver<T>>>,
     // the caller's ordering for the fallback (None: QDLDL's own AMD)
     fallback_perm: Option<Vec<usize>>,
-    // Factors −K ([`Negated`]).
+    // When true, factors -K instead of K.
     negated: bool,
     use_arrow: bool,
     local_cones: bool,
@@ -564,7 +564,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             Vec::new()
         };
         // Generic leaves keep B and Y over their coupled border columns only.
-        let mut couples = if !local_cones {
+        let couples = if !local_cones {
             group_couples(k, &owner, &local, groups.len(), t)
         } else {
             Vec::new()
@@ -586,16 +586,19 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     leaf.y.resize(width * q, T::zero());
                     // MPFR forms Z = D⁻¹Y inside the exact Schur
                     // product, binary64 in its class panels.
-                    leaf.couples = vec![false; t];
-                    for &c in &columns[..q] {
-                        leaf.couples[c] = true;
-                    }
                     leaf.coupled = columns;
                     leaf.coupled.truncate(q);
+                    leaf.col_pos = vec![u32::MAX; t];
+                    for (p, &c) in leaf.coupled.iter().enumerate() {
+                        leaf.col_pos[c] = p as u32;
+                    }
                 } else {
                     leaf.signs = vec![1];
-                    leaf.couples = std::mem::take(&mut couples[gi]);
-                    leaf.coupled = (0..t).filter(|&j| leaf.couples[j]).collect();
+                    leaf.coupled = (0..t).filter(|&j| couples[gi][j]).collect();
+                    leaf.col_pos = vec![u32::MAX; t];
+                    for (p, &c) in leaf.coupled.iter().enumerate() {
+                        leaf.col_pos[c] = p as u32;
+                    }
                     leaf.y = vec![T::zero(); leaf.ids.len() * leaf.coupled.len()];
                 }
                 leaf
@@ -1201,13 +1204,14 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 *v -= T::dot_fma(
                     leaves[owned.clone()]
                         .iter()
-                        .filter(|l| l.couples[j])
-                        .map(|l| (&l.y[l.column(j)], &l.v[0])),
+                        .filter_map(|l| l.column_opt(j).map(|p| (&l.y[p], &l.v[0]))),
                 );
             } else {
-                for leaf in leaves[owned.clone()].iter().filter(|l| l.couples[j]) {
-                    let (g, p) = (leaf.ids.len(), leaf.column(j));
-                    *v -= T::dot_slices(&leaf.y[p * g..(p + 1) * g], &leaf.v[..g]);
+                for leaf in &leaves[owned.clone()] {
+                    if let Some(p) = leaf.column_opt(j) {
+                        let g = leaf.ids.len();
+                        *v -= T::dot_slices(&leaf.y[p * g..(p + 1) * g], &leaf.v[..g]);
+                    }
                 }
             }
         };
@@ -1287,7 +1291,6 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
             .to_string(),
             threads: self.pool.as_ref().map_or(1, |p| p.current_num_threads()),
-            direct: true,
             nnzA: self.rowval.len(),
             nnzL: self
                 .leaves
@@ -1381,17 +1384,18 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     *v -= T::dot_fma(
                         leaves[owned.clone()]
                             .iter()
-                            .filter(|l| l.couples[j])
-                            .map(|l| (&l.y[l.column(j)], &l.batch_v[c])),
+                            .filter_map(|l| l.column_opt(j).map(|p| (&l.y[p], &l.batch_v[c]))),
                     );
                 }
             } else {
-                for leaf in leaves[owned.clone()].iter().filter(|l| l.couples[j]) {
-                    let (g, p) = (leaf.ids.len(), leaf.column(j));
-                    for (c, v) in row.iter_mut().enumerate() {
-                        *v -= T::dot_fma(
-                            (0..g).map(|i| (&leaf.y[i + p * g], &leaf.batch_v[i * cols + c])),
-                        );
+                for leaf in &leaves[owned.clone()] {
+                    if let Some(p) = leaf.column_opt(j) {
+                        let g = leaf.ids.len();
+                        for (c, v) in row.iter_mut().enumerate() {
+                            *v -= T::dot_fma(
+                                (0..g).map(|i| (&leaf.y[i + p * g], &leaf.batch_v[i * cols + c])),
+                            );
+                        }
                     }
                 }
             }
@@ -1414,6 +1418,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             .as_ref()
             .filter(|p| p.current_num_threads() > 1 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16))
         {
+            Some(pool) if cols <= 8 => tf.solve_many_pooled(tx, cols, Some(pool)),
             Some(pool) if cols < pool.current_num_threads() => {
                 pool.install(|| tf.chunked(tx, cols, cols, |tf, x, _| tf.solve_blocked(x)))
             }

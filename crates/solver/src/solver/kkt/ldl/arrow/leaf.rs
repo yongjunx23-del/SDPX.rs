@@ -3,7 +3,7 @@
 use super::*;
 
 /// The values an arrow factors, read from the KKT at each refactor (negated
-/// for [`Negated`]): generic leaves and their border keep no copy.
+/// when `negate` is set): generic leaves and their border keep no copy.
 pub(super) struct Source<'a, T> {
     pub(super) kkt: &'a CscMatrix<T>,
     pub(super) owner: &'a [usize],
@@ -29,9 +29,10 @@ pub(super) struct Leaf<T> {
     // Structurally zero prefix of the border coupling.
     pub(super) coupling_start: usize,
     // Border columns with a structural B entry; B and Y hold `coupled` columns
-    // packed (column c of the suffix at `c * width`).
+    // packed (column c of the suffix at `c * width`). `col_pos[j]` maps global
+    // border column `j` to its packed index (`u32::MAX` when uncoupled).
     pub(super) coupled: Vec<usize>,
-    pub(super) couples: Vec<bool>,
+    pub(super) col_pos: Vec<u32>,
     // Local cone leaves only: generic leaves load H into the factor and B
     // into Y from the KKT at each refactor ([`Self::load`]).
     pub(super) h: Vec<T>,
@@ -73,7 +74,7 @@ impl<T: FloatT> Leaf<T> {
             signs: Vec::new(),
             coupling_start: 0,
             coupled: Vec::new(),
-            couples: Vec::new(),
+            col_pos: Vec::new(),
             h: Vec::new(),
             b: Vec::new(),
             factor: DenseLeaf::new(g, LEAF_BLOCK),
@@ -86,9 +87,19 @@ impl<T: FloatT> Leaf<T> {
         }
     }
 
+    /// Storage column of border column `col` (`None` if uncoupled), in O(1).
+    #[inline(always)]
+    pub(super) fn column_opt(&self, col: usize) -> Option<usize> {
+        let p = self.col_pos[col];
+        (p != u32::MAX).then_some(p as usize)
+    }
+
     /// Storage column of border column `col`.
+    #[inline(always)]
     pub(super) fn column(&self, col: usize) -> usize {
-        self.coupled.binary_search(&col).unwrap()
+        let p = self.col_pos[col];
+        debug_assert_ne!(p, u32::MAX);
+        p as usize
     }
 
     /// Raw coupling entry of a local-cone leaf: the suffix's first row
@@ -583,30 +594,44 @@ pub(super) fn contribution_product<T: FloatT>(
     match pool {
         // Z and the cleared product of a wide product also take the pool.
         Some(pool) => {
-            let mut z = Vec::new();
-            pool.install(|| {
-                (0..g * q)
-                    .into_par_iter()
-                    .with_min_len(g)
-                    .map(|e| y[e] * dinv[e % g])
-                    .collect_into_vec(&mut z);
-                (0..triangular_number(q))
-                    .into_par_iter()
-                    .map(|_| T::zero())
-                    .collect_into_vec(&mut product);
-            });
-            let timer = crate::receipt::start();
-            let exact =
-                T::xgemm_upper_exact(b'T', b'N', q, q, g, y, g, &z, g, &mut product, Some(pool), None);
-            crate::receipt::finish("arrow.residue_contribution", timer);
-            if !exact {
-                for c in 0..q {
-                    for r in 0..=c {
-                        product[r + triangular_number(c)] =
-                            T::dot_slices(&y[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+            crate::algebra::scratch::with_scratch(|z: &mut Vec<T>| {
+                z.resize(g * q, T::zero());
+                product.resize(triangular_number(q), T::zero());
+                pool.install(|| {
+                    z[..g * q]
+                        .par_chunks_exact_mut(g)
+                        .zip(y.par_chunks_exact(g))
+                        .for_each(|(dst, src)| {
+                            for ((o, &a), &d) in dst.iter_mut().zip(src).zip(dinv) {
+                                *o = a * d;
+                            }
+                        });
+                });
+                let timer = crate::receipt::start();
+                let exact = T::xgemm_upper_exact(
+                    b'T',
+                    b'N',
+                    q,
+                    q,
+                    g,
+                    y,
+                    g,
+                    &z[..g * q],
+                    g,
+                    &mut product,
+                    Some(pool),
+                    None,
+                );
+                crate::receipt::finish("arrow.residue_contribution", timer);
+                if !exact {
+                    for c in 0..q {
+                        for r in 0..=c {
+                            product[r + triangular_number(c)] =
+                                T::dot_slices(&y[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                        }
                     }
                 }
-            }
+            });
         }
         None => {
             product = vec![T::zero(); triangular_number(q)];
@@ -678,10 +703,9 @@ fn subtract_batched<T: FloatT, P: Sync>(
             let batch = &*batch;
             let scatter = |(j, col): (usize, &mut [T])| {
                 for (leaf, product) in batch.iter().zip(&products) {
-                    if !leaf.couples[j] {
+                    let Some(c) = leaf.column_opt(j) else {
                         continue;
-                    }
-                    let c = leaf.coupled.binary_search(&j).unwrap();
+                    };
                     for (r, &i) in leaf.coupled[..=c].iter().enumerate() {
                         col[i] -= entry(leaf, product, c, r);
                     }
@@ -902,12 +926,11 @@ pub(super) fn subtract_contributions_columns<T: FloatT>(
 ) {
     let column = |j: usize, col: &mut [T]| {
         for leaf in leaves {
-            if !leaf.couples[j] {
+            let Some(c) = leaf.column_opt(j) else {
                 continue;
-            }
+            };
             let g = leaf.ids.len();
             let (y, dinv) = (&leaf.y, &leaf.factor.dinv);
-            let c = leaf.coupled.binary_search(&j).unwrap();
             crate::algebra::scratch::with_scratch(|z: &mut Vec<T>| {
                 z.clear();
                 z.extend(
@@ -956,8 +979,7 @@ pub(super) fn queued_contribution_columns<T: FloatT>(
         .map(|j| {
             leaves
                 .iter()
-                .filter(|l| l.couples[j])
-                .map(|l| (l.coupled.partition_point(|&i| i <= j) + 1) * l.ids.len())
+                .filter_map(|l| l.column_opt(j).map(|c| (c + 2) * l.ids.len()))
                 .sum()
         })
         .collect();
@@ -974,9 +996,11 @@ pub(super) fn queued_contribution_columns<T: FloatT>(
             let r1 = r0 + len;
             let est = (work[j] * len) as f64 / (j + 1) as f64;
             let job = move || {
-                for leaf in leaves.iter().filter(|l| l.couples[j]) {
+                for leaf in leaves {
+                    let Some(c) = leaf.column_opt(j) else {
+                        continue;
+                    };
                     let coupled = &leaf.coupled;
-                    let c = coupled.binary_search(&j).unwrap();
                     let lo = coupled.partition_point(|&i| i < r0);
                     let hi = coupled[..=c].partition_point(|&i| i < r1);
                     if lo >= hi {

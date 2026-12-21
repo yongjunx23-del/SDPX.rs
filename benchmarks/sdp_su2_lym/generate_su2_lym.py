@@ -745,21 +745,6 @@ def build(args):
     return Model(p, meta, inspect, sign, offset)
 
 
-def build_su2_lym_sdp(D, L, beta, objective_sign=1.0, endpoints_mode="primary", facial_check=True):
-    """Keep the generator API for external SU(2) benchmark drivers."""
-    args = SimpleNamespace(
-        dim=D,
-        L=L,
-        level=None,
-        beta=str(beta),
-        precision=53,
-        bound="lower" if objective_sign > 0 else "upper",
-        mode=endpoints_mode,
-    )
-    model = build(args)
-    return model.data, model.meta
-
-
 def main():
     """The old --out/--sign spelling uses the same exporter and audit."""
     import bench

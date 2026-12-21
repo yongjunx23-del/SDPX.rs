@@ -38,7 +38,7 @@ pub(crate) fn assemble_kkt_matrix<T: FloatT>(
     let (plen, diag, indices) = match &primal {
         KktPrimal::Matrix(p) => (
             p.nnz(),
-            p.count_diagonal_entries(MatrixTriangle::Triu),
+            p.count_diagonal_entries(),
             PrimalMap::Indexed(vec![0; p.nnz()]),
         ),
         KktPrimal::DenseSchur => {
@@ -124,10 +124,10 @@ fn _kkt_assemble_colcounts<T: FloatT>(
         if cone.Hs_is_diagonal() {
             K.colcount_diag(row, blockdim);
         } else if let Some([b0, b1]) = cone.hs_subblocks() {
-            K.colcount_dense_triangle(row, b0, MatrixTriangle::Triu);
-            K.colcount_dense_triangle(row + b0, b1, MatrixTriangle::Triu);
+            K.colcount_dense_triangle(row, b0);
+            K.colcount_dense_triangle(row + b0, b1);
         } else {
-            K.colcount_dense_triangle(row, blockdim, MatrixTriangle::Triu);
+            K.colcount_dense_triangle(row, blockdim);
         }
 
         //add sparse expansions columns for sparse cones
@@ -186,10 +186,10 @@ fn _kkt_assemble_fill<T: FloatT>(
             K.fill_diag(block, row, blockdim);
         } else if let Some([b0, b1]) = cone.hs_subblocks() {
             let t0 = triangular_number(b0);
-            K.fill_dense_triangle(&mut block[..t0], row, b0, MatrixTriangle::Triu);
-            K.fill_dense_triangle(&mut block[t0..], row + b0, b1, MatrixTriangle::Triu);
+            K.fill_dense_triangle(&mut block[..t0], row, b0);
+            K.fill_dense_triangle(&mut block[t0..], row + b0, b1);
         } else {
-            K.fill_dense_triangle(block, row, blockdim, MatrixTriangle::Triu);
+            K.fill_dense_triangle(block, row, blockdim);
         }
 
         //add sparse expansions columns for sparse cones

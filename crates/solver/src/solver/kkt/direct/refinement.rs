@@ -181,11 +181,8 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             }
         }
         (self.work1, self.work2) = (e, dx);
-        // Binary64 retains the opt-in, separate rescue pass. A mixed solve
-        // may switch only on slow monotone progress with budget remaining.
-        if !T::IS_MPFR && settings.iterative_refinement_gmres_fallback {
-            remaining = maxiter;
-        }
+        // A mixed solve may switch to GMRES-IR on slow monotone progress with
+        // budget remaining.
         if remaining > 0 {
             let stalled: Vec<bool> = (0..cols).map(|c| ok[c] && norme[c] > tol[c]).collect();
             if stalled.contains(&true) {

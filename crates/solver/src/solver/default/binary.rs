@@ -164,7 +164,9 @@ fn read_scalars<T: FloatT>(
         ScalarFormat::Wire { size } => size,
     };
     let in_pool = rayon::current_thread_index().is_some();
-    let mut out = Vec::with_capacity(count.min(CHUNK_ELEMS));
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| bad("out of memory allocating .sdpxb scalar vector"))?;
     let mut scratch = vec![0u8; count.min(CHUNK_ELEMS) * elem_bytes];
     let mut remaining = count;
 

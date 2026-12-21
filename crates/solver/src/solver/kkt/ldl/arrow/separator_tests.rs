@@ -195,15 +195,15 @@ fn mpfr_separator_counts_dense_scalar_coupling() {
     for _ in 0..leaves {
         cost.add(1, width / 2 - 1);
     }
-    assert!(!cost.scalar_gram::<Bits512>(width));
-    assert!(!cost.scalar_gram::<f64>(width / 2));
+    assert!(!cost.scalar_gram(true, width));
+    assert!(!cost.scalar_gram(false, width / 2));
     let half = width - 2;
-    let panel = cost.with_panel::<Bits512>(half);
+    let panel = cost.with_panel(true, half);
     assert_eq!(panel.coupling, (leaves * half * (half + 1)) as u128);
     assert_eq!(panel.cells - cost.cells, cost.links);
-    assert_eq!(cost.with_panel::<Bits512>(width).cells, cost.cells);
+    assert_eq!(cost.with_panel(true, width).cells, cost.cells);
     cost.add(2, width);
-    assert!(!cost.scalar_gram::<Bits512>(width / 2));
+    assert!(!cost.scalar_gram(true, width / 2));
 }
 
 #[test]

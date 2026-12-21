@@ -10,9 +10,6 @@ use std::iter::zip;
 // KKTSolver using direct LDL factorisation
 // -------------------------------------
 
-// We require Send/Sync here to allow pyo3 builds to share
-// solver objects between threads.
-
 pub(crate) type BoxedDirectLDLSolver<T> = Box<dyn DirectLDLSolver<T> + Send + Sync>;
 
 /// Identity backend for an empty local KKT system.
@@ -28,7 +25,6 @@ impl HasLinearSolverInfo for EmptyDirectLDLSolver {
         LinearSolverInfo {
             name: "empty".to_string(),
             threads: 1,
-            direct: true,
             nnzA: 0,
             nnzL: 0,
         }

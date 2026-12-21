@@ -3,7 +3,7 @@
 // in block partitioned sparse matrices.
 //---------------------------------------------------------
 
-use crate::algebra::{CscMatrix, MatrixShape, MatrixTriangle};
+use crate::algebra::{CscMatrix, MatrixShape};
 use num_traits::Num;
 use std::iter::zip;
 
@@ -12,24 +12,10 @@ where
     T: Num + Copy,
 {
     // increment self.colptr by the number of nonzeros
-    // in a dense upper/lower triangle on the diagonal.
-    pub(crate) fn colcount_dense_triangle(
-        &mut self,
-        initcol: usize,
-        blockcols: usize,
-        shape: MatrixTriangle,
-    ) {
-        let cols = self.colptr[(initcol)..(initcol + blockcols)].iter_mut();
-        let counts = 1..(blockcols + 1);
-        match shape {
-            MatrixTriangle::Triu => {
-                zip(cols, counts).for_each(|(x, c)| *x += c);
-            }
-
-            MatrixTriangle::Tril => {
-                zip(cols, counts.rev()).for_each(|(x, c)| *x += c);
-            }
-        }
+    // in a dense upper triangle on the diagonal.
+    pub(crate) fn colcount_dense_triangle(&mut self, initcol: usize, blockcols: usize) {
+        let cols = self.colptr[initcol..(initcol + blockcols)].iter_mut();
+        zip(cols, 1..=blockcols).for_each(|(x, c)| *x += c);
     }
 
     // increment the self.colptr by the number of nonzeros
@@ -132,31 +118,9 @@ where
         }
     }
 
-    // Populate the upper or lower triangle with 0s using the self.colptr
-    // as indicator of next fill location in each row
+    // Populate the upper triangle with 0s using self.colptr
+    // as indicator of next fill location in each row.
     pub(crate) fn fill_dense_triangle(
-        &mut self,
-        blocktoKKT: &mut [usize],
-        offset: usize,
-        blockdim: usize,
-        shape: MatrixTriangle,
-    ) {
-        // data will always be supplied as triu, so when filling it into
-        // a tril shape we also need to transpose it.   Just write two
-        // separate functions for clarity here
-
-        match shape {
-            MatrixTriangle::Triu => {
-                self._fill_dense_triangle_triu(blocktoKKT, offset, blockdim);
-            }
-
-            MatrixTriangle::Tril => {
-                self._fill_dense_triangle_tril(blocktoKKT, offset, blockdim);
-            }
-        }
-    }
-
-    pub(crate) fn _fill_dense_triangle_triu(
         &mut self,
         blocktoKKT: &mut [usize],
         offset: usize,
@@ -165,25 +129,6 @@ where
         let mut kidx = 0;
         for col in offset..(offset + blockdim) {
             for row in offset..=col {
-                let dest = self.colptr[col];
-                self.rowval[dest] = row;
-                self.nzval[dest] = T::zero(); //structural zero
-                self.colptr[col] += 1;
-                blocktoKKT[kidx] = dest;
-                kidx += 1;
-            }
-        }
-    }
-
-    pub(crate) fn _fill_dense_triangle_tril(
-        &mut self,
-        blocktoKKT: &mut [usize],
-        offset: usize,
-        blockdim: usize,
-    ) {
-        let mut kidx = 0;
-        for row in offset..(offset + blockdim) {
-            for col in offset..=row {
                 let dest = self.colptr[col];
                 self.rowval[dest] = row;
                 self.nzval[dest] = T::zero(); //structural zero
@@ -249,34 +194,12 @@ where
         self.colptr[0] = 0;
     }
 
-    pub(crate) fn count_diagonal_entries(&self, shape: MatrixTriangle) -> usize {
+    pub(crate) fn count_diagonal_entries(&self) -> usize {
         let mut count = 0;
-
-        match shape {
-            MatrixTriangle::Triu => {
-                for i in 0..self.n {
-                    // compare last entry in each column with
-                    // its row number to identify diagonal entries
-                    if self.colptr[i+1] != self.colptr[i] &&    // nonempty column
-                       self.rowval[self.colptr[i+1]-1] == i
-                    {
-                        // last element is on diagonal
-                        count += 1;
-                    }
-                }
-            }
-
-            MatrixTriangle::Tril => {
-                for i in 0..self.n {
-                    // compare first entry in each column with
-                    // its row number to identify diagonal entries
-                    if self.colptr[i+1] != self.colptr[i] &&    // nonempty column
-                       self.rowval[self.colptr[i]] == i
-                    {
-                        // first element is on diagonal
-                        count += 1;
-                    }
-                }
+        for i in 0..self.n {
+            // compare last entry in each column with its row number (Triu)
+            if self.colptr[i + 1] != self.colptr[i] && self.rowval[self.colptr[i + 1] - 1] == i {
+                count += 1;
             }
         }
         count
@@ -285,58 +208,27 @@ where
 
 #[test]
 fn test_count_diagonal_entries_triu() {
-    let shape = MatrixTriangle::Triu;
-
     let A = CscMatrix::from(&[
         [1., 2., 3.], //
         [0., 0., 4.], //
         [0., 0., 1.],
     ]); //
-    assert_eq!(A.count_diagonal_entries(shape), 2);
+    assert_eq!(A.count_diagonal_entries(), 2);
 
     let A = CscMatrix::from(&[
         [1., 0., 3.], //
         [0., 0., 4.], //
         [0., 0., 1.],
     ]); //
-    assert_eq!(A.count_diagonal_entries(shape), 2);
+    assert_eq!(A.count_diagonal_entries(), 2);
 
     let A = CscMatrix::from(&[
         [1., 0., 3.], //
         [0., 4., 4.], //
         [0., 0., 1.],
     ]); //
-    assert_eq!(A.count_diagonal_entries(shape), 3);
+    assert_eq!(A.count_diagonal_entries(), 3);
 
     let A = CscMatrix::<f64>::zeros((5, 5)); //
-    assert_eq!(A.count_diagonal_entries(shape), 0);
-}
-
-#[test]
-fn test_count_diagonal_entries_tril() {
-    let shape = MatrixTriangle::Tril;
-
-    let A = CscMatrix::from(&[
-        [1., 0., 0.], //
-        [2., 0., 0.], //
-        [3., 4., 1.],
-    ]); //
-    assert_eq!(A.count_diagonal_entries(shape), 2);
-
-    let A = CscMatrix::from(&[
-        [1., 0., 0.], //
-        [0., 0., 0.], //
-        [3., 4., 1.],
-    ]); //
-    assert_eq!(A.count_diagonal_entries(shape), 2);
-
-    let A = CscMatrix::from(&[
-        [1., 0., 0.], //
-        [0., 4., 0.], //
-        [3., 4., 1.],
-    ]); //
-    assert_eq!(A.count_diagonal_entries(shape), 3);
-
-    let A = CscMatrix::<f64>::zeros((5, 5)); //
-    assert_eq!(A.count_diagonal_entries(shape), 0);
+    assert_eq!(A.count_diagonal_entries(), 0);
 }

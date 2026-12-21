@@ -474,6 +474,53 @@ pub(super) fn tridiagonal_ql<const N: usize>(
             }
         }
         let w = hi - lo + 1;
+        #[inline(always)]
+        fn next_fast_givens<const N: usize>(
+            p: usize,
+            qi: usize,
+            c: F<N>,
+            s: F<N>,
+            g_scale: &mut [F<N>],
+            g_inv_scale: &mut [F<N>],
+        ) -> (bool, F<N>, F<N>) {
+            let (dp, dq) = (g_scale[p], g_scale[qi]);
+            let (inv_dp, inv_dq) = (g_inv_scale[p], g_inv_scale[qi]);
+            let swap = c.abs() < s.abs();
+            let r_cand = dp * inv_dq;
+            let r = if r_cand.is_finite() && !r_cand.is_zero() {
+                r_cand
+            } else {
+                dp / dq
+            };
+            let inv_r_cand = dq * inv_dp;
+            let inv_r = if inv_r_cand.is_finite() && !inv_r_cand.is_zero() {
+                inv_r_cand
+            } else {
+                dq / dp
+            };
+            let (alpha, beta) = if swap {
+                let inv_s = s.recip();
+                let ratio = c * inv_s;
+                g_scale[p] = -(s * dq);
+                g_scale[qi] = s * dp;
+                let ip = -(inv_s * inv_dq);
+                let iq = inv_s * inv_dp;
+                g_inv_scale[p] = if ip.is_finite() && !ip.is_zero() { ip } else { g_scale[p].recip() };
+                g_inv_scale[qi] = if iq.is_finite() && !iq.is_zero() { iq } else { g_scale[qi].recip() };
+                (-(ratio * r), ratio * inv_r)
+            } else {
+                let inv_c = c.recip();
+                let ratio = s * inv_c;
+                g_scale[p] = c * dp;
+                g_scale[qi] = c * dq;
+                let ip = inv_c * inv_dp;
+                let iq = inv_c * inv_dq;
+                g_inv_scale[p] = if ip.is_finite() && !ip.is_zero() { ip } else { g_scale[p].recip() };
+                g_inv_scale[qi] = if iq.is_finite() && !iq.is_zero() { iq } else { g_scale[qi].recip() };
+                (-(ratio * inv_r), ratio * r)
+            };
+            (swap, alpha, beta)
+        }
         // Use Level-3 RNS-BLAS `xgemm` when the tile's active column window is
         // wide enough and the batch amortizes the `n × w × w` matrix multiply.
         if w >= 16 && rots.len() >= 2 * w && residue_product_profitable::<N>(n, w, w) {
@@ -495,42 +542,8 @@ pub(super) fn tridiagonal_ql<const N: usize>(
             for &(i, c, s) in rots {
                 let p = i - lo;
                 let qi = p + 1;
-                let (dp, dq) = (g_scale[p], g_scale[qi]);
-                let (inv_dp, inv_dq) = (g_inv_scale[p], g_inv_scale[qi]);
-                let swap = c.abs() < s.abs();
-                let r_cand = dp * inv_dq;
-                let r = if r_cand.is_finite() && !r_cand.is_zero() {
-                    r_cand
-                } else {
-                    dp / dq
-                };
-                let inv_r_cand = dq * inv_dp;
-                let inv_r = if inv_r_cand.is_finite() && !inv_r_cand.is_zero() {
-                    inv_r_cand
-                } else {
-                    dq / dp
-                };
-                let (alpha, beta) = if swap {
-                    let inv_s = s.recip();
-                    let ratio = c * inv_s;
-                    g_scale[p] = -(s * dq);
-                    g_scale[qi] = s * dp;
-                    let ip = -(inv_s * inv_dq);
-                    let iq = inv_s * inv_dp;
-                    g_inv_scale[p] = if ip.is_finite() && !ip.is_zero() { ip } else { g_scale[p].recip() };
-                    g_inv_scale[qi] = if iq.is_finite() && !iq.is_zero() { iq } else { g_scale[qi].recip() };
-                    (-(ratio * r), ratio * inv_r)
-                } else {
-                    let inv_c = c.recip();
-                    let ratio = s * inv_c;
-                    g_scale[p] = c * dp;
-                    g_scale[qi] = c * dq;
-                    let ip = inv_c * inv_dp;
-                    let iq = inv_c * inv_dq;
-                    g_inv_scale[p] = if ip.is_finite() && !ip.is_zero() { ip } else { g_scale[p].recip() };
-                    g_inv_scale[qi] = if iq.is_finite() && !iq.is_zero() { iq } else { g_scale[qi].recip() };
-                    (-(ratio * inv_r), ratio * r)
-                };
+                let (swap, alpha, beta) =
+                    next_fast_givens(p, qi, c, s, &mut g_scale, &mut g_inv_scale);
                 let r0 = rlo[p].min(rlo[qi]);
                 let r1 = rhi[p].max(rhi[qi]);
                 let (col_p, col_q) = g_buf[p * w..(qi + 1) * w].split_at_mut(w);
@@ -588,42 +601,8 @@ pub(super) fn tridiagonal_ql<const N: usize>(
         for &(i, c, s) in rots {
             let p = i - lo;
             let qi = p + 1;
-            let (dp, dq) = (g_scale[p], g_scale[qi]);
-            let (inv_dp, inv_dq) = (g_inv_scale[p], g_inv_scale[qi]);
-            let swap = c.abs() < s.abs();
-            let r_cand = dp * inv_dq;
-            let r = if r_cand.is_finite() && !r_cand.is_zero() {
-                r_cand
-            } else {
-                dp / dq
-            };
-            let inv_r_cand = dq * inv_dp;
-            let inv_r = if inv_r_cand.is_finite() && !inv_r_cand.is_zero() {
-                inv_r_cand
-            } else {
-                dq / dp
-            };
-            let (alpha, beta) = if swap {
-                let inv_s = s.recip();
-                let ratio = c * inv_s;
-                g_scale[p] = -(s * dq);
-                g_scale[qi] = s * dp;
-                let ip = -(inv_s * inv_dq);
-                let iq = inv_s * inv_dp;
-                g_inv_scale[p] = if ip.is_finite() && !ip.is_zero() { ip } else { g_scale[p].recip() };
-                g_inv_scale[qi] = if iq.is_finite() && !iq.is_zero() { iq } else { g_scale[qi].recip() };
-                (-(ratio * r), ratio * inv_r)
-            } else {
-                let inv_c = c.recip();
-                let ratio = s * inv_c;
-                g_scale[p] = c * dp;
-                g_scale[qi] = c * dq;
-                let ip = inv_c * inv_dp;
-                let iq = inv_c * inv_dq;
-                g_inv_scale[p] = if ip.is_finite() && !ip.is_zero() { ip } else { g_scale[p].recip() };
-                g_inv_scale[qi] = if iq.is_finite() && !iq.is_zero() { iq } else { g_scale[qi].recip() };
-                (-(ratio * inv_r), ratio * r)
-            };
+            let (swap, alpha, beta) =
+                next_fast_givens(p, qi, c, s, &mut g_scale, &mut g_inv_scale);
             fast_rots.push((p, swap, alpha, beta));
         }
         for &(p, swap, alpha, beta) in &fast_rots {
