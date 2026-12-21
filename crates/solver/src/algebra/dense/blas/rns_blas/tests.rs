@@ -1649,8 +1649,9 @@ fn gemm_cached_avx512f_matches_decoded_int_gemm_bit_for_bit() {
                             .collect();
                         let mut got = init.clone();
                         let mut want = init;
-                        microgemm::gemm_cached_avx512f(
-                            ta, tb, m, n, k, &ra, a_off, lda, &rb, b_off, ldb, &mut got, ldc, acc,
+                        microgemm::gemm_cached(
+                            true, ta, tb, m, n, k, &ra, a_off, lda, &rb, b_off, ldb, &mut got, ldc,
+                            acc,
                         );
                         microgemm::gemm_f64(
                             ta,
