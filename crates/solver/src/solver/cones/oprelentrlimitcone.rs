@@ -348,31 +348,67 @@ struct Nodes<T> {
 }
 
 impl<T: FloatT> Nodes<T> {
-    fn new(lam: &[T]) -> Self {
+    #[inline]
+    fn pair_value(x: T, y: T, gx: T, gy: T, two: T, cutoff: T) -> T {
+        let s = x + y;
+        let r = (x - y) / s;
+        if r.abs() <= cutoff {
+            -two / s * atanh_ratio(r)
+        } else {
+            // g(t) = -ln(t), so -(ln(x/y))/(x - y) = (g(x) - g(y))/(x - y).
+            (gx - gy) / (x - y)
+        }
+    }
+
+    /// Populate only the boundary node `k` (value 1, `g = 0`) and diagonal
+    /// entries needed before the `T' - G ≻ 0` Cholesky check; defer the
+    /// remaining `k(k-1)/2` interior pairs to [`Self::fill_pairs`] after
+    /// primal feasibility passes.
+    fn new_partial(lam: &[T], g: &[T]) -> Self {
         let k = lam.len();
         let kp = k + 1;
-        let ell = |a: usize| if a < k { lam[a] } else { T::one() };
         let mut pair = vec![T::zero(); kp * kp];
         let two = T::one() + T::one();
-        for b in 0..kp {
-            for a in 0..=b {
-                let (x, y) = (ell(a), ell(b));
-                let s = x + y;
-                let r = (x - y) / s;
-                let v = if r.abs() <= (0.125).as_T() {
-                    -two / s * atanh_ratio(r)
-                } else {
-                    -(x / y).ln() / (x - y)
-                };
-                pair[a + b * kp] = v;
-                pair[b + a * kp] = v;
-            }
+        let cutoff: T = (0.125).as_T();
+        let one = T::one();
+        let zero = T::zero();
+        for a in 0..k {
+            pair[a + a * kp] = -lam[a].recip();
+            let v = Self::pair_value(lam[a], one, g[a], zero, two, cutoff);
+            pair[a + k * kp] = v;
+            pair[k + a * kp] = v;
         }
+        pair[k + k * kp] = -one;
         Self {
             lam: lam.to_vec(),
             pair,
             w: Weights::new(),
         }
+    }
+
+    /// Populate the remaining `a < b < k` divided-difference pairs using
+    /// precomputed `g[i] = -ln(lam[i])` (zero extra `.ln()` calls).
+    fn fill_pairs(&mut self, g: &[T]) {
+        let k = self.lam.len();
+        let kp = k + 1;
+        let two = T::one() + T::one();
+        let cutoff: T = (0.125).as_T();
+        for b in 1..k {
+            let (y, gy) = (self.lam[b], g[b]);
+            for a in 0..b {
+                let v = Self::pair_value(self.lam[a], y, g[a], gy, two, cutoff);
+                self.pair[a + b * kp] = v;
+                self.pair[b + a * kp] = v;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn new(lam: &[T]) -> Self {
+        let g: Vec<T> = lam.iter().map(|&l| -l.ln()).collect();
+        let mut nodes = Self::new_partial(lam, &g);
+        nodes.fill_pairs(&g);
+        nodes
     }
 
     fn ell(&self, a: usize) -> T {
@@ -524,7 +560,7 @@ pub(crate) struct OpRelEntropyLimitRows<T> {
     m: usize,
     q: Vec<T>,
     /// B̂ = BQ (m×k)
-    bh: Vec<T>,
+    pub(crate) bh: Vec<T>,
     /// ñ = g[λ, 1, 1] and m̃ = −g[λ, 1] (k)
     nt: Vec<T>,
     mg: Vec<T>,
@@ -578,19 +614,37 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
         (t, h, a, c): (&mut [T], &mut Vec<T>, &mut [T], &mut [T]),
     ) {
         let (n, m, k) = (self.n, self.m, self.k());
-        let mut out = vec![T::zero(); n * n];
-        pi_congruence(n, m, b, t, left_t, &mut out);
-        t.copy_from_slice(&out);
-        if m > 0 {
-            let tb = if left_t { b'N' } else { b'T' };
-            *h = mul((b'N', tb), (m, k, k), (&h[..], m), (b, k));
-        }
-        let mut tmp = vec![T::zero(); k * k];
-        let mut o = vec![T::zero(); k * k];
-        for x in [a, c] {
-            congruence(k, b, x, left_t, &mut tmp, &mut o);
-            x.copy_from_slice(&o);
-        }
+        let (nn, kk) = (n * n, k * k);
+        crate::algebra::scratch::with_scratch(
+            |(out, tmp, o, b_cache): &mut (
+                Vec<T>,
+                Vec<T>,
+                Vec<T>,
+                crate::algebra::ResidueCache,
+            )| {
+                out.resize(nn, T::zero());
+                pi_congruence(n, m, b, t, left_t, &mut out[..nn]);
+                t.copy_from_slice(&out[..nn]);
+                if m > 0 {
+                    let tb = if left_t { b'N' } else { b'T' };
+                    *h = mul((b'N', tb), (m, k, k), (&h[..], m), (b, k));
+                }
+                tmp.resize(kk, T::zero());
+                o.resize(kk, T::zero());
+                for x in [a, c] {
+                    congruence_cached(
+                        k,
+                        b,
+                        x,
+                        left_t,
+                        &mut tmp[..kk],
+                        &mut o[..kk],
+                        Some(b_cache),
+                    );
+                    x.copy_from_slice(&o[..kk]);
+                }
+            },
+        );
     }
 
     /// DĜ[H, A, C] (eigen coordinates, n×n).
@@ -942,7 +996,7 @@ impl<T: FloatT> Oracle<T> {
                 gemm(true, false, k, &sc.li[..kk], &sc.u[..kk], &mut q);
             }
             let g: Vec<T> = lam.iter().map(|&l| -l.ln()).collect();
-            let nodes = Nodes::new(&lam);
+            let mut nodes = Nodes::new_partial(&lam, &g);
             let mut rows = OpRelEntropyLimitRows {
                 n,
                 m,
@@ -982,6 +1036,7 @@ impl<T: FloatT> Oracle<T> {
             if !cholesky(n, &mut ls) {
                 return None;
             }
+            nodes.fill_pairs(&g);
             // Defer P = L_A U past `T' - G ≻ 0` Cholesky check.
             let mut p = vec![T::zero(); kk];
             if is_f64 && k > 0 {
@@ -1413,11 +1468,127 @@ impl<T: FloatT> Oracle<T> {
     }
 
     /// Lower Cholesky factor of S₀.
+    /// When `m > 0`, exploits the exact Kronecker block-diagonal leading block
+    /// `S₁₁ = diag(2ñ) ⊗ W_UU` (factoring `W_UU` once in O(m³)), solving only
+    /// the `≤ 2k` nonzero rows of `S₂₁` per block-column (O(k²m²)), updating
+    /// `S₂₂ -= L₂₁ L₂₁ᵀ` sparsely (O(k³m)), and factoring only the `2t(k)`
+    /// trailing block (4×–11× fewer flops than dense `ny³ / 3`).
     fn schur_factor(&mut self) -> Option<Vec<T>> {
+        let (m, k) = (self.rows.m, self.rows.k());
+        if m == 0 {
+            let mut s0 = self.schur_matrix_lower();
+            let ny = self.ny();
+            let timer = crate::receipt::start();
+            let ok = schur_cholesky(ny, &mut s0);
+            crate::receipt::finish("ore.schur_cholesky", timer);
+            return ok.then_some(s0);
+        }
         let mut s0 = self.schur_matrix_lower();
-        let ny = self.ny();
+        let (mk, tk) = (m * k, triangular_number(k));
+        let (nc, ny) = (2 * tk, mk + 2 * tk);
         let timer = crate::receipt::start();
-        let ok = schur_cholesky(ny, &mut s0);
+        // 1. Factor W_UU (m × m) once.
+        let mut l_uu = self.border.wuu.clone();
+        if !cholesky(m, &mut l_uu) {
+            crate::receipt::finish("ore.schur_cholesky", timer);
+            return None;
+        }
+        let two = T::one() + T::one();
+        let mut s_nt = vec![T::zero(); k];
+        let mut inv_s_nt = vec![T::zero(); k];
+        for l in 0..k {
+            let d = two * self.rows.nt[l];
+            if !(d > T::zero()) {
+                crate::receipt::finish("ore.schur_cholesky", timer);
+                return None;
+            }
+            let rt = d.sqrt();
+            s_nt[l] = rt;
+            inv_s_nt[l] = rt.recip();
+        }
+        // Write L₁₁ = diag(√(2ñ_l) L_UU) into the leading mk × mk diagonal blocks.
+        for l in 0..k {
+            let sc = s_nt[l];
+            let base = l * m;
+            for j in 0..m {
+                let dst = (base + j) * ny + base;
+                let src = j * m;
+                for i in j..m {
+                    s0[dst + i] = sc * l_uu[src + i];
+                }
+            }
+        }
+        // 2. Sparse L₂₁ = S₂₁ L₁₁⁻ᵀ: block-column l has nonzero entries only in
+        //    the ≤ 2k rows corresponding to pairs (l, q) / (q, l) in A and C.
+        let mut active_rows: Vec<Vec<usize>> = Vec::with_capacity(k);
+        for l in 0..k {
+            let mut rows = Vec::with_capacity(2 * k);
+            for q in 0..k {
+                let p = tri(l.min(q), l.max(q));
+                rows.push(p);
+                rows.push(tk + p);
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            active_rows.push(rows);
+        }
+        let mut l21_blocks: Vec<Vec<T>> = Vec::with_capacity(k);
+        for l in 0..k {
+            let rows = &active_rows[l];
+            let inv = inv_s_nt[l];
+            let base = l * m;
+            let mut block = vec![T::zero(); rows.len() * m];
+            for (ri, &r_sub) in rows.iter().enumerate() {
+                let r = mk + r_sub;
+                let row = &mut block[ri * m..(ri + 1) * m];
+                for p in 0..m {
+                    row[p] = s0[(base + p) * ny + r];
+                }
+                // Forward solve L_UU * x = rhs, then scale by 1 / √(2ñ_l).
+                for i in 0..m {
+                    let mut sum = row[i];
+                    for p in 0..i {
+                        sum -= l_uu[i + p * m] * row[p];
+                    }
+                    row[i] = sum / l_uu[i + i * m];
+                }
+                for p in 0..m {
+                    let v = row[p] * inv;
+                    row[p] = v;
+                    s0[(base + p) * ny + r] = v;
+                }
+            }
+            l21_blocks.push(block);
+        }
+        // 3. Extract lower triangle of S₂₂ and apply sparse update S₂₂ -= Σ_l L₂₁⁽ˡ⁾ (L₂₁⁽ˡ⁾)ᵀ.
+        let mut s22 = zeros::<T>(nc * nc);
+        for j in 0..nc {
+            s22[j * nc + j..(j + 1) * nc]
+                .copy_from_slice(&s0[(mk + j) * ny + (mk + j)..(mk + j) * ny + ny]);
+        }
+        for l in 0..k {
+            let rows = &active_rows[l];
+            let block = &l21_blocks[l];
+            for (b_idx, &rb) in rows.iter().enumerate() {
+                let vb = &block[b_idx * m..(b_idx + 1) * m];
+                for (a_idx, &ra) in rows[b_idx..].iter().enumerate() {
+                    let va = &block[(b_idx + a_idx) * m..(b_idx + a_idx + 1) * m];
+                    // rows is sorted ascending, so ra >= rb (lower triangle).
+                    s22[ra + rb * nc] -= T::dot_slices(va, vb);
+                }
+            }
+        }
+        // 4. Factor trailing nc × nc Schur complement.
+        let ok = schur_cholesky(nc, &mut s22);
+        if ok {
+            for j in 0..nc {
+                s0[(mk + j) * ny + (mk + j)..(mk + j) * ny + ny]
+                    .copy_from_slice(&s22[j * nc + j..(j + 1) * nc]);
+            }
+            if ny >= DOT_PANEL_MIN && T::IS_MPFR {
+                mirror_lower(ny, &mut s0);
+            }
+        }
         crate::receipt::finish("ore.schur_cholesky", timer);
         ok.then_some(s0)
     }
@@ -1518,21 +1689,38 @@ impl<T: FloatT> Oracle<T> {
             if !(upper >= T::zero()) {
                 return None;
             }
-            // Only the H columns are read. No third divided differences
-            // or dense order k(m+k+1) Schur matrix are needed here.
-            let mut tmp = vec![T::zero(); mk];
-            let mut a = vec![T::zero(); k * k];
-            let mut c = vec![T::zero(); k * k];
-            self.schur_border(
-                (&h, &[], &[]),
-                &(0..k).collect::<Vec<_>>(),
-                &[],
-                &mut tmp,
-                &mut a,
-                &mut c,
-            );
+            // Only the (A, C) cross terms from H are needed here (`oh` is dead).
+            // Since `h_l = 0.5 / nt_l * W_UU⁻¹ v_{H,l}` and `wb = W_UU B̂`,
+            // `wbᵀ h_l = 0.5 / nt_l * B̂ᵀ v_{H,l}` directly without O(m²k) work.
+            let two = T::one() + T::one();
+            let mut v_scaled = vec![T::zero(); mk];
+            for col in 0..k {
+                let s = half / self.rows.nt[col];
+                for p in 0..m {
+                    v_scaled[p + col * m] = v[p + col * m] * s;
+                }
+            }
+            let xw = mul((b'T', b'N'), (k, k, m), (&self.rows.bh, m), (&v_scaled, m));
+            let x4 = mul((b'T', b'N'), (k, k, m), (&self.border.wuv, m), (&h, m));
+            let mut a_sym = vec![T::zero(); k * k];
+            let mut c_sym = vec![T::zero(); k * k];
+            for j in 0..k {
+                for i in 0..k {
+                    let (ij, ji) = (i + j * k, j + i * k);
+                    let va = self.rows.ct[ij] * xw[j + i * k]
+                        + self.rows.ct[ji] * xw[i + j * k]
+                        + two * self.rows.ea[ij] * x4[j + i * k];
+                    let vc = self.rows.at[ij] * xw[j + i * k]
+                        + self.rows.at[ji] * xw[i + j * k]
+                        + two * self.rows.ec[ij] * x4[j + i * k];
+                    a_sym[ij] = va;
+                    c_sym[ij] = vc;
+                }
+            }
+            symmetrize(k, &mut a_sym);
+            symmetrize(k, &mut c_sym);
             let mut cross = vec![T::zero(); tk];
-            for (row, part) in [&a, &c].into_iter().zip(reduced.chunks_mut(tk)) {
+            for (row, part) in [&a_sym, &c_sym].into_iter().zip(reduced.chunks_mut(tk)) {
                 svec(k, row, &mut cross);
                 for (y, &x) in part.iter_mut().zip(&cross) {
                     *y -= x;
@@ -1677,20 +1865,68 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         dst.μ = src.μ;
         dst.rows.clone_from(&src.rows);
         dst.kernels.clone_from(&src.kernels);
+        // Condensed snapshots (both factored and matrix-free eigen-space Gram)
+        // need the inverse triangular factor of Ŝ.
+        dst.lzi.resize(self.n * self.n, T::zero());
+        let oracle = src.at_s.as_ref().expect("current limit-cone scaling");
+        lower_inverse(self.n, &oracle.ls, &mut dst.lzi);
         if other.matrix_free() {
             return;
         }
         dst.p.clone_from(&src.p);
         dst.sh.clone_from(&src.sh);
         dst.s0l.clone_from(&src.s0l);
-        // Only condensed snapshots need the inverse triangular factor.
-        dst.lzi.resize(self.n * self.n, T::zero());
-        let oracle = src.at_s.as_ref().expect("current limit-cone scaling");
-        lower_inverse(self.n, &oracle.ls, &mut dst.lzi);
     }
 
     pub(crate) fn condensed_factors(&self) -> (&SchurFactor<T>, &[T], T) {
         (&self.data.s0l, &self.data.lzi, self.data.μ)
+    }
+
+    pub(crate) fn free_factors(&self) -> (&LimitKernels<T>, &[T], T) {
+        (
+            self.data.kernels.as_ref().expect("matrix-free scaling"),
+            &self.data.lzi,
+            self.data.μ,
+        )
+    }
+
+    /// Estimate the centering parameter in the current local metric for
+    /// factored ORL cones (exact analog of `OpRelEntropyCone::affine_estimate`).
+    pub(super) fn affine_estimate(
+        &mut self,
+        dz: &[T],
+        ds: &[T],
+        z: &[T],
+        s: &[T],
+        settings: &CoreSettings<T>,
+        mut alpha: T,
+    ) -> Option<T> {
+        if !T::IS_MPFR || self.matrix_free() || self.data.s0l.lower.is_empty() {
+            return None;
+        }
+        let mu = self.data.μ;
+        let mut hz = std::mem::take(&mut self.data.work);
+        self.hs_prod(&mut hz, z);
+        self.data.work = hz;
+        let p = s.dot(z);
+        let dp = s.dot(dz);
+        let a = mu * z.dot(&self.data.work);
+        let b = mu * dz.dot(&self.data.work);
+        let c = -mu * (dp + ds.dot(dz));
+        if !(p > T::zero() && a > T::zero() && c > T::zero() && b.is_finite()) {
+            return None;
+        }
+        let weight = self.nu() - T::from_f64(1.5).unwrap();
+        let floor = settings.min_terminate_step_length.max(T::epsilon());
+        while alpha > floor {
+            let dot = p + alpha * dp;
+            let norm = a + alpha * (b + b + alpha * c);
+            if norm > T::zero() && dot > T::zero() && weight * norm < dot * dot {
+                return Some(alpha);
+            }
+            alpha *= settings.linesearch_backtrack_step;
+        }
+        None
     }
 
     pub(crate) fn hs_inv_prod(&self, y: &mut [T], x: &[T]) {
@@ -1740,12 +1976,13 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
 
     /// Consume one sparse Schur column in place.
     pub(crate) fn column_product(&self, x: &mut [T], y: &mut [T], nz: &[usize]) {
+        let t_only = nz.last().is_none_or(|&r| r < triangular_number(self.n));
         self.data.rows.to_eigen_sparse(x, nz);
         self.data
             .kernels
             .as_ref()
             .expect("matrix-free scaling")
-            .product(&self.data.rows, x, y, self.data.μ);
+            .product_sparse(&self.data.rows, x, y, self.data.μ, t_only);
     }
 
     pub(crate) fn set_kkt(&mut self, fraction: Option<T>) {
@@ -1999,6 +2236,14 @@ where
     fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
         if self.matrix_free() {
             return self.combined_ds_shift_free(shift, step_s, σμ);
+        }
+        if !self.data.corrector {
+            self.hs_prod(shift, &self.data.z);
+            let c = T::one() + σμ / self.data.μ;
+            for (o, &s) in shift.iter_mut().zip(&self.data.s) {
+                *o -= c * s;
+            }
+            return;
         }
         let (n, m) = (self.n, self.m);
         let mut hz = std::mem::take(&mut self.data.work);

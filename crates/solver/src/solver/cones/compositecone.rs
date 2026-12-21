@@ -491,10 +491,18 @@ where
         {
             let estimate =
                 |cone: &mut SupportedCone<T>, dz: &[T], ds: &[T], z: &[T], s: &[T], cap: T| {
-                    if let SupportedCone::OpRelEntropyCone(c) = cone {
-                        if let Some(a) = c.affine_estimate(dz, ds, z, s, settings, cap) {
-                            return (a, a);
+                    match cone {
+                        SupportedCone::OpRelEntropyCone(c) => {
+                            if let Some(a) = c.affine_estimate(dz, ds, z, s, settings, cap) {
+                                return (a, a);
+                            }
                         }
+                        SupportedCone::OpRelEntropyLimitCone(c) => {
+                            if let Some(a) = c.affine_estimate(dz, ds, z, s, settings, cap) {
+                                return (a, a);
+                            }
+                        }
+                        _ => {}
                     }
                     cone.step_length(dz, ds, z, s, settings, cap)
                 };
@@ -630,7 +638,8 @@ where
     }
 
     pub(crate) fn has_ore(&self) -> bool {
-        self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0 || self.has_free_ore()
+        self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0
+            || self.get_type_count(SupportedConeTag::OpRelEntropyLimitCone) != 0
     }
 
     /// True if at least one operator relative entropy block uses Hessian
@@ -643,7 +652,7 @@ where
         for c in self.iter_mut() {
             match c {
                 SupportedCone::OpRelEntropyCone(c) => c.set_corrector(on),
-                SupportedCone::OpRelEntropyLimitCone(c) if c.matrix_free() => c.set_corrector(on),
+                SupportedCone::OpRelEntropyLimitCone(c) => c.set_corrector(on),
                 _ => {}
             }
         }
@@ -698,23 +707,49 @@ where
         }
         let pool = pool.filter(|p| p.current_num_threads() > 1);
         while alpha > settings.min_terminate_step_length {
-            if trials.iter().all(|(cone, accepted, [dz, ds, z, s])| {
-                if *accepted == alpha {
-                    return true;
-                }
-                let test = || match cone {
-                    SupportedCone::OpRelEntropyCone(c) => c.certifies(dz, ds, z, s, alpha),
-                    SupportedCone::OpRelEntropyLimitCone(c) => c.certifies(dz, ds, z, s, alpha),
-                    _ => unreachable!(),
-                };
-                match pool {
-                    Some(pool) => pool.install(|| {
+            let ok = match pool {
+                Some(pool) if trials.len() > 1 => pool.install(|| {
+                    trials.par_iter().all(|(cone, accepted, [dz, ds, z, s])| {
+                        if *accepted == alpha {
+                            return true;
+                        }
                         let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                        test()
-                    }),
-                    None => test(),
-                }
-            }) {
+                        match cone {
+                            SupportedCone::OpRelEntropyCone(c) => c.certifies(dz, ds, z, s, alpha),
+                            SupportedCone::OpRelEntropyLimitCone(c) => {
+                                c.certifies(dz, ds, z, s, alpha)
+                            }
+                            _ => unreachable!(),
+                        }
+                    })
+                }),
+                Some(pool) => trials.iter().all(|(cone, accepted, [dz, ds, z, s])| {
+                    if *accepted == alpha {
+                        return true;
+                    }
+                    pool.install(|| {
+                        let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                        match cone {
+                            SupportedCone::OpRelEntropyCone(c) => c.certifies(dz, ds, z, s, alpha),
+                            SupportedCone::OpRelEntropyLimitCone(c) => {
+                                c.certifies(dz, ds, z, s, alpha)
+                            }
+                            _ => unreachable!(),
+                        }
+                    })
+                }),
+                None => trials.iter().all(|(cone, accepted, [dz, ds, z, s])| {
+                    if *accepted == alpha {
+                        return true;
+                    }
+                    match cone {
+                        SupportedCone::OpRelEntropyCone(c) => c.certifies(dz, ds, z, s, alpha),
+                        SupportedCone::OpRelEntropyLimitCone(c) => c.certifies(dz, ds, z, s, alpha),
+                        _ => unreachable!(),
+                    }
+                }),
+            };
+            if ok {
                 return alpha;
             }
             alpha *= settings.linesearch_backtrack_step;

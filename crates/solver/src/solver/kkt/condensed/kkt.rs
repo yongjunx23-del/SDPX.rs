@@ -531,10 +531,17 @@ fn screen_ore_rows<T: FloatT>(
     if failed.len() <= PARTS {
         return;
     }
-    let mut v = vec![T::zero(); weights.len()];
-    let mut y = v.clone();
-    let mut bound = v.clone();
+    let mut y = vec![T::zero(); weights.len()];
     let half: T = (0.5).as_T();
+    // Try one full-vector pass first: `|(H w)_i| <= (|H| w)_i` componentwise,
+    // immediately clearing all non-cancelling rows in 1 apply instead of 32.
+    apply(&mut y, weights);
+    failed.retain(|&i| !passes(i, half * y[i].abs()));
+    if failed.is_empty() {
+        return;
+    }
+    let mut v = vec![T::zero(); weights.len()];
+    let mut bound = vec![T::zero(); weights.len()];
     for p in 0..PARTS {
         for j in (p..v.len()).step_by(PARTS) {
             v[j] = weights[j];

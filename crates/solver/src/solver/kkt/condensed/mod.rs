@@ -1861,19 +1861,55 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // The matrix-free ORE equation is stored in inverse-Hessian
         // coordinates. Check Hs⁻¹(bz − Ax) + z there, even after adding
         // a correction, without ever building the dense Hs.
-        for block in &self.blocks {
-            if let Scaling::OreElim(o) = &block.scaling {
-                if o.cone.matrix_free() {
+        // Run independent matrix-free ORE blocks concurrently on `self.pool`
+        // with `inner_parallel::Guard` instead of stalling on 1 core.
+        let free_ore_indices: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, block)| match &block.scaling {
+                Scaling::OreElim(o) if o.cone.matrix_free() => Some(bi),
+                _ => None,
+            })
+            .collect();
+        if !free_ore_indices.is_empty() {
+            if T::IS_MPFR {
+                let ez_ptr = ez.as_mut_ptr() as usize;
+                let wh_ptr = self.workh.as_mut_ptr() as usize;
+                let blocks = &self.blocks;
+                let apply_block = |&bi: &usize| {
+                    let block = &blocks[bi];
+                    let Scaling::OreElim(o) = &block.scaling else {
+                        unreachable!();
+                    };
                     let r = block.rows.clone();
-                    if T::IS_MPFR {
-                        let scratch = &mut self.workh[r.clone()];
-                        o.cone.hess_mul(scratch, &ez[r.clone()]);
-                        ez[r.clone()].copy_from_slice(&z[r]);
-                        crate::algebra::add_assign(&mut ez[block.rows.clone()], scratch);
+                    let len = r.len();
+                    let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                    // SAFETY: distinct `OreElim` blocks own strictly disjoint row ranges `r`.
+                    unsafe {
+                        let scratch =
+                            std::slice::from_raw_parts_mut((wh_ptr as *mut T).add(r.start), len);
+                        let ez_slice =
+                            std::slice::from_raw_parts_mut((ez_ptr as *mut T).add(r.start), len);
+                        o.cone.hess_mul(scratch, ez_slice);
+                        ez_slice.copy_from_slice(&z[r]);
+                        crate::algebra::add_assign(ez_slice, scratch);
                         scratch.fill(T::zero());
-                    } else {
-                        ez[r].fill(T::zero());
                     }
+                };
+                match self.pool.as_ref().filter(|p| p.current_num_threads() > 1) {
+                    Some(pool) => pool.install(|| {
+                        if free_ore_indices.len() > 1 {
+                            free_ore_indices.par_iter().for_each(apply_block);
+                        } else {
+                            apply_block(&free_ore_indices[0]);
+                        }
+                    }),
+                    None => free_ore_indices.iter().for_each(apply_block),
+                }
+            } else {
+                for bi in free_ore_indices {
+                    ez[self.blocks[bi].rows.clone()].fill(T::zero());
                 }
             }
         }

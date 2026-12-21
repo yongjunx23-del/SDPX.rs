@@ -5,9 +5,9 @@ use super::*;
 // 2 R (ΛH−K) R (HΛ−K) R for R=(Λ+uI)⁻¹. Integrate for −log:
 // S₀=B⁻¹+VᵀDV, V(H,K)=√2 (ΛH−K). D acts on each column j by a
 // positive semidefinite kernel W[i,k] g⁽²⁾(λ_i,λ_j,λ_k).
-pub(in crate::solver::cones) struct Curvature<'a, T> {
-    lam: &'a [T],
-    pub(in crate::solver::cones) kernels: Vec<T>,
+pub(crate) struct Curvature<'a, T> {
+    pub(crate) lam: &'a [T],
+    pub(crate) kernels: Vec<T>,
 }
 
 impl<'a, T: FloatT> Curvature<'a, T> {
@@ -98,13 +98,20 @@ impl<'a, T: FloatT> Curvature<'a, T> {
     // U=‖v‖²_B+ηᵀDη, U−rᵀ(D⁻¹+G)⁻¹r = wᵀS₀⁻¹w.
     // Recompute both witnesses at working precision. The CG recurrence
     // only selects when to try this check, never whether the step passes.
-    fn bounds(&self, t: T, w: &[T], b: &[T], eta: &[T], weights: &[T]) -> (T, T) {
+    fn bounds(
+        &self,
+        t: T,
+        w: &[T],
+        b: &[T],
+        eta: &[T],
+        weights: &[T],
+        y: &mut [T],
+        r: &mut [T],
+    ) -> (T, T) {
         let n = self.lam.len();
         let m = triangular_number(n);
-        let mut y = vec![T::zero(); n * n];
-        self.apply(&self.kernels, eta, &mut y);
-        let mut r = vec![T::zero(); n * n];
-        let energy = T::dot_slices(eta, &y);
+        self.apply(&self.kernels, eta, y);
+        let energy = T::dot_slices(eta, y);
         let mut upper = t + energy;
         let mut magnitude = upper;
         let nf: T = n.as_T();
@@ -131,7 +138,7 @@ impl<'a, T: FloatT> Curvature<'a, T> {
                 }
             }
         }
-        let loss = weighted(&r, weights, &mut y);
+        let loss = weighted(r, weights, y);
         let factor: T = (16 * w.len()).as_T();
         for (j, col) in eta.chunks_exact(n).enumerate() {
             for (i, &z) in col.iter().enumerate() {
@@ -177,9 +184,13 @@ impl<'a, T: FloatT> Curvature<'a, T> {
         let mut tmp = h.clone();
         let mut p = h.clone();
         let mut q = r.clone();
+        let mut by = h.clone();
+        let mut br = h.clone();
         self.apply(&z, &r, &mut p);
         let mut rho = inner(&r, &p);
         let mut estimate = w.iter().zip(b).fold(t, |acc, (&x, &d)| acc + x * x * d);
+        let mut next_ok_check = 1usize;
+        let mut ok_backoff = 1usize;
         for step in 1..=CG_STEPS {
             pieces::<T>(&mut tmp, n, 2 * n * n, |j, col| {
                 for (i, v) in col.iter_mut().enumerate() {
@@ -193,10 +204,40 @@ impl<'a, T: FloatT> Curvature<'a, T> {
             }
             let alpha = rho / den;
             estimate -= alpha * rho;
-            axpy(&mut r, &tmp, |x, y| (-alpha).mul_add(y, x));
-            axpy(&mut h, &q, |x, y| alpha.mul_add(y, x));
-            // Cheap recurrence estimates schedule a fresh bound check.
-            if ok(estimate)
+            // Fuse r -= alpha*tmp and h += alpha*q into a single parallel dispatch.
+            let neg_alpha = -alpha;
+            if tasks::<T>(r.len(), r.len().div_ceil(512)) > 1 {
+                let len = r.len();
+                let r_ptr = r.as_mut_ptr() as usize;
+                let h_ptr = h.as_mut_ptr() as usize;
+                let t_ptr = tmp.as_ptr() as usize;
+                let q_ptr = q.as_ptr() as usize;
+                let chunks = tasks::<T>(len, len.div_ceil(512));
+                items::<T>(chunks, len, |ci| {
+                    let lo = ci * len / chunks;
+                    let hi = (ci + 1) * len / chunks;
+                    unsafe {
+                        let rp = r_ptr as *mut T;
+                        let hp = h_ptr as *mut T;
+                        let tp = t_ptr as *const T;
+                        let qp = q_ptr as *const T;
+                        for k in lo..hi {
+                            *rp.add(k) = neg_alpha.mul_add(*tp.add(k), *rp.add(k));
+                            *hp.add(k) = alpha.mul_add(*qp.add(k), *hp.add(k));
+                        }
+                    }
+                });
+            } else {
+                for ((rv, hv), (&tv, &qv)) in r.iter_mut().zip(&mut h).zip(tmp.iter().zip(&q)) {
+                    *rv = neg_alpha.mul_add(tv, *rv);
+                    *hv = alpha.mul_add(qv, *hv);
+                }
+            }
+            // Cheap recurrence estimates schedule a fresh bound check, with
+            // exponential backoff after an inconclusive `ok(estimate)` check so
+            // CG does not triple its matvec cost on every subsequent iteration.
+            let try_ok = step >= next_ok_check && ok(estimate);
+            if try_ok
                 || step == CG_STEPS
                 || (step % 16 == 0 && !ok(estimate - weighted(&r, &weights, &mut tmp)))
             {
@@ -204,7 +245,7 @@ impl<'a, T: FloatT> Curvature<'a, T> {
                 for ((v, &x), &a) in tmp.iter_mut().zip(&h).zip(&d) {
                     *v = (-a).mul_add(*v, x);
                 }
-                let (lo, hi) = self.bounds(t, w, b, &tmp, &weights);
+                let (lo, hi) = self.bounds(t, w, b, &tmp, &weights, &mut by, &mut br);
                 if !hi.is_finite() || !lo.is_finite() {
                     return None;
                 }
@@ -214,13 +255,42 @@ impl<'a, T: FloatT> Curvature<'a, T> {
                 if !ok(lo) {
                     return Some(false);
                 }
+                if try_ok {
+                    next_ok_check = step + ok_backoff;
+                    ok_backoff = (ok_backoff * 2).min(16);
+                }
             }
             self.apply(&z, &r, &mut tmp);
             let next = inner(&r, &tmp);
             let beta = next / rho;
             rho = next;
-            axpy(&mut p, &tmp, |x, y| beta.mul_add(x, y));
-            axpy(&mut q, &r, |x, y| beta.mul_add(x, y));
+            if tasks::<T>(p.len(), p.len().div_ceil(512)) > 1 {
+                let len = p.len();
+                let p_ptr = p.as_mut_ptr() as usize;
+                let q_ptr = q.as_mut_ptr() as usize;
+                let t_ptr = tmp.as_ptr() as usize;
+                let r_ptr = r.as_ptr() as usize;
+                let chunks = tasks::<T>(len, len.div_ceil(512));
+                items::<T>(chunks, len, |ci| {
+                    let lo = ci * len / chunks;
+                    let hi = (ci + 1) * len / chunks;
+                    unsafe {
+                        let pp = p_ptr as *mut T;
+                        let qp = q_ptr as *mut T;
+                        let tp = t_ptr as *const T;
+                        let rp = r_ptr as *const T;
+                        for k in lo..hi {
+                            *pp.add(k) = beta.mul_add(*pp.add(k), *tp.add(k));
+                            *qp.add(k) = beta.mul_add(*qp.add(k), *rp.add(k));
+                        }
+                    }
+                });
+            } else {
+                for ((pv, qv), (&tv, &rv)) in p.iter_mut().zip(&mut q).zip(tmp.iter().zip(&r)) {
+                    *pv = beta.mul_add(*pv, tv);
+                    *qv = beta.mul_add(*qv, rv);
+                }
+            }
         }
         Some(false)
     }
@@ -244,15 +314,6 @@ fn weighted<T: FloatT>(r: &[T], weights: &[T], tmp: &mut [T]) -> T {
     inner(r, tmp)
 }
 
-fn axpy<T: FloatT>(dst: &mut [T], src: &[T], f: impl Fn(T, T) -> T + Sync) {
-    const CHUNK: usize = 128;
-    pieces::<T>(dst, CHUNK, dst.len(), |i, part| {
-        for (x, &y) in part.iter_mut().zip(&src[i * CHUNK..]) {
-            *x = f(*x, y);
-        }
-    });
-}
-
 impl<T: FloatT> OpRelEntropyCone<T> {
     /// Share the n column kernels across all sparse A columns in this Schur update.
     /// The first argument is the assembled input column and is consumed in place.
@@ -262,42 +323,55 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         let n = oracle.n;
         let m = triangular_number(n);
         move |x, y, nz| {
+            let t_only = nz.last().is_none_or(|&r| r < m);
             self.rows().to_eigen_sparse(x, nz);
-            crate::algebra::scratch::with_scratch(|(a, b, c): &mut (Vec<T>, Vec<T>, Vec<T>)| {
-                for z in [&mut *a, &mut *b, &mut *c] {
-                    z.resize(n * n, T::zero());
-                }
-                smat(n, &x[..m], a);
-                congruence(n, &oracle.w, a, false, b, c);
-                svec(n, c, &mut y[..m]);
+            crate::algebra::scratch::with_scratch(
+                |(a, b, c, w_cache, q_cache): &mut (
+                    Vec<T>,
+                    Vec<T>,
+                    Vec<T>,
+                    crate::algebra::ResidueCache,
+                    crate::algebra::ResidueCache,
+                )| {
+                    for z in [&mut *a, &mut *b, &mut *c] {
+                        z.resize(n * n, T::zero());
+                    }
+                    smat(n, &x[..m], a);
+                    congruence_cached(n, &oracle.w, a, false, b, c, Some(w_cache));
+                    svec(n, c, &mut y[..m]);
 
-                // S₀ x = B⁻¹ x + Vᵀ D V x. For off-diagonal entries V's
-                // √2 cancels the unpacking factor in svec.
-                let (h, k) = x[m..].split_at(m);
-                for j in 0..n {
-                    for (i, &l) in rows.lam.iter().enumerate() {
-                        let e = tri(i.min(j), i.max(j));
-                        let u = l.mul_add(h[e], -k[e]);
-                        a[i + j * n] = if i == j { T::SQRT_2() * u } else { u };
+                    if t_only {
+                        y[m..].fill(T::zero());
+                    } else {
+                        // S₀ x = B⁻¹ x + Vᵀ D V x. For off-diagonal entries V's
+                        // √2 cancels the unpacking factor in svec.
+                        let (h, k) = x[m..].split_at(m);
+                        for j in 0..n {
+                            for (i, &l) in rows.lam.iter().enumerate() {
+                                let e = tri(i.min(j), i.max(j));
+                                let u = l.mul_add(h[e], -k[e]);
+                                a[i + j * n] = if i == j { T::SQRT_2() * u } else { u };
+                            }
+                        }
+                        rows.apply(&rows.kernels, a, b);
+                        let (u, v) = y[m..].split_at_mut(m);
+                        for (j, &l) in rows.lam.iter().enumerate() {
+                            for (i, &z) in rows.lam[..=j].iter().enumerate() {
+                                let e = tri(i, j);
+                                let (p, q) = (b[i + j * n], b[j + i * n]);
+                                let (s, r) = if i == j {
+                                    (T::SQRT_2() * p * z, T::SQRT_2() * p)
+                                } else {
+                                    (z.mul_add(p, l * q), p + q)
+                                };
+                                u[e] = h[e] + s;
+                                v[e] = k[e] / (z * l) - r;
+                            }
+                        }
                     }
-                }
-                rows.apply(&rows.kernels, a, b);
-                let (u, v) = y[m..].split_at_mut(m);
-                for (j, &l) in rows.lam.iter().enumerate() {
-                    for (i, &z) in rows.lam[..=j].iter().enumerate() {
-                        let e = tri(i, j);
-                        let (p, q) = (b[i + j * n], b[j + i * n]);
-                        let (s, r) = if i == j {
-                            (T::SQRT_2() * p * z, T::SQRT_2() * p)
-                        } else {
-                            (z.mul_add(p, l * q), p + q)
-                        };
-                        u[e] = h[e] + s;
-                        v[e] = k[e] / (z * l) - r;
-                    }
-                }
-            });
-            self.rows().from_eigen(y);
+                    self.rows().from_eigen_cached(y, Some(q_cache));
+                },
+            );
             for v in y {
                 *v *= self.data.μ;
             }
@@ -369,7 +443,9 @@ fn dual_witness_and_decisions_agree_with_dense_schur() {
             .map(|k| z[k] / F::from_f64(10.).unwrap())
             .collect();
         let rows = Curvature::new(&o);
-        let (lower, upper) = rows.bounds(t, &w, &b, &eta, &rows.error_weights());
+        let mut by = vec![F::zero(); n * n];
+        let mut br = vec![F::zero(); n * n];
+        let (lower, upper) = rows.bounds(t, &w, &b, &eta, &rows.error_weights(), &mut by, &mut br);
         assert!(lower <= t + q + tol && upper + tol >= t + q);
         // wᵀS₀⁻¹w itself would require a dense n(n+1) factor.
         let delta: F = "1e-48".parse().unwrap();

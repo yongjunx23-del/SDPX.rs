@@ -41,13 +41,13 @@ fn apply_lt_panels<T: FloatT>(
     offset: usize,
     pool: &rayon::ThreadPool,
 ) {
-    const PANEL: usize = 512;
+    let panel = 512usize.min(n.div_ceil(2)).max(64);
     let cols = buf.len() / ld;
     let mut a = Vec::new();
     let mut product = Vec::new();
-    for start in (0..n).step_by(PANEL) {
+    for start in (0..n).step_by(panel) {
         let k = n - start;
-        let rows = PANEL.min(k);
+        let rows = panel.min(k);
         a.resize(k * rows, T::zero());
         product.resize(rows * cols, T::zero());
         pool.install(|| {
@@ -99,7 +99,7 @@ fn apply_lt<T: FloatT>(
     if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
         // At small orders exact dots cost less than packing a panel.
         if let Some(pool) = pool.filter(|p| {
-            T::precision_bits() >= 512 && m2 >= 1024 && ncols >= 256 && p.current_num_threads() > 1
+            T::precision_bits() >= 256 && m2 >= 128 && ncols >= 48 && p.current_num_threads() > 1
         }) {
             return apply_lt_panels(s0l, m2, &mut buf[..ldx * ncols], ldx, row_off, pool);
         }
@@ -270,6 +270,345 @@ impl<T: FloatT> OreElimBlock<T> {
         }
     }
 
+    /// Eigen-space BLAS-3 RNS-BLAS Schur assembly for matrix-free ORE/ORL cones.
+    /// Stays entirely in eigen coordinates `Ã = N⁻¹ A`, eliminating `from_eigen`
+    /// (~50% of per-column FLOPs), `W T W` squaring of κ(L_Z), and scalar
+    /// `dot_fma` products:
+    /// - Full ORE: `μ (FᵀF + Ã_XᵀÃ_X + Ã_Yᵀ D_λ⁻¹ Ã_Y + Σ_j X_jᵀ (K_j X_j))`
+    /// - Limit ORL: `μ (FᵀF + Ã_AᵀÃ_A + Ã_Cᵀ D_λ⁻¹ Ã_C + 2 Σ_j X_jᵀ (K_j X_j))`
+    fn add_schur_free_eigen(
+        &self,
+        values: &[T],
+        schur: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+        work: &mut OreWorkspace<T>,
+    ) -> bool {
+        let d = self.columns.len();
+        let n = self.n;
+        let tn = triangular_number(n);
+        let dim = self.dim;
+        let d_xy = self.xy_cols.len();
+        if d == 0 || tn == 0 {
+            return true;
+        }
+        // Guard transient eigen-space buffers to <= 2 GiB.
+        let (k_blocks, diag_rows) = match &self.cone {
+            OreScaling::Full(_) => (n, 2 * tn),
+            OreScaling::Limit(c) => (n - c.m, 2 * triangular_number(n - c.m)),
+        };
+        let kern_rows = k_blocks * n;
+        let need_elems = tn * d + (diag_rows + 2 * kern_rows) * d_xy + d * d;
+        if need_elems.saturating_mul(std::mem::size_of::<T>()) > (2usize << 30) {
+            return false;
+        }
+
+        let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
+        let (lzi, mu, lam, kernels, kernel_scale) = match cone {
+            OreScaling::Full(c) => {
+                let (curv, lzi, mu) = c.free_factors();
+                (lzi, mu, curv.lam.to_vec(), curv.kernels, mu)
+            }
+            OreScaling::Limit(c) => {
+                let (lk, lzi, mu) = c.free_factors();
+                (lzi, mu, lk.lam.clone(), lk.kernels.clone(), mu + mu)
+            }
+        };
+        let inv_sqrt_lam: Vec<T> = lam.iter().map(|&l| l.sqrt().recip()).collect();
+        let k_len = lam.len();
+        let mut diag_scale = vec![T::zero(); triangular_number(k_len)];
+        for j in 0..k_len {
+            let rj = inv_sqrt_lam[j];
+            for i in 0..=j {
+                diag_scale[i + triangular_number(j)] = inv_sqrt_lam[i] * rj;
+            }
+        }
+
+        // Map column index -> compact xy column index (or usize::MAX for T-only).
+        let mut xy_idx = vec![usize::MAX; d];
+        for (k, &c) in self.xy_cols.iter().enumerate() {
+            xy_idx[c] = k;
+        }
+
+        // Buffers: f_mat (tn × d) in work.z_mat, diag_mat (diag_rows × d_xy),
+        // x_all (kern_rows × d_xy), y_all (kern_rows × d_xy).
+        let f_mat = workspace(&mut work.z_mat, tn * d);
+        let mut diag_mat = vec![T::zero(); diag_rows * d_xy];
+        let mut x_all = vec![T::zero(); kern_rows * d_xy];
+
+        let diag_ptr = diag_mat.as_mut_ptr() as usize;
+        let x_ptr = x_all.as_mut_ptr() as usize;
+
+        let sqrt2 = T::SQRT_2();
+        let inv_sqrt2 = T::FRAC_1_SQRT_2();
+        let transform_col = |(v, lzi_cache): &mut (Vec<T>, crate::algebra::ResidueCache),
+                             (c, f_col): (usize, &mut [T])| {
+            let span = ptr[c]..ptr[c + 1];
+            v.resize(dim, T::zero());
+            v[..dim].fill(T::zero());
+            for (&loc, &ap) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
+                v[loc] = values[ap];
+            }
+            match cone {
+                OreScaling::Full(fc) => fc.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
+                OreScaling::Limit(lc) => lc.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
+            }
+            crate::solver::cones::ore_factor_t_column_cached(
+                n,
+                lzi,
+                &v[..tn],
+                f_col,
+                Some(lzi_cache),
+            );
+            let kxy = xy_idx[c];
+            if kxy == usize::MAX {
+                return;
+            }
+            // SAFETY: each `c` with `kxy != MAX` owns distinct column `kxy` of `diag_mat` and `x_all`.
+            let (d_col, x_col) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(
+                        (diag_ptr as *mut T).add(kxy * diag_rows),
+                        diag_rows,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        (x_ptr as *mut T).add(kxy * kern_rows),
+                        kern_rows,
+                    ),
+                )
+            };
+            match cone {
+                OreScaling::Full(_) => {
+                    let (h, kv) = v[tn..3 * tn].split_at(tn);
+                    d_col[..tn].copy_from_slice(h);
+                    for i in 0..tn {
+                        d_col[tn + i] = kv[i] * diag_scale[i];
+                    }
+                    for j in 0..n {
+                        let base = j * n;
+                        for i in 0..n {
+                            let e = i.min(j) + triangular_number(i.max(j));
+                            let u = lam[i].mul_add(h[e], -kv[e]);
+                            x_col[base + i] = if i == j { sqrt2 * u } else { u };
+                        }
+                    }
+                }
+                OreScaling::Limit(lc) => {
+                    let m_face = lc.m;
+                    let k_face = n - m_face;
+                    let mk = m_face * k_face;
+                    let tk = triangular_number(k_face);
+                    let h = &v[tn..tn + mk];
+                    let a_svec = &v[tn + mk..tn + mk + tk];
+                    let c_svec = &v[tn + mk + tk..tn + mk + 2 * tk];
+                    d_col[..tk].copy_from_slice(a_svec);
+                    for i in 0..tk {
+                        d_col[tk + i] = c_svec[i] * diag_scale[i];
+                    }
+                    // Unpack symmetric A, C (k_face × k_face) and compute ba = bh * A.
+                    crate::algebra::scratch::with_scratch(
+                        |(a_mat, c_mat, ba): &mut (Vec<T>, Vec<T>, Vec<T>)| {
+                            let kk = k_face * k_face;
+                            a_mat.resize(kk, T::zero());
+                            c_mat.resize(kk, T::zero());
+                            for j in 0..k_face {
+                                for i in 0..j {
+                                    let e = i + triangular_number(j);
+                                    let av = a_svec[e] * inv_sqrt2;
+                                    let cv = c_svec[e] * inv_sqrt2;
+                                    a_mat[i + j * k_face] = av;
+                                    a_mat[j + i * k_face] = av;
+                                    c_mat[i + j * k_face] = cv;
+                                    c_mat[j + i * k_face] = cv;
+                                }
+                                let e = j + triangular_number(j);
+                                a_mat[j + j * k_face] = a_svec[e];
+                                c_mat[j + j * k_face] = c_svec[e];
+                            }
+                            if m_face > 0 {
+                                ba.resize(mk, T::zero());
+                                T::xgemm(
+                                    b'N',
+                                    b'N',
+                                    m_face as i32,
+                                    k_face as i32,
+                                    k_face as i32,
+                                    T::one(),
+                                    &lc.rows().bh,
+                                    m_face as i32,
+                                    &a_mat[..kk],
+                                    k_face as i32,
+                                    T::zero(),
+                                    &mut ba[..mk],
+                                    m_face as i32,
+                                );
+                            }
+                            for j in 0..k_face {
+                                let base = j * n;
+                                for p in 0..m_face {
+                                    x_col[base + p] = h[p + j * m_face] - ba[p + j * m_face];
+                                }
+                                for i in 0..k_face {
+                                    x_col[base + m_face + i] = lam[i]
+                                        .mul_add(a_mat[i + j * k_face], -c_mat[i + j * k_face]);
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+        };
+
+        let make_state = || (Vec::<T>::new(), crate::algebra::ResidueCache::default());
+        match pool.filter(|p| p.current_num_threads() > 1 && d >= 4) {
+            Some(pool) => pool.install(|| {
+                f_mat
+                    .par_chunks_exact_mut(tn)
+                    .enumerate()
+                    .for_each_init(make_state, transform_col)
+            }),
+            None => {
+                let mut st = make_state();
+                for item in f_mat.chunks_exact_mut(tn).enumerate() {
+                    transform_col(&mut st, item);
+                }
+            }
+        }
+
+        // Stage A: T-block Gram `μ · Fᵀ F` (use a local buffer so `work.gram`
+        // keeps its bounded slab contract across mixed factored/free blocks).
+        let mut gram = vec![T::zero(); d * d];
+        crate::algebra::syrk_upper_dispatch(b'T', d, tn, mu, f_mat, tn, &mut gram, pool, 32);
+        for b in 0..d {
+            let col = &gram[b * d..b * d + b + 1];
+            for (a, &v) in col.iter().enumerate() {
+                schur[self.schur_pos(b, a)] += v;
+            }
+        }
+
+        if d_xy == 0 {
+            return true;
+        }
+
+        // Stage B: Diagonal logdet Gram `μ · Dᵀ D` on `xy_cols`.
+        crate::algebra::syrk_upper_dispatch(
+            b'T',
+            d_xy,
+            diag_rows,
+            mu,
+            &diag_mat,
+            diag_rows,
+            &mut gram[..d_xy * d_xy],
+            pool,
+            32,
+        );
+        for (kb, &cb) in self.xy_cols.iter().enumerate() {
+            let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
+            for (ka, &v) in col.iter().enumerate() {
+                schur[self.schur_pos(cb, self.xy_cols[ka])] += v;
+            }
+        }
+
+        // Stage C: BLAS-3 kernel products `Y_j = K_j X_j` (n × d_xy) across all j in parallel.
+        let mut y_all = vec![T::zero(); kern_rows * d_xy];
+        let y_ptr = y_all.as_mut_ptr() as usize;
+        let apply_j = |j: usize| {
+            let kj = &kernels[j * n * n..(j + 1) * n * n];
+            let x_off = j * n;
+            // Pack contiguous X_j (n × d_xy) and multiply into contiguous Y_j (n × d_xy),
+            // so RNS-BLAS reads and writes unit-stride panels.
+            crate::algebra::scratch::with_scratch(|(xj, yj): &mut (Vec<T>, Vec<T>)| {
+                xj.resize(n * d_xy, T::zero());
+                yj.resize(n * d_xy, T::zero());
+                for c in 0..d_xy {
+                    xj[c * n..(c + 1) * n]
+                        .copy_from_slice(&x_all[c * kern_rows + x_off..c * kern_rows + x_off + n]);
+                }
+                T::xgemm(
+                    b'N',
+                    b'N',
+                    n as i32,
+                    d_xy as i32,
+                    n as i32,
+                    T::one(),
+                    kj,
+                    n as i32,
+                    &xj[..n * d_xy],
+                    n as i32,
+                    T::zero(),
+                    &mut yj[..n * d_xy],
+                    n as i32,
+                );
+                // SAFETY: each `j` owns strictly disjoint rows `[j*n..(j+1)*n)` in every column.
+                unsafe {
+                    for c in 0..d_xy {
+                        std::ptr::copy_nonoverlapping(
+                            yj.as_ptr().add(c * n),
+                            (y_ptr as *mut T).add(c * kern_rows + x_off),
+                            n,
+                        );
+                    }
+                }
+            });
+        };
+        match pool.filter(|p| p.current_num_threads() > 1 && k_blocks > 1) {
+            Some(pool) => pool.install(|| (0..k_blocks).into_par_iter().for_each(apply_j)),
+            None => (0..k_blocks).for_each(apply_j),
+        }
+
+        // Stage D: Single BLAS-3 RNS-BLAS upper-triangle inner product `Xᵀ Y` (1 CRT!).
+        let tri_xy = triangular_number(d_xy);
+        let mut packed = vec![T::zero(); tri_xy];
+        let exact = T::xgemm_upper_exact(
+            b'T',
+            b'N',
+            d_xy,
+            d_xy,
+            kern_rows,
+            &x_all,
+            kern_rows,
+            &y_all,
+            kern_rows,
+            &mut packed,
+            pool,
+            None,
+        );
+        if exact {
+            for (kb, &cb) in self.xy_cols.iter().enumerate() {
+                let row0 = triangular_number(kb);
+                for (ka, &ca) in self.xy_cols[..=kb].iter().enumerate() {
+                    schur[self.schur_pos(cb, ca)] += kernel_scale * packed[row0 + ka];
+                }
+            }
+        } else {
+            let dot_col = |(kb, out): (usize, &mut [T])| {
+                let yb = &y_all[kb * kern_rows..(kb + 1) * kern_rows];
+                for ka in 0..=kb {
+                    let xa = &x_all[ka * kern_rows..(ka + 1) * kern_rows];
+                    out[ka] = kernel_scale * T::dot_slices(xa, yb);
+                }
+            };
+            match pool.filter(|p| p.current_num_threads() > 1 && d_xy >= 4) {
+                Some(pool) => pool.install(|| {
+                    gram[..d_xy * d_xy]
+                        .par_chunks_exact_mut(d_xy)
+                        .enumerate()
+                        .for_each(dot_col)
+                }),
+                None => gram[..d_xy * d_xy]
+                    .chunks_exact_mut(d_xy)
+                    .enumerate()
+                    .for_each(dot_col),
+            }
+            for (kb, &cb) in self.xy_cols.iter().enumerate() {
+                let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
+                for (ka, &v) in col.iter().enumerate() {
+                    schur[self.schur_pos(cb, self.xy_cols[ka])] += v;
+                }
+            }
+        }
+        true
+    }
+
     /// Apply the Hessian once per touching column. In MPFR, order by
     /// decreasing support so each off-diagonal pair uses the sparser
     /// column for the final exact dot. Scatter only that triangle.
@@ -374,6 +713,18 @@ impl<T: FloatT> OreElimBlock<T> {
         work: &mut OreWorkspace<T>,
     ) {
         if self.cone.matrix_free() {
+            // Only use dense eigen-space Gram when A is dense enough that O(d^2*n^2)
+            // beats sparse O(d*nnz); sparse problems (e.g., thermal MQM) stay on
+            // `add_schur_free` with cached W/Q congruences + sparse `dot_fma`.
+            let d = self.columns.len();
+            if T::IS_MPFR
+                && d > 0
+                && self.dim > 0
+                && self.nz.len().saturating_mul(4) >= d.saturating_mul(self.dim)
+                && self.add_schur_free_eigen(values, schur, pool, work)
+            {
+                return;
+            }
             return self.add_schur_free(values, schur, pool, &mut work.gram);
         }
         let d = self.columns.len();
@@ -397,34 +748,42 @@ impl<T: FloatT> OreElimBlock<T> {
         let a_pos = &self.a_pos;
 
         // Stage 1: per-column eigen transform + T-block factor; store the trailing block in z_mat[m..dim].
-        let transform_col = |(c, z_col): (usize, &mut [T])| {
+        let transform_col = |(v, lzi_cache): &mut (Vec<T>, crate::algebra::ResidueCache),
+                             (c, z_col): (usize, &mut [T])| {
             let span = ptr[c]..ptr[c + 1];
-            crate::algebra::scratch::with_scratch(|v: &mut Vec<T>| {
-                v.resize(dim, T::zero());
-                v[..dim].fill(T::zero());
-                for (&loc, &ap) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
-                    v[loc] = values[ap];
-                }
-                match cone {
-                    OreScaling::Full(c) => c.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
-                    OreScaling::Limit(c) => c.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
-                }
-                ore_factor_t_column(n, lzi, &v[..m], &mut z_col[..m]);
-                factor.gather(&v[m..dim], &mut z_col[m..dim]);
-            });
+            v.resize(dim, T::zero());
+            v[..dim].fill(T::zero());
+            for (&loc, &ap) in nz[span.clone()].iter().zip(&a_pos[span.clone()]) {
+                v[loc] = values[ap];
+            }
+            match cone {
+                OreScaling::Full(c) => c.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
+                OreScaling::Limit(c) => c.rows().to_eigen_sparse(&mut v[..dim], &nz[span]),
+            }
+            crate::solver::cones::ore_factor_t_column_cached(
+                n,
+                lzi,
+                &v[..m],
+                &mut z_col[..m],
+                Some(lzi_cache),
+            );
+            factor.gather(&v[m..dim], &mut z_col[m..dim]);
         };
+        let make_state = || (Vec::<T>::new(), crate::algebra::ResidueCache::default());
         let small = d <= 16 && dim <= 64;
         match pool.filter(|p| !small && p.current_num_threads() > 1 && d >= 4) {
             Some(pool) => pool.install(|| {
                 z_mat
                     .par_chunks_exact_mut(dim)
                     .enumerate()
-                    .for_each(transform_col)
+                    .for_each_init(make_state, transform_col)
             }),
-            None => z_mat
-                .chunks_exact_mut(dim)
-                .enumerate()
-                .for_each(transform_col),
+            None => {
+                let mut st = make_state();
+                for item in z_mat.chunks_exact_mut(dim).enumerate() {
+                    transform_col(&mut st, item);
+                }
+            }
         }
 
         // A tiny factored panel fits in L1. Transform just the active

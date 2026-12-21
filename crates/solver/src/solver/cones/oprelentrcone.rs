@@ -262,17 +262,28 @@ impl<T: FloatT> SchurFactor<T> {
 }
 
 /// Transform a column of the T-block in eigen coordinates by `L_Z⁻¹ · smat(v) · L_Z⁻ᵀ`
-/// so `Fᵀ F = A_Tᵀ (W ⊗_s W) A_T`.
-pub(crate) fn ore_factor_t_column<T: FloatT>(n: usize, lzi: &[T], eigen_t: &[T], out: &mut [T]) {
+/// so `Fᵀ F = A_Tᵀ (W ⊗_s W) A_T`, reusing an optional `ResidueCache` on `lzi`.
+pub(crate) fn ore_factor_t_column_cached<T: FloatT>(
+    n: usize,
+    lzi: &[T],
+    eigen_t: &[T],
+    out: &mut [T],
+    cache: Option<&mut crate::algebra::ResidueCache>,
+) {
     let nn = n * n;
     crate::algebra::scratch::with_scratch(|(a, tmp, b): &mut (Vec<T>, Vec<T>, Vec<T>)| {
         a.resize(nn, T::zero());
         tmp.resize(nn, T::zero());
         b.resize(nn, T::zero());
         smat(n, eigen_t, &mut a[..nn]);
-        congruence(n, lzi, &a[..nn], false, &mut tmp[..nn], &mut b[..nn]);
+        congruence_cached(n, lzi, &a[..nn], false, &mut tmp[..nn], &mut b[..nn], cache);
         svec(n, &b[..nn], out);
     });
+}
+
+#[allow(dead_code)]
+pub(crate) fn ore_factor_t_column<T: FloatT>(n: usize, lzi: &[T], eigen_t: &[T], out: &mut [T]) {
+    ore_factor_t_column_cached(n, lzi, eigen_t, out, None);
 }
 
 /// Barrier oracle at an interior point, in the generalized eigenbasis.
@@ -1582,8 +1593,12 @@ impl<T: FloatT> OpRelEntropyRows<T> {
         }
     }
 
-    /// v ← N⁻ᵀv
-    pub(crate) fn from_eigen(&self, v: &mut [T]) {
+    /// `v ← N⁻ᵀv`, reusing an optional `ResidueCache` on `Q`.
+    pub(crate) fn from_eigen_cached(
+        &self,
+        v: &mut [T],
+        q_cache: Option<&mut ResidueCache>,
+    ) {
         let m = self.dc.len();
         let (t, xy) = v.split_at_mut(m);
         let (x, y) = xy.split_at_mut(m);
@@ -1591,12 +1606,27 @@ impl<T: FloatT> OpRelEntropyRows<T> {
             x[i] -= self.dc[i] * t[i];
             y[i] -= self.dk[i] * t[i];
         }
-        self.parts(&self.q, v, false);
+        congruence_parts_cached(self.n, &self.q, v, false, q_cache);
+    }
+
+    /// v ← N⁻ᵀv
+    pub(crate) fn from_eigen(&self, v: &mut [T]) {
+        self.from_eigen_cached(v, None);
     }
 }
 
 /// Each of the three svec parts of v ← BᵀMB (`left_t`) or BMBᵀ.
 fn congruence_parts<T: FloatT>(n: usize, b: &[T], v: &mut [T], left_t: bool) {
+    congruence_parts_cached(n, b, v, left_t, None);
+}
+
+fn congruence_parts_cached<T: FloatT>(
+    n: usize,
+    b: &[T],
+    v: &mut [T],
+    left_t: bool,
+    cache: Option<&mut ResidueCache>,
+) {
     let m = n * (n + 1) / 2;
     let nn = n * n;
     if !T::IS_MPFR && n >= 64 {
@@ -1616,9 +1646,19 @@ fn congruence_parts<T: FloatT>(n: usize, b: &[T], v: &mut [T], left_t: bool) {
         x.resize(nn, T::zero());
         tmp.resize(nn, T::zero());
         out.resize(nn, T::zero());
+        let mut local_cache = ResidueCache::default();
+        let b_cache = cache.unwrap_or(&mut local_cache);
         for part in v.chunks_exact_mut(m) {
             smat(n, part, &mut x[..nn]);
-            congruence(n, b, &x[..nn], left_t, &mut tmp[..nn], &mut out[..nn]);
+            congruence_cached(
+                n,
+                b,
+                &x[..nn],
+                left_t,
+                &mut tmp[..nn],
+                &mut out[..nn],
+                Some(b_cache),
+            );
             svec(n, &out[..nn], part);
         }
     });
@@ -2038,6 +2078,11 @@ impl<T: FloatT> OpRelEntropyCone<T> {
             alpha *= settings.linesearch_backtrack_step;
         }
         None
+    }
+
+    pub(crate) fn free_factors(&self) -> (matrix_free::Curvature<'_, T>, &[T], T) {
+        let oracle = self.data.at_s.as_ref().expect("scaling oracle");
+        (matrix_free::Curvature::new(oracle), &self.data.lzi, self.data.μ)
     }
 
     pub(crate) fn rows(&self) -> &OpRelEntropyRows<T> {

@@ -169,17 +169,6 @@ pub(super) fn gemm_jobs<T: FloatT>(n: usize, jobs: &mut [(bool, bool, &[T], &[T]
         return;
     }
     let work = jobs.len() * n * n * n;
-    let ways = if !T::IS_MPFR && n >= GEMM_TILE {
-        tasks::<T>(work, jobs.len() * n.div_ceil(GEMM_TILE)).min(2 * rayon::current_num_threads())
-    } else {
-        1
-    };
-    let len = if ways <= 1 {
-        n
-    } else {
-        n.div_ceil(ways.div_ceil(jobs.len())).max(GEMM_TILE).min(n)
-    };
-    let tiles = n.div_ceil(len);
     let (ni, t) = (n as i32, |x: bool| if x { b'T' } else { b'N' });
     let mul = |ta, tb, a: &[T], b: &[T], out: &mut [T], cols: usize| {
         T::xgemm(
@@ -198,6 +187,43 @@ pub(super) fn gemm_jobs<T: FloatT>(n: usize, jobs: &mut [(bool, bool, &[T], &[T]
             ni,
         );
     };
+    if T::IS_MPFR {
+        if jobs.len() == 1 {
+            let ways = tasks::<T>(work, usize::MAX);
+            let (ta, tb, a, b, c) = &mut jobs[0];
+            crate::algebra::with_split_hint(ways, || mul(*ta, *tb, a, b, &mut c[..n * n], n));
+            return;
+        }
+        let job_ways = tasks::<T>(work, jobs.len());
+        if job_ways <= 1 {
+            let split = tasks::<T>(n * n * n, usize::MAX);
+            for (ta, tb, a, b, c) in jobs {
+                crate::algebra::with_split_hint(split, || mul(*ta, *tb, a, b, &mut c[..n * n], n));
+            }
+            return;
+        }
+        let per_job = (tasks::<T>(work, usize::MAX) / job_ways.max(1)).max(1);
+        let outs: Vec<Out<T>> = jobs.iter_mut().map(|j| Out(j.4.as_mut_ptr())).collect();
+        let ins: Vec<(bool, bool, &[T], &[T])> = jobs.iter().map(|j| (j.0, j.1, j.2, j.3)).collect();
+        items::<T>(jobs.len(), work, |item| {
+            let (ta, tb, a, b) = ins[item];
+            // SAFETY: each item owns its distinct output slice `jobs[item].4`.
+            let out = unsafe { std::slice::from_raw_parts_mut(outs[item].0, n * n) };
+            crate::algebra::with_split_hint(per_job, || mul(ta, tb, a, b, out, n));
+        });
+        return;
+    }
+    let ways = if n >= GEMM_TILE {
+        tasks::<T>(work, jobs.len() * n.div_ceil(GEMM_TILE)).min(2 * rayon::current_num_threads())
+    } else {
+        1
+    };
+    let len = if ways <= 1 {
+        n
+    } else {
+        n.div_ceil(ways.div_ceil(jobs.len())).max(GEMM_TILE).min(n)
+    };
+    let tiles = n.div_ceil(len);
     // Most calls are a single small product. The unsplit paths need
     // neither the pointer arrays nor shared access to mutable outputs.
     if tiles == 1 && (ways <= 1 || jobs.len() == 1) {
@@ -580,23 +606,24 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
     }
     // One exact symmetric product (residue operands encoded once), else
     // exact dots: either way each entry is one exact sum rounded once.
-    let mut packed = zeros::<T>(n * (n + 1) / 2);
-    let ways = tasks::<T>(n * n * n / 2, usize::MAX);
-    let exact = crate::algebra::with_split_hint(ways, || {
-        T::xgemm_upper_exact(b'T', b'N', n, n, n, &li, n, &li, n, &mut packed, None, None)
-    });
-    if exact {
-        drop(li);
-        let mut out = zeros::<T>(n * n);
-        pieces::<T>(&mut out, n, n * n, |j, oc| {
-            oc[..=j].copy_from_slice(&packed[j * (j + 1) / 2..j * (j + 1) / 2 + j + 1]);
-            for i in j + 1..n {
-                oc[i] = packed[i * (i + 1) / 2 + j];
-            }
+    if T::residue_product_applies(n, n, n) {
+        let mut packed = zeros::<T>(n * (n + 1) / 2);
+        let ways = tasks::<T>(n * n * n / 2, usize::MAX);
+        let exact = crate::algebra::with_split_hint(ways, || {
+            T::xgemm_upper_exact(b'T', b'N', n, n, n, &li, n, &li, n, &mut packed, None, None)
         });
-        return finite(&packed).then_some(out);
+        if exact {
+            drop(li);
+            let mut out = zeros::<T>(n * n);
+            pieces::<T>(&mut out, n, n * n, |j, oc| {
+                oc[..=j].copy_from_slice(&packed[j * (j + 1) / 2..j * (j + 1) / 2 + j + 1]);
+                for i in j + 1..n {
+                    oc[i] = packed[i * (i + 1) / 2 + j];
+                }
+            });
+            return finite(&packed).then_some(out);
+        }
     }
-    drop(packed);
     let mut out = zeros::<T>(n * n);
     pieces::<T>(&mut out, n, n * n * n / 6, |j, oc| {
         for i in j..n {
@@ -778,11 +805,23 @@ pub(super) fn congruence<T: FloatT>(
     tmp: &mut [T],
     out: &mut [T],
 ) {
+    congruence_cached(n, b, m, left_t, tmp, out, None);
+}
+
+pub(super) fn congruence_cached<T: FloatT>(
+    n: usize,
+    b: &[T],
+    m: &[T],
+    left_t: bool,
+    tmp: &mut [T],
+    out: &mut [T],
+    cache_a: Option<&mut crate::algebra::ResidueCache>,
+) {
     if T::IS_MPFR && n > 0 {
         let ta = if left_t { b'T' } else { b'N' };
         let ways = tasks::<T>(2 * n * n * n, usize::MAX);
         let exact = crate::algebra::with_split_hint(ways, || {
-            T::xcongruence_exact(ta, n, n, b, n, m, n, out, true, None, None)
+            T::xcongruence_exact(ta, n, n, b, n, m, n, out, true, None, cache_a)
         });
         if exact {
             for j in 0..n {
@@ -803,11 +842,9 @@ pub(super) fn congruence<T: FloatT>(
     symmetrize(n, out);
 }
 
-// A panel's rounding boundaries must not depend on the number of workers.
-// Below four panels the direct substitution avoids strided gathers.
-const DOT_PANEL_MIN: usize = 4 * BASE;
+pub(super) const DOT_PANEL_MIN: usize = 4 * BASE;
 
-fn mirror_lower<T: FloatT>(n: usize, a: &mut [T]) {
+pub(super) fn mirror_lower<T: FloatT>(n: usize, a: &mut [T]) {
     for j in 1..n {
         for i in 0..j {
             a[j * n + i] = a[i * n + j];
@@ -1325,6 +1362,7 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
     // backtrack. Several cones can already be searching concurrently.
     let window = if T::IS_MPFR { 4 } else { pool_ways };
     let mut at = None;
+    let mut saved: Vec<(T, O)> = Vec::new();
     let αs = if αmax <= αmin {
         T::zero()
     } else {
@@ -1355,6 +1393,13 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
                     found = batch[i];
                     work.waxpby(T::one(), s, found, ds);
                     at = Some((found, trials[i].take().unwrap()));
+                    // Retain valid prebuilt oracles at smaller step lengths in
+                    // this batch so the dual backtrack reuses them directly.
+                    for k in i + 1..batch.len() {
+                        if let Some(o) = trials[k].take() {
+                            saved.push((batch[k], o));
+                        }
+                    }
                     break;
                 }
             }
@@ -1388,7 +1433,15 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
             let a = α.min(αs);
             if at.as_ref().is_none_or(|(b, _)| *b != a) {
                 work.waxpby(T::one(), s, a, ds);
-                at = make_oracle(work).map(|o| (a, o));
+                if !(work.dot(&wz) > T::zero()) {
+                    α *= step;
+                    continue;
+                }
+                if let Some(pos) = saved.iter().position(|(b, _)| *b == a) {
+                    at = Some(saved.swap_remove(pos));
+                } else {
+                    at = make_oracle(work).map(|o| (a, o));
+                }
             }
             if at.as_mut().is_some_and(|(_, o)| dual_ok(o, work, &wz, cg)) {
                 αz = α;
@@ -1412,18 +1465,33 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
             let (part, rest) = remaining.split_at(width.min(remaining.len()));
             remaining = rest;
             width *= 2;
-            let inner_trials = split && part.len() < pool_ways;
-            let trials: Vec<(bool, u32)> = part
-                .par_iter()
+            let prebuilt: Vec<(T, Option<O>)> = part
+                .iter()
                 .map(|&a| {
+                    let o = saved
+                        .iter()
+                        .position(|(b, _)| *b == a)
+                        .map(|pos| saved.swap_remove(pos).1);
+                    (a, o)
+                })
+                .collect();
+            let inner_trials = split && part.len() < pool_ways;
+            let trials: Vec<(bool, u32)> = prebuilt
+                .into_par_iter()
+                .map(|(a, cached)| {
                     let _inner = inner_trials.then(sdpx_arithmetic::inner_parallel::Guard::enter);
                     let mut p = vec![T::zero(); s.len()];
                     p.waxpby(T::one(), s, a, ds);
                     let mut q = vec![T::zero(); z.len()];
                     q.waxpby(T::one(), z, a, dz);
                     let mut local_cg = start;
-                    let ok =
-                        make_oracle(&p).is_some_and(|mut o| dual_ok(&mut o, &p, &q, &mut local_cg));
+                    // Necessary Dikin condition <p, q> > 0 before constructing an O(n^3) oracle.
+                    if !(p.dot(&q) > T::zero()) {
+                        return (false, local_cg);
+                    }
+                    let ok = cached
+                        .or_else(|| make_oracle(&p))
+                        .is_some_and(|mut o| dual_ok(&mut o, &p, &q, &mut local_cg));
                     (ok, local_cg)
                 })
                 .collect();
