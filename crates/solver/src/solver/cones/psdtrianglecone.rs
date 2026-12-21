@@ -107,7 +107,12 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
             Some(i) => sets[..=i].rotate_right(1),
             None => {
                 sets.insert(0, PsdWork::new(n));
-                let budget = WORK_BYTES / std::mem::size_of::<T>();
+                let work_bytes = if T::IS_MPFR {
+                    WORK_BYTES_MPFR
+                } else {
+                    WORK_BYTES
+                };
+                let budget = work_bytes / std::mem::size_of::<T>();
                 // Most recent first; the current set is always kept.
                 let mut used = 0;
                 let keep = sets
@@ -125,7 +130,11 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
 }
 
 /// Estimated bytes of dense cone scratch retained per thread and scalar type.
-const WORK_BYTES: usize = 8 << 20;
+/// Wide-precision mixed-correlator problems hold 8–15 distinct cone orders whose
+/// combined working set is ~20–35 MiB/thread; keeping them resident avoids
+/// continuous multi-MB mmap/munmap page-fault churn across iterations.
+const WORK_BYTES: usize = 16 << 20;
+const WORK_BYTES_MPFR: usize = 24 << 20;
 
 pub struct PSDTriangleCone<T> {
     pub(crate) n: usize,                  // matrix dimension, i.e. matrix is n × n
@@ -972,11 +981,11 @@ where
     }
 
     fn mul_W(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
-        mul_Wx_inner(is_transpose, y, x, α, β, &self.data.R)
+        mul_Wx_inner(is_transpose, y, x, α, β, &self.data.R, None)
     }
 
     fn mul_Winv(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
-        mul_Wx_inner(is_transpose, y, x, α, β, &self.data.Rinv)
+        mul_Wx_inner(is_transpose, y, x, α, β, &self.data.Rinv, None)
     }
 }
 
@@ -1050,7 +1059,15 @@ impl<T: FloatT> PSDTriangleCone<T> {
     }
 }
 
-fn mul_Wx_inner<T>(is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T, Rx: &Matrix<T>)
+fn mul_Wx_inner<T>(
+    is_transpose: MatrixShape,
+    y: &mut [T],
+    x: &[T],
+    α: T,
+    β: T,
+    Rx: &Matrix<T>,
+    cache_a: Option<&mut ResidueCache>,
+)
 where
     T: FloatT,
 {
@@ -1102,6 +1119,7 @@ where
             α,
             β,
             Rx,
+            cache_a,
             &mut w.mat1,
             &mut w.mat2,
             &mut w.svd.Vt,
@@ -1116,6 +1134,7 @@ fn mul_Wx_mat<T>(
     is_transpose: MatrixShape,
     x: &[T],
     Rx: &Matrix<T>,
+    cache_a: Option<&mut ResidueCache>,
     workmat1: &mut Matrix<T>,
     workmat2: &mut Matrix<T>,
     workmat3: &mut Matrix<T>,
@@ -1142,19 +1161,22 @@ where
     } else {
         match is_transpose {
             MatrixShape::T => {
-                if !congruence_exact_sym(Y, Rx, false, X, None, None) {
+                if !congruence_exact_sym(Y, Rx, false, X, None, cache_a) {
                     tmp.mul(X, &Rx.t(), T::one(), T::zero());
                     pooled_gemm_sym(Y, Rx, tmp, None);
                 }
             }
             MatrixShape::N => {
-                if !congruence_exact_sym(Y, Rx, true, X, None, None) {
+                if !congruence_exact_sym(Y, Rx, true, X, None, cache_a) {
                     tmp.mul(&Rx.t(), X, T::one(), T::zero());
                     pooled_gemm_sym(Y, tmp, Rx, None);
                 }
             }
         }
-        false
+        // Both `congruence_exact_sym` and `pooled_gemm_sym` mirror the exact
+        // upper triangle into the lower triangle, so `upper_to_svec` is exact
+        // without redundant `(Y[i,j] + Y[j,i]) * 0.5` averaging.
+        true
     };
     crate::receipt::finish("cone_wprod", __ts);
     upper_only
@@ -1168,13 +1190,14 @@ fn mul_Wx_scratch<T>(
     α: T,
     β: T,
     Rx: &Matrix<T>,
+    cache_a: Option<&mut ResidueCache>,
     workmat1: &mut Matrix<T>,
     workmat2: &mut Matrix<T>,
     workmat3: &mut Matrix<T>,
 ) where
     T: FloatT,
 {
-    let upper_only = mul_Wx_mat(is_transpose, x, Rx, workmat1, workmat2, workmat3);
+    let upper_only = mul_Wx_mat(is_transpose, x, Rx, cache_a, workmat1, workmat2, workmat3);
     let Y = &*workmat2;
     if α == T::one() && β == T::zero() {
         if upper_only {
@@ -1300,6 +1323,7 @@ fn kkt_bounds<T: FloatT>(
             T::one(),
             T::zero(),
             &f.R,
+            None,
             mat1,
             mat2,
             &mut svd.Vt,
@@ -1383,6 +1407,7 @@ where
         },
         direction,
         rx,
+        None,
         wm1,
         wm2,
         wm3,
@@ -1578,7 +1603,7 @@ fn admits_component<T: FloatT>(
     } else {
         MatrixShape::N
     };
-    mul_Wx_mat(shape, direction, rx, wm1, wm2, wm3);
+    mul_Wx_mat(shape, direction, rx, None, wm1, wm2, wm3);
     lrscale_symmetric(wm2, Λisqrt);
     admits(wm2, α, &mut wm1.data)
 }

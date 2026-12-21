@@ -69,6 +69,14 @@ pub(super) fn rec_factor_min<T: FloatT>() -> usize {
     }
 }
 #[inline]
+pub(super) fn y_panel_min<T: FloatT>() -> usize {
+    if T::precision_bits() >= 512 {
+        48
+    } else {
+        64
+    }
+}
+#[inline]
 pub(super) fn rec_base<T: FloatT>() -> usize {
     if T::precision_bits() >= 512 {
         64
@@ -1054,28 +1062,32 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 crate::receipt::finish("arrow.contribution", timer);
             };
             if let Some(ranks) = &self.ranks {
-                // The leaf products have already been formed in parallel.
-                // Pass just the triangle, without a separate receive copy.
+                // Compute each rank's leaf contributions into a local triangle
+                // concurrently BEFORE the ordered reduction, so MPI ranks do
+                // not serialize `subtract_contributions` across the Bcast chain.
                 let timer = crate::receipt::start();
-                self.border.resize(triangular_number(t), T::zero());
-                let unpack = |s: &mut [T], packed: &[T]| {
-                    for (j, col) in s.chunks_mut(t).enumerate() {
-                        let start = triangular_number(j);
-                        col[..=j].copy_from_slice(&packed[start..start + j + 1]);
-                    }
-                };
-                LeafRanks::ordered(Some(ranks), &mut self.border, |packed| {
-                    if !ranks.is_root() {
-                        unpack(s, packed);
-                    }
-                    apply(s);
+                let tri_t = triangular_number(t);
+                let mut local_s = vec![T::zero(); t * t];
+                apply(&mut local_s);
+                self.border.resize(tri_t, T::zero());
+                if ranks.is_root() {
                     for (j, col) in s.chunks(t).enumerate() {
                         let start = triangular_number(j);
-                        packed[start..start + j + 1].copy_from_slice(&col[..=j]);
+                        self.border[start..start + j + 1].copy_from_slice(&col[..=j]);
+                    }
+                }
+                LeafRanks::ordered(Some(ranks), &mut self.border, |packed| {
+                    for (j, col) in local_s.chunks(t).enumerate() {
+                        let start = triangular_number(j);
+                        for (dst, &delta) in packed[start..start + j + 1].iter_mut().zip(&col[..=j])
+                        {
+                            *dst += delta;
+                        }
                     }
                 });
-                if ranks.world.rank() + 1 < ranks.world.size() {
-                    unpack(s, &self.border);
+                for (j, col) in s.chunks_mut(t).enumerate() {
+                    let start = triangular_number(j);
+                    col[..=j].copy_from_slice(&self.border[start..start + j + 1]);
                 }
                 crate::receipt::finish("arrow.border_sum", timer);
             } else {

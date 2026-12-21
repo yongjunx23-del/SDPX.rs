@@ -296,7 +296,16 @@ impl<T: FloatT> Leaf<T> {
                 ip::weight(T::precision_bits() as usize) * (width * width / 2 * columns) as u128;
             ip::tasks_if(true, work, columns) > 1
         };
-        if rows && width >= rec_factor_min::<T>() {
+        let use_panel = rows
+            && (width >= rec_factor_min::<T>()
+                || (width >= y_panel_min::<T>()
+                    && self.coupled.len() >= 32
+                    && T::residue_product_applies(
+                        width / 2,
+                        self.coupled.len().min(Y_PANEL),
+                        width / 2,
+                    )));
+        if use_panel {
             // Per-column dots read the whole factor once per coupled column;
             // a panel reads it once. Panels run in turn, with the pool's
             // workers for a split leaf (as the factor's own products) or
@@ -533,7 +542,12 @@ pub(super) fn one_wave_chunks(work: &[f64], workers: usize, cap: usize) -> Vec<u
 /// exact dots took 86% of the phase).
 pub(super) fn residue_contribution<T: FloatT>(leaf: &Leaf<T>) -> bool {
     let (g, q) = (leaf.ids.len(), leaf.coupled.len());
-    T::residue_product_applies(q, q, g) && g * q * q >= 1 << 21
+    let min_ops = if T::precision_bits() >= 512 {
+        1 << 19
+    } else {
+        1 << 21
+    };
+    T::residue_product_applies(q, q, g) && g * q * q >= min_ops
 }
 
 /// Multiply-adds of a leaf's [`contribution_product`].
@@ -565,37 +579,69 @@ pub(super) fn contribution_product<T: FloatT>(
     let (g, q) = (leaf.ids.len(), leaf.coupled.len());
     debug_assert!(leaf.y.len() == g * q);
     let (y, dinv) = (&leaf.y[..], &leaf.factor.dinv);
-    let (mut z, mut product) = (Vec::new(), Vec::new());
+    let mut product = Vec::new();
     match pool {
         // Z and the cleared product of a wide product also take the pool.
-        Some(pool) => pool.install(|| {
-            (0..g * q)
-                .into_par_iter()
-                .with_min_len(g)
-                .map(|e| y[e] * dinv[e % g])
-                .collect_into_vec(&mut z);
-            (0..triangular_number(q))
-                .into_par_iter()
-                .map(|_| T::zero())
-                .collect_into_vec(&mut product);
-        }),
-        None => {
-            z.reserve_exact(g * q);
-            for source in y.chunks(g) {
-                z.extend(source.iter().zip(dinv).map(|(&a, &d)| a * d));
+        Some(pool) => {
+            let mut z = Vec::new();
+            pool.install(|| {
+                (0..g * q)
+                    .into_par_iter()
+                    .with_min_len(g)
+                    .map(|e| y[e] * dinv[e % g])
+                    .collect_into_vec(&mut z);
+                (0..triangular_number(q))
+                    .into_par_iter()
+                    .map(|_| T::zero())
+                    .collect_into_vec(&mut product);
+            });
+            let timer = crate::receipt::start();
+            let exact =
+                T::xgemm_upper_exact(b'T', b'N', q, q, g, y, g, &z, g, &mut product, Some(pool), None);
+            crate::receipt::finish("arrow.residue_contribution", timer);
+            if !exact {
+                for c in 0..q {
+                    for r in 0..=c {
+                        product[r + triangular_number(c)] =
+                            T::dot_slices(&y[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                    }
+                }
             }
-            product = vec![T::zero(); triangular_number(q)];
         }
-    }
-    let timer = crate::receipt::start();
-    let exact = T::xgemm_upper_exact(b'T', b'N', q, q, g, y, g, &z, g, &mut product, pool, None);
-    crate::receipt::finish("arrow.residue_contribution", timer);
-    if !exact {
-        for c in 0..q {
-            for r in 0..=c {
-                product[r + triangular_number(c)] =
-                    T::dot_slices(&y[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
-            }
+        None => {
+            product = vec![T::zero(); triangular_number(q)];
+            crate::algebra::scratch::with_scratch(|z: &mut Vec<T>| {
+                z.resize(g * q, T::zero());
+                for (dst, source) in z[..g * q].chunks_exact_mut(g).zip(y.chunks_exact(g)) {
+                    for ((o, &a), &d) in dst.iter_mut().zip(source).zip(dinv) {
+                        *o = a * d;
+                    }
+                }
+                let timer = crate::receipt::start();
+                let exact = T::xgemm_upper_exact(
+                    b'T',
+                    b'N',
+                    q,
+                    q,
+                    g,
+                    y,
+                    g,
+                    &z[..g * q],
+                    g,
+                    &mut product,
+                    None,
+                    None,
+                );
+                crate::receipt::finish("arrow.residue_contribution", timer);
+                if !exact {
+                    for c in 0..q {
+                        for r in 0..=c {
+                            product[r + triangular_number(c)] =
+                                T::dot_slices(&y[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                        }
+                    }
+                }
+            });
         }
     }
     product

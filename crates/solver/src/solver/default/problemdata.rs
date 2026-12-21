@@ -961,10 +961,11 @@ fn kkt_col_norms_pooled<T: FloatT>(
     let m = A.m;
     let n = A.n;
     let workers = pool.current_num_threads();
-    // Cap per-worker row-max memory at ~256 MiB total; if too wide for that,
-    // use fewer partitions.
+    // Allow up to ~1 GiB transient row-max scratch on wide multi-core nodes so
+    // 512/1024-bit Ruiz equilibration does not stall on 3–6 cores.
     let elem_bytes = std::mem::size_of::<T>().max(1);
-    let max_parts = ((256usize << 20) / (m.max(1) * elem_bytes)).clamp(1, workers);
+    let budget = if workers > 8 { 1024usize << 20 } else { 256usize << 20 };
+    let max_parts = (budget / (m.max(1) * elem_bytes)).clamp(1, workers);
     let parts = max_parts.min(n.max(1));
     if parts <= 1 {
         return kkt_col_norms(P, A, norm_LHS, norm_RHS);
