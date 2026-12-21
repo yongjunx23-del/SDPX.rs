@@ -345,26 +345,22 @@ pub(crate) fn points<T: Scalar + FromStr>(n: usize, p: &Damped<T>) -> Result<Vec
     let mut out = vec![T::zero(); n];
     let mut lower = threshold;
     // These full-precision constants are identical for every density
-    // evaluation. Hoist `1/pi` and `2/b` outside the pole loop.
+    // evaluation. Keep exact `two * z / b` and `two * z * distance / (b * zp)`
+    // so `z = b` evaluates `acos(-1)` exactly, and keep `density_only`
+    // bit-for-bit identical to `density_and_deriv(z).0`.
     let pi = T::PI();
-    let inv_pi = T::one() / pi;
-    let density_scale = -log * inv_pi;
+    let density_scale = -log / pi;
     let half_b = b / two;
     let half = T::one() / two;
-    let two_over_b = two / b;
     let pole_terms: Vec<_> = p
         .poles
         .iter()
-        .map(|&pole| {
-            let distance = b - pole;
-            let ratio = (-pole / distance).sqrt();
-            (pole, distance, ratio, two_over_b * distance)
-        })
+        .map(|&pole| (pole, b - pole, (-pole / (b - pole)).sqrt()))
         .collect();
     let seeds_f64 = (|| -> Option<Vec<f64>> {
         let poles_f: Vec<(f64, f64, f64)> = pole_terms
             .iter()
-            .map(|&(p, d, r, _)| Some((p.to_f64()?, d.to_f64()?, r.to_f64()?)))
+            .map(|&(p, d, r)| Some((p.to_f64()?, d.to_f64()?, r.to_f64()?)))
             .collect::<Option<Vec<_>>>()?;
         if !poles_f
             .iter()
@@ -375,31 +371,33 @@ pub(crate) fn points<T: Scalar + FromStr>(n: usize, p: &Damped<T>) -> Result<Vec
         points_seeds_f64(n, small, 1e-10, b.to_f64()?, log.to_f64()?, &poles_f)
     })();
     for (i, slot) in out.iter_mut().enumerate().skip(small) {
-        let target = number::<T>(i) + half;
+        let index = number::<T>(i);
         let seed = seeds_f64.as_ref().and_then(|s| T::from_f64(s[i]));
         let density_only = |z: T| {
-            let angle = acos(T::one() - z * two_over_b);
+            let two_z = two * z;
+            let angle = acos(T::one() - two_z / b);
             let mut density = density_scale * (((b - z) * z).sqrt() + half_b * angle);
             let mut pole_sum = T::zero();
-            for &(pole, _, ratio, two_dist_over_b) in &pole_terms {
-                pole_sum += acos(T::one() - z * two_dist_over_b / (z - pole)) - ratio * angle;
+            for &(pole, distance, ratio) in &pole_terms {
+                pole_sum += acos(T::one() - two_z * distance / (b * (z - pole))) - ratio * angle;
             }
-            density += pole_sum * inv_pi;
-            density - target
+            density += pole_sum / pi;
+            density - index - half
         };
         let density_and_deriv = |z: T| {
-            let angle = acos(T::one() - z * two_over_b);
+            let two_z = two * z;
+            let angle = acos(T::one() - two_z / b);
             let mut density = density_scale * (((b - z) * z).sqrt() + half_b * angle);
             let mut pole_sum = T::zero();
             let mut slope = -log;
-            for &(pole, _, ratio, two_dist_over_b) in &pole_terms {
-                let inv_zp = T::one() / (z - pole);
-                pole_sum += acos(T::one() - z * two_dist_over_b * inv_zp) - ratio * angle;
-                slope += ratio * inv_zp;
+            for &(pole, distance, ratio) in &pole_terms {
+                let zp = z - pole;
+                pole_sum += acos(T::one() - two_z * distance / (b * zp)) - ratio * angle;
+                slope += ratio / zp;
             }
-            density += pole_sum * inv_pi;
-            let derivative = ((b - z) / z).sqrt() * inv_pi * slope;
-            (density - target, derivative)
+            density += pole_sum / pi;
+            let derivative = ((b - z) / z).sqrt() / pi * slope;
+            (density - index - half, derivative)
         };
         *slot = root_with_seed(lower, b, seed, density_only, density_and_deriv)?;
         lower = *slot;
