@@ -392,6 +392,7 @@ fn rows_at_floor<'a, T: FloatT>(
     x: &[T],
     tol: T,
     linear: impl FnOnce() -> &'a [T],
+    parallel: bool,
 ) -> bool {
     if e.iter().all(|v| v.abs() <= tol) {
         return true;
@@ -464,37 +465,90 @@ fn rows_at_floor<'a, T: FloatT>(
             // product of the symmetric, untransformed Hs gives the *row*
             // needed here, without ever materializing its full matrix.
             let ax = linear();
-            let mut u = vec![T::zero(); z.len()];
-            let mut row = vec![T::zero(); z.len()];
-            (0..e.len()).all(|i| {
-                if e[i].abs() <= tol {
-                    return true;
+            // A matrix-free equation has already been multiplied by Hs⁻¹.
+            // Its scale is |Hs⁻¹| (|A||x| + |b|) + |z|.
+            let free = matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free());
+            let apply = |y: &mut [T], v: &[T]| match &block.scaling {
+                Scaling::Ore(c) => c.hs_prod(y, v),
+                Scaling::OreLimit(c) => c.hs_prod(y, v),
+                Scaling::OreElim(o) if free => o.cone.hess_mul(y, v),
+                Scaling::OreElim(o) => o.cone.hs_prod(y, v),
+                _ => unreachable!(),
+            };
+            let weights: Vec<_> = (0..z.len())
+                .map(|j| if free { ax[j] + b[j].abs() } else { z[j].abs() })
+                .collect();
+            let start = |i: usize| if free { z[i].abs() } else { T::zero() };
+            let passes = |i: usize, h: T| {
+                if free {
+                    let floor = T::epsilon() * h;
+                    floor.is_finite() && e[i].abs() <= floor
+                } else {
+                    within(i, h, ax[i])
                 }
+            };
+            let mut failed: Vec<_> = (0..e.len()).filter(|&i| !(e[i].abs() <= tol)).collect();
+            if T::IS_MPFR {
+                screen_ore_rows(&mut failed, &weights, apply, |i, h| passes(i, start(i) + h));
+            }
+            if failed.is_empty() {
+                return true;
+            }
+            let scratch = || (vec![T::zero(); z.len()], vec![T::zero(); z.len()]);
+            let exact = |(u, row): &mut (Vec<T>, Vec<T>), &i: &usize| {
                 u[i] = T::one();
-                match &block.scaling {
-                    Scaling::Ore(c) => c.hs_prod(&mut row, &u),
-                    Scaling::OreLimit(c) => c.hs_prod(&mut row, &u),
-                    Scaling::OreElim(o) if o.cone.matrix_free() => {
-                        // Both the equation and RHS are scaled by Hs⁻¹.
-                        // The floor therefore uses |Hs⁻¹| (|A||x|+|b|)
-                        // plus |z|, not the scale of the unscaled row.
-                        o.cone.hess_mul(&mut row, &u);
-                        u[i] = T::zero();
-                        let scale = (0..row.len())
-                            .fold(z[i].abs(), |s, j| s + row[j].abs() * (ax[j] + b[j].abs()));
-                        let floor = T::epsilon() * scale;
-                        return floor.is_finite() && e[i].abs() <= floor;
-                    }
-                    Scaling::OreElim(o) => o.cone.hs_prod(&mut row, &u),
-                    _ => unreachable!(),
-                }
+                apply(row, u);
                 u[i] = T::zero();
                 let h = row
                     .iter()
-                    .zip(z)
-                    .fold(T::zero(), |s, (&a, &v)| s + a.abs() * v.abs());
-                within(i, h, ax[i])
-            })
+                    .zip(&weights)
+                    .fold(start(i), |s, (&a, &w)| s + a.abs() * w);
+                passes(i, h)
+            };
+            if parallel && failed.len() > 1 {
+                failed.par_iter().map_init(scratch, exact).all(|ok| ok)
+            } else {
+                let mut work = scratch();
+                failed.iter().all(|i| exact(&mut work, i))
+            }
+        }
+    }
+}
+
+/// For disjoint pieces wₖ of w ≥ 0, Σ |H wₖ| ≤ |H| w componentwise.
+/// Use half the estimate to leave a guard bit at working precision. Cancellation
+/// can only make the screen less effective. Keep the full row check for
+/// every undecided entry, including nonfinite products.
+fn screen_ore_rows<T: FloatT>(
+    failed: &mut Vec<usize>,
+    weights: &[T],
+    apply: impl Fn(&mut [T], &[T]),
+    passes: impl Fn(usize, T) -> bool,
+) {
+    // Bound the number of operator products, and use fewer when the
+    // interleaved partial sums already suffice for all remaining rows.
+    const PARTS: usize = 32;
+    if failed.len() <= PARTS {
+        return;
+    }
+    let mut v = vec![T::zero(); weights.len()];
+    let mut y = v.clone();
+    let mut bound = v.clone();
+    let half: T = (0.5).as_T();
+    for p in 0..PARTS {
+        for j in (p..v.len()).step_by(PARTS) {
+            v[j] = weights[j];
+        }
+        apply(&mut y, &v);
+        failed.retain(|&i| {
+            bound[i] += y[i].abs();
+            !passes(i, half * bound[i])
+        });
+        if failed.is_empty() {
+            return;
+        }
+        for j in (p..v.len()).step_by(PARTS) {
+            v[j] = T::zero();
         }
     }
 }
@@ -545,7 +599,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let r = block.rows.start - offset..block.rows.end - offset;
             let zero = || &linear.get_or_init(|| abs_product(a, x))[r.clone()];
             let (e, z, b) = (&e[r.clone()], &z[r.clone()], &b[r.clone()]);
-            rows_at_floor(block, e, z, b, x, tol, zero)
+            rows_at_floor(block, e, z, b, x, tol, zero, self.pool.is_some())
         };
         let blocks = &self.blocks;
         let floor = match &self.pool {
@@ -1219,4 +1273,38 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::receipt::finish("cones_schur", timer);
         result
     }
+}
+
+#[test]
+fn ore_partition_bound_leaves_cancelled_and_unresolved_rows_for_exact_checks() {
+    use num_traits::{One, Zero};
+    use sdpx_arithmetic::Bits256 as F;
+    let n = 131;
+    let weights = vec![F::one(); n];
+    let mut rows: Vec<_> = (0..n).collect();
+    // The first block has a positive rank-one update and the second
+    // has the same entrywise magnitudes with cancelling signs.
+    let apply = |y: &mut [F], x: &[F]| {
+        let a = x[..64].iter().fold(F::zero(), |a, &b| a + b);
+        let b = x[64..96].iter().fold(F::zero(), |a, &b| a + b)
+            - x[96..128].iter().fold(F::zero(), |a, &b| a + b);
+        for j in 0..n {
+            y[j] = x[j]
+                + match j {
+                    0..64 => a,
+                    64..96 => b,
+                    96..128 => -b,
+                    _ => F::zero(),
+                };
+        }
+    };
+    screen_ore_rows(&mut rows, &weights, apply, |i, h| {
+        let full: F = if i < 128 { 65.0.as_T() } else { F::one() };
+        assert!(h + h <= full);
+        h >= 16.0.as_T()
+    });
+    assert_eq!(rows, (64..n).collect::<Vec<_>>());
+    let mut few = vec![0, 7];
+    screen_ore_rows(&mut few, &weights, |_, _| panic!(), |_, _| true);
+    assert_eq!(few, vec![0, 7]);
 }
