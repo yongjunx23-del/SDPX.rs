@@ -61,11 +61,23 @@ if __name__ == "__main__":
     cli.add_argument("--without-smatrix", action="store_true")
     cli.add_argument("--omp-root", type=Path, help="macOS libomp prefix (default serial generation)")
     args = cli.parse_args()
-    cargo = ["cargo", "build", "--locked", "--offline", "--profile", args.profile]
-    subprocess.run(cargo + ["-p", "sdpx-solver", "--example", "physics"], cwd=ROOT, check=True)
-    subprocess.run(cargo + ["-p", "sdpx-pmp", "--bin", "sdpx-pmp2sdp"], cwd=ROOT, check=True)
-    subprocess.run(cargo + ["-p", "ising3d_navigator"], cwd=ROOT, check=True)
+    # Build all workspace bins, libraries, and the physics example in a single
+    # unified cargo invocation so feature unification compiles sdpx-solver and
+    # gmp-mpfr-sys once instead of rebuilding per-package.
+    cargo = [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--profile",
+        args.profile,
+        "--workspace",
+        "--bins",
+        "--lib",
+        "--example",
+        "physics",
+    ]
+    subprocess.run(cargo, cwd=ROOT, check=True)
     if not args.without_smatrix:
-        subprocess.run(cargo + ["-p", "sdpx-ffi", "--lib"], cwd=ROOT, check=True)
         target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / args.profile
         build_smatrix(target.resolve(), args.omp_root.resolve() if args.omp_root else None)
