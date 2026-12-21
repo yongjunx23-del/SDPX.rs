@@ -85,7 +85,10 @@ where
                 || T::IS_MPFR)
             && sparse_parallel::worthwhile(&data.A)
         {
-            self.sparse_parallel = Some(sparse_parallel::SparseParallel::new(&data.A));
+            self.sparse_parallel = Some(match data.shared_sparse_graph() {
+                Some(graph) => sparse_parallel::SparseParallel::from_graph(graph),
+                None => sparse_parallel::SparseParallel::new(&data.A),
+            });
         }
         if let Some(plan) = &mut self.sparse_parallel {
             plan.configure(&data.A, if is_sampled { None } else { pool });

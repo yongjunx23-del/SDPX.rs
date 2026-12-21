@@ -130,7 +130,9 @@ fn read_indices(
     index_u32: bool,
 ) -> Result<Vec<usize>, SolverError> {
     let elem_bytes = if index_u32 { 4 } else { 8 };
-    let mut out = Vec::with_capacity(count.min(CHUNK_ELEMS));
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| bad("out of memory allocating .sdpxb index vector"))?;
     let mut scratch = vec![0u8; count.min(CHUNK_ELEMS) * elem_bytes];
     let mut remaining = count;
     while remaining > 0 {

@@ -117,10 +117,17 @@ pub(super) fn sparse_schur_pattern<T: FloatT>(
             Scaling::Psd(p) => cliques.push(p.columns.iter().map(|c| c.index).collect()),
             Scaling::OreElim(o) => cliques.push(o.columns.clone()),
             Scaling::Orthant { rows, .. } => {
-                cliques.extend(rows.iter().map(|row| row.iter().map(|&(j, _)| j).collect()))
+                for r in 0..rows.num_rows() {
+                    let mut clique = Vec::with_capacity(rows.row_len(block.rows.start, r));
+                    rows.for_each(block.rows.start, r, |j, _| clique.push(j));
+                    cliques.push(clique);
+                }
             }
             Scaling::SocElim { rows, .. } | Scaling::Psd2Elim { rows, .. } => {
-                let mut union: Vec<usize> = rows.iter().flatten().map(|&(j, _)| j).collect();
+                let mut union: Vec<usize> = Vec::new();
+                for r in 0..rows.num_rows() {
+                    rows.for_each(block.rows.start, r, |j, _| union.push(j));
+                }
                 union.sort_unstable();
                 union.dedup();
                 cliques.push(union);
@@ -439,11 +446,11 @@ pub(super) fn auto_plan<T: FloatT>(
     }
     // Tall orthants and short SOCs use the same reduced primal system.
     if T::IS_MPFR
-        && retained == 0
         && P.nnz() == 0
-        && (1..=2048).contains(&A.n)
         && A.m >= 512
         && A.m >= 4 * A.n
+        && retained == 0
+        && (1..=2048).contains(&A.n)
     {
         let half = (A.nnz() as u128) * 2 >= (A.m as u128) * (A.n as u128);
         let tall_lp = settings.direct_solve_method == "auto"
@@ -454,6 +461,27 @@ pub(super) fn auto_plan<T: FloatT>(
                 .all(|c| matches!(c, SupportedCone::NonnegativeCone(_)));
         if (elim_soc > 0 && half)
             || (tall_lp && ((T::precision_bits() == 256 && A.n <= 64 && half) || orthant_clique(A)))
+        {
+            return (true, None);
+        }
+    }
+    // Many 3D SOCs coupled to a compact dense shared column block (e.g. epigraph
+    // SOCPs with 1 private variable per SOC3 and optional small equality border):
+    // condensed Projected KKT folds the private pivots into the small dense border.
+    if T::IS_MPFR
+        && P.nnz() == 0
+        && elim_soc >= 48
+        && retained <= 64
+        && A.m >= 2 * A.n
+        && A.n >= 32
+    {
+        let dense_cols = (0..A.n)
+            .filter(|&j| (A.colptr[j + 1] - A.colptr[j]) * 4 >= A.m)
+            .count();
+        let private_cols = A.n - dense_cols;
+        if (2..=2048).contains(&dense_cols)
+            && private_cols >= dense_cols
+            && private_cols * 3 == elim_soc
         {
             return (true, None);
         }

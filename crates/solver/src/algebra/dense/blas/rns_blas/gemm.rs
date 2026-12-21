@@ -151,6 +151,58 @@ pub(crate) fn gemm<const N: usize>(
     let residue_bytes = (len_a + if same_operand { 0 } else { len_b }) as u128
         * count as u128
         * if plan.bits <= 24 { 3 } else { 4 };
+    // A tall column-major Gram `AᵀA` (`k >> m`) whose full residue table
+    // exceeds `PACK_GROUP_BYTES` would otherwise split into dozens of tiny
+    // prime groups and re-read/re-chunk `A` on every group. Stream bounded
+    // row tiles into `syrk_panels` instead so every entry of `A` is read once.
+    if cache_b.is_none()
+        && same_operand
+        && !ta_n
+        && tb_n
+        && upper_only
+        && !packed_output
+        && m == n
+        && k >= 4 * m
+        && residue_bytes > PACK_GROUP_BYTES as u128
+    {
+        let tile_rows = ((64usize << 20) / (m * std::mem::size_of::<F<N>>()).max(1))
+            .clamp(256, k);
+        let mut tile = vec![F::<N>::zero(); tile_rows * m];
+        let streamed_ok = syrk_panels(m, 0..m, out, pool, 0, |push| {
+            let mut r0 = 0usize;
+            while r0 < k {
+                let rows = tile_rows.min(k - r0);
+                let dst = &mut tile[..rows * m];
+                if let Some(p) = pool.filter(|p| p.current_num_threads() > 1) {
+                    use rayon::prelude::*;
+                    p.install(|| {
+                        dst.par_chunks_exact_mut(m).enumerate().for_each(|(i, row)| {
+                            let r = r0 + i;
+                            for j in 0..m {
+                                row[j] = av.data[j * av.ld + r];
+                            }
+                        });
+                    });
+                } else {
+                    for (i, row) in dst.chunks_exact_mut(m).enumerate() {
+                        let r = r0 + i;
+                        for j in 0..m {
+                            row[j] = av.data[j * av.ld + r];
+                        }
+                    }
+                }
+                if !push(dst) {
+                    return false;
+                }
+                r0 += rows;
+            }
+            true
+        });
+        if streamed_ok {
+            crate::receipt::finish("rns.gemm.shared_crt", timer);
+            return true;
+        }
+    }
     if cache_b.is_none()
         && packs(len_a)
         && (same_operand || packs(len_b))

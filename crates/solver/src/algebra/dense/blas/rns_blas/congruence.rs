@@ -950,7 +950,58 @@ pub(crate) fn diag_congruence<const N: usize>(
     };
     let work = (m * m * k) as u128 * plan.count() as u128;
     let split = split_plan(pool, work);
-    let entry = match cached.filter(|e| e.bits == plan.bits && e.count >= plan.count()) {
+    let count = plan.count();
+    let elem_res_bytes: u128 = if plan.bits <= 24 { 3 } else { 4 };
+    let full_cache_bytes = (k as u128) * (m as u128) * (count as u128) * elem_res_bytes;
+    let hit = cached.filter(|e| e.bits == plan.bits && e.count >= count);
+    // Avoid allocating multi-gigabyte persistent or ephemeral residue tables
+    // (e.g. 512-bit FixedRows or ArrowLDLSolver scalar leaves on large SOCPs):
+    // when a cache miss would exceed 512 MiB, stream row tiles of <= 128 MiB
+    // of residues instead so every entry of A is encoded once with bounded RAM.
+    const DIAG_CACHE_MAX_BYTES: u128 = 512 << 20;
+    const DIAG_TILE_RES_BYTES: u128 = 128 << 20;
+    if hit.is_none() && full_cache_bytes > DIAG_CACHE_MAX_BYTES && plan.bits <= CACHE_MAX_BITS {
+        let mut dres = take_scratch(count * k);
+        Operand::Chunks(chunk_matrix(dv, lo_d, dd, &plan, &split)).residues_split(
+            &plan,
+            0,
+            count,
+            &mut dres,
+            &split,
+        );
+        let optr = SendValues(out.as_mut_ptr());
+        let scale = 2 * lo_a + lo_d;
+        let k_tile_blocks = ((DIAG_TILE_RES_BYTES
+            / ((DIAG_BLOCK_ROWS as u128) * (m as u128) * (count as u128) * elem_res_bytes).max(1))
+            as usize)
+            .max(1);
+        let k_tile = (k_tile_blocks * DIAG_BLOCK_ROWS).min(k);
+        let result = diag_congruence_streamed(
+            m,
+            k,
+            k_tile,
+            a,
+            lo_a,
+            da,
+            upper_only,
+            &plan,
+            &dres,
+            work,
+            &split,
+            &|o, negative, mag| {
+                let value = if mag.is_empty() {
+                    F::zero()
+                } else {
+                    F::from_scaled_integer(negative, mag, scale)
+                };
+                // SAFETY: every output index `o` is emitted once by one tile.
+                unsafe { *optr.get().add(o) = value };
+            },
+        );
+        release_buffer(dres);
+        return result;
+    }
+    let entry = match hit {
         Some(entry) => entry,
         None => {
             let Operand::Cached(entry) = cache_a.operand(av, lo_a, da, &plan, &split) else {
@@ -959,7 +1010,6 @@ pub(crate) fn diag_congruence<const N: usize>(
             entry
         }
     };
-    let count = plan.count();
     let mut dres = take_scratch(count * k);
     Operand::Chunks(chunk_matrix(dv, lo_d, dd, &plan, &split)).residues_split(
         &plan,
@@ -1179,6 +1229,168 @@ fn diag_congruence_raw(
         }
         total
     };
+    let selected = if upper_only {
+        selection(m, m, true)
+    } else {
+        Vec::new()
+    };
+    let result = crt_tiled_split_raw(
+        plan,
+        total.as_prod_slice(),
+        outputs,
+        &[],
+        outputs,
+        split,
+        &|i, negative, mag| {
+            let o = if selected.is_empty() { i } else { selected[i] };
+            emit(o, negative, mag);
+        },
+    );
+    release_buffer(total);
+    result
+}
+
+/// Row-tiled streaming variant of [`diag_congruence_raw`]: encodes `k_tile`
+/// rows of `a` at a time into a bounded `CachedResidues` buffer, accumulates
+/// each tile's prime products into `total`, and runs CRT once at the end.
+#[allow(clippy::too_many_arguments)]
+fn diag_congruence_streamed<const N: usize>(
+    m: usize,
+    k: usize,
+    k_tile: usize,
+    a: &[F<N>],
+    lo_a: i64,
+    da: i64,
+    upper_only: bool,
+    plan: &Plan,
+    dres: &[f64],
+    work: u128,
+    split: &Split<'_>,
+    emit: &(dyn Fn(usize, bool, &[u64]) + Sync),
+) -> bool {
+    let count = plan.count();
+    let outputs = if upper_only { m * (m + 1) / 2 } else { m * m };
+    let mut tile_blocks = Vec::new();
+    if upper_only {
+        upper_blocks(0..m, &mut tile_blocks);
+    } else {
+        tile_blocks.push((0..m, 0..m));
+    }
+    let largest = tile_blocks
+        .iter()
+        .map(|(r, c)| r.len() * c.len())
+        .max()
+        .unwrap_or(0);
+    let mut total = take_buffer(count * outputs);
+    let mut reusable_res: Option<CachedResidues> = None;
+    let mut compacted: Vec<F<N>> = Vec::new();
+    let lo_win: Windows = lo_a.into();
+    let total_blocks = k.div_ceil(DIAG_BLOCK_ROWS);
+    let ways_max = split_ways(split)
+        .min((work / way_work()).min(usize::MAX as u128) as usize)
+        .max(1);
+
+    let mut r_base = 0usize;
+    while r_base < k {
+        let rows_tile = k_tile.min(k - r_base);
+        let tile_view = View {
+            data: &a[r_base..],
+            rows: rows_tile,
+            cols: m,
+            ld: k,
+        };
+        let av = tile_view.compact(&mut compacted, split);
+        let len = rows_tile * m;
+        let reuse = reusable_res
+            .take()
+            .filter(|r| r.len() == len * count);
+        let res = CachedResidues::from_view(av, &lo_win, da, plan, 0..count, split, reuse);
+        let nblocks = rows_tile.div_ceil(DIAG_BLOCK_ROWS);
+        let rows_per = rows_tile.div_ceil(nblocks);
+        let first_tile = r_base == 0;
+        let base = SendValues(total.as_mut_ptr());
+        let next_q = std::sync::atomic::AtomicUsize::new(0);
+        let ways = ways_max.min(count).max(1);
+        run_ways(split, ways, |_| {
+            let (mut ab, mut cb) = (take_scratch(rows_per * m), take_scratch(rows_per * m));
+            let mut u = take_scratch(largest);
+            loop {
+                let q = next_q.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if q >= count {
+                    break;
+                }
+                // SAFETY: prime `q` is claimed by at most one worker.
+                let sum = unsafe {
+                    std::slice::from_raw_parts_mut(base.get().add(q * outputs), outputs)
+                };
+                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                for b in 0..nblocks {
+                    let (local_r0, rows) = (b * rows_per, rows_per.min(rows_tile - b * rows_per));
+                    ab.clear();
+                    for j in 0..m {
+                        let at = q * len + j * rows_tile + local_r0;
+                        res.extend(at..at + rows, &mut ab);
+                    }
+                    let dq = &dres[q * k + r_base + local_r0..][..rows];
+                    cb.resize(ab.len(), 0.0);
+                    for (dst_col, src_col) in cb.chunks_exact_mut(rows).zip(ab.chunks_exact(rows)) {
+                        residue_product_slice(dst_col, src_col, dq, p, pinv);
+                    }
+                    let overwrite = first_tile && b == 0;
+                    for (r, c) in &tile_blocks {
+                        let (height, cols) = (r.len(), c.len());
+                        int_gemm(
+                            b'T',
+                            b'N',
+                            height,
+                            cols,
+                            rows,
+                            &ab[r.start * rows..],
+                            rows,
+                            &cb[c.start * rows..],
+                            rows,
+                            &mut u[..height * cols],
+                            height,
+                        );
+                        reduce_slice(&mut u[..height * cols], p, pinv);
+                        for (j, column) in c.clone().enumerate() {
+                            let end = if upper_only {
+                                r.end.min(column + 1)
+                            } else {
+                                r.end
+                            };
+                            let offset = if upper_only {
+                                column * (column + 1) / 2
+                            } else {
+                                column * m
+                            };
+                            let seg = end - r.start;
+                            let src = &u[j * height..j * height + seg];
+                            let dst = &mut sum[offset + r.start..offset + end];
+                            if overwrite {
+                                dst.copy_from_slice(src);
+                            } else {
+                                for (x, &val) in dst.iter_mut().zip(src) {
+                                    *x += val;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for v in [ab, cb, u] {
+                release_buffer(v);
+            }
+        });
+        reusable_res = Some(res);
+        r_base += rows_tile;
+    }
+    drop(reusable_res);
+    if total_blocks > 1 {
+        ways_chunks(split, &mut total, outputs, |q, slice| {
+            reduce_slice(slice, plan.p[q], plan.pinv[q]);
+        });
+    }
     let selected = if upper_only {
         selection(m, m, true)
     } else {

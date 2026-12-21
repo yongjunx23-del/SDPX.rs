@@ -47,8 +47,8 @@ fn kernel_equivalence<T: FloatT>() {
     // Exercise the kernel on a deliberately small, cancellation-rich matrix;
     // production's launch threshold is tested separately below.
     let mut plan = SparseParallel::new(&a);
-    let entry_pointer = plan.entries.as_ptr();
-    let row_pointer = plan.rowptr.as_ptr();
+    let entry_pointer = plan.graph.entries.as_ptr();
+    let row_pointer = plan.graph.rowptr.as_ptr();
     let mut cones = CompositeCone::<T>::new(&[NonnegativeConeT(32768)]);
     let scales = [
         T::zero(),
@@ -64,8 +64,8 @@ fn kernel_equivalence<T: FloatT>() {
         let lanes = plan.row_lanes.as_ptr();
         plan.configure(&a, cones.thread_pool());
         assert_eq!(plan.row_lanes.as_ptr(), lanes);
-        assert_eq!(plan.entries.as_ptr(), entry_pointer);
-        assert_eq!(plan.rowptr.as_ptr(), row_pointer);
+        assert_eq!(plan.graph.entries.as_ptr(), entry_pointer);
+        assert_eq!(plan.graph.rowptr.as_ptr(), row_pointer);
         let x: Vec<T> = (0..a.n).map(|j| -num::<T>(j + 1)).collect();
         let mut expected = vec![T::zero(); a.m];
         for (j, xj) in x.iter().enumerate() {
@@ -493,7 +493,7 @@ fn packed_primal_residual_uses_only_sparse_tail_entries() {
     );
     let mut packed = SparseParallel::new_symmetric(&k, 3);
     let mut full = SparseParallel::new_symmetric(&k, 0);
-    assert_eq!(packed.entries.len() + 9, full.entries.len());
+    assert_eq!(packed.graph.entries.len() + 9, full.graph.entries.len());
     for p in [&mut full, &mut packed] {
         p.configure(&k, Some(pool.clone()));
         p.row_lanes = vec![0, 2];
@@ -549,7 +549,7 @@ fn active_row_forward_parity<T: FloatT>(m: usize) {
     }
     let a = CscMatrix::new(m, n, colptr, rowval, nzval);
     let mut plan = SparseParallel::new(&a);
-    assert_eq!(plan.active, sorted);
+    assert_eq!(plan.graph.active, sorted);
     let mut cones = CompositeCone::<T>::new(&[NonnegativeConeT(32768)]);
     let x: Vec<T> = (0..n)
         .map(|j| num::<T>(j + 2) / num::<T>(11) * if j % 3 == 0 { -T::one() } else { T::one() })

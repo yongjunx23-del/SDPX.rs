@@ -156,11 +156,59 @@ impl<T: FloatT> SampledPsd<T> {
 // operator data, not another cone/solver state machine. Retained cone Hessians
 // use the same formulas as their existing mul_Hs implementations.
 
+/// Per-block row-major entries `(column, A position)` for eliminated orthants,
+/// short SOCs, and 2×2 PSDs: either zero-copy slices into the shared
+/// `Arc<SparseGraph>` of `A` or owned inline lists (for compact sampled `A`).
+#[derive(Clone)]
+pub(super) enum BlockRows {
+    Inline(Vec<Vec<(usize, usize)>>),
+    Shared(Arc<crate::algebra::sparse_parallel::SparseGraph>, usize),
+}
+
+impl BlockRows {
+    #[inline]
+    pub(super) fn num_rows(&self) -> usize {
+        match self {
+            Self::Inline(rows) => rows.len(),
+            Self::Shared(_, n) => *n,
+        }
+    }
+
+    #[inline]
+    pub(super) fn row_len(&self, block_start: usize, local_row: usize) -> usize {
+        match self {
+            Self::Inline(rows) => rows[local_row].len(),
+            Self::Shared(graph, _) => graph.row_entries(block_start + local_row).len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each(
+        &self,
+        block_start: usize,
+        local_row: usize,
+        mut f: impl FnMut(usize, usize),
+    ) {
+        match self {
+            Self::Inline(rows) => {
+                for &(col, pos) in &rows[local_row] {
+                    f(col, pos);
+                }
+            }
+            Self::Shared(graph, _) => {
+                for e in graph.row_entries(block_start + local_row) {
+                    f(e.column as usize, e.position as usize);
+                }
+            }
+        }
+    }
+}
+
 enum Scaling<T> {
     Psd(Box<PsdBlock<T>>),
     Orthant {
         w: Vec<T>,
-        rows: Vec<Vec<(usize, usize)>>,
+        rows: BlockRows,
     },
     Zero,
     Soc {
@@ -172,14 +220,14 @@ enum Scaling<T> {
     SocElim {
         w: Vec<T>,
         eta: T,
-        rows: Vec<Vec<(usize, usize)>>,
+        rows: BlockRows,
     },
     /// An eliminated 2×2 PSD cone (3 svec rows): enters the Schur complement
     /// through its explicit 3×3 `W⁻¹` map built from `Rinv` (column-major).
     Psd2Elim {
         r: [T; 4],
         rinv: [T; 4],
-        rows: Vec<Vec<(usize, usize)>>,
+        rows: BlockRows,
     },
     /// A retained operator relative entropy cone: a copy of its factored
     /// scaling for products with Hs (the reduced solver reads the cone).
@@ -264,8 +312,14 @@ pub(crate) struct CondensedKKTSolver<T: FloatT> {
     ore_workspace: ore::OreWorkspace<T>,
     matching_psd: Option<Vec<(usize, usize)>>,
     n: usize,
+    m: usize,
     P: CscMatrix<T>,
-    A: CscMatrix<T>,
+    /// Owned copy of `A` when constructed standalone or for compact sampled `A`.
+    /// `None` when constructed via `new_borrowing_a`, where `DefaultKKTSystem`
+    /// supplies `&data.A` directly without duplicating the matrix.
+    A: Option<CscMatrix<T>>,
+    /// Shared immutable CSR row graph of `A` (reused for `SparseParallel`).
+    shared_graph: Option<Arc<crate::algebra::sparse_parallel::SparseGraph>>,
     blocks: Vec<Block<T>>,
     /// Schur plan of the orthant and eliminated SOC rows (first assembly).
     eliminated: Option<EliminatedRows<T>>,
@@ -341,6 +395,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
 
     /// Keep explicit PSD values unless every PSD uses a sampled operator.
     /// `border` is the retained SOC chosen in the same symbolic pass as the form.
+    #[cfg(test)]
     pub(crate) fn new_with_operator(
         P: &CscMatrix<T>,
         A: &CscMatrix<T>,
@@ -349,6 +404,38 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         settings: &CoreSettings<T>,
         operator: Option<Arc<SampledOperator<T>>>,
         border: Option<usize>,
+    ) -> Self {
+        Self::build(P, A, types, cones, settings, operator, border, None, true)
+    }
+
+    /// Construct a condensed solver that borrows `&data.A` during solve/update
+    /// and shares `shared_graph` with `DefaultResiduals`, eliminating both the
+    /// duplicate CSC copy of `A` and per-block row-entry copies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_borrowing_a(
+        P: &CscMatrix<T>,
+        A: &CscMatrix<T>,
+        types: &[SupportedConeT],
+        cones: &CompositeCone<T>,
+        settings: &CoreSettings<T>,
+        operator: Option<Arc<SampledOperator<T>>>,
+        border: Option<usize>,
+        shared_graph: Option<Arc<crate::algebra::sparse_parallel::SparseGraph>>,
+    ) -> Self {
+        Self::build(P, A, types, cones, settings, operator, border, shared_graph, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        P: &CscMatrix<T>,
+        A: &CscMatrix<T>,
+        types: &[SupportedConeT],
+        cones: &CompositeCone<T>,
+        settings: &CoreSettings<T>,
+        operator: Option<Arc<SampledOperator<T>>>,
+        border: Option<usize>,
+        shared_graph: Option<Arc<crate::algebra::sparse_parallel::SparseGraph>>,
+        own_full_a: bool,
     ) -> Self {
         let (n, m) = (A.n, A.m);
         assert!(n > 0, "condensed KKT requires primal variables");
@@ -371,6 +458,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_) => false,
                 _ => true,
             });
+        // Reuse the shared CSR row graph for orthant / SOC / PSD2 rows when
+        // keeping full A values: eliminates duplicate row-major entry lists.
+        let use_shared_rows = keep_values && shared_graph.is_some();
         let mut retained_indices = Vec::new();
         let mut retained_rows = Vec::new();
         let mut retained_types = Vec::new();
@@ -409,10 +499,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 SupportedCone::PSDTriangleCone(c)
                     if sampled_at[ci].is_none() && eliminated_psd(c.n) =>
                 {
-                    let psd2 = psd2_starts.len();
-                    row_psd2[rows.clone()].fill(psd2 as u32);
-                    psd2_starts.push(rows.start);
-                    psd2_entries.push(vec![Vec::new(); rows.len()]);
+                    if !use_shared_rows {
+                        let psd2 = psd2_starts.len();
+                        row_psd2[rows.clone()].fill(psd2 as u32);
+                        psd2_starts.push(rows.start);
+                        psd2_entries.push(vec![Vec::new(); rows.len()]);
+                    }
                 }
                 SupportedCone::PSDTriangleCone(c) => {
                     let psd = psd_starts.len();
@@ -432,18 +524,22 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     psd_columns.push(Vec::new());
                 }
                 SupportedCone::NonnegativeCone(_) => {
-                    let orthant = orthant_starts.len();
-                    row_orthant[rows.clone()].fill(orthant as u32);
-                    orthant_starts.push(rows.start);
-                    orthant_entries.push(vec![Vec::new(); rows.len()]);
+                    if !use_shared_rows {
+                        let orthant = orthant_starts.len();
+                        row_orthant[rows.clone()].fill(orthant as u32);
+                        orthant_starts.push(rows.start);
+                        orthant_entries.push(vec![Vec::new(); rows.len()]);
+                    }
                 }
                 SupportedCone::SecondOrderCone(c)
                     if eliminated_soc(c.dim) && Some(ci) != border =>
                 {
-                    let soc = soc_starts.len();
-                    row_soc[rows.clone()].fill(soc as u32);
-                    soc_starts.push(rows.start);
-                    soc_entries.push(vec![Vec::new(); rows.len()]);
+                    if !use_shared_rows {
+                        let soc = soc_starts.len();
+                        row_soc[rows.clone()].fill(soc as u32);
+                        soc_starts.push(rows.start);
+                        soc_entries.push(vec![Vec::new(); rows.len()]);
+                    }
                 }
                 c if keep_values && ore_order(c).is_some() => {
                     let ore = ore_starts.len();
@@ -465,81 +561,92 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
         }
         // Pass 2: one scan of A fills every eliminated block's local indices.
-        // A structure-only build keeps values just for non-PSD rows, in a
-        // compact copy that orthant entries address.
+        // Skip entirely when every block is covered by `shared_graph` and no
+        // PSD/ORE/compact copy needs populating.
+        let need_pass2 = !keep_values
+            || !psd_starts.is_empty()
+            || !ore_starts.is_empty()
+            || !use_shared_rows;
         let mut compact_colptr = vec![0];
         let mut compact_rowval = Vec::new();
         let mut compact_nzval = Vec::new();
         let mut psd_last_column = vec![usize::MAX; psd_columns.len()];
         let mut ore_last_column = vec![usize::MAX; ore_columns.len()];
-        for col in 0..n {
-            for p in A.colptr[col]..A.colptr[col + 1] {
-                let row = A.rowval[p];
-                let psd = row_psd[row];
-                if psd != u32::MAX {
-                    let psd = psd as usize;
-                    if psd_last_column[psd] != col {
-                        psd_columns[psd].push(Column {
-                            index: col,
-                            entries: Vec::new(),
-                            sparse: false,
-                            schur_start: 0,
-                            schur_positions: Vec::new(),
-                        });
-                        psd_last_column[psd] = col;
-                    }
-                    // A sampled cone needs the column pattern only.
-                    if !psd_coordinates[psd].is_empty() {
-                        let (i, j) = psd_coordinates[psd][row - psd_starts[psd]];
-                        psd_columns[psd]
-                            .last_mut()
-                            .expect("column pushed above")
-                            .entries
-                            .push(Entry { position: p, i, j });
-                    }
-                    continue;
-                }
-                let position = if keep_values {
-                    p
-                } else {
-                    compact_rowval.push(row);
-                    compact_nzval.push(A.nzval[p]);
-                    compact_rowval.len() - 1
-                };
-                let orthant = row_orthant[row];
-                if orthant != u32::MAX {
-                    let orthant = orthant as usize;
-                    orthant_entries[orthant][row - orthant_starts[orthant]].push((col, position));
-                }
-                let soc = row_soc[row];
-                if soc != u32::MAX {
-                    let soc = soc as usize;
-                    soc_entries[soc][row - soc_starts[soc]].push((col, position));
-                }
-                let psd2 = row_psd2[row];
-                if psd2 != u32::MAX {
-                    let psd2 = psd2 as usize;
-                    psd2_entries[psd2][row - psd2_starts[psd2]].push((col, position));
-                }
-                let ore = row_ore[row];
-                if ore != u32::MAX {
-                    let ore = ore as usize;
-                    if ore_last_column[ore] != col {
-                        if ore_last_column[ore] != usize::MAX {
-                            ore_ptr[ore].push(ore_nz[ore].len());
+        if need_pass2 {
+            for col in 0..n {
+                for p in A.colptr[col]..A.colptr[col + 1] {
+                    let row = A.rowval[p];
+                    let psd = row_psd[row];
+                    if psd != u32::MAX {
+                        let psd = psd as usize;
+                        if psd_last_column[psd] != col {
+                            psd_columns[psd].push(Column {
+                                index: col,
+                                entries: Vec::new(),
+                                sparse: false,
+                                schur_start: 0,
+                                schur_positions: Vec::new(),
+                            });
+                            psd_last_column[psd] = col;
                         }
-                        ore_columns[ore].push(col);
-                        ore_last_column[ore] = col;
+                        // A sampled cone needs the column pattern only.
+                        if !psd_coordinates[psd].is_empty() {
+                            let (i, j) = psd_coordinates[psd][row - psd_starts[psd]];
+                            psd_columns[psd]
+                                .last_mut()
+                                .expect("column pushed above")
+                                .entries
+                                .push(Entry { position: p, i, j });
+                        }
+                        continue;
                     }
-                    ore_nz[ore].push(row - ore_starts[ore]);
-                    ore_apos[ore].push(position);
+                    let position = if keep_values {
+                        p
+                    } else {
+                        compact_rowval.push(row);
+                        compact_nzval.push(A.nzval[p]);
+                        compact_rowval.len() - 1
+                    };
+                    if !use_shared_rows {
+                        let orthant = row_orthant[row];
+                        if orthant != u32::MAX {
+                            let orthant = orthant as usize;
+                            orthant_entries[orthant][row - orthant_starts[orthant]]
+                                .push((col, position));
+                        }
+                        let soc = row_soc[row];
+                        if soc != u32::MAX {
+                            let soc = soc as usize;
+                            soc_entries[soc][row - soc_starts[soc]].push((col, position));
+                        }
+                        let psd2 = row_psd2[row];
+                        if psd2 != u32::MAX {
+                            let psd2 = psd2 as usize;
+                            psd2_entries[psd2][row - psd2_starts[psd2]].push((col, position));
+                        }
+                    }
+                    let ore = row_ore[row];
+                    if ore != u32::MAX {
+                        let ore = ore as usize;
+                        if ore_last_column[ore] != col {
+                            if ore_last_column[ore] != usize::MAX {
+                                ore_ptr[ore].push(ore_nz[ore].len());
+                            }
+                            ore_columns[ore].push(col);
+                            ore_last_column[ore] = col;
+                        }
+                        ore_nz[ore].push(row - ore_starts[ore]);
+                        ore_apos[ore].push(position);
+                    }
+                }
+                if !keep_values {
+                    compact_colptr.push(compact_rowval.len());
                 }
             }
-            compact_colptr.push(compact_rowval.len());
-        }
-        for (ore, &last) in ore_last_column.iter().enumerate() {
-            if last != usize::MAX {
-                ore_ptr[ore].push(ore_nz[ore].len());
+            for (ore, &last) in ore_last_column.iter().enumerate() {
+                if last != usize::MAX {
+                    ore_ptr[ore].push(ore_nz[ore].len());
+                }
             }
         }
         // Pass 3: materialize the per-cone scaling structures.
@@ -553,16 +660,24 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             .zip(ore_nz)
             .zip(ore_apos);
         for (ci, cone) in cones.iter().enumerate() {
+            let block_len = cones.rng_cones[ci].len();
             let scaling = match cone {
                 SupportedCone::PSDTriangleCone(c)
                     if sampled_at[ci].is_none() && eliminated_psd(c.n) =>
                 {
+                    let rows = if let Some(g) = shared_graph.as_ref().filter(|_| use_shared_rows) {
+                        BlockRows::Shared(Arc::clone(g), block_len)
+                    } else {
+                        BlockRows::Inline(
+                            psd2_taken
+                                .next()
+                                .expect("one entry set per eliminated PSD2"),
+                        )
+                    };
                     Scaling::Psd2Elim {
                         r: [T::zero(); 4],
                         rinv: [T::zero(); 4],
-                        rows: psd2_taken
-                            .next()
-                            .expect("one entry set per eliminated PSD2"),
+                        rows,
                     }
                 }
                 SupportedCone::PSDTriangleCone(c) => {
@@ -575,20 +690,37 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     )))
                 }
                 SupportedCone::NonnegativeCone(c) => {
-                    let entries = orthant_taken.next().expect("one entry set per orthant");
+                    let rows = if let Some(g) = shared_graph.as_ref().filter(|_| use_shared_rows) {
+                        BlockRows::Shared(Arc::clone(g), block_len)
+                    } else {
+                        BlockRows::Inline(
+                            orthant_taken
+                                .next()
+                                .expect("one entry set per orthant"),
+                        )
+                    };
                     Scaling::Orthant {
                         w: c.w.clone(),
-                        rows: entries,
+                        rows,
                     }
                 }
                 SupportedCone::ZeroCone(_) => Scaling::Zero,
                 SupportedCone::SecondOrderCone(c)
                     if eliminated_soc(c.dim) && Some(ci) != border =>
                 {
+                    let rows = if let Some(g) = shared_graph.as_ref().filter(|_| use_shared_rows) {
+                        BlockRows::Shared(Arc::clone(g), block_len)
+                    } else {
+                        BlockRows::Inline(
+                            soc_taken
+                                .next()
+                                .expect("one entry set per eliminated SOC"),
+                        )
+                    };
                     Scaling::SocElim {
                         w: c.w.clone(),
                         eta: c.η,
-                        rows: soc_taken.next().expect("one entry set per eliminated SOC"),
+                        rows,
                     }
                 }
                 SupportedCone::SecondOrderCone(c) => Scaling::Soc {
@@ -659,14 +791,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             && operator.is_none()
             && crate::mpi::World::get().is_none()
             && P.nnz() == 0
-            && nr == 0
             && settings.direct_solve_method == "auto"
-            && (!settings.static_regularization_enable
-                || (settings.static_regularization_constant.is_zero()
-                    && settings.static_regularization_proportional.is_zero()))
             && !settings.dynamic_regularization_enable
         {
-            Projected::new(A, &blocks)
+            Projected::new(A, &blocks, &retained_rows)
         } else {
             None
         };
@@ -768,16 +896,28 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             ore_workspace: Default::default(),
             matching_psd: None,
             n,
+            m,
             P: P.clone(),
             A: if only_sampled && world.is_none() {
-                CscMatrix::zeros((A.m, A.n))
+                Some(CscMatrix::zeros((A.m, A.n)))
             } else if keep_values {
-                A.clone()
+                if own_full_a {
+                    Some(A.clone())
+                } else {
+                    None
+                }
             } else {
                 // Structure only for fully sampled blocks: the sampled
                 // operator supplies PSD rows, so only other rows keep values.
-                CscMatrix::new(A.m, A.n, compact_colptr, compact_rowval, compact_nzval)
+                Some(CscMatrix::new(
+                    A.m,
+                    A.n,
+                    compact_colptr,
+                    compact_rowval,
+                    compact_nzval,
+                ))
             },
+            shared_graph: if keep_values { shared_graph } else { None },
             blocks,
             eliminated: None,
             projected,
@@ -967,7 +1107,22 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             && largest_sparse * 4 >= total_work * 3;
     }
 
+    #[cfg(test)]
+    pub(super) fn owned_a(&self) -> &CscMatrix<T> {
+        self.A
+            .as_ref()
+            .expect("CondensedKKTSolver constructed via new_borrowing_a requires caller-supplied A")
+    }
+
+    #[cfg(test)]
     fn assemble(&mut self) -> bool {
+        let owned = self.A.take().expect("owned A required for test assemble");
+        let ok = self.assemble_with_a(&owned);
+        self.A = Some(owned);
+        ok
+    }
+
+    fn assemble_with_a(&mut self, a_mat: &CscMatrix<T>) -> bool {
         // Each original block still contributes in cone order. Its Schur
         // triangle is reusable only while its current scaling also matches.
         let mut owner = Vec::new();
@@ -978,7 +1133,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         if self.parallel_assembly || serial {
             let same = self
                 .matching_psd
-                .get_or_insert_with(|| matching_psd_blocks(&self.blocks, &self.A.nzval));
+                .get_or_insert_with(|| matching_psd_blocks(&self.blocks, &a_mat.nzval));
             for &(i, j) in same.iter() {
                 let (Scaling::Psd(a), Scaling::Psd(b)) =
                     (&self.blocks[i].scaling, &self.blocks[j].scaling)
@@ -1006,7 +1161,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         if self.parallel_assembly {
             let inner_schur = self.inner_schur;
             let inner_sampled = self.inner_sampled;
-            let matrix_values = &self.A.nzval;
+            let matrix_values = &a_mat.nzval;
             // When outer blocks run concurrently on the shared pool, divide
             // CRT prime-splitting ways across all active blocks' dense columns
             // so few-cone problems fill all cores without oversubscribing.
@@ -1183,14 +1338,14 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         while next < count && source(next) == source(index) {
                             next += 1;
                         }
-                        psd.compute_schur(&self.A.nzval, |_, _, k, v| {
+                        psd.compute_schur(&a_mat.nzval, |_, _, k, v| {
                             for _ in index..next {
                                 schur[k] += v;
                             }
                         });
                     } else {
                         psd.add_schur(
-                            &self.A.nzval,
+                            &a_mat.nzval,
                             schur,
                             pool.as_deref(),
                             &mut self.transform_workspace,
@@ -1204,21 +1359,21 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let timer = crate::receipt::start();
         // Orthant and eliminated SOC rows form one Gram BᵀB.
         if let Some(p) = &mut self.projected {
-            if !p.accumulate(schur, &self.blocks, &self.A.nzval, pool.as_deref()) {
+            if !p.accumulate(schur, &self.blocks, &a_mat.nzval, pool.as_deref()) {
                 return false;
             }
         } else {
             let elim = self.eliminated.get_or_insert_with(|| {
-                EliminatedRows::new(&self.blocks, &self.A.nzval, position, pool.as_deref())
+                EliminatedRows::new(&self.blocks, &a_mat.nzval, position, pool.as_deref())
             });
-            elim.accumulate(schur, &self.blocks, &self.A.nzval, pool.as_deref());
+            elim.accumulate(schur, &self.blocks, &a_mat.nzval, pool.as_deref());
         }
         crate::receipt::finish("assemble.elim", timer);
         let timer = crate::receipt::start();
         for block in &self.blocks {
             if let Scaling::OreElim(ore) = &block.scaling {
                 ore.add_schur(
-                    &self.A.nzval,
+                    &a_mat.nzval,
                     schur,
                     pool.as_deref(),
                     &mut self.ore_workspace,
@@ -1410,7 +1565,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
     }
 
-    fn prepare_rhs(&mut self, rhs: &[T]) {
+    fn prepare_rhs(&mut self, a_mat: &CscMatrix<T>, rhs: &[T]) {
         let phase_timer = crate::receipt::start();
         let (bx, bz) = rhs.split_at(self.n);
         let fused = self.fused_sampled();
@@ -1468,7 +1623,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             Self::sparse_gemv(
                 self.mpi_world(),
                 self.sparse_products.as_ref(),
-                &self.A,
+                a_mat,
                 self.a_panel.as_ref(),
                 true,
                 &mut self.workx,
@@ -1482,27 +1637,27 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             *v = bz[row];
         }
         if let Some(p) = &self.projected {
-            p.transform(&mut self.workx, true, self.pool.as_deref());
+            p.transform(&mut self.workx, true, &self.blocks, a_mat, self.pool.as_deref());
         }
         crate::receipt::finish("prepare_rhs", phase_timer);
     }
 
     /// Match the single-rounding CSC row rule in `SparseParallel::output`.
     /// Local and rank-owned rows both include the RHS in the same dot.
-    fn exact_forward(&self) -> bool {
+    fn exact_forward(&self, a_mat: &CscMatrix<T>) -> bool {
         T::IS_MPFR
             && (self.projected.is_some() || self.eliminated.is_some())
             && self.sampled.is_none()
-            && self.A.nnz() >= 4 * self.A.m
+            && a_mat.nnz() >= 4 * a_mat.m
     }
 
-    fn recover_rhs(&mut self, out: &mut [T], rhs: &[T]) -> bool {
-        let exact = self.exact_forward();
+    fn recover_rhs(&mut self, a_mat: &CscMatrix<T>, out: &mut [T], rhs: &[T]) -> bool {
+        let exact = self.exact_forward(a_mat);
         let phase_timer = crate::receipt::start();
         let bz = &rhs[self.n..];
         let (x, z) = out.split_at_mut(self.n);
         if let Some(p) = &self.projected {
-            p.transform(x, false, self.pool.as_deref());
+            p.transform(x, false, &self.blocks, a_mat, self.pool.as_deref());
         }
         let fused = self.fused_sampled();
         if fused {
@@ -1530,7 +1685,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             Self::sparse_gemv(
                 self.mpi_world(),
                 self.sparse_products.as_ref(),
-                &self.A,
+                a_mat,
                 self.a_panel.as_ref(),
                 false,
                 &mut self.workz,
@@ -1579,15 +1734,35 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         finite
     }
 
+    #[cfg(test)]
     fn solve_raw(&mut self, out: &mut [T], rhs: &[T], settings: &CoreSettings<T>) -> bool {
-        self.solve_reduced(out, rhs, settings)
-            && crate::mpi::all_succeeded(self.recover_rhs(out, rhs))
+        let owned = self.A.take().expect("owned A required for test solve_raw");
+        let ok = self.solve_raw_with_a(&owned, out, rhs, settings);
+        self.A = Some(owned);
+        ok
+    }
+
+    fn solve_raw_with_a(
+        &mut self,
+        a_mat: &CscMatrix<T>,
+        out: &mut [T],
+        rhs: &[T],
+        settings: &CoreSettings<T>,
+    ) -> bool {
+        self.solve_reduced(a_mat, out, rhs, settings)
+            && crate::mpi::all_succeeded(self.recover_rhs(a_mat, out, rhs))
     }
 
     /// The reduced half of `solve_raw`: condense `rhs` and solve for
     /// `out[..n]` and the retained rows; `recover_rhs` finishes `out`.
-    fn solve_reduced(&mut self, out: &mut [T], rhs: &[T], settings: &CoreSettings<T>) -> bool {
-        self.prepare_rhs(rhs);
+    fn solve_reduced(
+        &mut self,
+        a_mat: &CscMatrix<T>,
+        out: &mut [T],
+        rhs: &[T],
+        settings: &CoreSettings<T>,
+    ) -> bool {
+        self.prepare_rhs(a_mat, rhs);
         self.reduced.setrhs(&self.workx, &self.retained_rhs);
         let reduced_ok = self.reduced.solve(
             Some(&mut out[..self.n]),
@@ -1599,13 +1774,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
 
     #[cfg(test)]
     fn residual(&mut self, out: &mut [T], rhs: &[T], solution: &[T], reuse_forward: bool) -> T {
-        self.refinement_residual(out, Some(rhs), solution, reuse_forward, None)
+        let a_mat = self.owned_a().clone();
+        self.refinement_residual(&a_mat, out, Some(rhs), solution, reuse_forward, None)
     }
 
     /// With a threshold, the error vector is scratch if the norm passes.
     /// A correction, the rounding-floor check and GMRES always see all rows.
     fn refinement_residual(
         &mut self,
+        a_mat: &CscMatrix<T>,
         out: &mut [T],
         rhs: Option<&[T]>,
         solution: &[T],
@@ -1613,13 +1790,14 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         threshold: Option<T>,
     ) -> T {
         let timer = crate::receipt::start();
-        let r = self.residual_inner(out, rhs, solution, reuse_forward, threshold);
+        let r = self.residual_inner(a_mat, out, rhs, solution, reuse_forward, threshold);
         crate::receipt::finish("residual", timer);
         r
     }
 
     fn residual_inner(
         &mut self,
+        a_mat: &CscMatrix<T>,
         out: &mut [T],
         rhs: Option<&[T]>,
         solution: &[T],
@@ -1629,7 +1807,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // A correction or a Krylov trial always requests a fresh product.
         let reuse_forward = reuse_forward
             && !self.fused_sampled()
-            && ((self.projected.is_none() && self.eliminated.is_none()) || self.exact_forward());
+            && ((self.projected.is_none() && self.eliminated.is_none())
+                || self.exact_forward(a_mat));
         // Aligned partitions: forward and scaling fill only this rank's rows
         // of ez, exchanged once at the end instead of twice.
         let aligned = self.align_sampled_parts();
@@ -1649,7 +1828,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let world = self.mpi_world();
         let Self {
             P,
-            A,
             sampled,
             pool,
             workz,
@@ -1663,6 +1841,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             a_panel,
             ..
         } = self;
+        let A = a_mat;
         // Run the linear halves first on the whole pool. Inside the join below the scaling lanes
         // hold every other worker, so the linear lanes ran on the calling
         // worker alone (Λ27: the 272k-term adjoint took 11.7 ms median).

@@ -724,64 +724,197 @@ impl NullAxis {
     }
 }
 
-// Each column restricted to one cone can be eliminated locally. A change
-// of variables separates the scalar pivots from the dense Schur system.
-// No sparse coupling or second weighted Gram has to be formed.
+/// Per-cone projection mode for eliminating a private variable from a 3D SOC
+/// (plus any purely-private singleton orthant rows touching only that variable).
+enum SingleMode<T> {
+    /// Dense columns share a null direction (`a_axis = ±a_0`): after rotating
+    /// `W⁻¹`, only 1 or 2 projected rows remain.
+    NullAxis {
+        basis: NullAxis,
+        xx: T,
+        xz: T,
+        tail: T,
+        cx: T,
+        cz: T,
+    },
+    /// General 3D SOC without a null axis: exact cancellation-free 3×3 Cholesky
+    /// of `I_3 - p̃ p̃ᵀ / d` composed with `W⁻¹`, yielding 2 or 3 projected rows.
+    General {
+        c_mat: [[T; 3]; 3],
+        v_row: [T; 3],
+        active_rows: u8,
+    },
+}
+
+// Each column restricted to one SOC3 (plus optional singleton orthant rows
+// touching only that column) can be eliminated locally. A congruence transform
+// separates the scalar pivots from the dense shared Schur system without
+// forming any sparse coupling or second weighted Gram.
 struct Single<T> {
     block: usize,
     local: usize,
-    basis: NullAxis,
-    tail: T,
+    /// First private singleton orthant row `(orthant_block, local_row, a_pos)`
+    /// (inline for the common 1-row epigraph case, zero extra heap allocation).
+    priv_orthant: Option<(u32, u32, u32)>,
+    /// Any additional private singleton orthant rows beyond the first.
+    priv_orthant_extra: Vec<(u32, u32, u32)>,
+    /// CSC positions of the private column's 3 entries in its SOC3 block
+    /// (ordered `[0, axis, 3-axis]` for `NullAxis`, `[0, 1, 2]` for `General`).
     aux: [usize; 3],
-    pos: Vec<[usize; 2]>,
+    mode: SingleMode<T>,
     pivot: usize,
     diag: T,
-    cross: Vec<T>,
 }
 
 struct Ortho {
     block: usize,
     row: usize,
 }
+
+/// Source of one virtual row in the unified streamed Gram panel.
+#[derive(Clone, Copy)]
+enum StreamRow {
+    Primary(usize),
+    Secondary(usize),
+    GeneralThird(usize),
+    FixedOrtho(usize),
+}
+
 pub(super) struct Projected<T> {
     fixed: Vec<Ortho>,
     sparse: Vec<Ortho>,
     number: Vec<usize>,
     global: Vec<usize>,
     single: Vec<Single<T>>,
+    /// Narrow shared-support secondary groups (empty when secondary rows are
+    /// merged directly into `stream_rows` for unified panel streaming).
     secondary: Vec<(Vec<usize>, Vec<usize>)>,
-    extra: Vec<T>,
+    /// Virtual rows streamed through `xsyrk_row_panels_exact`.
+    stream_rows: Vec<StreamRow>,
+    /// Bounded streaming panel (`<= 192 MiB`) reused across all Gram passes.
+    stream_panel: Vec<T>,
+    /// Row span `[min_soc_row, max_soc_row)` across all `single` SOC3 blocks.
+    soc_row_min: usize,
+    soc_row_max: usize,
     gram: GramWorkspace<T>,
-    panel: Vec<T>,
     out: Vec<usize>,
 }
 
 impl<T: FloatT> Projected<T> {
-    pub(super) fn new(a: &CscMatrix<T>, blocks: &[Block<T>]) -> Option<Self> {
-        let mut private = vec![usize::MAX; a.n];
-        let mut count = 0;
-        let mut first_row = 0usize;
-        for (idx, b) in blocks.iter().enumerate() {
-            let rows = match &b.scaling {
-                Scaling::SocElim { rows, .. } if rows.len() == 3 => rows,
-                Scaling::Orthant { .. } => continue,
+    pub(super) fn new(
+        a: &CscMatrix<T>,
+        blocks: &[Block<T>],
+        retained_rows: &[usize],
+    ) -> Option<Self> {
+        // Every non-retained block must be an orthant or a 3D eliminated SOC.
+        // Retained blocks (e.g. ZeroCone equalities) are allowed as long as no
+        // private variable touches any retained row.
+        for b in blocks {
+            match &b.scaling {
+                Scaling::SocElim { rows, .. } if rows.num_rows() == 3 => {}
+                Scaling::Orthant { .. }
+                | Scaling::Zero
+                | Scaling::Soc { .. }
+                | Scaling::Ore(_)
+                | Scaling::OreLimit(_) => {}
                 _ => return None,
-            };
-            first_row += rows[0].len();
-            let mut p = None;
-            for &(j, _) in rows.iter().flatten() {
-                let r = &a.rowval[a.colptr[j]..a.colptr[j + 1]];
-                if r[0] >= b.rows.start && r[r.len() - 1] < b.rows.end {
-                    if p.is_some_and(|i| i != j) {
-                        return None;
-                    }
-                    p = Some(j);
-                }
             }
-            private[p?] = idx;
-            count += 1;
         }
         let n = a.n;
+        let m = a.m;
+        // Identify singleton orthant rows (touching exactly one column) so an
+        // epigraph variable touching 1 SOC3 + singleton NN row(s) is recognized
+        // as private and its NN diagonal is folded into the scalar pivot.
+        let mut singleton_orthant: Vec<Option<(u32, u32, u32)>> = vec![None; m];
+        for (bi, b) in blocks.iter().enumerate() {
+            if let Scaling::Orthant { rows, .. } = &b.scaling {
+                for r in 0..rows.num_rows() {
+                    if rows.row_len(b.rows.start, r) == 1 {
+                        let mut pos = 0usize;
+                        rows.for_each(b.rows.start, r, |_, q| pos = q);
+                        if bi <= u32::MAX as usize
+                            && r <= u32::MAX as usize
+                            && pos <= u32::MAX as usize
+                        {
+                            singleton_orthant[b.rows.start + r] =
+                                Some((bi as u32, r as u32, pos as u32));
+                        }
+                    }
+                }
+            }
+        }
+        let mut is_retained = vec![false; m];
+        for &r in retained_rows {
+            is_retained[r] = true;
+        }
+
+        let mut private = vec![usize::MAX; n];
+        let mut is_global = vec![false; n];
+        let mut consumed_orthant = vec![false; m];
+        let mut count = 0usize;
+        let mut first_row = 0usize;
+        let mut priv_nn_first: Vec<Option<(u32, u32, u32)>> = vec![None; n];
+        let mut priv_nn_extra: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+        let mut priv_nn_extra_idx: Vec<usize> = vec![usize::MAX; n];
+
+        for (idx, b) in blocks.iter().enumerate() {
+            let Scaling::SocElim { rows, .. } = &b.scaling else {
+                continue;
+            };
+            first_row += rows.row_len(b.rows.start, 0);
+            let mut p = None;
+            let mut valid = true;
+            for r in 0..3 {
+                rows.for_each(b.rows.start, r, |j, _| {
+                    if !valid || is_global[j] {
+                        return;
+                    }
+                    let col_rows = &a.rowval[a.colptr[j]..a.colptr[j + 1]];
+                    let is_priv = !col_rows.is_empty()
+                        && col_rows.iter().all(|&row| {
+                            !is_retained[row]
+                                && ((row >= b.rows.start && row < b.rows.end)
+                                    || singleton_orthant[row].is_some())
+                        });
+                    if is_priv {
+                        if p.is_some_and(|i| i != j) {
+                            valid = false;
+                            return;
+                        }
+                        p = Some(j);
+                    } else {
+                        is_global[j] = true;
+                    }
+                });
+            }
+            if !valid {
+                return None;
+            }
+            let j = p?;
+            if private[j] != usize::MAX {
+                return None;
+            }
+            private[j] = idx;
+            for &row in &a.rowval[a.colptr[j]..a.colptr[j + 1]] {
+                if let Some(info) = singleton_orthant[row] {
+                    consumed_orthant[row] = true;
+                    if priv_nn_first[j].is_none() {
+                        priv_nn_first[j] = Some(info);
+                    } else {
+                        let slot = if priv_nn_extra_idx[j] == usize::MAX {
+                            let id = priv_nn_extra.len();
+                            priv_nn_extra.push(Vec::new());
+                            priv_nn_extra_idx[j] = id;
+                            id
+                        } else {
+                            priv_nn_extra_idx[j]
+                        };
+                        priv_nn_extra[slot].push(info);
+                    }
+                }
+            }
+            count += 1;
+        }
         let t = n - count;
         // Only build a rectangular panel when the independent pivots
         // outnumber the shared variables and touch most of them.
@@ -797,115 +930,219 @@ impl<T: FloatT> Projected<T> {
             }
         }
 
-        let mut single = Vec::with_capacity(count);
-        let mut wide = Vec::new();
-        let mut links = 0;
+        let mut single_rank1 = Vec::new();
+        let mut single_rank2 = Vec::new();
+        let mut single_general = Vec::new();
+        let mut links = 0usize;
+        let mut pos_buf = vec![usize::MAX; 3 * (t + 1)];
+        let mut soc_row_min = usize::MAX;
+        let mut soc_row_max = 0usize;
+
         for (j, &block) in private.iter().enumerate() {
             if block == usize::MAX {
                 continue;
             }
-            let Scaling::SocElim { rows, .. } = &blocks[block].scaling else {
+            let b = &blocks[block];
+            let Scaling::SocElim { rows, .. } = &b.scaling else {
                 unreachable!()
             };
-            let mut pos = vec![usize::MAX; 3 * (t + 1)];
-            for (r, row) in rows.iter().enumerate() {
-                for &(col, q) in row {
-                    pos[r * (t + 1) + number[col]] = q;
-                }
+            soc_row_min = soc_row_min.min(b.rows.start);
+            soc_row_max = soc_row_max.max(b.rows.end);
+            pos_buf.fill(usize::MAX);
+            for r in 0..3 {
+                rows.for_each(b.rows.start, r, |col, q| {
+                    pos_buf[r * (t + 1) + number[col]] = q;
+                });
             }
-            let (basis, rank) = NullAxis::detect(&pos, &a.nzval, t + 1, |i| i < t)?;
-            links += pos[..t].iter().filter(|&&q| q != usize::MAX).count();
-            let aux = [t, t + basis.axis * (t + 1), t + (3 - basis.axis) * (t + 1)].map(|i| pos[i]);
-            if aux.iter().all(|&q| q == usize::MAX || a.nzval[q].is_zero()) {
-                return None;
-            }
-            let pos = (0..t)
-                .map(|i| [pos[i], pos[i + (3 - basis.axis) * (t + 1)]])
-                .collect();
-            let s = Single {
-                block,
-                local: j,
-                basis,
-                pos,
-                aux,
-                tail: T::zero(),
-                pivot: 0,
-                diag: T::zero(),
-                cross: vec![T::zero(); t],
-            };
-            if rank == 1 {
-                single.push(s);
+            links += pos_buf[..t].iter().filter(|&&q| q != usize::MAX).count();
+            let extra = if priv_nn_extra_idx[j] == usize::MAX {
+                Vec::new()
             } else {
-                wide.push(s);
+                std::mem::take(&mut priv_nn_extra[priv_nn_extra_idx[j]])
+            };
+            if let Some((basis, rank)) = NullAxis::detect(&pos_buf, &a.nzval, t + 1, |i| i < t) {
+                let aux =
+                    [t, t + basis.axis * (t + 1), t + (3 - basis.axis) * (t + 1)].map(|i| pos_buf[i]);
+                if aux.iter().all(|&q| q == usize::MAX || a.nzval[q].is_zero())
+                    && priv_nn_first[j].is_none()
+                {
+                    return None;
+                }
+                let s = Single {
+                    block,
+                    local: j,
+                    priv_orthant: priv_nn_first[j],
+                    priv_orthant_extra: extra,
+                    aux,
+                    mode: SingleMode::NullAxis {
+                        basis,
+                        xx: T::zero(),
+                        xz: T::zero(),
+                        tail: T::zero(),
+                        cx: T::zero(),
+                        cz: T::zero(),
+                    },
+                    pivot: 0,
+                    diag: T::zero(),
+                };
+                if rank == 1 {
+                    single_rank1.push(s);
+                } else {
+                    single_rank2.push(s);
+                }
+            } else {
+                let aux = [t, t + (t + 1), t + 2 * (t + 1)].map(|i| pos_buf[i]);
+                if aux.iter().all(|&q| q == usize::MAX || a.nzval[q].is_zero())
+                    && priv_nn_first[j].is_none()
+                {
+                    return None;
+                }
+                let has_nn = priv_nn_first[j].is_some();
+                single_general.push(Single {
+                    block,
+                    local: j,
+                    priv_orthant: priv_nn_first[j],
+                    priv_orthant_extra: extra,
+                    aux,
+                    mode: SingleMode::General {
+                        c_mat: [[T::zero(); 3]; 3],
+                        v_row: [T::zero(); 3],
+                        active_rows: if has_nn { 3 } else { 2 },
+                    },
+                    pivot: 0,
+                    diag: T::zero(),
+                });
             }
         }
         if links * 2 < count * t {
             return None;
         }
-        let split = single.len();
-        single.append(&mut wide);
-        if crate::receipt::profile_requested() {
-            eprintln!(
-                "LOCAL_GRAM pivots={count} shared={t} rows={}",
-                2 * count - split
-            );
-        }
+        let rank1_end = single_rank1.len();
+        let rank2_end = rank1_end + single_rank2.len();
+        let mut single = Vec::with_capacity(count);
+        single.append(&mut single_rank1);
+        single.append(&mut single_rank2);
+        single.append(&mut single_general);
+
         let mut fixed = Vec::new();
         let mut sparse = Vec::new();
         let mut entries = 0usize;
         for (block, b) in blocks.iter().enumerate() {
             if let Scaling::Orthant { rows, .. } = &b.scaling {
-                for (row, items) in rows.iter().enumerate() {
-                    if items.len() <= t.isqrt() {
+                for row in 0..rows.num_rows() {
+                    if consumed_orthant[b.rows.start + row] {
+                        continue;
+                    }
+                    let len = rows.row_len(b.rows.start, row);
+                    if len == 0 {
+                        continue;
+                    }
+                    if len <= t.isqrt() {
                         sparse.push(Ortho { block, row });
                     } else {
                         fixed.push(Ortho { block, row });
-                        entries += items.len();
+                        entries += len;
                     }
                 }
             }
         }
-        if 4 * entries < t * fixed.len() {
+        if !fixed.is_empty() && 4 * entries < t * fixed.len() {
             return None;
         }
-        let panel = vec![T::zero(); t * (count + fixed.len())];
-        // The second projected row is a multiple of a fixed input row.
-        // Group identical supports so a narrow row never pays for a
-        // full-width Gram. Cap fragmented plans at one dense tail.
+
+        // Check if NullAxis rank-2 secondary rows share narrow column supports.
+        // When supports are fragmented or wide, merge them into the unified
+        // streamed panel so zero extra memory is allocated.
         let mut groups = std::collections::BTreeMap::<Vec<usize>, Vec<usize>>::new();
-        for (i, s) in single.iter().enumerate().skip(split) {
-            let col = s
-                .pos
-                .iter()
-                .enumerate()
-                .filter_map(|(j, p)| (p[1] != usize::MAX).then_some(j))
-                .collect();
+        let mut wide_secondary = false;
+        let max_groups = (rank2_end - rank1_end) / 2;
+        for (i, s) in single.iter().enumerate().take(rank2_end).skip(rank1_end) {
+            let SingleMode::NullAxis { basis, .. } = &s.mode else {
+                unreachable!()
+            };
+            let b = &blocks[s.block];
+            let Scaling::SocElim { rows, .. } = &b.scaling else {
+                unreachable!()
+            };
+            let other = 3 - basis.axis;
+            let mut col = Vec::with_capacity(rows.row_len(b.rows.start, other));
+            rows.for_each(b.rows.start, other, |c, _| {
+                let g = number[c];
+                if g < t {
+                    col.push(g);
+                }
+            });
+            col.sort_unstable();
+            if col.len() * 2 >= t {
+                wide_secondary = true;
+                break;
+            }
             groups.entry(col).or_default().push(i);
+            if groups.len() > max_groups.max(1) {
+                wide_secondary = true;
+                break;
+            }
         }
-        let secondary: Vec<_> = if groups.values().map(Vec::len).sum::<usize>() >= groups.len() * 2
+        let secondary: Vec<_> = if !wide_secondary
+            && !groups.is_empty()
+            && groups.values().map(Vec::len).sum::<usize>() >= groups.len() * 2
         {
             groups.into_iter().collect()
         } else {
-            vec![((0..t).collect(), (split..count).collect())]
+            Vec::new()
         };
-        let extra = vec![
-            T::zero();
-            secondary
-                .iter()
-                .map(|(c, r)| c.len() * r.len())
-                .max()
-                .unwrap_or(0)
-        ];
+
+        let mut stream_rows = Vec::with_capacity(
+            count
+                + if secondary.is_empty() {
+                    rank2_end - rank1_end
+                } else {
+                    0
+                }
+                + (count - rank2_end) * 2
+                + fixed.len(),
+        );
+        for i in 0..count {
+            stream_rows.push(StreamRow::Primary(i));
+        }
+        if secondary.is_empty() {
+            for i in rank1_end..rank2_end {
+                stream_rows.push(StreamRow::Secondary(i));
+            }
+        }
+        for (i, s) in single.iter().enumerate().skip(rank2_end) {
+            stream_rows.push(StreamRow::Secondary(i));
+            if matches!(s.mode, SingleMode::General { active_rows: 3, .. }) {
+                stream_rows.push(StreamRow::GeneralThird(i));
+            }
+        }
+        for i in 0..fixed.len() {
+            stream_rows.push(StreamRow::FixedOrtho(i));
+        }
+
+        if crate::receipt::profile_requested() {
+            eprintln!(
+                "LOCAL_GRAM pivots={count} shared={t} stream_rows={} fixed_ortho={} sparse_ortho={} narrow_sec_groups={} general_soc={}",
+                stream_rows.len(),
+                fixed.len(),
+                sparse.len(),
+                secondary.len(),
+                count - rank2_end
+            );
+        }
+
         Some(Self {
             global,
             single,
             secondary,
-            extra,
+            stream_rows,
+            stream_panel: Vec::new(),
+            soc_row_min,
+            soc_row_max,
             gram: GramWorkspace::new(t, true, false),
             number,
             fixed,
             sparse,
-            panel,
             out: Vec::new(),
         })
     }
@@ -939,66 +1176,140 @@ impl<T: FloatT> Projected<T> {
         pool: Option<&rayon::ThreadPool>,
     ) -> bool {
         let t = self.global.len();
-        let n = self.single.len();
         let timer = crate::receipt::start();
-        let project = |(s, panel): (&mut Single<T>, &mut [T])| {
+        let project = |s: &mut Single<T>| {
             let Scaling::SocElim { w, eta, .. } = &blocks[s.block].scaling else {
                 unreachable!()
             };
-            let basis = s.basis;
-            let rotate = basis.rotate(w, eta.recip());
             let value = |q: usize| if q == usize::MAX { T::zero() } else { a[q] };
-            // For a private column p and a shared panel G, use
-            // d=pᵀp, V=pᵀG/d and ĜᵀĜ=Gᵀ(I−ppᵀ/d)G. Build Ĝ through
-            // two orthogonal directions normal to p, avoiding downdates.
-            let [x, y, z] = s.aux.map(value);
-            let [ax, b, c] = rotate(x, y, z);
-            let r2 = b.mul_add(b, c * c);
-            let d = ax.mul_add(ax, r2);
-            if !(d > T::zero()) {
-                return false;
-            }
-            s.diag = d;
-            let inv = d.recip();
-            let (u, v, w) = if r2.is_zero() {
-                (T::zero(), T::one(), T::zero())
-            } else {
-                let r = r2.sqrt();
-                let h = d.sqrt().recip();
-                (r * h, -ax * h * (b / r), c / r)
+            let mut c_nn = T::zero();
+            let mut add_nn = |(ob, or, q): (u32, u32, u32)| {
+                let Scaling::Orthant { w: ow, .. } = &blocks[ob as usize].scaling else {
+                    unreachable!()
+                };
+                let ratio = a[q as usize] / ow[or as usize];
+                c_nn = ratio.mul_add(ratio, c_nn);
             };
-            // All shared columns are (x, ±x, z) before rotation.
-            // Compose the two maps once, then read only x and z.
-            let one = T::one();
-            let zero = T::zero();
-            let sx = rotate(one, if basis.negative { -one } else { one }, zero)[0];
-            let [zx, zy, _] = rotate(zero, zero, one);
-            let (xx, xz, zz) = (u * sx, T::dot_slices(&[u, v], &[zx, zy]), w * zy);
-            let (cx, cz) = (ax * sx * inv, T::dot_slices(&[ax, b], &[zx, zy]) * inv);
-            s.tail = zz;
-            let left = panel;
-            for (j, &[x, z]) in s.pos.iter().enumerate() {
-                let x = value(x);
-                if z == usize::MAX {
-                    left[j] = xx * x;
-                    s.cross[j] = cx * x;
-                } else {
-                    let z = value(z);
-                    left[j] = xx.mul_add(x, xz * z);
-                    s.cross[j] = cx.mul_add(x, cz * z);
+            if let Some(nn) = s.priv_orthant {
+                add_nn(nn);
+            }
+            for &nn in &s.priv_orthant_extra {
+                add_nn(nn);
+            }
+            match &mut s.mode {
+                SingleMode::NullAxis {
+                    basis,
+                    xx,
+                    xz,
+                    tail,
+                    cx,
+                    cz,
+                    ..
+                } => {
+                    let rotate = basis.rotate(w, eta.recip());
+                    let [x, y, z] = s.aux.map(value);
+                    let [ax, b, c] = rotate(x, y, z);
+                    let s2 = c.mul_add(c, c_nn);
+                    let r2 = b.mul_add(b, s2);
+                    let d = ax.mul_add(ax, r2);
+                    if !(d > T::zero()) {
+                        return false;
+                    }
+                    s.diag = d;
+                    let inv = d.recip();
+                    let (u, v, w_tail) = if r2.is_zero() {
+                        (T::zero(), T::one(), T::zero())
+                    } else {
+                        let r = r2.sqrt();
+                        let h = d.sqrt().recip();
+                        let wt = if s2.is_zero() {
+                            T::zero()
+                        } else {
+                            s2.sqrt() / r
+                        };
+                        (r * h, -ax * h * (b / r), wt)
+                    };
+                    let one = T::one();
+                    let zero = T::zero();
+                    let sx = rotate(one, if basis.negative { -one } else { one }, zero)[0];
+                    let [zx, zy, _] = rotate(zero, zero, one);
+                    *xx = u * sx;
+                    *xz = T::dot_slices(&[u, v], &[zx, zy]);
+                    *tail = w_tail * zy;
+                    *cx = ax * sx * inv;
+                    *cz = T::dot_slices(&[ax, b], &[zx, zy]) * inv;
+                    true
+                }
+                SingleMode::General {
+                    c_mat,
+                    v_row,
+                    active_rows,
+                } => {
+                    let inv_eta = eta.recip();
+                    let tail_w = (T::one() + w[0]).recip();
+                    let m00 = w[0] * inv_eta;
+                    let m01 = -w[1] * inv_eta;
+                    let m02 = -w[2] * inv_eta;
+                    let m11 = (T::one() + w[1] * w[1] * tail_w) * inv_eta;
+                    let m12 = (w[1] * w[2] * tail_w) * inv_eta;
+                    let m22 = (T::one() + w[2] * w[2] * tail_w) * inv_eta;
+                    let winv = [[m00, m01, m02], [m01, m11, m12], [m02, m12, m22]];
+                    let p_raw = s.aux.map(value);
+                    let p = [
+                        T::dot_slices(&winv[0], &p_raw),
+                        T::dot_slices(&winv[1], &p_raw),
+                        T::dot_slices(&winv[2], &p_raw),
+                    ];
+                    let t3 = c_nn;
+                    let t2 = p[2].mul_add(p[2], t3);
+                    let t1 = p[1].mul_add(p[1], t2);
+                    let d = p[0].mul_add(p[0], t1);
+                    if !(d > T::zero()) {
+                        return false;
+                    }
+                    s.diag = d;
+                    let inv = d.recip();
+                    *v_row = [
+                        T::dot_slices(&winv[0], &p) * inv,
+                        T::dot_slices(&winv[1], &p) * inv,
+                        T::dot_slices(&winv[2], &p) * inv,
+                    ];
+                    let zero = T::zero();
+                    let one = T::one();
+                    let mut r_mat = [[zero; 3]; 3];
+                    if t1.is_zero() {
+                        r_mat[0] = [zero, one, zero];
+                        r_mat[1] = [zero, zero, one];
+                        *active_rows = 2;
+                    } else {
+                        let d0 = (d * t1).sqrt().recip();
+                        r_mat[0] = [t1 * d0, -p[0] * p[1] * d0, -p[0] * p[2] * d0];
+                        if t2.is_zero() {
+                            r_mat[1] = [zero, zero, one];
+                            *active_rows = 2;
+                        } else {
+                            let d1 = (t1 * t2).sqrt().recip();
+                            r_mat[1] = [zero, t2 * d1, -p[1] * p[2] * d1];
+                            if t3.is_zero() {
+                                *active_rows = 2;
+                            } else {
+                                r_mat[2] = [zero, zero, (t3 / t2).sqrt()];
+                                *active_rows = 3;
+                            }
+                        }
+                    }
+                    for r in 0..(*active_rows as usize) {
+                        for c in 0..3 {
+                            c_mat[r][c] = T::dot_slices(&r_mat[r], &winv[c]);
+                        }
+                    }
+                    true
                 }
             }
-            true
         };
-        let (top, bottom) = self.panel.split_at_mut(t * n);
-        let ok = match pool {
-            Some(pool) => pool.install(|| {
-                self.single
-                    .par_iter_mut()
-                    .zip(top.par_chunks_mut(t))
-                    .all(project)
-            }),
-            None => self.single.iter_mut().zip(top.chunks_mut(t)).all(project),
+        let ok = match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.single.par_iter_mut().all(project)),
+            None => self.single.iter_mut().all(project),
         };
         if !ok {
             return false;
@@ -1007,31 +1318,16 @@ impl<T: FloatT> Projected<T> {
             schur[s.pivot] = s.diag;
         }
         crate::receipt::finish("elim.project", timer);
+
         let timer = crate::receipt::start();
-        let linear = |(o, dst): (&Ortho, &mut [T])| {
-            let Scaling::Orthant { rows, w } = &blocks[o.block].scaling else {
-                unreachable!()
-            };
-            let v = w[o.row].recip();
-            for &(j, q) in &rows[o.row] {
-                dst[self.number[j]] = v * a[q];
-            }
-        };
-        match pool {
-            Some(pool) => pool.install(|| {
-                self.fixed
-                    .par_iter()
-                    .zip(bottom.par_chunks_mut(t))
-                    .for_each(linear)
-            }),
-            None => self.fixed.iter().zip(bottom.chunks_mut(t)).for_each(linear),
-        }
         for o in &self.sparse {
-            let Scaling::Orthant { rows, w } = &blocks[o.block].scaling else {
+            let b = &blocks[o.block];
+            let Scaling::Orthant { rows, w } = &b.scaling else {
                 unreachable!()
             };
             let v = w[o.row].recip();
-            let items = &rows[o.row];
+            let mut items = Vec::with_capacity(rows.row_len(b.rows.start, o.row));
+            rows.for_each(b.rows.start, o.row, |j, q| items.push((j, q)));
             for (k, &(j, q)) in items.iter().enumerate() {
                 let x = a[q] * v;
                 let col = triangular_number(self.number[j]);
@@ -1042,47 +1338,271 @@ impl<T: FloatT> Projected<T> {
             }
         }
         crate::receipt::finish("elim.orthant", timer);
+
         let timer = crate::receipt::start();
-        let rows = n + self.fixed.len();
-        self.gram
-            .add_upper(rows, &GramSplit::Local, &self.out, schur, pool, |dst| {
-                exact_gram_upper(
-                    t,
-                    rows,
-                    &self.panel,
-                    GramLayout::Rows,
-                    None,
-                    dst,
-                    pool,
-                    None,
-                );
-            });
+        let total_rows = self.stream_rows.len();
+        if total_rows > 0 {
+            let threads = pool.map_or(1, |p| p.current_num_threads());
+            let cap_rows = ((192usize << 20) / (t * std::mem::size_of::<T>()).max(1)).max(128);
+            let target_rows = (96 * threads).max(4096).min(cap_rows).min(total_rows);
+            let panel_elems = target_rows * t;
+            if self.stream_panel.len() < panel_elems {
+                self.stream_panel = pool
+                    .and_then(|p| {
+                        crate::algebra::scratch::spread_vec(panel_elems, |_| T::zero(), p)
+                    })
+                    .unwrap_or_else(|| vec![T::zero(); panel_elems]);
+            }
+            let stream_rows = &self.stream_rows;
+            let single = &self.single;
+            let fixed = &self.fixed;
+            let number = &self.number;
+            let fill_row = |(idx, dst): (usize, &mut [T])| {
+                dst.fill(T::zero());
+                match stream_rows[idx] {
+                    StreamRow::Primary(si) => {
+                        let s = &single[si];
+                        let b = &blocks[s.block];
+                        let Scaling::SocElim { rows, .. } = &b.scaling else {
+                            unreachable!()
+                        };
+                        match &s.mode {
+                            SingleMode::NullAxis { basis, xx, xz, .. } => {
+                                let xx = *xx;
+                                let xz = *xz;
+                                let other = 3 - basis.axis;
+                                if !xx.is_zero() {
+                                    rows.for_each(b.rows.start, 0, |c, q| {
+                                        let g = number[c];
+                                        if g < t {
+                                            dst[g] = xx * a[q];
+                                        }
+                                    });
+                                }
+                                if !xz.is_zero() {
+                                    rows.for_each(b.rows.start, other, |c, q| {
+                                        let g = number[c];
+                                        if g < t {
+                                            dst[g] = xz.mul_add(a[q], dst[g]);
+                                        }
+                                    });
+                                }
+                            }
+                            SingleMode::General { c_mat, .. } => {
+                                let row_c = c_mat[0];
+                                for r in 0..3 {
+                                    let cr = row_c[r];
+                                    if !cr.is_zero() {
+                                        rows.for_each(b.rows.start, r, |c, q| {
+                                            let g = number[c];
+                                            if g < t {
+                                                dst[g] = cr.mul_add(a[q], dst[g]);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StreamRow::Secondary(si) => {
+                        let s = &single[si];
+                        let b = &blocks[s.block];
+                        let Scaling::SocElim { rows, .. } = &b.scaling else {
+                            unreachable!()
+                        };
+                        match &s.mode {
+                            SingleMode::NullAxis { basis, tail, .. } => {
+                                let tail = *tail;
+                                if !tail.is_zero() {
+                                    let other = 3 - basis.axis;
+                                    rows.for_each(b.rows.start, other, |c, q| {
+                                        let g = number[c];
+                                        if g < t {
+                                            dst[g] = tail * a[q];
+                                        }
+                                    });
+                                }
+                            }
+                            SingleMode::General { c_mat, .. } => {
+                                let row_c = c_mat[1];
+                                for r in 0..3 {
+                                    let cr = row_c[r];
+                                    if !cr.is_zero() {
+                                        rows.for_each(b.rows.start, r, |c, q| {
+                                            let g = number[c];
+                                            if g < t {
+                                                dst[g] = cr.mul_add(a[q], dst[g]);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StreamRow::GeneralThird(si) => {
+                        let s = &single[si];
+                        let b = &blocks[s.block];
+                        let Scaling::SocElim { rows, .. } = &b.scaling else {
+                            unreachable!()
+                        };
+                        let SingleMode::General {
+                            c_mat,
+                            active_rows,
+                            ..
+                        } = &s.mode
+                        else {
+                            unreachable!()
+                        };
+                        if *active_rows >= 3 {
+                            let row_c = c_mat[2];
+                            for r in 0..3 {
+                                let cr = row_c[r];
+                                if !cr.is_zero() {
+                                    rows.for_each(b.rows.start, r, |c, q| {
+                                        let g = number[c];
+                                        if g < t {
+                                            dst[g] = cr.mul_add(a[q], dst[g]);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    StreamRow::FixedOrtho(oi) => {
+                        let o = &fixed[oi];
+                        let b = &blocks[o.block];
+                        let Scaling::Orthant { rows, w } = &b.scaling else {
+                            unreachable!()
+                        };
+                        let inv = w[o.row].recip();
+                        rows.for_each(b.rows.start, o.row, |c, q| {
+                            dst[number[c]] = inv * a[q];
+                        });
+                    }
+                }
+            };
+            let mut fill = |row: usize, dst: &mut [T]| {
+                let count = dst.len() / t;
+                let fill_timer = crate::receipt::start();
+                match pool.filter(|p| p.current_num_threads() > 1) {
+                    Some(pool) => pool.install(|| {
+                        dst.par_chunks_exact_mut(t)
+                            .enumerate()
+                            .for_each(|(i, out)| fill_row((row + i, out)));
+                    }),
+                    None => {
+                        for (i, out) in dst.chunks_exact_mut(t).enumerate() {
+                            fill_row((row + i, out));
+                        }
+                    }
+                }
+                crate::receipt::finish("elim.proj_fill", fill_timer);
+                count
+            };
+            let panel = &mut self.stream_panel[..panel_elems];
+            self.gram
+                .add_upper(total_rows, &GramSplit::Local, &self.out, schur, pool, |dst| {
+                    if !T::xsyrk_row_panels_exact(
+                        t,
+                        total_rows,
+                        0..t,
+                        panel,
+                        dst,
+                        pool,
+                        &mut fill,
+                    ) {
+                        let mut full = vec![T::zero(); total_rows * t];
+                        fill(0, &mut full);
+                        exact_gram_upper(
+                            t,
+                            total_rows,
+                            &full,
+                            GramLayout::Rows,
+                            None,
+                            dst,
+                            pool,
+                            None,
+                        );
+                    }
+                });
+        }
         crate::receipt::finish("elim.panel", timer);
+
         let timer = crate::receipt::start();
         for (cols, ids) in &self.secondary {
             let d = cols.len();
             let k = ids.len();
-            let vals = &mut self.extra[..d * k];
-            let fill = |(&i, dst): (&usize, &mut [T])| {
-                let s = &self.single[i];
-                for (&j, v) in cols.iter().zip(dst) {
-                    let q = s.pos[j][1];
-                    *v = if q == usize::MAX {
-                        T::zero()
-                    } else {
-                        s.tail * a[q]
-                    };
-                }
-            };
-            match pool {
-                Some(p) => p.install(|| ids.par_iter().zip(vals.par_chunks_mut(d)).for_each(fill)),
-                None => ids.iter().zip(vals.chunks_mut(d)).for_each(fill),
+            if d == 0 || k == 0 {
+                continue;
             }
+            let mut col_slot = vec![usize::MAX; t];
+            for (slot, &g) in cols.iter().enumerate() {
+                col_slot[g] = slot;
+            }
+            let single = &self.single;
+            let number = &self.number;
+            let fill_sec = |(i, dst): (usize, &mut [T])| {
+                dst.fill(T::zero());
+                let s = &single[ids[i]];
+                let SingleMode::NullAxis { basis, tail, .. } = &s.mode else {
+                    unreachable!()
+                };
+                let tail = *tail;
+                if tail.is_zero() {
+                    return;
+                }
+                let b = &blocks[s.block];
+                let Scaling::SocElim { rows, .. } = &b.scaling else {
+                    unreachable!()
+                };
+                rows.for_each(b.rows.start, 3 - basis.axis, |c, q| {
+                    let g = number[c];
+                    if g < t {
+                        let slot = col_slot[g];
+                        if slot != usize::MAX {
+                            dst[slot] = tail * a[q];
+                        }
+                    }
+                });
+            };
+            let cap_rows = ((64usize << 20) / (d * std::mem::size_of::<T>()).max(1)).max(64);
+            let panel_elems = k.min(cap_rows) * d;
+            if self.stream_panel.len() < panel_elems {
+                self.stream_panel.resize(panel_elems, T::zero());
+            }
+            let mut fill = |row: usize, dst: &mut [T]| {
+                let count = dst.len() / d;
+                match pool.filter(|p| p.current_num_threads() > 1) {
+                    Some(p) => p.install(|| {
+                        dst.par_chunks_exact_mut(d)
+                            .enumerate()
+                            .for_each(|(i, out)| fill_sec((row + i, out)));
+                    }),
+                    None => {
+                        for (i, out) in dst.chunks_exact_mut(d).enumerate() {
+                            fill_sec((row + i, out));
+                        }
+                    }
+                }
+                count
+            };
             let g = &mut self.gram.gram.data_mut()[..d * d];
-            exact_gram_upper(d, k, vals, GramLayout::Rows, None, g, pool, None);
-            for (j, &b) in cols.iter().enumerate() {
-                for (i, &a) in cols[..=j].iter().enumerate() {
-                    schur[self.out[triangular_number(b) + a]] += g[j * d + i];
+            if !T::xsyrk_row_panels_exact(
+                d,
+                k,
+                0..d,
+                &mut self.stream_panel[..panel_elems],
+                g,
+                pool,
+                &mut fill,
+            ) {
+                let mut full = vec![T::zero(); d * k];
+                fill(0, &mut full);
+                exact_gram_upper(d, k, &full, GramLayout::Rows, None, g, pool, None);
+            }
+            for (j, &b_col) in cols.iter().enumerate() {
+                for (i, &a_col) in cols[..=j].iter().enumerate() {
+                    schur[self.out[triangular_number(b_col) + a_col]] += g[j * d + i];
                 }
             }
         }
@@ -1090,37 +1610,132 @@ impl<T: FloatT> Projected<T> {
         true
     }
 
-    /// In the new variables u' = u + Vx, the local system is
-    /// diag(ĜᵀĜ, d). Apply bₓ − Vᵀ bᵤ on entry and u' − Vx on exit.
-    pub(super) fn transform(&self, x: &mut [T], adjoint: bool, pool: Option<&rayon::ThreadPool>) {
+    /// In the new variables `u' = u + Vx`, the local system is
+    /// `diag(ĜᵀĜ, d)`. Apply `bₓ − Vᵀ bᵤ` on entry (`adjoint = true`) and
+    /// `u' − Vx` on exit (`adjoint = false`), reading `A` directly without
+    /// storing a dense `count × t` coupling matrix.
+    pub(super) fn transform(
+        &self,
+        x: &mut [T],
+        adjoint: bool,
+        blocks: &[Block<T>],
+        a: &CscMatrix<T>,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
         let timer = crate::receipt::start();
-        let vals: Vec<T> = if adjoint {
-            self.single.iter().map(|s| x[s.local]).collect()
+        let t = self.global.len();
+        if adjoint {
+            let base = self.soc_row_min;
+            let span = self.soc_row_max.saturating_sub(base);
+            crate::algebra::scratch::with_scratch(|z_soc: &mut Vec<T>| {
+                z_soc.clear();
+                z_soc.resize(span, T::zero());
+                for s in &self.single {
+                    let ru = x[s.local];
+                    if ru.is_zero() {
+                        continue;
+                    }
+                    let r0 = blocks[s.block].rows.start - base;
+                    match &s.mode {
+                        SingleMode::NullAxis { basis, cx, cz, .. } => {
+                            z_soc[r0] = ru * *cx;
+                            z_soc[r0 + (3 - basis.axis)] = ru * *cz;
+                        }
+                        SingleMode::General { v_row, .. } => {
+                            z_soc[r0] = ru * v_row[0];
+                            z_soc[r0 + 1] = ru * v_row[1];
+                            z_soc[r0 + 2] = ru * v_row[2];
+                        }
+                    }
+                }
+                let col_dot = |&col: &usize| {
+                    let c0 = a.colptr[col];
+                    let c1 = a.colptr[col + 1];
+                    let rslice = &a.rowval[c0..c1];
+                    let lo = rslice.partition_point(|&r| r < base);
+                    let hi = lo + rslice[lo..].partition_point(|&r| r < self.soc_row_max);
+                    T::dot_fma((c0 + lo..c0 + hi).filter_map(|p| {
+                        let z = &z_soc[a.rowval[p] - base];
+                        (!z.is_zero()).then_some((&a.nzval[p], z))
+                    }))
+                };
+                let shifts: Vec<T> = match pool.filter(|p| p.current_num_threads() > 1) {
+                    Some(pool) => pool.install(|| self.global.par_iter().map(col_dot).collect()),
+                    None => self.global.iter().map(col_dot).collect(),
+                };
+                for (&col, v) in self.global.iter().zip(shifts) {
+                    x[col] -= v;
+                }
+            });
         } else {
-            self.global.iter().map(|&j| x[j]).collect()
-        };
-        let dot = |i: usize| {
-            if adjoint {
-                T::dot_fma(self.single.iter().zip(&vals).map(|(s, a)| (&s.cross[i], a)))
-            } else {
-                T::dot_slices(&self.single[i].cross, &vals)
+            let xg: Vec<T> = self.global.iter().map(|&j| x[j]).collect();
+            let row_dot = |buf: &mut Vec<(usize, usize)>,
+                           b: &Block<T>,
+                           rows: &BlockRows,
+                           local_row: usize| {
+                buf.clear();
+                rows.for_each(b.rows.start, local_row, |c, q| {
+                    let g = self.number[c];
+                    if g < t {
+                        buf.push((q, g));
+                    }
+                });
+                T::dot_fma(buf.iter().map(|&(q, g)| (&a.nzval[q], &xg[g])))
+            };
+            let shift_one = |buf: &mut Vec<(usize, usize)>, s: &Single<T>| {
+                let b = &blocks[s.block];
+                let Scaling::SocElim { rows, .. } = &b.scaling else {
+                    unreachable!()
+                };
+                match &s.mode {
+                    SingleMode::NullAxis { basis, cx, cz, .. } => {
+                        let d0 = if cx.is_zero() {
+                            T::zero()
+                        } else {
+                            row_dot(buf, b, rows, 0)
+                        };
+                        let d1 = if cz.is_zero() {
+                            T::zero()
+                        } else {
+                            row_dot(buf, b, rows, 3 - basis.axis)
+                        };
+                        cx.mul_add(d0, *cz * d1)
+                    }
+                    SingleMode::General { v_row, .. } => {
+                        let d0 = if v_row[0].is_zero() {
+                            T::zero()
+                        } else {
+                            row_dot(buf, b, rows, 0)
+                        };
+                        let d1 = if v_row[1].is_zero() {
+                            T::zero()
+                        } else {
+                            row_dot(buf, b, rows, 1)
+                        };
+                        let d2 = if v_row[2].is_zero() {
+                            T::zero()
+                        } else {
+                            row_dot(buf, b, rows, 2)
+                        };
+                        T::dot_slices(v_row, &[d0, d1, d2])
+                    }
+                }
+            };
+            let shifts: Vec<T> = match pool.filter(|p| p.current_num_threads() > 1) {
+                Some(pool) => pool.install(|| {
+                    self.single
+                        .par_iter()
+                        .map_init(|| Vec::with_capacity(t), |buf, s| shift_one(buf, s))
+                        .collect()
+                }),
+                None => {
+                    let mut buf = Vec::with_capacity(t);
+                    self.single.iter().map(|s| shift_one(&mut buf, s)).collect()
+                }
+            };
+            for (s, v) in self.single.iter().zip(shifts) {
+                x[s.local] -= v;
             }
-        };
-        let n = if adjoint {
-            self.global.len()
-        } else {
-            self.single.len()
-        };
-        let shifts: Vec<_> = match pool {
-            Some(pool) => pool.install(|| (0..n).into_par_iter().map(dot).collect()),
-            None => (0..n).map(dot).collect(),
-        };
-        for (i, v) in shifts.into_iter().enumerate() {
-            x[if adjoint {
-                self.global[i]
-            } else {
-                self.single[i].local
-            }] -= v;
         }
         crate::receipt::finish("elim.transform", timer);
     }
@@ -1223,15 +1838,19 @@ impl<T: FloatT> EliminatedRows<T> {
             match &block.scaling {
                 Scaling::Orthant { rows: entries, .. } => {
                     let first = rows.len();
-                    for (r, row) in entries.iter().enumerate() {
-                        rows.push((cols.len(), cols.len() + row.len()));
-                        cols.extend(row.iter().map(|&(j, _)| j));
+                    let n_rows = entries.num_rows();
+                    let mut positions = Vec::with_capacity(n_rows);
+                    for r in 0..n_rows {
+                        let start = cols.len();
+                        let mut row_pos = Vec::with_capacity(entries.row_len(block.rows.start, r));
+                        entries.for_each(block.rows.start, r, |j, q| {
+                            cols.push(j);
+                            row_pos.push(q);
+                        });
+                        rows.push((start, cols.len()));
+                        positions.push(row_pos);
                         orthant_of.push(Some((bi, r)));
                     }
-                    let positions = entries
-                        .iter()
-                        .map(|row| row.iter().map(|&(_, q)| q).collect())
-                        .collect();
                     sources.push(Source::Orthant {
                         block: bi,
                         first,
@@ -1239,18 +1858,22 @@ impl<T: FloatT> EliminatedRows<T> {
                     });
                 }
                 Scaling::SocElim { rows: entries, .. } => {
-                    let mut union: Vec<usize> = entries.iter().flatten().map(|&(j, _)| j).collect();
+                    let n_rows = entries.num_rows();
+                    let mut union: Vec<usize> = Vec::new();
+                    for r in 0..n_rows {
+                        entries.for_each(block.rows.start, r, |j, _| union.push(j));
+                    }
                     union.sort_unstable();
                     union.dedup();
                     let width = union.len();
-                    let mut positions = vec![usize::MAX; entries.len() * width];
-                    for (r, row) in entries.iter().enumerate() {
-                        for &(j, q) in row {
+                    let mut positions = vec![usize::MAX; n_rows * width];
+                    for r in 0..n_rows {
+                        entries.for_each(block.rows.start, r, |j, q| {
                             positions[r * width + union.binary_search(&j).unwrap()] = q;
-                        }
+                        });
                     }
                     let first = rows.len();
-                    for _ in 0..entries.len() {
+                    for _ in 0..n_rows {
                         rows.push((cols.len(), cols.len() + width));
                         cols.extend(&union);
                         orthant_of.push(None);
@@ -1264,18 +1887,22 @@ impl<T: FloatT> EliminatedRows<T> {
                     });
                 }
                 Scaling::Psd2Elim { rows: entries, .. } => {
-                    let mut union: Vec<usize> = entries.iter().flatten().map(|&(j, _)| j).collect();
+                    let n_rows = entries.num_rows();
+                    let mut union: Vec<usize> = Vec::new();
+                    for r in 0..n_rows {
+                        entries.for_each(block.rows.start, r, |j, _| union.push(j));
+                    }
                     union.sort_unstable();
                     union.dedup();
                     let width = union.len();
-                    let mut positions = vec![usize::MAX; entries.len() * width];
-                    for (r, row) in entries.iter().enumerate() {
-                        for &(j, q) in row {
+                    let mut positions = vec![usize::MAX; n_rows * width];
+                    for r in 0..n_rows {
+                        entries.for_each(block.rows.start, r, |j, q| {
                             positions[r * width + union.binary_search(&j).unwrap()] = q;
-                        }
+                        });
                     }
                     let first = rows.len();
-                    for _ in 0..entries.len() {
+                    for _ in 0..n_rows {
                         rows.push((cols.len(), cols.len() + width));
                         cols.extend(&union);
                         orthant_of.push(None);
@@ -2092,8 +2719,21 @@ impl<T: FloatT> EliminatedRows<T> {
             // Written cells are structurally fixed and fully rewritten; all
             // others stay zero from construction.
             let panel = self.panel.data_mut();
-            for &(cell, e) in &self.cells {
-                panel[cell] = self.values[e];
+            if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && self.cells.len() >= 65536) {
+                let p_ptr = Base(panel.as_mut_ptr());
+                let vals = &self.values;
+                pool.install(|| {
+                    self.cells.par_chunks(4096).for_each(|chunk| {
+                        for &(cell, e) in chunk {
+                            // SAFETY: each cell appears at most once in `self.cells`.
+                            unsafe { p_ptr.put(cell, vals[e]) };
+                        }
+                    });
+                });
+            } else {
+                for &(cell, e) in &self.cells {
+                    panel[cell] = self.values[e];
+                }
             }
             let k = self.panel.nrows();
             let panel_data = self.panel.data();
@@ -2428,16 +3068,20 @@ impl OrthantPlan {
         };
         match pool.filter(|p| p.current_num_threads() > 1) {
             Some(pool) => {
-                crate::algebra::scratch::with_scratch(|sums: &mut Vec<T>| {
-                    sums.resize(groups, T::zero());
-                    pool.install(|| {
-                        sums.par_iter_mut().enumerate().for_each(|(g, s)| {
-                            *s = entry(g, values[self.starts[g].0]);
-                        });
+                // `starts[g].0` are strictly distinct destination indices (sorted
+                // and grouped in `from_triples`), so every worker owns its slot
+                // exclusively without allocating an O(groups) temporary buffer.
+                let base = Base(values.as_mut_ptr());
+                let starts = &self.starts;
+                pool.install(|| {
+                    (0..groups).into_par_iter().for_each(|g| {
+                        let p = starts[g].0;
+                        // SAFETY: each `g` maps to a unique index `p < values.len()`.
+                        unsafe {
+                            let cur = *base.0.add(p);
+                            base.put(p, entry(g, cur));
+                        }
                     });
-                    for (g, &v) in sums.iter().enumerate() {
-                        values[self.starts[g].0] = v;
-                    }
                 });
             }
             None => {
@@ -2923,5 +3567,194 @@ mod soc3_rank2_tests {
         }
         run::<f64>();
         run::<sdpx_arithmetic::Bits256>();
+    }
+
+    #[test]
+    fn projected_epigraph_soc3_with_retained_equality_and_static_reg_matches_unprojected() {
+        use crate::solver::SupportedConeT::*;
+        use num_traits::{FromPrimitive, One, ToPrimitive, Zero};
+        use sdpx_arithmetic::{Bits512 as T, Scalar};
+
+        // Build a dual S-matrix-shaped problem:
+        //   1 ZeroCone(1) on shared cols 0..t,
+        //   NonnegativeCone(count + dense_nn + 1):
+        //     - `count` singleton epigraph rows (one per private col),
+        //     - `dense_nn` dense rows on shared cols,
+        //     - 1 sparse row on 1 shared col,
+        //   `count` SOC3 cones: half NullAxis (`a2 == a0`), half General 3D.
+        let t = 6usize;
+        let count = 20usize;
+        let dense_nn = 8usize;
+        let n = t + count;
+        let nn_len = count + dense_nn + 1;
+        let m = 1 + nn_len + 3 * count;
+        let kinds = {
+            let mut v = vec![ZeroConeT(1), NonnegativeConeT(nn_len)];
+            v.extend(std::iter::repeat_n(SecondOrderConeT(3), count));
+            v
+        };
+        let val = |k: i64| T::from_f64(k as f64).unwrap() / T::from_f64(7.0).unwrap();
+        let mut colptr = vec![0usize];
+        let mut rowval = Vec::new();
+        let mut nzval = Vec::new();
+        for j in 0..t {
+            rowval.push(0);
+            nzval.push(val((j as i64) + 2));
+            for r in 0..dense_nn {
+                rowval.push(1 + count + r);
+                nzval.push(val(((j * 5 + r * 3) % 11) as i64 - 5));
+            }
+            if j == 0 {
+                rowval.push(1 + count + dense_nn);
+                nzval.push(T::one());
+            }
+            for k in 0..count {
+                let r0 = 1 + nn_len + 3 * k;
+                let a0 = val(((j * 7 + k * 13 + 1) % 17) as i64 - 8);
+                let a1 = val(((j * 3 + k * 5 + 2) % 13) as i64 - 6);
+                let a2 = if k < count / 2 {
+                    a0
+                } else {
+                    val(((j * 11 + k * 2 + 3) % 19) as i64 - 9)
+                };
+                rowval.push(r0);
+                nzval.push(a0);
+                if (j + k) % 3 != 0 || k >= count / 2 {
+                    rowval.push(r0 + 1);
+                    nzval.push(a1);
+                }
+                rowval.push(r0 + 2);
+                nzval.push(a2);
+            }
+            colptr.push(rowval.len());
+        }
+        for k in 0..count {
+            rowval.push(1 + k);
+            nzval.push(-T::one());
+            let r0 = 1 + nn_len + 3 * k;
+            rowval.push(r0);
+            nzval.push(T::one());
+            if k % 2 == 0 {
+                rowval.push(r0 + 2);
+                nzval.push(-T::one());
+            }
+            colptr.push(rowval.len());
+        }
+        let a = CscMatrix::new(m, n, colptr, rowval, nzval);
+        let p = CscMatrix::zeros((n, n));
+        let mut cones = CompositeCone::<T>::new(&kinds);
+        let mut s = vec![T::zero(); m];
+        let mut z = vec![T::zero(); m];
+        cones.unit_initialization(&mut z, &mut s);
+        for i in 1..1 + nn_len {
+            s[i] = val((i % 7) as i64 + 3);
+            z[i] = val(((i * 3) % 5) as i64 + 2);
+        }
+        for k in 0..count {
+            let r0 = 1 + nn_len + 3 * k;
+            s[r0] = T::from_f64(3.0 + (k % 4) as f64).unwrap();
+            s[r0 + 1] = T::from_f64(0.3 * ((k % 3) as f64 - 1.0)).unwrap();
+            s[r0 + 2] = T::from_f64(-0.4).unwrap();
+            z[r0] = T::from_f64(2.5 + (k % 5) as f64).unwrap();
+            z[r0 + 1] = T::from_f64(-0.2).unwrap();
+            z[r0 + 2] = T::from_f64(0.5).unwrap();
+        }
+        assert!(cones.update_scaling(&s, &z, T::one()));
+
+        let mut settings_proj = CoreSettings::<T>::default();
+        settings_proj.static_regularization_enable = true;
+        settings_proj.static_regularization_constant = T::from_f64(1e-95).unwrap();
+        settings_proj.static_regularization_proportional = T::zero();
+        settings_proj.dynamic_regularization_enable = false;
+        settings_proj.iterative_refinement_reltol = T::from_f64(1e-78).unwrap();
+        settings_proj.iterative_refinement_abstol = T::from_f64(1e-82).unwrap();
+
+        let shared_graph = Some(Arc::new(crate::algebra::sparse_parallel::SparseGraph::new(
+            &a,
+        )));
+        let mut proj = CondensedKKTSolver::new_borrowing_a(
+            &p,
+            &a,
+            &kinds,
+            &cones,
+            &settings_proj,
+            None,
+            None,
+            shared_graph,
+        );
+        assert!(proj.projected.is_some(), "generalized Projected must trigger");
+
+        let mut settings_ref = settings_proj.clone();
+        settings_ref.direct_solve_method = "qdldl".to_string();
+        let mut reference = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings_ref);
+        assert!(reference.projected.is_none());
+
+        assert!(proj.update_with_a(&a, &cones, &settings_proj));
+        assert!(reference.update(&cones, &settings_ref));
+
+        let width = n + m;
+        let rhs: Vec<T> = (0..2 * width)
+            .map(|i| val(((i * 11 + 3) % 19) as i64 - 9))
+            .collect();
+        let mut out_proj = vec![T::zero(); 2 * width];
+        let mut out_ref = vec![T::zero(); 2 * width];
+        assert_eq!(
+            proj.solve_many_with_a(&a, n, &rhs, &mut out_proj, 2, &settings_proj),
+            [true, true]
+        );
+        assert_eq!(
+            reference.solve_many(n, &rhs, &mut out_ref, 2, &settings_ref),
+            [true, true]
+        );
+        // At `static_reg = 1e-95` with `ir_abstol = 1e-82`, both solvers accept
+        // their regularized direct solve (residual ~1e-95 << 1e-82) and agree
+        // to O(static_reg).
+        let tol_reg = T::from_f64(1e-90).unwrap();
+        for (a_val, b_val) in out_proj.iter().zip(&out_ref) {
+            assert!(
+                (*a_val - *b_val).abs() <= tol_reg * (T::one() + b_val.abs()),
+                "projected vs unprojected (reg) mismatch: diff={:?}",
+                (*a_val - *b_val).abs().to_f64()
+            );
+        }
+
+        // Tightening IR below static_reg refines both to the exact unregularized
+        // augmented solution, matching to < 1e-130.
+        let mut settings_tight = settings_proj.clone();
+        settings_tight.iterative_refinement_reltol = T::from_f64(1e-135).unwrap();
+        settings_tight.iterative_refinement_abstol = T::from_f64(1e-135).unwrap();
+        let mut settings_ref_tight = settings_ref.clone();
+        settings_ref_tight.iterative_refinement_reltol = T::from_f64(1e-135).unwrap();
+        settings_ref_tight.iterative_refinement_abstol = T::from_f64(1e-135).unwrap();
+        assert_eq!(
+            proj.solve_many_with_a(&a, n, &rhs, &mut out_proj, 2, &settings_tight),
+            [true, true]
+        );
+        assert_eq!(
+            reference.solve_many(n, &rhs, &mut out_ref, 2, &settings_ref_tight),
+            [true, true]
+        );
+        let tol = T::from_f64(1e-130).unwrap();
+        for (a_val, b_val) in out_proj.iter().zip(&out_ref) {
+            assert!(
+                (*a_val - *b_val).abs() <= tol * (T::one() + b_val.abs()),
+                "projected vs unprojected (tight IR) mismatch: diff={:?}",
+                (*a_val - *b_val).abs().to_f64()
+            );
+        }
+
+        cones.configure_threads(4).unwrap();
+        assert!(proj.update_with_a(&a, &cones, &settings_tight));
+        let mut out_pool = vec![T::zero(); 2 * width];
+        assert_eq!(
+            proj.solve_many_with_a(&a, n, &rhs, &mut out_pool, 2, &settings_tight),
+            [true, true]
+        );
+        for (a_val, b_val) in out_pool.iter().zip(&out_ref) {
+            assert!(
+                (*a_val - *b_val).abs() <= tol * (T::one() + b_val.abs()),
+                "pooled projected mismatch"
+            );
+        }
     }
 }

@@ -36,6 +36,7 @@ pub(crate) struct Identity {
 }
 
 /// FNV-1a over integers and scalar wire encodings.
+#[derive(Clone, Copy)]
 pub(crate) struct Fnv(u64);
 impl Fnv {
     pub fn new() -> Self {

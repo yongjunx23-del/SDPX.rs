@@ -20,52 +20,23 @@ pub(crate) fn worthwhile<T: FloatT>(a: &CscMatrix<T>) -> bool {
 /// One stored entry of a row: its column and CSC position (u32 halves the
 /// plan, which otherwise rivals a wide matrix's values in bytes).
 #[derive(Clone, Copy)]
-struct Entry {
-    column: u32,
-    position: u32,
+pub(crate) struct Entry {
+    pub(crate) column: u32,
+    pub(crate) position: u32,
 }
 
-pub(crate) struct SparseParallel {
-    /// A known packed upper square starts at column zero. Only the
-    /// remaining sparse columns need explicit row entries.
+/// Immutable CSR-style row index of a CSC matrix, shared via `Arc` across
+/// residual products, condensed KKT SpMVs, and cone-block row traversals.
+pub(crate) struct SparseGraph {
     packed: usize,
     rowptr: Vec<usize>,
     entries: Vec<Entry>,
-    row_lanes: Vec<usize>,
-    column_lanes: Vec<usize>,
-    // Rows holding entries, when some rows hold none, with their prefix
-    // entry counts and lanes (`forward_active`).
     active: Vec<usize>,
     active_ptr: Vec<usize>,
-    active_lanes: Vec<usize>,
-    // Long rows of a wide exact forward product, with each row's index among
-    // them (usize::MAX elsewhere) and column lanes balancing their entries.
-    // A row's entries lie one per CSC column across the whole matrix, so a
-    // row-by-row pass strides through memory (fix-a 256: 22 ns per term,
-    // against 9.5 for the contiguous adjoint); `forward_long` reads them
-    // column by column into per-row exact accumulators instead.
-    long_rows: Vec<usize>,
-    long_index: Vec<usize>,
-    long_lanes: Vec<usize>,
-    // Exponent range (`product_exponent`) of each long row's nonzero entries
-    // when planned, so `forward_long` bounds its exact sums without a scan of
-    // the terms; empty when some entry has none. Values changed since only
-    // cost that scan again.
-    long_exponents: Vec<(i64, i64)>,
     symmetric: bool,
-    workers: usize,
-    pool: Option<Arc<rayon::ThreadPool>>,
 }
 
-impl SparseParallel {
-    #[cfg(test)]
-    pub(crate) fn test_pool_and_storage(&self) -> (usize, usize) {
-        (
-            self.pool.as_ref().map_or(1, |p| p.current_num_threads()),
-            self.entries.as_ptr() as usize,
-        )
-    }
-
+impl SparseGraph {
     pub(crate) fn new<T>(a: &CscMatrix<T>) -> Self {
         Self::build(a, false, 0)
     }
@@ -73,6 +44,16 @@ impl SparseParallel {
     pub(crate) fn new_symmetric<T>(a: &CscMatrix<T>, packed: usize) -> Self {
         assert_eq!(a.n, a.m);
         Self::build(a, true, packed)
+    }
+
+    /// True when the CSC matrix fits in `u32` column/position indices.
+    pub(crate) fn fits_u32<T>(a: &CscMatrix<T>) -> bool {
+        a.rowval.len() <= u32::MAX as usize && a.n <= u32::MAX as usize
+    }
+
+    #[inline]
+    pub(crate) fn row_entries(&self, row: usize) -> &[Entry] {
+        &self.entries[self.rowptr[row]..self.rowptr[row + 1]]
     }
 
     fn build<T>(a: &CscMatrix<T>, symmetric: bool, packed: usize) -> Self {
@@ -100,7 +81,7 @@ impl SparseParallel {
         let mut entries = vec![
             Entry {
                 column: 0,
-                position: 0
+                position: 0,
             };
             rowptr[a.m]
         ];
@@ -146,19 +127,66 @@ impl SparseParallel {
             packed,
             rowptr,
             entries,
-            row_lanes: Vec::new(),
-            column_lanes: Vec::new(),
             active,
             active_ptr,
+            symmetric,
+        }
+    }
+}
+
+pub(crate) struct SparseParallel {
+    graph: Arc<SparseGraph>,
+    row_lanes: Vec<usize>,
+    column_lanes: Vec<usize>,
+    active_lanes: Vec<usize>,
+    // Long rows of a wide exact forward product, with each row's index among
+    // them (usize::MAX elsewhere) and column lanes balancing their entries.
+    // A row's entries lie one per CSC column across the whole matrix, so a
+    // row-by-row pass strides through memory (fix-a 256: 22 ns per term,
+    // against 9.5 for the contiguous adjoint); `forward_long` reads them
+    // column by column into per-row exact accumulators instead.
+    long_rows: Vec<usize>,
+    long_index: Vec<usize>,
+    long_lanes: Vec<usize>,
+    // Exponent range (`product_exponent`) of each long row's nonzero entries
+    // when planned, so `forward_long` bounds its exact sums without a scan of
+    // the terms; empty when some entry has none. Values changed since only
+    // cost that scan again.
+    long_exponents: Vec<(i64, i64)>,
+    workers: usize,
+    pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+impl SparseParallel {
+    #[cfg(test)]
+    pub(crate) fn test_pool_and_storage(&self) -> (usize, usize) {
+        (
+            self.pool.as_ref().map_or(1, |p| p.current_num_threads()),
+            self.graph.entries.as_ptr() as usize,
+        )
+    }
+
+    pub(crate) fn from_graph(graph: Arc<SparseGraph>) -> Self {
+        Self {
+            graph,
+            row_lanes: Vec::new(),
+            column_lanes: Vec::new(),
             active_lanes: Vec::new(),
             long_rows: Vec::new(),
             long_index: Vec::new(),
             long_lanes: Vec::new(),
             long_exponents: Vec::new(),
-            symmetric,
             workers: 0,
             pool: None,
         }
+    }
+
+    pub(crate) fn new<T>(a: &CscMatrix<T>) -> Self {
+        Self::from_graph(Arc::new(SparseGraph::new(a)))
+    }
+
+    pub(crate) fn new_symmetric<T>(a: &CscMatrix<T>, packed: usize) -> Self {
+        Self::from_graph(Arc::new(SparseGraph::new_symmetric(a, packed)))
     }
 
     pub(crate) fn configure<T: FloatT>(
@@ -173,18 +201,19 @@ impl SparseParallel {
             // Every lane carries at least one grain of multiply-adds; extra
             // lanes on a small operator only add fork-join latency.
             let grain = sdpx_arithmetic::inner_parallel::grain().max(1);
-            let work = (self.entries.len() as u128 + (self.packed as u128).pow(2))
+            let work = (self.graph.entries.len() as u128 + (self.graph.packed as u128).pow(2))
                 * sdpx_arithmetic::inner_parallel::weight(T::precision_bits());
             let grains = (work / grain).max(1).min(usize::MAX as u128) as usize;
             let lanes = workers.min(grains);
-            self.row_lanes = if self.packed == 0 {
-                partitions(&self.rowptr, lanes)
+            self.row_lanes = if self.graph.packed == 0 {
+                partitions(&self.graph.rowptr, lanes)
             } else {
                 let work: Vec<_> = self
+                    .graph
                     .rowptr
                     .iter()
                     .enumerate()
-                    .map(|(row, &p)| p + row.min(self.packed) * self.packed)
+                    .map(|(row, &p)| p + row.min(self.graph.packed) * self.graph.packed)
                     .collect();
                 partitions(&work, lanes)
             };
@@ -200,10 +229,10 @@ impl SparseParallel {
                 lanes
             };
             self.column_lanes = partitions(&a.colptr, columns);
-            self.active_lanes = if self.active.is_empty() {
+            self.active_lanes = if self.graph.active.is_empty() {
                 Vec::new()
             } else {
-                partitions(&self.active_ptr, lanes)
+                partitions(&self.graph.active_ptr, lanes)
             };
             self.plan_long_rows(a, lanes);
         }
@@ -218,10 +247,10 @@ impl SparseParallel {
         self.long_lanes = Vec::new();
         self.long_exponents = Vec::new();
         let exact = T::IS_MPFR && a.nnz() >= 4 * a.m;
-        if !exact || self.symmetric {
+        if !exact || self.graph.symmetric {
             return;
         }
-        let length = |r: usize| self.rowptr[r + 1] - self.rowptr[r];
+        let length = |r: usize| self.graph.rowptr[r + 1] - self.graph.rowptr[r];
         let rows: Vec<usize> = (0..a.m)
             .filter(|&r| length(r) >= LONG_ROW_ENTRIES)
             .collect();
@@ -361,16 +390,16 @@ impl SparseParallel {
 
     #[inline]
     fn symmetric_row<T: Copy>(&self, a: &CscMatrix<T>, row: usize, mut add: impl FnMut(usize, T)) {
-        if row < self.packed {
+        if row < self.graph.packed {
             for (col, &v) in a.nzval[a.colptr[row]..a.colptr[row + 1]].iter().enumerate() {
                 add(col, v);
             }
-            for col in row + 1..self.packed {
+            for col in row + 1..self.graph.packed {
                 add(col, a.nzval[a.colptr[col] + row]);
             }
         }
-        let tail = &a.nzval[a.colptr[self.packed]..];
-        for e in &self.entries[self.rowptr[row]..self.rowptr[row + 1]] {
+        let tail = &a.nzval[a.colptr[self.graph.packed]..];
+        for e in self.graph.row_entries(row) {
             add(e.column as usize, tail[e.position as usize]);
         }
     }
@@ -548,12 +577,12 @@ impl SparseParallel {
         x: &[T],
         needed: impl Fn(usize) -> bool + Sync,
     ) -> Vec<T> {
-        debug_assert_eq!(self.packed, 0);
+        debug_assert_eq!(self.graph.packed, 0);
         let mut ax = vec![T::zero(); a.m];
         let mut run = || {
             split_outputs(&mut ax, &self.row_lanes, &|i, value| {
                 if needed(i) {
-                    for e in &self.entries[self.rowptr[i]..self.rowptr[i + 1]] {
+                    for e in self.graph.row_entries(i) {
                         *value += a.nzval[e.position as usize].abs() * x[e.column as usize].abs();
                     }
                 }
@@ -584,7 +613,7 @@ impl SparseParallel {
         let mut ptr = Vec::with_capacity(rows.len() + 1);
         ptr.push(0);
         for &r in rows {
-            ptr.push(ptr.last().unwrap() + self.rowptr[r + 1] - self.rowptr[r]);
+            ptr.push(ptr.last().unwrap() + self.graph.rowptr[r + 1] - self.graph.rowptr[r]);
         }
         let lanes = partitions(&ptr, self.workers.max(1));
         let mut values: Vec<T> = rows.iter().map(|&r| y[r]).collect();
@@ -617,7 +646,7 @@ impl SparseParallel {
     ) {
         let count = if transpose { a.n } else { a.m };
         let rank_lanes = partitions(
-            if transpose { &a.colptr } else { &self.rowptr },
+            if transpose { &a.colptr } else { &self.graph.rowptr },
             world.size(),
         );
         // Lane starts with a trailing sentinel turn into per-rank ranges.
@@ -632,7 +661,7 @@ impl SparseParallel {
         let timer = crate::receipt::start();
         // Compute directly into this rank's slice of `y` so `beta` applies in
         // place without allocating a temporary `local` vector or zeroing `y`.
-        let ptr = if transpose { &a.colptr } else { &self.rowptr };
+        let ptr = if transpose { &a.colptr } else { &self.graph.rowptr };
         let compute =
             |output: usize, value: &mut T| self.output(a, transpose, output, value, x, alpha, beta);
         let workers = self.pool.as_ref().map_or(1, |p| p.current_num_threads());
@@ -656,8 +685,8 @@ impl SparseParallel {
 
     /// Rows of `a` holding entries, for [`Self::forward_sharded_active`].
     pub(crate) fn active_rows(&self) -> Vec<usize> {
-        (0..self.rowptr.len() - 1)
-            .filter(|&r| self.rowptr[r + 1] > self.rowptr[r])
+        (0..self.graph.rowptr.len() - 1)
+            .filter(|&r| self.graph.rowptr[r + 1] > self.graph.rowptr[r])
             .collect()
     }
 
@@ -686,7 +715,7 @@ impl SparseParallel {
         let mut ptr = Vec::with_capacity(active.len() + 1);
         ptr.push(0);
         for &r in active {
-            ptr.push(ptr.last().unwrap() + self.rowptr[r + 1] - self.rowptr[r] + 1);
+            ptr.push(ptr.last().unwrap() + self.graph.rowptr[r + 1] - self.graph.rowptr[r] + 1);
         }
         let count = active.len();
         let lanes = partitions(&ptr, size);
@@ -750,8 +779,8 @@ impl SparseParallel {
         }
         if transpose
             && beta == T::one()
-            && !self.active.is_empty()
-            && self.active.iter().all(|&r| x[r].is_zero())
+            && !self.graph.active.is_empty()
+            && self.graph.active.iter().all(|&r| x[r].is_zero())
         {
             self.adjoint_of_zero(a, y, x, alpha, beta);
             return;
@@ -802,15 +831,15 @@ impl SparseParallel {
         if long {
             self.forward_long(a, y, x, alpha, beta);
         }
-        if !(long && self.active.len() == self.long_rows.len()) {
-            let mut values: Vec<T> = self.active.iter().map(|&r| y[r]).collect();
+        if !(long && self.graph.active.len() == self.long_rows.len()) {
+            let mut values: Vec<T> = self.graph.active.iter().map(|&r| y[r]).collect();
             split_outputs(&mut values, &self.active_lanes, &|k, value| {
-                let row = self.active[k];
+                let row = self.graph.active[k];
                 if !(long && self.is_long(row)) {
                     self.output(a, false, row, value, x, alpha, beta)
                 }
             });
-            for (&r, value) in self.active.iter().zip(values) {
+            for (&r, value) in self.graph.active.iter().zip(values) {
                 y[r] = value;
             }
         }
@@ -819,7 +848,7 @@ impl SparseParallel {
             return;
         }
         const CHUNK: usize = 4096;
-        let rowptr = &self.rowptr;
+        let rowptr = &self.graph.rowptr;
         y.par_chunks_mut(CHUNK).enumerate().for_each(|(c, chunk)| {
             for (i, value) in chunk.iter_mut().enumerate() {
                 let r = c * CHUNK + i;
@@ -885,7 +914,7 @@ impl SparseParallel {
                 terms.for_each(|(&v, &xv)| accumulate(y, v, xv, alpha));
             }
         } else {
-            let row = &self.entries[self.rowptr[output]..self.rowptr[output + 1]];
+            let row = self.graph.row_entries(output);
             let terms = row.iter().enumerate().map(|(_i, e)| {
                 // Row indices are contiguous, their CSC values are not.
                 #[cfg(target_arch = "x86_64")]

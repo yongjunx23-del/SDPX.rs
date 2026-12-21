@@ -191,6 +191,7 @@ pub struct ArrowLDLSolver<T: FloatT> {
     // KKT passed to `refactor` (the caller's synchronized operator).
     colptr: Vec<usize>,
     rowval: Vec<usize>,
+    nnz_a: usize,
     signs: Vec<i8>,
     settings: CoreSettings<T>,
     n: usize,
@@ -630,8 +631,17 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let cone_panels =
             (local_cones && !T::IS_MPFR).then(|| local_cones::ConePanels::new(&classes, &leaves));
         let mut solver = Self {
-            colptr: k.colptr.clone(),
-            rowval: k.rowval.clone(),
+            colptr: if local_cones {
+                k.colptr.clone()
+            } else {
+                Vec::new()
+            },
+            rowval: if local_cones {
+                k.rowval.clone()
+            } else {
+                Vec::new()
+            },
+            nnz_a: k.rowval.len(),
             border_signs: trunk.iter().map(|&i| signs[i]).collect(),
             signs,
             settings: settings.clone(),
@@ -1291,7 +1301,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
             .to_string(),
             threads: self.pool.as_ref().map_or(1, |p| p.current_num_threads()),
-            nnzA: self.rowval.len(),
+            nnzA: self.nnz_a,
             nnzL: self
                 .leaves
                 .iter()

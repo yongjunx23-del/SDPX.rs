@@ -1132,12 +1132,14 @@ fn cached_orthant_division<T: FloatT>() {
         let mut terms = vec![Vec::new(); solver.schur_nnz];
         for block in &solver.blocks {
             if let Scaling::Orthant { w, rows, .. } = &block.scaling {
-                for (r, entries) in rows.iter().enumerate() {
+                for r in 0..rows.num_rows() {
                     let inv = w[r].recip();
+                    let mut entries = Vec::new();
+                    rows.for_each(block.rows.start, r, |j, q| entries.push((j, q)));
                     for (b, &(j, q)) in entries.iter().enumerate() {
-                        let aj = solver.A.nzval[q] * inv;
+                        let aj = solver.owned_a().nzval[q] * inv;
                         for &(i, k) in &entries[..=b] {
-                            let ai = solver.A.nzval[k] * inv;
+                            let ai = solver.owned_a().nzval[k] * inv;
                             let pos = schur_position(solver.reduced.kkt_matrix(), i, j);
                             terms[pos].push((ai, aj));
                         }

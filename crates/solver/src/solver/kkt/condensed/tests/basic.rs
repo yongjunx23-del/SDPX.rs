@@ -813,7 +813,7 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
     assert_eq!(direct.schur_nnz, triangular_number(n));
     direct.eliminated = Some(EliminatedRows::new(
         &direct.blocks,
-        &direct.A.nzval,
+        &direct.owned_a().nzval,
         |i, j| triangular_number(j) + i,
         None,
     ));
@@ -845,7 +845,7 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
 
     // A near-dependence is valid for the Gram but not for checking a
     // Newton direction. Poison the compressed rows after factorization.
-    assert!(kkt.exact_forward());
+    assert!(kkt.exact_forward(&p));
     let panel = kkt.eliminated.as_mut().unwrap().soc_panel.as_mut().unwrap();
     panel.a_rows.fill(T::infinity());
     let mut point = vec![T::zero(); n + p.m];
@@ -856,7 +856,7 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
     let mut expected = rhs[n..].to_vec();
     p.gemv(&mut expected, &point[..n], T::one(), -T::one());
     assert!(!expected[6].is_zero());
-    assert!(kkt.recover_rhs(&mut point, &rhs));
+    assert!(kkt.recover_rhs(&p, &mut point, &rhs));
     assert_eq!(kkt.workz, expected);
     let mut reused = vec![T::zero(); rhs.len()];
     let mut fresh = reused.clone();
@@ -1617,8 +1617,9 @@ fn private_lorentz_pivots_preserve_original_augmented_system() {
             assert!(y.norm_inf_diff(x) < tol);
         }
     }
-    // A quadratic coupling or even a tiny violation of the dense identity
-    // must retain the full system.
+    // A quadratic coupling must retain the full system, while a tiny
+    // violation of the null-axis identity switches that block to the general
+    // 3D projection without losing full-precision accuracy on the original KKT.
     assert!(
         CondensedKKTSolver::new(&CscMatrix::identity(n), &a, &kinds, &cones, &settings)
             .projected
@@ -1627,7 +1628,14 @@ fn private_lorentz_pivots_preserve_original_augmented_system() {
     let j = global(1);
     let off = a.colptr[j];
     a.nzval[off] += tol;
-    assert!(CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings)
-        .projected
-        .is_none());
+    let mut perturbed = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
+    assert!(perturbed.projected.is_some());
+    assert!(perturbed.update(&cones, &settings));
+    let rhs: Vec<T> = (0..(n + m))
+        .map(|i| number((i * 7 + 1) % 17) / two)
+        .collect();
+    let mut out = vec![T::zero(); n + m];
+    assert!(perturbed.solve_raw(&mut out, &rhs, &settings));
+    let mut err = vec![T::zero(); n + m];
+    assert!(perturbed.residual(&mut err, &rhs, &out, false) < tol);
 }

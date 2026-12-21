@@ -10,11 +10,82 @@ use crate::algebra::*;
 use crate::mpi::all_succeeded;
 use std::iter::zip;
 
-type BoxedKKTSolver<T> = Box<dyn KKTSolver<T> + Send + Sync>;
+enum KktBackend<T: FloatT> {
+    Direct(Box<DirectLDLKKTSolver<T>>),
+    Condensed(Box<CondensedKKTSolver<T>>),
+    #[cfg(test)]
+    Custom(Box<dyn KKTSolver<T> + Send + Sync>),
+}
+
+impl<T: FloatT> KktBackend<T> {
+    fn as_solver(&self) -> &dyn KKTSolver<T> {
+        match self {
+            Self::Direct(s) => &**s,
+            Self::Condensed(s) => &**s,
+            #[cfg(test)]
+            Self::Custom(s) => &**s,
+        }
+    }
+
+    fn as_solver_mut(&mut self) -> &mut dyn KKTSolver<T> {
+        match self {
+            Self::Direct(s) => &mut **s,
+            Self::Condensed(s) => &mut **s,
+            #[cfg(test)]
+            Self::Custom(s) => &mut **s,
+        }
+    }
+
+    fn update(
+        &mut self,
+        a: &CscMatrix<T>,
+        cones: &CompositeCone<T>,
+        settings: &DefaultSettings<T>,
+    ) -> bool {
+        match self {
+            Self::Direct(s) => s.update(cones, settings),
+            Self::Condensed(s) => s.update_with_a(a, cones, settings),
+            #[cfg(test)]
+            Self::Custom(s) => s.update(cones, settings),
+        }
+    }
+
+    fn solve(
+        &mut self,
+        a: &CscMatrix<T>,
+        x: Option<&mut [T]>,
+        z: Option<&mut [T]>,
+        settings: &DefaultSettings<T>,
+    ) -> bool {
+        match self {
+            Self::Direct(s) => s.solve(x, z, settings),
+            Self::Condensed(s) => s.solve_with_a(a, x, z, settings),
+            #[cfg(test)]
+            Self::Custom(s) => s.solve(x, z, settings),
+        }
+    }
+
+    fn solve_many(
+        &mut self,
+        a: &CscMatrix<T>,
+        n: usize,
+        rhs: &[T],
+        out: &mut [T],
+        ncols: usize,
+        settings: &DefaultSettings<T>,
+    ) -> Vec<bool> {
+        match self {
+            Self::Direct(s) => s.solve_many(n, rhs, out, ncols, settings),
+            Self::Condensed(s) => s.solve_many_with_a(a, n, rhs, out, ncols, settings),
+            #[cfg(test)]
+            Self::Custom(s) => s.solve_many(n, rhs, out, ncols, settings),
+        }
+    }
+}
 
 /// KKT linear system wrapper for standard-form conic programs.
-pub struct DefaultKKTSystem<T> {
-    kktsolver: BoxedKKTSolver<T>,
+pub struct DefaultKKTSystem<T: FloatT> {
+    kktsolver: KktBackend<T>,
 
     // work vector for the homogeneous scalar equation
     workx: Vec<T>,
@@ -50,7 +121,7 @@ where
     pub(crate) fn corrector_budget(&self, data: &DefaultProblemData<T>) -> u32 {
         use crate::solver::SupportedConeT::*;
         if T::IS_MPFR
-            && self.kktsolver.retained_rows().is_some()
+            && self.kktsolver.as_solver().retained_rows().is_some()
             && data.m > data.n
             && data.A.nnz() / data.m >= 384
             && data
@@ -97,13 +168,13 @@ where
 
         // Both formulations share the embedding and recovery.
         let (use_condensed, border) = Self::form(data, cones, settings);
-        let augmented = || -> BoxedKKTSolver<T> {
-            let mut solver = DirectLDLKKTSolver::<T>::new(&data.P, &data.A, cones, m, n, settings);
-            solver.set_world(crate::mpi::World::get());
-            Box::new(solver)
-        };
-        let kktsolver: BoxedKKTSolver<T> = if use_condensed {
-            Box::new(CondensedKKTSolver::new_with_operator(
+        let kktsolver = if use_condensed {
+            let shared_graph = if data.sampled.is_none() {
+                data.shared_sparse_graph()
+            } else {
+                None
+            };
+            KktBackend::Condensed(Box::new(CondensedKKTSolver::new_borrowing_a(
                 &data.P,
                 &data.A,
                 &data.cones,
@@ -111,9 +182,12 @@ where
                 settings,
                 data.sampled.clone(),
                 border,
-            ))
+                shared_graph,
+            )))
         } else {
-            augmented()
+            let mut solver = DirectLDLKKTSolver::<T>::new(&data.P, &data.A, cones, m, n, settings);
+            solver.set_world(crate::mpi::World::get());
+            KktBackend::Direct(Box::new(solver))
         };
 
         crate::receipt::memory_mark("kkt built");
@@ -140,14 +214,14 @@ where
     T: FloatT,
 {
     fn linear_solver_info(&self) -> LinearSolverInfo {
-        self.kktsolver.linear_solver_info()
+        self.kktsolver.as_solver().linear_solver_info()
     }
 }
 
 impl<T: FloatT> DefaultKKTSystem<T> {
     /// Per-solve factorization/RHS accounting for execution receipts.
     pub fn counters(&self) -> SolveCounters {
-        self.kktsolver.counters()
+        self.kktsolver.as_solver().counters()
     }
 }
 
@@ -158,7 +232,7 @@ where
     /// A successful refined condensed solve supplies Hs * dz for its own
     /// factorization. Direct and unrefined solves use the current cone scaling.
     pub(crate) fn has_refined_metric(&self) -> bool {
-        self.kktsolver.scaled_solution(0).is_some()
+        self.kktsolver.as_solver().scaled_solution(0).is_some()
     }
 
     #[cfg(feature = "serde")]
@@ -167,18 +241,20 @@ where
         operator: std::sync::Arc<crate::solver::SampledOperator<T>>,
         new_basis: bool,
     ) -> bool {
-        self.kktsolver.refresh_sampled(operator, new_basis)
+        self.kktsolver
+            .as_solver_mut()
+            .refresh_sampled(operator, new_basis)
     }
 
     pub(crate) fn reset_solve(&mut self) {
-        self.kktsolver.reset_solve();
+        self.kktsolver.as_solver_mut().reset_solve();
         self.affine_ready = None;
         self.const_terms = None;
         self.fixed_tau = false;
     }
 
     pub(crate) fn refine_further(&mut self) {
-        self.kktsolver.refine_further();
+        self.kktsolver.as_solver_mut().refine_further();
     }
 
     pub(crate) fn update(
@@ -195,12 +271,12 @@ where
         // systems even though the shifted matrix is benign, and iterative
         // refinement still runs against the unshifted matrix.
         loop {
-            let updated = all_succeeded(self.kktsolver.update(cones, settings));
+            let updated = all_succeeded(self.kktsolver.update(&data.A, cones, settings));
             let is_success = updated
                 && (self.fixed_tau || all_succeeded(self.solve_constant_rhs(data, settings)));
             if is_success
                 || !settings.static_regularization_enable
-                || !all_succeeded(self.kktsolver.escalate_regularization())
+                || !all_succeeded(self.kktsolver.as_solver_mut().escalate_regularization())
             {
                 return is_success;
             }
@@ -225,13 +301,14 @@ where
             self.hs2.clear();
             self.pre2.0.clear();
             loop {
-                let updated = all_succeeded(self.kktsolver.update(cones, settings));
+                let updated = all_succeeded(self.kktsolver.update(&data.A, cones, settings));
                 let mut affine_ok = false;
                 if updated {
                     let (rhs_x, rhs_z) = self.batch_rhs[width..].split_at_mut(n);
                     rhs_x.copy_from_slice(&rhs.x);
                     rhs_z.waxpby(T::one(), &variables.s, -T::one(), &rhs.z);
                     let ok = self.kktsolver.solve_many(
+                        &data.A,
                         n,
                         &self.batch_rhs[width..],
                         &mut self.batch_out[width..],
@@ -245,14 +322,14 @@ where
                 }
                 if affine_ok
                     || !settings.static_regularization_enable
-                    || !all_succeeded(self.kktsolver.escalate_regularization())
+                    || !all_succeeded(self.kktsolver.as_solver_mut().escalate_regularization())
                 {
                     return affine_ok;
                 }
             }
         }
         loop {
-            let updated = all_succeeded(self.kktsolver.update(cones, settings));
+            let updated = all_succeeded(self.kktsolver.update(&data.A, cones, settings));
             let mut constant_ok = false;
             if updated {
                 for (v, &q) in self.batch_rhs[..n].iter_mut().zip(&data.q) {
@@ -261,14 +338,21 @@ where
                 self.batch_rhs[n..width].copy_from_slice(&data.b);
                 self.batch_rhs[width..width + n].copy_from_slice(&rhs.x);
                 self.batch_rhs[width + n..].waxpby(T::one(), &variables.s, -T::one(), &rhs.z);
-                let ok =
-                    self.kktsolver
-                        .solve_many(n, &self.batch_rhs, &mut self.batch_out, 2, settings);
+                let ok = self.kktsolver.solve_many(
+                    &data.A,
+                    n,
+                    &self.batch_rhs,
+                    &mut self.batch_out,
+                    2,
+                    settings,
+                );
                 constant_ok = all_succeeded(ok[0]);
                 let affine_ok = all_succeeded(ok[1]);
                 if constant_ok {
-                    take_scaled(&mut *self.kktsolver, 0, &mut self.hs2);
-                    self.kktsolver.take_scaled_preimage(0, &mut self.pre2);
+                    take_scaled(self.kktsolver.as_solver_mut(), 0, &mut self.hs2);
+                    self.kktsolver
+                        .as_solver_mut()
+                        .take_scaled_preimage(0, &mut self.pre2);
                     self.affine_ready = Some(affine_ok);
                 }
             }
@@ -276,7 +360,7 @@ where
             // escalates regularization; affine failure remains a failed step.
             if constant_ok
                 || !settings.static_regularization_enable
-                || !all_succeeded(self.kktsolver.escalate_regularization())
+                || !all_succeeded(self.kktsolver.as_solver_mut().escalate_regularization())
             {
                 return constant_ok;
             }
@@ -326,9 +410,9 @@ where
             if step_direction == StepDirection::Combined {
                 shift_ore_rhs(&data.A, cones, Δs_const, &rhs.z, workx, workz, &mut lhs.z);
             }
-            self.kktsolver.setrhs(workx, workz);
+            self.kktsolver.as_solver_mut().setrhs(workx, workz);
             self.kktsolver
-                .solve(Some(&mut *x1), Some(&mut *z1), settings)
+                .solve(&data.A, Some(&mut *x1), Some(&mut *z1), settings)
         });
         if !all_succeeded(is_success) {
             return false;
@@ -370,6 +454,7 @@ where
         let (pre2, blocks2) = (&self.pre2.0, &self.pre2.1);
         cones.set_scaled_dz(
             self.kktsolver
+                .as_solver()
                 .scaled_preimage(column)
                 .and_then(|(p1, blocks)| match variables.fixed_tau {
                     true => Some((p1, None, blocks)),
@@ -382,12 +467,13 @@ where
         );
         let hs1 = self
             .kktsolver
+            .as_solver()
             .scaled_solution(column)
             .filter(|_| T::IS_MPFR)
             .unwrap_or(&[]);
         let has_ore = cones.iter().any(|c| c.is_ore());
         let f64_condensed_retained = if !T::IS_MPFR && data.sampled.is_none() {
-            self.kktsolver.retained_rows()
+            self.kktsolver.as_solver().retained_rows()
         } else {
             None
         };
@@ -429,7 +515,10 @@ where
                 && crate::algebra::sparse_parallel::worthwhile(&data.A)
             {
                 let plan = self.linear_plan.get_or_insert_with(|| {
-                    let mut p = SparseParallel::new(&data.A);
+                    let mut p = match data.shared_sparse_graph() {
+                        Some(g) => SparseParallel::from_graph(g),
+                        None => SparseParallel::new(&data.A),
+                    };
                     p.configure(&data.A, pool);
                     p
                 });
@@ -473,7 +562,10 @@ where
                     .filter(|(cone, _)| cone.is_ore())
                     .flat_map(|(_, rng)| rng.clone())
                     .collect();
-                let mut plan = SparseParallel::new(&data.A);
+                let mut plan = match data.shared_sparse_graph() {
+                    Some(g) => SparseParallel::from_graph(g),
+                    None => SparseParallel::new(&data.A),
+                };
                 let pool = cones.thread_pool();
                 plan.configure(&data.A, pool);
                 (rows, plan)
@@ -516,10 +608,13 @@ where
             // zero out any sparse cone variables at end
             workx.fill(T::zero());
             workz.copy_from(&data.b);
-            self.kktsolver.setrhs(workx, workz);
-            is_success =
-                self.kktsolver
-                    .solve(Some(&mut variables.x), Some(&mut variables.s), settings);
+            self.kktsolver.as_solver_mut().setrhs(workx, workz);
+            is_success = self.kktsolver.solve(
+                &data.A,
+                Some(&mut variables.x),
+                Some(&mut variables.s),
+                settings,
+            );
             variables.s.negate();
 
             if !all_succeeded(is_success) {
@@ -531,16 +626,21 @@ where
             workx.axpby(-T::one(), &data.q, T::zero());
             workz.fill(T::zero());
 
-            self.kktsolver.setrhs(workx, workz);
-            is_success = self.kktsolver.solve(None, Some(&mut variables.z), settings);
+            self.kktsolver.as_solver_mut().setrhs(workx, workz);
+            is_success = self
+                .kktsolver
+                .solve(&data.A, None, Some(&mut variables.z), settings);
         } else {
             //QP initialization
             workx.scalarop_from(|q| -q, &data.q);
             workz.copy_from(&data.b);
-            self.kktsolver.setrhs(workx, workz);
-            is_success =
-                self.kktsolver
-                    .solve(Some(&mut variables.x), Some(&mut variables.z), settings);
+            self.kktsolver.as_solver_mut().setrhs(workx, workz);
+            is_success = self.kktsolver.solve(
+                &data.A,
+                Some(&mut variables.x),
+                Some(&mut variables.z),
+                settings,
+            );
             variables.s.scalarop_from(|z| -z, &variables.z);
         }
         all_succeeded(is_success && !initial_point_degenerate(variables, data))
@@ -672,12 +772,16 @@ where
         let workz = &mut self.batch_rhs[2 * data.n + data.m..];
         workx.axpby(-T::one(), &data.q, T::zero()); //workx .= -q
         workz.copy_from_slice(&data.b);
-        self.kktsolver.setrhs(workx, workz);
+        self.kktsolver.as_solver_mut().setrhs(workx, workz);
         let (x2, z2) = self.batch_out[..data.n + data.m].split_at_mut(data.n);
-        let is_success = self.kktsolver.solve(Some(x2), Some(z2), settings);
+        let is_success = self
+            .kktsolver
+            .solve(&data.A, Some(x2), Some(z2), settings);
 
-        take_scaled(&mut *self.kktsolver, 0, &mut self.hs2);
-        self.kktsolver.take_scaled_preimage(0, &mut self.pre2);
+        take_scaled(self.kktsolver.as_solver_mut(), 0, &mut self.hs2);
+        self.kktsolver
+            .as_solver_mut()
+            .take_scaled_preimage(0, &mut self.pre2);
         is_success
     }
 }
@@ -765,11 +869,11 @@ mod tests {
         for affine_ok in [false, true] {
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Calls::default()));
             let mut kkt = DefaultKKTSystem::new(&data, &cones, &settings);
-            kkt.kktsolver = Box::new(BatchProbe {
+            kkt.kktsolver = KktBackend::Custom(Box::new(BatchProbe {
                 calls: calls.clone(),
                 fail_constant_once: affine_ok,
                 affine_ok,
-            });
+            }));
             assert!(kkt.update_affine(&data, &cones, &rhs, &v, &settings));
             assert_eq!(
                 kkt.solve(

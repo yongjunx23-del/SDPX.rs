@@ -131,6 +131,7 @@ where
         }
         let d = &mut self.data;
         d.A.nzval.copy_from_slice(&op.linear().nzval);
+        d.clear_checkpoint_identity();
         d.sampled_matrix_stats.as_mut().unwrap().0 = peak;
         d.sampled = Some(op);
         if new_basis {

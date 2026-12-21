@@ -56,6 +56,15 @@ pub struct DefaultProblemData<T> {
         Vec<SupportedConeT>,
         std::sync::Arc<SampledOperator<T>>,
     )>,
+    /// Shared immutable CSR row graph of `A` (lazily built once for residual
+    /// products, condensed KKT SpMVs, and cone-block row scans).
+    pub(crate) sparse_graph:
+        std::sync::OnceLock<std::sync::Arc<crate::algebra::sparse_parallel::SparseGraph>>,
+    /// Cached matrix-only FNV-1a prefix (`(structure_hash, values_after_A_P)`).
+    /// `q`, `b`, and `sampled` are hashed on demand on top of this prefix so
+    /// direct mutations of `pub q`/`pub b` are always reflected while avoiding
+    /// repeated multi-GB scans of `A` and `P`.
+    cached_matrix_identity: std::sync::OnceLock<(u64, crate::solver::core::checkpoint::Fnv)>,
 }
 
 #[derive(Debug)]
@@ -129,7 +138,45 @@ where
 
     /// Checkpoint identity of the internal (presolved, equilibrated) problem.
     pub(crate) fn checkpoint_identity(&self) -> crate::solver::core::checkpoint::Identity {
-        use crate::solver::core::checkpoint::{Fnv, Identity};
+        use crate::solver::core::checkpoint::Identity;
+        let &(structure, mut values) = self
+            .cached_matrix_identity
+            .get_or_init(|| self.compute_matrix_identity_prefix());
+        values.scalars(&self.q);
+        values.scalars(&self.b);
+        if let Some(op) = &self.sampled {
+            for b in op.blocks() {
+                values.scalars(&b.basis);
+                values.scalars(&b.weights);
+            }
+        }
+        Identity {
+            structure,
+            values: values.finish(),
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn clear_checkpoint_identity(&mut self) {
+        self.cached_matrix_identity = std::sync::OnceLock::new();
+    }
+
+    /// Lazily build and share the CSR row graph of `A` when indices fit `u32`.
+    pub(crate) fn shared_sparse_graph(
+        &self,
+    ) -> Option<std::sync::Arc<crate::algebra::sparse_parallel::SparseGraph>> {
+        use crate::algebra::sparse_parallel::SparseGraph;
+        if !SparseGraph::fits_u32(&self.A) {
+            return None;
+        }
+        Some(std::sync::Arc::clone(
+            self.sparse_graph
+                .get_or_init(|| std::sync::Arc::new(SparseGraph::new(&self.A))),
+        ))
+    }
+
+    fn compute_matrix_identity_prefix(&self) -> (u64, crate::solver::core::checkpoint::Fnv) {
+        use crate::solver::core::checkpoint::Fnv;
         let (mut shape, mut values) = (Fnv::new(), Fnv::new());
         shape.words(&[self.n, self.m]);
         for m in [&self.A, &self.P] {
@@ -137,8 +184,6 @@ where
             shape.words(&m.rowval);
             values.scalars(&m.nzval);
         }
-        values.scalars(&self.q);
-        values.scalars(&self.b);
         for cone in &self.cones {
             let tag = match cone {
                 SupportedConeT::ZeroConeT(_) => 0,
@@ -163,14 +208,9 @@ where
                     b.basis_rows,
                     b.basis_cols,
                 ]);
-                values.scalars(&b.basis);
-                values.scalars(&b.weights);
             }
         }
-        Identity {
-            structure: shape.finish(),
-            values: values.finish(),
-        }
+        (shape.finish(), values)
     }
 
     /// Create a new `DefaultProblemData` object
@@ -311,6 +351,8 @@ where
             dropped_zeros,
             presolver,
             jump,
+            sparse_graph: std::sync::OnceLock::new(),
+            cached_matrix_identity: std::sync::OnceLock::new(),
         }
     }
 
@@ -337,6 +379,8 @@ where
     pub(crate) fn compact_sampled_matrix(&mut self) {
         if let Some(operator) = &self.sampled {
             self.A = operator.linear().clone();
+            self.sparse_graph = std::sync::OnceLock::new();
+            self.cached_matrix_identity = std::sync::OnceLock::new();
         }
     }
 
@@ -381,6 +425,8 @@ where
         mut omitted: usize,
     ) {
         self.sampled_input = true;
+        self.sparse_graph = std::sync::OnceLock::new();
+        self.cached_matrix_identity = std::sync::OnceLock::new();
         if let Some(presolver) = &self.presolver {
             let keep = &presolver.reduce_map.as_ref().unwrap().keep_logical;
             debug_assert!(operator.blocks().iter().all(|b| {
@@ -552,6 +598,8 @@ where
         if !settings.equilibrate_enable {
             return;
         }
+        data.sparse_graph = std::sync::OnceLock::new();
+        data.cached_matrix_identity = std::sync::OnceLock::new();
 
         let pool = cones.thread_pool();
         let _vpool = crate::algebra::VectorPoolGuard::install(pool.clone());
@@ -961,12 +1009,8 @@ fn kkt_col_norms_pooled<T: FloatT>(
     let m = A.m;
     let n = A.n;
     let workers = pool.current_num_threads();
-    // Allow up to ~1 GiB transient row-max scratch on wide multi-core nodes so
-    // 512/1024-bit Ruiz equilibration does not stall on 3–6 cores.
     let elem_bytes = std::mem::size_of::<T>().max(1);
-    let budget = if workers > 8 { 1024usize << 20 } else { 256usize << 20 };
-    let max_parts = (budget / (m.max(1) * elem_bytes)).clamp(1, workers);
-    let parts = max_parts.min(n.max(1));
+    let parts = workers.min(n.max(1));
     if parts <= 1 {
         return kkt_col_norms(P, A, norm_LHS, norm_RHS);
     }
@@ -984,53 +1028,130 @@ fn kkt_col_norms_pooled<T: FloatT>(
         ranges.push(col..end);
         col = end;
     }
-    let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> = Vec::with_capacity(ranges.len());
+    let active_parts = ranges.len();
+    let budget = if workers > 8 { 128usize << 20 } else { 64usize << 20 };
+    let full_bytes = active_parts.saturating_mul(m.max(1)).saturating_mul(elem_bytes);
+    if full_bytes <= budget {
+        let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> =
+            Vec::with_capacity(active_parts);
+        let mut rest = &mut norm_LHS[..];
+        for r in &ranges {
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
+            lhs_slices.push((r.clone(), head));
+            rest = tail;
+        }
+        let locals: Vec<Vec<T>> = pool.install(|| {
+            lhs_slices
+                .into_par_iter()
+                .map(|(cols, lhs)| {
+                    let mut row_max = vec![T::zero(); m];
+                    for (local_j, j) in cols.enumerate() {
+                        let mut cmax = lhs[local_j];
+                        for p in colptr[j]..colptr[j + 1] {
+                            let a = T::abs(nzval[p]);
+                            if a > cmax {
+                                cmax = a;
+                            }
+                            let r = rowval[p];
+                            if a > row_max[r] {
+                                row_max[r] = a;
+                            }
+                        }
+                        lhs[local_j] = cmax;
+                    }
+                    row_max
+                })
+                .collect()
+        });
+        pool.install(|| {
+            norm_RHS
+                .par_chunks_mut(RUIZ_CHUNK)
+                .enumerate()
+                .for_each(|(k, out)| {
+                    let r0 = k * RUIZ_CHUNK;
+                    let len = out.len();
+                    out.copy_from_slice(&locals[0][r0..r0 + len]);
+                    for loc in &locals[1..] {
+                        for (dst, &v) in out.iter_mut().zip(&loc[r0..r0 + len]) {
+                            if v > *dst {
+                                *dst = v;
+                            }
+                        }
+                    }
+                });
+        });
+        return;
+    }
+    // Large m / wide scalars: tile rows into bounded stripes while keeping a
+    // per-column CSC cursor so every nonzero of A is still read exactly once,
+    // using all `workers` within <= 128 MiB transient scratch.
+    let stripe_rows = (budget / (active_parts * elem_bytes).max(1)).clamp(1024, m.max(1));
+    let mut cursors: Vec<Vec<usize>> = ranges
+        .iter()
+        .map(|cols| cols.clone().map(|j| colptr[j]).collect())
+        .collect();
+    let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> = Vec::with_capacity(active_parts);
     let mut rest = &mut norm_LHS[..];
     for r in &ranges {
         let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
         lhs_slices.push((r.clone(), head));
         rest = tail;
     }
-    let locals: Vec<Vec<T>> = pool.install(|| {
-        lhs_slices
-            .into_par_iter()
-            .map(|(cols, lhs)| {
-                let mut row_max = vec![T::zero(); m];
-                for (local_j, j) in cols.enumerate() {
-                    let mut cmax = lhs[local_j];
-                    for p in colptr[j]..colptr[j + 1] {
-                        let a = T::abs(nzval[p]);
-                        if a > cmax {
-                            cmax = a;
+    let mut locals: Vec<Vec<T>> = (0..active_parts)
+        .map(|_| vec![T::zero(); stripe_rows])
+        .collect();
+    for r0 in (0..m).step_by(stripe_rows) {
+        let r1 = (r0 + stripe_rows).min(m);
+        let len = r1 - r0;
+        pool.install(|| {
+            lhs_slices
+                .par_iter_mut()
+                .zip(cursors.par_iter_mut())
+                .zip(locals.par_iter_mut())
+                .for_each(|(((cols, lhs), cur), row_max)| {
+                    row_max[..len].fill(T::zero());
+                    for (local_j, j) in cols.clone().enumerate() {
+                        let end = colptr[j + 1];
+                        let mut p = cur[local_j];
+                        let mut cmax = lhs[local_j];
+                        while p < end {
+                            let r = rowval[p];
+                            if r >= r1 {
+                                break;
+                            }
+                            let a = T::abs(nzval[p]);
+                            if a > cmax {
+                                cmax = a;
+                            }
+                            if r >= r0 {
+                                let idx = r - r0;
+                                if a > row_max[idx] {
+                                    row_max[idx] = a;
+                                }
+                            }
+                            p += 1;
                         }
-                        let r = rowval[p];
-                        if a > row_max[r] {
-                            row_max[r] = a;
+                        cur[local_j] = p;
+                        lhs[local_j] = cmax;
+                    }
+                });
+            norm_RHS[r0..r1]
+                .par_chunks_mut(RUIZ_CHUNK)
+                .enumerate()
+                .for_each(|(k, out)| {
+                    let s0 = k * RUIZ_CHUNK;
+                    let slen = out.len();
+                    out.copy_from_slice(&locals[0][s0..s0 + slen]);
+                    for loc in &locals[1..] {
+                        for (dst, &v) in out.iter_mut().zip(&loc[s0..s0 + slen]) {
+                            if v > *dst {
+                                *dst = v;
+                            }
                         }
                     }
-                    lhs[local_j] = cmax;
-                }
-                row_max
-            })
-            .collect()
-    });
-    pool.install(|| {
-        norm_RHS
-            .par_chunks_mut(RUIZ_CHUNK)
-            .enumerate()
-            .for_each(|(k, out)| {
-                let r0 = k * RUIZ_CHUNK;
-                let len = out.len();
-                out.copy_from_slice(&locals[0][r0..r0 + len]);
-                for loc in &locals[1..] {
-                    for (dst, &v) in out.iter_mut().zip(&loc[r0..r0 + len]) {
-                        if v > *dst {
-                            *dst = v;
-                        }
-                    }
-                }
-            });
-    });
+                });
+        });
+    }
 }
 
 fn scale_data<T: FloatT>(

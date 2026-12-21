@@ -1188,7 +1188,7 @@ fn peel_owned_columns<T: FloatT>(
     // one, the XOR is the owning row.
     let (m, n) = (ids.len(), a.n);
     let (mut count, mut owner) = (vec![0u32; n + 1], vec![0usize; n + 1]);
-    let (mut start, mut entries) = (vec![0usize; m + 1], Vec::with_capacity(a.nnz() + m));
+    let (mut start, mut entries) = (vec![0usize; m + 1], Vec::new());
     let mut finite = true;
     let mut add = |i: usize, c: usize, v: &T| {
         finite &= v.is_finite();

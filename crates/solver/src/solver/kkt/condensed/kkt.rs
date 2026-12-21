@@ -109,7 +109,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
                 if column + 1 == self.scaled_valid.len() {
                     &self.workh
                 } else {
-                    &self.scaled_solutions[column * self.A.m..(column + 1) * self.A.m]
+                    &self.scaled_solutions[column * self.m..(column + 1) * self.m]
                 }
             })
     }
@@ -151,11 +151,64 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         cols: usize,
         settings: &CoreSettings<T>,
     ) -> Vec<bool> {
+        let owned = self.A.take().expect("owned A required for KKTSolver::solve_many");
+        let flags = self.solve_many_with_a(&owned, n, rhs, out, cols, settings);
+        self.A = Some(owned);
+        flags
+    }
+
+    fn solve(
+        &mut self,
+        lhsx: Option<&mut [T]>,
+        lhsz: Option<&mut [T]>,
+        settings: &CoreSettings<T>,
+    ) -> bool {
+        let owned = self.A.take().expect("owned A required for KKTSolver::solve");
+        let ok = self.solve_with_a(&owned, lhsx, lhsz, settings);
+        self.A = Some(owned);
+        ok
+    }
+
+    fn escalate_regularization(&mut self) -> bool {
+        self.reduced.escalate_regularization()
+    }
+
+    fn retained_rows(&self) -> Option<&[usize]> {
+        Some(&self.retained_rows)
+    }
+
+    fn refine_further(&mut self) {
+        self.gmres_continuation = !T::IS_MPFR;
+    }
+}
+
+impl<T: FloatT> CondensedKKTSolver<T> {
+    pub(crate) fn update_with_a(
+        &mut self,
+        a: &CscMatrix<T>,
+        cones: &CompositeCone<T>,
+        settings: &CoreSettings<T>,
+    ) -> bool {
+        self.update_partition_with_pool_a(a, cones, settings, true, cones.thread_pool())
+    }
+
+    pub(crate) fn solve_many_with_a(
+        &mut self,
+        borrowed_a: &CscMatrix<T>,
+        n: usize,
+        rhs: &[T],
+        out: &mut [T],
+        cols: usize,
+        settings: &CoreSettings<T>,
+    ) -> Vec<bool> {
+        let owned = self.A.take();
+        let a_mat = owned.as_ref().unwrap_or(borrowed_a);
         assert_eq!(n, self.n);
-        let width = self.A.m + n;
+        let width = self.m + n;
         assert_eq!(rhs.len(), cols * width);
         assert_eq!(out.len(), rhs.len());
         if cols == 0 {
+            self.A = owned;
             return Vec::new();
         }
         self.scaled_valid.clear();
@@ -163,7 +216,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         self.preimage_valid.clear();
         self.preimage_valid.resize(cols, false);
         self.scaled_solutions
-            .resize((cols - 1) * self.A.m, T::zero());
+            .resize((cols - 1) * self.m, T::zero());
         self.counters.batches += 1;
         self.counters.rhs_applied += cols as u64;
         let reduced_width = n + self.retained_rows.len();
@@ -191,7 +244,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
                 dest.fill(T::zero());
                 continue;
             }
-            self.prepare_rhs(&rhs[c * width..(c + 1) * width]);
+            self.prepare_rhs(a_mat, &rhs[c * width..(c + 1) * width]);
             dest[..n].copy_from_slice(&self.workx);
             dest[n..].copy_from_slice(&self.retained_rhs);
             // Keep this column's condensed blocks until its recovery.
@@ -212,15 +265,15 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
             let recovered = if batch_mixed && !self.reduced.mixed_active {
                 // An earlier column promoted the factor after recovery.
                 // Do not reuse reduced columns computed by the old factor.
-                self.solve_raw(&mut x, rhs, settings)
+                self.solve_raw_with_a(a_mat, &mut x, rhs, settings)
             } else {
                 let r = &reduced_out[c * reduced_width..(c + 1) * reduced_width];
                 x[..n].copy_from_slice(&r[..n]);
                 self.retained_rhs.copy_from_slice(&r[n..]);
                 self.swap_rhs_mats(&mut saved[c * per_column..(c + 1) * per_column]);
-                crate::mpi::all_succeeded(self.recover_rhs(&mut x, rhs))
+                crate::mpi::all_succeeded(self.recover_rhs(a_mat, &mut x, rhs))
             };
-            flags[c] = recovered && self.refine_solution(&mut x, rhs, settings);
+            flags[c] = recovered && self.refine_solution(a_mat, &mut x, rhs, settings);
             if !flags[c] && batch_mixed && !self.reduced.mixed_active {
                 flags[c..].fill(false);
                 break;
@@ -228,7 +281,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
             if flags[c] {
                 self.keep_preimage(c, corrections);
                 if settings.iterative_refinement_enable {
-                    let m = self.A.m;
+                    let m = self.m;
                     self.scaled_product();
                     if c + 1 != cols {
                         self.scaled_solutions[c * m..(c + 1) * m].copy_from_slice(&self.workh);
@@ -242,15 +295,19 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         self.batch_rhs = b;
         self.batch_out = reduced_out;
         self.batch_mats = saved;
+        self.A = owned;
         flags
     }
 
-    fn solve(
+    pub(crate) fn solve_with_a(
         &mut self,
+        borrowed_a: &CscMatrix<T>,
         lhsx: Option<&mut [T]>,
         lhsz: Option<&mut [T]>,
         settings: &CoreSettings<T>,
     ) -> bool {
+        let owned = self.A.take();
+        let a_mat = owned.as_ref().unwrap_or(borrowed_a);
         // Move reusable buffers to keep operator scratch and refinement storage
         // disjoint. Sampled operator caches initialize on their first pooled use;
         // subsequent calls reuse them without precision conversion.
@@ -264,8 +321,8 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         let success = (|| {
             let corrections = self.counters.outer_refinements;
             if !crate::mpi::all_succeeded(b.is_finite())
-                || !crate::mpi::all_succeeded(self.solve_raw(&mut x, &b, settings))
-                || !self.refine_solution(&mut x, &b, settings)
+                || !crate::mpi::all_succeeded(self.solve_raw_with_a(a_mat, &mut x, &b, settings))
+                || !self.refine_solution(a_mat, &mut x, &b, settings)
             {
                 return false;
             }
@@ -285,23 +342,10 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
 
         self.b = b;
         self.x = x;
+        self.A = owned;
         success
     }
 
-    fn escalate_regularization(&mut self) -> bool {
-        self.reduced.escalate_regularization()
-    }
-
-    fn retained_rows(&self) -> Option<&[usize]> {
-        Some(&self.retained_rows)
-    }
-
-    fn refine_further(&mut self) {
-        self.gmres_continuation = !T::IS_MPFR;
-    }
-}
-
-impl<T: FloatT> CondensedKKTSolver<T> {
     /// Gather column `column`'s recovery pre-images W·z above binary64
     /// when the accepted z is that recovery's: refinement
     /// made no correction since `corrections`.
@@ -309,7 +353,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         if !T::IS_MPFR || !self.fused_sampled() || self.counters.outer_refinements != corrections {
             return;
         }
-        let m = self.A.m;
+        let m = self.m;
         if self.preimages.len() < self.preimage_valid.len() {
             self.preimages
                 .resize_with(self.preimage_valid.len(), Vec::new);
@@ -359,11 +403,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         self.preimage_valid[column] = true;
     }
 
-    fn refine_solution(&mut self, x: &mut Vec<T>, b: &[T], settings: &CoreSettings<T>) -> bool {
+    fn refine_solution(
+        &mut self,
+        a_mat: &CscMatrix<T>,
+        x: &mut Vec<T>,
+        b: &[T],
+        settings: &CoreSettings<T>,
+    ) -> bool {
         let mut error = std::mem::take(&mut self.error);
         let mut candidate = std::mem::take(&mut self.candidate);
         let mut local = LocalRefinement {
             kernel: self,
+            a_mat,
             x,
             b,
             error: &mut error,
@@ -374,7 +425,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         };
         let success = local.refine(settings)
             || (local.kernel.reduced.promote_if_mixed()
-                && local.kernel.solve_raw(local.x, b, settings)
+                && local.kernel.solve_raw_with_a(a_mat, local.x, b, settings)
                 && local.refine(settings));
         self.error = error;
         self.candidate = candidate;
@@ -573,14 +624,21 @@ fn abs_product<T: FloatT>(a: &CscMatrix<T>, x: &[T]) -> Vec<T> {
 }
 
 impl<T: FloatT> CondensedKKTSolver<T> {
-    fn linear_rows(&self) -> &CscMatrix<T> {
-        self.sampled.as_ref().map_or(&self.A, |(op, _)| op.linear())
+    fn linear_rows<'a>(&'a self, a_mat: &'a CscMatrix<T>) -> &'a CscMatrix<T> {
+        self.sampled.as_ref().map_or(a_mat, |(op, _)| op.linear())
     }
 
     /// Whether the original residual `error` of `point` for `rhs` is at its
     /// rounding floor: the x rows meet `tol` and every eliminated block's
     /// rows pass [`rows_at_floor`]. Local to this kernel's rows.
-    pub(crate) fn at_floor(&self, error: &[T], point: &[T], rhs: &[T], tol: T) -> bool {
+    pub(crate) fn at_floor(
+        &self,
+        a_mat: &CscMatrix<T>,
+        error: &[T],
+        point: &[T],
+        rhs: &[T],
+        tol: T,
+    ) -> bool {
         let n = self.n;
         if error[..n].norm_inf() > tol {
             return false;
@@ -589,7 +647,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let (x, z) = point.split_at(n);
         let (e, b) = (&error[n..], &rhs[n..]);
         let offset = self.blocks.first().map_or(0, |b| b.rows.start);
-        let a = self.linear_rows();
+        let a = self.linear_rows(a_mat);
         let linear = std::sync::OnceLock::new();
         // Run the row plan before launching block checks. A matrix-free
         // ORE row couples every scale in its block through |Hs⁻¹|.
@@ -620,6 +678,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
 
 struct LocalRefinement<'a, T: FloatT> {
     kernel: &'a mut CondensedKKTSolver<T>,
+    a_mat: &'a CscMatrix<T>,
     x: &'a mut Vec<T>,
     b: &'a [T],
     error: &'a mut Vec<T>,
@@ -726,12 +785,12 @@ impl<T: FloatT> LocalRefinement<'_, T> {
             }
             if !shift.is_empty() {
                 self.kernel
-                    .linear_rows()
+                    .linear_rows(self.a_mat)
                     .t()
                     .gemv(ex, &shift, T::one(), T::one());
             }
         }
-        if !self.kernel.solve_raw(self.candidate, self.error, settings) {
+        if !self.kernel.solve_raw_with_a(self.a_mat, self.candidate, self.error, settings) {
             return false;
         }
         if !shift.is_empty() {
@@ -770,12 +829,12 @@ impl<T: FloatT> LocalRefinement<'_, T> {
                 self.kernel.counters.outer_refinements += 1;
                 let v = self.basis.last().unwrap();
                 let mut z = vec![T::zero(); v.len()];
-                if !self.kernel.solve_raw(&mut z, v, settings) {
+                if !self.kernel.solve_raw_with_a(self.a_mat, &mut z, v, settings) {
                     return false;
                 }
                 let norm = self
                     .kernel
-                    .refinement_residual(self.error, None, &z, false, None);
+                    .refinement_residual(self.a_mat, self.error, None, &z, false, None);
                 self.error.negate();
                 self.directions.push(z);
                 if !norm.is_finite() {
@@ -821,6 +880,7 @@ impl<T: FloatT> LocalRefinement<'_, T> {
 
     fn residual(&mut self, candidate: bool, reuse: bool, threshold: Option<T>) -> T {
         self.kernel.refinement_residual(
+            self.a_mat,
             self.error,
             Some(self.b),
             if candidate { self.candidate } else { self.x },
@@ -832,7 +892,10 @@ impl<T: FloatT> LocalRefinement<'_, T> {
     fn at_floor(&self, tol: T) -> bool {
         // Use the same per-row roundoff check regardless of rank count.
         T::IS_MPFR
-            && crate::mpi::all_succeeded(self.kernel.at_floor(self.error, self.x, self.b, tol))
+            && crate::mpi::all_succeeded(
+                self.kernel
+                    .at_floor(self.a_mat, self.error, self.x, self.b, tol),
+            )
     }
 }
 
@@ -857,12 +920,12 @@ mod gmres_tests {
         assert_eq!(kkt.solve_many(3, &rhs, &mut out, 2, &s), [true, true]);
         let mut x = out[6..].to_vec();
         s.iterative_refinement_max_iter = 0;
-        assert!(kkt.refine_solution(&mut x, &rhs[6..], &s));
+        assert!(kkt.refine_solution(&a, &mut x, &rhs[6..], &s));
         // The reduced coordinates are untouched, only recovery is wrong.
         x[4] += T::one();
-        assert!(!kkt.refine_solution(&mut x, &rhs[6..], &s));
+        assert!(!kkt.refine_solution(&a, &mut x, &rhs[6..], &s));
         s.iterative_refinement_enable = false;
-        assert!(!kkt.refine_solution(&mut x, &rhs[6..], &s));
+        assert!(!kkt.refine_solution(&a, &mut x, &rhs[6..], &s));
     }
 
     /// GMRES-IR on the condensed original system reaches the stationary
@@ -925,6 +988,22 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         factor: bool,
         pool: Option<Arc<rayon::ThreadPool>>,
     ) -> bool {
+        let owned = self.A.take().expect("owned A required for update_partition_with_pool");
+        let ok = self.update_partition_with_pool_a(&owned, cones, settings, factor, pool);
+        self.A = Some(owned);
+        ok
+    }
+
+    pub(crate) fn update_partition_with_pool_a(
+        &mut self,
+        borrowed_a: &CscMatrix<T>,
+        cones: &CompositeCone<T>,
+        settings: &CoreSettings<T>,
+        factor: bool,
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> bool {
+        let owned_a = self.A.take();
+        let a_mat = owned_a.as_ref().unwrap_or(borrowed_a);
         self.scaled_valid.fill(false);
         self.preimage_valid.fill(false);
         assert_eq!(self.blocks.len(), cones.len());
@@ -938,11 +1017,14 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         if self.mpi_world().is_none() && self.a_panel.is_none() && self.sampled.is_none() {
             use crate::algebra::sparse_parallel::{worthwhile, SparseParallel};
             let lanes = self.pool.as_ref().map_or(1, |p| p.current_num_threads());
-            if self.sparse_products.is_none() && lanes > 1 && worthwhile(&self.A) {
-                self.sparse_products = Some(SparseParallel::new(&self.A));
+            if self.sparse_products.is_none() && lanes > 1 && worthwhile(a_mat) {
+                self.sparse_products = Some(match &self.shared_graph {
+                    Some(g) => SparseParallel::from_graph(Arc::clone(g)),
+                    None => SparseParallel::new(a_mat),
+                });
             }
             if let Some(plan) = &mut self.sparse_products {
-                plan.configure(&self.A, self.pool.clone());
+                plan.configure(a_mat, self.pool.clone());
             }
         }
         let mut active_psd = false;
@@ -1234,10 +1316,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             None => valid,
         };
         if !valid {
+            self.A = owned_a;
             return false;
         }
         let timer = crate::receipt::start();
-        if !self.assemble() {
+        if !self.assemble_with_a(a_mat) {
+            self.A = owned_a;
             return false;
         }
         crate::receipt::finish("assemble", timer);
@@ -1256,6 +1340,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             true
         };
         crate::receipt::finish("cones_schur", timer);
+        self.A = owned_a;
         result
     }
 }
