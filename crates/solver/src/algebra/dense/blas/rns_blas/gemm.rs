@@ -583,6 +583,112 @@ fn fold_sym_upper_to_i32(
         return unsafe { wide512(tbuf, n, dst, p, pinv, pre_reduced) };
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if avx2() && crate::algebra::has_avx2_fma() && n >= 8 {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide256(
+            tbuf: &[f64],
+            n: usize,
+            dst: &mut [MaybeUninit<i32>],
+            p: f64,
+            pinv: f64,
+            pre_reduced: bool,
+        ) {
+            use std::arch::x86_64::{
+                __m128i, __m256d, _CMP_GT_OQ, _CMP_LT_OQ, _mm_storeu_si128, _mm256_add_pd,
+                _mm256_blendv_pd, _mm256_cmp_pd, _mm256_cvttpd_epi32, _mm256_fnmadd_pd,
+                _mm256_loadu_pd, _mm256_mul_pd, _mm256_permute2f128_pd, _mm256_round_pd,
+                _mm256_set1_pd, _mm256_sub_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+            };
+            let vp = _mm256_set1_pd(p);
+            let vpinv = _mm256_set1_pd(pinv);
+            let vhalf = _mm256_set1_pd(0.5 * p);
+            let vnhalf = _mm256_set1_pd(-0.5 * p);
+            let half = 0.5 * p;
+            let tp = tbuf.as_ptr();
+            let dp = dst.as_mut_ptr().cast::<i32>();
+
+            #[inline(always)]
+            unsafe fn store_reduced(
+                sum: __m256d,
+                vp: __m256d,
+                vpinv: __m256d,
+                vhalf: __m256d,
+                vnhalf: __m256d,
+                pre_reduced: bool,
+                out: *mut i32,
+            ) {
+                let r = if pre_reduced {
+                    let gt = _mm256_cmp_pd::<_CMP_GT_OQ>(sum, vhalf);
+                    let r = _mm256_blendv_pd(sum, _mm256_sub_pd(sum, vp), gt);
+                    let lt = _mm256_cmp_pd::<_CMP_LT_OQ>(r, vnhalf);
+                    _mm256_blendv_pd(r, _mm256_add_pd(r, vp), lt)
+                } else {
+                    let q = _mm256_round_pd::<8>(_mm256_mul_pd(sum, vpinv));
+                    let r = _mm256_fnmadd_pd(q, vp, sum);
+                    let gt = _mm256_cmp_pd::<_CMP_GT_OQ>(r, vhalf);
+                    let r = _mm256_blendv_pd(r, _mm256_sub_pd(r, vp), gt);
+                    let lt = _mm256_cmp_pd::<_CMP_LT_OQ>(r, vnhalf);
+                    _mm256_blendv_pd(r, _mm256_add_pd(r, vp), lt)
+                };
+                _mm_storeu_si128(out as *mut __m128i, _mm256_cvttpd_epi32(r));
+            }
+
+            let mut j0 = 0usize;
+            while j0 + 4 <= n {
+                let dst_cols = [
+                    dp.add(j0 * (j0 + 1) / 2),
+                    dp.add((j0 + 1) * (j0 + 2) / 2),
+                    dp.add((j0 + 2) * (j0 + 3) / 2),
+                    dp.add((j0 + 3) * (j0 + 4) / 2),
+                ];
+                let mut i0 = 0usize;
+                while i0 < j0 {
+                    let r0 = _mm256_loadu_pd(tp.add(j0 + i0 * n));
+                    let r1 = _mm256_loadu_pd(tp.add(j0 + (i0 + 1) * n));
+                    let r2 = _mm256_loadu_pd(tp.add(j0 + (i0 + 2) * n));
+                    let r3 = _mm256_loadu_pd(tp.add(j0 + (i0 + 3) * n));
+                    let t0 = _mm256_unpacklo_pd(r0, r1);
+                    let t1 = _mm256_unpackhi_pd(r0, r1);
+                    let t2 = _mm256_unpacklo_pd(r2, r3);
+                    let t3 = _mm256_unpackhi_pd(r2, r3);
+                    let bt = [
+                        _mm256_permute2f128_pd(t0, t2, 0x20),
+                        _mm256_permute2f128_pd(t1, t3, 0x20),
+                        _mm256_permute2f128_pd(t0, t2, 0x31),
+                        _mm256_permute2f128_pd(t1, t3, 0x31),
+                    ];
+                    for c in 0..4 {
+                        let a_col = _mm256_loadu_pd(tp.add(i0 + (j0 + c) * n));
+                        let sum = _mm256_add_pd(a_col, bt[c]);
+                        store_reduced(sum, vp, vpinv, vhalf, vnhalf, pre_reduced, dst_cols[c].add(i0));
+                    }
+                    i0 += 4;
+                }
+                for c in 0..4 {
+                    let j = j0 + c;
+                    let col_j = j * n;
+                    for r in 0..=c {
+                        let i = j0 + r;
+                        let sum = *tp.add(i + col_j) + *tp.add(j + i * n);
+                        *dst_cols[c].add(i) = reduce_sum::<true>(sum, p, pinv, half, pre_reduced);
+                    }
+                }
+                j0 += 4;
+            }
+            for j in j0..n {
+                let col_j = j * n;
+                let dst_col = dp.add(j * (j + 1) / 2);
+                for i in 0..=j {
+                    let sum = *tp.add(i + col_j) + *tp.add(j + i * n);
+                    *dst_col.add(i) = reduce_sum::<true>(sum, p, pinv, half, pre_reduced);
+                }
+            }
+        }
+        // SAFETY: CPU supports AVX2+FMA and all indices are in bounds.
+        return unsafe { wide256(tbuf, n, dst, p, pinv, pre_reduced) };
+    }
+
     let half = 0.5 * p;
     let mut idx = 0usize;
     for j in 0..n {
@@ -2324,8 +2430,10 @@ impl GemmShape {
         let (next, base) = (AtomicUsize::new(0), SendValues(prod.as_mut_ptr().cast::<i32>()));
         let (rows_max, cols_max, depth_max) = (TILE_ROWS.min(m), TILE_COLS.min(n), TILE_DEPTH.min(k));
         #[cfg(target_arch = "x86_64")]
-        let use_fused_cached = crate::algebra::has_avx512f()
-            && avx2()
+        let use_avx512 = crate::algebra::has_avx512f();
+        #[cfg(target_arch = "x86_64")]
+        let use_fused_cached = avx2()
+            && crate::algebra::has_avx2_fma()
             && use_rust_int_gemm(rows_max, cols_max, depth_max);
         #[cfg(not(target_arch = "x86_64"))]
         let use_fused_cached = false;
@@ -2376,22 +2484,41 @@ impl GemmShape {
                             } else {
                                 qi * len_b + j0 + k0 * self.ldb
                             };
-                            microgemm::gemm_cached_avx512f(
-                                self.ta,
-                                self.tb,
-                                rows,
-                                cols,
-                                kc,
-                                ra,
-                                a_off,
-                                self.lda,
-                                rb,
-                                b_off,
-                                self.ldb,
-                                part,
-                                rows,
-                                false,
-                            );
+                            if use_avx512 {
+                                microgemm::gemm_cached_avx512f(
+                                    self.ta,
+                                    self.tb,
+                                    rows,
+                                    cols,
+                                    kc,
+                                    ra,
+                                    a_off,
+                                    self.lda,
+                                    rb,
+                                    b_off,
+                                    self.ldb,
+                                    part,
+                                    rows,
+                                    false,
+                                );
+                            } else {
+                                microgemm::gemm_cached_avx2(
+                                    self.ta,
+                                    self.tb,
+                                    rows,
+                                    cols,
+                                    kc,
+                                    ra,
+                                    a_off,
+                                    self.lda,
+                                    rb,
+                                    b_off,
+                                    self.ldb,
+                                    part,
+                                    rows,
+                                    false,
+                                );
+                            }
                         }
                     } else {
                         for d0 in (k0..k0 + kc).step_by(TILE_DEPTH) {

@@ -703,7 +703,7 @@ pub(crate) fn planned_ways(costs: &[f64], workers: usize) -> Vec<usize> {
         lpt_makespan_f64(&mut all, workers)
     };
     let mut best = (pieces(&ones), ones);
-    for k in 1..=MAX_WAYS {
+    for k in 1..=8 {
         let grain = total / (workers * k) as f64;
         let ways: Vec<usize> = costs
             .iter()

@@ -783,6 +783,158 @@ unsafe fn panel_residues_wide512(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn panel_residues_wide_avx2(
+    m: ChunkView<'_>,
+    plan: &Plan,
+    w: &[f64],
+    q0: usize,
+    q1: usize,
+    mut sink: impl FnMut(usize, usize, &[f64]),
+) {
+    use std::arch::x86_64::{
+        __m256d, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_blendv_pd, _mm256_cmp_pd,
+        _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_round_pd,
+        _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    #[inline(always)]
+    unsafe fn reduce_ymm(
+        v: __m256d,
+        vp: __m256d,
+        vpinv: __m256d,
+        vhalf: __m256d,
+        vnhalf: __m256d,
+    ) -> __m256d {
+        let q = _mm256_round_pd::<8>(_mm256_mul_pd(v, vpinv));
+        let r = _mm256_fnmadd_pd(q, vp, v);
+        let gt = _mm256_cmp_pd::<_CMP_GT_OQ>(r, vhalf);
+        let r = _mm256_blendv_pd(r, _mm256_sub_pd(r, vp), gt);
+        let lt = _mm256_cmp_pd::<_CMP_LT_OQ>(r, vnhalf);
+        _mm256_blendv_pd(r, _mm256_add_pd(r, vp), lt)
+    }
+    let chunks = m.chunks;
+    let mut res = [0.0f64; PANEL];
+    let rptr = res.as_mut_ptr();
+    for (i, panel) in m.e.chunks_exact(PANEL * chunks).enumerate() {
+        let r0 = i * PANEL;
+        if r0 >= m.len {
+            break;
+        }
+        let take = PANEL.min(m.len - r0);
+        let (columns, _) = panel.as_chunks::<PANEL>();
+        // Process 2 primes per half-panel (16 entries = 4 YMMs × 2 primes = 8 YMM accumulators,
+        // fitting comfortably in 16 YMM registers with zero spills and 2x fewer L1 loads).
+        let mut q = q0;
+        while q + 2 <= q1 {
+            let w0 = &w[q * chunks..(q + 1) * chunks];
+            let w1 = &w[(q + 1) * chunks..(q + 2) * chunks];
+            let mut a0_lo = [_mm256_setzero_pd(); 4];
+            let mut a1_lo = [_mm256_setzero_pd(); 4];
+            for (j, column) in columns.iter().enumerate() {
+                let ptr = column.as_ptr();
+                let (c0, c1, c2, c3) = unsafe {
+                    (
+                        _mm256_loadu_pd(ptr),
+                        _mm256_loadu_pd(ptr.add(4)),
+                        _mm256_loadu_pd(ptr.add(8)),
+                        _mm256_loadu_pd(ptr.add(12)),
+                    )
+                };
+                let k0 = _mm256_set1_pd(w0[j]);
+                a0_lo[0] = _mm256_fmadd_pd(c0, k0, a0_lo[0]);
+                a0_lo[1] = _mm256_fmadd_pd(c1, k0, a0_lo[1]);
+                a0_lo[2] = _mm256_fmadd_pd(c2, k0, a0_lo[2]);
+                a0_lo[3] = _mm256_fmadd_pd(c3, k0, a0_lo[3]);
+                let k1 = _mm256_set1_pd(w1[j]);
+                a1_lo[0] = _mm256_fmadd_pd(c0, k1, a1_lo[0]);
+                a1_lo[1] = _mm256_fmadd_pd(c1, k1, a1_lo[1]);
+                a1_lo[2] = _mm256_fmadd_pd(c2, k1, a1_lo[2]);
+                a1_lo[3] = _mm256_fmadd_pd(c3, k1, a1_lo[3]);
+            }
+            let mut a0_hi = [_mm256_setzero_pd(); 4];
+            let mut a1_hi = [_mm256_setzero_pd(); 4];
+            if take > 16 {
+                for (j, column) in columns.iter().enumerate() {
+                    let ptr = column.as_ptr();
+                    let (c0, c1, c2, c3) = unsafe {
+                        (
+                            _mm256_loadu_pd(ptr.add(16)),
+                            _mm256_loadu_pd(ptr.add(20)),
+                            _mm256_loadu_pd(ptr.add(24)),
+                            _mm256_loadu_pd(ptr.add(28)),
+                        )
+                    };
+                    let k0 = _mm256_set1_pd(w0[j]);
+                    a0_hi[0] = _mm256_fmadd_pd(c0, k0, a0_hi[0]);
+                    a0_hi[1] = _mm256_fmadd_pd(c1, k0, a0_hi[1]);
+                    a0_hi[2] = _mm256_fmadd_pd(c2, k0, a0_hi[2]);
+                    a0_hi[3] = _mm256_fmadd_pd(c3, k0, a0_hi[3]);
+                    let k1 = _mm256_set1_pd(w1[j]);
+                    a1_hi[0] = _mm256_fmadd_pd(c0, k1, a1_hi[0]);
+                    a1_hi[1] = _mm256_fmadd_pd(c1, k1, a1_hi[1]);
+                    a1_hi[2] = _mm256_fmadd_pd(c2, k1, a1_hi[2]);
+                    a1_hi[3] = _mm256_fmadd_pd(c3, k1, a1_hi[3]);
+                }
+            }
+            for (off, (lo, hi)) in [(a0_lo, a0_hi), (a1_lo, a1_hi)].into_iter().enumerate() {
+                let qq = q + off;
+                let p = plan.p[qq];
+                let vp = _mm256_set1_pd(p);
+                let vpinv = _mm256_set1_pd(plan.pinv[qq]);
+                let vhalf = _mm256_set1_pd(0.5 * p);
+                let vnhalf = _mm256_set1_pd(-0.5 * p);
+                unsafe {
+                    for g in 0..4 {
+                        _mm256_storeu_pd(
+                            rptr.add(g * 4),
+                            reduce_ymm(lo[g], vp, vpinv, vhalf, vnhalf),
+                        );
+                    }
+                    if take > 16 {
+                        for g in 0..4 {
+                            _mm256_storeu_pd(
+                                rptr.add(16 + g * 4),
+                                reduce_ymm(hi[g], vp, vpinv, vhalf, vnhalf),
+                            );
+                        }
+                    }
+                }
+                sink(qq - q0, r0, &res[..take]);
+            }
+            q += 2;
+        }
+        while q < q1 {
+            let w0 = &w[q * chunks..(q + 1) * chunks];
+            let mut acc = [_mm256_setzero_pd(); 8];
+            for (j, column) in columns.iter().enumerate() {
+                let ptr = column.as_ptr();
+                let k0 = _mm256_set1_pd(w0[j]);
+                unsafe {
+                    for g in 0..8 {
+                        acc[g] = _mm256_fmadd_pd(_mm256_loadu_pd(ptr.add(g * 4)), k0, acc[g]);
+                    }
+                }
+            }
+            let p = plan.p[q];
+            let vp = _mm256_set1_pd(p);
+            let vpinv = _mm256_set1_pd(plan.pinv[q]);
+            let vhalf = _mm256_set1_pd(0.5 * p);
+            let vnhalf = _mm256_set1_pd(-0.5 * p);
+            unsafe {
+                for g in 0..8 {
+                    _mm256_storeu_pd(
+                        rptr.add(g * 4),
+                        reduce_ymm(acc[g], vp, vpinv, vhalf, vnhalf),
+                    );
+                }
+            }
+            sink(q - q0, r0, &res[..take]);
+            q += 1;
+        }
+    }
+}
+
 pub(super) fn panel_residues_with_weights(
     m: ChunkView<'_>,
     plan: &Plan,
@@ -858,19 +1010,8 @@ pub(super) fn panel_residues_with_weights(
     }
     #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
-        #[target_feature(enable = "avx2,fma")]
-        unsafe fn wide(
-            m: ChunkView<'_>,
-            plan: &Plan,
-            w: &[f64],
-            q0: usize,
-            q1: usize,
-            sink: impl FnMut(usize, usize, &[f64]),
-        ) {
-            body::<true>(m, plan, w, q0, q1, sink)
-        }
         // SAFETY: the CPU supports AVX2 and FMA.
-        return unsafe { wide(m, plan, w, q0, q1, sink) };
+        return unsafe { panel_residues_wide_avx2(m, plan, w, q0, q1, sink) };
     }
     body::<NATIVE_FMA>(m, plan, w, q0, q1, sink)
 }
@@ -925,12 +1066,90 @@ impl Store {
     #[inline(always)]
     unsafe fn put(self, at: usize, values: &[f64]) {
         #[cfg(target_arch = "x86_64")]
-        if values.len() >= 8 && crate::algebra::has_avx512f() {
-            // SAFETY: CPU supports AVX-512F and caller guarantees `at..at + n` is writable.
-            unsafe { self.put_avx512(at, values) };
-            return;
+        if values.len() >= 8 {
+            if crate::algebra::has_avx512f() {
+                // SAFETY: CPU supports AVX-512F and caller guarantees `at..at + n` is writable.
+                unsafe { self.put_avx512(at, values) };
+                return;
+            }
+            if avx2() {
+                // SAFETY: CPU supports AVX2 and caller guarantees `at..at + n` is writable.
+                unsafe { self.put_avx2(at, values) };
+                return;
+            }
         }
         unsafe { self.put_scalar(at, values) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn put_avx2(self, at: usize, values: &[f64]) {
+        use std::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_packs_epi16, _mm_packs_epi32, _mm_packus_epi32,
+            _mm_set1_epi32, _mm_srai_epi32, _mm_storel_epi64, _mm_storeu_ps, _mm_storeu_si128,
+            _mm256_cvtpd_ps, _mm256_cvttpd_epi32, _mm256_loadu_pd,
+        };
+        let mut rem = values.len();
+        let mut vp = values.as_ptr();
+        match self {
+            Store::Narrow(lo, hi) => {
+                let mut lp = unsafe { lo.add(at) };
+                let mut hp = unsafe { hi.add(at) };
+                let mask16 = _mm_set1_epi32(0xFFFF);
+                while rem >= 8 {
+                    let i0 = _mm256_cvttpd_epi32(unsafe { _mm256_loadu_pd(vp) });
+                    let i1 = _mm256_cvttpd_epi32(unsafe { _mm256_loadu_pd(vp.add(4)) });
+                    // Low 16 bits packed unsigned: 8 × u16 = 128 bits.
+                    let lo0 = _mm_and_si128(i0, mask16);
+                    let lo1 = _mm_and_si128(i1, mask16);
+                    let vlo = _mm_packus_epi32(lo0, lo1);
+                    // High signed byte (bits 16..23): arithmetic shift right 16 -> signed i16 -> signed i8.
+                    let hi0 = _mm_srai_epi32::<16>(i0);
+                    let hi1 = _mm_srai_epi32::<16>(i1);
+                    let vhi16 = _mm_packs_epi32(hi0, hi1);
+                    let vhi = _mm_packs_epi16(vhi16, vhi16);
+                    unsafe {
+                        _mm_storeu_si128(lp as *mut __m128i, vlo);
+                        _mm_storel_epi64(hp as *mut __m128i, vhi);
+                        vp = vp.add(8);
+                        lp = lp.add(8);
+                        hp = hp.add(8);
+                    }
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    unsafe {
+                        let v = *vp as i32;
+                        lp.write(v as u16);
+                        hp.write((v >> 16) as i8);
+                        vp = vp.add(1);
+                        lp = lp.add(1);
+                        hp = hp.add(1);
+                    }
+                    rem -= 1;
+                }
+            }
+            Store::Wide(w) => {
+                let mut wp = unsafe { w.add(at) };
+                while rem >= 4 {
+                    let v0 = unsafe { _mm256_loadu_pd(vp) };
+                    unsafe {
+                        _mm_storeu_ps(wp, _mm256_cvtpd_ps(v0));
+                        vp = vp.add(4);
+                        wp = wp.add(4);
+                    }
+                    rem -= 4;
+                }
+                while rem > 0 {
+                    unsafe {
+                        wp.write(*vp as f32);
+                        vp = vp.add(1);
+                        wp = wp.add(1);
+                    }
+                    rem -= 1;
+                }
+            }
+        }
     }
 
     #[inline(always)]

@@ -334,11 +334,19 @@ fn gemv_n_prime(
     y: &mut [f64],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if crate::algebra::has_avx512f() && avx2() {
-        // SAFETY: CPU supports AVX-512F and AVX2.
-        return unsafe {
-            gemv_n_prime_avx512(res, prime_base, rows, r0, m_sub, c0, k_sub, v_q, y)
-        };
+    if avx2() {
+        if crate::algebra::has_avx512f() {
+            // SAFETY: CPU supports AVX-512F and AVX2.
+            return unsafe {
+                gemv_n_prime_avx512(res, prime_base, rows, r0, m_sub, c0, k_sub, v_q, y)
+            };
+        }
+        if crate::algebra::has_avx2_fma() {
+            // SAFETY: CPU supports AVX2 and FMA.
+            return unsafe {
+                gemv_n_prime_avx2(res, prime_base, rows, r0, m_sub, c0, k_sub, v_q, y)
+            };
+        }
     }
     y.fill(0.0);
     match res {
@@ -641,6 +649,252 @@ unsafe fn gemv_n_prime_avx512(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemv_n_prime_avx2(
+    res: &CachedResidues,
+    prime_base: usize,
+    rows: usize,
+    r0: usize,
+    m_sub: usize,
+    c0: usize,
+    k_sub: usize,
+    v_q: &[f64],
+    y: &mut [f64],
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256d, _mm_cvtepi8_epi32, _mm_cvtepu16_epi32, _mm_cvtsi32_si128,
+        _mm_loadl_epi64, _mm_loadu_ps, _mm_or_si128, _mm_slli_epi32, _mm256_add_pd,
+        _mm256_cvtepi32_pd, _mm256_cvtps_pd, _mm256_fmadd_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd,
+    };
+    #[inline(always)]
+    unsafe fn load4_narrow(lo: *const u16, hi: *const i8) -> __m256d {
+        let vlo = _mm_cvtepu16_epi32(_mm_loadl_epi64(lo as *const __m128i));
+        let raw_hi = std::ptr::read_unaligned(hi as *const i32);
+        let vhi = _mm_slli_epi32::<16>(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw_hi)));
+        _mm256_cvtepi32_pd(_mm_or_si128(vlo, vhi))
+    }
+    let yp = y.as_mut_ptr();
+    let vp = v_q.as_ptr();
+    let base_col = prime_base + c0 * rows + r0;
+    match res {
+        CachedResidues::Narrow(lo, hi) => {
+            let lop = lo.as_ptr();
+            let hip = hi.as_ptr();
+            let mut r = 0usize;
+            while r + 16 <= m_sub {
+                let mut a0 = _mm256_setzero_pd();
+                let mut a1 = _mm256_setzero_pd();
+                let mut a2 = _mm256_setzero_pd();
+                let mut a3 = _mm256_setzero_pd();
+                let mut b0 = _mm256_setzero_pd();
+                let mut b1 = _mm256_setzero_pd();
+                let mut b2 = _mm256_setzero_pd();
+                let mut b3 = _mm256_setzero_pd();
+                let mut col_off = base_col + r;
+                let mut j = 0usize;
+                while j + 2 <= k_sub {
+                    let vj0 = _mm256_set1_pd(unsafe { *vp.add(j) });
+                    let vj1 = _mm256_set1_pd(unsafe { *vp.add(j + 1) });
+                    let lp0 = unsafe { lop.add(col_off) };
+                    let hp0 = unsafe { hip.add(col_off) };
+                    let lp1 = unsafe { lp0.add(rows) };
+                    let hp1 = unsafe { hp0.add(rows) };
+                    a0 = _mm256_fmadd_pd(unsafe { load4_narrow(lp0, hp0) }, vj0, a0);
+                    b0 = _mm256_fmadd_pd(unsafe { load4_narrow(lp1, hp1) }, vj1, b0);
+                    a1 = _mm256_fmadd_pd(unsafe { load4_narrow(lp0.add(4), hp0.add(4)) }, vj0, a1);
+                    b1 = _mm256_fmadd_pd(unsafe { load4_narrow(lp1.add(4), hp1.add(4)) }, vj1, b1);
+                    a2 = _mm256_fmadd_pd(unsafe { load4_narrow(lp0.add(8), hp0.add(8)) }, vj0, a2);
+                    b2 = _mm256_fmadd_pd(unsafe { load4_narrow(lp1.add(8), hp1.add(8)) }, vj1, b2);
+                    a3 = _mm256_fmadd_pd(unsafe { load4_narrow(lp0.add(12), hp0.add(12)) }, vj0, a3);
+                    b3 = _mm256_fmadd_pd(unsafe { load4_narrow(lp1.add(12), hp1.add(12)) }, vj1, b3);
+                    col_off += 2 * rows;
+                    j += 2;
+                }
+                if j < k_sub {
+                    let vj = _mm256_set1_pd(unsafe { *vp.add(j) });
+                    let lp = unsafe { lop.add(col_off) };
+                    let hp = unsafe { hip.add(col_off) };
+                    a0 = _mm256_fmadd_pd(unsafe { load4_narrow(lp, hp) }, vj, a0);
+                    a1 = _mm256_fmadd_pd(unsafe { load4_narrow(lp.add(4), hp.add(4)) }, vj, a1);
+                    a2 = _mm256_fmadd_pd(unsafe { load4_narrow(lp.add(8), hp.add(8)) }, vj, a2);
+                    a3 = _mm256_fmadd_pd(unsafe { load4_narrow(lp.add(12), hp.add(12)) }, vj, a3);
+                }
+                unsafe {
+                    _mm256_storeu_pd(yp.add(r), _mm256_add_pd(a0, b0));
+                    _mm256_storeu_pd(yp.add(r + 4), _mm256_add_pd(a1, b1));
+                    _mm256_storeu_pd(yp.add(r + 8), _mm256_add_pd(a2, b2));
+                    _mm256_storeu_pd(yp.add(r + 12), _mm256_add_pd(a3, b3));
+                }
+                r += 16;
+            }
+            while r + 4 <= m_sub {
+                let mut a0 = _mm256_setzero_pd();
+                let mut col_off = base_col + r;
+                for j in 0..k_sub {
+                    let vj = _mm256_set1_pd(unsafe { *vp.add(j) });
+                    a0 = _mm256_fmadd_pd(
+                        unsafe { load4_narrow(lop.add(col_off), hip.add(col_off)) },
+                        vj,
+                        a0,
+                    );
+                    col_off += rows;
+                }
+                unsafe { _mm256_storeu_pd(yp.add(r), a0) };
+                r += 4;
+            }
+            for i in r..m_sub {
+                let mut sum = 0.0f64;
+                let mut col_off = base_col + i;
+                for j in 0..k_sub {
+                    let a = unsafe { ((*hip.add(col_off) as i32) << 16 | *lop.add(col_off) as i32) as f64 };
+                    sum = a.mul_add(unsafe { *vp.add(j) }, sum);
+                    col_off += rows;
+                }
+                unsafe { *yp.add(i) = sum };
+            }
+        }
+        CachedResidues::Wide(w) => {
+            let wp = w.as_ptr();
+            let mut r = 0usize;
+            while r + 16 <= m_sub {
+                let mut a0 = _mm256_setzero_pd();
+                let mut a1 = _mm256_setzero_pd();
+                let mut a2 = _mm256_setzero_pd();
+                let mut a3 = _mm256_setzero_pd();
+                let mut col_off = base_col + r;
+                for j in 0..k_sub {
+                    let vj = _mm256_set1_pd(unsafe { *vp.add(j) });
+                    let p = unsafe { wp.add(col_off) };
+                    a0 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p) }), vj, a0);
+                    a1 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p.add(4)) }), vj, a1);
+                    a2 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p.add(8)) }), vj, a2);
+                    a3 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p.add(12)) }), vj, a3);
+                    col_off += rows;
+                }
+                unsafe {
+                    _mm256_storeu_pd(yp.add(r), a0);
+                    _mm256_storeu_pd(yp.add(r + 4), a1);
+                    _mm256_storeu_pd(yp.add(r + 8), a2);
+                    _mm256_storeu_pd(yp.add(r + 12), a3);
+                }
+                r += 16;
+            }
+            while r + 4 <= m_sub {
+                let mut a0 = _mm256_setzero_pd();
+                let mut col_off = base_col + r;
+                for j in 0..k_sub {
+                    let vj = _mm256_set1_pd(unsafe { *vp.add(j) });
+                    a0 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(wp.add(col_off)) }), vj, a0);
+                    col_off += rows;
+                }
+                unsafe { _mm256_storeu_pd(yp.add(r), a0) };
+                r += 4;
+            }
+            for i in r..m_sub {
+                let mut sum = 0.0f64;
+                let mut col_off = base_col + i;
+                for j in 0..k_sub {
+                    sum = (unsafe { *wp.add(col_off) as f64 }).mul_add(unsafe { *vp.add(j) }, sum);
+                    col_off += rows;
+                }
+                unsafe { *yp.add(i) = sum };
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemv_t_prime_avx2(
+    res: &CachedResidues,
+    prime_base: usize,
+    rows: usize,
+    r0: usize,
+    k_sub: usize,
+    c0: usize,
+    n_sub: usize,
+    v_q: &[f64],
+    y: &mut [f64],
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256d, _mm_add_pd, _mm_add_sd, _mm_cvtepi8_epi32, _mm_cvtepu16_epi32,
+        _mm_cvtsd_f64, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_ps, _mm_or_si128,
+        _mm_slli_epi32, _mm_unpackhi_pd, _mm256_add_pd, _mm256_castpd256_pd128, _mm256_cvtepi32_pd,
+        _mm256_cvtps_pd, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_setzero_pd,
+    };
+    #[inline(always)]
+    unsafe fn load4_narrow(lo: *const u16, hi: *const i8) -> __m256d {
+        let vlo = _mm_cvtepu16_epi32(_mm_loadl_epi64(lo as *const __m128i));
+        let raw_hi = std::ptr::read_unaligned(hi as *const i32);
+        let vhi = _mm_slli_epi32::<16>(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw_hi)));
+        _mm256_cvtepi32_pd(_mm_or_si128(vlo, vhi))
+    }
+    #[inline(always)]
+    unsafe fn hsum256(v: __m256d) -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let lo = _mm256_castpd256_pd128(v);
+        let s = _mm_add_pd(lo, hi);
+        _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)))
+    }
+    let vp = v_q.as_ptr();
+    let k8 = k_sub & !7;
+    let base_col = prime_base + c0 * rows + r0;
+    match res {
+        CachedResidues::Narrow(lo, hi) => {
+            let lop = lo.as_ptr();
+            let hip = hi.as_ptr();
+            for j in 0..n_sub {
+                let off = base_col + j * rows;
+                let lp = unsafe { lop.add(off) };
+                let hp = unsafe { hip.add(off) };
+                let mut acc0 = _mm256_setzero_pd();
+                let mut acc1 = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i < k8 {
+                    let v0 = unsafe { _mm256_loadu_pd(vp.add(i)) };
+                    let v1 = unsafe { _mm256_loadu_pd(vp.add(i + 4)) };
+                    acc0 = _mm256_fmadd_pd(unsafe { load4_narrow(lp.add(i), hp.add(i)) }, v0, acc0);
+                    acc1 = _mm256_fmadd_pd(unsafe { load4_narrow(lp.add(i + 4), hp.add(i + 4)) }, v1, acc1);
+                    i += 8;
+                }
+                let mut sum = unsafe { hsum256(_mm256_add_pd(acc0, acc1)) };
+                while i < k_sub {
+                    let a = unsafe { ((*hp.add(i) as i32) << 16 | *lp.add(i) as i32) as f64 };
+                    sum = a.mul_add(unsafe { *vp.add(i) }, sum);
+                    i += 1;
+                }
+                y[j] = sum;
+            }
+        }
+        CachedResidues::Wide(w) => {
+            let wp = w.as_ptr();
+            for j in 0..n_sub {
+                let p = unsafe { wp.add(base_col + j * rows) };
+                let mut acc0 = _mm256_setzero_pd();
+                let mut acc1 = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i < k8 {
+                    let v0 = unsafe { _mm256_loadu_pd(vp.add(i)) };
+                    let v1 = unsafe { _mm256_loadu_pd(vp.add(i + 4)) };
+                    acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p.add(i)) }), v0, acc0);
+                    acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p.add(i + 4)) }), v1, acc1);
+                    i += 8;
+                }
+                let mut sum = unsafe { hsum256(_mm256_add_pd(acc0, acc1)) };
+                while i < k_sub {
+                    sum = (unsafe { *p.add(i) as f64 }).mul_add(unsafe { *vp.add(i) }, sum);
+                    i += 1;
+                }
+                y[j] = sum;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gemv_t_prime(
     res: &CachedResidues,
@@ -654,11 +908,19 @@ fn gemv_t_prime(
     y: &mut [f64],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if crate::algebra::has_avx512f() && avx2() {
-        // SAFETY: CPU supports AVX-512F and AVX2.
-        return unsafe {
-            gemv_t_prime_avx512(res, prime_base, rows, r0, k_sub, c0, n_sub, v_q, y)
-        };
+    if avx2() {
+        if crate::algebra::has_avx512f() {
+            // SAFETY: CPU supports AVX-512F and AVX2.
+            return unsafe {
+                gemv_t_prime_avx512(res, prime_base, rows, r0, k_sub, c0, n_sub, v_q, y)
+            };
+        }
+        if crate::algebra::has_avx2_fma() {
+            // SAFETY: CPU supports AVX2 and FMA.
+            return unsafe {
+                gemv_t_prime_avx2(res, prime_base, rows, r0, k_sub, c0, n_sub, v_q, y)
+            };
+        }
     }
     match res {
         CachedResidues::Narrow(lo, hi) => {

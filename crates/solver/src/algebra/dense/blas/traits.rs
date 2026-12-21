@@ -155,19 +155,19 @@ pub trait XpotrfScalar: Sized {
         }
         // Recursive Level-3 halving for large wide-precision multi-RHS solves:
         // moves >75% of flops into RNS-BLAS `xgemm` with a single reused scratch buffer.
-        const TRSM_BASE: usize = 128;
-        if Self::IS_MPFR && n > TRSM_BASE && rhs >= 16 {
+        let trsm_base = if Self::precision_bits() >= 512 { 64 } else { 96 };
+        if Self::IS_MPFR && n > trsm_base && rhs >= 16 {
             fn solve_rec<T: crate::algebra::FloatT>(
                 n: usize, rhs: usize, a: &[T], lda: usize, b: &mut [T], ldb: usize, transpose: bool,
-                prod: &mut [T],
+                prod: &mut [T], base: usize,
             ) {
-                if n <= TRSM_BASE {
+                if n <= base {
                     solve_base(n, rhs, a, lda, b, ldb, transpose);
                     return;
                 }
                 let (n1, n2) = (n / 2, n - n / 2);
                 if !transpose {
-                    solve_rec(n1, rhs, a, lda, b, ldb, false, prod);
+                    solve_rec(n1, rhs, a, lda, b, ldb, false, prod, base);
                     let p = &mut prod[..n2 * rhs];
                     T::xgemm(
                         b'N', b'N', n2 as i32, rhs as i32, n1 as i32,
@@ -179,9 +179,9 @@ pub trait XpotrfScalar: Sized {
                         let src = &p[c * n2..(c + 1) * n2];
                         for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
                     }
-                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false, prod);
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false, prod, base);
                 } else {
-                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true, prod);
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true, prod, base);
                     let p = &mut prod[..n1 * rhs];
                     T::xgemm(
                         b'T', b'N', n1 as i32, rhs as i32, n2 as i32,
@@ -193,13 +193,13 @@ pub trait XpotrfScalar: Sized {
                         let src = &p[c * n1..(c + 1) * n1];
                         for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
                     }
-                    solve_rec(n1, rhs, a, lda, b, ldb, true, prod);
+                    solve_rec(n1, rhs, a, lda, b, ldb, true, prod, base);
                 }
             }
             let max_prod = (n - n / 2) * rhs;
             crate::algebra::scratch::with_scratch(|prod: &mut Vec<Self>| {
                 prod.resize(max_prod, Self::zero());
-                solve_rec(n, rhs, a, n, b, n, transpose, &mut prod[..max_prod]);
+                solve_rec(n, rhs, a, n, b, n, transpose, &mut prod[..max_prod], trsm_base);
             });
             return;
         }

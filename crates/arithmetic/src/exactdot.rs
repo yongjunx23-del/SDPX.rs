@@ -938,12 +938,18 @@ mod x86 {
         } else if N == 4 {
             chain(dst, mul4(a, b), shift);
         } else if N == 8 {
-            // Inline 2×2 schoolbook of 4-limb BMI2+ADX `mul4` + register-resident
-            // `chain::<8>`, avoiding C FFI `__gmpn_mul_basecase` + 128B stack spill.
-            chain(dst, mul4(a, b), shift);
-            chain(dst.add(4), mul4(a, b.add(4)), shift);
-            chain(dst.add(4), mul4(a.add(4), b), shift);
-            chain(dst.add(8), mul4(a.add(4), b.add(4)), shift);
+            // Inline Karatsuba `mul8` (3× `mul4` = 48 `mulx` vs 64 in schoolbook)
+            // + single BMI2 `chain_limbs` (16 limbs).
+            let p = mul8(a, b);
+            chain_limbs(dst, &p, shift);
+        } else if N == 12 {
+            // Inline 3-way Karatsuba `mul12` (6× `mul4`, zero C FFI overhead).
+            let p = mul12(a, b);
+            chain_limbs(dst, &p, shift);
+        } else if N == 16 {
+            // Inline 2-level Karatsuba `mul16` (3× `mul8` = 144 `mulx`, zero C FFI).
+            let p = mul16(a, b);
+            chain_limbs(dst, &p, shift);
         } else {
             let mut prod = std::mem::MaybeUninit::<[u64; 2 * super::MAX_N]>::uninit();
             let p = prod.as_mut_ptr().cast::<u64>();
@@ -1178,26 +1184,25 @@ mod x86 {
 
         let mut pm = mul4(sa.as_ptr(), sb.as_ptr());
         let mut pm_hi = (ca && cb) as u64;
-        if ca {
-            let mut c = false;
-            for i in 0..4 {
-                let (v, c1) = pm[4 + i].overflowing_add(sb[i]);
-                let (v, c2) = v.overflowing_add(c as u64);
-                pm[4 + i] = v;
-                c = c1 | c2;
-            }
-            pm_hi += c as u64;
+        // Branchless carry fixups eliminate ~44% misprediction rate on random limbs.
+        let ma = 0u64.wrapping_sub(ca as u64);
+        let mut c = false;
+        for i in 0..4 {
+            let (v, c1) = pm[4 + i].overflowing_add(sb[i] & ma);
+            let (v, c2) = v.overflowing_add(c as u64);
+            pm[4 + i] = v;
+            c = c1 | c2;
         }
-        if cb {
-            let mut c = false;
-            for i in 0..4 {
-                let (v, c1) = pm[4 + i].overflowing_add(sa[i]);
-                let (v, c2) = v.overflowing_add(c as u64);
-                pm[4 + i] = v;
-                c = c1 | c2;
-            }
-            pm_hi += c as u64;
+        pm_hi += c as u64;
+        let mb = 0u64.wrapping_sub(cb as u64);
+        let mut c = false;
+        for i in 0..4 {
+            let (v, c1) = pm[4 + i].overflowing_add(sa[i] & mb);
+            let (v, c2) = v.overflowing_add(c as u64);
+            pm[4 + i] = v;
+            c = c1 | c2;
         }
+        pm_hi += c as u64;
 
         // mid = (a0+a1)(b0+b1) - p0 - p1 >= 0 (guaranteed non-negative).
         let mut b0 = false;
@@ -1273,26 +1278,24 @@ mod x86 {
         }
         let mut pm = mul4(sx.as_ptr(), sy.as_ptr());
         let mut pm_hi = (cx && cy) as u64;
-        if cx {
-            let mut c = false;
-            for i in 0..4 {
-                let (v, c1) = pm[4 + i].overflowing_add(sy[i]);
-                let (v, c2) = v.overflowing_add(c as u64);
-                pm[4 + i] = v;
-                c = c1 | c2;
-            }
-            pm_hi += c as u64;
+        let mx = 0u64.wrapping_sub(cx as u64);
+        let mut c = false;
+        for i in 0..4 {
+            let (v, c1) = pm[4 + i].overflowing_add(sy[i] & mx);
+            let (v, c2) = v.overflowing_add(c as u64);
+            pm[4 + i] = v;
+            c = c1 | c2;
         }
-        if cy {
-            let mut c = false;
-            for i in 0..4 {
-                let (v, c1) = pm[4 + i].overflowing_add(sx[i]);
-                let (v, c2) = v.overflowing_add(c as u64);
-                pm[4 + i] = v;
-                c = c1 | c2;
-            }
-            pm_hi += c as u64;
+        pm_hi += c as u64;
+        let my = 0u64.wrapping_sub(cy as u64);
+        let mut c = false;
+        for i in 0..4 {
+            let (v, c1) = pm[4 + i].overflowing_add(sx[i] & my);
+            let (v, c2) = v.overflowing_add(c as u64);
+            pm[4 + i] = v;
+            c = c1 | c2;
         }
+        pm_hi += c as u64;
         let mut b0 = false;
         for i in 0..8 {
             let (v, br1) = pm[i].overflowing_sub(px0[i]);
@@ -1416,26 +1419,25 @@ mod x86 {
 
         let mut pm = mul8(sa.as_ptr(), sb.as_ptr());
         let mut pm_hi = (ca && cb) as u64;
-        if ca {
-            let mut c = false;
-            for i in 0..8 {
-                let (v, c1) = pm[8 + i].overflowing_add(sb[i]);
-                let (v, c2) = v.overflowing_add(c as u64);
-                pm[8 + i] = v;
-                c = c1 | c2;
-            }
-            pm_hi += c as u64;
+        // Branchless carry fixups eliminate ~44% misprediction rate on random limbs.
+        let ma = 0u64.wrapping_sub(ca as u64);
+        let mut c = false;
+        for i in 0..8 {
+            let (v, c1) = pm[8 + i].overflowing_add(sb[i] & ma);
+            let (v, c2) = v.overflowing_add(c as u64);
+            pm[8 + i] = v;
+            c = c1 | c2;
         }
-        if cb {
-            let mut c = false;
-            for i in 0..8 {
-                let (v, c1) = pm[8 + i].overflowing_add(sa[i]);
-                let (v, c2) = v.overflowing_add(c as u64);
-                pm[8 + i] = v;
-                c = c1 | c2;
-            }
-            pm_hi += c as u64;
+        pm_hi += c as u64;
+        let mb = 0u64.wrapping_sub(cb as u64);
+        let mut c = false;
+        for i in 0..8 {
+            let (v, c1) = pm[8 + i].overflowing_add(sa[i] & mb);
+            let (v, c2) = v.overflowing_add(c as u64);
+            pm[8 + i] = v;
+            c = c1 | c2;
         }
+        pm_hi += c as u64;
 
         let mut b0 = false;
         for i in 0..16 {
@@ -1960,6 +1962,7 @@ mod x86 {
     /// (one term in 64) takes the portable chain.
     #[inline(always)]
     unsafe fn chain<const M: usize>(dst: *mut u64, p: [u64; M], shift: u32) {
+        debug_assert!(M == 4 || M == 8);
         if shift == 0 {
             return super::add_chain(dst, &p, 0);
         }

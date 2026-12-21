@@ -309,7 +309,7 @@ fn reduce_bidiagonal_panel<const N: usize>(
     let bn = n - i;
     let row_stride = 2 * nb;
     let db_budget = ((F::<N>::PRECISION_BITS as i64) / 4).clamp(64, 192);
-    let rns_min = if N <= 4 { 80 } else { 64 };
+    let rns_min = if N <= 4 { 56 } else { 48 };
     let mut panel_rns = if bm >= rns_min && bn >= rns_min {
         super::super::rns_blas::PanelResidues::new(
             &a[i + i * m..],
@@ -578,9 +578,9 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
     // At intermediate precision small panels spend more time building
     // the two correction products than the direct reflector updates.
     let min_blocked_n = if N <= 4 {
-        112
+        64
     } else if N <= 8 {
-        128
+        64
     } else {
         48
     };
@@ -1732,7 +1732,7 @@ pub(super) fn apply_reflectors<const N: usize>(
     v: &mut [F<N>],
 ) {
     const WY_NB: usize = 64;
-    let wy_min_n = if N <= 4 { 80 } else { 48 };
+    let wy_min_n = if N <= 4 { 56 } else { 40 };
     let wy_left = uc >= 24 && m >= wy_min_n && n > 16;
     let tail_start = if wy_left { n.saturating_sub(12) } else { 0 };
     if uc > 0 {
@@ -2086,11 +2086,12 @@ pub(super) fn svd<'a, const N: usize>(
     // Without U, dqds values and inverse-iteration vectors need no
     // rotations; any failure restores the bidiagonal for the QR below.
     let mut solved = false;
+    let mut dqds_ok = false;
     if invit {
         let timer = crate::receipt::start();
-        let values = dqds_values(d, &sc.e0, n, &mut sc.qd).is_ok();
+        dqds_ok = dqds_values(d, &sc.e0, n, &mut sc.qd).is_ok();
         crate::receipt::finish("svd.dqds", timer);
-        if values {
+        if dqds_ok {
             let timer = crate::receipt::start();
             solved = singular_vectors(&sc.d0, &sc.e0, d, n, v, &mut sc.invit);
             crate::receipt::finish("svd.invit", timer);
@@ -2114,7 +2115,7 @@ pub(super) fn svd<'a, const N: usize>(
         bidiagonal_svd(d, e, n, log)?;
         crate::receipt::finish("svd.qr", timer);
         let mut replay_v = vr > 0;
-        if invit {
+        if invit && !dqds_ok {
             let timer = crate::receipt::start();
             replay_v = !singular_vectors(&sc.d0, &sc.e0, d, n, v, &mut sc.invit);
             if replay_v {

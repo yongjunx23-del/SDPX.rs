@@ -1593,13 +1593,115 @@ unsafe fn pack_cached_contig_avx512f<const P: usize>(
     }
 }
 
-/// Fused decode + 4×4 transposed packing from [`super::encode::CachedResidues`] into
-/// `P`-wide micro-panels (`P` multiple of 4: `MR512 = 24` for `ta == 'T'` or
-/// `NR512 = 8` for `tb == 'N'`). Eliminates the intermediate `f64` decode buffer.
+/// Fused decode + contiguous packing from [`super::encode::CachedResidues`] into
+/// `P`-wide micro-panels (`P` multiple of 4: `MR = 12` for `ta == 'N'` or
+/// `NR = 4` for `tb == 'T'`) using pure AVX2 (for Zen 2 / non-AVX-512 CPUs).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx2")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn pack_cached_transposed_avx512f<const P: usize>(
+unsafe fn pack_cached_contig_avx2<const P: usize>(
+    outer: usize,
+    kc: usize,
+    src: CachedSrc,
+    ld: usize,
+    oc: usize,
+    pc: usize,
+    mut dst: *mut f64,
+) {
+    use std::arch::x86_64::*;
+
+    match src {
+        CachedSrc::Narrow(lo, hi) => {
+            #[inline(always)]
+            unsafe fn load4_narrow(lo: *const u16, hi: *const i8, off: usize) -> __m256d {
+                let vlo = _mm_cvtepu16_epi32(_mm_loadl_epi64(lo.add(off) as *const __m128i));
+                let raw_hi = std::ptr::read_unaligned(hi.add(off) as *const i32);
+                let vhi = _mm_slli_epi32::<16>(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw_hi)));
+                _mm256_cvtepi32_pd(_mm_or_si128(vlo, vhi))
+            }
+            let mut or = 0;
+            while or < outer {
+                let ro = (outer - or).min(P);
+                let row0 = oc + or;
+                if ro == P {
+                    for p in 0..kc {
+                        let base = row0 + (pc + p) * ld;
+                        for g in 0..(P / 4) {
+                            let fv = load4_narrow(lo, hi, base + g * 4);
+                            _mm256_storeu_pd(dst.add(g * 4), fv);
+                        }
+                        dst = dst.add(P);
+                    }
+                } else {
+                    for p in 0..kc {
+                        let base = row0 + (pc + p) * ld;
+                        let mut r = 0;
+                        while r + 4 <= ro {
+                            let fv = load4_narrow(lo, hi, base + r);
+                            _mm256_storeu_pd(dst.add(r), fv);
+                            r += 4;
+                        }
+                        while r < ro {
+                            let off = base + r;
+                            *dst.add(r) =
+                                (((*hi.add(off) as i32) << 16) | (*lo.add(off) as i32)) as f64;
+                            r += 1;
+                        }
+                        for r in ro..P {
+                            *dst.add(r) = 0.0;
+                        }
+                        dst = dst.add(P);
+                    }
+                }
+                or += P;
+            }
+        }
+        CachedSrc::Wide(w) => {
+            let mut or = 0;
+            while or < outer {
+                let ro = (outer - or).min(P);
+                let row0 = oc + or;
+                if ro == P {
+                    for p in 0..kc {
+                        let base = row0 + (pc + p) * ld;
+                        for g in 0..(P / 4) {
+                            let fv = _mm256_cvtps_pd(_mm_loadu_ps(w.add(base + g * 4)));
+                            _mm256_storeu_pd(dst.add(g * 4), fv);
+                        }
+                        dst = dst.add(P);
+                    }
+                } else {
+                    for p in 0..kc {
+                        let base = row0 + (pc + p) * ld;
+                        let mut r = 0;
+                        while r + 4 <= ro {
+                            let fv = _mm256_cvtps_pd(_mm_loadu_ps(w.add(base + r)));
+                            _mm256_storeu_pd(dst.add(r), fv);
+                            r += 4;
+                        }
+                        while r < ro {
+                            *dst.add(r) = *w.add(base + r) as f64;
+                            r += 1;
+                        }
+                        for r in ro..P {
+                            *dst.add(r) = 0.0;
+                        }
+                        dst = dst.add(P);
+                    }
+                }
+                or += P;
+            }
+        }
+    }
+}
+
+/// Fused decode + 4×4 transposed packing from [`super::encode::CachedResidues`] into
+/// `P`-wide micro-panels (`P` multiple of 4: `MR = 12`/`MR512 = 24` or `NR = 4`/`NR512 = 8`).
+/// Uses pure AVX2 instructions so it serves both AVX2 (Zen 2) and AVX-512 CPUs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pack_cached_transposed_avx2<const P: usize>(
     outer: usize,
     kc: usize,
     src: CachedSrc,
@@ -1719,6 +1821,203 @@ unsafe fn pack_cached_transposed_avx512f<const P: usize>(
             }
         }
     }
+}
+
+/// Fused AVX2+FMA GEMM reading directly from compact [`super::encode::CachedResidues`]
+/// operands into `PACK` micro-panels without intermediate `f64` decode buffers.
+///
+/// Caller must ensure `has_avx2_fma()`.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_cached_avx2(
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    ra: &super::encode::CachedResidues,
+    a_off: usize,
+    lda: usize,
+    rb: &super::encode::CachedResidues,
+    b_off: usize,
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+    accumulate: bool,
+) {
+    let (ta, tb) = (ta.to_ascii_uppercase(), tb.to_ascii_uppercase());
+    assert!(matches!(ta, b'N' | b'T') && matches!(tb, b'N' | b'T'));
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(ldc >= m);
+    assert!((m - 1) + (n - 1) * ldc < c.len());
+    if k == 0 {
+        if !accumulate {
+            for col in c.chunks_mut(ldc.max(1)).take(n) {
+                col[..m].fill(0.0);
+            }
+        }
+        return;
+    }
+    assert!(lda >= if ta == b'N' { m } else { k });
+    assert!(ldb >= if tb == b'N' { k } else { n });
+
+    let a_max = a_off
+        + if ta == b'N' {
+            (m - 1) + (k - 1) * lda
+        } else {
+            (k - 1) + (m - 1) * lda
+        };
+    let b_max = b_off
+        + if tb == b'N' {
+            (k - 1) + (n - 1) * ldb
+        } else {
+            (n - 1) + (k - 1) * ldb
+        };
+
+    let src_a = match ra {
+        super::encode::CachedResidues::Narrow(lo, hi) => {
+            assert!(a_max < lo.len() && a_max < hi.len());
+            unsafe { CachedSrc::Narrow(lo.as_ptr().add(a_off), hi.as_ptr().add(a_off)) }
+        }
+        super::encode::CachedResidues::Wide(w) => {
+            assert!(a_max < w.len());
+            unsafe { CachedSrc::Wide(w.as_ptr().add(a_off)) }
+        }
+    };
+    let src_b = match rb {
+        super::encode::CachedResidues::Narrow(lo, hi) => {
+            assert!(b_max < lo.len() && b_max < hi.len());
+            unsafe { CachedSrc::Narrow(lo.as_ptr().add(b_off), hi.as_ptr().add(b_off)) }
+        }
+        super::encode::CachedResidues::Wide(w) => {
+            assert!(b_max < w.len());
+            unsafe { CachedSrc::Wide(w.as_ptr().add(b_off)) }
+        }
+    };
+
+    let mc_max = m.min(MC);
+    let nc_max = n.min(NC);
+    let kc_max = k.min(KC);
+    let a_need = mc_max.div_ceil(MR) * MR * kc_max;
+    let b_need = nc_max.div_ceil(NR) * NR * kc_max;
+
+    let mut run = |pack_a: &mut [f64], pack_b: &mut [f64]| {
+        let mut jc = 0;
+        while jc < n {
+            let nc = (n - jc).min(NC);
+            let mut pc = 0;
+            while pc < k {
+                let kc = (k - pc).min(KC);
+                let add = accumulate || pc > 0;
+                unsafe {
+                    if tb == b'N' {
+                        pack_cached_transposed_avx2::<NR>(nc, kc, src_b, ldb, jc, pc, pack_b.as_mut_ptr());
+                    } else {
+                        pack_cached_contig_avx2::<NR>(nc, kc, src_b, ldb, jc, pc, pack_b.as_mut_ptr());
+                    }
+                }
+                let mut ic = 0;
+                while ic < m {
+                    let mc = (m - ic).min(MC);
+                    unsafe {
+                        if ta == b'N' {
+                            pack_cached_contig_avx2::<MR>(mc, kc, src_a, lda, ic, pc, pack_a.as_mut_ptr());
+                        } else {
+                            pack_cached_transposed_avx2::<MR>(mc, kc, src_a, lda, ic, pc, pack_a.as_mut_ptr());
+                        }
+                    }
+                    let mut jr = 0;
+                    while jr < nc {
+                        let rn = (nc - jr).min(NR);
+                        let pb = &pack_b[(jr / NR) * (kc * NR)..];
+                        let mut ir = 0;
+                        while ir < mc {
+                            let rm = (mc - ir).min(MR);
+                            let pa = &pack_a[(ir / MR) * (kc * MR)..];
+                            let c_off = (ic + ir) + (jc + jr) * ldc;
+                            unsafe {
+                                if rm <= 4 {
+                                    kernel_4x4_avx2_fma(
+                                        kc,
+                                        pa.as_ptr(),
+                                        pb.as_ptr(),
+                                        c.as_mut_ptr().add(c_off),
+                                        ldc,
+                                        rm,
+                                        rn,
+                                        add,
+                                    );
+                                } else if rm <= 8 {
+                                    kernel_8x4_avx2_fma(
+                                        kc,
+                                        pa.as_ptr(),
+                                        pb.as_ptr(),
+                                        c.as_mut_ptr().add(c_off),
+                                        ldc,
+                                        rm,
+                                        rn,
+                                        add,
+                                    );
+                                } else {
+                                    kernel_12x4_avx2_fma(
+                                        kc,
+                                        pa.as_ptr(),
+                                        pb.as_ptr(),
+                                        c.as_mut_ptr().add(c_off),
+                                        ldc,
+                                        rm,
+                                        rn,
+                                        add,
+                                    );
+                                }
+                            }
+                            ir += MR;
+                        }
+                        jr += NR;
+                    }
+                    ic += MC;
+                }
+                pc += KC;
+            }
+            jc += NC;
+        }
+    };
+
+    let ran = PACK.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.ensure(a_need, b_need);
+            let PackBuf { a, b } = &mut *buf;
+            run(a, b);
+            true
+        } else {
+            false
+        }
+    });
+    if !matches!(ran, Ok(true)) {
+        let mut pack_a = vec![0.0; a_need];
+        let mut pack_b = vec![0.0; b_need];
+        run(&mut pack_a, &mut pack_b);
+    }
+}
+
+/// Fused decode + 4×4 transposed packing from [`super::encode::CachedResidues`] into
+/// `P`-wide micro-panels (`P` multiple of 4: `MR512 = 24` for `ta == 'T'` or
+/// `NR512 = 8` for `tb == 'N'`). Eliminates the intermediate `f64` decode buffer.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pack_cached_transposed_avx512f<const P: usize>(
+    outer: usize,
+    kc: usize,
+    src: CachedSrc,
+    ld: usize,
+    oc: usize,
+    pc: usize,
+    dst: *mut f64,
+) {
+    pack_cached_transposed_avx2::<P>(outer, kc, src, ld, oc, pc, dst);
 }
 
 /// Fused AVX-512F GEMM reading directly from compact [`super::encode::CachedResidues`]
