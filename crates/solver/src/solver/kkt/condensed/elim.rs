@@ -793,9 +793,6 @@ pub(super) struct Projected<T> {
     stream_rows: Vec<StreamRow>,
     /// Bounded streaming panel (`<= 192 MiB`) reused across all Gram passes.
     stream_panel: Vec<T>,
-    /// Row span `[min_soc_row, max_soc_row)` across all `single` SOC3 blocks.
-    soc_row_min: usize,
-    soc_row_max: usize,
     gram: GramWorkspace<T>,
     out: Vec<usize>,
 }
@@ -935,8 +932,6 @@ impl<T: FloatT> Projected<T> {
         let mut single_general = Vec::new();
         let mut links = 0usize;
         let mut pos_buf = vec![usize::MAX; 3 * (t + 1)];
-        let mut soc_row_min = usize::MAX;
-        let mut soc_row_max = 0usize;
 
         for (j, &block) in private.iter().enumerate() {
             if block == usize::MAX {
@@ -946,8 +941,6 @@ impl<T: FloatT> Projected<T> {
             let Scaling::SocElim { rows, .. } = &b.scaling else {
                 unreachable!()
             };
-            soc_row_min = soc_row_min.min(b.rows.start);
-            soc_row_max = soc_row_max.max(b.rows.end);
             pos_buf.fill(usize::MAX);
             for r in 0..3 {
                 rows.for_each(b.rows.start, r, |col, q| {
@@ -1137,8 +1130,6 @@ impl<T: FloatT> Projected<T> {
             secondary,
             stream_rows,
             stream_panel: Vec::new(),
-            soc_row_min,
-            soc_row_max,
             gram: GramWorkspace::new(t, true, false),
             number,
             fixed,
@@ -1610,134 +1601,171 @@ impl<T: FloatT> Projected<T> {
         true
     }
 
-    /// In the new variables `u' = u + Vx`, the local system is
-    /// `diag(ĜᵀĜ, d)`. Apply `bₓ − Vᵀ bᵤ` on entry (`adjoint = true`) and
-    /// `u' − Vx` on exit (`adjoint = false`), reading `A` directly without
-    /// storing a dense `count × t` coupling matrix.
-    pub(super) fn transform(
+    /// Fused `workx = bx + Aᵀ·workz` followed by `workx[g] -= Vᵀ·workx[u]` in
+    /// ONE single pass over `A`: computes private columns `u` first (2–3 nnz
+    /// each), folds `−z_soc` directly into `workz` in place, then evaluates
+    /// `A_globalᵀ·workz` across the `t` global columns only.
+    pub(super) fn prepare_rhs_fused(
         &self,
-        x: &mut [T],
-        adjoint: bool,
+        workx: &mut [T],
+        bx: &[T],
+        workz: &mut [T],
         blocks: &[Block<T>],
         a: &CscMatrix<T>,
         pool: Option<&rayon::ThreadPool>,
     ) {
         let timer = crate::receipt::start();
-        let t = self.global.len();
-        if adjoint {
-            let base = self.soc_row_min;
-            let span = self.soc_row_max.saturating_sub(base);
-            crate::algebra::scratch::with_scratch(|z_soc: &mut Vec<T>| {
-                z_soc.clear();
-                z_soc.resize(span, T::zero());
-                for s in &self.single {
-                    let ru = x[s.local];
-                    if ru.is_zero() {
-                        continue;
-                    }
-                    let r0 = blocks[s.block].rows.start - base;
-                    match &s.mode {
-                        SingleMode::NullAxis { basis, cx, cz, .. } => {
-                            z_soc[r0] = ru * *cx;
-                            z_soc[r0 + (3 - basis.axis)] = ru * *cz;
-                        }
-                        SingleMode::General { v_row, .. } => {
-                            z_soc[r0] = ru * v_row[0];
-                            z_soc[r0 + 1] = ru * v_row[1];
-                            z_soc[r0 + 2] = ru * v_row[2];
-                        }
-                    }
-                }
-                let col_dot = |&col: &usize| {
-                    let c0 = a.colptr[col];
-                    let c1 = a.colptr[col + 1];
-                    let rslice = &a.rowval[c0..c1];
-                    let lo = rslice.partition_point(|&r| r < base);
-                    let hi = lo + rslice[lo..].partition_point(|&r| r < self.soc_row_max);
-                    T::dot_fma((c0 + lo..c0 + hi).filter_map(|p| {
-                        let z = &z_soc[a.rowval[p] - base];
-                        (!z.is_zero()).then_some((&a.nzval[p], z))
-                    }))
-                };
-                let shifts: Vec<T> = match pool.filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) => pool.install(|| self.global.par_iter().map(col_dot).collect()),
-                    None => self.global.iter().map(col_dot).collect(),
-                };
-                for (&col, v) in self.global.iter().zip(shifts) {
-                    x[col] -= v;
-                }
-            });
-        } else {
-            let xg: Vec<T> = self.global.iter().map(|&j| x[j]).collect();
-            let row_dot = |buf: &mut Vec<(usize, usize)>,
-                           b: &Block<T>,
-                           rows: &BlockRows,
-                           local_row: usize| {
-                buf.clear();
-                rows.for_each(b.rows.start, local_row, |c, q| {
-                    let g = self.number[c];
-                    if g < t {
-                        buf.push((q, g));
-                    }
-                });
-                T::dot_fma(buf.iter().map(|&(q, g)| (&a.nzval[q], &xg[g])))
-            };
-            let shift_one = |buf: &mut Vec<(usize, usize)>, s: &Single<T>| {
-                let b = &blocks[s.block];
-                let Scaling::SocElim { rows, .. } = &b.scaling else {
-                    unreachable!()
-                };
+        // 1. Private columns: workx[u] = bx[u] + A_uᵀ·workz (2–3 nnz/col),
+        //    and fold -workx[u] * cross_coeff directly into workz's disjoint
+        //    3-row SOC3 slices.
+        let wx_ptr = Base(workx.as_mut_ptr());
+        let wz_ptr = Base(workz.as_mut_ptr());
+        let step1 = |s: &Single<T>| {
+            let u = s.local;
+            let c0 = a.colptr[u];
+            let c1 = a.colptr[u + 1];
+            let mut val = bx[u];
+            for p in c0..c1 {
+                // SAFETY: `s.local` columns read their own disjoint SOC3 /
+                // singleton orthant rows before any other single writes them.
+                let z = unsafe { *wz_ptr.ptr(a.rowval[p]) };
+                val += a.nzval[p] * z;
+            }
+            // SAFETY: each `Single` owns a unique `s.local` index.
+            unsafe { wx_ptr.put(u, val) };
+            if val.is_zero() {
+                return;
+            }
+            let r0 = blocks[s.block].rows.start;
+            // SAFETY: each `Single` owns a unique 3-row SOC3 block `r0..r0+3`.
+            unsafe {
                 match &s.mode {
                     SingleMode::NullAxis { basis, cx, cz, .. } => {
-                        let d0 = if cx.is_zero() {
-                            T::zero()
-                        } else {
-                            row_dot(buf, b, rows, 0)
-                        };
-                        let d1 = if cz.is_zero() {
-                            T::zero()
-                        } else {
-                            row_dot(buf, b, rows, 3 - basis.axis)
-                        };
-                        cx.mul_add(d0, *cz * d1)
+                        let p0 = wz_ptr.ptr(r0);
+                        *p0 -= val * *cx;
+                        let p1 = wz_ptr.ptr(r0 + (3 - basis.axis));
+                        *p1 -= val * *cz;
                     }
                     SingleMode::General { v_row, .. } => {
-                        let d0 = if v_row[0].is_zero() {
-                            T::zero()
-                        } else {
-                            row_dot(buf, b, rows, 0)
-                        };
-                        let d1 = if v_row[1].is_zero() {
-                            T::zero()
-                        } else {
-                            row_dot(buf, b, rows, 1)
-                        };
-                        let d2 = if v_row[2].is_zero() {
-                            T::zero()
-                        } else {
-                            row_dot(buf, b, rows, 2)
-                        };
-                        T::dot_slices(v_row, &[d0, d1, d2])
+                        for k in 0..3 {
+                            let pk = wz_ptr.ptr(r0 + k);
+                            *pk -= val * v_row[k];
+                        }
                     }
                 }
-            };
-            let shifts: Vec<T> = match pool.filter(|p| p.current_num_threads() > 1) {
-                Some(pool) => pool.install(|| {
-                    self.single
-                        .par_iter()
-                        .map_init(|| Vec::with_capacity(t), |buf, s| shift_one(buf, s))
-                        .collect()
-                }),
-                None => {
-                    let mut buf = Vec::with_capacity(t);
-                    self.single.iter().map(|s| shift_one(&mut buf, s)).collect()
-                }
-            };
-            for (s, v) in self.single.iter().zip(shifts) {
-                x[s.local] -= v;
             }
+        };
+        match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.single.par_iter().for_each(step1)),
+            None => self.single.iter().for_each(step1),
+        }
+        // 2. Global columns: single contiguous CSC column pass over `A_global`.
+        let wz_ro: &[T] = &*workz;
+        let one = T::one();
+        let col_val = |&col: &usize| {
+            let c0 = a.colptr[col];
+            let c1 = a.colptr[col + 1];
+            if T::IS_MPFR && c1 - c0 >= 4 {
+                T::dot_fma(
+                    std::iter::once((&bx[col], &one))
+                        .chain((c0..c1).map(|p| (&a.nzval[p], &wz_ro[a.rowval[p]]))),
+                )
+            } else {
+                let mut v = bx[col];
+                for p in c0..c1 {
+                    v += a.nzval[p] * wz_ro[a.rowval[p]];
+                }
+                v
+            }
+        };
+        let globals: Vec<T> = match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.global.par_iter().map(col_val).collect()),
+            None => self.global.iter().map(col_val).collect(),
+        };
+        for (&col, v) in self.global.iter().zip(globals) {
+            workx[col] = v;
+        }
+        crate::receipt::finish("prepare_rhs.gemv", timer);
+    }
+
+    /// Fused `u = u' - V·x_g` and `workz = A·x - bz` in ONE pass over `A`:
+    /// caller first computes `workz = A_g·x_g` (with `x[u] = 0`); this recovers
+    /// `x[u]` from `workz`'s SOC3 rows in O(count), adds `A_u·x[u]` into
+    /// `workz` in place, and subtracts `bz`.
+    pub(super) fn finish_recover_fused(
+        &self,
+        x: &mut [T],
+        u_prime: &[T],
+        workz: &mut [T],
+        bz: &[T],
+        blocks: &[Block<T>],
+        a: &CscMatrix<T>,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        let timer = crate::receipt::start();
+        let x_ptr = Base(x.as_mut_ptr());
+        let wz_ptr = Base(workz.as_mut_ptr());
+        let step = |(i, s): (usize, &Single<T>)| {
+            let r0 = blocks[s.block].rows.start;
+            // SAFETY: each `Single` owns its unique SOC3 block `r0..r0+3`, its
+            // unique singleton orthant rows, and its unique `s.local` index.
+            let u_val = unsafe {
+                let shift = match &s.mode {
+                    SingleMode::NullAxis { basis, cx, cz, .. } => {
+                        let w0 = *wz_ptr.ptr(r0);
+                        let w1 = *wz_ptr.ptr(r0 + (3 - basis.axis));
+                        cx.mul_add(w0, *cz * w1)
+                    }
+                    SingleMode::General { v_row, .. } => {
+                        let w0 = *wz_ptr.ptr(r0);
+                        let w1 = *wz_ptr.ptr(r0 + 1);
+                        let w2 = *wz_ptr.ptr(r0 + 2);
+                        T::dot_slices(v_row, &[w0, w1, w2])
+                    }
+                };
+                let u_val = u_prime[i] - shift;
+                x_ptr.put(s.local, u_val);
+                u_val
+            };
+            if !u_val.is_zero() {
+                for p in a.colptr[s.local]..a.colptr[s.local + 1] {
+                    let row = a.rowval[p];
+                    // SAFETY: private column `s.local` touches only its own
+                    // SOC3 rows and singleton orthant rows (disjoint across `s`).
+                    unsafe {
+                        let dst = wz_ptr.ptr(row);
+                        *dst += a.nzval[p] * u_val;
+                    }
+                }
+            }
+        };
+        match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.single.par_iter().enumerate().for_each(step)),
+            None => self.single.iter().enumerate().for_each(step),
+        }
+        let sub = |(v, b): (&mut [T], &[T])| v.iter_mut().zip(b).for_each(|(v, &b)| *v -= b);
+        match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| match crate::algebra::row_chunk::<T>(bz.len()) {
+                Some(c) => workz
+                    .par_chunks_mut(c)
+                    .zip(bz.par_chunks(c))
+                    .for_each(sub),
+                None => sub((workz, bz)),
+            }),
+            None => sub((workz, bz)),
         }
         crate::receipt::finish("elim.transform", timer);
+    }
+
+    /// Save `x[s.local]` into `u_prime` and zero them in `x` prior to
+    /// evaluating `A_g · x_g`.
+    pub(super) fn split_private(&self, x: &mut [T], u_prime: &mut Vec<T>) {
+        u_prime.clear();
+        u_prime.reserve(self.single.len());
+        for s in &self.single {
+            u_prime.push(x[s.local]);
+            x[s.local] = T::zero();
+        }
     }
 }
 

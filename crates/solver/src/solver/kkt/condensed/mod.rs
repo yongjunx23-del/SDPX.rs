@@ -1604,8 +1604,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             );
         }
         crate::receipt::finish("prepare_rhs.scaling", block_timer);
-        self.workx.copy_from_slice(bx);
         if fused {
+            self.workx.copy_from_slice(bx);
             let (operator, work) = self.sampled.as_mut().unwrap();
             work.linear_product_in_pool(
                 operator,
@@ -1618,7 +1618,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 "sampled.linear.prepare",
             );
             self.add_sampled_adjoints();
+        } else if let Some(p) = &self.projected {
+            p.prepare_rhs_fused(
+                &mut self.workx,
+                bx,
+                &mut self.workz,
+                &self.blocks,
+                a_mat,
+                self.pool.as_deref(),
+            );
         } else {
+            self.workx.copy_from_slice(bx);
             let timer = crate::receipt::start();
             Self::sparse_gemv(
                 self.mpi_world(),
@@ -1635,9 +1645,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         for (v, &row) in self.retained_rhs.iter_mut().zip(&self.retained_rows) {
             *v = bz[row];
-        }
-        if let Some(p) = &self.projected {
-            p.transform(&mut self.workx, true, &self.blocks, a_mat, self.pool.as_deref());
         }
         crate::receipt::finish("prepare_rhs", phase_timer);
     }
@@ -1656,9 +1663,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let phase_timer = crate::receipt::start();
         let bz = &rhs[self.n..];
         let (x, z) = out.split_at_mut(self.n);
-        if let Some(p) = &self.projected {
-            p.transform(x, false, &self.blocks, a_mat, self.pool.as_deref());
-        }
         let fused = self.fused_sampled();
         if fused {
             // `L x - bz` feeds only blocks recovered from `workz`; sampled PSD,
@@ -1674,6 +1678,33 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }) {
                 self.recover_linear(x, bz);
             }
+        } else if let Some(p) = &self.projected {
+            // Single-pass recovery: evaluate `workz = A_g · x_g` once (with
+            // private columns zeroed), extract `x[u] = u' - V·x_g` directly
+            // from `workz`'s SOC3 rows, then add `A_u·x[u] - bz` in place.
+            let world = self.mpi_world();
+            let sparse_products = self.sparse_products.as_ref();
+            let a_panel = self.a_panel.as_ref();
+            let workz = &mut self.workz;
+            let blocks = &self.blocks;
+            let pool = self.pool.as_deref();
+            let timer = crate::receipt::start();
+            crate::algebra::scratch::with_scratch(|u_prime: &mut Vec<T>| {
+                p.split_private(x, u_prime);
+                Self::sparse_gemv(
+                    world,
+                    sparse_products,
+                    a_mat,
+                    a_panel,
+                    false,
+                    workz,
+                    x,
+                    T::one(),
+                    T::zero(),
+                );
+                crate::receipt::finish("recover_rhs.gemv", timer);
+                p.finish_recover_fused(x, u_prime, workz, bz, blocks, a_mat, pool);
+            });
         } else {
             let timer = crate::receipt::start();
             // Wide CSC rows round the entire dot including -bz just once.
@@ -1695,7 +1726,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             );
             crate::receipt::finish("recover_rhs.gemv", timer);
         }
-        if !fused && !exact {
+        if !fused && !exact && self.projected.is_none() {
             let sub = |(v, b): (&mut [T], &[T])| v.iter_mut().zip(b).for_each(|(v, &b)| *v -= b);
             match self.pool.as_deref() {
                 Some(pool) => pool.install(|| match crate::algebra::row_chunk::<T>(bz.len()) {

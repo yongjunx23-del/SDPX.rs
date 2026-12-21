@@ -178,6 +178,12 @@ impl<T> Base<T> {
     pub(crate) unsafe fn put(&self, i: usize, v: T) {
         *self.0.add(i) = v;
     }
+
+    /// SAFETY: `i` is in bounds and callers synchronize disjoint element access.
+    #[inline]
+    pub(crate) unsafe fn ptr(&self, i: usize) -> *mut T {
+        self.0.add(i)
+    }
 }
 
 /// Rows per task when an elementwise pass over `n` independent rows splits

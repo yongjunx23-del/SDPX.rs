@@ -117,6 +117,13 @@ expanded problem independently as well.
   the solver adds violated discs and audits the full **finite** refined
   grid including threshold. This check does not cover the continuum.
   `--cold-compare` records independent solves for the expanded models.
+  Large pre-assembled 512-bit dual S-matrix SOCP instances (`.sdpxb` with
+  one equality row, a nonnegative cone, and tens to hundreds of thousands of
+  `SOC3` epigraph cones coupled to dense shared columns) can be replayed
+  directly in read-only mode via `python3 benchmarks/bench.py socp_smatrix4d
+  --read MODEL.sdpxb --precision 512 --settings SETTINGS.json --threads 64`
+  or via the `sdpx` CLI with `--checkpoint`/`--restart` for active-set cut
+  continuation.
 * [SU(2)](sdp_su2_lym/generate_su2_lym.py) supports `--L` and the recursive
   `--lambda` hierarchy of [Kazakov and Zheng](https://arxiv.org/abs/2404.16925)
   with $L_{\max}=8\Lambda$. Use `--dim 3` or `4`. Dimension 2 also
