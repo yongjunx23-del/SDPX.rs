@@ -1952,12 +1952,16 @@ impl<T: FloatT> OpRelEntropyCone<T> {
 
     /// Whether the pair at step `α` is certified (`r < 1`).
     pub(crate) fn certifies(&self, dz: &[T], ds: &[T], z: &[T], s: &[T], α: T) -> bool {
-        let mut p = vec![T::zero(); s.len()];
-        p.waxpby(T::one(), s, α, ds);
-        let mut q = vec![T::zero(); z.len()];
-        q.waxpby(T::one(), z, α, dz);
         let mut cg = self.data.cg;
-        Oracle::new(self.n, &p).is_some_and(|mut o| self.dual_ok(&mut o, &p, &q, &mut cg))
+        ore_certifies(
+            dz,
+            ds,
+            z,
+            s,
+            α,
+            |p| Oracle::new(self.n, p),
+            |o, p, q| self.dual_ok(o, p, q, &mut cg),
+        )
     }
 
     /// Apply the factored inverse in the eigenbasis without forming S₀⁻¹.
@@ -2044,40 +2048,27 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         z: &[T],
         s: &[T],
         settings: &CoreSettings<T>,
-        mut alpha: T,
+        alpha: T,
     ) -> Option<T> {
         if !T::IS_MPFR || self.matrix_free() || self.data.s0l.lower.is_empty() {
             return None;
         }
-        let mu = self.data.μ;
         let mut hz = std::mem::take(&mut self.data.work);
-        self.hs_prod(&mut hz, z);
+        let res = ore_affine_estimate(
+            self.data.μ,
+            self.nu(),
+            dz,
+            ds,
+            z,
+            s,
+            &mut hz,
+            settings.min_terminate_step_length,
+            settings.linesearch_backtrack_step,
+            alpha,
+            |w, x| self.hs_prod(w, x),
+        );
         self.data.work = hz;
-        let p = s.dot(z);
-        let dp = s.dot(dz);
-        let a = mu * z.dot(&self.data.work);
-        let b = mu * dz.dot(&self.data.work);
-        // Hs dz = -s - ds for the affine direction. One application of
-        // Hs therefore suffices for the entire quadratic in alpha.
-        let c = -mu * (dp + ds.dot(dz));
-        if !(p > T::zero() && a > T::zero() && c > T::zero() && b.is_finite()) {
-            return None;
-        }
-        // The squared distance to the central ray is nu - (s'z)^2/q.
-        // 3/2 is a predictor target, never a dual feasibility threshold.
-        let weight = self.nu() - T::from_f64(1.5).unwrap();
-        // A zero user cutoff must not turn an unattainable predictor
-        // target into an unbounded search through the MPFR exponent range.
-        let floor = settings.min_terminate_step_length.max(T::epsilon());
-        while alpha > floor {
-            let dot = p + alpha * dp;
-            let norm = a + alpha * (b + b + alpha * c);
-            if norm > T::zero() && dot > T::zero() && weight * norm < dot * dot {
-                return Some(alpha);
-            }
-            alpha *= settings.linesearch_backtrack_step;
-        }
-        None
+        res
     }
 
     pub(crate) fn free_factors(&self) -> (matrix_free::Curvature<'_, T>, &[T], T) {
@@ -2125,10 +2116,6 @@ where
         false
     }
 
-    fn allows_primal_dual_scaling(&self) -> bool {
-        false
-    }
-
     fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
         // one scalar for the whole cone: (T, X, Y) ↦ c(T, X, Y) keeps K
         δ.copy_from(e).recip().scale(e.mean());
@@ -2162,13 +2149,7 @@ where
         unreachable!();
     }
 
-    fn update_scaling(
-        &mut self,
-        s: &[T],
-        z: &[T],
-        μ: T,
-        _scaling_strategy: ScalingStrategy,
-    ) -> bool {
+    fn update_scaling(&mut self, s: &[T], z: &[T], μ: T) -> bool {
         // Nothing reads the previous factor or oracle while they are rebuilt
         // (a failed update ends the solve), and they would otherwise coexist
         // with the new factor's buffers.
@@ -2248,21 +2229,12 @@ where
         if self.matrix_free() {
             return self.combined_ds_shift_free(shift, step_s, σμ);
         }
-        if !self.data.corrector {
-            // First two terms of ore_combined_ds_shift. Avoid building mixed
-            // trial oracles or applying Hs to Δz when retrying a stalled step.
-            self.hs_prod(shift, &self.data.z);
-            let c = T::one() + σμ / self.data.μ;
-            for (o, &s) in shift.iter_mut().zip(&self.data.s) {
-                *o -= c * s;
-            }
-            return;
-        }
         let n = self.n;
         let mut hz = std::mem::take(&mut self.data.work);
         let mut at_s = self.data.at_s.take();
         let this = &*self;
-        ore_combined_ds_shift(
+        ore_combined_shift_dispatch(
+            this.data.corrector,
             shift,
             step_z,
             step_s,

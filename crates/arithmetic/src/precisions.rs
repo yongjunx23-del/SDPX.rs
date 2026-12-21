@@ -8,12 +8,7 @@ pub const FRONTEND_PRECISION_HELP: &str =
 
 /// Precision choices built into the executable frontends. The native Rust API
 /// also accepts `MpFloat<N>` outside this range.
-#[cfg(all(not(feature = "all-precisions"), feature = "dev-precisions"))]
-pub const FRONTEND_PRECISION_HELP: &str = "53 (Float64), 128, or 1024 (MPFR; dev-precisions build)";
-
-/// Precision choices built into the executable frontends. The native Rust API
-/// also accepts `MpFloat<N>` outside this range.
-#[cfg(all(not(feature = "all-precisions"), not(feature = "dev-precisions")))]
+#[cfg(not(feature = "all-precisions"))]
 pub const FRONTEND_PRECISION_HELP: &str = "53 (Float64), 128, 256, 512, or 1024 (MPFR); build with the all-precisions feature for every multiple of 64 from 128 through 2048";
 
 /// Invoke an internal callback with `(bits, variant, scalar)` entries.
@@ -61,22 +56,7 @@ macro_rules! with_frontend_precisions {
 }
 
 /// Invoke an internal callback with `(bits, variant, scalar)` entries.
-#[cfg(all(not(feature = "all-precisions"), feature = "dev-precisions"))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! with_frontend_precisions {
-    ($callback:ident $(, $arg:tt)*) => {
-        $callback! {
-            [$($arg),*]
-            (53, F64, f64),
-            (128, B128, $crate::MpFloat<2>),
-            (1024, B1024, $crate::MpFloat<16>),
-        }
-    };
-}
-
-/// Invoke an internal callback with `(bits, variant, scalar)` entries.
-#[cfg(all(not(feature = "all-precisions"), not(feature = "dev-precisions")))]
+#[cfg(not(feature = "all-precisions"))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! with_frontend_precisions {

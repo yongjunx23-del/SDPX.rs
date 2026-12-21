@@ -3,6 +3,24 @@ use crate::{algebra::*, solver::core::SettingsError};
 #[cfg(feature = "serde")]
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+#[cfg(feature = "serde")]
+mod time_limit_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(if v.is_infinite() && v.is_sign_positive() {
+            f64::MAX
+        } else {
+            *v
+        })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        let v = f64::deserialize(d)?;
+        Ok(if v == f64::MAX { f64::INFINITY } else { v })
+    }
+}
+
 /// Error returned when [`DefaultSettingsBuilder::build`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DefaultSettingsBuilderError {
@@ -106,6 +124,7 @@ define_default_settings! {
     pub max_centrality_correctors: Option<u32> = None,
 
     ///maximum run time (seconds)
+    #[serde(with = "time_limit_serde")]
     pub time_limit: f64 = f64::INFINITY,
 
     ///verbose printing

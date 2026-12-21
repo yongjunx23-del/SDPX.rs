@@ -144,10 +144,6 @@ where
         false
     }
 
-    fn allows_primal_dual_scaling(&self) -> bool {
-        true
-    }
-
     fn rectify_equilibration(&self, δ: &mut [T], _e: &[T]) -> bool {
         δ.set(T::one());
         false
@@ -172,13 +168,7 @@ where
         self.w.fill(T::one());
     }
 
-    fn update_scaling(
-        &mut self,
-        s: &[T],
-        z: &[T],
-        _μ: T,
-        _scaling_strategy: ScalingStrategy,
-    ) -> bool {
+    fn update_scaling(&mut self, s: &[T], z: &[T], _μ: T) -> bool {
         if let Some(chunk) = row_chunk::<T>(s.len()) {
             self.update_scaling_parallel(s, z, chunk);
             return true;

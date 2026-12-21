@@ -1,5 +1,4 @@
 use super::*;
-use crate::solver::core::ScalingStrategy;
 use sdpx_arithmetic::Bits256;
 
 fn num<T: FloatT>(n: usize) -> T {
@@ -246,8 +245,8 @@ fn pooled_equivalence<T: FloatT>(overlap_fallback: bool) {
             }
         }
         let mu = T::one() / num::<T>(iteration + 1);
-        assert!(serial_cones.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
-        assert!(pooled_cones.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+        assert!(serial_cones.update_scaling(&s, &z, mu));
+        assert!(pooled_cones.update_scaling(&s, &z, mu));
         assert!(serial.update(&serial_cones, &settings));
         assert!(pooled.update(&pooled_cones, &settings));
         assert!(serial.pool.is_none());
@@ -474,7 +473,7 @@ fn wide_pool_splits_congruence_tiles<T: FloatT>() {
     settings.direct_solve_method = "qdldl".into();
     settings.iterative_refinement_abstol = T::epsilon() * num::<T>(1024);
     settings.iterative_refinement_reltol = settings.iterative_refinement_abstol;
-    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+    assert!(cones.update_scaling(&s, &z, T::one()));
     let mut solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
     assert!(solver.update(&cones, &settings));
     let psd_blocks = solver
@@ -978,7 +977,7 @@ fn sampled_preimage_matches_wz<T: FloatT>() {
             }
         }
     }
-    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(cones.update_scaling(&s, &z, T::one()));
     let mut settings = CoreSettings::<T> {
         max_threads: 1,
         direct_solve_method: "qdldl".into(),
@@ -1189,7 +1188,7 @@ fn solve_many_accounting<T: FloatT>() {
     settings.iterative_refinement_enable = true;
     settings.iterative_refinement_abstol = T::epsilon() * num::<T>(1024);
     settings.iterative_refinement_reltol = settings.iterative_refinement_abstol;
-    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+    assert!(cones.update_scaling(&s, &z, T::one()));
     let mut solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
     assert!(solver.update(&cones, &settings));
 
@@ -1312,7 +1311,7 @@ fn external_ordinary<T: FloatT>(blocks: usize) {
     let kinds = vec![SupportedConeT::PSDTriangleConeT(32); blocks];
     let mut cones = CompositeCone::new(&kinds);
     let (p, a, s, z) = data(&cones);
-    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(cones.update_scaling(&s, &z, T::one()));
     let settings = CoreSettings {
         max_threads: 1,
         direct_solve_method: "qdldl".into(),

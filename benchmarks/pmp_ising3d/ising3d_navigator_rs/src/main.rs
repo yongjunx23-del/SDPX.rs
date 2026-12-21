@@ -83,8 +83,8 @@ fn scalar<S: Number>(text: &str) -> Result<S> {
     Ok(v)
 }
 
-fn solve_new<S: Number>(p: &JsonProblem<S>) -> Result<DefaultSolver<S>> {
-    let mut s = DefaultSolver::new_sampled(
+fn solve_new<S: Number + PrecompiledSolver>(p: &JsonProblem<S>) -> Result<DefaultSolver<S>> {
+    let mut s = S::precompiled_new_sampled(
         &p.P,
         &p.q,
         &p.A,
@@ -152,7 +152,7 @@ struct Scan<S: Number> {
     start: Instant,
 }
 
-impl<S: Number> Scan<S> {
+impl<S: Number + PrecompiledSolver> Scan<S> {
     fn new(opts: Options) -> Result<Self> {
         let start = Instant::now();
         let cruise = if opts.cruise != opts.bits && opts.mode == "trace" {
@@ -453,7 +453,7 @@ impl<S: Number> Scan<S> {
     }
 }
 
-fn execute<S: Number>(opts: Options) -> Result<bool> {
+fn execute<S: Number + PrecompiledSolver>(opts: Options) -> Result<bool> {
     let mut scan = Scan::<S>::new(opts)?;
     let report = match scan.run() {
         Ok(v) => v,

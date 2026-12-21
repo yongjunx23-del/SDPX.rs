@@ -1,5 +1,5 @@
-//! Solve an SDPB `pmp2sdp --outputFormat=json` bootstrap problem at 768 bits.
-use sdpx_arithmetic::Bits768;
+//! Solve an SDPB `pmp2sdp --outputFormat=json` bootstrap problem at 512 bits.
+use sdpx_arithmetic::Bits512;
 use sdpx_solver::solver::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -7,10 +7,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args()
         .nth(1)
         .expect("usage: bootstrap <pmp2sdp-json-dir>");
-    let sdp = read_sdpb_sampled::<Bits768>(dir)?;
+    let sdp = read_sdpb_sampled::<Bits512>(dir)?;
     let mut problem = sdp.problem;
 
-    let tol: Bits768 = "1e-42".parse().unwrap();
+    let tol: Bits512 = "1e-30".parse().unwrap();
     problem.settings.tol_gap_abs = tol;
     problem.settings.tol_gap_rel = tol;
     problem.settings.tol_feas = tol;

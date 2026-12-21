@@ -2,10 +2,7 @@
 //! reductions/line-search ordering untouched. Run native PSD tests with BLAS=1.
 use crate::{
     algebra::FloatT,
-    solver::{
-        cones::{CompositeCone, Cone, SupportedConeT},
-        core::ScalingStrategy,
-    },
+    solver::cones::{CompositeCone, Cone, SupportedConeT},
 };
 use sdpx_arithmetic::Bits256;
 
@@ -49,9 +46,9 @@ fn repeated_psd_scaling_rechecks_both_inputs() {
             if turn == 2 {
                 z[middle] += delta;
             }
-            let expected = reference.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual);
+            let expected = reference.update_scaling(&s, &z, T::one());
             let got =
-                actual.update_scaling_with_tail(&s, &z, T::one(), ScalingStrategy::Dual, vec![]);
+                actual.update_scaling_with_tail(&s, &z, T::one(), vec![]);
             assert_eq!(got, expected);
             assert_eq!(got, turn != 3);
             if got {
@@ -159,8 +156,8 @@ fn check_kernels_threads<T: FloatT>(kinds: &[SupportedConeT], threads: usize) {
     let saved_x = x.clone();
     for iteration in 0..3 {
         let mu = T::one() / T::from_usize(iteration + 1).unwrap();
-        assert!(serial.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
-        assert!(parallel.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+        assert!(serial.update_scaling(&s, &z, mu));
+        assert!(parallel.update_scaling(&s, &z, mu));
         if matches!(kinds, [SupportedConeT::NonnegativeConeT(_)]) {
             let mut a = vec![T::zero(); m];
             let mut b = a.clone();
@@ -305,8 +302,8 @@ fn single_orthant_pool_has_one_outer_lane() {
     let mut serial = CompositeCone::<f64>::new(&[SupportedConeT::NonnegativeConeT(16387)]);
     let s = vec![2.; 16387];
     let z = vec![3.; 16387];
-    assert!(serial.update_scaling(&s, &z, 1., ScalingStrategy::Dual));
-    assert!(cones.update_scaling(&s, &z, 1., ScalingStrategy::Dual));
+    assert!(serial.update_scaling(&s, &z, 1.));
+    assert!(cones.update_scaling(&s, &z, 1.));
     let mut a = vec![0.; 16387];
     let mut b = a.clone();
     serial.affine_ds(&mut a, &s);
@@ -429,8 +426,8 @@ fn psd_steps<T: FloatT>() {
     let m = serial.numel();
     let (mut z, mut s) = (vec![T::zero(); m], vec![T::zero(); m]);
     serial.unit_initialization(&mut z, &mut s);
-    assert!(serial.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
-    assert!(pooled.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+    assert!(serial.update_scaling(&s, &z, T::one()));
+    assert!(pooled.update_scaling(&s, &z, T::one()));
     let settings = crate::solver::CoreSettings::default();
     let mut saved_pointer = None;
     for width in [1, 8, 2, 4, 1, 8] {
@@ -520,8 +517,8 @@ fn psd_steps<T: FloatT>() {
     let m = serial.numel();
     let (mut z, mut s) = (vec![T::zero(); m], vec![T::zero(); m]);
     serial.unit_initialization(&mut z, &mut s);
-    assert!(serial.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
-    assert!(pooled.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+    assert!(serial.update_scaling(&s, &z, T::one()));
+    assert!(pooled.update_scaling(&s, &z, T::one()));
     let dz: Vec<_> = z.iter().map(|v| -*v).collect();
     let ds: Vec<_> = s.iter().map(|v| -*v).collect();
     for cap in [T::zero(), -T::zero(), -T::one(), T::infinity(), T::nan()] {
@@ -565,8 +562,8 @@ fn single_orthant_steps<T: FloatT>() {
         let m = serial.numel();
         let (mut z, mut s) = (vec![T::zero(); m], vec![T::zero(); m]);
         serial.unit_initialization(&mut z, &mut s);
-        assert!(serial.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
-        assert!(pooled.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+        assert!(serial.update_scaling(&s, &z, T::one()));
+        assert!(pooled.update_scaling(&s, &z, T::one()));
         let settings = crate::solver::CoreSettings::default();
         for case in 0..3 {
             let rate = [num(-2), -half, num(-16)][case];
@@ -605,7 +602,7 @@ fn factored_entropy_trials_follow_the_sequential_cap() {
         let mut z = s.clone();
         serial.unit_initialization(&mut z, &mut s);
         for c in [&mut serial, &mut pooled] {
-            assert!(c.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+            assert!(c.update_scaling(&s, &z, T::one()));
         }
         let settings = crate::solver::CoreSettings::default();
         for rates in [[0, 0, 0, 0], [3, 0, 6, 9], [0, 0, 4, 2], [7, 2, 0, 0]] {

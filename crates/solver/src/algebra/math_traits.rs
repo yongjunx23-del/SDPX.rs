@@ -8,11 +8,6 @@ pub trait ScalarMath {
     ///
     /// Restricts the value to be at least `min_thresh` and at most `max_thresh`.
     fn clip(&self, min_thresh: Self, max_thresh: Self) -> Self;
-
-    /// Safe calculation for log barriers.
-    ///
-    /// Returns log(s) if s > 0   -Infinity otherwise.
-    fn logsafe(&self) -> Self;
 }
 
 /// Vector operations on slices of [`FloatT`](crate::algebra::FloatT)

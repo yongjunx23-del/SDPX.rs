@@ -263,10 +263,6 @@ where
         false
     }
 
-    fn allows_primal_dual_scaling(&self) -> bool {
-        true
-    }
-
     fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
         δ.copy_from(e).recip().scale(e.mean());
         true // scalar equilibration
@@ -310,13 +306,7 @@ where
         self.data.G.set_identity();
     }
 
-    fn update_scaling(
-        &mut self,
-        s: &[T],
-        z: &[T],
-        _μ: T,
-        _scaling_strategy: ScalingStrategy,
-    ) -> bool {
+    fn update_scaling(&mut self, s: &[T], z: &[T], _μ: T) -> bool {
         if s.is_empty() {
             //bail early on zero length cone
             return true;
@@ -1425,23 +1415,7 @@ where
     step_length_psd_mat(wm2, eig, αmax, &mut wm1.data)
 }
 
-/// Binary64 eigendecomposition `mat(v) = A diag(w) Aᵀ` (divide-and-conquer
-/// `dsyevd` for n >= 32, fallback `dsyev`, vectors in the columns of `A`);
-/// `None` for a non-finite entry or a LAPACK failure.
-pub(crate) fn svec_eigen_f64<T: FloatT>(v: &[T], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
-    if n == 0 {
-        return Some((Vec::new(), Vec::new()));
-    }
-    let mut a = vec![0f64; n * n];
-    let r = std::f64::consts::FRAC_1_SQRT_2;
-    let mut idx = 0;
-    for j in 0..n {
-        for i in 0..=j {
-            let x = v[idx].to_f64().unwrap_or(f64::NAN);
-            a[i + j * n] = if i == j { x } else { x * r };
-            idx += 1;
-        }
-    }
+fn eigen_upper_f64(mut a: Vec<f64>, n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     if !a.iter().all(|x| x.is_finite()) {
         return None;
     }
@@ -1505,6 +1479,26 @@ pub(crate) fn svec_eigen_f64<T: FloatT>(v: &[T], n: usize) -> Option<(Vec<f64>, 
         )
     };
     (info == 0).then_some((a, w))
+}
+
+/// Binary64 eigendecomposition `mat(v) = A diag(w) Aᵀ` (divide-and-conquer
+/// `dsyevd` for n >= 32, fallback `dsyev`, vectors in the columns of `A`);
+/// `None` for a non-finite entry or a LAPACK failure.
+pub(crate) fn svec_eigen_f64<T: FloatT>(v: &[T], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+    if n == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let mut a = vec![0f64; n * n];
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let mut idx = 0;
+    for j in 0..n {
+        for i in 0..=j {
+            let x = v[idx].to_f64().unwrap_or(f64::NAN);
+            a[i + j * n] = if i == j { x } else { x * r };
+            idx += 1;
+        }
+    }
+    eigen_upper_f64(a, n)
 }
 
 /// svec(A diag(t) Aᵀ) over the k with t[k] ≠ 0. Uses BLAS `dgemm` when the
@@ -1743,22 +1737,21 @@ fn orthonormalize_block<const B: usize>(
     true
 }
 
-/// `dpotrf`-certified Block Lanczos (`B = 4`, BLAS-3 `dsymm`/`dgemm`, zero
-/// per-call heap allocations via TLS scratch) for the smallest eigenvalue of a
-/// large binary64 symmetric matrix (`n >= 128`) whose `λ_min < -1/αmax < 0`:
-/// handles clustered/degenerate smallest eigenvalues while certifying the bound
-/// via Ritz residual + Cholesky (`admits`), falling back to exact `dsyevr`.
-fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
-    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
-        return None;
+fn admits_f64_raw(a: &[f64], n: usize, α: f64, buf: &mut Vec<f64>) -> bool {
+    buf.resize(n * n, 0.0);
+    for j in 0..n {
+        let col_off = j * n;
+        for i in 0..j {
+            buf[col_off + i] = a[col_off + i] * α;
+        }
+        buf[col_off + j] = a[col_off + j] * α + 1.0;
     }
-    let n = delta.nrows();
-    if n < 128 {
-        return None;
-    }
-    let amax = αmax.to_f64()?;
-    // SAFETY: checked `T == f64`.
-    let a = unsafe { std::slice::from_raw_parts(delta.data().as_ptr().cast::<f64>(), n * n) };
+    let mut info = 0i32;
+    f64::xpotrf(b'U', n as i32, buf, n as i32, &mut info);
+    info == 0
+}
+
+fn lanczos_eigval_min_f64_raw(a: &[f64], n: usize, amax: f64, buf: &mut Vec<f64>) -> Option<f64> {
     const B: usize = 4;
     let max_steps = (n / B).min(12);
     if max_steps < 3 {
@@ -1778,7 +1771,6 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
         let work_len = (4 * max_m).max(1);
         sc.dsyev_work.resize(work_len, 0.0);
 
-        // Build deterministic orthonormal starting block Q_0 (n × B).
         for c in 0..B {
             fill_lanczos_seed(&mut sc.q[c * n..(c + 1) * n], c);
         }
@@ -1795,8 +1787,8 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
                            eig_mat: &mut [f64],
                            eig_vals: &mut [f64],
                            work: &mut [f64],
-                           buf: &mut Vec<T>|
-         -> Option<T> {
+                           buf: &mut Vec<f64>|
+         -> Option<f64> {
             for c in 0..m_done {
                 for r in 0..=c {
                     eig_mat[r + c * m_done] = t_mat[r + c * max_m];
@@ -1834,8 +1826,8 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
                 return None;
             }
             let αc = (-(1.0 - 1e-8) / lambda).min(amax);
-            if admits(delta, T::from_f64(αc)?, buf) {
-                T::from_f64(lambda / (1.0 - 1e-8))
+            if admits_f64_raw(a, n, αc, buf) {
+                Some(lambda / (1.0 - 1e-8))
             } else {
                 None
             }
@@ -1844,9 +1836,6 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
         for j in 0..max_steps {
             let col0 = j * B;
             let qj = &sc.q[col0 * n..(col0 + B) * n];
-            // W = A * Q_j: `a` is already symmetrically populated in both
-            // triangles by `lrscale_symmetric`, and `dgemm` is 2–3× faster
-            // than skinny-N `dsymm` on OpenBLAS and Accelerate.
             unsafe {
                 blas::dgemm(
                     b'N', b'N', ni, bi, ni, 1.0, a, ni, qj, ni, 0.0, &mut sc.w, ni,
@@ -1860,7 +1849,6 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
                     );
                 }
             }
-            // A_j = Q_j^T * W (B × B), symmetrized.
             unsafe {
                 blas::dgemm(
                     b'T', b'N', bi, bi, ni, 1.0, qj, ni, &sc.w, ni, 0.0, &mut aj, bi,
@@ -1874,13 +1862,11 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
                     sc.t_mat[(col0 + r) + (col0 + c) * max_m] = v;
                 }
             }
-            // W -= Q_j * A_j.
             unsafe {
                 blas::dgemm(
                     b'N', b'N', ni, bi, bi, -1.0, qj, ni, &aj, bi, 1.0, &mut sc.w, ni,
                 );
             }
-            // Full CGS2 reorthogonalization against Q[:, 0..(j+1)*B] + thin QR -> B_j.
             let prev_cols = col0 + B;
             if !orthonormalize_block::<B>(
                 &mut sc.w[..B * n],
@@ -1909,7 +1895,6 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
                 }
             }
             if steps_done < max_steps {
-                // Store superdiagonal block B_j^T at rows col0..col0+B, cols col0+B..col0+2B.
                 let next_col = col0 + B;
                 for c in 0..B {
                     for r in 0..B {
@@ -1922,6 +1907,24 @@ fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
         }
         None
     })
+}
+
+/// `dpotrf`-certified Block Lanczos (`B = 4`, BLAS-3 `dgemm`, zero per-call
+/// heap allocations via TLS scratch) for large binary64 symmetric matrices.
+fn lanczos_eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        return None;
+    }
+    let n = delta.nrows();
+    if n < 128 {
+        return None;
+    }
+    let amax = αmax.to_f64()?;
+    // SAFETY: checked `T == f64`.
+    let a = unsafe { std::slice::from_raw_parts(delta.data().as_ptr().cast::<f64>(), n * n) };
+    let buf_f64 = unsafe { &mut *(buf as *mut Vec<T> as *mut Vec<f64>) };
+    let val = lanczos_eigval_min_f64_raw(a, n, amax, buf_f64)?;
+    T::from_f64(val)
 }
 
 fn step_length_psd_component<T>(
@@ -2142,6 +2145,36 @@ fn eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> O
     None
 }
 
+fn syevr_all_f64(af: &mut [f64], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+    let mut w_f64 = vec![0.0f64; n];
+    let mut z_f64 = vec![0.0f64; n * n];
+    let mut isuppz = vec![0i32; 2 * n];
+    let mut m_found = 0i32;
+    let mut work_q = [0.0f64; 1];
+    let mut iwork_q = [0i32; 1];
+    let mut info = 0i32;
+    let ni = n as i32;
+    f64::xsyevr(
+        b'V', b'A', b'U', ni, af, ni, 0.0, 0.0, 0, 0, 0.0, &mut m_found, &mut w_f64, &mut z_f64,
+        ni, &mut isuppz, &mut work_q, -1, &mut iwork_q, -1, &mut info,
+    );
+    if info != 0 {
+        return None;
+    }
+    let lwork = (work_q[0] as i32).max(1);
+    let liwork = iwork_q[0].max(1);
+    let mut work = vec![0.0f64; lwork as usize];
+    let mut iwork = vec![0i32; liwork as usize];
+    f64::xsyevr(
+        b'V', b'A', b'U', ni, af, ni, 0.0, 0.0, 0, 0, 0.0, &mut m_found, &mut w_f64, &mut z_f64,
+        ni, &mut isuppz, &mut work, lwork, &mut iwork, liwork, &mut info,
+    );
+    if info != 0 || m_found as usize != n {
+        return None;
+    }
+    Some((w_f64, z_f64))
+}
+
 /// Multiprecision spectral deflation for `lambda_min(delta)` when large positive
 /// eigenvalues obscure the smallest eigenvalue in `f64`.
 fn refine_min_eig_deflate<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
@@ -2188,69 +2221,7 @@ fn refine_min_eig_deflate<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<
             }
         }
         let frob = sumsq.sqrt();
-        let mut w_f64 = vec![0.0f64; cur_n];
-        let mut z_f64 = vec![0.0f64; cur_n * cur_n];
-        let mut isuppz = vec![0i32; 2 * cur_n];
-        let mut m_found = 0i32;
-        let mut work_q = [0.0f64; 1];
-        let mut iwork_q = [0i32; 1];
-        let mut info = 0i32;
-        f64::xsyevr(
-            b'V',
-            b'A',
-            b'U',
-            cur_n as i32,
-            &mut af,
-            cur_n as i32,
-            0.0,
-            0.0,
-            0,
-            0,
-            0.0,
-            &mut m_found,
-            &mut w_f64,
-            &mut z_f64,
-            cur_n as i32,
-            &mut isuppz,
-            &mut work_q,
-            -1,
-            &mut iwork_q,
-            -1,
-            &mut info,
-        );
-        if info != 0 {
-            return None;
-        }
-        let lwork = (work_q[0] as i32).max(1);
-        let liwork = iwork_q[0].max(1);
-        let mut work = vec![0.0f64; lwork as usize];
-        let mut iwork = vec![0i32; liwork as usize];
-        f64::xsyevr(
-            b'V',
-            b'A',
-            b'U',
-            cur_n as i32,
-            &mut af,
-            cur_n as i32,
-            0.0,
-            0.0,
-            0,
-            0,
-            0.0,
-            &mut m_found,
-            &mut w_f64,
-            &mut z_f64,
-            cur_n as i32,
-            &mut isuppz,
-            &mut work,
-            lwork,
-            &mut iwork,
-            liwork,
-            &mut info,
-        );
-        if info != 0 || m_found as usize != cur_n {
-            return None;
-        }
+        let (w_f64, z_f64) = syevr_all_f64(&mut af, cur_n)?;
         let gamma_s = w_f64[0];
         let bound_s = 2.0 * ((cur_n + 1) as f64).powi(2) * f64::EPSILON * frob;
         let floor_s = if αmax > T::zero() && αmax.is_finite() {

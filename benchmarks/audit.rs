@@ -53,22 +53,11 @@ pub fn export<T: FloatT + Serialize + serde::de::DeserializeOwned>(
         }
     }
 
-    let settings = &p.settings;
     let mut sink = CheckedWriter(File::create(path)?, Sha256::new());
     let mut dst = BufWriter::with_capacity(1 << 20, &mut sink);
     match path.extension().and_then(|s| s.to_str()) {
         Some("json") => p.write(&mut dst)?,
-        Some("sdpxb") => BinaryProblem::write_parts(
-            &mut dst,
-            &p.P,
-            &p.q,
-            &p.A,
-            &p.b,
-            &p.cones,
-            &p.sampled,
-            &serde_json::to_vec(&settings)?,
-            BinaryOptions::default_for::<T>(),
-        )?,
+        Some("sdpxb") => p.write_binary(&mut dst)?,
         _ => return Err("export must use .json or .sdpxb".into()),
     }
 

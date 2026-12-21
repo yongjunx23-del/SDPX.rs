@@ -1,6 +1,5 @@
 //! Decimal strings avoid a binary64 intermediate in high-precision JSON.
-use crate::{MpFloat, Scalar};
-use num_traits::Zero;
+use crate::MpFloat;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -23,19 +22,7 @@ impl<'de, const N: usize> Deserialize<'de> for MpFloat<N> {
             }
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
-                let value: MpFloat<N> = text.parse().map_err(E::custom)?;
-                if !value.is_finite()
-                    || !text.bytes().all(|c| {
-                        c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')
-                    })
-                {
-                    return Err(E::custom("MPFR input must be a finite decimal string"));
-                }
-                let mantissa = text.split(['e', 'E']).next().unwrap_or("");
-                if value.is_zero() && mantissa.bytes().any(|c| matches!(c, b'1'..=b'9')) {
-                    return Err(E::custom("MPFR input underflow"));
-                }
-                Ok(value)
+                crate::sys::parse_finite_decimal::<MpFloat<N>>(text, false).map_err(E::custom)
             }
 
             // Integer JSON tokens have exact integer transport. Fractional JSON

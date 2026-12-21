@@ -86,18 +86,9 @@ unsafe fn sampled_blocks<T: Scalar>(input: &[SampledBlock]) -> Result<Vec<CoreSa
             let dim = index(block.dim)?;
             let basis_rows = index(block.basis_rows)?;
             let basis_cols = index(block.basis_cols)?;
-            if dim == 0 || basis_rows == 0 {
-                return Err(invalid("sampled dim and basis_rows must be positive"));
-            }
-            let basis_count = basis_rows
-                .checked_mul(basis_cols)
-                .ok_or_else(|| invalid("sampled basis length overflow"))?;
-            let primitive_count = dim
-                .checked_add(1)
-                .and_then(|d| dim.checked_mul(d))
-                .map(|d| d / 2)
-                .and_then(|d| d.checked_mul(basis_cols))
-                .ok_or_else(|| invalid("sampled weights length overflow"))?;
+            let (basis_count, primitive_count) =
+                CoreSampledBlock::<T>::expected_lengths(dim, basis_rows, basis_cols)
+                    .map_err(invalid)?;
             if block.basis.count != basis_count as u64
                 || block.weights.count != primitive_count as u64
             {
@@ -198,7 +189,7 @@ where
     MpFloat<N>: PrecompiledSolver,
 {
     fn decimal(s: &str) -> Result<Self> {
-        s.parse().map_err(|_| invalid("invalid decimal"))
+        sdpx_arithmetic::sys::parse_finite_decimal(s, false).map_err(|_| invalid("invalid decimal"))
     }
 }
 unsafe fn scalars<T: Scalar>(a: &Scalars) -> Result<Vec<T>> {
@@ -275,26 +266,14 @@ unsafe fn matrix<T: Scalar>(a: &Csc, upper: bool) -> Result<CscMatrix<T>> {
     ))
 }
 fn cones(input: &[Cone]) -> Result<Vec<SupportedConeT>> {
-    use SupportedConeT::*;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len());
     for c in input {
-        // the operator relative entropy limit cone's rank m rides in `reserved`
-        if c.reserved != 0 && c.kind != 8 {
-            return Err(invalid("nonzero cone reserved field"));
-        }
         let d = usize::try_from(c.dim).map_err(|_| invalid("cone dimension overflow"))?;
         if d == 0 {
             return Err(invalid("cone dimension must be positive"));
         }
-        let cone = match c.kind {
-            0 => ZeroConeT(d),
-            1 => NonnegativeConeT(d),
-            2 => SecondOrderConeT(d),
-            3 => PSDTriangleConeT(d),
-            7 => OpRelEntropyConeT(d),
-            8 => OpRelEntropyLimitConeT(d, c.reserved as usize),
-            _ => return Err(invalid("invalid cone kind/dimension/parameters")),
-        };
+        let cone = SupportedConeT::from_wire_record(c.kind, c.reserved, d)
+            .map_err(|msg| invalid(msg))?;
         out.push(cone);
     }
     Ok(out)
@@ -845,80 +824,6 @@ pub unsafe extern "C" fn sdpx_wire_info(
         ptr::write(wire_tag, tag);
         ptr::write(wire_size, size);
         Ok(())
-    })
-}
-
-fn qr_factor_wire_mpfr<const N: usize>(
-    max_threads: u32,
-    m: usize,
-    n: usize,
-    a_ptr: *mut u8,
-    r_ptr: *mut u8,
-) -> Result<()> {
-    use sdpx_arithmetic::Scalar;
-    let size =
-        MpFloat::<N>::wire_size().ok_or_else(|| invalid("scalar has no binary wire encoding"))?;
-    let mn = m
-        .checked_mul(n)
-        .ok_or_else(|| invalid("QR dimensions overflow"))?;
-    let nn = n
-        .checked_mul(n)
-        .ok_or_else(|| invalid("QR R dimensions overflow"))?;
-    let a_bytes_len = mn
-        .checked_mul(size)
-        .ok_or_else(|| invalid("QR A wire byte length overflow"))?;
-    let r_bytes_len = nn
-        .checked_mul(size)
-        .ok_or_else(|| invalid("QR R wire byte length overflow"))?;
-    if mn > 0 && a_ptr.is_null() {
-        return Err(invalid("null pointer for QR input/output A"));
-    }
-    if nn > 0 && r_ptr.is_null() {
-        return Err(invalid("null pointer for QR output R"));
-    }
-    let a_bytes = if a_bytes_len == 0 {
-        &mut [][..]
-    } else {
-        unsafe { slice::from_raw_parts_mut(a_ptr, a_bytes_len) }
-    };
-    let r_bytes = if r_bytes_len == 0 {
-        &mut [][..]
-    } else {
-        unsafe { slice::from_raw_parts_mut(r_ptr, r_bytes_len) }
-    };
-    sdpx_solver::algebra::blocked_householder_qr_wire_threaded::<N>(
-        m,
-        n,
-        a_bytes,
-        r_bytes,
-        max_threads as usize,
-    )
-    .map_err(|msg| invalid(msg.to_string()))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn sdpx_qr_factor_wire(
-    precision_bits: u32,
-    max_threads: u32,
-    m: u64,
-    n: u64,
-    a_col_major_inout: *mut u8,
-    r_col_major_out: *mut u8,
-) -> i32 {
-    boundary(|| {
-        let m = usize::try_from(m).map_err(|_| invalid("QR m overflows usize"))?;
-        let n = usize::try_from(n).map_err(|_| invalid("QR n overflows usize"))?;
-        if m < n {
-            return Err(invalid("QR requires m >= n"));
-        }
-        match precision_bits {
-            128 => qr_factor_wire_mpfr::<2>(max_threads, m, n, a_col_major_inout, r_col_major_out),
-            256 => qr_factor_wire_mpfr::<4>(max_threads, m, n, a_col_major_inout, r_col_major_out),
-            512 => qr_factor_wire_mpfr::<8>(max_threads, m, n, a_col_major_inout, r_col_major_out),
-            768 => qr_factor_wire_mpfr::<12>(max_threads, m, n, a_col_major_inout, r_col_major_out),
-            1024 => qr_factor_wire_mpfr::<16>(max_threads, m, n, a_col_major_inout, r_col_major_out),
-            _ => Err((2, format!("unsupported QR wire precision {precision_bits} (expected 128, 256, 512, 768, or 1024)"))),
-        }
     })
 }
 #[no_mangle]

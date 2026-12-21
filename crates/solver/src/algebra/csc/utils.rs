@@ -64,17 +64,6 @@ where
         self.colptr[firstcol] += n;
     }
 
-    // increment the self.colptr by 1 for every element
-    // used to account for the placement of a column
-    // vector that partially populates the column
-    pub(crate) fn colcount_rowvec(&mut self, n: usize, _firstrow: usize, firstcol: usize) {
-        // add one element to each of n consective columns
-        // starting from initcol.  The row index doesn't
-        // matter here.
-        let cols = self.colptr[firstcol..(firstcol + n)].iter_mut();
-        cols.for_each(|x| *x += 1);
-    }
-
     // increment the self.colptr by the number of nonzeros in M
 
     pub(crate) fn colcount_block(&mut self, M: &CscMatrix<T>, initcol: usize, shape: MatrixShape) {
@@ -102,19 +91,6 @@ where
             self.nzval[dest] = T::zero();
             *v = dest;
             self.colptr[initcol] += 1;
-        }
-    }
-
-    // populate a partial row with zeros using the self.colptr as indicator of
-    // next fill location in each row.
-    pub(crate) fn fill_rowvec(&mut self, vtoKKT: &mut [usize], initrow: usize, initcol: usize) {
-        for (i, v) in vtoKKT.iter_mut().enumerate() {
-            let col = initcol + i;
-            let dest = self.colptr[col];
-            self.rowval[dest] = initrow;
-            self.nzval[dest] = T::zero();
-            *v = dest;
-            self.colptr[col] += 1;
         }
     }
 

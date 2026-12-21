@@ -635,9 +635,6 @@ impl<T: FloatT> LocalRefinement<'_, T> {
         if !settings.iterative_refinement_enable && !T::IS_MPFR {
             return true;
         }
-        if !T::IS_MPFR && settings.iterative_refinement_gmres && self.continued {
-            return self.refine_gmres(settings, None);
-        }
         let normb = self.b.norm_inf();
         let tol =
             settings.iterative_refinement_abstol + settings.iterative_refinement_reltol * normb;
@@ -784,29 +781,11 @@ impl<T: FloatT> LocalRefinement<'_, T> {
                 if !norm.is_finite() {
                     return false;
                 }
-                // Classical Gram–Schmidt applied twice for working-precision orthogonality.
-                let j = hess.len();
-                let mut col = vec![T::zero(); j + 2];
-                for _ in 0..2 {
-                    let c: Vec<T> = self.basis.iter().map(|v| self.error.dot(v)).collect();
-                    if c.len() != j + 1 || !c.iter().all(|v| v.is_finite()) {
-                        return false;
-                    }
-                    for (v, &a) in self.basis.iter().zip(&c) {
-                        self.error.axpby(-a, v, T::one());
-                    }
-                    for (dst, v) in col.iter_mut().zip(c) {
-                        *dst += v;
-                    }
+                let (hnext, estimate) = hess.arnoldi_mgs2_step(self.error, &self.basis);
+                if !estimate.is_finite() || !hnext.is_finite() {
+                    return false;
                 }
-                let hnext = self.error.norm();
-                col[j + 1] = hnext;
-                let estimate = hess.push_column(col);
-                if !estimate.is_finite()
-                    || hnext == T::zero()
-                    || estimate <= tol
-                    || hess.len() >= cap
-                {
+                if hnext == T::zero() || estimate <= tol || hess.len() >= cap {
                     break;
                 }
                 let mut vk = self.error.clone();
@@ -860,7 +839,6 @@ impl<T: FloatT> LocalRefinement<'_, T> {
 #[cfg(test)]
 mod gmres_tests {
     use super::*;
-    use crate::solver::core::ScalingStrategy;
 
     #[test]
     fn recovered_mpfr_rhs_requires_an_original_operator_certificate() {
@@ -869,7 +847,7 @@ mod gmres_tests {
         let kinds = [SupportedConeT::NonnegativeConeT(3)];
         let mut cones = CompositeCone::<T>::new(&kinds);
         let unit = vec![T::one(); 3];
-        assert!(cones.update_scaling(&unit, &unit, T::one(), ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&unit, &unit, T::one()));
         let a = CscMatrix::<T>::identity(3);
         let mut s = CoreSettings::<T>::default();
         let mut kkt = CondensedKKTSolver::new(&a, &a, &kinds, &cones, &s);
@@ -897,7 +875,7 @@ mod gmres_tests {
         for (i, v) in slack.iter_mut().enumerate() {
             *v += T::from_f64(0.01 * (i % 5) as f64).unwrap();
         }
-        assert!(cones.update_scaling(&slack, &dual, T::one(), ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&slack, &dual, T::one()));
         let p = CscMatrix::identity(12);
         let a = CscMatrix::identity(12);
         let rhs: Vec<T> = (0..24)

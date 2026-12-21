@@ -28,7 +28,7 @@ pub struct JsonProblem<T: FloatT> {
     /// Ordered cone descriptors.
     pub cones: Vec<SupportedConeT>,
     /// Solver settings; absent fields retain core defaults.
-    #[serde(default, serialize_with = "serialize_settings")]
+    #[serde(default)]
     pub settings: DefaultSettings<T>,
     /// Factor-authoritative PSD input, without a materialized copy in JSON.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -39,9 +39,7 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
     /// Read input without setting up or solving it. Settings can be edited
     /// before calling [`Self::into_solver`].
     pub fn read(reader: impl Read) -> Result<Self, SolverError> {
-        let mut data: Self = serde_json::from_reader(reader)?;
-        desanitize_settings(&mut data.settings);
-        Ok(data)
+        Ok(serde_json::from_reader(reader)?)
     }
 
     /// Write the original input and factors; no scaling or materialization.
@@ -64,9 +62,7 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
             &self.cones,
             &self.sampled,
         ));
-        let mut settings = self.settings.clone();
-        sanitize_settings(&mut settings);
-        hash.update(serde_json::to_vec(&settings)?);
+        hash.update(serde_json::to_vec(&self.settings)?);
         Ok(hash.finalize().into())
     }
 
@@ -366,16 +362,6 @@ mod deferred {
     }
 }
 
-fn serialize_settings<T, S>(settings: &DefaultSettings<T>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    T: FloatT + Serialize + DeserializeOwned,
-    S: serde::Serializer,
-{
-    let mut settings = settings.clone();
-    sanitize_settings(&mut settings);
-    settings.serialize(serializer)
-}
-
 impl<T> SolverJSONReadWrite<T> for DefaultSolver<T>
 where
     T: FloatT + DeserializeOwned + Serialize,
@@ -409,10 +395,6 @@ where
             json_data.A.lrscale(&eq.einv, &eq.dinv);
             json_data.b.hadamard(&eq.einv);
         }
-
-        // sanitize settings to remove values that
-        // can't be serialized, i.e. infs
-        sanitize_settings(&mut json_data.settings);
 
         // write to file
         let mut writer = io::BufWriter::with_capacity(1 << 20, file);
@@ -463,17 +445,5 @@ mod tests {
         let mut changed = a.clone();
         changed.rowval.swap(70_000, 70_001);
         assert_ne!(identity(&changed, &b), serial);
-    }
-}
-
-pub(super) fn sanitize_settings<T: FloatT>(settings: &mut DefaultSettings<T>) {
-    if settings.time_limit == f64::INFINITY {
-        settings.time_limit = f64::MAX;
-    }
-}
-
-pub(super) fn desanitize_settings<T: FloatT>(settings: &mut DefaultSettings<T>) {
-    if settings.time_limit == f64::MAX {
-        settings.time_limit = f64::INFINITY;
     }
 }

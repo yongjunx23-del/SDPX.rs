@@ -151,11 +151,8 @@ pub struct DirectLDLKKTSolver<T> {
     // on the KKT matrix block diagonal
     Hsblocks: Vec<T>,
 
-    // unpermuted KKT matrix
+    // unpermuted upper-triangular KKT matrix
     pub(super) KKT: CscMatrix<T>,
-
-    // triangular storage shape for KKT
-    pub(super) KKTuplo: MatrixTriangle,
 
     // the direct linear LDL solver
     pub(super) ldlsolver: BoxedDirectLDLSolver<T>,
@@ -181,7 +178,7 @@ pub struct DirectLDLKKTSolver<T> {
     pub(super) residual_world: Option<crate::mpi::World>,
     ore: Vec<OreRows<T>>,
     /// Certified mixed-precision `f64` block-Cholesky preconditioner for high-precision dense KKT.
-    pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond<T>>,
+    pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond>,
     /// True while `mixed_precond` holds the active factor and full-precision `ldlsolver.refactor` is deferred.
     pub(in crate::solver::kkt) mixed_active: bool,
     /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
@@ -212,9 +209,8 @@ where
         pool: Option<&rayon::ThreadPool>,
     ) -> Self {
         let (m, n) = A.size();
-        // get a constructor for the LDL solver we should use,
-        // and also the matrix shape it requires
-        let (kktshape, ldl_ctor) = T::get_ldlsolver_config(settings);
+        // get a constructor for the LDL solver we should use
+        let ldl_ctor = T::get_ldlsolver_config(settings);
 
         //construct a KKT matrix of the right shape
         let ore = ore_pattern(A, cones);
@@ -244,7 +240,7 @@ where
         } else {
             primal
         };
-        let (KKT, map) = assemble_kkt_matrix(primal, A, cones, kktshape, pool);
+        let (KKT, map) = assemble_kkt_matrix(primal, A, cones, pool);
         crate::receipt::memory_mark("kkt assembled");
         let ore = match ore {
             None => Vec::new(),
@@ -363,7 +359,6 @@ where
             dsigns,
             Hsblocks,
             KKT,
-            KKTuplo: kktshape,
             ldlsolver,
             diagonal_regularizer,
             reg_boost: 0,
@@ -603,7 +598,6 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// The condensed Schur lives either in the leading CSC prefix or in
     /// the dense provider. A packed column j has implicit rows 0..=j.
     pub(crate) fn schur_mut(&mut self) -> (&[usize], &[usize], &mut [T]) {
-        debug_assert_eq!(self.KKTuplo, MatrixTriangle::Triu);
         if let Some((ptr, values)) = self.ldlsolver.packed_schur_mut() {
             return (ptr, &[], values);
         }
@@ -1191,7 +1185,6 @@ fn _fill_signs(signs: &mut [i8], m: usize, n: usize) {
 #[cfg(test)]
 mod parallel_residual_tests {
     use super::*;
-    use crate::solver::core::ScalingStrategy;
 
     fn certify_positive_separator<T: FloatT>() {
         use crate::solver::kkt::ldl::{
@@ -1281,7 +1274,7 @@ mod parallel_residual_tests {
         let mut slack = vec![0.0; 5];
         let mut dual = vec![0.0; 5];
         cones.unit_initialization(&mut dual, &mut slack);
-        assert!(cones.update_scaling(&slack, &dual, 1.0, ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&slack, &dual, 1.0));
         let mut settings = CoreSettings::<f64>::default();
         settings.direct_solve_method = "qdldl".to_string();
         settings.iterative_refinement_enable = false;
@@ -1382,7 +1375,7 @@ mod parallel_residual_tests {
             let norm = _get_refine_error(
                 &mut e,
                 &rhs,
-                &solver.KKT.sym(solver.KKTuplo),
+                &solver.KKT.sym(MatrixTriangle::Triu),
                 &mut point,
                 None,
                 &Default::default(),
@@ -1527,7 +1520,7 @@ mod parallel_residual_tests {
             });
             solver.set_residual_pool(pool);
             let mut expected = vec![T::zero(); n];
-            let k = solver.KKT.sym(solver.KKTuplo);
+            let k = solver.KKT.sym(MatrixTriangle::Triu);
             let en = _get_refine_error(&mut expected, &rhs, &k, &mut x, None, &Default::default());
             // This arbitrary point is not a certified MPFR solution. With
             // zero corrections its original residual must still be computed.
@@ -1600,7 +1593,7 @@ mod parallel_residual_tests {
             .unwrap();
         k.set_residual_pool(Some(std::sync::Arc::new(pool)));
         for cols in [2, 1] {
-            cones.update_scaling(&[one; 3], &[one; 3], one, ScalingStrategy::PrimalDual);
+            cones.update_scaling(&[one; 3], &[one; 3], one);
             assert!(k.update(&cones, &settings) && k.mixed_active);
             let b: Vec<_> = (0..cols * (m + n))
                 .map(|j| F::from_f64((j % 13) as f64 - 6.).unwrap() + c)
@@ -1877,7 +1870,7 @@ mod parallel_residual_tests {
 
             // Verify true 256-bit residual ||b - P x||_inf / ||b||_inf < 1e-70.
             let mut err = vec![Bits256::zero(); n];
-            let ksym = solver.KKT.sym(solver.KKTuplo);
+            let ksym = solver.KKT.sym(MatrixTriangle::Triu);
             let res_norm =
                 _get_refine_error(&mut err, &rhsx, &ksym, &mut lhsx, None, &Default::default());
             let rel = (res_norm / rhsx.norm_inf()).to_f64().unwrap();
@@ -1921,7 +1914,6 @@ mod parallel_residual_tests {
                 &s_init,
                 &z_init,
                 Bits256::from_f64(1.0).unwrap(),
-                ScalingStrategy::PrimalDual,
             );
             assert!(solver.update(&hs_cones, &settings));
             assert!(
@@ -1947,7 +1939,7 @@ mod parallel_residual_tests {
             full_b.extend_from_slice(&rhsx);
             full_b.extend_from_slice(&rhsz);
             let mut err = vec![Bits256::zero(); np + nn];
-            let ksym = solver.KKT.sym(solver.KKTuplo);
+            let ksym = solver.KKT.sym(MatrixTriangle::Triu);
             let res_norm = _get_refine_error(
                 &mut err,
                 &full_b,
@@ -1974,7 +1966,7 @@ mod parallel_residual_tests {
         solver.setrhs(&rhsx, &[]);
         assert!(solver.solve(Some(&mut lhsx), None, &settings));
         let mut err = vec![Bits256::zero(); n];
-        let ksym = solver.KKT.sym(solver.KKTuplo);
+        let ksym = solver.KKT.sym(MatrixTriangle::Triu);
         let res_norm =
             _get_refine_error(&mut err, &rhsx, &ksym, &mut lhsx, None, &Default::default());
         let rel = (res_norm / rhsx.norm_inf()).to_f64().unwrap();
@@ -1984,7 +1976,6 @@ mod parallel_residual_tests {
     #[test]
     fn mixed_precision_precond_arrow_multileaf_mpfr256() {
         use crate::solver::cones::{CompositeCone, SupportedConeT};
-        use crate::solver::core::ScalingStrategy;
         use num_traits::{FromPrimitive, ToPrimitive, Zero};
         use sdpx_arithmetic::{Bits256, Scalar};
 
@@ -2052,7 +2043,6 @@ mod parallel_residual_tests {
             &ones,
             &ones,
             Bits256::from_f64(1.0).unwrap(),
-            ScalingStrategy::PrimalDual,
         );
         // Exercise both initial symbolic factor and cached-pattern refactor.
         for _ in 0..2 {
@@ -2084,7 +2074,7 @@ mod parallel_residual_tests {
         full_b.extend_from_slice(&rhsx);
         full_b.extend_from_slice(&rhsz);
         let mut err = vec![Bits256::zero(); np + nn];
-        let ksym = solver.KKT.sym(solver.KKTuplo);
+        let ksym = solver.KKT.sym(MatrixTriangle::Triu);
         let res_norm = _get_refine_error(
             &mut err,
             &full_b,
@@ -2122,7 +2112,7 @@ mod parallel_residual_tests {
             colptr.push(rowval.len());
         }
         let k_inter = CscMatrix::new(dim, dim, colptr, rowval, nzval);
-        let mut precond = super::mixed_precond::MixedF64Precond::<Bits256>::new();
+        let mut precond = super::mixed_precond::MixedF64Precond::new();
         assert!(precond.try_factor(&k_inter, &dsigns, None));
         let b_inter: Vec<Bits256> = (0..dim)
             .map(|i| Bits256::from_f64(((i % 9) as f64) - 4.0).unwrap())

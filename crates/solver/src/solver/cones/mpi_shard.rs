@@ -111,7 +111,6 @@ impl<T: FloatT> CompositeCone<T> {
         s: &[T],
         z: &[T],
         μ: T,
-        scaling_strategy: ScalingStrategy,
         tail: Option<&crate::algebra::TailJobs<'_>>,
     ) -> bool {
         let blocks = self.mpi_blocks(world);
@@ -140,7 +139,6 @@ impl<T: FloatT> CompositeCone<T> {
                     s,
                     z,
                     μ,
-                    scaling_strategy,
                     tail,
                     skip,
                     &elapsed,
@@ -153,7 +151,7 @@ impl<T: FloatT> CompositeCone<T> {
                     continue;
                 }
                 let start = refresh_costs.then(std::time::Instant::now);
-                ok &= c.update_scaling(&s[r.clone()], &z[r.clone()], μ, scaling_strategy);
+                ok &= c.update_scaling(&s[r.clone()], &z[r.clone()], μ);
                 if let Some(start) = start {
                     elapsed[i].store(
                         start.elapsed().as_nanos() as u64,

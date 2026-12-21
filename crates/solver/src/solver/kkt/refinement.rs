@@ -1,6 +1,6 @@
 //! Acceptance policy and shared Krylov primitives for original-operator
 //! iterative refinement (stationary IR and restarted GMRES-IR).
-use crate::algebra::FloatT;
+use crate::algebra::{FloatT, VectorMath};
 
 /// Acceptance outcome for a stationary iterative-refinement trial step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,25 @@ impl<T: FloatT> Hessenberg<T> {
         self.g.push(-sn * gj);
         self.h.push(col);
         T::abs(self.g[j + 1])
+    }
+
+    /// Twice-applied Modified Gram–Schmidt orthogonalization of `w` against
+    /// `v_basis`, appending the resulting Arnoldi column to `self` and
+    /// returning `(h_next, residual_estimate)`.
+    pub(crate) fn arnoldi_mgs2_step(&mut self, w: &mut [T], v_basis: &[Vec<T>]) -> (T, T) {
+        let j = self.h.len();
+        let mut col = vec![T::zero(); j + 2];
+        for _ in 0..2 {
+            for (i, vi) in v_basis.iter().enumerate() {
+                let hij = w.dot(vi);
+                col[i] += hij;
+                w.axpby(-hij, vi, T::one());
+            }
+        }
+        let hnext = w.norm();
+        col[j + 1] = hnext;
+        let estimate = self.push_column(col);
+        (hnext, estimate)
     }
 
     /// Back-substitute the upper-triangular system `R y = g[..k]`.

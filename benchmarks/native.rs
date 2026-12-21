@@ -90,10 +90,7 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
         offset = -offset;
     }
     // Preserve any user settings attached to the input, including the requested
-    // precision-specific stopping rule. Serialization cannot encode infinity.
-    if p.settings.time_limit.is_infinite() {
-        p.settings.time_limit = f64::MAX;
-    }
+    // precision-specific stopping rule.
     let mut settings = serde_json::to_value(&p.settings)?;
     let opts = settings.as_object_mut().unwrap();
     for (k, v) in o.settings.as_object().ok_or("settings must be an object")? {
@@ -192,19 +189,15 @@ fn optimize<T: PrecompiledSolver + Serialize + DeserializeOwned>(
         })
         .sum();
     let settings = p.settings.clone();
-    let mut solver = if p.sampled.is_empty() {
-        T::precompiled_new(&p.P, &p.q, &p.A, &p.b, &p.cones, settings)?
-    } else {
-        T::precompiled_new_sampled(
-            &p.P,
-            &p.q,
-            &p.A,
-            &p.b,
-            &p.cones,
-            p.sampled.clone(),
-            settings,
-        )?
-    };
+    let mut solver = T::precompiled_new_sampled(
+        &p.P,
+        &p.q,
+        &p.A,
+        &p.b,
+        &p.cones,
+        p.sampled.clone(),
+        settings,
+    )?;
     solver.tighten_objective_gap(4 * (nu + 1))?;
     let inner = solver.settings();
     out["internal_tolerances"] =

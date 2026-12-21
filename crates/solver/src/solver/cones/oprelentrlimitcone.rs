@@ -1899,34 +1899,27 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         z: &[T],
         s: &[T],
         settings: &CoreSettings<T>,
-        mut alpha: T,
+        alpha: T,
     ) -> Option<T> {
         if !T::IS_MPFR || self.matrix_free() || self.data.s0l.lower.is_empty() {
             return None;
         }
-        let mu = self.data.μ;
         let mut hz = std::mem::take(&mut self.data.work);
-        self.hs_prod(&mut hz, z);
+        let res = ore_affine_estimate(
+            self.data.μ,
+            self.nu(),
+            dz,
+            ds,
+            z,
+            s,
+            &mut hz,
+            settings.min_terminate_step_length,
+            settings.linesearch_backtrack_step,
+            alpha,
+            |w, x| self.hs_prod(w, x),
+        );
         self.data.work = hz;
-        let p = s.dot(z);
-        let dp = s.dot(dz);
-        let a = mu * z.dot(&self.data.work);
-        let b = mu * dz.dot(&self.data.work);
-        let c = -mu * (dp + ds.dot(dz));
-        if !(p > T::zero() && a > T::zero() && c > T::zero() && b.is_finite()) {
-            return None;
-        }
-        let weight = self.nu() - T::from_f64(1.5).unwrap();
-        let floor = settings.min_terminate_step_length.max(T::epsilon());
-        while alpha > floor {
-            let dot = p + alpha * dp;
-            let norm = a + alpha * (b + b + alpha * c);
-            if norm > T::zero() && dot > T::zero() && weight * norm < dot * dot {
-                return Some(alpha);
-            }
-            alpha *= settings.linesearch_backtrack_step;
-        }
-        None
+        res
     }
 
     pub(crate) fn hs_inv_prod(&self, y: &mut [T], x: &[T]) {
@@ -1996,11 +1989,15 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
 
     /// Whether the pair at step `α` is certified (`r < 1`).
     pub(crate) fn certifies(&self, dz: &[T], ds: &[T], z: &[T], s: &[T], α: T) -> bool {
-        let mut p = vec![T::zero(); s.len()];
-        p.waxpby(T::one(), s, α, ds);
-        let mut q = vec![T::zero(); z.len()];
-        q.waxpby(T::one(), z, α, dz);
-        Oracle::new(self.n, self.m, &p).is_some_and(|mut o| self.dual_ok(&mut o, &p, &q))
+        ore_certifies(
+            dz,
+            ds,
+            z,
+            s,
+            α,
+            |p| Oracle::new(self.n, self.m, p),
+            |o, p, q| self.dual_ok(o, p, q),
+        )
     }
 
     fn nu(&self) -> T {
@@ -2135,10 +2132,6 @@ where
         false
     }
 
-    fn allows_primal_dual_scaling(&self) -> bool {
-        false
-    }
-
     fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
         // one scalar for the whole cone: (T', B, A, C) ↦ c(T', B, A, C) keeps K
         δ.copy_from(e).recip().scale(e.mean());
@@ -2174,13 +2167,7 @@ where
         unreachable!();
     }
 
-    fn update_scaling(
-        &mut self,
-        s: &[T],
-        z: &[T],
-        μ: T,
-        _scaling_strategy: ScalingStrategy,
-    ) -> bool {
+    fn update_scaling(&mut self, s: &[T], z: &[T], μ: T) -> bool {
         // As for the ORE cone: the previous factor, inverse, and oracle are dead here.
         self.data.s0l = SchurFactor::default();
         self.data.s0i = LazyInverse::default();
@@ -2237,19 +2224,12 @@ where
         if self.matrix_free() {
             return self.combined_ds_shift_free(shift, step_s, σμ);
         }
-        if !self.data.corrector {
-            self.hs_prod(shift, &self.data.z);
-            let c = T::one() + σμ / self.data.μ;
-            for (o, &s) in shift.iter_mut().zip(&self.data.s) {
-                *o -= c * s;
-            }
-            return;
-        }
         let (n, m) = (self.n, self.m);
         let mut hz = std::mem::take(&mut self.data.work);
         let mut at_s = self.data.at_s.take();
         let this = &*self;
-        ore_combined_ds_shift(
+        ore_combined_shift_dispatch(
+            this.data.corrector,
             shift,
             step_z,
             step_s,

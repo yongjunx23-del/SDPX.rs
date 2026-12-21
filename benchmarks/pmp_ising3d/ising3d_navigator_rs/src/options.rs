@@ -282,9 +282,6 @@ impl Options {
         s.verbose = false;
         s.max_threads = self.threads as u32;
         s.max_iter = self.max_iter;
-        if s.time_limit.is_infinite() {
-            s.time_limit = f64::MAX;
-        }
         s.tol_gap_abs = scalar(&self.gap)?;
         s.tol_feas = scalar(&self.feas)?;
         s.tol_gap_rel = scalar(&self.gap_rel)?;

@@ -3,15 +3,14 @@
 use crate::algebra::*;
 use core::cmp::min;
 
+#[cfg(test)]
 pub(crate) struct SVDBlasWorkVectors<T> {
     pub work: Vec<T>,
 }
 
+#[cfg(test)]
 impl<T: FloatT> Default for SVDBlasWorkVectors<T> {
     fn default() -> Self {
-        // must be at least 1 element because the
-        // requiring work size is written into the
-        // first element
         let work = vec![T::one()];
         Self { work }
     }
@@ -21,13 +20,16 @@ pub(crate) struct SVDEngine<T> {
     /// Computed singular values
     pub s: Vec<T>,
 
-    /// Left and right SVD matrices, each containing.
-    /// min(m,n) vectors.  Note right singular vectors
-    /// are stored in transposed form.
-    pub U: Matrix<T>,
+    /// Row count of the input matrix.
+    m: usize,
+
+    /// Right singular vectors stored in transposed form (`min(m, n) × n`).
     pub Vt: Matrix<T>,
 
-    // BLAS workspace (allocated vecs only)
+    #[cfg(test)]
+    pub U: Matrix<T>,
+
+    #[cfg(test)]
     pub blas: Option<SVDBlasWorkVectors<T>>,
 }
 
@@ -35,15 +37,20 @@ impl<T> SVDEngine<T>
 where
     T: FloatT,
 {
-    /// Reserve only the requested right vectors. A later full factorization
-    /// allocates its left vectors on demand.
+    /// Reserve only the requested right vectors.
     pub(crate) fn new_right(size: (usize, usize)) -> Self {
         let (m, n) = size;
         let s = vec![T::zero(); min(m, n)];
-        let U = Matrix::<T>::zeros((m, 0));
         let Vt = Matrix::<T>::zeros((min(m, n), n));
-        let blas = None;
-        Self { s, U, Vt, blas }
+        Self {
+            s,
+            m,
+            Vt,
+            #[cfg(test)]
+            U: Matrix::<T>::zeros((m, 0)),
+            #[cfg(test)]
+            blas: None,
+        }
     }
 
     fn checkdim_factor<S>(
@@ -55,7 +62,7 @@ where
     {
         let (m, n) = A.size();
 
-        if self.U.nrows() != m || self.Vt.ncols() != n {
+        if self.m != m || self.Vt.ncols() != n {
             Err(DenseFactorizationError::IncompatibleDimension)
         } else {
             Ok(())
@@ -63,6 +70,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<T> SVDEngine<T>
 where
     T: FloatT,
@@ -77,7 +85,6 @@ where
         self.checkdim_factor(A)?;
         self.U.resize((A.nrows(), min(A.nrows(), A.ncols())));
 
-        // all special cases are square
         if A.is_square() && A.nrows() == 1 {
             self.factor1(A)
         } else if A.is_square() && A.nrows() == 2 {
@@ -88,11 +95,12 @@ where
     }
 }
 
-// trivial implementation for 1x1 matrices
+// trivial implementation for 1x1 and 2x2 matrices
 impl<T> SVDEngine<T>
 where
     T: FloatT,
 {
+    #[cfg(test)]
     fn factor1<S>(
         &mut self,
         A: &mut DenseStorageMatrix<S, T>,
@@ -123,7 +131,7 @@ where
     where
         S: AsMut<[T]> + AsRef<[T]>,
     {
-        let Some((sigma0, sigma1, [vb00, vb10, vb01, vb11], [u00, u10, u01, u11])) =
+        let Some((sigma0, sigma1, [vb00, vb10, vb01, vb11], _u)) =
             svd_2x2(A[(0, 0)], A[(1, 0)], A[(0, 1)], A[(1, 1)], compute_u)
         else {
             return Err(DenseFactorizationError::SVD(1));
@@ -135,7 +143,9 @@ where
         self.Vt[(0, 1)] = vb10;
         self.Vt[(1, 0)] = vb01;
         self.Vt[(1, 1)] = vb11;
+        #[cfg(test)]
         if compute_u {
+            let [u00, u10, u01, u11] = _u;
             self.U[(0, 0)] = u00;
             self.U[(1, 0)] = u10;
             self.U[(0, 1)] = u01;
@@ -340,13 +350,16 @@ where
         self.checkdim_factor(A)?;
         if A.is_square() {
             match A.nrows() {
-                1 => return self.factor(A),
+                1 => {
+                    self.Vt[(0, 0)] = T::one();
+                    self.s[0] = A[(0, 0)].abs();
+                    return Ok(());
+                }
                 2 => return self.factor2(A, false),
-                3 => return self.factor(A),
                 _ => {}
             }
         }
-        let m: i32 = self.U.nrows().try_into().unwrap();
+        let m: i32 = self.m.try_into().unwrap();
         let n: i32 = self.Vt.ncols().try_into().unwrap();
         let ldvt = min(m, n);
         // Binary64 divide-and-conquer SVD (`dgesdd` with JOBZ='O', overwriting
@@ -446,16 +459,27 @@ where
                 return Ok(());
             }
         }
-        let (a, s, u, vt) = (
-            A.data_mut(),
-            &mut self.s,
-            self.U.data_mut(),
-            self.Vt.data_mut(),
-        );
+        let (a, s, vt) = (A.data_mut(), &mut self.s, self.Vt.data_mut());
+        let mut dummy_u = [T::zero(); 1];
         let info = &mut 0_i32;
         let mut lwork = -1_i32;
         for i in 0..2 {
-            T::xgesvd(b'N', b'S', m, n, a, m, s, u, 1, vt, ldvt, work, lwork, info);
+            T::xgesvd(
+                b'N',
+                b'S',
+                m,
+                n,
+                a,
+                m,
+                s,
+                &mut dummy_u,
+                1,
+                vt,
+                ldvt,
+                work,
+                lwork,
+                info,
+            );
             if *info != 0 {
                 return Err(DenseFactorizationError::SVD(*info));
             }
@@ -472,6 +496,7 @@ where
         Ok(())
     }
 
+    #[cfg(test)]
     fn factorblas<S>(
         &mut self,
         A: &mut DenseStorageMatrix<S, T>,
@@ -481,7 +506,7 @@ where
     {
         // standard BLAS ?gesvd arguments for economy size SVD.
 
-        let m = self.U.nrows();
+        let m = self.m;
         let n = self.Vt.ncols();
 
         // unwrap or populate on the first call

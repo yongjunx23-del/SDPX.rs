@@ -1,8 +1,7 @@
 #![allow(non_snake_case)]
 
 use crate::algebra::FloatT;
-use crate::solver::{core::ScalingStrategy, CoreSettings};
-use enum_dispatch::*;
+use crate::solver::CoreSettings;
 
 // the supported cone wrapper type for primitives
 // and the composite cone
@@ -35,7 +34,6 @@ pub enum PrimalOrDualCone {
     DualCone,
 }
 
-#[enum_dispatch]
 pub trait Cone<T>
 where
     T: FloatT,
@@ -49,9 +47,6 @@ where
 
     // is the cone symmetric?  NB: zero cone still reports true
     fn is_symmetric(&self) -> bool;
-
-    // report false here if only dual scaling is implemented
-    fn allows_primal_dual_scaling(&self) -> bool;
 
     // converts an elementwise scaling into
     // a scaling that preserves cone memership
@@ -74,9 +69,7 @@ where
 
     // Compute scaling points
     fn set_identity_scaling(&mut self);
-    fn update_scaling(
-        &mut self, s: &[T], z: &[T], μ: T, scaling_strategy: ScalingStrategy
-    ) -> bool;
+    fn update_scaling(&mut self, s: &[T], z: &[T], μ: T) -> bool;
 
     // operations on the Hessian of the centrality condition
     // : W^TW for symmmetric cones

@@ -109,7 +109,7 @@ fn hessian_equivalence<T: FloatT>() {
         let mut z = vec![T::zero(); cone.numel()];
         mat_to_svec(&mut s, &S);
         mat_to_svec(&mut z, &Z);
-        assert!(cone.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+        assert!(cone.update_scaling(&s, &z, T::one()));
         check_operator(&mut cone);
 
         // Reset after nontrivial scaling must also reset the cached Hessian.
@@ -167,7 +167,7 @@ fn graded_nt_scaling<T: FloatT>() {
     assert!(det_s > T::zero() && det_z > T::zero());
     let expected = (det_s * det_z).sqrt();
     let mut cone = PSDTriangleCone::<T>::new(2);
-    assert!(cone.update_scaling(&s, &z, one, ScalingStrategy::PrimalDual));
+    assert!(cone.update_scaling(&s, &z, one));
     assert!(cone
         .data
         .R

@@ -158,8 +158,42 @@ impl SupportedConeT {
 // all of our internal cone types
 // -------------------------------------
 
+impl SupportedConeT {
+    /// Encode this cone into the canonical `(kind, aux, dim)` 16-byte wire tuple
+    /// shared by `.sdpxb`, checkpoints, and the C ABI.
+    pub fn to_wire_record(&self) -> Result<(u32, u32, u64), &'static str> {
+        Ok(match self {
+            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64),
+            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64),
+            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64),
+            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64),
+            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64),
+            SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
+                let aux = u32::try_from(*rank)
+                    .map_err(|_| "operator relative entropy limit rank exceeds u32")?;
+                (8, aux, *d as u64)
+            }
+        })
+    }
+
+    /// Decode a canonical `(kind, aux, dim)` wire tuple.
+    pub fn from_wire_record(kind: u32, aux: u32, dim: usize) -> Result<Self, &'static str> {
+        if aux != 0 && kind != 8 {
+            return Err("nonzero aux field for cone record");
+        }
+        match kind {
+            0 => Ok(SupportedConeT::ZeroConeT(dim)),
+            1 => Ok(SupportedConeT::NonnegativeConeT(dim)),
+            2 => Ok(SupportedConeT::SecondOrderConeT(dim)),
+            3 => Ok(SupportedConeT::PSDTriangleConeT(dim)),
+            7 => Ok(SupportedConeT::OpRelEntropyConeT(dim)),
+            8 => Ok(SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize)),
+            _ => Err("unknown cone kind"),
+        }
+    }
+}
+
 #[allow(clippy::enum_variant_names)]
-#[enum_dispatch(Cone<T>)]
 pub enum SupportedCone<T>
 where
     T: FloatT,
@@ -170,6 +204,103 @@ where
     PSDTriangleCone(PSDTriangleCone<T>),
     OpRelEntropyCone(OpRelEntropyCone<T>),
     OpRelEntropyLimitCone(OpRelEntropyLimitCone<T>),
+}
+
+macro_rules! impl_cone_from {
+    ($($variant:ident($inner:ident)),* $(,)?) => {
+        $(
+            impl<T: FloatT> From<$inner<T>> for SupportedCone<T> {
+                #[inline]
+                fn from(cone: $inner<T>) -> Self {
+                    Self::$variant(cone)
+                }
+            }
+        )*
+    };
+}
+
+impl_cone_from!(
+    ZeroCone(ZeroCone),
+    NonnegativeCone(NonnegativeCone),
+    SecondOrderCone(SecondOrderCone),
+    PSDTriangleCone(PSDTriangleCone),
+    OpRelEntropyCone(OpRelEntropyCone),
+    OpRelEntropyLimitCone(OpRelEntropyLimitCone),
+);
+
+macro_rules! dispatch_cone {
+    ($self:expr, $method:ident($($arg:expr),*)) => {
+        match $self {
+            SupportedCone::ZeroCone(c) => c.$method($($arg),*),
+            SupportedCone::NonnegativeCone(c) => c.$method($($arg),*),
+            SupportedCone::SecondOrderCone(c) => c.$method($($arg),*),
+            SupportedCone::PSDTriangleCone(c) => c.$method($($arg),*),
+            SupportedCone::OpRelEntropyCone(c) => c.$method($($arg),*),
+            SupportedCone::OpRelEntropyLimitCone(c) => c.$method($($arg),*),
+        }
+    };
+}
+
+impl<T: FloatT> Cone<T> for SupportedCone<T> {
+    fn degree(&self) -> usize {
+        dispatch_cone!(self, degree())
+    }
+    fn numel(&self) -> usize {
+        dispatch_cone!(self, numel())
+    }
+    fn is_sparse_expandable(&self) -> bool {
+        dispatch_cone!(self, is_sparse_expandable())
+    }
+    fn is_symmetric(&self) -> bool {
+        dispatch_cone!(self, is_symmetric())
+    }
+    fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
+        dispatch_cone!(self, rectify_equilibration(δ, e))
+    }
+    fn margins(&mut self, z: &mut [T], pd: PrimalOrDualCone) -> (T, T) {
+        dispatch_cone!(self, margins(z, pd))
+    }
+    fn scaled_unit_shift(&self, z: &mut [T], α: T, pd: PrimalOrDualCone) {
+        dispatch_cone!(self, scaled_unit_shift(z, α, pd))
+    }
+    fn unit_initialization(&self, z: &mut [T], s: &mut [T]) {
+        dispatch_cone!(self, unit_initialization(z, s))
+    }
+    fn set_identity_scaling(&mut self) {
+        dispatch_cone!(self, set_identity_scaling())
+    }
+    fn update_scaling(&mut self, s: &[T], z: &[T], μ: T) -> bool {
+        dispatch_cone!(self, update_scaling(s, z, μ))
+    }
+    fn Hs_is_diagonal(&self) -> bool {
+        dispatch_cone!(self, Hs_is_diagonal())
+    }
+    fn get_Hs(&self, Hsblock: &mut [T]) {
+        dispatch_cone!(self, get_Hs(Hsblock))
+    }
+    fn mul_Hs(&mut self, y: &mut [T], x: &[T], work: &mut [T]) {
+        dispatch_cone!(self, mul_Hs(y, x, work))
+    }
+    fn affine_ds(&self, ds: &mut [T], s: &[T]) {
+        dispatch_cone!(self, affine_ds(ds, s))
+    }
+    fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
+        dispatch_cone!(self, combined_ds_shift(shift, step_z, step_s, σμ))
+    }
+    fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], work: &mut [T], z: &[T]) {
+        dispatch_cone!(self, Δs_from_Δz_offset(out, ds, work, z))
+    }
+    fn step_length(
+        &mut self,
+        dz: &[T],
+        ds: &[T],
+        z: &[T],
+        s: &[T],
+        settings: &CoreSettings<T>,
+        αmax: T,
+    ) -> (T, T) {
+        dispatch_cone!(self, step_length(dz, ds, z, s, settings, αmax))
+    }
 }
 
 impl<T: FloatT> SupportedCone<T> {
@@ -257,6 +388,8 @@ impl<T: FloatT> SupportedConeAsTag for SupportedCone<T> {
 
 /// Returns the name of the cone from its tag.  Used for printing progress.
 impl SupportedConeTag {
+    pub(crate) const COUNT: usize = 6;
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SupportedConeTag::ZeroCone => "ZeroCone",

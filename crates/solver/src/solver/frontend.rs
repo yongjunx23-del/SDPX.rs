@@ -18,15 +18,6 @@ use crate::solver::JsonProblem;
 /// Precompiled frontend entry points for a compiled precision `Self`.
 #[doc(hidden)]
 pub trait PrecompiledSolver: FloatT {
-    fn precompiled_new(
-        p: &CscMatrix<Self>,
-        q: &[Self],
-        a: &CscMatrix<Self>,
-        b: &[Self],
-        cones: &[SupportedConeT],
-        settings: DefaultSettings<Self>,
-    ) -> Result<DefaultSolver<Self>, SolverError>;
-
     fn precompiled_new_sampled(
         p: &CscMatrix<Self>,
         q: &[Self],
@@ -65,18 +56,6 @@ macro_rules! impl_precompiled_solver {
         $(
             impl PrecompiledSolver for $scalar {
                 #[inline(never)]
-                fn precompiled_new(
-                    p: &CscMatrix<Self>,
-                    q: &[Self],
-                    a: &CscMatrix<Self>,
-                    b: &[Self],
-                    cones: &[SupportedConeT],
-                    settings: DefaultSettings<Self>,
-                ) -> Result<DefaultSolver<Self>, SolverError> {
-                    DefaultSolver::new(p, q, a, b, cones, settings)
-                }
-
-                #[inline(never)]
                 fn precompiled_new_sampled(
                     p: &CscMatrix<Self>,
                     q: &[Self],
@@ -86,7 +65,11 @@ macro_rules! impl_precompiled_solver {
                     blocks: Vec<SampledBlock<Self>>,
                     settings: DefaultSettings<Self>,
                 ) -> Result<DefaultSolver<Self>, SolverError> {
-                    DefaultSolver::new_sampled(p, q, a, b, cones, blocks, settings)
+                    if blocks.is_empty() {
+                        DefaultSolver::new(p, q, a, b, cones, settings)
+                    } else {
+                        DefaultSolver::new_sampled(p, q, a, b, cones, blocks, settings)
+                    }
                 }
 
                 #[inline(never)]

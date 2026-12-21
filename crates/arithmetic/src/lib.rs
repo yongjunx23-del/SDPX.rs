@@ -1648,42 +1648,6 @@ impl<const N: usize> MpFloat<N> {
         }
     }
 
-    /// Apply `[c s; -s c]` to adjacent entries of independent strided rows.
-    /// Each destination is the correctly rounded sum of two products, exactly
-    /// as in two calls to `dot_fma2`. Coefficient descriptors are reused across
-    /// rows; descriptors never outlive the owned values they borrow.
-    pub fn rotate_adjacent_rows(rows: &mut [Self], stride: usize, p: usize, c: &Self, s: &Self) {
-        assert!(stride > 0 && p + 1 < stride && rows.len() % stride == 0);
-        let negative_s = -*s;
-        let (cd, sd, nsd) = (c.descriptor(), s.descriptor(), negative_s.descriptor());
-        for row in rows.chunks_exact_mut(stride) {
-            if N <= exactdot::INLINE_N {
-                let (x, y) = (row[p], row[p + 1]);
-                row[p] = Self::dot_fma2(c, &x, s, &y);
-                row[p + 1] = Self::dot_fma2(&negative_s, &x, c, &y);
-                continue;
-            }
-            if [c, s, &row[p], &row[p + 1]]
-                .iter()
-                .any(|v| !matches!(v.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND))
-            {
-                let (x, y) = (row[p], row[p + 1]);
-                row[p] = Self::dot_fma2(c, &x, s, &y);
-                row[p + 1] = Self::dot_fma2(&negative_s, &x, c, &y);
-                continue;
-            }
-            let (x, y) = (row[p].descriptor(), row[p + 1].descriptor());
-            let first = Self::output(|r| unsafe {
-                mpfr::fmma(r, &cd, &x, &sd, &y, ROUND);
-            });
-            let second = Self::output(|r| unsafe {
-                mpfr::fmma(r, &nsd, &x, &cd, &y, ROUND);
-            });
-            row[p] = first;
-            row[p + 1] = second;
-        }
-    }
-
     /// Accumulate products in iterator order, rounding each FMA at this precision.
     /// The accumulator owns its storage and never aliases an input operand.
     pub fn dot_fma_chain<'a>(pairs: impl IntoIterator<Item = (&'a Self, &'a Self)>) -> Self {

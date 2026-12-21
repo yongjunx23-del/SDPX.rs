@@ -1,6 +1,6 @@
 use super::qdldl::QDLDLDirectLDLSolver;
 use crate::{
-    algebra::{CscMatrix, FloatT, MatrixTriangle},
+    algebra::{CscMatrix, FloatT},
     solver::{kkt::direct::BoxedDirectLDLSolver, CoreSettings},
 };
 use sdpx_arithmetic::MpFloat;
@@ -17,9 +17,7 @@ type LDLConstructor<T> = fn(
 /// Sparse numerical-provider selection, separate from scalar arithmetic.
 /// Implementations select only backends that support their scalar type.
 pub trait LDLConfiguration: Sized {
-    fn get_ldlsolver_config(
-        settings: &CoreSettings<Self>,
-    ) -> (MatrixTriangle, LDLConstructor<Self>)
+    fn get_ldlsolver_config(settings: &CoreSettings<Self>) -> LDLConstructor<Self>
     where
         Self: FloatT;
 
@@ -68,16 +66,12 @@ impl LDLConfiguration for f64 {
         })
     }
 
-    fn get_ldlsolver_config(
-        settings: &CoreSettings<Self>,
-    ) -> (MatrixTriangle, LDLConstructor<Self>) {
+    fn get_ldlsolver_config(settings: &CoreSettings<Self>) -> LDLConstructor<Self> {
         match settings.direct_solve_method.as_str() {
-            "auto" => (MatrixTriangle::Triu, |m, d, s, amd| {
-                Self::auto_ldlsolver(m, d, s, amd)
-            }),
-            "qdldl" => (MatrixTriangle::Triu, |m, d, s, amd| {
+            "auto" => |m, d, s, amd| Self::auto_ldlsolver(m, d, s, amd),
+            "qdldl" => |m, d, s, amd| {
                 Box::new(QDLDLDirectLDLSolver::new(m, d, s, amd.map(|o| o.0)))
-            }),
+            },
             method => panic!("LDL backend {method:?} is unavailable for f64"),
         }
     }
@@ -153,18 +147,14 @@ fn try_arrow<T: FloatT>(
 }
 
 impl<const N: usize> LDLConfiguration for MpFloat<N> {
-    fn get_ldlsolver_config(
-        settings: &CoreSettings<Self>,
-    ) -> (MatrixTriangle, LDLConstructor<Self>) {
+    fn get_ldlsolver_config(settings: &CoreSettings<Self>) -> LDLConstructor<Self> {
         match settings.direct_solve_method.as_str() {
             // "auto" promotes eligible quasidefinite systems to the dense
             // multi-leaf arrow factorization; "qdldl" pins the baseline.
-            "auto" => (MatrixTriangle::Triu, |m, d, s, amd| {
-                Self::auto_ldlsolver(m, d, s, amd)
-            }),
-            "qdldl" => (MatrixTriangle::Triu, |m, d, s, amd| {
+            "auto" => |m, d, s, amd| Self::auto_ldlsolver(m, d, s, amd),
+            "qdldl" => |m, d, s, amd| {
                 Box::new(QDLDLDirectLDLSolver::new(m, d, s, amd.map(|o| o.0)))
-            }),
+            },
             method => panic!(
                 "LDL backend {method:?} does not support {}-bit arithmetic",
                 Self::PRECISION_BITS

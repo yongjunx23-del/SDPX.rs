@@ -14,7 +14,6 @@ quick-xml = "=0.37.5"
 [features]
 # Opt in to every MPFR precision (128..2048 in steps of 64).
 all-precisions = ["sdpx-arithmetic/all-precisions"]
-dev-precisions = ["sdpx-arithmetic/dev-precisions"]
 system-gmp = ["sdpx-arithmetic/system-gmp"]
 
 [[bin]]

@@ -89,10 +89,6 @@ where
         self.sparse_data.is_some()
     }
 
-    fn allows_primal_dual_scaling(&self) -> bool {
-        true
-    }
-
     fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
         δ.copy_from(e).recip().scale(e.mean());
 
@@ -130,13 +126,7 @@ where
         }
     }
 
-    fn update_scaling(
-        &mut self,
-        s: &[T],
-        z: &[T],
-        _μ: T,
-        _scaling_strategy: ScalingStrategy,
-    ) -> bool {
+    fn update_scaling(&mut self, s: &[T], z: &[T], _μ: T) -> bool {
         let two: T = (2.0).as_T();
         let half: T = (0.5).as_T();
 

@@ -3,7 +3,7 @@ use crate::{
     audit, certificate, model::Model, options::Options, scalar, solve_new, verify_gradient, Number,
     Result,
 };
-use sdpx_solver::solver::{DefaultSolver, IPSolver, SolverStatus};
+use sdpx_solver::solver::{DefaultSolver, PrecompiledSolver, SolverStatus};
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ pub struct Engine<S: Number> {
     anchor: Option<crate::model::Problem<S>>,
     pub setup: f64,
 }
-impl<S: Number> Engine<S> {
+impl<S: Number + PrecompiledSolver> Engine<S> {
     pub fn new(opts: &Options, use_cache: bool) -> Result<Self> {
         let start = Instant::now();
         let mut model = Model::new(opts.cfg, if use_cache { opts.nodes } else { 0 });
@@ -152,7 +152,7 @@ impl<S: Number> Engine<S> {
                 solver.tighten_objective_gap(if attempt < 2 { 1024 } else { 1048576 })?;
             }
             let now = Instant::now();
-            solver.solve();
+            S::precompiled_solve(solver);
             let elapsed = now.elapsed().as_secs_f64();
             solve_s += elapsed;
             let solution = &solver.solution;
@@ -216,7 +216,7 @@ impl<S: Number> Engine<S> {
         if opts.compare && warm {
             let mut cold = solve_new(&build.sdp.problem)?;
             let t = Instant::now();
-            cold.solve();
+            S::precompiled_solve(&mut cold);
             row["cold_s"] = json!(t.elapsed().as_secs_f64());
             row["cold_iters"] = json!(cold.solution.iterations);
             row["cold_status"] = json!(format!("{:?}", cold.solution.status));

@@ -395,7 +395,7 @@ fn sparse_columns_agree_with_full_hessian_products() {
         s[m + tri(j, j)] += F::one();
         s[2 * m + tri(j, j)] += F::from_f64(0.75 + j as f64 / 9.).unwrap();
     }
-    assert!(cone.update_scaling(&s, &s, F::from_f64(0.125).unwrap(), ScalingStrategy::Dual));
+    assert!(cone.update_scaling(&s, &s, F::from_f64(0.125).unwrap()));
     let product = cone.column_products();
     let mut out = vec![F::zero(); 3 * m];
     let mut expected = out.clone();

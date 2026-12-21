@@ -204,17 +204,7 @@ fn push_scalar<T: FloatT>(out: &mut Vec<u8>, v: T, size: usize) -> io::Result<()
 fn encode_cones(out: &mut Vec<u8>, cones: &[SupportedConeT]) -> io::Result<()> {
     out.extend_from_slice(&(cones.len() as u64).to_le_bytes());
     for cone in cones {
-        let (kind, aux, dim): (u32, u32, u64) = match cone {
-            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64),
-            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64),
-            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64),
-            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64),
-            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64),
-            SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
-                let aux = u32::try_from(*rank).map_err(|_| bad("ORL rank exceeds u32"))?;
-                (8, aux, *d as u64)
-            }
-        };
+        let (kind, aux, dim) = cone.to_wire_record().map_err(bad)?;
         out.extend_from_slice(&kind.to_le_bytes());
         out.extend_from_slice(&aux.to_le_bytes());
         out.extend_from_slice(&dim.to_le_bytes());
@@ -247,21 +237,10 @@ fn decode_cones(bytes: &[u8], cursor: &mut usize, m: usize) -> io::Result<Vec<Su
         ))
         .map_err(|_| bad("checkpoint cone dimension overflow"))?;
         *cursor += 16;
-        if aux != 0 && kind != 8 {
-            return Err(bad("nonzero checkpoint cone aux field"));
-        }
         if dim > m || aux as usize > m || (kind == 8 && aux as usize > dim) {
             return Err(bad("invalid checkpoint cone dimensions"));
         }
-        let cone = match kind {
-            0 => SupportedConeT::ZeroConeT(dim),
-            1 => SupportedConeT::NonnegativeConeT(dim),
-            2 => SupportedConeT::SecondOrderConeT(dim),
-            3 => SupportedConeT::PSDTriangleConeT(dim),
-            7 => SupportedConeT::OpRelEntropyConeT(dim),
-            8 => SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize),
-            _ => return Err(bad("invalid cone record in checkpoint trailer")),
-        };
+        let cone = SupportedConeT::from_wire_record(kind, aux, dim).map_err(bad)?;
         cones.push(cone);
     }
     Ok(cones)

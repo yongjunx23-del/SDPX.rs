@@ -2,7 +2,7 @@ use super::*;
 use crate::solver::SupportedConeT::*;
 use crate::solver::{
     cones::*,
-    core::{ScalingStrategy, StepDirection},
+    core::{StepDirection},
 };
 
 fn equal<T: FloatT>(a: &[T], b: &[T]) {
@@ -55,7 +55,7 @@ fn fixture<T: FloatT>(
         }
         offset = row;
     }
-    assert!(cones.update_scaling(&v.s, &v.z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(cones.update_scaling(&v.s, &v.z, T::one()));
     let mut step = DefaultVariables::new(2, cones.numel());
     for (i, (s, z)) in step.s.iter_mut().zip(&mut step.z).enumerate() {
         *s = T::from_usize(i % 5 + 1).unwrap() / T::from_usize(16).unwrap();

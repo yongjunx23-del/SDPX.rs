@@ -291,18 +291,7 @@ fn read_cones(
         let kind = read_u32_le(&rec, 0);
         let aux = read_u32_le(&rec, 4);
         let dim = to_usize(read_u64_le(&rec, 8), "cone dimension")?;
-        if aux != 0 && kind != 8 {
-            return Err(bad("nonzero aux field for cone record"));
-        }
-        let cone = match kind {
-            0 => SupportedConeT::ZeroConeT(dim),
-            1 => SupportedConeT::NonnegativeConeT(dim),
-            2 => SupportedConeT::SecondOrderConeT(dim),
-            3 => SupportedConeT::PSDTriangleConeT(dim),
-            7 => SupportedConeT::OpRelEntropyConeT(dim),
-            8 => SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize),
-            _ => return Err(bad(format!("unknown cone kind {kind} in .sdpxb"))),
-        };
+        let cone = SupportedConeT::from_wire_record(kind, aux, dim).map_err(bad)?;
         cones.push(cone);
     }
     Ok(cones)
@@ -311,18 +300,7 @@ fn read_cones(
 fn write_cones(writer: &mut impl Write, cones: &[SupportedConeT]) -> Result<(), SolverError> {
     let mut rec = [0u8; 16];
     for cone in cones {
-        let (kind, aux, dim): (u32, u32, u64) = match cone {
-            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64),
-            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64),
-            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64),
-            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64),
-            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64),
-            SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
-                let aux = u32::try_from(*rank)
-                    .map_err(|_| bad("operator relative entropy limit rank exceeds u32"))?;
-                (8, aux, *d as u64)
-            }
-        };
+        let (kind, aux, dim) = cone.to_wire_record().map_err(bad)?;
         rec[0..4].copy_from_slice(&kind.to_le_bytes());
         rec[4..8].copy_from_slice(&aux.to_le_bytes());
         rec[8..16].copy_from_slice(&dim.to_le_bytes());
@@ -345,18 +323,8 @@ fn read_sampled<T: FloatT>(
         let dim = to_usize(read_u64_le(&hdr, 16), "sampled dim")?;
         let basis_rows = to_usize(read_u64_le(&hdr, 24), "sampled basis_rows")?;
         let basis_cols = to_usize(read_u64_le(&hdr, 32), "sampled basis_cols")?;
-        if dim == 0 || basis_rows == 0 {
-            return Err(bad("sampled dim and basis_rows must be positive"));
-        }
-        let basis_len = basis_rows
-            .checked_mul(basis_cols)
-            .ok_or_else(|| bad("sampled basis length overflow"))?;
-        let weights_len = dim
-            .checked_add(1)
-            .and_then(|d| dim.checked_mul(d))
-            .map(|d| d / 2)
-            .and_then(|d| d.checked_mul(basis_cols))
-            .ok_or_else(|| bad("sampled weights length overflow"))?;
+        let (basis_len, weights_len) =
+            SampledBlock::<T>::expected_lengths(dim, basis_rows, basis_cols).map_err(bad)?;
         let basis = read_scalars(reader, basis_len, fmt, false)?;
         let weights = read_scalars(reader, weights_len, fmt, false)?;
         blocks.push(SampledBlock {
@@ -627,12 +595,11 @@ impl<T: FloatT + serde::Serialize + serde::de::DeserializeOwned> super::JsonProb
     /// Read a `.sdpxb` binary conic problem file into a `JsonProblem<T>`.
     pub fn read_binary(reader: impl Read) -> Result<Self, SolverError> {
         let bin = BinaryProblem::<T>::read(reader)?;
-        let mut settings = if bin.settings_json.is_empty() {
+        let settings = if bin.settings_json.is_empty() {
             super::DefaultSettings::<T>::default()
         } else {
             serde_json::from_slice(&bin.settings_json)?
         };
-        super::json::desanitize_settings(&mut settings);
         Ok(Self {
             P: bin.P,
             q: bin.q,
@@ -684,9 +651,7 @@ impl<T: FloatT + serde::Serialize + serde::de::DeserializeOwned> super::JsonProb
         opts: BinaryOptions,
     ) -> Result<(), SolverError> {
         let settings_json = if opts.include_settings {
-            let mut settings = self.settings.clone();
-            super::json::sanitize_settings(&mut settings);
-            serde_json::to_vec(&settings)?
+            serde_json::to_vec(&self.settings)?
         } else {
             Vec::new()
         };

@@ -84,7 +84,6 @@ impl ConeThreading {
         s: &[T],
         z: &[T],
         mu: T,
-        strategy: ScalingStrategy,
         tail: Option<&crate::algebra::TailJobs<'_>>,
         skip: impl Fn(usize, &Range<usize>) -> bool,
         measured: &[std::sync::atomic::AtomicU64],
@@ -211,7 +210,7 @@ impl ConeThreading {
                             let began =
                                 (has_board || clock.is_some()).then(std::time::Instant::now);
                             ok &= crate::algebra::with_split_hint(ways, || {
-                                cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy)
+                                cone.update_scaling(&s[rows.clone()], &z[rows], mu)
                             });
                             if let Some(began) = began {
                                 let ns = began.elapsed().as_nanos() as u64;
@@ -227,7 +226,7 @@ impl ConeThreading {
                             let count = batch.len();
                             for (_, cone, rows, _, clock) in batch.drain(..).rev() {
                                 let began = clock.map(|_| std::time::Instant::now());
-                                ok &= cone.update_scaling(&s[rows.clone()], &z[rows], mu, strategy);
+                                ok &= cone.update_scaling(&s[rows.clone()], &z[rows], mu);
                                 if let (Some(clock), Some(began)) = (clock, began) {
                                     clock.store(
                                         began.elapsed().as_nanos() as u64,

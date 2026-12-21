@@ -14,7 +14,6 @@ categories = ["mathematics"]
 [dependencies]
 rayon          = "=1.12.0"
 amd            = "0.2.2"
-enum_dispatch  = "0.3.8"
 num-traits     = "0.2"
 sdpx-arithmetic = { path = "../arithmetic" }
 sdpx-pmp = { path = "../pmp", optional = true }
@@ -32,7 +31,6 @@ default = ["serde"]
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
 # Native Rust `MpFloat<N>` types are unaffected.
 all-precisions = ["sdpx-arithmetic/all-precisions"]
-dev-precisions = ["sdpx-arithmetic/dev-precisions"]
 
 # Link a system GMP/MPFR (see sdpx-arithmetic's `system-gmp`).
 system-gmp = ["sdpx-arithmetic/system-gmp"]
@@ -41,11 +39,10 @@ system-gmp = ["sdpx-arithmetic/system-gmp"]
 # enable reading / writing of problems from json files 
 serde = ["dep:sdpx-pmp", "dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
 
-# BLAS/LAPACK are always linked. Without one of these provider features,
-# build.rs links Accelerate on macOS and the system dynamic OpenBLAS on other
-# Unix targets (SDPX_BLAS_LINK=none leaves linkage to RUSTFLAGS).
-sdp-accelerate = ["blas-src/accelerate", "lapack-src/accelerate"]
-sdp-openblas   = ["blas-src/openblas", "lapack-src/openblas", "openblas-src"]
+# BLAS/LAPACK are always linked. Without `sdp-openblas`, build.rs links
+# Accelerate on macOS and the system dynamic OpenBLAS on other Unix targets
+# (SDPX_BLAS_LINK=none leaves linkage to RUSTFLAGS).
+sdp-openblas   = ["dep:blas-src", "dep:lapack-src", "blas-src/openblas", "lapack-src/openblas", "openblas-src"]
 
 # -------------------------------
 # BLAS / LAPACK
@@ -59,9 +56,11 @@ version = "0.19.0"
 
 [dependencies.blas-src]
 version = "0.11.1"
+optional = true
 
 [dependencies.lapack-src]
 version = "0.11.0"
+optional = true
 
 [target.'cfg(not(windows))'.dependencies.openblas-src]
 version = "0.10.11"
@@ -98,10 +97,6 @@ name = "socp"
 path = "examples/rust/example_socp.rs"
 
 [[example]]
-name = "box"
-path = "examples/rust/example_box.rs"
-
-[[example]]
 name = "callback"
 path = "examples/rust/example_callback.rs"
 
@@ -112,15 +107,11 @@ path = "examples/rust/example_sdp.rs"
 [[example]]
 name = "bootstrap"
 path = "examples/rust/example_bootstrap.rs"
+required-features = ["serde"]
 
 [[example]]
 name = "physics"
 path = "../../benchmarks/native.rs"
-required-features = ["serde"]
-
-[[example]]
-name = "json"
-path = "examples/rust/example_json.rs"
 required-features = ["serde"]
 
 

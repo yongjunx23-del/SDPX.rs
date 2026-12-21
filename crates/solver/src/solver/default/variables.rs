@@ -2,7 +2,7 @@ use super::*;
 use crate::algebra::*;
 use crate::solver::{
     cones::{CompositeCone, Cone, PrimalOrDualCone, SupportedCone},
-    core::{checkpoint, Checkpoint, ScalingStrategy, StepDirection},
+    core::{checkpoint, Checkpoint, StepDirection},
 };
 use rayon::prelude::*;
 
@@ -1064,23 +1064,17 @@ where
         self.κ = src.κ;
     }
 
-    pub(crate) fn scale_cones(
-        &self,
-        cones: &mut CompositeCone<T>,
-        μ: T,
-        scaling_strategy: ScalingStrategy,
-    ) -> bool {
-        cones.update_scaling(&self.s, &self.z, μ, scaling_strategy)
+    pub(crate) fn scale_cones(&self, cones: &mut CompositeCone<T>, μ: T) -> bool {
+        cones.update_scaling(&self.s, &self.z, μ)
     }
 
     pub(crate) fn scale_cones_with_tail(
         &self,
         cones: &mut CompositeCone<T>,
         μ: T,
-        scaling_strategy: ScalingStrategy,
         tail: Vec<crate::algebra::Job<'_>>,
     ) -> bool {
-        cones.update_scaling_with_tail(&self.s, &self.z, μ, scaling_strategy, tail)
+        cones.update_scaling_with_tail(&self.s, &self.z, μ, tail)
     }
 }
 

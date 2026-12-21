@@ -251,10 +251,6 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
             };
             if let Some(path) = &options.settings {
                 problem.settings = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-                // Match the shared conic JSON encoding of an unlimited time limit.
-                if problem.settings.time_limit == f64::MAX {
-                    problem.settings.time_limit = f64::INFINITY;
-                }
             }
             if let Some(threads) = options.threads {
                 problem.settings.max_threads = threads;
@@ -311,10 +307,7 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
             if let Some(ref warm_path) = options.warm_checkpoint {
                 solver.write_warm_checkpoint(warm_path)?;
             }
-            let mut receipt_settings = solver.settings().clone();
-            if receipt_settings.time_limit.is_infinite() {
-                receipt_settings.time_limit = f64::MAX;
-            }
+            let receipt_settings = solver.settings().clone();
             let result = ResultRecord {
                 version: env!("CARGO_PKG_VERSION"),
                 precision_bits: T::precision_bits(),

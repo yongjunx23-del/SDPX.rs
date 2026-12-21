@@ -876,7 +876,6 @@ fn triangular_panels_preserve_exact_dots_and_padding() {
 
 #[test]
 fn sparse_limit_gram_matches_full_hessian_columns() {
-    use crate::solver::core::ScalingStrategy;
     use num_traits::{One, Zero};
     use sdpx_arithmetic::{Bits512 as F, Scalar};
     let mut cone = SupportedCone::OpRelEntropyLimitCone(OpRelEntropyLimitCone::<F>::new(28, 2));
@@ -884,7 +883,7 @@ fn sparse_limit_gram_matches_full_hessian_columns() {
     let mut s = vec![F::zero(); dim];
     let mut z = s.clone();
     cone.unit_initialization(&mut z, &mut s);
-    assert!(cone.update_scaling(&s, &z, (0.37).as_T(), ScalingStrategy::Dual));
+    assert!(cone.update_scaling(&s, &z, (0.37).as_T()));
 
     // A mix of T-only columns, full columns, and singleton trailing entries
     // with ties in the column lengths and gaps in the global column map.

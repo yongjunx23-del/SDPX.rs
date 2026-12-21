@@ -1,5 +1,4 @@
 use super::*;
-use crate::solver::core::ScalingStrategy;
 use sdpx_arithmetic::Bits128;
 
 #[cfg(target_pointer_width = "64")]
@@ -290,7 +289,7 @@ fn reordered_original_coordinates<T: FloatT>() {
             data[0][0] = T::zero();
             solver = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
         }
-        assert!(cones.update_scaling(&slack, &z, T::one(), ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&slack, &z, T::one()));
         assert!(solver.update(&cones, &settings));
         for j in 0..cols {
             for i in 0..=j {
@@ -678,7 +677,7 @@ fn mixed_operator<T: FloatT>() {
             s[0] += T::from_f64(0.25).unwrap();
             solver = CondensedKKTSolver::new(&P, &A, &kinds, &cones, &settings);
         }
-        assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&s, &z, T::one()));
         assert!(solver.update(&cones, &settings));
         let mut bx = vec![T::zero(); 2];
         let mut bz = vec![T::zero(); 9];
@@ -792,7 +791,7 @@ fn streamed_schur_keeps_variable_height_blocks_and_clears_unused_columns() {
     let mut kkt = CondensedKKTSolver::new(&CscMatrix::identity(n), &p, &kinds, &cones, &settings);
     let (mut s, mut z) = (vec![T::zero(); 3 * count], vec![T::zero(); 3 * count]);
     cones.unit_initialization(&mut z, &mut s);
-    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(cones.update_scaling(&s, &z, T::one()));
     assert!(kkt.update(&cones, &settings));
     let reference = kkt.reduced.kkt_matrix().nzval[..kkt.schur_nnz].to_vec();
     let panel = kkt.eliminated.as_mut().unwrap().soc_panel.as_mut().unwrap();
@@ -896,7 +895,7 @@ fn condensed_panel_only_soc_rows() {
     }
     let settings = CoreSettings::<f64>::default();
     let mut solver = CondensedKKTSolver::new(&P, &A, &kinds, &cones, &settings);
-    assert!(cones.update_scaling(&s, &z, 1., ScalingStrategy::PrimalDual));
+    assert!(cones.update_scaling(&s, &z, 1.));
     assert!(solver.update(&cones, &settings));
     let exact_x = [0.25, -0.5];
     let exact_z: Vec<f64> = (0..m).map(|i| 0.1 * (i % 5) as f64 - 0.2).collect();
@@ -922,7 +921,7 @@ fn ore_phase_coordinates<T: FloatT>() {
     let mut cones = CompositeCone::new(&kinds);
     let (mut s, mut z) = (vec![T::zero(); 3], vec![T::zero(); 3]);
     cones.unit_initialization(&mut z, &mut s);
-    assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::Dual));
+    assert!(cones.update_scaling(&s, &z, T::one()));
     let a = CscMatrix::from(&[[(0.5).as_T()], [(-0.25).as_T()], [(0.75).as_T()]]);
     let settings = CoreSettings {
         static_regularization_enable: false,
@@ -986,7 +985,7 @@ fn ore_elim_matches_exact_kkt<T: FloatT>(n_mat: usize, rank: usize, sparse_schur
         s[m + i] = (0.01 * ((i % 5) as f64 - 2.)).as_T();
     }
     let mu = (0.37).as_T();
-    assert!(cones.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+    assert!(cones.update_scaling(&s, &z, mu));
     // Verify Hs * Hs⁻¹ = I on the ORE cone directly.
     {
         let mut probe_cone = cones.iter_mut();
@@ -1195,7 +1194,6 @@ fn forced_condensed_constant_program_keeps_public_contract() {
 
 #[test]
 fn condensed_panel_only_psd2_rows_and_forward_gemv() {
-    use crate::solver::core::ScalingStrategy;
     fn run<T: FloatT>() {
         let n_cones = 16usize;
         let n = 6usize;
@@ -1215,7 +1213,7 @@ fn condensed_panel_only_psd2_rows_and_forward_gemv() {
         for (i, v) in z.iter_mut().enumerate() {
             *v += T::from_f64(0.2 + 0.02 * ((i * 3) % 5) as f64).unwrap();
         }
-        assert!(cones.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&s, &z, T::one()));
         let p = CscMatrix::<T>::identity(n);
         let mut rows = vec![vec![T::zero(); n]; m];
         for (r, row) in rows.iter_mut().enumerate() {
@@ -1270,7 +1268,6 @@ fn condensed_panel_only_psd2_rows_and_forward_gemv() {
 
 #[test]
 fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
-    use crate::solver::core::ScalingStrategy;
     use num_traits::{FromPrimitive, One, Zero};
     use sdpx_arithmetic::Scalar;
     type T = sdpx_arithmetic::Bits256;
@@ -1290,8 +1287,8 @@ fn batched_mpfr_dense_psd_schur_matches_serial_and_pooled() {
         s[i] += delta;
         z[i] += delta * T::from_f64(1.5).unwrap();
     }
-    assert!(cones_s.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
-    assert!(cones_p.update_scaling(&s, &z, T::one(), ScalingStrategy::PrimalDual));
+    assert!(cones_s.update_scaling(&s, &z, T::one()));
+    assert!(cones_p.update_scaling(&s, &z, T::one()));
     let p = CscMatrix::<T>::identity(n);
     let mut rows = vec![vec![T::zero(); n]; svec_n];
     for (r, row) in rows.iter_mut().enumerate() {
@@ -1523,7 +1520,7 @@ fn packing_a_nearly_dense_schur_preserves_the_missing_pair() {
     let mut z = vec![0.; 2 * rows];
     let mut slack = z.clone();
     cones.unit_initialization(&mut z, &mut slack);
-    assert!(cones.update_scaling(&slack, &z, 1., ScalingStrategy::PrimalDual));
+    assert!(cones.update_scaling(&slack, &z, 1.));
     for (backend, packed) in [("auto", true), ("qdldl", false)] {
         let s = CoreSettings {
             direct_solve_method: backend.into(),
@@ -1602,7 +1599,7 @@ fn private_lorentz_pivots_preserve_original_augmented_system() {
                 z[3 * i + 2] = one / number(5);
             }
         }
-        assert!(cones.update_scaling(&s, &z, one, ScalingStrategy::PrimalDual));
+        assert!(cones.update_scaling(&s, &z, one));
         assert!(solver.update(&cones, &settings));
         let rhs: Vec<T> = (0..3 * (n + m))
             .map(|i| number((i * 7 + 1) % 17) / two)

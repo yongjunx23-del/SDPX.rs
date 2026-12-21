@@ -60,6 +60,25 @@ thread_local! {
     static PACK: RefCell<PackBuf> = RefCell::new(PackBuf::new());
 }
 
+#[inline]
+fn with_pack_buf(a_need: usize, b_need: usize, mut run: impl FnMut(&mut [f64], &mut [f64])) {
+    let ran = PACK.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.ensure(a_need, b_need);
+            let PackBuf { a: pa, b: pb } = &mut *buf;
+            run(&mut pa[..a_need], &mut pb[..b_need]);
+            true
+        } else {
+            false
+        }
+    });
+    if !matches!(ran, Ok(true)) {
+        let mut pa = vec![0.0; a_need];
+        let mut pb = vec![0.0; b_need];
+        run(&mut pa, &mut pb);
+    }
+}
+
 /// Column-major `c = alpha * op(a) * op(b) + beta * c` using the lock-free
 /// blocked AVX2+FMA / NEON microkernel.
 #[allow(clippy::too_many_arguments)]
@@ -169,7 +188,7 @@ pub(super) fn pack_a_full(m: usize, k: usize, a: &[f64], lda: usize) -> Vec<f64>
         let mut out = vec![0.0; len];
         if m > 0 && k > 0 {
             // SAFETY: `a` has at least `m × k` with stride `lda`; `out` has `len`.
-            unsafe { pack_a_panel::<MR512>(b'N', m, k, a.as_ptr(), lda, 0, 0, out.as_mut_ptr()) };
+            unsafe { pack_panel::<MR512>(true, m, k, a.as_ptr(), lda, 0, 0, out.as_mut_ptr()) };
         }
         return out;
     }
@@ -177,7 +196,7 @@ pub(super) fn pack_a_full(m: usize, k: usize, a: &[f64], lda: usize) -> Vec<f64>
     let mut out = vec![0.0; len];
     if m > 0 && k > 0 {
         // SAFETY: `a` has at least `m × k` with stride `lda`; `out` has `len`.
-        unsafe { pack_a_panel::<MR>(b'N', m, k, a.as_ptr(), lda, 0, 0, out.as_mut_ptr()) };
+        unsafe { pack_panel::<MR>(true, m, k, a.as_ptr(), lda, 0, 0, out.as_mut_ptr()) };
     }
     out
 }
@@ -212,13 +231,7 @@ pub(super) fn gemm_prepacked_crt(
                 let c_off = ir + jr * ldc;
                 // SAFETY: AVX-512F checked above; `packed_a` uses `MR512` stride and `packed_b` uses `NR512` stride.
                 unsafe {
-                    if rm <= 8 {
-                        kernel_8x8_avx512f(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
-                    } else if rm <= 16 {
-                        kernel_16x8_avx512f(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
-                    } else {
-                        kernel_24x8_avx512f(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
-                    }
+                    dispatch_avx512f_kernel(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
                 }
                 ir += MR512;
             }
@@ -241,13 +254,7 @@ pub(super) fn gemm_prepacked_crt(
             {
                 if use_avx2_fma {
                     unsafe {
-                        if rm <= 4 {
-                            kernel_4x4_avx2_fma(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
-                        } else if rm <= 8 {
-                            kernel_8x4_avx2_fma(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
-                        } else {
-                            kernel_12x4_avx2_fma(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
-                        }
+                        dispatch_avx2_kernel(k, pa.as_ptr(), pb.as_ptr(), c.as_mut_ptr().add(c_off), ldc, rm, rn, false);
                     }
                 } else {
                     kernel_scalar(k, pa, pb, &mut c[c_off..], ldc, rm, rn, false);
@@ -292,7 +299,7 @@ unsafe fn gram_tile_8x6(
     // SAFETY: A is padded to eight rows. For a partial B panel, duplicate
     // its last valid column and store only the requested rows and columns.
     unsafe {
-        pack_a_panel_t_avx2::<8>(m, k, a.as_ptr(), k, 0, 0, packed.as_mut_ptr());
+        pack_transposed_avx2::<8>(m, k, a.as_ptr(), k, 0, 0, packed.as_mut_ptr());
         for start in (0..n).step_by(6) {
             let cols = (n - start).min(6);
             for row in (0..m.min(offset + start + cols)).step_by(8) {
@@ -426,39 +433,93 @@ fn gemm_f64_scaled(
 ) {
     #[cfg(target_arch = "x86_64")]
     if m >= 16 && n >= 8 && crate::algebra::has_avx512f() {
-        gemm_f64_scaled_avx512f(ta, tb, m, n, k, alpha, a, lda, b, ldb, c, ldc, accumulate);
+        gemm_f64_impl::<MC512, NC512, MR512, NR512, true>(
+            ta, tb, m, n, k, alpha, a, lda, b, ldb, c, ldc, accumulate,
+        );
         return;
     }
-    let mc_max = m.min(MC);
-    let nc_max = n.min(NC);
-    let kc_max = k.min(KC);
-    let a_need = mc_max.div_ceil(MR) * MR * kc_max;
-    let b_need = nc_max.div_ceil(NR) * NR * kc_max;
+    gemm_f64_impl::<MC, NC, MR, NR, false>(
+        ta, tb, m, n, k, alpha, a, lda, b, ldb, c, ldc, accumulate,
+    );
+}
 
-    let mut run = |pack_a: &mut [f64], pack_b: &mut [f64]| {
+#[allow(clippy::too_many_arguments)]
+fn gemm_f64_impl<
+    const P_MC: usize,
+    const P_NC: usize,
+    const P_MR: usize,
+    const P_NR: usize,
+    const AVX512: bool,
+>(
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+    accumulate: bool,
+) {
+    let mc_max = m.min(P_MC);
+    let nc_max = n.min(P_NC);
+    let kc_max = k.min(KC);
+    let a_need = mc_max.div_ceil(P_MR) * P_MR * kc_max;
+    let b_need = nc_max.div_ceil(P_NR) * P_NR * kc_max;
+
+    with_pack_buf(a_need, b_need, |pack_a, pack_b| {
         #[cfg(target_arch = "x86_64")]
         let use_avx2_fma = crate::algebra::has_avx2_fma();
 
         let mut jc = 0;
         while jc < n {
-            let nc = (n - jc).min(NC);
+            let nc = (n - jc).min(P_NC);
             let mut pc = 0;
             while pc < k {
                 let kc = (k - pc).min(KC);
                 let add = accumulate || pc > 0;
-                // SAFETY: caller bounds-checked `b` for `(tb, k, n, ldb)` and `pack_b` has `b_need`.
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
                     if use_avx2_fma && tb == b'N' {
-                        pack_b_panel_n_avx2::<NR>(kc, nc, b.as_ptr(), ldb, pc, jc, pack_b.as_mut_ptr());
+                        pack_transposed_avx2::<P_NR>(
+                            nc,
+                            kc,
+                            b.as_ptr(),
+                            ldb,
+                            jc,
+                            pc,
+                            pack_b.as_mut_ptr(),
+                        );
                     } else {
-                        pack_b_panel::<NR>(tb, kc, nc, b.as_ptr(), ldb, pc, jc, pack_b.as_mut_ptr());
+                        pack_panel::<P_NR>(
+                            tb != b'N',
+                            nc,
+                            kc,
+                            b.as_ptr(),
+                            ldb,
+                            jc,
+                            pc,
+                            pack_b.as_mut_ptr(),
+                        );
                     }
                     #[cfg(not(target_arch = "x86_64"))]
-                    pack_b_panel::<NR>(tb, kc, nc, b.as_ptr(), ldb, pc, jc, pack_b.as_mut_ptr());
+                    pack_panel::<P_NR>(
+                        tb != b'N',
+                        nc,
+                        kc,
+                        b.as_ptr(),
+                        ldb,
+                        jc,
+                        pc,
+                        pack_b.as_mut_ptr(),
+                    );
                 }
                 if alpha != 1.0 {
-                    let b_used = nc.div_ceil(NR) * NR * kc;
+                    let b_used = nc.div_ceil(P_NR) * P_NR * kc;
                     for v in &mut pack_b[..b_used] {
                         *v *= alpha;
                     }
@@ -466,12 +527,11 @@ fn gemm_f64_scaled(
 
                 let mut ic = 0;
                 while ic < m {
-                    let mc = (m - ic).min(MC);
-                    // SAFETY: caller bounds-checked `a` for `(ta, m, k, lda)` and `pack_a` has `a_need`.
+                    let mc = (m - ic).min(P_MC);
                     unsafe {
                         #[cfg(target_arch = "x86_64")]
                         if use_avx2_fma && ta == b'T' {
-                            pack_a_panel_t_avx2::<MR>(
+                            pack_transposed_avx2::<P_MR>(
                                 mc,
                                 kc,
                                 a.as_ptr(),
@@ -481,61 +541,66 @@ fn gemm_f64_scaled(
                                 pack_a.as_mut_ptr(),
                             );
                         } else {
-                            pack_a_panel::<MR>(ta, mc, kc, a.as_ptr(), lda, ic, pc, pack_a.as_mut_ptr());
+                            pack_panel::<P_MR>(
+                                ta == b'N',
+                                mc,
+                                kc,
+                                a.as_ptr(),
+                                lda,
+                                ic,
+                                pc,
+                                pack_a.as_mut_ptr(),
+                            );
                         }
                         #[cfg(not(target_arch = "x86_64"))]
-                        pack_a_panel::<MR>(ta, mc, kc, a.as_ptr(), lda, ic, pc, pack_a.as_mut_ptr());
+                        pack_panel::<P_MR>(
+                            ta == b'N',
+                            mc,
+                            kc,
+                            a.as_ptr(),
+                            lda,
+                            ic,
+                            pc,
+                            pack_a.as_mut_ptr(),
+                        );
                     }
 
                     let mut jr = 0;
                     while jr < nc {
-                        let rn = (nc - jr).min(NR);
-                        let pb = &pack_b[(jr / NR) * (kc * NR)..];
+                        let rn = (nc - jr).min(P_NR);
+                        let pb = &pack_b[(jr / P_NR) * (kc * P_NR)..];
                         let mut ir = 0;
                         while ir < mc {
-                            let rm = (mc - ir).min(MR);
-                            let pa = &pack_a[(ir / MR) * (kc * MR)..];
+                            let rm = (mc - ir).min(P_MR);
+                            let pa = &pack_a[(ir / P_MR) * (kc * P_MR)..];
                             let c_off = (ic + ir) + (jc + jr) * ldc;
                             #[cfg(target_arch = "x86_64")]
                             {
-                                if use_avx2_fma {
-                                    // SAFETY: AVX2+FMA checked above; slices are sized for
-                                    // `kc * MR`, `kc * NR`, and `rm × rn` in `c`.
+                                if AVX512 {
                                     unsafe {
-                                        if rm <= 4 {
-                                            kernel_4x4_avx2_fma(
-                                                kc,
-                                                pa.as_ptr(),
-                                                pb.as_ptr(),
-                                                c.as_mut_ptr().add(c_off),
-                                                ldc,
-                                                rm,
-                                                rn,
-                                                add,
-                                            );
-                                        } else if rm <= 8 {
-                                            kernel_8x4_avx2_fma(
-                                                kc,
-                                                pa.as_ptr(),
-                                                pb.as_ptr(),
-                                                c.as_mut_ptr().add(c_off),
-                                                ldc,
-                                                rm,
-                                                rn,
-                                                add,
-                                            );
-                                        } else {
-                                            kernel_12x4_avx2_fma(
-                                                kc,
-                                                pa.as_ptr(),
-                                                pb.as_ptr(),
-                                                c.as_mut_ptr().add(c_off),
-                                                ldc,
-                                                rm,
-                                                rn,
-                                                add,
-                                            );
-                                        }
+                                        dispatch_avx512f_kernel(
+                                            kc,
+                                            pa.as_ptr(),
+                                            pb.as_ptr(),
+                                            c.as_mut_ptr().add(c_off),
+                                            ldc,
+                                            rm,
+                                            rn,
+                                            add,
+                                        );
+                                    }
+                                } else if use_avx2_fma {
+                                    unsafe {
+                                        dispatch_avx2_kernel(
+                                            kc,
+                                            pa.as_ptr(),
+                                            pb.as_ptr(),
+                                            c.as_mut_ptr().add(c_off),
+                                            ldc,
+                                            rm,
+                                            rn,
+                                            add,
+                                        );
                                     }
                                 } else {
                                     kernel_scalar(kc, pa, pb, &mut c[c_off..], ldc, rm, rn, add);
@@ -543,7 +608,6 @@ fn gemm_f64_scaled(
                             }
                             #[cfg(target_arch = "aarch64")]
                             {
-                                // SAFETY: NEON is mandatory on aarch64; slices are bounds-checked.
                                 unsafe {
                                     kernel_8x4_neon(
                                         kc,
@@ -561,93 +625,77 @@ fn gemm_f64_scaled(
                             {
                                 kernel_scalar(kc, pa, pb, &mut c[c_off..], ldc, rm, rn, add);
                             }
-                            ir += MR;
+                            ir += P_MR;
                         }
-                        jr += NR;
+                        jr += P_NR;
                     }
-                    ic += MC;
+                    ic += P_MC;
                 }
                 pc += KC;
             }
-            jc += NC;
-        }
-    };
-
-    let ran = PACK.try_with(|cell| {
-        if let Ok(mut buf) = cell.try_borrow_mut() {
-            buf.ensure(a_need, b_need);
-            let PackBuf { a: pa, b: pb } = &mut *buf;
-            run(&mut pa[..a_need], &mut pb[..b_need]);
-            true
-        } else {
-            false
+            jc += P_NC;
         }
     });
-    if !matches!(ran, Ok(true)) {
-        let mut pa = vec![0.0; a_need];
-        let mut pb = vec![0.0; b_need];
-        run(&mut pa, &mut pb);
-    }
 }
 
-/// Pack `mc × kc` slice of `op(A)` into `MR`-row micro-panels contiguous along `k`.
-/// Never computes out-of-bounds `pointer::add` past the final column.
+/// Pack `outer × kc` slice into `P`-wide micro-panels contiguous along `k`.
+/// When `contiguous` is true (`A` with `'N'` or `B` with `'T'`), the `outer`
+/// axis is contiguous in memory; otherwise it spans columns of stride `ld`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn pack_a_panel<const P_MR: usize>(
-    ta: u8,
-    mc: usize,
+unsafe fn pack_panel<const P: usize>(
+    contiguous: bool,
+    outer: usize,
     kc: usize,
-    a: *const f64,
-    lda: usize,
-    ic: usize,
+    src: *const f64,
+    ld: usize,
+    oc: usize,
     pc: usize,
     mut dst: *mut f64,
 ) {
-    let mut ir = 0;
-    while ir < mc {
-        let rm = (mc - ir).min(P_MR);
-        if ta == b'N' {
-            let row0 = ic + ir;
-            if rm == P_MR {
+    let mut or = 0;
+    while or < outer {
+        let ro = (outer - or).min(P);
+        if contiguous {
+            let row0 = oc + or;
+            if ro == P {
                 for p in 0..kc {
-                    let src = a.add(row0 + (pc + p) * lda);
-                    std::ptr::copy_nonoverlapping(src, dst, P_MR);
-                    dst = dst.add(P_MR);
+                    std::ptr::copy_nonoverlapping(src.add(row0 + (pc + p) * ld), dst, P);
+                    dst = dst.add(P);
                 }
             } else {
                 for p in 0..kc {
-                    let src = a.add(row0 + (pc + p) * lda);
-                    std::ptr::copy_nonoverlapping(src, dst, rm);
-                    for r in rm..P_MR {
+                    std::ptr::copy_nonoverlapping(src.add(row0 + (pc + p) * ld), dst, ro);
+                    for r in ro..P {
                         *dst.add(r) = 0.0;
                     }
-                    dst = dst.add(P_MR);
+                    dst = dst.add(P);
                 }
-            }
-        } else if rm == P_MR {
-            let col0 = ic + ir;
-            for p in 0..kc {
-                let row = pc + p;
-                for r in 0..P_MR {
-                    *dst.add(r) = *a.add(row + (col0 + r) * lda);
-                }
-                dst = dst.add(P_MR);
             }
         } else {
-            let col0 = ic + ir;
-            for p in 0..kc {
-                let row = pc + p;
-                for r in 0..rm {
-                    *dst.add(r) = *a.add(row + (col0 + r) * lda);
+            let col0 = oc + or;
+            if ro == P {
+                for p in 0..kc {
+                    let row = pc + p;
+                    for r in 0..P {
+                        *dst.add(r) = *src.add(row + (col0 + r) * ld);
+                    }
+                    dst = dst.add(P);
                 }
-                for r in rm..P_MR {
-                    *dst.add(r) = 0.0;
+            } else {
+                for p in 0..kc {
+                    let row = pc + p;
+                    for r in 0..ro {
+                        *dst.add(r) = *src.add(row + (col0 + r) * ld);
+                    }
+                    for r in ro..P {
+                        *dst.add(r) = 0.0;
+                    }
+                    dst = dst.add(P);
                 }
-                dst = dst.add(P_MR);
             }
         }
-        ir += P_MR;
+        or += P;
     }
 }
 
@@ -692,489 +740,205 @@ unsafe fn pack_partial_avx2<const W: usize>(
     }
 }
 
-/// AVX2 4×4 transposed packing of `A^T` (`mc × kc`, i.e., `kc` rows × `mc` cols of `A`)
-/// into `P_MR`-row micro-panels (multiple of 4) contiguous along `k`.
+/// AVX2 4×4 transposed packing of `A^T` (`ta == 'T'`) or `B` (`tb == 'N'`)
+/// (`kc` rows × `outer` cols) into `P`-wide micro-panels (multiple of 4).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn pack_a_panel_t_avx2<const P_MR: usize>(
-    mc: usize,
+unsafe fn pack_transposed_avx2<const P: usize>(
+    outer: usize,
     kc: usize,
-    a: *const f64,
-    lda: usize,
-    ic: usize,
+    src: *const f64,
+    ld: usize,
+    oc: usize,
     pc: usize,
     mut dst: *mut f64,
 ) {
     use std::arch::x86_64::*;
 
-    let mut ir = 0;
-    while ir < mc {
-        let rm = (mc - ir).min(P_MR);
-        let col0 = ic + ir;
-        if rm == P_MR {
+    let mut or = 0;
+    while or < outer {
+        let ro = (outer - or).min(P);
+        let col0 = oc + or;
+        if ro == P {
             let mut p = 0;
             while p + 4 <= kc {
                 let row = pc + p;
-                for g in 0..(P_MR / 4) {
+                for g in 0..(P / 4) {
                     let c0 = col0 + g * 4;
-                    let r0 = _mm256_loadu_pd(a.add(row + c0 * lda));
-                    let r1 = _mm256_loadu_pd(a.add(row + (c0 + 1) * lda));
-                    let r2 = _mm256_loadu_pd(a.add(row + (c0 + 2) * lda));
-                    let r3 = _mm256_loadu_pd(a.add(row + (c0 + 3) * lda));
-                    let t0 = _mm256_unpacklo_pd(r0, r1);
-                    let t1 = _mm256_unpackhi_pd(r0, r1);
-                    let t2 = _mm256_unpacklo_pd(r2, r3);
-                    let t3 = _mm256_unpackhi_pd(r2, r3);
-                    let out0 = _mm256_permute2f128_pd(t0, t2, 0x20);
-                    let out1 = _mm256_permute2f128_pd(t1, t3, 0x20);
-                    let out2 = _mm256_permute2f128_pd(t0, t2, 0x31);
-                    let out3 = _mm256_permute2f128_pd(t1, t3, 0x31);
-                    _mm256_storeu_pd(dst.add(g * 4), out0);
-                    _mm256_storeu_pd(dst.add(P_MR + g * 4), out1);
-                    _mm256_storeu_pd(dst.add(2 * P_MR + g * 4), out2);
-                    _mm256_storeu_pd(dst.add(3 * P_MR + g * 4), out3);
-                }
-                dst = dst.add(4 * P_MR);
-                p += 4;
-            }
-            while p < kc {
-                let row = pc + p;
-                for r in 0..P_MR {
-                    *dst.add(r) = *a.add(row + (col0 + r) * lda);
-                }
-                dst = dst.add(P_MR);
-                p += 1;
-            }
-        } else {
-            pack_partial_avx2::<P_MR>(kc, rm, a.add(pc + col0 * lda), lda, dst);
-            dst = dst.add(kc * P_MR);
-        }
-        ir += P_MR;
-    }
-}
-
-/// Pack `kc × nc` slice of `op(B)` into `P_NR`-col micro-panels contiguous along `k`.
-/// Never computes out-of-bounds `pointer::add` past the final column.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn pack_b_panel<const P_NR: usize>(
-    tb: u8,
-    kc: usize,
-    nc: usize,
-    b: *const f64,
-    ldb: usize,
-    pc: usize,
-    jc: usize,
-    mut dst: *mut f64,
-) {
-    let mut jr = 0;
-    while jr < nc {
-        let rn = (nc - jr).min(P_NR);
-        if tb == b'N' {
-            let col0 = jc + jr;
-            if rn == P_NR {
-                for p in 0..kc {
-                    let row = pc + p;
-                    for j in 0..P_NR {
-                        *dst.add(j) = *b.add(row + (col0 + j) * ldb);
-                    }
-                    dst = dst.add(P_NR);
-                }
-            } else {
-                for p in 0..kc {
-                    let row = pc + p;
-                    for j in 0..rn {
-                        *dst.add(j) = *b.add(row + (col0 + j) * ldb);
-                    }
-                    for j in rn..P_NR {
-                        *dst.add(j) = 0.0;
-                    }
-                    dst = dst.add(P_NR);
-                }
-            }
-        } else {
-            let row0 = jc + jr;
-            if rn == P_NR {
-                for p in 0..kc {
-                    let src = b.add(row0 + (pc + p) * ldb);
-                    std::ptr::copy_nonoverlapping(src, dst, P_NR);
-                    dst = dst.add(P_NR);
-                }
-            } else {
-                for p in 0..kc {
-                    let src = b.add(row0 + (pc + p) * ldb);
-                    std::ptr::copy_nonoverlapping(src, dst, rn);
-                    for j in rn..P_NR {
-                        *dst.add(j) = 0.0;
-                    }
-                    dst = dst.add(P_NR);
-                }
-            }
-        }
-        jr += P_NR;
-    }
-}
-
-/// AVX2 4×4 transposed packing of `B` (`tb == b'N'`, `kc × nc` column-major)
-/// into `P_NR`-col micro-panels (multiple of 4) contiguous along `k`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn pack_b_panel_n_avx2<const P_NR: usize>(
-    kc: usize,
-    nc: usize,
-    b: *const f64,
-    ldb: usize,
-    pc: usize,
-    jc: usize,
-    mut dst: *mut f64,
-) {
-    use std::arch::x86_64::*;
-
-    let mut jr = 0;
-    while jr < nc {
-        let rn = (nc - jr).min(P_NR);
-        let col0 = jc + jr;
-        if rn == P_NR {
-            let mut p = 0;
-            while p + 4 <= kc {
-                let row = pc + p;
-                for g in 0..(P_NR / 4) {
-                    let c0 = col0 + g * 4;
-                    let r0 = _mm256_loadu_pd(b.add(row + c0 * ldb));
-                    let r1 = _mm256_loadu_pd(b.add(row + (c0 + 1) * ldb));
-                    let r2 = _mm256_loadu_pd(b.add(row + (c0 + 2) * ldb));
-                    let r3 = _mm256_loadu_pd(b.add(row + (c0 + 3) * ldb));
+                    let r0 = _mm256_loadu_pd(src.add(row + c0 * ld));
+                    let r1 = _mm256_loadu_pd(src.add(row + (c0 + 1) * ld));
+                    let r2 = _mm256_loadu_pd(src.add(row + (c0 + 2) * ld));
+                    let r3 = _mm256_loadu_pd(src.add(row + (c0 + 3) * ld));
                     let t0 = _mm256_unpacklo_pd(r0, r1);
                     let t1 = _mm256_unpackhi_pd(r0, r1);
                     let t2 = _mm256_unpacklo_pd(r2, r3);
                     let t3 = _mm256_unpackhi_pd(r2, r3);
                     _mm256_storeu_pd(dst.add(g * 4), _mm256_permute2f128_pd(t0, t2, 0x20));
-                    _mm256_storeu_pd(dst.add(P_NR + g * 4), _mm256_permute2f128_pd(t1, t3, 0x20));
-                    _mm256_storeu_pd(dst.add(2 * P_NR + g * 4), _mm256_permute2f128_pd(t0, t2, 0x31));
-                    _mm256_storeu_pd(dst.add(3 * P_NR + g * 4), _mm256_permute2f128_pd(t1, t3, 0x31));
+                    _mm256_storeu_pd(dst.add(P + g * 4), _mm256_permute2f128_pd(t1, t3, 0x20));
+                    _mm256_storeu_pd(dst.add(2 * P + g * 4), _mm256_permute2f128_pd(t0, t2, 0x31));
+                    _mm256_storeu_pd(dst.add(3 * P + g * 4), _mm256_permute2f128_pd(t1, t3, 0x31));
                 }
-                dst = dst.add(4 * P_NR);
+                dst = dst.add(4 * P);
                 p += 4;
             }
             while p < kc {
                 let row = pc + p;
-                for j in 0..P_NR {
-                    *dst.add(j) = *b.add(row + (col0 + j) * ldb);
+                for r in 0..P {
+                    *dst.add(r) = *src.add(row + (col0 + r) * ld);
                 }
-                dst = dst.add(P_NR);
+                dst = dst.add(P);
                 p += 1;
             }
         } else {
-            pack_partial_avx2::<P_NR>(kc, rn, b.add(pc + col0 * ldb), ldb, dst);
-            dst = dst.add(kc * P_NR);
+            pack_partial_avx2::<P>(kc, ro, src.add(pc + col0 * ld), ld, dst);
+            dst = dst.add(kc * P);
         }
-        jr += P_NR;
+        or += P;
     }
 }
 
-/// 12×4 AVX2+FMA microkernel: 12 YMM accumulators + 3 YMM A-loads + 1 YMM B-broadcast
-/// = 16/16 YMM registers (zero spills, 12 FMAs per 7 loads = 1.71 FMAs/load).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+macro_rules! def_avx2_kernel {
+    ($name:ident, $rows:expr, $(($r:expr, $a:ident, $c0:ident, $c1:ident, $c2:ident, $c3:ident)),+ $(,)?) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $name(
+            kc: usize,
+            mut pa: *const f64,
+            mut pb: *const f64,
+            c: *mut f64,
+            ldc: usize,
+            rm: usize,
+            rn: usize,
+            add: bool,
+        ) {
+            use std::arch::x86_64::*;
+            let z = _mm256_setzero_pd();
+            $(let (mut $c0, mut $c1, mut $c2, mut $c3) = (z, z, z, z);)+
+
+            macro_rules! kstep {
+                () => {
+                    $(let $a = _mm256_loadu_pd(pa.add($r * 4));)+
+                    let b0 = _mm256_broadcast_sd(&*pb);
+                    $($c0 = _mm256_fmadd_pd($a, b0, $c0);)+
+                    let b1 = _mm256_broadcast_sd(&*pb.add(1));
+                    $($c1 = _mm256_fmadd_pd($a, b1, $c1);)+
+                    let b2 = _mm256_broadcast_sd(&*pb.add(2));
+                    $($c2 = _mm256_fmadd_pd($a, b2, $c2);)+
+                    let b3 = _mm256_broadcast_sd(&*pb.add(3));
+                    $($c3 = _mm256_fmadd_pd($a, b3, $c3);)+
+                    pa = pa.add(MR);
+                    pb = pb.add(NR);
+                };
+            }
+
+            let mut p = kc;
+            while p >= 4 {
+                kstep!();
+                kstep!();
+                kstep!();
+                kstep!();
+                p -= 4;
+            }
+            while p > 0 {
+                kstep!();
+                p -= 1;
+            }
+
+            if rm == $rows && rn == NR {
+                for (j, col) in [
+                    [$($c0),+],
+                    [$($c1),+],
+                    [$($c2),+],
+                    [$($c3),+],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let ptr = c.add(j * ldc);
+                    if add {
+                        for (g, v) in col.into_iter().enumerate() {
+                            _mm256_storeu_pd(ptr.add(g * 4), _mm256_add_pd(_mm256_loadu_pd(ptr.add(g * 4)), v));
+                        }
+                    } else {
+                        for (g, v) in col.into_iter().enumerate() {
+                            _mm256_storeu_pd(ptr.add(g * 4), v);
+                        }
+                    }
+                }
+            } else {
+                let mut tmp = [0.0f64; $rows * NR];
+                for (j, col) in [
+                    [$($c0),+],
+                    [$($c1),+],
+                    [$($c2),+],
+                    [$($c3),+],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let tp = tmp.as_mut_ptr().add(j * $rows);
+                    for (g, v) in col.into_iter().enumerate() {
+                        _mm256_storeu_pd(tp.add(g * 4), v);
+                    }
+                }
+                for j in 0..rn {
+                    let col = c.add(j * ldc);
+                    let tcol = j * $rows;
+                    if add {
+                        for i in 0..rm {
+                            *col.add(i) += tmp[tcol + i];
+                        }
+                    } else {
+                        for i in 0..rm {
+                            *col.add(i) = tmp[tcol + i];
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+def_avx2_kernel!(
+    kernel_12x4_avx2_fma,
+    12,
+    (0, a0, c00, c01, c02, c03),
+    (1, a1, c10, c11, c12, c13),
+    (2, a2, c20, c21, c22, c23),
+);
+#[cfg(target_arch = "x86_64")]
+def_avx2_kernel!(
+    kernel_8x4_avx2_fma,
+    8,
+    (0, a0, c00, c01, c02, c03),
+    (1, a1, c10, c11, c12, c13),
+);
+#[cfg(target_arch = "x86_64")]
+def_avx2_kernel!(kernel_4x4_avx2_fma, 4, (0, a0, c00, c01, c02, c03));
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn kernel_12x4_avx2_fma(
+unsafe fn dispatch_avx2_kernel(
     kc: usize,
-    mut pa: *const f64,
-    mut pb: *const f64,
+    pa: *const f64,
+    pb: *const f64,
     c: *mut f64,
     ldc: usize,
     rm: usize,
     rn: usize,
     add: bool,
 ) {
-    use std::arch::x86_64::*;
-
-    let mut c00 = _mm256_setzero_pd();
-    let mut c10 = _mm256_setzero_pd();
-    let mut c20 = _mm256_setzero_pd();
-    let mut c01 = _mm256_setzero_pd();
-    let mut c11 = _mm256_setzero_pd();
-    let mut c21 = _mm256_setzero_pd();
-    let mut c02 = _mm256_setzero_pd();
-    let mut c12 = _mm256_setzero_pd();
-    let mut c22 = _mm256_setzero_pd();
-    let mut c03 = _mm256_setzero_pd();
-    let mut c13 = _mm256_setzero_pd();
-    let mut c23 = _mm256_setzero_pd();
-
-    macro_rules! step {
-        () => {
-            let a0 = _mm256_loadu_pd(pa);
-            let a1 = _mm256_loadu_pd(pa.add(4));
-            let a2 = _mm256_loadu_pd(pa.add(8));
-            let b0 = _mm256_broadcast_sd(&*pb);
-            c00 = _mm256_fmadd_pd(a0, b0, c00);
-            c10 = _mm256_fmadd_pd(a1, b0, c10);
-            c20 = _mm256_fmadd_pd(a2, b0, c20);
-            let b1 = _mm256_broadcast_sd(&*pb.add(1));
-            c01 = _mm256_fmadd_pd(a0, b1, c01);
-            c11 = _mm256_fmadd_pd(a1, b1, c11);
-            c21 = _mm256_fmadd_pd(a2, b1, c21);
-            let b2 = _mm256_broadcast_sd(&*pb.add(2));
-            c02 = _mm256_fmadd_pd(a0, b2, c02);
-            c12 = _mm256_fmadd_pd(a1, b2, c12);
-            c22 = _mm256_fmadd_pd(a2, b2, c22);
-            let b3 = _mm256_broadcast_sd(&*pb.add(3));
-            c03 = _mm256_fmadd_pd(a0, b3, c03);
-            c13 = _mm256_fmadd_pd(a1, b3, c13);
-            c23 = _mm256_fmadd_pd(a2, b3, c23);
-            pa = pa.add(MR);
-            pb = pb.add(NR);
-        };
-    }
-
-    let mut p = kc;
-    while p >= 4 {
-        step!();
-        step!();
-        step!();
-        step!();
-        p -= 4;
-    }
-    while p > 0 {
-        step!();
-        p -= 1;
-    }
-
-    if rm == MR && rn == NR {
-        macro_rules! store_col {
-            ($col:expr, $v0:expr, $v1:expr, $v2:expr) => {
-                let ptr = c.add($col * ldc);
-                if add {
-                    _mm256_storeu_pd(ptr, _mm256_add_pd(_mm256_loadu_pd(ptr), $v0));
-                    _mm256_storeu_pd(ptr.add(4), _mm256_add_pd(_mm256_loadu_pd(ptr.add(4)), $v1));
-                    _mm256_storeu_pd(ptr.add(8), _mm256_add_pd(_mm256_loadu_pd(ptr.add(8)), $v2));
-                } else {
-                    _mm256_storeu_pd(ptr, $v0);
-                    _mm256_storeu_pd(ptr.add(4), $v1);
-                    _mm256_storeu_pd(ptr.add(8), $v2);
-                }
-            };
-        }
-        store_col!(0, c00, c10, c20);
-        store_col!(1, c01, c11, c21);
-        store_col!(2, c02, c12, c22);
-        store_col!(3, c03, c13, c23);
+    if rm <= 4 {
+        kernel_4x4_avx2_fma(kc, pa, pb, c, ldc, rm, rn, add);
+    } else if rm <= 8 {
+        kernel_8x4_avx2_fma(kc, pa, pb, c, ldc, rm, rn, add);
     } else {
-        let mut tmp = [0.0f64; MR * NR];
-        let tp = tmp.as_mut_ptr();
-        _mm256_storeu_pd(tp, c00);
-        _mm256_storeu_pd(tp.add(4), c10);
-        _mm256_storeu_pd(tp.add(8), c20);
-        _mm256_storeu_pd(tp.add(12), c01);
-        _mm256_storeu_pd(tp.add(16), c11);
-        _mm256_storeu_pd(tp.add(20), c21);
-        _mm256_storeu_pd(tp.add(24), c02);
-        _mm256_storeu_pd(tp.add(28), c12);
-        _mm256_storeu_pd(tp.add(32), c22);
-        _mm256_storeu_pd(tp.add(36), c03);
-        _mm256_storeu_pd(tp.add(40), c13);
-        _mm256_storeu_pd(tp.add(44), c23);
-        for j in 0..rn {
-            let col = c.add(j * ldc);
-            let tcol = j * MR;
-            if add {
-                for i in 0..rm {
-                    *col.add(i) += tmp[tcol + i];
-                }
-            } else {
-                for i in 0..rm {
-                    *col.add(i) = tmp[tcol + i];
-                }
-            }
-        }
-    }
-}
-
-/// 8×4 AVX2+FMA tail kernel for `5 <= rm <= 8` (skips the 4 zero-padded rows of `MR = 12`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_8x4_avx2_fma(
-    kc: usize,
-    mut pa: *const f64,
-    mut pb: *const f64,
-    c: *mut f64,
-    ldc: usize,
-    rm: usize,
-    rn: usize,
-    add: bool,
-) {
-    use std::arch::x86_64::*;
-
-    let mut c00 = _mm256_setzero_pd();
-    let mut c10 = _mm256_setzero_pd();
-    let mut c01 = _mm256_setzero_pd();
-    let mut c11 = _mm256_setzero_pd();
-    let mut c02 = _mm256_setzero_pd();
-    let mut c12 = _mm256_setzero_pd();
-    let mut c03 = _mm256_setzero_pd();
-    let mut c13 = _mm256_setzero_pd();
-
-    macro_rules! kstep8 {
-        () => {
-            let a0 = _mm256_loadu_pd(pa);
-            let a1 = _mm256_loadu_pd(pa.add(4));
-            let b0 = _mm256_broadcast_sd(&*pb);
-            c00 = _mm256_fmadd_pd(a0, b0, c00);
-            c10 = _mm256_fmadd_pd(a1, b0, c10);
-            let b1 = _mm256_broadcast_sd(&*pb.add(1));
-            c01 = _mm256_fmadd_pd(a0, b1, c01);
-            c11 = _mm256_fmadd_pd(a1, b1, c11);
-            let b2 = _mm256_broadcast_sd(&*pb.add(2));
-            c02 = _mm256_fmadd_pd(a0, b2, c02);
-            c12 = _mm256_fmadd_pd(a1, b2, c12);
-            let b3 = _mm256_broadcast_sd(&*pb.add(3));
-            c03 = _mm256_fmadd_pd(a0, b3, c03);
-            c13 = _mm256_fmadd_pd(a1, b3, c13);
-            pa = pa.add(MR);
-            pb = pb.add(NR);
-        };
-    }
-    let mut rem = kc;
-    while rem >= 4 {
-        kstep8!();
-        kstep8!();
-        kstep8!();
-        kstep8!();
-        rem -= 4;
-    }
-    while rem > 0 {
-        kstep8!();
-        rem -= 1;
-    }
-
-    if rm == 8 && rn == NR {
-        macro_rules! store_col {
-            ($col:expr, $v0:expr, $v1:expr) => {
-                let ptr = c.add($col * ldc);
-                if add {
-                    _mm256_storeu_pd(ptr, _mm256_add_pd(_mm256_loadu_pd(ptr), $v0));
-                    _mm256_storeu_pd(ptr.add(4), _mm256_add_pd(_mm256_loadu_pd(ptr.add(4)), $v1));
-                } else {
-                    _mm256_storeu_pd(ptr, $v0);
-                    _mm256_storeu_pd(ptr.add(4), $v1);
-                }
-            };
-        }
-        store_col!(0, c00, c10);
-        store_col!(1, c01, c11);
-        store_col!(2, c02, c12);
-        store_col!(3, c03, c13);
-    } else {
-        let mut tmp = [0.0f64; 8 * NR];
-        let tp = tmp.as_mut_ptr();
-        _mm256_storeu_pd(tp, c00);
-        _mm256_storeu_pd(tp.add(4), c10);
-        _mm256_storeu_pd(tp.add(8), c01);
-        _mm256_storeu_pd(tp.add(12), c11);
-        _mm256_storeu_pd(tp.add(16), c02);
-        _mm256_storeu_pd(tp.add(20), c12);
-        _mm256_storeu_pd(tp.add(24), c03);
-        _mm256_storeu_pd(tp.add(28), c13);
-        for j in 0..rn {
-            let col = c.add(j * ldc);
-            let tcol = j * 8;
-            if add {
-                for i in 0..rm {
-                    *col.add(i) += tmp[tcol + i];
-                }
-            } else {
-                for i in 0..rm {
-                    *col.add(i) = tmp[tcol + i];
-                }
-            }
-        }
-    }
-}
-
-/// 4×4 AVX2+FMA tail kernel for `1 <= rm <= 4` (skips the 8 zero-padded rows of `MR = 12`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_4x4_avx2_fma(
-    kc: usize,
-    mut pa: *const f64,
-    mut pb: *const f64,
-    c: *mut f64,
-    ldc: usize,
-    rm: usize,
-    rn: usize,
-    add: bool,
-) {
-    use std::arch::x86_64::*;
-
-    let mut c0 = _mm256_setzero_pd();
-    let mut c1 = _mm256_setzero_pd();
-    let mut c2 = _mm256_setzero_pd();
-    let mut c3 = _mm256_setzero_pd();
-
-    macro_rules! kstep4 {
-        () => {
-            let a0 = _mm256_loadu_pd(pa);
-            c0 = _mm256_fmadd_pd(a0, _mm256_broadcast_sd(&*pb), c0);
-            c1 = _mm256_fmadd_pd(a0, _mm256_broadcast_sd(&*pb.add(1)), c1);
-            c2 = _mm256_fmadd_pd(a0, _mm256_broadcast_sd(&*pb.add(2)), c2);
-            c3 = _mm256_fmadd_pd(a0, _mm256_broadcast_sd(&*pb.add(3)), c3);
-            pa = pa.add(MR);
-            pb = pb.add(NR);
-        };
-    }
-    let mut rem = kc;
-    while rem >= 4 {
-        kstep4!();
-        kstep4!();
-        kstep4!();
-        kstep4!();
-        rem -= 4;
-    }
-    while rem > 0 {
-        kstep4!();
-        rem -= 1;
-    }
-
-    if rm == 4 && rn == NR {
-        macro_rules! store_col {
-            ($col:expr, $v0:expr) => {
-                let ptr = c.add($col * ldc);
-                if add {
-                    _mm256_storeu_pd(ptr, _mm256_add_pd(_mm256_loadu_pd(ptr), $v0));
-                } else {
-                    _mm256_storeu_pd(ptr, $v0);
-                }
-            };
-        }
-        store_col!(0, c0);
-        store_col!(1, c1);
-        store_col!(2, c2);
-        store_col!(3, c3);
-    } else {
-        let mut tmp = [0.0f64; 4 * NR];
-        let tp = tmp.as_mut_ptr();
-        _mm256_storeu_pd(tp, c0);
-        _mm256_storeu_pd(tp.add(4), c1);
-        _mm256_storeu_pd(tp.add(8), c2);
-        _mm256_storeu_pd(tp.add(12), c3);
-        for j in 0..rn {
-            let col = c.add(j * ldc);
-            let tcol = j * 4;
-            if add {
-                for i in 0..rm {
-                    *col.add(i) += tmp[tcol + i];
-                }
-            } else {
-                for i in 0..rm {
-                    *col.add(i) = tmp[tcol + i];
-                }
-            }
-        }
+        kernel_12x4_avx2_fma(kc, pa, pb, c, ldc, rm, rn, add);
     }
 }
 
@@ -1341,135 +1105,6 @@ const NR512: usize = 8;
 const MC512: usize = 144; // 6 * 24
 #[cfg(target_arch = "x86_64")]
 const NC512: usize = 128; // 16 * 8
-
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-fn gemm_f64_scaled_avx512f(
-    ta: u8,
-    tb: u8,
-    m: usize,
-    n: usize,
-    k: usize,
-    alpha: f64,
-    a: &[f64],
-    lda: usize,
-    b: &[f64],
-    ldb: usize,
-    c: &mut [f64],
-    ldc: usize,
-    accumulate: bool,
-) {
-    let mc_max = m.min(MC512);
-    let nc_max = n.min(NC512);
-    let kc_max = k.min(KC);
-    let a_need = mc_max.div_ceil(MR512) * MR512 * kc_max;
-    let b_need = nc_max.div_ceil(NR512) * NR512 * kc_max;
-
-    let mut run = |pack_a: &mut [f64], pack_b: &mut [f64]| {
-        let use_avx2 = crate::algebra::has_avx2_fma();
-        let mut jc = 0;
-        while jc < n {
-            let nc = (n - jc).min(NC512);
-            let mut pc = 0;
-            while pc < k {
-                let kc = (k - pc).min(KC);
-                let add = accumulate || pc > 0;
-                unsafe {
-                    if use_avx2 && tb == b'N' {
-                        pack_b_panel_n_avx2::<NR512>(kc, nc, b.as_ptr(), ldb, pc, jc, pack_b.as_mut_ptr());
-                    } else {
-                        pack_b_panel::<NR512>(tb, kc, nc, b.as_ptr(), ldb, pc, jc, pack_b.as_mut_ptr());
-                    }
-                }
-                if alpha != 1.0 {
-                    let b_used = nc.div_ceil(NR512) * NR512 * kc;
-                    for v in &mut pack_b[..b_used] {
-                        *v *= alpha;
-                    }
-                }
-                let mut ic = 0;
-                while ic < m {
-                    let mc = (m - ic).min(MC512);
-                    unsafe {
-                        if use_avx2 && ta == b'T' {
-                            pack_a_panel_t_avx2::<MR512>(mc, kc, a.as_ptr(), lda, ic, pc, pack_a.as_mut_ptr());
-                        } else {
-                            pack_a_panel::<MR512>(ta, mc, kc, a.as_ptr(), lda, ic, pc, pack_a.as_mut_ptr());
-                        }
-                    }
-                    let mut jr = 0;
-                    while jr < nc {
-                        let rn = (nc - jr).min(NR512);
-                        let pb = &pack_b[(jr / NR512) * (kc * NR512)..];
-                        let mut ir = 0;
-                        while ir < mc {
-                            let rm = (mc - ir).min(MR512);
-                            let pa = &pack_a[(ir / MR512) * (kc * MR512)..];
-                            let c_off = (ic + ir) + (jc + jr) * ldc;
-                            unsafe {
-                                if rm <= 8 {
-                                    kernel_8x8_avx512f(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                } else if rm <= 16 {
-                                    kernel_16x8_avx512f(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                } else {
-                                    kernel_24x8_avx512f(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                }
-                            }
-                            ir += MR512;
-                        }
-                        jr += NR512;
-                    }
-                    ic += MC512;
-                }
-                pc += KC;
-            }
-            jc += NC512;
-        }
-    };
-
-    let ran = PACK.try_with(|cell| {
-        if let Ok(mut buf) = cell.try_borrow_mut() {
-            buf.ensure(a_need, b_need);
-            let PackBuf { a: pa, b: pb } = &mut *buf;
-            run(&mut pa[..a_need], &mut pb[..b_need]);
-            true
-        } else {
-            false
-        }
-    });
-    if !matches!(ran, Ok(true)) {
-        let mut pa = vec![0.0; a_need];
-        let mut pb = vec![0.0; b_need];
-        run(&mut pa, &mut pb);
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
@@ -1823,13 +1458,49 @@ unsafe fn pack_cached_transposed_avx2<const P: usize>(
     }
 }
 
-/// Fused AVX2+FMA GEMM reading directly from compact [`super::encode::CachedResidues`]
+/// Fused AVX2/AVX-512F GEMM reading directly from compact [`super::encode::CachedResidues`]
 /// operands into `PACK` micro-panels without intermediate `f64` decode buffers.
 ///
-/// Caller must ensure `has_avx2_fma()`.
+/// Caller must ensure `has_avx2_fma()` (and `has_avx512f()` when `use_avx512`).
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_cached_avx2(
+pub(super) fn gemm_cached(
+    use_avx512: bool,
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    ra: &super::encode::CachedResidues,
+    a_off: usize,
+    lda: usize,
+    rb: &super::encode::CachedResidues,
+    b_off: usize,
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+    accumulate: bool,
+) {
+    if use_avx512 {
+        gemm_cached_impl::<MC512, NC512, MR512, NR512, true>(
+            ta, tb, m, n, k, ra, a_off, lda, rb, b_off, ldb, c, ldc, accumulate,
+        );
+    } else {
+        gemm_cached_impl::<MC, NC, MR, NR, false>(
+            ta, tb, m, n, k, ra, a_off, lda, rb, b_off, ldb, c, ldc, accumulate,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn gemm_cached_impl<
+    const P_MC: usize,
+    const P_NC: usize,
+    const P_MR: usize,
+    const P_NR: usize,
+    const AVX512: bool,
+>(
     ta: u8,
     tb: u8,
     m: usize,
@@ -1876,81 +1547,116 @@ pub(super) fn gemm_cached_avx2(
             (n - 1) + (k - 1) * ldb
         };
 
-    let src_a = match ra {
+    let to_src = |r: &super::encode::CachedResidues, off: usize, max: usize| match r {
         super::encode::CachedResidues::Narrow(lo, hi) => {
-            assert!(a_max < lo.len() && a_max < hi.len());
-            unsafe { CachedSrc::Narrow(lo.as_ptr().add(a_off), hi.as_ptr().add(a_off)) }
+            assert!(max < lo.len() && max < hi.len());
+            unsafe { CachedSrc::Narrow(lo.as_ptr().add(off), hi.as_ptr().add(off)) }
         }
         super::encode::CachedResidues::Wide(w) => {
-            assert!(a_max < w.len());
-            unsafe { CachedSrc::Wide(w.as_ptr().add(a_off)) }
+            assert!(max < w.len());
+            unsafe { CachedSrc::Wide(w.as_ptr().add(off)) }
         }
     };
-    let src_b = match rb {
-        super::encode::CachedResidues::Narrow(lo, hi) => {
-            assert!(b_max < lo.len() && b_max < hi.len());
-            unsafe { CachedSrc::Narrow(lo.as_ptr().add(b_off), hi.as_ptr().add(b_off)) }
-        }
-        super::encode::CachedResidues::Wide(w) => {
-            assert!(b_max < w.len());
-            unsafe { CachedSrc::Wide(w.as_ptr().add(b_off)) }
-        }
-    };
+    let src_a = to_src(ra, a_off, a_max);
+    let src_b = to_src(rb, b_off, b_max);
 
-    let mc_max = m.min(MC);
-    let nc_max = n.min(NC);
+    let mc_max = m.min(P_MC);
+    let nc_max = n.min(P_NC);
     let kc_max = k.min(KC);
-    let a_need = mc_max.div_ceil(MR) * MR * kc_max;
-    let b_need = nc_max.div_ceil(NR) * NR * kc_max;
+    let a_need = mc_max.div_ceil(P_MR) * P_MR * kc_max;
+    let b_need = nc_max.div_ceil(P_NR) * P_NR * kc_max;
 
-    let mut run = |pack_a: &mut [f64], pack_b: &mut [f64]| {
+    with_pack_buf(a_need, b_need, |pack_a, pack_b| {
         let mut jc = 0;
         while jc < n {
-            let nc = (n - jc).min(NC);
+            let nc = (n - jc).min(P_NC);
             let mut pc = 0;
             while pc < k {
                 let kc = (k - pc).min(KC);
                 let add = accumulate || pc > 0;
                 unsafe {
                     if tb == b'N' {
-                        pack_cached_transposed_avx2::<NR>(nc, kc, src_b, ldb, jc, pc, pack_b.as_mut_ptr());
+                        pack_cached_transposed_avx2::<P_NR>(
+                            nc,
+                            kc,
+                            src_b,
+                            ldb,
+                            jc,
+                            pc,
+                            pack_b.as_mut_ptr(),
+                        );
+                    } else if AVX512 {
+                        pack_cached_contig_avx512f::<P_NR>(
+                            nc,
+                            kc,
+                            src_b,
+                            ldb,
+                            jc,
+                            pc,
+                            pack_b.as_mut_ptr(),
+                        );
                     } else {
-                        pack_cached_contig_avx2::<NR>(nc, kc, src_b, ldb, jc, pc, pack_b.as_mut_ptr());
+                        pack_cached_contig_avx2::<P_NR>(
+                            nc,
+                            kc,
+                            src_b,
+                            ldb,
+                            jc,
+                            pc,
+                            pack_b.as_mut_ptr(),
+                        );
                     }
                 }
                 let mut ic = 0;
                 while ic < m {
-                    let mc = (m - ic).min(MC);
+                    let mc = (m - ic).min(P_MC);
                     unsafe {
                         if ta == b'N' {
-                            pack_cached_contig_avx2::<MR>(mc, kc, src_a, lda, ic, pc, pack_a.as_mut_ptr());
+                            if AVX512 {
+                                pack_cached_contig_avx512f::<P_MR>(
+                                    mc,
+                                    kc,
+                                    src_a,
+                                    lda,
+                                    ic,
+                                    pc,
+                                    pack_a.as_mut_ptr(),
+                                );
+                            } else {
+                                pack_cached_contig_avx2::<P_MR>(
+                                    mc,
+                                    kc,
+                                    src_a,
+                                    lda,
+                                    ic,
+                                    pc,
+                                    pack_a.as_mut_ptr(),
+                                );
+                            }
                         } else {
-                            pack_cached_transposed_avx2::<MR>(mc, kc, src_a, lda, ic, pc, pack_a.as_mut_ptr());
+                            pack_cached_transposed_avx2::<P_MR>(
+                                mc,
+                                kc,
+                                src_a,
+                                lda,
+                                ic,
+                                pc,
+                                pack_a.as_mut_ptr(),
+                            );
                         }
                     }
                     let mut jr = 0;
                     while jr < nc {
-                        let rn = (nc - jr).min(NR);
-                        let pb = &pack_b[(jr / NR) * (kc * NR)..];
+                        let rn = (nc - jr).min(P_NR);
+                        let pb = &pack_b[(jr / P_NR) * (kc * P_NR)..];
                         let mut ir = 0;
                         while ir < mc {
-                            let rm = (mc - ir).min(MR);
-                            let pa = &pack_a[(ir / MR) * (kc * MR)..];
+                            let rm = (mc - ir).min(P_MR);
+                            let pa = &pack_a[(ir / P_MR) * (kc * P_MR)..];
                             let c_off = (ic + ir) + (jc + jr) * ldc;
                             unsafe {
-                                if rm <= 4 {
-                                    kernel_4x4_avx2_fma(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                } else if rm <= 8 {
-                                    kernel_8x4_avx2_fma(
+                                if AVX512 {
+                                    dispatch_avx512f_kernel(
                                         kc,
                                         pa.as_ptr(),
                                         pb.as_ptr(),
@@ -1961,7 +1667,7 @@ pub(super) fn gemm_cached_avx2(
                                         add,
                                     );
                                 } else {
-                                    kernel_12x4_avx2_fma(
+                                    dispatch_avx2_kernel(
                                         kc,
                                         pa.as_ptr(),
                                         pb.as_ptr(),
@@ -1973,566 +1679,169 @@ pub(super) fn gemm_cached_avx2(
                                     );
                                 }
                             }
-                            ir += MR;
+                            ir += P_MR;
                         }
-                        jr += NR;
+                        jr += P_NR;
                     }
-                    ic += MC;
+                    ic += P_MC;
                 }
                 pc += KC;
             }
-            jc += NC;
-        }
-    };
-
-    let ran = PACK.try_with(|cell| {
-        if let Ok(mut buf) = cell.try_borrow_mut() {
-            buf.ensure(a_need, b_need);
-            let PackBuf { a, b } = &mut *buf;
-            run(a, b);
-            true
-        } else {
-            false
+            jc += P_NC;
         }
     });
-    if !matches!(ran, Ok(true)) {
-        let mut pack_a = vec![0.0; a_need];
-        let mut pack_b = vec![0.0; b_need];
-        run(&mut pack_a, &mut pack_b);
-    }
 }
 
-/// Fused decode + 4×4 transposed packing from [`super::encode::CachedResidues`] into
-/// `P`-wide micro-panels (`P` multiple of 4: `MR512 = 24` for `ta == 'T'` or
-/// `NR512 = 8` for `tb == 'N'`). Eliminates the intermediate `f64` decode buffer.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn pack_cached_transposed_avx512f<const P: usize>(
-    outer: usize,
-    kc: usize,
-    src: CachedSrc,
-    ld: usize,
-    oc: usize,
-    pc: usize,
-    dst: *mut f64,
-) {
-    pack_cached_transposed_avx2::<P>(outer, kc, src, ld, oc, pc, dst);
-}
+macro_rules! def_avx512_kernel {
+    (
+        $name:ident,
+        $rows:expr,
+        $(($r:expr, $a:ident, $c0:ident, $c1:ident, $c2:ident, $c3:ident, $c4:ident, $c5:ident, $c6:ident, $c7:ident)),+ $(,)?
+    ) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $name(
+            k: usize,
+            mut pa: *const f64,
+            mut pb: *const f64,
+            c: *mut f64,
+            ldc: usize,
+            rm: usize,
+            rn: usize,
+            accumulate: bool,
+        ) {
+            use std::arch::x86_64::*;
+            let z = _mm512_setzero_pd();
+            $(let (mut $c0, mut $c1, mut $c2, mut $c3, mut $c4, mut $c5, mut $c6, mut $c7) =
+                (z, z, z, z, z, z, z, z);)+
 
-/// Fused AVX-512F GEMM reading directly from compact [`super::encode::CachedResidues`]
-/// operands into `PACK` micro-panels without intermediate `f64` decode buffers.
-///
-/// Caller must ensure `has_avx512f() && avx2()`.
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn gemm_cached_avx512f(
-    ta: u8,
-    tb: u8,
-    m: usize,
-    n: usize,
-    k: usize,
-    ra: &super::encode::CachedResidues,
-    a_off: usize,
-    lda: usize,
-    rb: &super::encode::CachedResidues,
-    b_off: usize,
-    ldb: usize,
-    c: &mut [f64],
-    ldc: usize,
-    accumulate: bool,
-) {
-    let (ta, tb) = (ta.to_ascii_uppercase(), tb.to_ascii_uppercase());
-    assert!(matches!(ta, b'N' | b'T') && matches!(tb, b'N' | b'T'));
-    if m == 0 || n == 0 {
-        return;
-    }
-    assert!(ldc >= m);
-    assert!((m - 1) + (n - 1) * ldc < c.len());
-    if k == 0 {
-        if !accumulate {
-            for col in c.chunks_mut(ldc.max(1)).take(n) {
-                col[..m].fill(0.0);
+            macro_rules! step {
+                () => {
+                    $(let $a = _mm512_loadu_pd(pa.add($r * 8));)+
+                    let b0 = _mm512_set1_pd(*pb);
+                    $($c0 = _mm512_fmadd_pd($a, b0, $c0);)+
+                    let b1 = _mm512_set1_pd(*pb.add(1));
+                    $($c1 = _mm512_fmadd_pd($a, b1, $c1);)+
+                    let b2 = _mm512_set1_pd(*pb.add(2));
+                    $($c2 = _mm512_fmadd_pd($a, b2, $c2);)+
+                    let b3 = _mm512_set1_pd(*pb.add(3));
+                    $($c3 = _mm512_fmadd_pd($a, b3, $c3);)+
+                    let b4 = _mm512_set1_pd(*pb.add(4));
+                    $($c4 = _mm512_fmadd_pd($a, b4, $c4);)+
+                    let b5 = _mm512_set1_pd(*pb.add(5));
+                    $($c5 = _mm512_fmadd_pd($a, b5, $c5);)+
+                    let b6 = _mm512_set1_pd(*pb.add(6));
+                    $($c6 = _mm512_fmadd_pd($a, b6, $c6);)+
+                    let b7 = _mm512_set1_pd(*pb.add(7));
+                    $($c7 = _mm512_fmadd_pd($a, b7, $c7);)+
+                    pa = pa.add(MR512);
+                    pb = pb.add(NR512);
+                };
             }
-        }
-        return;
-    }
-    assert!(lda >= if ta == b'N' { m } else { k });
-    assert!(ldb >= if tb == b'N' { k } else { n });
 
-    let a_max = a_off
-        + if ta == b'N' {
-            (m - 1) + (k - 1) * lda
-        } else {
-            (k - 1) + (m - 1) * lda
-        };
-    let b_max = b_off
-        + if tb == b'N' {
-            (k - 1) + (n - 1) * ldb
-        } else {
-            (n - 1) + (k - 1) * ldb
-        };
+            let mut p = k;
+            while p >= 4 {
+                step!();
+                step!();
+                step!();
+                step!();
+                p -= 4;
+            }
+            while p > 0 {
+                step!();
+                p -= 1;
+            }
 
-    let src_a = match ra {
-        super::encode::CachedResidues::Narrow(lo, hi) => {
-            assert!(a_max < lo.len() && a_max < hi.len());
-            // SAFETY: `a_max < lo.len()` and `a_max < hi.len()`, so `a_off <= a_max` is in bounds.
-            unsafe { CachedSrc::Narrow(lo.as_ptr().add(a_off), hi.as_ptr().add(a_off)) }
-        }
-        super::encode::CachedResidues::Wide(w) => {
-            assert!(a_max < w.len());
-            // SAFETY: `a_max < w.len()`, so `a_off <= a_max` is in bounds.
-            unsafe { CachedSrc::Wide(w.as_ptr().add(a_off)) }
-        }
-    };
-    let src_b = match rb {
-        super::encode::CachedResidues::Narrow(lo, hi) => {
-            assert!(b_max < lo.len() && b_max < hi.len());
-            // SAFETY: `b_max < lo.len()` and `b_max < hi.len()`, so `b_off <= b_max` is in bounds.
-            unsafe { CachedSrc::Narrow(lo.as_ptr().add(b_off), hi.as_ptr().add(b_off)) }
-        }
-        super::encode::CachedResidues::Wide(w) => {
-            assert!(b_max < w.len());
-            // SAFETY: `b_max < w.len()`, so `b_off <= b_max` is in bounds.
-            unsafe { CachedSrc::Wide(w.as_ptr().add(b_off)) }
-        }
-    };
-
-    let mc_max = m.min(MC512);
-    let nc_max = n.min(NC512);
-    let kc_max = k.min(KC);
-    let a_need = mc_max.div_ceil(MR512) * MR512 * kc_max;
-    let b_need = nc_max.div_ceil(NR512) * NR512 * kc_max;
-
-    let mut run = |pack_a: &mut [f64], pack_b: &mut [f64]| {
-        let mut jc = 0;
-        while jc < n {
-            let nc = (n - jc).min(NC512);
-            let mut pc = 0;
-            while pc < k {
-                let kc = (k - pc).min(KC);
-                let add = accumulate || pc > 0;
-                unsafe {
-                    if tb == b'N' {
-                        pack_cached_transposed_avx512f::<NR512>(nc, kc, src_b, ldb, jc, pc, pack_b.as_mut_ptr());
+            let cols = [
+                [$($c0),+],
+                [$($c1),+],
+                [$($c2),+],
+                [$($c3),+],
+                [$($c4),+],
+                [$($c5),+],
+                [$($c6),+],
+                [$($c7),+],
+            ];
+            if rm == $rows && rn == NR512 {
+                for (j, col) in cols.into_iter().enumerate() {
+                    let dst = c.add(j * ldc);
+                    if accumulate {
+                        for (g, v) in col.into_iter().enumerate() {
+                            _mm512_storeu_pd(dst.add(g * 8), _mm512_add_pd(_mm512_loadu_pd(dst.add(g * 8)), v));
+                        }
                     } else {
-                        pack_cached_contig_avx512f::<NR512>(nc, kc, src_b, ldb, jc, pc, pack_b.as_mut_ptr());
-                    }
-                }
-                let mut ic = 0;
-                while ic < m {
-                    let mc = (m - ic).min(MC512);
-                    unsafe {
-                        if ta == b'N' {
-                            pack_cached_contig_avx512f::<MR512>(mc, kc, src_a, lda, ic, pc, pack_a.as_mut_ptr());
-                        } else {
-                            pack_cached_transposed_avx512f::<MR512>(mc, kc, src_a, lda, ic, pc, pack_a.as_mut_ptr());
+                        for (g, v) in col.into_iter().enumerate() {
+                            _mm512_storeu_pd(dst.add(g * 8), v);
                         }
                     }
-                    let mut jr = 0;
-                    while jr < nc {
-                        let rn = (nc - jr).min(NR512);
-                        let pb = &pack_b[(jr / NR512) * (kc * NR512)..];
-                        let mut ir = 0;
-                        while ir < mc {
-                            let rm = (mc - ir).min(MR512);
-                            let pa = &pack_a[(ir / MR512) * (kc * MR512)..];
-                            let c_off = (ic + ir) + (jc + jr) * ldc;
-                            unsafe {
-                                if rm <= 8 {
-                                    kernel_8x8_avx512f(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                } else if rm <= 16 {
-                                    kernel_16x8_avx512f(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                } else {
-                                    kernel_24x8_avx512f(
-                                        kc,
-                                        pa.as_ptr(),
-                                        pb.as_ptr(),
-                                        c.as_mut_ptr().add(c_off),
-                                        ldc,
-                                        rm,
-                                        rn,
-                                        add,
-                                    );
-                                }
-                            }
-                            ir += MR512;
-                        }
-                        jr += NR512;
-                    }
-                    ic += MC512;
                 }
-                pc += KC;
+            } else {
+                let mut tmp = [0.0f64; $rows * NR512];
+                for (j, col) in cols.into_iter().enumerate() {
+                    let tp = tmp.as_mut_ptr().add(j * $rows);
+                    for (g, v) in col.into_iter().enumerate() {
+                        _mm512_storeu_pd(tp.add(g * 8), v);
+                    }
+                }
+                for j in 0..rn {
+                    let dst = c.add(j * ldc);
+                    let tcol = j * $rows;
+                    if accumulate {
+                        for i in 0..rm {
+                            *dst.add(i) += tmp[tcol + i];
+                        }
+                    } else {
+                        std::ptr::copy_nonoverlapping(tmp.as_ptr().add(tcol), dst, rm);
+                    }
+                }
             }
-            jc += NC512;
         }
     };
-
-    let ran = PACK.try_with(|cell| {
-        if let Ok(mut buf) = cell.try_borrow_mut() {
-            buf.ensure(a_need, b_need);
-            let PackBuf { a: pa, b: pb } = &mut *buf;
-            run(&mut pa[..a_need], &mut pb[..b_need]);
-            true
-        } else {
-            false
-        }
-    });
-    if !matches!(ran, Ok(true)) {
-        let mut pa = vec![0.0; a_need];
-        let mut pb = vec![0.0; b_need];
-        run(&mut pa, &mut pb);
-    }
 }
 
-/// 24×8 AVX-512F microkernel: 24 ZMM accumulators (3 row-groups × 8 cols), 0 register spills.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+def_avx512_kernel!(
+    kernel_24x8_avx512f,
+    24,
+    (0, a0, c00, c01, c02, c03, c04, c05, c06, c07),
+    (1, a1, c10, c11, c12, c13, c14, c15, c16, c17),
+    (2, a2, c20, c21, c22, c23, c24, c25, c26, c27),
+);
+#[cfg(target_arch = "x86_64")]
+def_avx512_kernel!(
+    kernel_16x8_avx512f,
+    16,
+    (0, a0, c00, c01, c02, c03, c04, c05, c06, c07),
+    (1, a1, c10, c11, c12, c13, c14, c15, c16, c17),
+);
+#[cfg(target_arch = "x86_64")]
+def_avx512_kernel!(
+    kernel_8x8_avx512f,
+    8,
+    (0, a0, c00, c01, c02, c03, c04, c05, c06, c07),
+);
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn kernel_24x8_avx512f(
+unsafe fn dispatch_avx512f_kernel(
     k: usize,
-    mut pa: *const f64,
-    mut pb: *const f64,
+    pa: *const f64,
+    pb: *const f64,
     c: *mut f64,
     ldc: usize,
     rm: usize,
     rn: usize,
     accumulate: bool,
 ) {
-    use std::arch::x86_64::*;
-    let z = _mm512_setzero_pd();
-    let (mut c00, mut c10, mut c20) = (z, z, z);
-    let (mut c01, mut c11, mut c21) = (z, z, z);
-    let (mut c02, mut c12, mut c22) = (z, z, z);
-    let (mut c03, mut c13, mut c23) = (z, z, z);
-    let (mut c04, mut c14, mut c24) = (z, z, z);
-    let (mut c05, mut c15, mut c25) = (z, z, z);
-    let (mut c06, mut c16, mut c26) = (z, z, z);
-    let (mut c07, mut c17, mut c27) = (z, z, z);
-
-    macro_rules! step {
-        () => {
-            let a0 = _mm512_loadu_pd(pa);
-            let a1 = _mm512_loadu_pd(pa.add(8));
-            let a2 = _mm512_loadu_pd(pa.add(16));
-
-            let b0 = _mm512_set1_pd(*pb);
-            c00 = _mm512_fmadd_pd(a0, b0, c00);
-            c10 = _mm512_fmadd_pd(a1, b0, c10);
-            c20 = _mm512_fmadd_pd(a2, b0, c20);
-
-            let b1 = _mm512_set1_pd(*pb.add(1));
-            c01 = _mm512_fmadd_pd(a0, b1, c01);
-            c11 = _mm512_fmadd_pd(a1, b1, c11);
-            c21 = _mm512_fmadd_pd(a2, b1, c21);
-
-            let b2 = _mm512_set1_pd(*pb.add(2));
-            c02 = _mm512_fmadd_pd(a0, b2, c02);
-            c12 = _mm512_fmadd_pd(a1, b2, c12);
-            c22 = _mm512_fmadd_pd(a2, b2, c22);
-
-            let b3 = _mm512_set1_pd(*pb.add(3));
-            c03 = _mm512_fmadd_pd(a0, b3, c03);
-            c13 = _mm512_fmadd_pd(a1, b3, c13);
-            c23 = _mm512_fmadd_pd(a2, b3, c23);
-
-            let b4 = _mm512_set1_pd(*pb.add(4));
-            c04 = _mm512_fmadd_pd(a0, b4, c04);
-            c14 = _mm512_fmadd_pd(a1, b4, c14);
-            c24 = _mm512_fmadd_pd(a2, b4, c24);
-
-            let b5 = _mm512_set1_pd(*pb.add(5));
-            c05 = _mm512_fmadd_pd(a0, b5, c05);
-            c15 = _mm512_fmadd_pd(a1, b5, c15);
-            c25 = _mm512_fmadd_pd(a2, b5, c25);
-
-            let b6 = _mm512_set1_pd(*pb.add(6));
-            c06 = _mm512_fmadd_pd(a0, b6, c06);
-            c16 = _mm512_fmadd_pd(a1, b6, c16);
-            c26 = _mm512_fmadd_pd(a2, b6, c26);
-
-            let b7 = _mm512_set1_pd(*pb.add(7));
-            c07 = _mm512_fmadd_pd(a0, b7, c07);
-            c17 = _mm512_fmadd_pd(a1, b7, c17);
-            c27 = _mm512_fmadd_pd(a2, b7, c27);
-
-            pa = pa.add(MR512);
-            pb = pb.add(NR512);
-        };
-    }
-
-    let mut p = k;
-    while p >= 4 {
-        step!();
-        step!();
-        step!();
-        step!();
-        p -= 4;
-    }
-    while p > 0 {
-        step!();
-        p -= 1;
-    }
-
-    let cols = [
-        (c00, c10, c20),
-        (c01, c11, c21),
-        (c02, c12, c22),
-        (c03, c13, c23),
-        (c04, c14, c24),
-        (c05, c15, c25),
-        (c06, c16, c26),
-        (c07, c17, c27),
-    ];
-    if rm == MR512 && rn == NR512 {
-        for (j, (v0, v1, v2)) in cols.into_iter().enumerate() {
-            let dst = c.add(j * ldc);
-            if accumulate {
-                _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), v0));
-                _mm512_storeu_pd(dst.add(8), _mm512_add_pd(_mm512_loadu_pd(dst.add(8)), v1));
-                _mm512_storeu_pd(dst.add(16), _mm512_add_pd(_mm512_loadu_pd(dst.add(16)), v2));
-            } else {
-                _mm512_storeu_pd(dst, v0);
-                _mm512_storeu_pd(dst.add(8), v1);
-                _mm512_storeu_pd(dst.add(16), v2);
-            }
-        }
+    if rm <= 8 {
+        kernel_8x8_avx512f(k, pa, pb, c, ldc, rm, rn, accumulate);
+    } else if rm <= 16 {
+        kernel_16x8_avx512f(k, pa, pb, c, ldc, rm, rn, accumulate);
     } else {
-        let mut tmp = [0.0f64; MR512 * NR512];
-        for (j, (v0, v1, v2)) in cols.into_iter().enumerate() {
-            let tp = tmp.as_mut_ptr().add(j * MR512);
-            _mm512_storeu_pd(tp, v0);
-            _mm512_storeu_pd(tp.add(8), v1);
-            _mm512_storeu_pd(tp.add(16), v2);
-        }
-        for j in 0..rn {
-            let dst = c.add(j * ldc);
-            let tcol = j * MR512;
-            if accumulate {
-                for i in 0..rm {
-                    *dst.add(i) += tmp[tcol + i];
-                }
-            } else {
-                std::ptr::copy_nonoverlapping(tmp.as_ptr().add(tcol), dst, rm);
-            }
-        }
-    }
-}
-
-/// 16×8 AVX-512F tail kernel for `9 <= rm <= 16`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_16x8_avx512f(
-    k: usize,
-    mut pa: *const f64,
-    mut pb: *const f64,
-    c: *mut f64,
-    ldc: usize,
-    rm: usize,
-    rn: usize,
-    accumulate: bool,
-) {
-    use std::arch::x86_64::*;
-    let z = _mm512_setzero_pd();
-    let (mut c00, mut c10) = (z, z);
-    let (mut c01, mut c11) = (z, z);
-    let (mut c02, mut c12) = (z, z);
-    let (mut c03, mut c13) = (z, z);
-    let (mut c04, mut c14) = (z, z);
-    let (mut c05, mut c15) = (z, z);
-    let (mut c06, mut c16) = (z, z);
-    let (mut c07, mut c17) = (z, z);
-
-    macro_rules! step {
-        () => {
-            let a0 = _mm512_loadu_pd(pa);
-            let a1 = _mm512_loadu_pd(pa.add(8));
-
-            let b0 = _mm512_set1_pd(*pb);
-            c00 = _mm512_fmadd_pd(a0, b0, c00);
-            c10 = _mm512_fmadd_pd(a1, b0, c10);
-
-            let b1 = _mm512_set1_pd(*pb.add(1));
-            c01 = _mm512_fmadd_pd(a0, b1, c01);
-            c11 = _mm512_fmadd_pd(a1, b1, c11);
-
-            let b2 = _mm512_set1_pd(*pb.add(2));
-            c02 = _mm512_fmadd_pd(a0, b2, c02);
-            c12 = _mm512_fmadd_pd(a1, b2, c12);
-
-            let b3 = _mm512_set1_pd(*pb.add(3));
-            c03 = _mm512_fmadd_pd(a0, b3, c03);
-            c13 = _mm512_fmadd_pd(a1, b3, c13);
-
-            let b4 = _mm512_set1_pd(*pb.add(4));
-            c04 = _mm512_fmadd_pd(a0, b4, c04);
-            c14 = _mm512_fmadd_pd(a1, b4, c14);
-
-            let b5 = _mm512_set1_pd(*pb.add(5));
-            c05 = _mm512_fmadd_pd(a0, b5, c05);
-            c15 = _mm512_fmadd_pd(a1, b5, c15);
-
-            let b6 = _mm512_set1_pd(*pb.add(6));
-            c06 = _mm512_fmadd_pd(a0, b6, c06);
-            c16 = _mm512_fmadd_pd(a1, b6, c16);
-
-            let b7 = _mm512_set1_pd(*pb.add(7));
-            c07 = _mm512_fmadd_pd(a0, b7, c07);
-            c17 = _mm512_fmadd_pd(a1, b7, c17);
-
-            pa = pa.add(MR512);
-            pb = pb.add(NR512);
-        };
-    }
-
-    let mut p = k;
-    while p >= 4 {
-        step!();
-        step!();
-        step!();
-        step!();
-        p -= 4;
-    }
-    while p > 0 {
-        step!();
-        p -= 1;
-    }
-
-    let cols = [
-        (c00, c10),
-        (c01, c11),
-        (c02, c12),
-        (c03, c13),
-        (c04, c14),
-        (c05, c15),
-        (c06, c16),
-        (c07, c17),
-    ];
-    if rm == 16 && rn == NR512 {
-        for (j, (v0, v1)) in cols.into_iter().enumerate() {
-            let dst = c.add(j * ldc);
-            if accumulate {
-                _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), v0));
-                _mm512_storeu_pd(dst.add(8), _mm512_add_pd(_mm512_loadu_pd(dst.add(8)), v1));
-            } else {
-                _mm512_storeu_pd(dst, v0);
-                _mm512_storeu_pd(dst.add(8), v1);
-            }
-        }
-    } else {
-        let mut tmp = [0.0f64; 16 * NR512];
-        for (j, (v0, v1)) in cols.into_iter().enumerate() {
-            let tp = tmp.as_mut_ptr().add(j * 16);
-            _mm512_storeu_pd(tp, v0);
-            _mm512_storeu_pd(tp.add(8), v1);
-        }
-        for j in 0..rn {
-            let dst = c.add(j * ldc);
-            let tcol = j * 16;
-            if accumulate {
-                for i in 0..rm {
-                    *dst.add(i) += tmp[tcol + i];
-                }
-            } else {
-                std::ptr::copy_nonoverlapping(tmp.as_ptr().add(tcol), dst, rm);
-            }
-        }
-    }
-}
-
-/// 8×8 AVX-512F tail kernel for `1 <= rm <= 8`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_8x8_avx512f(
-    k: usize,
-    mut pa: *const f64,
-    mut pb: *const f64,
-    c: *mut f64,
-    ldc: usize,
-    rm: usize,
-    rn: usize,
-    accumulate: bool,
-) {
-    use std::arch::x86_64::*;
-    let z = _mm512_setzero_pd();
-    let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
-    let (mut c4, mut c5, mut c6, mut c7) = (z, z, z, z);
-
-    macro_rules! step {
-        () => {
-            let a0 = _mm512_loadu_pd(pa);
-            c0 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb), c0);
-            c1 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(1)), c1);
-            c2 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(2)), c2);
-            c3 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(3)), c3);
-            c4 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(4)), c4);
-            c5 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(5)), c5);
-            c6 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(6)), c6);
-            c7 = _mm512_fmadd_pd(a0, _mm512_set1_pd(*pb.add(7)), c7);
-            pa = pa.add(MR512);
-            pb = pb.add(NR512);
-        };
-    }
-
-    let mut p = k;
-    while p >= 4 {
-        step!();
-        step!();
-        step!();
-        step!();
-        p -= 4;
-    }
-    while p > 0 {
-        step!();
-        p -= 1;
-    }
-
-    let cols = [c0, c1, c2, c3, c4, c5, c6, c7];
-    if rm == 8 && rn == NR512 {
-        for (j, v0) in cols.into_iter().enumerate() {
-            let dst = c.add(j * ldc);
-            if accumulate {
-                _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), v0));
-            } else {
-                _mm512_storeu_pd(dst, v0);
-            }
-        }
-    } else {
-        let mut tmp = [0.0f64; 8 * NR512];
-        for (j, v0) in cols.into_iter().enumerate() {
-            _mm512_storeu_pd(tmp.as_mut_ptr().add(j * 8), v0);
-        }
-        for j in 0..rn {
-            let dst = c.add(j * ldc);
-            let tcol = j * 8;
-            if accumulate {
-                for i in 0..rm {
-                    *dst.add(i) += tmp[tcol + i];
-                }
-            } else {
-                std::ptr::copy_nonoverlapping(tmp.as_ptr().add(tcol), dst, rm);
-            }
-        }
+        kernel_24x8_avx512f(k, pa, pb, c, ldc, rm, rn, accumulate);
     }
 }
 
@@ -2687,12 +1996,12 @@ mod tests {
                     unsafe {
                         #[cfg(target_arch = "x86_64")]
                         if crate::algebra::has_avx512f() {
-                            pack_b_panel::<NR512>(b'N', k, n, b.as_ptr(), k, 0, 0, pb.as_mut_ptr());
+                            pack_panel::<NR512>(false, n, k, b.as_ptr(), k, 0, 0, pb.as_mut_ptr());
                         } else {
-                            pack_b_panel::<NR>(b'N', k, n, b.as_ptr(), k, 0, 0, pb.as_mut_ptr());
+                            pack_panel::<NR>(false, n, k, b.as_ptr(), k, 0, 0, pb.as_mut_ptr());
                         }
                         #[cfg(not(target_arch = "x86_64"))]
-                        pack_b_panel::<NR>(b'N', k, n, b.as_ptr(), k, 0, 0, pb.as_mut_ptr());
+                        pack_panel::<NR>(false, n, k, b.as_ptr(), k, 0, 0, pb.as_mut_ptr());
                     };
                     let mut c = vec![0.0; ldc * n];
                     gemm_prepacked_crt(m, n, k, &pa, &pb, &mut c, ldc);

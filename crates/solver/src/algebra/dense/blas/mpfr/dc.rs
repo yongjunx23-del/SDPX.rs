@@ -1018,6 +1018,106 @@ fn warm_start_mp<const M: usize, const H: usize>(
     Some(tau)
 }
 
+/// Precision-lifting warm-start ladder (128 -> 256 -> 512 bit) shared by the
+/// outermost and interior secular root solvers. Updates `tau` in place and
+/// returns whether the final rung just below working precision succeeded.
+#[allow(clippy::too_many_arguments)]
+fn warm_start_ladder<const N: usize>(
+    z2_m2: &[F<2>],
+    z2_m4: &[F<4>],
+    z2_m8: &[F<8>],
+    rho: F<N>,
+    k: usize,
+    lo: F<N>,
+    hi: F<N>,
+    tau: &mut F<N>,
+    sc: &mut SecularScratch<N>,
+) -> bool {
+    let r = sc.delta.len();
+    let mut warm_lifted = false;
+    if N >= 4 && !z2_m2.is_empty() {
+        for j in 0..r {
+            sc.low2_delta[j] = sc.delta[j].to_precision::<2>();
+        }
+        let mut empty_h: [F<2>; 0] = [];
+        if let Some(t2) = warm_start_mp::<2, 2>(
+            &sc.low2_delta,
+            z2_m2,
+            None,
+            rho.to_precision::<2>(),
+            k,
+            lo.to_precision::<2>(),
+            hi.to_precision::<2>(),
+            tau.to_precision::<2>(),
+            1,
+            &mut sc.low2_invs,
+            &mut sc.low2_invs2,
+            &mut empty_h,
+        ) {
+            let lifted = t2.to_precision::<N>();
+            if lifted > lo && lifted < hi && lifted.is_finite() {
+                *tau = lifted;
+                if N == 4 {
+                    warm_lifted = true;
+                }
+            }
+        }
+    }
+    if N >= 8 && !z2_m4.is_empty() {
+        for j in 0..r {
+            sc.low4_delta[j] = sc.delta[j].to_precision::<4>();
+        }
+        if let Some(t4) = warm_start_mp::<4, 2>(
+            &sc.low4_delta,
+            z2_m4,
+            Some(z2_m2),
+            rho.to_precision::<4>(),
+            k,
+            lo.to_precision::<4>(),
+            hi.to_precision::<4>(),
+            tau.to_precision::<4>(),
+            1,
+            &mut sc.low4_invs,
+            &mut sc.low4_invs2,
+            &mut sc.low2_invs2,
+        ) {
+            let lifted = t4.to_precision::<N>();
+            if lifted > lo && lifted < hi && lifted.is_finite() {
+                *tau = lifted;
+                if N == 8 {
+                    warm_lifted = true;
+                }
+            }
+        }
+    }
+    if N >= 12 && !z2_m8.is_empty() {
+        for j in 0..r {
+            sc.low8_delta[j] = sc.delta[j].to_precision::<8>();
+        }
+        if let Some(t8) = warm_start_mp::<8, 4>(
+            &sc.low8_delta,
+            z2_m8,
+            Some(z2_m4),
+            rho.to_precision::<8>(),
+            k,
+            lo.to_precision::<8>(),
+            hi.to_precision::<8>(),
+            tau.to_precision::<8>(),
+            1,
+            &mut sc.low8_invs,
+            &mut sc.low8_invs2,
+            &mut sc.low4_invs2,
+        ) {
+            let lifted = t8.to_precision::<N>();
+            if lifted > lo && lifted < hi && lifted.is_finite() {
+                *tau = lifted;
+                warm_lifted = true;
+            }
+        }
+    }
+    warm_lifted
+}
+
 /// Fast `f64` warm-start for an interior or outermost secular root in shifted
 /// coordinates `tau in (lo, hi)`. Returns `Some(tau)` accurate to ~50 bits so
 /// the subsequent MPFR cubic rational solver finishes in 2–3 iterations.
@@ -1192,87 +1292,7 @@ fn solve_secular_root<const N: usize>(
             .and_then(F::from_f64)
             .filter(|&t| t > lo && t < hi && t.is_finite())
             .unwrap_or(rho * half);
-        let mut warm_lifted = false;
-        if N >= 4 && !z2_m2.is_empty() {
-            for j in 0..r {
-                sc.low2_delta[j] = sc.delta[j].to_precision::<2>();
-            }
-            let mut empty_h: [F<2>; 0] = [];
-            if let Some(t2) = warm_start_mp::<2, 2>(
-                &sc.low2_delta,
-                z2_m2,
-                None,
-                rho.to_precision::<2>(),
-                k,
-                lo.to_precision::<2>(),
-                hi.to_precision::<2>(),
-                tau.to_precision::<2>(),
-                1,
-                &mut sc.low2_invs,
-                &mut sc.low2_invs2,
-                &mut empty_h,
-            ) {
-                let lifted = t2.to_precision::<N>();
-                if lifted > lo && lifted < hi && lifted.is_finite() {
-                    tau = lifted;
-                    if N == 4 {
-                        warm_lifted = true;
-                    }
-                }
-            }
-        }
-        if N >= 8 && !z2_m4.is_empty() {
-            for j in 0..r {
-                sc.low4_delta[j] = sc.delta[j].to_precision::<4>();
-            }
-            if let Some(t4) = warm_start_mp::<4, 2>(
-                &sc.low4_delta,
-                z2_m4,
-                Some(z2_m2),
-                rho.to_precision::<4>(),
-                k,
-                lo.to_precision::<4>(),
-                hi.to_precision::<4>(),
-                tau.to_precision::<4>(),
-                1,
-                &mut sc.low4_invs,
-                &mut sc.low4_invs2,
-                &mut sc.low2_invs2,
-            ) {
-                let lifted = t4.to_precision::<N>();
-                if lifted > lo && lifted < hi && lifted.is_finite() {
-                    tau = lifted;
-                    if N == 8 {
-                        warm_lifted = true;
-                    }
-                }
-            }
-        }
-        if N >= 12 && !z2_m8.is_empty() {
-            for j in 0..r {
-                sc.low8_delta[j] = sc.delta[j].to_precision::<8>();
-            }
-            if let Some(t8) = warm_start_mp::<8, 4>(
-                &sc.low8_delta,
-                z2_m8,
-                Some(z2_m4),
-                rho.to_precision::<8>(),
-                k,
-                lo.to_precision::<8>(),
-                hi.to_precision::<8>(),
-                tau.to_precision::<8>(),
-                1,
-                &mut sc.low8_invs,
-                &mut sc.low8_invs2,
-                &mut sc.low4_invs2,
-            ) {
-                let lifted = t8.to_precision::<N>();
-                if lifted > lo && lifted < hi && lifted.is_finite() {
-                    tau = lifted;
-                    warm_lifted = true;
-                }
-            }
-        }
+        let warm_lifted = warm_start_ladder(z2_m2, z2_m4, z2_m8, rho, k, lo, hi, &mut tau, sc);
 
         for iter in 0..max_iter {
             sc.shifted_inverses(tau)?;
@@ -1364,87 +1384,7 @@ fn solve_secular_root<const N: usize>(
         .and_then(F::from_f64)
         .filter(|&t| t > lo && t < hi && t.is_finite())
         .unwrap_or((lo + hi) * half);
-    let mut warm_lifted = false;
-    if N >= 4 && !z2_m2.is_empty() {
-        for j in 0..r {
-            sc.low2_delta[j] = sc.delta[j].to_precision::<2>();
-        }
-        let mut empty_h: [F<2>; 0] = [];
-        if let Some(t2) = warm_start_mp::<2, 2>(
-            &sc.low2_delta,
-            z2_m2,
-            None,
-            rho.to_precision::<2>(),
-            k,
-            lo.to_precision::<2>(),
-            hi.to_precision::<2>(),
-            tau.to_precision::<2>(),
-            1,
-            &mut sc.low2_invs,
-            &mut sc.low2_invs2,
-            &mut empty_h,
-        ) {
-            let lifted = t2.to_precision::<N>();
-            if lifted > lo && lifted < hi && lifted.is_finite() {
-                tau = lifted;
-                if N == 4 {
-                    warm_lifted = true;
-                }
-            }
-        }
-    }
-    if N >= 8 && !z2_m4.is_empty() {
-        for j in 0..r {
-            sc.low4_delta[j] = sc.delta[j].to_precision::<4>();
-        }
-        if let Some(t4) = warm_start_mp::<4, 2>(
-            &sc.low4_delta,
-            z2_m4,
-            Some(z2_m2),
-            rho.to_precision::<4>(),
-            k,
-            lo.to_precision::<4>(),
-            hi.to_precision::<4>(),
-            tau.to_precision::<4>(),
-            1,
-            &mut sc.low4_invs,
-            &mut sc.low4_invs2,
-            &mut sc.low2_invs2,
-        ) {
-            let lifted = t4.to_precision::<N>();
-            if lifted > lo && lifted < hi && lifted.is_finite() {
-                tau = lifted;
-                if N == 8 {
-                    warm_lifted = true;
-                }
-            }
-        }
-    }
-    if N >= 12 && !z2_m8.is_empty() {
-        for j in 0..r {
-            sc.low8_delta[j] = sc.delta[j].to_precision::<8>();
-        }
-        if let Some(t8) = warm_start_mp::<8, 4>(
-            &sc.low8_delta,
-            z2_m8,
-            Some(z2_m4),
-            rho.to_precision::<8>(),
-            k,
-            lo.to_precision::<8>(),
-            hi.to_precision::<8>(),
-            tau.to_precision::<8>(),
-            1,
-            &mut sc.low8_invs,
-            &mut sc.low8_invs2,
-            &mut sc.low4_invs2,
-        ) {
-            let lifted = t8.to_precision::<N>();
-            if lifted > lo && lifted < hi && lifted.is_finite() {
-                tau = lifted;
-                warm_lifted = true;
-            }
-        }
-    }
+    let warm_lifted = warm_start_ladder(z2_m2, z2_m4, z2_m8, rho, k, lo, hi, &mut tau, sc);
 
     for iter in 0..max_iter {
         sc.shifted_inverses(tau)?;

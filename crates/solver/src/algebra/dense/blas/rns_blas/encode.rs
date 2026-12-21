@@ -620,8 +620,9 @@ impl CongruenceX {
 /// residue loops are exact integer arithmetic in binary64, so their AVX2
 /// instances return the same bits.
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 pub(super) fn avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
+    crate::algebra::has_avx2()
 }
 
 /// Reduced residues of `m`'s entries for primes `q0..q1`: `sink(q - q0, r0,

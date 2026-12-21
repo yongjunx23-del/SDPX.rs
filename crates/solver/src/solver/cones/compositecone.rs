@@ -7,7 +7,6 @@ use crate::algebra::{triangular_number, CscMatrix};
 use cone_parallel::ConeThreading;
 pub(crate) use cone_parallel::SolveAffinityGuard;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::iter::zip;
 use std::ops::Range;
 
@@ -18,8 +17,8 @@ use std::ops::Range;
 pub struct CompositeCone<T: FloatT = f64> {
     cones: Vec<SupportedCone<T>>,
 
-    //Type count for each cone type
-    pub(crate) type_counts: HashMap<SupportedConeTag, usize>,
+    // Type count for each cone type, indexed by SupportedConeTag as usize.
+    pub(crate) type_counts: [usize; SupportedConeTag::COUNT],
 
     //overall size of the composite cone
     pub(crate) numel: usize,
@@ -56,11 +55,7 @@ where
         let ncones = types.len();
         let mut cones: Vec<SupportedCone<T>> = Vec::with_capacity(ncones);
 
-        // Count for the number of each cone type, indexed by SupportedConeTag
-        // NB: ideally we could fix max capacity here,  but Enum::variant_count is not
-        // yet a stable feature.  Capacity should be number of SupportedCone variants.
-        // See: https://github.com/rust-lang/rust/issues/73662
-        let mut type_counts = HashMap::new();
+        let mut type_counts = [0usize; SupportedConeTag::COUNT];
 
         // assumed symmetric to start
         let mut _is_symmetric = true;
@@ -74,7 +69,7 @@ where
             _is_symmetric = _is_symmetric && cone.is_symmetric();
 
             //increment type counts
-            *type_counts.entry(cone.as_tag()).or_insert(0) += 1;
+            type_counts[cone.as_tag() as usize] += 1;
 
             cones.push(cone);
         }
@@ -89,7 +84,7 @@ where
 
         let rng_cones = make_rng_cones(&cones);
         let rng_blocks = make_rng_blocks(&cones);
-        let mut previous = HashMap::new();
+        let mut previous = std::collections::HashMap::new();
         let mut psd_predecessors = Vec::new();
         for (i, cone) in cones.iter().enumerate() {
             if let SupportedCone::PSDTriangleCone(c) = cone {
@@ -1018,11 +1013,7 @@ where
         self.cones.iter_mut()
     }
     pub(crate) fn get_type_count(&self, tag: SupportedConeTag) -> usize {
-        if self.type_counts.contains_key(&tag) {
-            self.type_counts[&tag]
-        } else {
-            0
-        }
+        self.type_counts[tag as usize]
     }
 
     /// `update_scaling` whose idle cone-queue workers also run `tail`; every
@@ -1033,16 +1024,9 @@ where
         s: &[T],
         z: &[T],
         μ: T,
-        scaling_strategy: ScalingStrategy,
         tail: Vec<crate::algebra::Job<'_>>,
     ) -> bool {
-        self.scale_with_tail(
-            s,
-            z,
-            μ,
-            scaling_strategy,
-            Some(crate::algebra::TailJobs::new(tail)),
-        )
+        self.scale_with_tail(s, z, μ, Some(crate::algebra::TailJobs::new(tail)))
     }
 
     fn scale_with_tail(
@@ -1050,7 +1034,6 @@ where
         s: &[T],
         z: &[T],
         μ: T,
-        strategy: ScalingStrategy,
         tail: Option<crate::algebra::TailJobs<'_>>,
     ) -> bool {
         let world = self.mpi_world();
@@ -1077,7 +1060,7 @@ where
         };
         let threading = self.threading.as_ref().filter(|t| t.cone_workers > 1);
         let queued = if let Some(world) = world {
-            Some(self.update_scaling_sharded(world, s, z, μ, strategy, tail.as_ref()))
+            Some(self.update_scaling_sharded(world, s, z, μ, tail.as_ref()))
         } else {
             threading.and_then(|t| {
                 t.update_scaling(
@@ -1085,7 +1068,6 @@ where
                     s,
                     z,
                     μ,
-                    strategy,
                     tail.as_ref(),
                     |_, rows| skip(rows),
                     &[],
@@ -1101,12 +1083,12 @@ where
         let ok = if let Some(ok) = queued {
             ok
         } else if let Some(ok) = self.dispatch_parallel((), |cone, rows, ()| {
-            skip(&rows) || cone.update_scaling(&s[rows.clone()], &z[rows], μ, strategy)
+            skip(&rows) || cone.update_scaling(&s[rows.clone()], &z[rows], μ)
         }) {
             ok
         } else {
             self.cones.iter_mut().zip(&self.rng_cones).all(|(c, rows)| {
-                skip(rows) || c.update_scaling(&s[rows.clone()], &z[rows.clone()], μ, strategy)
+                skip(rows) || c.update_scaling(&s[rows.clone()], &z[rows.clone()], μ)
             })
         };
         if ok {
@@ -1145,12 +1127,6 @@ where
         //This should probably never be called
         //self.cones.iter().any(|cone| cone.is_sparse_expandable())
         unreachable!();
-    }
-
-    fn allows_primal_dual_scaling(&self) -> bool {
-        self.cones
-            .iter()
-            .all(|cone| cone.allows_primal_dual_scaling())
     }
 
     fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
@@ -1241,14 +1217,8 @@ where
         }
     }
 
-    fn update_scaling(
-        &mut self,
-        s: &[T],
-        z: &[T],
-        μ: T,
-        scaling_strategy: ScalingStrategy,
-    ) -> bool {
-        self.scale_with_tail(s, z, μ, scaling_strategy, None)
+    fn update_scaling(&mut self, s: &[T], z: &[T], μ: T) -> bool {
+        self.scale_with_tail(s, z, μ, None)
     }
 
     fn Hs_is_diagonal(&self) -> bool {

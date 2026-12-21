@@ -2097,26 +2097,22 @@ impl GemmShape {
         }
     }
 
-    /// [`Self::prime_product`] restricted to output `columns`, written to
-    /// `cq` from the first column's offset. Residue entries are exact
-    /// integers, so any column range gives the whole product's values.
-    /// With `reach` ([`inner_reach`]), each tile of columns sums only the
-    /// inner range where they can be non-zero: the skipped terms are exact
-    /// zeros, and the residues are canonical whatever the chunking.
+    /// Shared tile driver for [`Self::prime_columns`] and [`Self::prime_columns_i32`].
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prime_columns(
+    fn for_prime_column_tiles<D>(
         &self,
         plan: &Plan,
-        q: usize,
         aq: &[f64],
         bq: &[f64],
-        cq: &mut [f64],
+        cq: &mut [D],
         part: &mut Vec<f64>,
         upper_only: bool,
         columns: std::ops::Range<usize>,
         reach: Option<&[(usize, usize)]>,
+        mut zero_range: impl FnMut(&mut [D], usize, usize),
+        mut commit_tile: impl FnMut(&mut [D], usize, usize, usize, usize, bool, &mut [f64]),
+        mut finish_tile: impl FnMut(&mut [D], usize, usize, bool),
     ) {
-        // Columns per tile of the triangle or of a reach-limited product.
         const TILE: usize = 32;
         let (ta_n, tb_n) = (
             self.ta.to_ascii_uppercase() == b'N',
@@ -2124,19 +2120,6 @@ impl GemmShape {
         );
         let (m, k) = (self.m, self.k);
         let (first, n) = (columns.start, columns.len());
-        let tile_reach = |j0: usize, cols: usize| match reach {
-            None => (0, k),
-            Some(r) => tile_reach(&r[j0..j0 + cols]),
-        };
-        // Rectangle tiles cover the requested columns (with `upper_only`,
-        // only residues on or above the diagonal survive into CRT, in
-        // column-major packed order). Every tile streams its rows of A once,
-        // so a tall product without a reach takes wider tiles (up to 256
-        // columns; a triangle computes at most about 1/32 of itself again
-        // above the diagonal), in row blocks whose partial sums stay in cache
-        // across the kernel's depth passes and the k chunks (BFSS L13 t5:
-        // whole 13155-row tiles of 256 columns ran from memory, 50% slower
-        // than 32-column tiles).
         let tile = match reach {
             None => (m / (TILE * TILE)).clamp(1, 8) * TILE,
             Some(_) => TILE,
@@ -2147,13 +2130,14 @@ impl GemmShape {
         for j0 in (first..columns.end).step_by(tile) {
             let cols = tile.min(columns.end - j0);
             let height = if upper_only { m.min(j0 + cols) } else { m };
-            let (k_lo, k_hi) = tile_reach(j0, cols);
+            let (k_lo, k_hi) = match reach {
+                None => (0, k),
+                Some(r) => tile_reach(&r[j0..j0 + cols]),
+            };
+            let c0 = self.column_offset(j0, upper_only) - base;
+            let c1 = self.column_offset(j0 + cols, upper_only) - base;
             if k_lo == k_hi {
-                let (start, end) = (
-                    self.column_offset(j0, upper_only) - base,
-                    self.column_offset(j0 + cols, upper_only) - base,
-                );
-                cq[start..end].fill(0.0);
+                zero_range(cq, c0, c1);
                 continue;
             }
             for i0 in (0..height).step_by(block) {
@@ -2183,50 +2167,83 @@ impl GemmShape {
                         &mut part[..rows * cols],
                         rows,
                     );
-                    if !upper_only || i0 + rows <= j0 + 1 {
-                        reduce_slice(&mut part[..rows * cols], plan.p[q], plan.pinv[q]);
-                        for j in 0..cols {
-                            let column = j0 + j;
-                            let offset = self.column_offset(column, upper_only) - base;
-                            let src = &part[j * rows..(j + 1) * rows];
-                            let dst = &mut cq[offset + i0..offset + i0 + rows];
-                            if k0 == k_lo {
-                                dst.copy_from_slice(src);
-                            } else {
-                                for (d, &s) in dst.iter_mut().zip(src) {
-                                    *d += s;
-                                }
+                    commit_tile(cq, j0, cols, i0, rows, k0 == k_lo, &mut part[..rows * cols]);
+                }
+            }
+            finish_tile(cq, c0, c1, k_hi - k_lo > plan.k_chunk);
+        }
+    }
+
+    /// [`Self::prime_product`] restricted to output `columns`, written to
+    /// `cq` from the first column's offset.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prime_columns(
+        &self,
+        plan: &Plan,
+        q: usize,
+        aq: &[f64],
+        bq: &[f64],
+        cq: &mut [f64],
+        part: &mut Vec<f64>,
+        upper_only: bool,
+        columns: std::ops::Range<usize>,
+        reach: Option<&[(usize, usize)]>,
+    ) {
+        let base = self.column_offset(columns.start, upper_only);
+        let (p, pinv) = (plan.p[q], plan.pinv[q]);
+        self.for_prime_column_tiles(
+            plan,
+            aq,
+            bq,
+            cq,
+            part,
+            upper_only,
+            columns,
+            reach,
+            |cq, c0, c1| cq[c0..c1].fill(0.0),
+            |cq, j0, cols, i0, rows, overwrite, tile| {
+                if !upper_only || i0 + rows <= j0 + 1 {
+                    reduce_slice(tile, p, pinv);
+                    for j in 0..cols {
+                        let offset = self.column_offset(j0 + j, upper_only) - base;
+                        let src = &tile[j * rows..(j + 1) * rows];
+                        let dst = &mut cq[offset + i0..offset + i0 + rows];
+                        if overwrite {
+                            dst.copy_from_slice(src);
+                        } else {
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                *d += s;
                             }
                         }
-                    } else {
-                        for j in 0..cols {
-                            let column = j0 + j;
-                            let offset = self.column_offset(column, upper_only) - base;
-                            let end = (i0 + rows).min(column + 1);
-                            if end <= i0 {
-                                continue;
-                            }
-                            let len = end - i0;
-                            let src = &mut part[j * rows..j * rows + len];
-                            reduce_slice(src, plan.p[q], plan.pinv[q]);
-                            let dst = &mut cq[offset + i0..offset + end];
-                            if k0 == k_lo {
-                                dst.copy_from_slice(src);
-                            } else {
-                                for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                                    *d += s;
-                                }
+                    }
+                } else {
+                    for j in 0..cols {
+                        let column = j0 + j;
+                        let offset = self.column_offset(column, upper_only) - base;
+                        let end = (i0 + rows).min(column + 1);
+                        if end <= i0 {
+                            continue;
+                        }
+                        let len = end - i0;
+                        let src = &mut tile[j * rows..j * rows + len];
+                        reduce_slice(src, p, pinv);
+                        let dst = &mut cq[offset + i0..offset + end];
+                        if overwrite {
+                            dst.copy_from_slice(src);
+                        } else {
+                            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                *d += s;
                             }
                         }
                     }
                 }
-            }
-            if k_hi - k_lo > plan.k_chunk {
-                let c0 = self.column_offset(j0, upper_only) - base;
-                let c1 = self.column_offset(j0 + cols, upper_only) - base;
-                reduce_slice(&mut cq[c0..c1], plan.p[q], plan.pinv[q]);
-            }
-        }
+            },
+            |cq, c0, c1, multi_chunk| {
+                if multi_chunk {
+                    reduce_slice(&mut cq[c0..c1], p, pinv);
+                }
+            },
+        );
     }
 
     /// Like [`Self::prime_columns`], writing reduced `i32` residues directly
@@ -2246,125 +2263,63 @@ impl GemmShape {
         columns: std::ops::Range<usize>,
         reach: Option<&[(usize, usize)]>,
     ) {
-        const TILE: usize = 32;
-        let (ta_n, tb_n) = (
-            self.ta.to_ascii_uppercase() == b'N',
-            self.tb.to_ascii_uppercase() == b'N',
-        );
-        let (m, k) = (self.m, self.k);
-        let (first, n) = (columns.start, columns.len());
-        let (p, pinv) = (plan.p[q], plan.pinv[q]);
-        let tile_reach = |j0: usize, cols: usize| match reach {
-            None => (0, k),
-            Some(r) => tile_reach(&r[j0..j0 + cols]),
-        };
-        let tile = match reach {
-            None => (m / (TILE * TILE)).clamp(1, 8) * TILE,
-            Some(_) => TILE,
-        };
-        let block = TILE_BLOCK / tile;
-        let base = self.column_offset(first, upper_only);
-        ensure_scratch(part, block.min(m) * tile.min(n));
-        for j0 in (first..columns.end).step_by(tile) {
-            let cols = tile.min(columns.end - j0);
-            let height = if upper_only { m.min(j0 + cols) } else { m };
-            let (k_lo, k_hi) = tile_reach(j0, cols);
-            if k_lo == k_hi {
-                let (start, end) = (
-                    self.column_offset(j0, upper_only) - base,
-                    self.column_offset(j0 + cols, upper_only) - base,
-                );
-                cq[start..end].fill(MaybeUninit::new(0));
-                continue;
-            }
-            for i0 in (0..height).step_by(block) {
-                let rows = block.min(height - i0);
-                for k0 in (k_lo..k_hi).step_by(plan.k_chunk) {
-                    let kc = plan.k_chunk.min(k_hi - k0);
-                    let a_off = if ta_n {
-                        i0 + k0 * self.lda
-                    } else {
-                        k0 + i0 * self.lda
-                    };
-                    let b_off = if tb_n {
-                        k0 + j0 * self.ldb
-                    } else {
-                        j0 + k0 * self.ldb
-                    };
-                    int_gemm(
-                        self.ta,
-                        self.tb,
-                        rows,
-                        cols,
-                        kc,
-                        &aq[a_off..],
-                        self.lda,
-                        &bq[b_off..],
-                        self.ldb,
-                        &mut part[..rows * cols],
-                        rows,
-                    );
-                    let overwrite = k0 == k_lo;
-                    if !upper_only && rows == m {
-                        // Full columns fit in one contiguous slice: reduce the entire tile in one pass.
-                        let offset = self.column_offset(j0, false) - base;
-                        let dst = &mut cq[offset..offset + rows * cols];
-                        // SAFETY: `dst` has `rows * cols` elements; when `!overwrite`, `k0 == k_lo`
-                        // already initialized them.
+        let base = self.column_offset(columns.start, upper_only);
+        let (m, p, pinv) = (self.m, plan.p[q], plan.pinv[q]);
+        self.for_prime_column_tiles(
+            plan,
+            aq,
+            bq,
+            cq,
+            part,
+            upper_only,
+            columns,
+            reach,
+            |cq, c0, c1| cq[c0..c1].fill(MaybeUninit::new(0)),
+            |cq, j0, cols, i0, rows, overwrite, tile| {
+                if !upper_only && rows == m {
+                    let offset = self.column_offset(j0, false) - base;
+                    let dst = &mut cq[offset..offset + rows * cols];
+                    unsafe {
+                        reduce_to_i32_raw(dst.as_mut_ptr().cast::<i32>(), tile, p, pinv, overwrite);
+                    }
+                } else if !upper_only || i0 + rows <= j0 + 1 {
+                    for j in 0..cols {
+                        let offset = self.column_offset(j0 + j, upper_only) - base;
+                        let dst = &mut cq[offset + i0..offset + i0 + rows];
                         unsafe {
                             reduce_to_i32_raw(
                                 dst.as_mut_ptr().cast::<i32>(),
-                                &part[..rows * cols],
+                                &tile[j * rows..(j + 1) * rows],
                                 p,
                                 pinv,
                                 overwrite,
                             );
                         }
-                    } else if !upper_only || i0 + rows <= j0 + 1 {
-                        for j in 0..cols {
-                            let column = j0 + j;
-                            let offset = self.column_offset(column, upper_only) - base;
-                            let src = &part[j * rows..(j + 1) * rows];
-                            let dst = &mut cq[offset + i0..offset + i0 + rows];
-                            // SAFETY: `dst` has `rows` elements; when `!overwrite`, `k0 == k_lo`
-                            // already initialized them.
-                            unsafe {
-                                reduce_to_i32_raw(
-                                    dst.as_mut_ptr().cast::<i32>(),
-                                    src,
-                                    p,
-                                    pinv,
-                                    overwrite,
-                                );
-                            }
+                    }
+                } else {
+                    for j in 0..cols {
+                        let column = j0 + j;
+                        let offset = self.column_offset(column, upper_only) - base;
+                        let end = (i0 + rows).min(column + 1);
+                        if end <= i0 {
+                            continue;
                         }
-                    } else {
-                        for j in 0..cols {
-                            let column = j0 + j;
-                            let offset = self.column_offset(column, upper_only) - base;
-                            let end = (i0 + rows).min(column + 1);
-                            if end <= i0 {
-                                continue;
-                            }
-                            let len = end - i0;
-                            let src = &part[j * rows..j * rows + len];
-                            let dst = &mut cq[offset + i0..offset + end];
-                            // SAFETY: `dst` has `len` elements; when `!overwrite`, `k0 == k_lo`
-                            // already initialized them.
-                            unsafe {
-                                reduce_to_i32_raw(
-                                    dst.as_mut_ptr().cast::<i32>(),
-                                    src,
-                                    p,
-                                    pinv,
-                                    overwrite,
-                                );
-                            }
+                        let len = end - i0;
+                        let dst = &mut cq[offset + i0..offset + end];
+                        unsafe {
+                            reduce_to_i32_raw(
+                                dst.as_mut_ptr().cast::<i32>(),
+                                &tile[j * rows..j * rows + len],
+                                p,
+                                pinv,
+                                overwrite,
+                            );
                         }
                     }
                 }
-            }
-        }
+            },
+            |_, _, _, _| {},
+        );
     }
 
     /// Column bounds of blocks of whole tile columns holding at most
@@ -2484,41 +2439,23 @@ impl GemmShape {
                             } else {
                                 qi * len_b + j0 + k0 * self.ldb
                             };
-                            if use_avx512 {
-                                microgemm::gemm_cached_avx512f(
-                                    self.ta,
-                                    self.tb,
-                                    rows,
-                                    cols,
-                                    kc,
-                                    ra,
-                                    a_off,
-                                    self.lda,
-                                    rb,
-                                    b_off,
-                                    self.ldb,
-                                    part,
-                                    rows,
-                                    false,
-                                );
-                            } else {
-                                microgemm::gemm_cached_avx2(
-                                    self.ta,
-                                    self.tb,
-                                    rows,
-                                    cols,
-                                    kc,
-                                    ra,
-                                    a_off,
-                                    self.lda,
-                                    rb,
-                                    b_off,
-                                    self.ldb,
-                                    part,
-                                    rows,
-                                    false,
-                                );
-                            }
+                            microgemm::gemm_cached(
+                                use_avx512,
+                                self.ta,
+                                self.tb,
+                                rows,
+                                cols,
+                                kc,
+                                ra,
+                                a_off,
+                                self.lda,
+                                rb,
+                                b_off,
+                                self.ldb,
+                                part,
+                                rows,
+                                false,
+                            );
                         }
                     } else {
                         for d0 in (k0..k0 + kc).step_by(TILE_DEPTH) {

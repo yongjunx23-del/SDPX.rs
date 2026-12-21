@@ -2,7 +2,7 @@
 //! view of these factors, not the definition of their operator.
 use crate::algebra::sparse_parallel::SparseParallel;
 use crate::algebra::*;
-#[cfg(any(feature = "serde", test))]
+#[cfg(feature = "serde")]
 use crate::solver::default::*;
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
@@ -66,6 +66,24 @@ impl<T: FloatT> SampledBlock<T> {
 }
 
 impl<T> SampledBlock<T> {
+    /// Validate sampled dimensions and return expected `(basis_len, weights_len)`.
+    pub fn expected_lengths(
+        dim: usize,
+        basis_rows: usize,
+        basis_cols: usize,
+    ) -> Result<(usize, usize), &'static str> {
+        if dim == 0 || basis_rows == 0 {
+            return Err("sampled dim and basis_rows must be positive");
+        }
+        let basis_len = basis_rows
+            .checked_mul(basis_cols)
+            .ok_or("sampled basis length overflow")?;
+        let weights_len = checked_triangle(dim)
+            .and_then(|d| d.checked_mul(basis_cols))
+            .ok_or("sampled weights length overflow")?;
+        Ok((basis_len, weights_len))
+    }
+
     /// PSD matrix side length: `dim * basis_rows`.
     pub fn side(&self) -> usize {
         self.dim * self.basis_rows

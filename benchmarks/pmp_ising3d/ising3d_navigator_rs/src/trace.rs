@@ -64,7 +64,7 @@ fn unit(x: Point) -> Option<Point> {
     (n > 0. && n.is_finite()).then(|| vscale(1. / n, x))
 }
 
-impl<S: Number> Scan<S> {
+impl<S: Number + sdpx_solver::solver::PrecompiledSolver> Scan<S> {
     fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
         let (mut p, reference, _) = self.opts.cfg.probes();
         let mut val = self.evaluate(p, "BFGS", "0", true, false)?;

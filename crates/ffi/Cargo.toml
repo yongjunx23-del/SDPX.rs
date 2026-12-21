@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 [lib]
 name = "sdpx"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 [dependencies]
 sdpx-solver = { path = "../solver", default-features = false }
 sdpx-arithmetic = { path = "../arithmetic" }
@@ -13,7 +13,5 @@ sdpx-arithmetic = { path = "../arithmetic" }
 default = []
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
 all-precisions = ["sdpx-arithmetic/all-precisions"]
-dev-precisions = ["sdpx-arithmetic/dev-precisions"]
-sdp-accelerate = ["sdpx-solver/sdp-accelerate"]
 sdp-openblas = ["sdpx-solver/sdp-openblas"]
-system-gmp = ["sdpx-arithmetic/system-gmp", "sdpx-solver/system-gmp"]
+system-gmp = ["sdpx-solver/system-gmp"]

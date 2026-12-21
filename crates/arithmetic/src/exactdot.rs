@@ -629,40 +629,42 @@ thread_local! {
         const { RefCell::new([[0u64; MAX_WINDOW_LEN]; 4]) };
 }
 
+struct PanicClear<'a, const K: usize> {
+    bufs: [&'a mut [u64]; K],
+    armed: bool,
+}
+
+impl<const K: usize> Drop for PanicClear<'_, K> {
+    fn drop(&mut self) {
+        if self.armed {
+            for b in &mut self.bufs {
+                b.fill(0);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn with_window_dirty<const N: usize, R>(
     len: usize,
     f: impl FnOnce(&mut [u64], &mut [u64]) -> (R, u8, usize, usize),
 ) -> R {
-    struct PanicClear<'a> {
-        pos: &'a mut [u64],
-        neg: &'a mut [u64],
-        armed: bool,
-    }
-    impl Drop for PanicClear<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.pos.fill(0);
-                self.neg.fill(0);
-            }
-        }
-    }
     let mut f = Some(f);
     let tls = WINDOW_ACC.try_with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         let [pos, neg, ..] = &mut *guard;
         let mut clear = PanicClear {
-            pos: &mut pos[..len],
-            neg: &mut neg[..len],
+            bufs: [&mut pos[..len], &mut neg[..len]],
             armed: true,
         };
-        let (res, signs, l0, l1) = (f.take().unwrap())(clear.pos, clear.neg);
+        let [pos, neg] = &mut clear.bufs;
+        let (res, signs, l0, l1) = (f.take().unwrap())(pos, neg);
         clear.armed = false;
         if signs & 1 != 0 {
-            clear.pos[l0..l1].fill(0);
+            clear.bufs[0][l0..l1].fill(0);
         }
         if signs & 2 != 0 {
-            clear.neg[l0..l1].fill(0);
+            clear.bufs[1][l0..l1].fill(0);
         }
         Some(res)
     });
@@ -684,48 +686,28 @@ fn with_window_pair_dirty<const N: usize, R>(
         &mut [u64],
     ) -> (R, u8, usize, usize, u8, usize, usize),
 ) -> R {
-    struct PanicClearPair<'a> {
-        p0: &'a mut [u64],
-        n0: &'a mut [u64],
-        p1: &'a mut [u64],
-        n1: &'a mut [u64],
-        armed: bool,
-    }
-    impl Drop for PanicClearPair<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.p0.fill(0);
-                self.n0.fill(0);
-                self.p1.fill(0);
-                self.n1.fill(0);
-            }
-        }
-    }
     let mut f = Some(f);
     let tls = WINDOW_ACC.try_with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         let [p0, n0, p1, n1] = &mut *guard;
-        let mut clear = PanicClearPair {
-            p0: &mut p0[..len],
-            n0: &mut n0[..len],
-            p1: &mut p1[..len],
-            n1: &mut n1[..len],
+        let mut clear = PanicClear {
+            bufs: [&mut p0[..len], &mut n0[..len], &mut p1[..len], &mut n1[..len]],
             armed: true,
         };
-        let (res, s0, l0_0, l1_0, s1, l0_1, l1_1) =
-            (f.take().unwrap())(clear.p0, clear.n0, clear.p1, clear.n1);
+        let [p0, n0, p1, n1] = &mut clear.bufs;
+        let (res, s0, l0_0, l1_0, s1, l0_1, l1_1) = (f.take().unwrap())(p0, n0, p1, n1);
         clear.armed = false;
         if s0 & 1 != 0 {
-            clear.p0[l0_0..l1_0].fill(0);
+            clear.bufs[0][l0_0..l1_0].fill(0);
         }
         if s0 & 2 != 0 {
-            clear.n0[l0_0..l1_0].fill(0);
+            clear.bufs[1][l0_0..l1_0].fill(0);
         }
         if s1 & 1 != 0 {
-            clear.p1[l0_1..l1_1].fill(0);
+            clear.bufs[2][l0_1..l1_1].fill(0);
         }
         if s1 & 2 != 0 {
-            clear.n1[l0_1..l1_1].fill(0);
+            clear.bufs[3][l0_1..l1_1].fill(0);
         }
         Some(res)
     });
@@ -1508,283 +1490,64 @@ mod x86 {
         r
     }
 
-    /// Unrolled 6-limb `np[0..6] -= d[0..6] * q`, returning borrow-out.
+    /// Unrolled even-limb `np[0..2K] -= d[0..2K] * q`, returning borrow-out.
     /// Uses `A - P = ~(~A + P) mod B` so `mulx` + `not` + `adcx` + `adox`
     /// run two independent carry chains with zero branches.
-    #[target_feature(enable = "bmi2,adx")]
-    #[inline]
-    unsafe fn submul_1_adx_6(np: *mut u64, d: *const u64, q: u64) -> u64 {
-        let borrow: u64;
-        asm!(
-            "xor {carry:e}, {carry:e}",
-            "mulx {hi}, {lo}, [{d}]",
-            "mov {t}, [{np}]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np}], {t}",
-            "mulx {carry}, {lo}, [{d} + 8]",
-            "mov {t}, [{np} + 8]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 8], {t}",
-            "mulx {hi}, {lo}, [{d} + 16]",
-            "mov {t}, [{np} + 16]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 16], {t}",
-            "mulx {carry}, {lo}, [{d} + 24]",
-            "mov {t}, [{np} + 24]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 24], {t}",
-            "mulx {hi}, {lo}, [{d} + 32]",
-            "mov {t}, [{np} + 32]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 32], {t}",
-            "mulx {carry}, {lo}, [{d} + 40]",
-            "mov {t}, [{np} + 40]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 40], {t}",
-            "mov {t:e}, 0",
-            "adcx {carry}, {t}",
-            "adox {carry}, {t}",
-            np = in(reg) np,
-            d = in(reg) d,
-            in("rdx") q,
-            carry = out(reg) borrow,
-            hi = out(reg) _,
-            lo = out(reg) _,
-            t = out(reg) _,
-            options(nostack),
-        );
-        borrow
+    macro_rules! def_submul_1_adx {
+        ($name:ident, $(($off_even:literal, $off_odd:literal)),+ $(,)?) => {
+            #[target_feature(enable = "bmi2,adx")]
+            #[inline]
+            unsafe fn $name(np: *mut u64, d: *const u64, q: u64) -> u64 {
+                let borrow: u64;
+                asm!(
+                    "xor {carry:e}, {carry:e}",
+                    $(
+                        concat!(
+                            "mulx {hi}, {lo}, [{d} + ", $off_even, "]\n",
+                            "mov {t}, [{np} + ", $off_even, "]\n",
+                            "not {t}\n",
+                            "adcx {t}, {lo}\n",
+                            "adox {t}, {carry}\n",
+                            "not {t}\n",
+                            "mov [{np} + ", $off_even, "], {t}\n",
+                            "mulx {carry}, {lo}, [{d} + ", $off_odd, "]\n",
+                            "mov {t}, [{np} + ", $off_odd, "]\n",
+                            "not {t}\n",
+                            "adcx {t}, {lo}\n",
+                            "adox {t}, {hi}\n",
+                            "not {t}\n",
+                            "mov [{np} + ", $off_odd, "], {t}",
+                        ),
+                    )+
+                    "mov {t:e}, 0",
+                    "adcx {carry}, {t}",
+                    "adox {carry}, {t}",
+                    np = in(reg) np,
+                    d = in(reg) d,
+                    in("rdx") q,
+                    carry = out(reg) borrow,
+                    hi = out(reg) _,
+                    lo = out(reg) _,
+                    t = out(reg) _,
+                    options(nostack),
+                );
+                borrow
+            }
+        };
     }
 
-    /// Unrolled 10-limb `np[0..10] -= d[0..10] * q`, returning borrow-out.
-    #[target_feature(enable = "bmi2,adx")]
-    #[inline]
-    unsafe fn submul_1_adx_10(np: *mut u64, d: *const u64, q: u64) -> u64 {
-        let borrow: u64;
-        asm!(
-            "xor {carry:e}, {carry:e}",
-            "mulx {hi}, {lo}, [{d}]",
-            "mov {t}, [{np}]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np}], {t}",
-            "mulx {carry}, {lo}, [{d} + 8]",
-            "mov {t}, [{np} + 8]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 8], {t}",
-            "mulx {hi}, {lo}, [{d} + 16]",
-            "mov {t}, [{np} + 16]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 16], {t}",
-            "mulx {carry}, {lo}, [{d} + 24]",
-            "mov {t}, [{np} + 24]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 24], {t}",
-            "mulx {hi}, {lo}, [{d} + 32]",
-            "mov {t}, [{np} + 32]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 32], {t}",
-            "mulx {carry}, {lo}, [{d} + 40]",
-            "mov {t}, [{np} + 40]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 40], {t}",
-            "mulx {hi}, {lo}, [{d} + 48]",
-            "mov {t}, [{np} + 48]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 48], {t}",
-            "mulx {carry}, {lo}, [{d} + 56]",
-            "mov {t}, [{np} + 56]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 56], {t}",
-            "mulx {hi}, {lo}, [{d} + 64]",
-            "mov {t}, [{np} + 64]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 64], {t}",
-            "mulx {carry}, {lo}, [{d} + 72]",
-            "mov {t}, [{np} + 72]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 72], {t}",
-            "mov {t:e}, 0",
-            "adcx {carry}, {t}",
-            "adox {carry}, {t}",
-            np = in(reg) np,
-            d = in(reg) d,
-            in("rdx") q,
-            carry = out(reg) borrow,
-            hi = out(reg) _,
-            lo = out(reg) _,
-            t = out(reg) _,
-            options(nostack),
-        );
-        borrow
-    }
-
-    /// Unrolled 14-limb `np[0..14] -= d[0..14] * q`, returning borrow-out.
-    #[target_feature(enable = "bmi2,adx")]
-    #[inline]
-    unsafe fn submul_1_adx_14(np: *mut u64, d: *const u64, q: u64) -> u64 {
-        let borrow: u64;
-        asm!(
-            "xor {carry:e}, {carry:e}",
-            "mulx {hi}, {lo}, [{d}]",
-            "mov {t}, [{np}]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np}], {t}",
-            "mulx {carry}, {lo}, [{d} + 8]",
-            "mov {t}, [{np} + 8]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 8], {t}",
-            "mulx {hi}, {lo}, [{d} + 16]",
-            "mov {t}, [{np} + 16]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 16], {t}",
-            "mulx {carry}, {lo}, [{d} + 24]",
-            "mov {t}, [{np} + 24]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 24], {t}",
-            "mulx {hi}, {lo}, [{d} + 32]",
-            "mov {t}, [{np} + 32]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 32], {t}",
-            "mulx {carry}, {lo}, [{d} + 40]",
-            "mov {t}, [{np} + 40]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 40], {t}",
-            "mulx {hi}, {lo}, [{d} + 48]",
-            "mov {t}, [{np} + 48]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 48], {t}",
-            "mulx {carry}, {lo}, [{d} + 56]",
-            "mov {t}, [{np} + 56]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 56], {t}",
-            "mulx {hi}, {lo}, [{d} + 64]",
-            "mov {t}, [{np} + 64]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 64], {t}",
-            "mulx {carry}, {lo}, [{d} + 72]",
-            "mov {t}, [{np} + 72]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 72], {t}",
-            "mulx {hi}, {lo}, [{d} + 80]",
-            "mov {t}, [{np} + 80]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 80], {t}",
-            "mulx {carry}, {lo}, [{d} + 88]",
-            "mov {t}, [{np} + 88]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 88], {t}",
-            "mulx {hi}, {lo}, [{d} + 96]",
-            "mov {t}, [{np} + 96]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {carry}",
-            "not {t}",
-            "mov [{np} + 96], {t}",
-            "mulx {carry}, {lo}, [{d} + 104]",
-            "mov {t}, [{np} + 104]",
-            "not {t}",
-            "adcx {t}, {lo}",
-            "adox {t}, {hi}",
-            "not {t}",
-            "mov [{np} + 104], {t}",
-            "mov {t:e}, 0",
-            "adcx {carry}, {t}",
-            "adox {carry}, {t}",
-            np = in(reg) np,
-            d = in(reg) d,
-            in("rdx") q,
-            carry = out(reg) borrow,
-            hi = out(reg) _,
-            lo = out(reg) _,
-            t = out(reg) _,
-            options(nostack),
-        );
-        borrow
-    }
+    def_submul_1_adx!(submul_1_adx_6, (0, 8), (16, 24), (32, 40));
+    def_submul_1_adx!(submul_1_adx_10, (0, 8), (16, 24), (32, 40), (48, 56), (64, 72));
+    def_submul_1_adx!(
+        submul_1_adx_14,
+        (0, 8),
+        (16, 24),
+        (32, 40),
+        (48, 56),
+        (64, 72),
+        (80, 88),
+        (96, 104),
+    );
 
     /// 2×-unrolled general-length `np[0..len] -= d[0..len] * q`, returning borrow-out.
     /// Uses `lea rcx, [rcx - 1]` + `jrcxz` so neither CF nor OF is clobbered.
@@ -2669,19 +2432,50 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512ifma")]
+    #[inline]
+    unsafe fn load_transpose_ifma<const N: usize>(ptrs: &[*const u64; 8]) -> [__m512i; N] {
+        let mut out = [_mm512_setzero_si512(); N];
+        let mut off = 0;
+        while off + 8 <= N {
+            out[off..off + 8].copy_from_slice(&load_transpose_8x8(ptrs, off));
+            off += 8;
+        }
+        if off + 4 <= N {
+            out[off..off + 4].copy_from_slice(&load_transpose_8x4(ptrs, off));
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add_terms_ifma_impl<
+        const N: usize,
+        const L52: usize,
+        const L52_2: usize,
+        const P64: usize,
+        const CHUNKS: usize,
+    >(
+        a: &[*const u64; 8],
+        b: &[*const u64; 8],
+        dst: &[*mut u64; 8],
+        shift: &[u64; 8],
+    ) {
+        let wa = load_transpose_ifma::<N>(a);
+        let wb = load_transpose_ifma::<N>(b);
+        let ua = unpack_64_to_52::<N, L52>(&wa);
+        let ub = unpack_64_to_52::<N, L52>(&wb);
+        let acc = mul_52_schoolbook::<L52, L52_2>(&ua, &ub);
+        let p = pack_52_to_64::<L52_2, P64>(&acc);
+        shift_and_accumulate_8x::<P64, CHUNKS>(p, dst, shift);
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn add_terms_ifma_4(
         a: &[*const u64; 8],
         b: &[*const u64; 8],
         dst: &[*mut u64; 8],
         shift: &[u64; 8],
     ) {
-        let wa = load_transpose_8x4(a, 0);
-        let wb = load_transpose_8x4(b, 0);
-        let ua = unpack_64_to_52::<4, 5>(&wa);
-        let ub = unpack_64_to_52::<4, 5>(&wb);
-        let acc = mul_52_schoolbook::<5, 10>(&ua, &ub);
-        let p = pack_52_to_64::<10, 8>(&acc);
-        shift_and_accumulate_8x::<8, 1>(p, dst, shift);
+        add_terms_ifma_impl::<4, 5, 10, 8, 1>(a, b, dst, shift);
     }
 
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -2691,13 +2485,7 @@ mod x86 {
         dst: &[*mut u64; 8],
         shift: &[u64; 8],
     ) {
-        let wa = load_transpose_8x8(a, 0);
-        let wb = load_transpose_8x8(b, 0);
-        let ua = unpack_64_to_52::<8, 10>(&wa);
-        let ub = unpack_64_to_52::<8, 10>(&wb);
-        let acc = mul_52_schoolbook::<10, 20>(&ua, &ub);
-        let p = pack_52_to_64::<20, 16>(&acc);
-        shift_and_accumulate_8x::<16, 2>(p, dst, shift);
+        add_terms_ifma_impl::<8, 10, 20, 16, 2>(a, b, dst, shift);
     }
 
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -2707,23 +2495,7 @@ mod x86 {
         dst: &[*mut u64; 8],
         shift: &[u64; 8],
     ) {
-        let wa0 = load_transpose_8x8(a, 0);
-        let wa1 = load_transpose_8x4(a, 8);
-        let wb0 = load_transpose_8x8(b, 0);
-        let wb1 = load_transpose_8x4(b, 8);
-        let wa = [
-            wa0[0], wa0[1], wa0[2], wa0[3], wa0[4], wa0[5], wa0[6], wa0[7], wa1[0], wa1[1], wa1[2],
-            wa1[3],
-        ];
-        let wb = [
-            wb0[0], wb0[1], wb0[2], wb0[3], wb0[4], wb0[5], wb0[6], wb0[7], wb1[0], wb1[1], wb1[2],
-            wb1[3],
-        ];
-        let ua = unpack_64_to_52::<12, 15>(&wa);
-        let ub = unpack_64_to_52::<12, 15>(&wb);
-        let acc = mul_52_schoolbook::<15, 30>(&ua, &ub);
-        let p = pack_52_to_64::<30, 24>(&acc);
-        shift_and_accumulate_8x::<24, 3>(p, dst, shift);
+        add_terms_ifma_impl::<12, 15, 30, 24, 3>(a, b, dst, shift);
     }
 
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -2733,23 +2505,7 @@ mod x86 {
         dst: &[*mut u64; 8],
         shift: &[u64; 8],
     ) {
-        let wa0 = load_transpose_8x8(a, 0);
-        let wa1 = load_transpose_8x8(a, 8);
-        let wb0 = load_transpose_8x8(b, 0);
-        let wb1 = load_transpose_8x8(b, 8);
-        let wa = [
-            wa0[0], wa0[1], wa0[2], wa0[3], wa0[4], wa0[5], wa0[6], wa0[7], wa1[0], wa1[1], wa1[2],
-            wa1[3], wa1[4], wa1[5], wa1[6], wa1[7],
-        ];
-        let wb = [
-            wb0[0], wb0[1], wb0[2], wb0[3], wb0[4], wb0[5], wb0[6], wb0[7], wb1[0], wb1[1], wb1[2],
-            wb1[3], wb1[4], wb1[5], wb1[6], wb1[7],
-        ];
-        let ua = unpack_64_to_52::<16, 20>(&wa);
-        let ub = unpack_64_to_52::<16, 20>(&wb);
-        let acc = mul_52_schoolbook::<20, 40>(&ua, &ub);
-        let p = pack_52_to_64::<40, 32>(&acc);
-        shift_and_accumulate_8x::<32, 4>(p, dst, shift);
+        add_terms_ifma_impl::<16, 20, 40, 32, 4>(a, b, dst, shift);
     }
 }
 

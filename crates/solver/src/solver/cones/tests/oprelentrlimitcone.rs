@@ -162,7 +162,7 @@ fn factored_scaling_inverts_hessian() {
             let dim = s.len();
             let mu: T = (0.37).as_T();
             let mut cone = OpRelEntropyLimitCone::<T>::new(n, m);
-            assert!(cone.update_scaling(&s, &s, mu, ScalingStrategy::Dual));
+            assert!(cone.update_scaling(&s, &s, mu));
             let (mut e, mut col, mut back) = (
                 vec![T::zero(); dim],
                 vec![T::zero(); dim],
@@ -264,7 +264,7 @@ fn dual_form_matches_hs() {
             let dim = s.len();
             let mut o = Oracle::new(n, m, &s).unwrap();
             let mut cone = OpRelEntropyLimitCone::<T>::new(n, m);
-            assert!(cone.update_scaling(&s, &s, T::one(), ScalingStrategy::Dual));
+            assert!(cone.update_scaling(&s, &s, T::one()));
             let mut hz = vec![T::zero(); dim];
             let mut quad = |z: &[T]| -> T {
                 cone.mul_Hs(&mut hz, z, &mut []);
@@ -366,7 +366,7 @@ fn third_order_matches_hessian_differences() {
         let s = point(n, m, 211 + n as u64 + 10 * m as u64);
         let h = direction(s.len(), 307 + n as u64);
         let mut cone = OpRelEntropyLimitCone::<f64>::new(n, m);
-        assert!(cone.update_scaling(&s, &s, 1.0, ScalingStrategy::Dual));
+        assert!(cone.update_scaling(&s, &s, 1.0));
         let v = cone.third_order(&h).expect("interior");
         let e = 1e-5;
         let hp = |t: f64| {
@@ -427,8 +427,8 @@ fn rank_zero_is_ore() {
             let mu: T = (0.61).as_T();
             let mut cl = OpRelEntropyLimitCone::<T>::new(n, 0);
             let mut co = OpRelEntropyCone::<T>::new(n);
-            assert!(cl.update_scaling(&s, &s, mu, ScalingStrategy::Dual));
-            assert!(co.update_scaling(&s, &s, mu, ScalingStrategy::Dual));
+            assert!(cl.update_scaling(&s, &s, mu));
+            assert!(co.update_scaling(&s, &s, mu));
             cl.mul_Hs(&mut a, &d, &mut []);
             co.mul_Hs(&mut b, &d, &mut []);
             assert!(rel(&a, &b) <= tol, "n={n} Hs");
@@ -776,7 +776,7 @@ fn limit_matrix_free_scaling_and_step() {
     let mu: F = (0.73).as_T();
     oracle.gradient(&mut z);
     z.scale(-mu);
-    assert!(c.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+    assert!(c.update_scaling(&s, &z, mu));
     let mut snapshot = OpRelEntropyLimitCone::new(n, m);
     snapshot.copy_scaling_from(&c);
     assert!(Arc::ptr_eq(
@@ -807,7 +807,7 @@ fn limit_matrix_free_scaling_and_step() {
     let (az, as_) = c.step_length(&zero, &zero, &z, &s, &CoreSettings::default(), F::one());
     assert_eq!((az, as_, c.take_certified()), (a, a, a));
     c.unit_initialization(&mut z, &mut s);
-    assert!(c.update_scaling(&s, &z, F::one(), ScalingStrategy::Dual));
+    assert!(c.update_scaling(&s, &z, F::one()));
     snapshot.hess_mul(&mut y, &v);
     assert!(rel(&y, &want) < (1e-130).as_T());
 }

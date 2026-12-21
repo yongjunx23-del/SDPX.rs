@@ -15,14 +15,6 @@ impl<T: FloatT> ScalarMath for T {
             *self
         }
     }
-
-    fn logsafe(&self) -> Self {
-        if *self <= Self::zero() {
-            -Self::infinity()
-        } else {
-            self.ln()
-        }
-    }
 }
 
 pub(crate) const fn triangular_number(k: usize) -> usize {

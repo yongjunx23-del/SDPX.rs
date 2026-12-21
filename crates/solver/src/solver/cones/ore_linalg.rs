@@ -586,24 +586,6 @@ pub(super) fn spd_inverse<T: FloatT>(n: usize, mut l: Vec<T>) -> Option<Vec<T>> 
     let mut li = zeros::<T>(n * n);
     lower_inverse(n, &l, &mut li);
     drop(l);
-    if !T::IS_MPFR {
-        let mut out = zeros::<T>(n * n);
-        let ni = n as i32;
-        T::xsyrk(
-            b'L',
-            b'T',
-            ni,
-            ni,
-            T::one(),
-            &li,
-            ni,
-            T::zero(),
-            &mut out,
-            ni,
-        );
-        mirror_lower(n, &mut out);
-        return finite(&out).then_some(out);
-    }
     // One exact symmetric product (residue operands encoded once), else
     // exact dots: either way each entry is one exact sum rounded once.
     if T::residue_product_applies(n, n, n) {
@@ -1335,6 +1317,106 @@ pub(super) fn ore_combined_ds_shift<T: FloatT, O: OreOracle<T>>(
             .zip(&u)
             .for_each(|(o, &ui)| *o -= weight * ui);
     }
+}
+
+/// Shared local-metric affine predictor step estimate for factored ORE and
+/// ORE-limit cones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_affine_estimate<T: FloatT>(
+    mu: T,
+    nu: T,
+    dz: &[T],
+    ds: &[T],
+    z: &[T],
+    s: &[T],
+    work: &mut [T],
+    min_step: T,
+    backtrack: T,
+    mut alpha: T,
+    hs_prod: impl FnOnce(&mut [T], &[T]),
+) -> Option<T> {
+    hs_prod(work, z);
+    let p = s.dot(z);
+    let dp = s.dot(dz);
+    let a = mu * z.dot(work);
+    let b = mu * dz.dot(work);
+    // Hs dz = -s - ds for the affine direction. One application of
+    // Hs therefore suffices for the entire quadratic in alpha.
+    let c = -mu * (dp + ds.dot(dz));
+    if !(p > T::zero() && a > T::zero() && c > T::zero() && b.is_finite()) {
+        return None;
+    }
+    // The squared distance to the central ray is nu - (s'z)^2/q.
+    // 3/2 is a predictor target, never a dual feasibility threshold.
+    let weight = nu - T::from_f64(1.5).unwrap();
+    // A zero user cutoff must not turn an unattainable predictor
+    // target into an unbounded search through the MPFR exponent range.
+    let floor = min_step.max(T::epsilon());
+    while alpha > floor {
+        let dot = p + alpha * dp;
+        let norm = a + alpha * (b + b + alpha * c);
+        if norm > T::zero() && dot > T::zero() && weight * norm < dot * dot {
+            return Some(alpha);
+        }
+        alpha *= backtrack;
+    }
+    None
+}
+
+/// Shared certification test at trial step `α` for ORE and ORE-limit cones.
+pub(super) fn ore_certifies<T: FloatT, O>(
+    dz: &[T],
+    ds: &[T],
+    z: &[T],
+    s: &[T],
+    α: T,
+    make_oracle: impl FnOnce(&[T]) -> Option<O>,
+    dual_ok: impl FnOnce(&mut O, &[T], &[T]) -> bool,
+) -> bool {
+    let mut p = vec![T::zero(); s.len()];
+    p.waxpby(T::one(), s, α, ds);
+    let mut q = vec![T::zero(); z.len()];
+    q.waxpby(T::one(), z, α, dz);
+    make_oracle(&p).is_some_and(|mut o| dual_ok(&mut o, &p, &q))
+}
+
+/// Shared `combined_ds_shift` dispatch for non-matrix-free ORE and ORE-limit cones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ore_combined_shift_dispatch<T: FloatT, O: OreOracle<T>>(
+    corrector: bool,
+    shift: &mut [T],
+    step_z: &[T],
+    step_s: &[T],
+    σμ: T,
+    mu: T,
+    s: &[T],
+    z: &[T],
+    hz: &mut [T],
+    at_s: Option<&mut O>,
+    hs_prod: &(impl Fn(&mut [T], &[T]) + Sync),
+    make_oracle: &(impl Fn(&[T]) -> Option<O> + Sync),
+) {
+    if !corrector {
+        hs_prod(shift, z);
+        let c = T::one() + σμ / mu;
+        for (o, &si) in shift.iter_mut().zip(s) {
+            *o -= c * si;
+        }
+        return;
+    }
+    ore_combined_ds_shift(
+        shift,
+        step_z,
+        step_s,
+        σμ,
+        mu,
+        s,
+        z,
+        hz,
+        at_s,
+        hs_prod,
+        make_oracle,
+    );
 }
 
 /// Shared primal+dual speculative backtracking line search for ORE and ORE-limit cones.

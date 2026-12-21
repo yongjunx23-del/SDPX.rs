@@ -338,7 +338,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 for &c in &act {
                     let a = arn[c].as_mut().unwrap();
                     let mut w: Vec<T> = e[column(c)].iter().map(|&v| -v).collect();
-                    let (hnext, estimate) = arnoldi_mgs2_step(&mut w, &a.v, &mut a.hess);
+                    let (hnext, estimate) = a.hess.arnoldi_mgs2_step(&mut w, &a.v);
                     // The 2-norm estimate bounds the infinity norm the
                     // stationary test uses.
                     if !estimate.is_finite()
@@ -432,10 +432,9 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
 
     fn absolute_product(&mut self, x: &[T], acc: &mut [T]) {
         let kkt = &self.KKT;
-        if let (Some(rows), Some(pool), MatrixTriangle::Triu) = (
+        if let (Some(rows), Some(pool)) = (
             self.exact_rows.as_ref().filter(|r| r.packed == 0),
             self.residual_pool.as_deref(),
-            self.KKTuplo,
         ) {
             // The upper CSC scatter visits each row's own column first,
             // then incoming mirrors in increasing column order. Keep that
@@ -553,7 +552,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             rows.configure(kkt, pool.clone());
             self.residual_plan = Some(rows);
         }
-        let ksym = kkt.sym(self.KKTuplo);
+        let ksym = kkt.sym(MatrixTriangle::Triu);
         if let ([c0, c1], None, Some(plan)) = (generic.as_slice(), dense, &self.residual_plan) {
             let (e0, e1) = e.split_at_mut(column(*c1).start);
             let (e0, e1) = (&mut e0[column(*c0)], &mut e1[..full]);
@@ -566,7 +565,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             };
             plan.symv_pair(
                 kkt,
-                self.KKTuplo,
+                MatrixTriangle::Triu,
                 [&mut *e0, &mut *e1],
                 [&x[column(*c0)], &x[column(*c1)]],
                 -T::one(),
@@ -597,28 +596,6 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
 /// an error of eps·Σ|K_ij x_j|, which for badly scaled bootstrap systems
 /// (|x| up to 1e80+) exceeds the residual itself and stalls refinement; the
 /// exact residual keeps the error at eps·|e_i|.
-/// Twice-applied Modified Gram–Schmidt orthogonalization of `w` against
-/// `v_basis`, appending the resulting Arnoldi column to `hess` and returning
-/// `(h_next, residual_estimate)`.
-fn arnoldi_mgs2_step<T: FloatT>(
-    w: &mut [T],
-    v_basis: &[Vec<T>],
-    hess: &mut Hessenberg<T>,
-) -> (T, T) {
-    let j = hess.len();
-    let mut h = vec![T::zero(); j + 2];
-    for _ in 0..2 {
-        for (i, vi) in v_basis.iter().enumerate() {
-            let hij = w.dot(vi);
-            h[i] += hij;
-            w.axpby(-hij, vi, T::one());
-        }
-    }
-    let hnext = w.norm();
-    h[j + 1] = hnext;
-    let estimate = hess.push_column(h);
-    (hnext, estimate)
-}
 
 pub(super) struct ExactRows {
     packed: usize,
@@ -1058,7 +1035,6 @@ mod tests {
         let a = CscMatrix::zeros((0, n));
         let cones = CompositeCone::new(&[]);
         let mut solver = DirectLDLKKTSolver::new(&p, &a, &cones, 0, n, &CoreSettings::default());
-        assert_eq!(solver.KKTuplo, MatrixTriangle::Triu);
         solver.exact_rows = Some(ExactRows::new(&solver.KKT, 0));
         let pool = std::sync::Arc::new(
             rayon::ThreadPoolBuilder::new()

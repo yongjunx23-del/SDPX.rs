@@ -707,86 +707,7 @@ fn fill_crt_tile<E: ProdElem>(
             local: &mut [f64],
             frac: &mut [f64],
         ) {
-            use std::arch::x86_64::{
-                _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, __m256i, _mm256_loadu_si256,
-                _mm512_cvtepi32_pd, _mm512_fmadd_pd, _mm512_fnmadd_pd, _mm512_loadu_pd,
-                _mm512_mul_pd, _mm512_roundscale_pd, _mm512_set1_pd, _mm512_storeu_pd,
-            };
-            let kp = plan.count();
-            assert!(frac.len() >= t);
-            assert!(local.len() >= kp * t);
-            let fp_base = frac.as_mut_ptr();
-            for q in 0..kp {
-                let (p, pinv, u) = (plan.p[q], plan.pinv[q], crt.u[q]);
-                let vp = _mm512_set1_pd(p);
-                let vpinv = _mm512_set1_pd(pinv);
-                let vu = _mm512_set1_pd(u);
-                let row = &prod[q * stride..(q + 1) * stride];
-                let dst = &mut local[q * t..(q + 1) * t];
-                if read.is_empty() {
-                    let src = &row[t0..t0 + t];
-                    let mut sp = src.as_ptr();
-                    let mut dp = dst.as_mut_ptr();
-                    let mut fp = fp_base;
-                    let mut rem = t;
-                    while rem >= 8 {
-                        let x = if E::IS_I32 {
-                            _mm512_cvtepi32_pd(unsafe { _mm256_loadu_si256(sp as *const __m256i) })
-                        } else {
-                            unsafe { _mm512_loadu_pd(sp as *const f64) }
-                        };
-                        let v = _mm512_mul_pd(x, vu);
-                        let qv = _mm512_roundscale_pd::<
-                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
-                        >(_mm512_mul_pd(v, vpinv));
-                        let r = _mm512_fnmadd_pd(qv, vp, v);
-                        unsafe { _mm512_storeu_pd(dp, r) };
-                        let f = unsafe { _mm512_loadu_pd(fp) };
-                        let f = _mm512_fmadd_pd(r, vpinv, f);
-                        unsafe { _mm512_storeu_pd(fp, f) };
-                        sp = unsafe { sp.add(8) };
-                        dp = unsafe { dp.add(8) };
-                        fp = unsafe { fp.add(8) };
-                        rem -= 8;
-                    }
-                    for i in 0..rem {
-                        unsafe {
-                            let v = residue_product_with_fma::<true>((*sp.add(i)).to_f64(), u, p, pinv);
-                            *dp.add(i) = v;
-                            *fp.add(i) = v.mul_add(pinv, *fp.add(i));
-                        }
-                    }
-                } else {
-                    for (d, &r) in dst.iter_mut().zip(&read[t0..t0 + t]) {
-                        *d = row[r].to_f64();
-                    }
-                    let mut dp = dst.as_mut_ptr();
-                    let mut fp = fp_base;
-                    let mut rem = t;
-                    while rem >= 8 {
-                        let x = unsafe { _mm512_loadu_pd(dp) };
-                        let v = _mm512_mul_pd(x, vu);
-                        let qv = _mm512_roundscale_pd::<
-                            { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
-                        >(_mm512_mul_pd(v, vpinv));
-                        let r = _mm512_fnmadd_pd(qv, vp, v);
-                        unsafe { _mm512_storeu_pd(dp, r) };
-                        let f = unsafe { _mm512_loadu_pd(fp) };
-                        let f = _mm512_fmadd_pd(r, vpinv, f);
-                        unsafe { _mm512_storeu_pd(fp, f) };
-                        dp = unsafe { dp.add(8) };
-                        fp = unsafe { fp.add(8) };
-                        rem -= 8;
-                    }
-                    for i in 0..rem {
-                        unsafe {
-                            let v = residue_product_with_fma::<true>(*dp.add(i), u, p, pinv);
-                            *dp.add(i) = v;
-                            *fp.add(i) = v.mul_add(pinv, *fp.add(i));
-                        }
-                    }
-                }
-            }
+            body::<E, true>(plan, crt, prod, stride, read, t0, t, local, frac);
         }
         // SAFETY: CPU supports AVX-512F.
         return unsafe { wide512(plan, crt, prod, stride, read, t0, t, local, frac) };
@@ -1204,10 +1125,8 @@ fn crt_tiled_raw_with_crt(
     let mut y = take_scratch(CRT_TILE * chunks);
     let mut frac = take_scratch(CRT_TILE);
     #[cfg(target_arch = "x86_64")]
-    let use_batch8 = chunks >= 8 && (20..=25).contains(&crt.width)
-        && std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512dq")
-        && std::is_x86_feature_detected!("bmi2");
+    let use_batch8 =
+        chunks >= 8 && (20..=25).contains(&crt.width) && crate::algebra::has_avx512dq_bmi2();
     // A tile emits complete groups before its tail. Both can borrow the
     // same thread-local buffer because emit consumes the limbs synchronously.
     let ok = crate::algebra::scratch::with_scratch(|mag: &mut Vec<u64>| {
@@ -1345,17 +1264,27 @@ pub(super) fn crt(plan: &Plan) -> Crt {
         let start = (l * width as usize) as i64;
         column[kp] = bits_at(&modulus, start, width) as f64;
     }
-    let mut table_t = vec![0.0f64; chunks * rows];
-    for l in 0..chunks {
-        let col = &table[l * rows..(l + 1) * rows];
-        for r in 0..rows {
-            table_t[l + r * chunks] = col[r];
+    let (table_t, table_packed) = if chunks <= microgemm::CRT_MC && rows <= microgemm::CRT_KC {
+        let mut tmp_t = vec![0.0f64; chunks * rows];
+        for l in 0..chunks {
+            let col = &table[l * rows..(l + 1) * rows];
+            for r in 0..rows {
+                tmp_t[l + r * chunks] = col[r];
+            }
         }
-    }
-    let table_packed = if chunks <= microgemm::CRT_MC && rows <= microgemm::CRT_KC {
-        microgemm::pack_a_full(chunks, rows, &table_t, chunks)
+        (
+            Vec::new(),
+            microgemm::pack_a_full(chunks, rows, &tmp_t, chunks),
+        )
     } else {
-        Vec::new()
+        let mut table_t = vec![0.0f64; chunks * rows];
+        for l in 0..chunks {
+            let col = &table[l * rows..(l + 1) * rows];
+            for r in 0..rows {
+                table_t[l + r * chunks] = col[r];
+            }
+        }
+        (table_t, Vec::new())
     };
     Crt {
         u,
@@ -2127,13 +2056,10 @@ pub(super) fn pack_slice(digits: &[f64], width: u32, mag: &mut Vec<u64>) -> Opti
     mag.reserve(out_len);
     let ptr = mag.as_mut_ptr();
     #[cfg(target_arch = "x86_64")]
-    let (written, acc, carry) = if std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512dq")
-        && std::is_x86_feature_detected!("bmi2")
-    {
+    let (written, acc, carry) = if crate::algebra::has_avx512dq_bmi2() {
         // SAFETY: CPU supports AVX-512F, AVX-512DQ, and BMI2; `mag` has capacity >= `out_len`.
         unsafe { pack_loop_avx512dq_bmi2(digits, width, ptr) }
-    } else if std::is_x86_feature_detected!("bmi2") {
+    } else if crate::algebra::has_bmi2() {
         // SAFETY: CPU supports BMI2; `mag` has capacity >= `out_len`.
         unsafe { pack_loop_bmi2(digits, width, ptr) }
     } else {
@@ -2625,10 +2551,7 @@ fn packed_carries_match_independently_generated_integer_limbs() {
                 expected.push((negative, limbs));
             }
             #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512dq")
-                && std::is_x86_feature_detected!("bmi2")
-            {
+            if crate::algebra::has_avx512dq_bmi2() {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 let count = AtomicUsize::new(0);
                 let emit = |i: usize, neg: bool, words: &[u64]| {

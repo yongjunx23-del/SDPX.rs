@@ -205,7 +205,7 @@ fn factored_scaling_inverts_hessian() {
         let dim = s.len();
         let mu = 0.37;
         let mut cone = OpRelEntropyCone::<f64>::new(n);
-        assert!(cone.update_scaling(&s, &s, mu, ScalingStrategy::Dual));
+        assert!(cone.update_scaling(&s, &s, mu));
         let (mut e, mut col, mut back) = (vec![0.0; dim], vec![0.0; dim], vec![0.0; dim]);
         for j in 0..dim {
             e.fill(0.0);
@@ -247,7 +247,7 @@ fn dual_bound_is_upper_and_tight_on_central_path() {
         let s = point(n, 57 + n as u64);
         let mut o = Oracle::new(n, &s).unwrap();
         let mut cone = OpRelEntropyCone::<f64>::new(n);
-        assert!(cone.update_scaling(&s, &s, 1.0, ScalingStrategy::Dual));
+        assert!(cone.update_scaling(&s, &s, 1.0));
         let mut hz = vec![0.0; s.len()];
         let mut quad = |z: &[f64]| -> f64 {
             cone.mul_Hs(&mut hz, z, &mut []);
@@ -389,7 +389,7 @@ fn affine_estimate_uses_the_existing_factor_without_certifying_a_step() {
     // At the centre Hs z = s. This predictor would reverse the dual ray
     // at alpha = 1/2. Its estimate must stay on the positive side.
     assert_eq!(cone.affine_estimate(&dz, &s, &z, &s, &settings, one), None);
-    assert!(cone.update_scaling(&s, &z, one, ScalingStrategy::Dual));
+    assert!(cone.update_scaling(&s, &z, one));
     let alpha = cone
         .affine_estimate(&dz, &s, &z, &s, &settings, one)
         .unwrap();
@@ -464,7 +464,7 @@ fn third_order_matches_hessian_differences() {
         let s = point(n, 211 + n as u64);
         let h = direction(n, 307 + n as u64);
         let mut cone = OpRelEntropyCone::<f64>::new(n);
-        assert!(cone.update_scaling(&s, &s, 1.0, ScalingStrategy::Dual));
+        assert!(cone.update_scaling(&s, &s, 1.0));
         let v = cone.third_order(&h).expect("interior");
         let e = 1e-5;
         let hp = |t: f64| {
@@ -607,7 +607,7 @@ fn dense_ore_retry_omits_only_the_third_order_term() {
     let mut cone = OpRelEntropyCone::<f64>::new(n);
     let (mu, sigma) = (0.7, 0.125);
     assert!(!cone.matrix_free());
-    assert!(cone.update_scaling(&s, &z, mu, ScalingStrategy::Dual));
+    assert!(cone.update_scaling(&s, &z, mu));
     let mut corrected = vec![0.0; s.len()];
     cone.combined_ds_shift(&mut corrected, &mut dz, &mut ds, sigma * mu);
     let mut expected = vec![0.0; s.len()];

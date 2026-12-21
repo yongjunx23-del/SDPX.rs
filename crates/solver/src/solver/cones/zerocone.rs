@@ -43,10 +43,6 @@ where
         false
     }
 
-    fn allows_primal_dual_scaling(&self) -> bool {
-        true
-    }
-
     fn rectify_equilibration(&self, δ: &mut [T], _e: &[T]) -> bool {
         δ.set(T::one());
         false
@@ -77,13 +73,7 @@ where
         //nothing to do
     }
 
-    fn update_scaling(
-        &mut self,
-        _s: &[T],
-        _z: &[T],
-        _μ: T,
-        _scaling_strategy: ScalingStrategy,
-    ) -> bool {
+    fn update_scaling(&mut self, _s: &[T], _z: &[T], _μ: T) -> bool {
         true
     }
 

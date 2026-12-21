@@ -1629,7 +1629,13 @@ fn normal_vectors<const N: usize>(
 /// Build upper-triangular `T` (`nb × nb`, column-major) for the forward WY
 /// representation `H_0 ... H_{nb-1} = I - V * T * V^T` from lower unit-trapezoidal
 /// `V` (`len × nb`, column-major) and reflector scalars `taus[..nb]`.
-fn build_wy_t<const N: usize>(v: &[F<N>], len: usize, nb: usize, taus: &[F<N>], t_mat: &mut [F<N>]) {
+pub(super) fn build_wy_t<const N: usize>(
+    v: &[F<N>],
+    len: usize,
+    nb: usize,
+    taus: &[F<N>],
+    t_mat: &mut [F<N>],
+) {
     // Upper-triangular T (nb × nb) for H_0 ... H_{nb-1} = I - V * T * V^T built
     // backward so column slices T[j+1..=r, r] are unit-stride for IFMA dot_slices,
     // and V^T * V upper triangle is computed via Level-3 RNS-BLAS Gram when profitable.

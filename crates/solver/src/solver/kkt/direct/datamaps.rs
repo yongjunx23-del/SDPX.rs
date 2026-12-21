@@ -31,25 +31,10 @@ impl SOCExpansionMap {
 }
 
 impl<T: FloatT> SecondOrderCone<T> {
-    pub(super) fn csc_colcount_sparsecone(
-        &self,
-        K: &mut CscMatrix<T>,
-        row: usize,
-        col: usize,
-        shape: MatrixTriangle,
-    ) {
+    pub(super) fn csc_colcount_sparsecone(&self, K: &mut CscMatrix<T>, row: usize, col: usize) {
         let nvars = self.numel();
-
-        match shape {
-            MatrixTriangle::Triu => {
-                K.colcount_colvec(nvars, row, col); // u column
-                K.colcount_colvec(nvars, row, col + 1); // v column
-            }
-            MatrixTriangle::Tril => {
-                K.colcount_rowvec(nvars, col, row); // u row
-                K.colcount_rowvec(nvars, col + 1, row); // v row
-            }
-        }
+        K.colcount_colvec(nvars, row, col); // u column
+        K.colcount_colvec(nvars, row, col + 1); // v column
         K.colcount_diag(col, 2);
     }
 
@@ -59,20 +44,11 @@ impl<T: FloatT> SecondOrderCone<T> {
         K: &mut CscMatrix<T>,
         row: usize,
         col: usize,
-        shape: MatrixTriangle,
     ) {
         // fill structural zeros for u and v columns for this cone
         // note v is the first extra row/column, u is second
-        match shape {
-            MatrixTriangle::Triu => {
-                K.fill_colvec(&mut map.v, row, col); //u
-                K.fill_colvec(&mut map.u, row, col + 1); //v
-            }
-            MatrixTriangle::Tril => {
-                K.fill_rowvec(&mut map.v, col, row); //u
-                K.fill_rowvec(&mut map.u, col + 1, row); //v
-            }
-        }
+        K.fill_colvec(&mut map.v, row, col); //u
+        K.fill_colvec(&mut map.u, row, col + 1); //v
         let pdim = map.D.len();
         K.fill_diag(&mut map.D, col, pdim);
     }

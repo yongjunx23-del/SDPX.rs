@@ -1,4 +1,4 @@
-use super::callbacks::{Callback, SolverCallbacks, TerminationCallback};
+use super::callbacks::{SolverCallbacks, TerminationCallback};
 use super::checkpoint::Identity;
 use super::homogenize::{FixedTauSwitch, TauChase, CHASE_START_SCALE};
 use super::SettingsError;
@@ -78,24 +78,6 @@ pub enum StepDirection {
     Combined,
 }
 
-/// Scaling strategy used by the solver when
-/// linearizing centrality conditions.
-#[repr(u32)]
-#[derive(PartialEq, Eq, Clone, Debug, Copy)]
-pub enum ScalingStrategy {
-    PrimalDual,
-    Dual,
-}
-
-/// An enum for reporting strategy checkpointing
-#[repr(u32)]
-#[derive(PartialEq, Eq, Clone, Debug, Copy)]
-enum StrategyCheckpoint {
-    Update(ScalingStrategy), // Checkpoint is suggesting a new ScalingStrategy
-    NoUpdate,                // Checkpoint recommends no change to ScalingStrategy
-    Fail,                    // Checkpoint found a problem but no more ScalingStrategies to try
-}
-
 impl std::fmt::Display for SolverStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{self:?}")
@@ -148,8 +130,8 @@ pub struct Solver<T: FloatT> {
     /// chase, for the restart's choice of the side to rescale.
     pub(crate) chase_sides: Option<(T, T)>,
     /// The scaling of the current iterate, formed during its residual update
-    /// (`evaluate`), with its success and strategy, for the next `scale`.
-    pub(crate) prescaled: Option<(bool, ScalingStrategy)>,
+    /// (`evaluate`), with its success flag, for the next `scale`.
+    pub(crate) prescaled: Option<bool>,
     /// Optional in-memory warm-start checkpoint (zero-disk warm start for FFI/Rust).
     pub(crate) restart_checkpoint: Option<Box<WarmStart<T>>>,
     /// `(iter, identity)` of the pre-unscale internal iterate preserved in
@@ -195,11 +177,11 @@ impl<T: FloatT> Solver<T> {
         &mut self,
         callback: impl TerminationCallback<DefaultInfo<T>> + 'static,
     ) {
-        self.callbacks.termination_callback = Callback::Rust(Box::new(callback));
+        self.callbacks.termination_callback = Some(Box::new(callback));
     }
 
     pub fn unset_termination_callback(&mut self) {
-        self.callbacks.termination_callback = Callback::None;
+        self.callbacks.termination_callback = None;
     }
 
     /// Write the accepted iterate to `path` every `every` iterations.
@@ -429,14 +411,11 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.info.print_status_header(&self.settings).unwrap();
         self.info.reset(&mut timers);
 
-        let mut state = IterationState::new(self.cones.allows_primal_dual_scaling());
+        let mut state = IterationState::new();
         // Check once whether any MPI rank registered a termination callback;
         // if any rank did, every rank must participate in the per-iteration
         // `mpi::any_true` reduction so asymmetric callbacks never deadlock.
-        let any_callback = crate::mpi::any_true(!matches!(
-            self.callbacks.termination_callback,
-            Callback::None
-        ));
+        let any_callback = crate::mpi::any_true(self.callbacks.termination_callback.is_some());
         let corrections = self
             .settings
             .max_centrality_correctors
@@ -611,15 +590,11 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 )
                 && self.try_feasibility_step();
             if !reused {
-                match self.direction(&mut state, ore_retry.as_mut().map(|(a, _)| a)) {
-                    Flow::Proceed => {}
-                    Flow::Retry => continue,
-                    Flow::Stop => break,
+                if self.direction(&mut state, ore_retry.as_mut().map(|(a, _)| a)).stop() {
+                    break;
                 }
-                match self.step_length(&mut state, corrector.as_mut(), ore_retry.as_mut()) {
-                    Flow::Proceed => {}
-                    Flow::Retry => continue,
-                    Flow::Stop => break,
+                if self.step_length(&mut state, corrector.as_mut(), ore_retry.as_mut()).stop() {
+                    break;
                 }
             }
             if repair {
@@ -680,7 +655,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.info.restart();
         self.kktsystem.reset_solve();
         let iter = state.iter;
-        state = IterationState::new(self.cones.allows_primal_dual_scaling());
+        state = IterationState::new();
         state.iter = iter;
         self.default_start();
         }
@@ -719,22 +694,16 @@ struct IterationState<T> {
     μ: T,
     σ: T,
     α: T,
-    scaling: ScalingStrategy,
 }
 
 impl<T: FloatT> IterationState<T> {
-    fn new(primal_dual: bool) -> Self {
+    fn new() -> Self {
         Self {
             iter: 0,
             restart: None,
             μ: T::zero(),
             σ: T::one(),
             α: T::zero(),
-            scaling: if primal_dual {
-                ScalingStrategy::PrimalDual
-            } else {
-                ScalingStrategy::Dual
-            },
         }
     }
 }
@@ -743,8 +712,6 @@ impl<T: FloatT> IterationState<T> {
 enum Flow {
     /// Continue with the next stage.
     Proceed,
-    /// Start a new iteration (the scaling strategy changed).
-    Retry,
     /// Leave the main loop.
     Stop,
 }
@@ -799,14 +766,13 @@ impl<T: FloatT> Solver<T> {
         if self.cones.is_symmetric() && crate::mpi::World::get().is_none() {
             let (variables, cones, prescaled) =
                 (&self.variables, &mut self.cones, &mut self.prescaled);
-            let scaling = state.scaling;
             let μ = state.μ;
             self.residuals.update_with_runner(variables, &self.data, pool, &mut |jobs| {
                 let ok;
                 timeit! {"scale cones"; {
-                ok = variables.scale_cones_with_tail(cones, μ, scaling, jobs);
+                ok = variables.scale_cones_with_tail(cones, μ, jobs);
                 }}
-                *prescaled = Some((ok, scaling));
+                *prescaled = Some(ok);
             });
         } else {
             self.residuals.update_with_pool(&self.variables, &self.data, pool);
@@ -835,12 +801,11 @@ impl<T: FloatT> Solver<T> {
         any_callback: bool,
     ) -> Flow {
         let callback_stop = if any_callback {
-            let local = match &self.callbacks.termination_callback {
-                Callback::None => false,
-                Callback::Rust(_) => {
-                    let _callback_affinity = affinity.suspend();
-                    self.callbacks.check_termination(&self.info)
-                }
+            let local = if self.callbacks.termination_callback.is_some() {
+                let _callback_affinity = affinity.suspend();
+                self.callbacks.check_termination(&self.info)
+            } else {
+                false
             };
             crate::mpi::any_true(local)
         } else {
@@ -893,14 +858,13 @@ impl<T: FloatT> Solver<T> {
                 return Flow::Proceed;
             }
         }
-        // Slow progress may continue under another scaling strategy.
-        match self.strategy_checkpoint_insufficient_progress(state.scaling) {
-            StrategyCheckpoint::NoUpdate | StrategyCheckpoint::Fail => Flow::Stop,
-            StrategyCheckpoint::Update(s) => {
-                state.scaling = s;
-                Flow::Retry
-            }
+        if self.info.status == SolverStatus::InsufficientProgress {
+            // Recover old iterate since "insufficient progress" often involves degradation.
+            self.info
+                .reset_to_prev_iterate(&mut self.variables, &self.prev_vars);
+            self.prescaled = None;
         }
+        Flow::Stop
     }
 
     /// Reuse this solve's identity for periodic, final and centered checkpoints.
@@ -933,20 +897,21 @@ impl<T: FloatT> Solver<T> {
 
     /// Update the cone scalings; `false` ends the solve.
     fn scale(&mut self, state: &IterationState<T>) -> bool {
-        let is_scaling_success;
-        match self.prescaled.take().filter(|&(_, s)| s == state.scaling) {
-            Some((ok, _)) => is_scaling_success = ok,
+        let is_scaling_success = match self.prescaled.take() {
+            Some(ok) => ok,
             None => {
+                let ok;
                 timeit! {"scale cones"; {
-                    is_scaling_success = self.variables.scale_cones(&mut self.cones, state.μ, state.scaling);
+                    ok = self.variables.scale_cones(&mut self.cones, state.μ);
                 }}
+                ok
             }
-        }
-        let is_scaling_success = crate::mpi::all_succeeded(is_scaling_success);
-        match self.strategy_checkpoint_is_scaling_success(is_scaling_success, state.scaling) {
-            StrategyCheckpoint::Fail => false,
-            StrategyCheckpoint::NoUpdate => true,
-            StrategyCheckpoint::Update(_) => unreachable!(),
+        };
+        if crate::mpi::all_succeeded(is_scaling_success) {
+            true
+        } else {
+            self.info.status = SolverStatus::NumericalError;
+            false
         }
     }
 
@@ -1032,17 +997,12 @@ impl<T: FloatT> Solver<T> {
             }}
         }
         ok = crate::mpi::all_succeeded(ok);
-        match self.strategy_checkpoint_numerical_error(ok, state.scaling) {
-            StrategyCheckpoint::NoUpdate => Flow::Proceed,
-            StrategyCheckpoint::Update(s) => {
-                state.α = T::zero();
-                state.scaling = s;
-                Flow::Retry
-            }
-            StrategyCheckpoint::Fail => {
-                state.α = T::zero();
-                Flow::Stop
-            }
+        if ok {
+            Flow::Proceed
+        } else {
+            self.info.status = SolverStatus::NumericalError;
+            state.α = T::zero();
+            Flow::Stop
         }
     }
 
@@ -1087,7 +1047,7 @@ impl<T: FloatT> Solver<T> {
         residual.update_with_pool(&point, &self.data, pool.clone());
         let mu = point.calc_mu(&residual, &self.cones);
         self.prescaled = None;
-        if !point.scale_cones(&mut self.cones, mu, ScalingStrategy::PrimalDual)
+        if !point.scale_cones(&mut self.cones, mu)
             || !self
                 .kktsystem
                 .update(&self.data, &self.cones, &self.settings)
@@ -1195,17 +1155,17 @@ impl<T: FloatT> Solver<T> {
                 self.retry_without_corrector(state, affine, spare);
             }
         }
-        flow = match self.strategy_checkpoint_small_step(state.α, state.scaling) {
-            StrategyCheckpoint::NoUpdate => Flow::Proceed,
-            StrategyCheckpoint::Update(s) => {
-                state.α = T::zero();
-                state.scaling = s;
-                Flow::Retry
-            }
-            StrategyCheckpoint::Fail => {
-                state.α = T::zero();
-                Flow::Stop
-            }
+        flow = if state.α <= T::zero() {
+            // A zero step leaves the iterate, and so the next direction,
+            // unchanged. Short positive steps continue: runs of them
+            // precede recovery (Λ35: α 8e-5 at iteration 598, then 4e-4,
+            // 0.03, 0.5, 0.7 and the escape), and max_iter and
+            // time_limit bound a genuine stall.
+            self.info.status = SolverStatus::InsufficientProgress;
+            state.α = T::zero();
+            Flow::Stop
+        } else {
+            Flow::Proceed
         };
         }}
         flow
@@ -1676,93 +1636,6 @@ impl<T: FloatT> Solver<T> {
             )
         }
     }
-
-    fn strategy_checkpoint_insufficient_progress(
-        &mut self,
-        scaling: ScalingStrategy,
-    ) -> StrategyCheckpoint {
-        let output;
-        if self.info.status != SolverStatus::InsufficientProgress {
-            // there is no problem, so nothing to do
-            output = StrategyCheckpoint::NoUpdate;
-        } else {
-            // recover old iterate since "insufficient progress" often
-            // involves actual degradation of results
-            self.info
-                .reset_to_prev_iterate(&mut self.variables, &self.prev_vars);
-            self.prescaled = None;
-
-            // If problem is asymmetric, we can try to continue with the dual-only strategy
-            if !self.cones.is_symmetric() && (scaling == ScalingStrategy::PrimalDual) {
-                self.info.status = SolverStatus::Unsolved;
-                output = StrategyCheckpoint::Update(ScalingStrategy::Dual);
-            } else {
-                output = StrategyCheckpoint::Fail;
-            }
-        }
-        output
-    }
-
-    fn strategy_checkpoint_numerical_error(
-        &mut self,
-        is_kkt_solve_success: bool,
-        scaling: ScalingStrategy,
-    ) -> StrategyCheckpoint {
-        let output;
-        // No update if kkt updates successfully
-        if is_kkt_solve_success {
-            output = StrategyCheckpoint::NoUpdate;
-        }
-        // If problem is asymmetric, we can try to continue with the dual-only strategy
-        else if !self.cones.is_symmetric() && (scaling == ScalingStrategy::PrimalDual) {
-            output = StrategyCheckpoint::Update(ScalingStrategy::Dual);
-        } else {
-            // out of tricks.  Bail out with an error
-            self.info.status = SolverStatus::NumericalError;
-            output = StrategyCheckpoint::Fail;
-        }
-        output
-    }
-
-    fn strategy_checkpoint_small_step(
-        &mut self,
-        α: T,
-        scaling: ScalingStrategy,
-    ) -> StrategyCheckpoint {
-        let output;
-
-        if !self.cones.is_symmetric()
-            && scaling == ScalingStrategy::PrimalDual
-            && α < self.settings.min_switch_step_length
-        {
-            output = StrategyCheckpoint::Update(ScalingStrategy::Dual);
-        } else if α <= T::zero() {
-            // A zero step leaves the iterate, and so the next direction,
-            // unchanged. Short positive steps continue: runs of them
-            // precede recovery (Λ35: α 8e-5 at iteration 598, then 4e-4,
-            // 0.03, 0.5, 0.7 and the escape), and max_iter and
-            // time_limit bound a genuine stall.
-            self.info.status = SolverStatus::InsufficientProgress;
-            output = StrategyCheckpoint::Fail;
-        } else {
-            output = StrategyCheckpoint::NoUpdate;
-        }
-
-        output
-    }
-
-    fn strategy_checkpoint_is_scaling_success(
-        &mut self,
-        is_scaling_success: bool,
-        _scaling: ScalingStrategy,
-    ) -> StrategyCheckpoint {
-        if is_scaling_success {
-            StrategyCheckpoint::NoUpdate
-        } else {
-            self.info.status = SolverStatus::NumericalError;
-            StrategyCheckpoint::Fail
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1802,7 +1675,7 @@ fn sampled_stop_checks_the_dehomogenized_complementarity() {
     let (z, o) = (F::zero(), F::one());
     let mut solver = sampled_test_problem(o);
     assert!(solver.data.audit_input().is_none());
-    let mut state = IterationState::new(true);
+    let mut state = IterationState::new();
     let affinity = crate::solver::cones::SolveAffinityGuard::enter(1);
     let info = &mut solver.info;
     info.res_primal = z;
@@ -1840,7 +1713,7 @@ fn sampled_gap_guard_does_not_tighten_complementarity_twice() {
     solver.tighten_objective_gap(1024).unwrap();
     assert_eq!(solver.settings().tol_gap_abs, o.scale_pow2(-50));
     assert_eq!(solver.settings().tol_gap_rel, o.scale_pow2(-48));
-    let mut state = IterationState::new(true);
+    let mut state = IterationState::new();
     let affinity = crate::solver::cones::SolveAffinityGuard::enter(1);
     solver.variables.τ = o;
     solver.data.equilibration.c = o;
@@ -1985,9 +1858,7 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
         .unwrap();
         h.variables.unit_initialization(&h.cones);
         h.variables.fixed_tau = true;
-        assert!(h
-            .variables
-            .scale_cones(&mut h.cones, o, ScalingStrategy::PrimalDual));
+        assert!(h.variables.scale_cones(&mut h.cones, o));
         h.residuals.update(&h.variables, &h.data);
         h.step_rhs
             .affine_step_rhs(&h.residuals, &h.variables, &h.cones);
@@ -2009,9 +1880,7 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
             // factor must supply its own Hs * dz for the current residuals.
             h.variables.s[0] += o.scale_pow2(-3);
             h.residuals.update(&h.variables, &h.data);
-            assert!(h
-                .variables
-                .scale_cones(&mut h.cones, o, ScalingStrategy::PrimalDual));
+            assert!(h.variables.scale_cones(&mut h.cones, o));
         }
         h.step_lhs.x[0] = o;
         assert_eq!(h.try_feasibility_step(), accept);

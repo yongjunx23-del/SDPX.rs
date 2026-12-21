@@ -406,16 +406,16 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         settings: &CoreSettings<T>,
         perm: Option<Vec<usize>>,
         ldl_nnz: usize,
-    ) -> Option<Negated<T>> {
+    ) -> Option<Self> {
         // A generic arrow reads only the pattern here: refactors negate.
         let signs: Vec<i8> = signs.iter().map(|&s| -s).collect();
         let plan = Self::plan(k, &signs, ldl_nnz, &mut None)?;
         Some(Self::from_plan(k, signs, settings, plan, perm).into_negated())
     }
 
-    pub(super) fn into_negated(mut self) -> Negated<T> {
+    pub(super) fn into_negated(mut self) -> Self {
         self.negated = true;
-        Negated { inner: self }
+        self
     }
 
     /// One dense leaf of every positive-sign variable, the negative-sign
@@ -1259,64 +1259,26 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     }
 }
 
-/// An arrow factor of −K solving K x = b.
-pub struct Negated<T: FloatT> {
-    inner: ArrowLDLSolver<T>,
-}
-
-impl<T: FloatT> Negated<T> {
-    fn negated_solve(&mut self, b: &mut [T], solve: impl FnOnce(&mut ArrowLDLSolver<T>, &mut [T])) {
-        b.iter_mut().for_each(|v| *v = -*v);
-        solve(&mut self.inner, b);
-        b.iter_mut().for_each(|v| *v = -*v);
-    }
-}
-
-impl<T: FloatT> HasLinearSolverInfo for Negated<T> {
+impl<T: FloatT> HasLinearSolverInfo for ArrowLDLSolver<T> {
     fn linear_solver_info(&self) -> LinearSolverInfo {
-        let mut info = self.inner.linear_solver_info();
-        info.name = format!("negated_{}", info.name);
+        let mut info = if !self.use_arrow {
+            if let Some(solver) = &self.fallback {
+                solver.linear_solver_info()
+            } else {
+                self.arrow_info()
+            }
+        } else {
+            self.arrow_info()
+        };
+        if self.negated {
+            info.name = format!("negated_{}", info.name);
+        }
         info
     }
 }
 
-// The inner generic arrow reads −K from the KKT at each refactor, so the
-// caller's value updates need no routing.
-impl<T: FloatT> DirectLDLSolver<T> for Negated<T> {
-    fn update_values(&mut self, _index: &[usize], _values: &[T]) {}
-    fn update_from_kkt(&mut self, _kkt: &CscMatrix<T>, _index: &[usize]) {}
-    fn update_prefix(&mut self, _values: &[T]) {}
-
-    fn scale_values(&mut self, _index: &[usize], _scale: T) {}
-
-    fn solve(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T]) {
-        self.negated_solve(b, |s, b| s.solve(kkt, x, b));
-    }
-
-    fn solve_many(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T], cols: usize) {
-        self.negated_solve(b, |s, b| s.solve_many(kkt, x, b, cols));
-    }
-
-    fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool {
-        self.inner.refactor(kkt)
-    }
-
-    fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
-        self.inner.set_pool(pool);
-    }
-
-    fn set_world(&mut self, world: crate::MpiContext) {
-        self.inner.set_world(world);
-    }
-}
-
-impl<T: FloatT> HasLinearSolverInfo for ArrowLDLSolver<T> {
-    fn linear_solver_info(&self) -> LinearSolverInfo {
-        if !self.use_arrow {
-            if let Some(solver) = &self.fallback {
-                return solver.linear_solver_info();
-            }
-        }
+impl<T: FloatT> ArrowLDLSolver<T> {
+    fn arrow_info(&self) -> LinearSolverInfo {
         LinearSolverInfo {
             name: if self.local_cones {
                 "local_cone_arrow"
@@ -1335,167 +1297,8 @@ impl<T: FloatT> HasLinearSolverInfo for ArrowLDLSolver<T> {
                 + self.trunk.len() * (self.trunk.len() + 1) / 2,
         }
     }
-}
 
-impl<T: FloatT> ArrowLDLSolver<T> {
-    /// The constructing thread wrote the leaf and trunk storage, so all of
-    /// it sits on that thread's NUMA node. Rewrite the large arrays on the
-    /// pool, which works on them, to spread their pages over its nodes.
-    fn spread(&mut self, pool: &rayon::ThreadPool) {
-        let spread = |v: &mut Vec<T>| {
-            if let Some(copy) = crate::algebra::scratch::spread_vec(v.len(), |i| v[i], pool) {
-                *v = copy;
-            }
-        };
-        // Factor buffers (`factor.l`, `tf.l`) are unpopulated zeros at `set_pool`
-        // time: drop the single-node buffer BEFORE allocating the NUMA-spread
-        // replacement so huge leaves (e.g. 3.5 GiB) never double peak RSS.
-        let spread_zero = |v: &mut Vec<T>| {
-            let len = v.len();
-            if pool.current_num_threads() > 1 && len * std::mem::size_of::<T>() >= (32 << 20) {
-                *v = Vec::new();
-                if let Some(copy) = crate::algebra::scratch::spread_vec(len, |_| T::zero(), pool) {
-                    *v = copy;
-                } else {
-                    *v = vec![T::zero(); len];
-                }
-            }
-        };
-        for leaf in &mut self.leaves {
-            for v in [&mut leaf.h, &mut leaf.b, &mut leaf.y] {
-                spread(v);
-            }
-            spread_zero(&mut leaf.factor.l);
-        }
-        spread(&mut self.c);
-        spread_zero(&mut self.tf.l);
-    }
-}
-
-impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
-    /// Routes local structures' entries; generic arrows read the KKT at
-    /// refactor instead.
-    fn update_values(&mut self, index: &[usize], values: &[T]) {
-        if !self.local_cones {
-            return;
-        }
-        let index = &index[..index.len().min(values.len())];
-        let pool = self.pool.clone().filter(|p| {
-            p.current_num_threads() > 1 && self.leaves.len() > 1 && index.len() >= VALUE_PLAN_MIN
-        });
-        let Some(pool) = pool else {
-            self.update_entries(index.iter().copied(), |q, value| *value = values[q]);
-            return;
-        };
-        let cached = self.value_plans.iter().position(|plan| {
-            plan.index.len() == index.len()
-                && plan.index.first() == index.first()
-                && pool.install(|| {
-                    plan.index
-                        .par_chunks(VALUE_PLAN_MIN)
-                        .zip(index.par_chunks(VALUE_PLAN_MIN))
-                        .all(|(a, b)| a == b)
-                })
-        });
-        let plan = match cached {
-            Some(k) => self.value_plans.swap_remove(k),
-            None => match self.value_plan(index) {
-                Some(plan) => plan,
-                None => {
-                    self.update_entries(index.iter().copied(), |q, value| *value = values[q]);
-                    return;
-                }
-            },
-        };
-        // Each leaf takes its entries in index order, so a repeated position
-        // keeps its last value as in the serial route.
-        let value = |q: u32| values[q as usize];
-        pool.install(|| {
-            self.leaves
-                .par_iter_mut()
-                .zip(&plan.leaves)
-                .for_each(|(leaf, slots)| leaf.write_slots(slots, &value))
-        });
-        let rest = &plan.rest;
-        self.update_entries(rest.iter().map(|&q| index[q]), |k, value| {
-            *value = values[rest[k]];
-        });
-        if self.value_plans.len() >= VALUE_PLANS_MAX {
-            self.value_plans.clear();
-        }
-        self.value_plans.push(plan);
-    }
-
-    fn update_from_kkt(&mut self, kkt: &CscMatrix<T>, index: &[usize]) {
-        if !self.local_cones {
-            return;
-        }
-        let mut buf = [T::zero(); 256];
-        for chunk in index.chunks(buf.len()) {
-            for (dst, &pos) in buf[..chunk.len()].iter_mut().zip(chunk) {
-                *dst = kkt.nzval[pos];
-            }
-            self.update_values(chunk, &buf[..chunk.len()]);
-        }
-    }
-
-    fn update_prefix(&mut self, values: &[T]) {
-        if self.local_cones {
-            self.update_entries(0..values.len(), |i, dst| *dst = values[i]);
-        }
-    }
-
-    fn scale_values(&mut self, index: &[usize], scale: T) {
-        if self.local_cones {
-            self.update_entries(index.iter().copied(), |_, value| *value *= scale);
-        }
-    }
-
-    fn prefer_direct_factor(&self) -> bool {
-        // A local projection leaves just one dense factor and a set
-        // of independent diagonal entries. Keep the factor in MPFR.
-        if T::IS_MPFR
-            && self.trunk.is_empty()
-            && self.leaves.len() > 1
-            && self.leaves.len() * 2 >= self.n
-            && self.leaves.iter().filter(|l| l.ids.len() > 1).count() == 1
-        {
-            return true;
-        }
-        // Independent pivots reduce directly to a dense weighted Gram.
-        // A generic sparse factor would repeat the elimination serially.
-        self.scalar_leaves()
-            && dense_scalar_panel(
-                self.leaves.len(),
-                self.trunk.len(),
-                self.leaves.iter().map(|l| l.coupled.len() as u128).sum(),
-            )
-    }
-
-    fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool {
-        // A leaf's first pivot is its unmodified (0, 0) entry. When that is
-        // zero the leaf phase fails as well, but only after every other
-        // leaf's factor and product (the Zero-cone singletons of an ORE −K
-        // before the MPFR shift escalates).
-        let reg = super::pivot_rule(&self.settings);
-        let zero = self.leaves.iter().any(|leaf| {
-            let sign = T::from_i8(leaf.signs[0]).unwrap();
-            self.first_entry(leaf, kkt)
-                .is_some_and(|d| DenseLeaf::pivot(d, sign, reg, &mut 0) == Err("zero_pivot"))
-        });
-        self.use_arrow = !zero && self.factor_arrow(kkt);
-        if zero && self.fallback_meets_zero(kkt) {
-            // As after a failed fallback, no older factor stays in use.
-            self.fallback = None;
-            return false;
-        }
-        if !self.use_arrow && crate::receipt::profile_requested() {
-            eprintln!("ARROW_FALLBACK n={} negated={}", self.n, self.negated);
-        }
-        self.use_arrow || self.factor_fallback(kkt)
-    }
-
-    fn solve_many(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T], cols: usize) {
+    fn solve_many_unnegated(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T], cols: usize) {
         if !self.use_arrow {
             // A failed factor keeps no fallback; a caller that solves
             // anyway (the symmetric default start) gets NaN, as from a
@@ -1670,7 +1473,7 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         }
     }
 
-    fn solve(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T]) {
+    fn solve_unnegated(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T]) {
         if !self.use_arrow {
             match self.fallback.as_mut() {
                 Some(f) => f.solve(kkt, x, b),
@@ -1679,6 +1482,188 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
             return;
         }
         self.solve_arrow(x, b);
+    }
+}
+
+impl<T: FloatT> ArrowLDLSolver<T> {
+    /// The constructing thread wrote the leaf and trunk storage, so all of
+    /// it sits on that thread's NUMA node. Rewrite the large arrays on the
+    /// pool, which works on them, to spread their pages over its nodes.
+    fn spread(&mut self, pool: &rayon::ThreadPool) {
+        let spread = |v: &mut Vec<T>| {
+            if let Some(copy) = crate::algebra::scratch::spread_vec(v.len(), |i| v[i], pool) {
+                *v = copy;
+            }
+        };
+        // Factor buffers (`factor.l`, `tf.l`) are unpopulated zeros at `set_pool`
+        // time: drop the single-node buffer BEFORE allocating the NUMA-spread
+        // replacement so huge leaves (e.g. 3.5 GiB) never double peak RSS.
+        let spread_zero = |v: &mut Vec<T>| {
+            let len = v.len();
+            if pool.current_num_threads() > 1 && len * std::mem::size_of::<T>() >= (32 << 20) {
+                *v = Vec::new();
+                if let Some(copy) = crate::algebra::scratch::spread_vec(len, |_| T::zero(), pool) {
+                    *v = copy;
+                } else {
+                    *v = vec![T::zero(); len];
+                }
+            }
+        };
+        for leaf in &mut self.leaves {
+            for v in [&mut leaf.h, &mut leaf.b, &mut leaf.y] {
+                spread(v);
+            }
+            spread_zero(&mut leaf.factor.l);
+        }
+        spread(&mut self.c);
+        spread_zero(&mut self.tf.l);
+    }
+}
+
+impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
+    /// Routes local structures' entries; generic arrows read the KKT at
+    /// refactor instead.
+    fn update_values(&mut self, index: &[usize], values: &[T]) {
+        if !self.local_cones {
+            return;
+        }
+        let index = &index[..index.len().min(values.len())];
+        let pool = self.pool.clone().filter(|p| {
+            p.current_num_threads() > 1 && self.leaves.len() > 1 && index.len() >= VALUE_PLAN_MIN
+        });
+        let Some(pool) = pool else {
+            self.update_entries(index.iter().copied(), |q, value| *value = values[q]);
+            return;
+        };
+        let cached = self.value_plans.iter().position(|plan| {
+            plan.index.len() == index.len()
+                && plan.index.first() == index.first()
+                && pool.install(|| {
+                    plan.index
+                        .par_chunks(VALUE_PLAN_MIN)
+                        .zip(index.par_chunks(VALUE_PLAN_MIN))
+                        .all(|(a, b)| a == b)
+                })
+        });
+        let plan = match cached {
+            Some(k) => self.value_plans.swap_remove(k),
+            None => match self.value_plan(index) {
+                Some(plan) => plan,
+                None => {
+                    self.update_entries(index.iter().copied(), |q, value| *value = values[q]);
+                    return;
+                }
+            },
+        };
+        // Each leaf takes its entries in index order, so a repeated position
+        // keeps its last value as in the serial route.
+        let value = |q: u32| values[q as usize];
+        pool.install(|| {
+            self.leaves
+                .par_iter_mut()
+                .zip(&plan.leaves)
+                .for_each(|(leaf, slots)| leaf.write_slots(slots, &value))
+        });
+        let rest = &plan.rest;
+        self.update_entries(rest.iter().map(|&q| index[q]), |k, value| {
+            *value = values[rest[k]];
+        });
+        if self.value_plans.len() >= VALUE_PLANS_MAX {
+            self.value_plans.clear();
+        }
+        self.value_plans.push(plan);
+    }
+
+    fn update_from_kkt(&mut self, kkt: &CscMatrix<T>, index: &[usize]) {
+        if !self.local_cones {
+            return;
+        }
+        let mut buf = [T::zero(); 256];
+        for chunk in index.chunks(buf.len()) {
+            for (dst, &pos) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                *dst = kkt.nzval[pos];
+            }
+            self.update_values(chunk, &buf[..chunk.len()]);
+        }
+    }
+
+    fn update_prefix(&mut self, values: &[T]) {
+        if self.local_cones {
+            self.update_entries(0..values.len(), |i, dst| *dst = values[i]);
+        }
+    }
+
+    fn scale_values(&mut self, index: &[usize], scale: T) {
+        if self.local_cones {
+            self.update_entries(index.iter().copied(), |_, value| *value *= scale);
+        }
+    }
+
+    fn prefer_direct_factor(&self) -> bool {
+        if self.negated {
+            return false;
+        }
+        // A local projection leaves just one dense factor and a set
+        // of independent diagonal entries. Keep the factor in MPFR.
+        if T::IS_MPFR
+            && self.trunk.is_empty()
+            && self.leaves.len() > 1
+            && self.leaves.len() * 2 >= self.n
+            && self.leaves.iter().filter(|l| l.ids.len() > 1).count() == 1
+        {
+            return true;
+        }
+        // Independent pivots reduce directly to a dense weighted Gram.
+        // A generic sparse factor would repeat the elimination serially.
+        self.scalar_leaves()
+            && dense_scalar_panel(
+                self.leaves.len(),
+                self.trunk.len(),
+                self.leaves.iter().map(|l| l.coupled.len() as u128).sum(),
+            )
+    }
+
+    fn refactor(&mut self, kkt: &CscMatrix<T>) -> bool {
+        // A leaf's first pivot is its unmodified (0, 0) entry. When that is
+        // zero the leaf phase fails as well, but only after every other
+        // leaf's factor and product (the Zero-cone singletons of an ORE −K
+        // before the MPFR shift escalates).
+        let reg = super::pivot_rule(&self.settings);
+        let zero = self.leaves.iter().any(|leaf| {
+            let sign = T::from_i8(leaf.signs[0]).unwrap();
+            self.first_entry(leaf, kkt)
+                .is_some_and(|d| DenseLeaf::pivot(d, sign, reg, &mut 0) == Err("zero_pivot"))
+        });
+        self.use_arrow = !zero && self.factor_arrow(kkt);
+        if zero && self.fallback_meets_zero(kkt) {
+            // As after a failed fallback, no older factor stays in use.
+            self.fallback = None;
+            return false;
+        }
+        if !self.use_arrow && crate::receipt::profile_requested() {
+            eprintln!("ARROW_FALLBACK n={} negated={}", self.n, self.negated);
+        }
+        self.use_arrow || self.factor_fallback(kkt)
+    }
+
+    fn solve_many(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T], cols: usize) {
+        if self.negated {
+            b.iter_mut().for_each(|v| *v = -*v);
+            self.solve_many_unnegated(kkt, x, b, cols);
+            b.iter_mut().for_each(|v| *v = -*v);
+        } else {
+            self.solve_many_unnegated(kkt, x, b, cols);
+        }
+    }
+
+    fn solve(&mut self, kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T]) {
+        if self.negated {
+            b.iter_mut().for_each(|v| *v = -*v);
+            self.solve_unnegated(kkt, x, b);
+            b.iter_mut().for_each(|v| *v = -*v);
+        } else {
+            self.solve_unnegated(kkt, x, b);
+        }
     }
 
     fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {

@@ -134,7 +134,7 @@ fn positive_cases<T: FloatT>() {
         let mut pinned = settings.clone();
         pinned.direct_solve_method = "qdldl".into();
         assert_eq!(
-            T::get_ldlsolver_config(&pinned).1(&k, &signs, &pinned, None)
+            T::get_ldlsolver_config(&pinned)(&k, &signs, &pinned, None)
                 .linear_solver_info()
                 .name,
             "qdldl"
@@ -225,16 +225,16 @@ fn check_signed_and_local<T: FloatT>(mpi: Option<crate::MpiContext>) {
     let mut neg = ArrowLDLSolver::try_negated(&k, &revsign, &settings, None, 0).unwrap();
     let mut auto = T::auto_ldlsolver(&k, &revsign, &settings, None);
     assert_eq!(auto.linear_solver_info().name, "negated_arrow");
-    assert_eq!(neg.inner.leaves.len(), 4);
-    let bs = &neg.inner.border_signs;
+    assert_eq!(neg.leaves.len(), 4);
+    let bs = &neg.border_signs;
     assert!(bs.windows(2).any(|w| w[0] < w[1]) && bs.windows(2).any(|w| w[0] > w[1]));
-    for (&j, &s) in neg.inner.trunk.iter().zip(bs) {
+    for (&j, &s) in neg.trunk.iter().zip(bs) {
         assert_eq!(s, -revsign[j]);
     }
     if let Some(world) = mpi {
         neg.set_world(world);
         auto.set_world(world);
-        assert!(neg.inner.ranks.is_some());
+        assert!(neg.ranks.is_some());
     }
     let cols = 3;
     let b = shared_rhs(k.n, cols);
@@ -246,7 +246,7 @@ fn check_signed_and_local<T: FloatT>(mpi: Option<crate::MpiContext>) {
         qd.solve_many(&k, &mut reference, &mut b.clone(), cols);
         let serial = mpi.map(|_| {
             let mut local = ArrowLDLSolver::try_negated(&k, &revsign, &settings, None, 0).unwrap();
-            assert!(local.inner.ranks.is_none() && local.refactor(&k));
+            assert!(local.ranks.is_none() && local.refactor(&k));
             let mut batch = vec![T::zero(); b.len()];
             let mut first = vec![T::zero(); k.n];
             local.solve_many(&k, &mut batch, &mut b.clone(), cols);
@@ -281,13 +281,13 @@ fn check_signed_and_local<T: FloatT>(mpi: Option<crate::MpiContext>) {
     }
     // A local solver, unlike a generic one, must route both CSC orientations
     // through its cached ValuePlan. Use an arbitrary order with a repeated slot.
-    let signs = neg.inner.signs.clone();
+    let signs = neg.signs.clone();
     let mut local = ArrowLDLSolver::from_groups(
         &k,
         signs.clone(),
         &settings,
-        neg.inner.leaves.iter().map(|l| l.ids.clone()).collect(),
-        neg.inner.trunk.clone(),
+        neg.leaves.iter().map(|l| l.ids.clone()).collect(),
+        neg.trunk.clone(),
         true,
     );
     local.set_pool(Some(Arc::new(
@@ -359,7 +359,7 @@ fn fallback_border<T: FloatT>() {
         check_shared_solves(&k, &rhs, &x, &x);
         k.nzval.negate();
         assert!(flip.refactor(&k));
-        assert_eq!(flip.inner.use_arrow, value == 0);
+        assert_eq!(flip.use_arrow, value == 0);
         assert_eq!(
             flip.linear_solver_info().name,
             if value == 0 {

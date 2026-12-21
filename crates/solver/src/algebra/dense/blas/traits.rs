@@ -3,7 +3,9 @@
 
 // Standard imports via blas-lapack-rs crates. The solver crate has no Python
 // runtime dependency; the public language boundary is the separate native ABI.
+#[cfg(feature = "sdp-openblas")]
 extern crate blas_src;
+#[cfg(feature = "sdp-openblas")]
 extern crate lapack_src;
 use lapack::*;
 use blas::*;
@@ -39,26 +41,20 @@ pub trait XsyevrScalar: Sized {
     );
 }
 
-macro_rules! impl_blas_xsyevr {
-    ($T:ty, $XSYEVR:path) => {
-        impl XsyevrScalar for $T {
-            fn xsyevr(
-                jobz: u8, range: u8, uplo: u8, n: i32, a: &mut [Self], lda: i32, vl: Self, vu: Self, il: i32, iu: i32,
-                abstol: Self, m: &mut i32, w: &mut [Self], z: &mut [Self], ldz: i32, isuppz: &mut [i32],
-                work: &mut [$T], lwork: i32, iwork: &mut [i32], liwork: i32, info: &mut i32,
-            ) {
-                unsafe{
-                    $XSYEVR(
-                        jobz, range, uplo, n, a, lda, vl, vu, il, iu, abstol, m,
-                        w, z, ldz, isuppz, work, lwork, iwork, liwork, info,
-                    );
-                }
-            }
+impl XsyevrScalar for f64 {
+    fn xsyevr(
+        jobz: u8, range: u8, uplo: u8, n: i32, a: &mut [Self], lda: i32, vl: Self, vu: Self, il: i32, iu: i32,
+        abstol: Self, m: &mut i32, w: &mut [Self], z: &mut [Self], ldz: i32, isuppz: &mut [i32],
+        work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32, info: &mut i32,
+    ) {
+        unsafe {
+            dsyevr(
+                jobz, range, uplo, n, a, lda, vl, vu, il, iu, abstol, m,
+                w, z, ldz, isuppz, work, lwork, iwork, liwork, info,
+            );
         }
-    };
+    }
 }
-
-impl_blas_xsyevr!(f64, dsyevr);
 
 // --------------------------------------
 // ?potrf : Cholesky decomposition
@@ -207,32 +203,24 @@ pub trait XpotrfScalar: Sized {
     }
 }
 
-macro_rules! impl_blas_xpotrf{
-    ($T:ty, $XPOTRF:path, $XTRSM:path) => {
-        impl XpotrfScalar for $T {
-            fn xpotrf(
-                uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32
-            ) {
-                unsafe{
-                    $XPOTRF(
-                        uplo, n, a, lda, info
-                    );
-                }
-            }
-            fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool) {
-                if n == 0 { return; }
-                assert_eq!(a.len(), n*n);
-                assert_eq!(b.len() % n, 0);
-                let rows = i32::try_from(n).unwrap();
-                let cols = i32::try_from(b.len()/n).unwrap();
-                unsafe { $XTRSM(b'L', b'L', if transpose { b'T' } else { b'N' },
-                    b'N', rows, cols, 1.0, a, rows, b, rows); }
-            }
+impl XpotrfScalar for f64 {
+    fn xpotrf(uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32) {
+        unsafe { dpotrf(uplo, n, a, lda, info); }
+    }
+    fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool) {
+        if n == 0 { return; }
+        assert_eq!(a.len(), n * n);
+        assert_eq!(b.len() % n, 0);
+        let rows = i32::try_from(n).unwrap();
+        let cols = i32::try_from(b.len() / n).unwrap();
+        unsafe {
+            dtrsm(
+                b'L', b'L', if transpose { b'T' } else { b'N' }, b'N',
+                rows, cols, 1.0, a, rows, b, rows,
+            );
         }
-    };
+    }
 }
-
-impl_blas_xpotrf!(f64, dpotrf, dtrsm);
 
 
 // --------------------------------------
@@ -247,25 +235,17 @@ pub trait XgesvdScalar: Sized {
     );
 }
 
-macro_rules! impl_blas_xgesvd{
-    ($T:ty, $XGESVD:path) => {
-        impl XgesvdScalar for $T {
-            fn xgesvd(
-                jobu: u8, jobvt: u8,m: i32, n: i32, a: &mut [Self], lda: i32,
-                s: &mut [Self], u: &mut [Self], ldu: i32, vt: &mut [Self], ldvt: i32,
-                work: &mut [Self], lwork: i32, info: &mut i32
-            ) {
-                unsafe{
-                    $XGESVD(
-                        jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, info
-                    );
-                }
-            }
+impl XgesvdScalar for f64 {
+    fn xgesvd(
+        jobu: u8, jobvt: u8, m: i32, n: i32, a: &mut [Self], lda: i32,
+        s: &mut [Self], u: &mut [Self], ldu: i32, vt: &mut [Self], ldvt: i32,
+        work: &mut [Self], lwork: i32, info: &mut i32,
+    ) {
+        unsafe {
+            dgesvd(jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, info);
         }
-    };
+    }
 }
-
-impl_blas_xgesvd!(f64, dgesvd);
 
 
 // --------------------------------------
@@ -370,60 +350,51 @@ pub trait XgemmScalar: Sized {
 
 }
 
-macro_rules! impl_blas_gemm {
-    ($T:ty, $XGEMM:path) => {
-        impl XgemmScalar for $T {
-            fn xgemm(
-                transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: Self, a: &[Self],
-                lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32
-            ) {
-                unsafe{
-                    $XGEMM(
-                        transa, transb, m, n, k, alpha, a,
-                        lda, b, ldb, beta, c, ldc
-                    );
-                }
-            }
-            fn xgemm_pool(
-                transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: Self, a: &[Self],
-                lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
-                pool: &rayon::ThreadPool, column_tile: usize
-            ) {
-                let (mu, nu, ku) = (m.max(0) as usize, n.max(0) as usize, k.max(0) as usize);
-                let (ldb_u, ldc_u) = (ldb.max(0) as usize, ldc.max(0) as usize);
-                if pool.current_num_threads() <= 1
-                    || nu < 128
-                    || (mu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
-                    || ldc_u == 0
-                    || c.len() < ldc_u.saturating_mul(nu)
-                {
-                    return Self::xgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
-                }
-                use rayon::prelude::*;
-                let tile = column_tile.clamp(32, 64);
-                let b_no_trans = transb == b'N' || transb == b'n';
-                pool.install(|| {
-                    c[..ldc_u * nu]
-                        .par_chunks_mut(tile * ldc_u)
-                        .enumerate()
-                        .for_each(|(p, c_slab)| {
-                            let j0 = p * tile;
-                            let nb = c_slab.len() / ldc_u;
-                            let b_off = if b_no_trans { j0 * ldb_u } else { j0 };
-                            unsafe {
-                                $XGEMM(
-                                    transa, transb, m, nb as i32, k, alpha, a, lda,
-                                    &b[b_off..], ldb, beta, c_slab, ldc,
-                                );
-                            }
-                        });
-                });
-            }
+impl XgemmScalar for f64 {
+    fn xgemm(
+        transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: Self, a: &[Self],
+        lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
+    ) {
+        unsafe {
+            dgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
         }
-    };
+    }
+    fn xgemm_pool(
+        transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: Self, a: &[Self],
+        lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
+        pool: &rayon::ThreadPool, column_tile: usize,
+    ) {
+        let (mu, nu, ku) = (m.max(0) as usize, n.max(0) as usize, k.max(0) as usize);
+        let (ldb_u, ldc_u) = (ldb.max(0) as usize, ldc.max(0) as usize);
+        if pool.current_num_threads() <= 1
+            || nu < 128
+            || (mu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
+            || ldc_u == 0
+            || c.len() < ldc_u.saturating_mul(nu)
+        {
+            return Self::xgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        }
+        use rayon::prelude::*;
+        let tile = column_tile.clamp(32, 64);
+        let b_no_trans = transb == b'N' || transb == b'n';
+        pool.install(|| {
+            c[..ldc_u * nu]
+                .par_chunks_mut(tile * ldc_u)
+                .enumerate()
+                .for_each(|(p, c_slab)| {
+                    let j0 = p * tile;
+                    let nb = c_slab.len() / ldc_u;
+                    let b_off = if b_no_trans { j0 * ldb_u } else { j0 };
+                    unsafe {
+                        dgemm(
+                            transa, transb, m, nb as i32, k, alpha, a, lda,
+                            &b[b_off..], ldb, beta, c_slab, ldc,
+                        );
+                    }
+                });
+        });
+    }
 }
-
-impl_blas_gemm!(f64, dgemm);
 
 // --------------------------------------
 // ?symv : matrix vector multiply (symmetric)
@@ -437,24 +408,14 @@ pub trait XsymvScalar: Sized {
 }
 
 
-macro_rules! impl_blas_gsymv {
-    ($T:ty, $XSYMV:path) => {
-        impl XsymvScalar for $T {
-            fn xsymv(
-                uplo: u8, n: i32, alpha: Self, a: &[Self], lda: i32,
-                x: &[Self], incx: i32, beta: Self, y: &mut [Self], incy: i32
-            ) {
-                unsafe{
-                    $XSYMV(
-                        uplo, n, alpha, a, lda, x, incx, beta, y, incy
-                    );
-                }
-            }
-        }
-    };
+impl XsymvScalar for f64 {
+    fn xsymv(
+        uplo: u8, n: i32, alpha: Self, a: &[Self], lda: i32,
+        x: &[Self], incx: i32, beta: Self, y: &mut [Self], incy: i32,
+    ) {
+        unsafe { dsymv(uplo, n, alpha, a, lda, x, incx, beta, y, incy); }
+    }
 }
-
-impl_blas_gsymv!(f64, dsymv);
 
 
 // --------------------------------------
@@ -478,67 +439,57 @@ pub trait XsyrkScalar: Sized {
 }
 
 
-macro_rules! impl_blas_gsyrk {
-    ($T:ty, $XSYRK:path) => {
-        impl XsyrkScalar for $T {
-            fn xsyrk(
-                uplo: u8, trans: u8, n: i32, k: i32, alpha: Self,
-                a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32
-            ) {
-                unsafe{
-                    $XSYRK(
-                        uplo, trans, n, k, alpha, a, lda, beta, c, ldc
-                    );
-                }
-            }
-            fn xsyrk_pool(
-                uplo: u8, trans: u8, n: i32, k: i32, alpha: Self,
-                a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
-                pool: &rayon::ThreadPool, column_tile: usize
-            ) {
-                let (nu, ku) = (n.max(0) as usize, k.max(0) as usize);
-                let (lda_u, ldc_u) = (lda.max(0) as usize, ldc.max(0) as usize);
-                if pool.current_num_threads() <= 1
-                    || nu < 128
-                    || (nu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
-                    || (uplo != b'U' && uplo != b'u')
-                    || ldc_u == 0
-                    || c.len() < ldc_u.saturating_mul(nu)
-                {
-                    return Self::xsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
-                }
-                use rayon::prelude::*;
-                let tile = column_tile.clamp(32, 64);
-                let is_nt = trans == b'N' || trans == b'n';
-                let (ta, tb) = if is_nt { (b'N', b'T') } else { (b'T', b'N') };
-                pool.install(|| {
-                    c[..ldc_u * nu]
-                        .par_chunks_mut(tile * ldc_u)
-                        .enumerate()
-                        .for_each(|(p, c_slab)| {
-                            let j0 = p * tile;
-                            let nb = c_slab.len() / ldc_u;
-                            let a_j0 = if is_nt { &a[j0..] } else { &a[j0 * lda_u..] };
-                            unsafe {
-                                if j0 > 0 {
-                                    dgemm(
-                                        ta, tb, j0 as i32, nb as i32, k, alpha, a, lda,
-                                        a_j0, lda, beta, c_slab, ldc,
-                                    );
-                                }
-                                $XSYRK(
-                                    b'U', trans, nb as i32, k, alpha, a_j0, lda,
-                                    beta, &mut c_slab[j0..], ldc,
-                                );
-                            }
-                        });
-                });
-            }
+impl XsyrkScalar for f64 {
+    fn xsyrk(
+        uplo: u8, trans: u8, n: i32, k: i32, alpha: Self,
+        a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
+    ) {
+        unsafe { dsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc); }
+    }
+    fn xsyrk_pool(
+        uplo: u8, trans: u8, n: i32, k: i32, alpha: Self,
+        a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
+        pool: &rayon::ThreadPool, column_tile: usize,
+    ) {
+        let (nu, ku) = (n.max(0) as usize, k.max(0) as usize);
+        let (lda_u, ldc_u) = (lda.max(0) as usize, ldc.max(0) as usize);
+        if pool.current_num_threads() <= 1
+            || nu < 128
+            || (nu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
+            || (uplo != b'U' && uplo != b'u')
+            || ldc_u == 0
+            || c.len() < ldc_u.saturating_mul(nu)
+        {
+            return Self::xsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
         }
-    };
+        use rayon::prelude::*;
+        let tile = column_tile.clamp(32, 64);
+        let is_nt = trans == b'N' || trans == b'n';
+        let (ta, tb) = if is_nt { (b'N', b'T') } else { (b'T', b'N') };
+        pool.install(|| {
+            c[..ldc_u * nu]
+                .par_chunks_mut(tile * ldc_u)
+                .enumerate()
+                .for_each(|(p, c_slab)| {
+                    let j0 = p * tile;
+                    let nb = c_slab.len() / ldc_u;
+                    let a_j0 = if is_nt { &a[j0..] } else { &a[j0 * lda_u..] };
+                    unsafe {
+                        if j0 > 0 {
+                            dgemm(
+                                ta, tb, j0 as i32, nb as i32, k, alpha, a, lda,
+                                a_j0, lda, beta, c_slab, ldc,
+                            );
+                        }
+                        dsyrk(
+                            b'U', trans, nb as i32, k, alpha, a_j0, lda,
+                            beta, &mut c_slab[j0..], ldc,
+                        );
+                    }
+                });
+        });
+    }
 }
-
-impl_blas_gsyrk!(f64, dsyrk);
 
 // --------------------------------------
 // ?syrk : symmetric rank 2k update
@@ -552,25 +503,14 @@ pub trait Xsyr2kScalar: Sized {
 }
 
 
-macro_rules! impl_blas_gsyr2k {
-    ($T:ty, $XSYR2K:path) => {
-        impl Xsyr2kScalar for $T {
-            fn xsyr2k(
-                uplo: u8, trans: u8, n: i32, k: i32, alpha: Self, a: &[Self], lda: i32,
-                b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32
-            ) {
-                unsafe{
-                    $XSYR2K(
-                        uplo, trans, n, k, alpha, a, lda,
-                        b, ldb, beta, c, ldc
-                    );
-                }
-            }
-        }
-    };
+impl Xsyr2kScalar for f64 {
+    fn xsyr2k(
+        uplo: u8, trans: u8, n: i32, k: i32, alpha: Self, a: &[Self], lda: i32,
+        b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
+    ) {
+        unsafe { dsyr2k(uplo, trans, n, k, alpha, a, lda, b, ldb, beta, c, ldc); }
+    }
 }
-
-impl_blas_gsyr2k!(f64, dsyr2k);
 
 // Inline MPFR precision modes share the dense provider boundary.
 #[path = "mpfr/mod.rs"]
@@ -579,7 +519,6 @@ mod mpfr;
 mod rns_blas;
 pub(crate) use rns_blas::microgemm::{concurrent_f64_gemm, gemm_f64_ab};
 pub(crate) use rns_blas::trim_buffers as trim_rns_buffers;
-pub use rns_blas::{blocked_householder_qr, blocked_householder_qr_threaded, blocked_householder_qr_wire_threaded};
 pub(crate) use rns_blas::{
     measured_ways, planned_ways, split_hint, with_split_hint, ResidueCache,
 };
