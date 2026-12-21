@@ -33,7 +33,7 @@ use super::*;
 use crate::algebra::*;
 
 /// Whether an order-`n` cone never forms S₀ (order n(n+1)): binary64 from
-/// n = 64, wider types once its dense storage would exceed 1 GiB. At
+/// n = 64, wider types once its dense storage would exceed 64 MiB. At
 /// n = 256, S₀ alone is 35 GB and its factor 10¹⁴ multiply-adds. Such a
 /// cone uses only Hessian products Hs⁻¹ = μ∇²f (O(n³)): the condensed KKT
 /// eliminates it with its rows scaled by Hs⁻¹ (`hess_mul`), its combined
@@ -41,7 +41,7 @@ use crate::algebra::*;
 /// by conjugate gradients without factoring S₀.
 pub(crate) fn matrix_free<T: FloatT>(n: usize) -> bool {
     let m2 = (n * (n + 1)) as u128;
-    (!T::IS_MPFR && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 24
+    (!T::IS_MPFR && n >= 64) || m2 * m2 * std::mem::size_of::<T>() as u128 > 1 << 26
 }
 
 /// Conjugate-gradient step cap of a matrix-free cone's dual test.

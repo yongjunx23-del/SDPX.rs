@@ -870,42 +870,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             let mut admitted = vec![false; owned.len()];
             if !self.local_cones {
                 let leaves = &self.leaves[owned.clone()];
-                // Positive-definite MPFR leaves sharing a coupling column set
-                // are streamed together in `subtract_contributions` via a
-                // single coupling-class `xsyrk_row_panels_exact` (1 CRT +
-                // single-operand encoding + AVX2 paired kernel), so skip
-                // per-leaf `leaf.product` materialization for those classes.
-                let mut class_batched = vec![false; leaves.len()];
-                if T::IS_MPFR {
-                    let mut by_coupled: std::collections::BTreeMap<&[usize], (usize, usize)> =
-                        std::collections::BTreeMap::new();
-                    for leaf in leaves {
-                        if leaf.coupling_start == 0
-                            && leaf.coupled.len() >= 48
-                            && residue_contribution(leaf)
-                            && leaf.signs.iter().all(|&s| s == 1)
-                        {
-                            let e = by_coupled.entry(leaf.coupled.as_slice()).or_insert((0, 0));
-                            e.0 += 1;
-                            e.1 += leaf.ids.len();
-                        }
-                    }
-                    for (k, leaf) in leaves.iter().enumerate() {
-                        if leaf.coupling_start == 0
-                            && leaf.coupled.len() >= 48
-                            && residue_contribution(leaf)
-                            && leaf.signs.iter().all(|&s| s == 1)
-                        {
-                            if let Some(&(cnt, tot_g)) = by_coupled.get(leaf.coupled.as_slice()) {
-                                if cnt >= 2 && tot_g >= 64 {
-                                    class_batched[k] = true;
-                                }
-                            }
-                        }
-                    }
-                }
                 let mut eligible: Vec<usize> = (0..leaves.len())
-                    .filter(|&k| !class_batched[k] && residue_contribution(&leaves[k]))
+                    .filter(|&k| residue_contribution(&leaves[k]))
                     .collect();
                 let total: f64 = eligible.iter().map(|&k| product_work(&leaves[k])).sum();
                 eligible.retain(|&k| !wide_product(product_work(&leaves[k]), total, threads));
