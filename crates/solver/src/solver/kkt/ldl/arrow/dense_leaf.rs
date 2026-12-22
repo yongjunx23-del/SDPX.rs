@@ -185,7 +185,7 @@ fn ldl_rec<T: FloatT>(
         *regularize_count += count2;
         return r1.and(r2);
     }
-    let mpi_world = world.filter(|w| w.size() > 1 && n >= 1024);
+    let mpi_world = world.filter(|w| w.size() > 1 && n >= 512);
     let (n1, n2) = (n / 2, n - n / 2);
     let (left, right) = l.split_at_mut(n1 * ld);
     let (d1, d2) = dinv.split_at_mut(n1);
@@ -268,6 +268,11 @@ fn ldl_rec<T: FloatT>(
     let all_pos = d1.iter().all(|d| *d > T::zero());
     let all_neg = !all_pos && d1.iter().all(|d| *d < T::zero());
     if let Some(w_mpi) = mpi_world {
+        // Distributed O(n2² · n1) Schur complement update across all MPI ranks:
+        // balance lower-triangle columns `a in 0..n2` by `(n2 - a)` entries per
+        // column, tile wide rank ranges into strips so the strict-upper waste on
+        // the trailing rank drops from 50% to ~10% while keeping full BLAS-3
+        // RNS-GEMM efficiency, gather the packed lower triangle, and update `right`.
         let homogenous = T::IS_MPFR && (all_pos || all_neg);
         if homogenous {
             let scales: Vec<T> = d1.iter().map(|d| d.abs().sqrt()).collect();
@@ -277,172 +282,88 @@ fn ldl_rec<T: FloatT>(
                     *v *= sj;
                 }
             });
-            // Column-sharded symmetric upper-triangle SYRK of `Uᵀ` (`n1 × n2`):
-            // balances upper-triangle columns `j in 0..n2` by `(j + 1)` entries,
-            // computes ONLY the owned upper triangle (1× operand encoding, zero
-            // wasted flops), gathers packed upper triangle, and mirrors into
-            // `right`'s lower triangle.
-            let col_costs: Vec<u64> = (0..n2).map(|j| (j + 1) as u64).collect();
-            let col_ranges = crate::mpi::cost_ranges(&col_costs, w_mpi.size());
-            let (j_lo, j_len) = col_ranges[w_mpi.rank()];
-            let tri_len = |lo: usize, len: usize| -> usize {
-                if len == 0 {
-                    0
-                } else {
-                    len * (2 * lo + len + 1) / 2
-                }
+        }
+        let col_costs: Vec<u64> = (0..n2).map(|a| (n2 - a) as u64).collect();
+        let col_ranges = crate::mpi::cost_ranges(&col_costs, w_mpi.size());
+        let (a_lo, n_loc) = col_ranges[w_mpi.rank()];
+        let tri_len = |lo: usize, len: usize| -> usize {
+            if len == 0 {
+                0
+            } else {
+                len * (2 * n2 - 2 * lo - len + 1) / 2
+            }
+        };
+        let mut tri_ranges = Vec::with_capacity(w_mpi.size());
+        let mut off = 0usize;
+        for &(lo, len) in &col_ranges {
+            let tl = tri_len(lo, len);
+            tri_ranges.push((off, tl));
+            off += tl;
+        }
+        let mut my_tri = Vec::with_capacity(tri_ranges[w_mpi.rank()].1);
+        if n_loc > 0 {
+            // Split wide column ranges into <=4 strips (min width 256) so the
+            // strict upper triangle discarded on trailing ranks shrinks ~4×
+            // without hurting RNS-GEMM tile utilization.
+            let strip = if n_loc > 384 {
+                n_loc.div_ceil(4).max(256)
+            } else {
+                n_loc
             };
-            let mut tri_ranges = Vec::with_capacity(w_mpi.size());
-            let mut off = 0usize;
-            for &(lo, len) in &col_ranges {
-                let tl = tri_len(lo, len);
-                tri_ranges.push((off, tl));
-                off += tl;
-            }
-            let mut my_tri = zeros(tri_ranges[w_mpi.rank()].1, ways);
-            if j_len > 0 {
-                let mut gram = zeros(n2 * n2, ways);
-                let panel_rows = n1.min(64);
-                let mut panel = zeros(panel_rows * n2, ways);
-                let syrk_ok = crate::algebra::with_split_hint(ways, || {
-                    T::xsyrk_row_panels_exact(
-                        n2,
-                        n1,
-                        j_lo..j_lo + j_len,
-                        &mut panel,
-                        &mut gram,
-                        None,
-                        &mut |row_start, dst| {
-                            let rows = dst.len() / n2;
-                            if ways > 1 && rows >= 8 {
-                                dst.par_chunks_exact_mut(n2)
-                                    .enumerate()
-                                    .for_each(|(dr, row_out)| {
-                                        let k = row_start + dr;
-                                        row_out.copy_from_slice(&w[k * n2..(k + 1) * n2]);
-                                    });
-                            } else {
-                                for dr in 0..rows {
-                                    let k = row_start + dr;
-                                    dst[dr * n2..(dr + 1) * n2]
-                                        .copy_from_slice(&w[k * n2..(k + 1) * n2]);
-                                }
-                            }
-                            rows
-                        },
-                    )
+            let mut s_off = 0usize;
+            while s_off < n_loc {
+                let w_s = (n_loc - s_off).min(strip);
+                let s_lo = a_lo + s_off;
+                let m_s = n2 - s_lo;
+                let mut w_rows = zeros(m_s * n1, ways);
+                for_columns(&mut w_rows, m_s, n1, m_s, ways, |j, column| {
+                    column.copy_from_slice(&w[s_lo + j * n2..n2 + j * n2]);
                 });
-                drop(panel);
-                if !syrk_ok {
-                    // Exponent-range fallback: exact rectangular product on owned columns.
-                    let mut b_cols = zeros(j_len * n1, ways);
-                    for_columns(&mut b_cols, j_len, n1, j_len, ways, |k, column| {
-                        column.copy_from_slice(&w[j_lo + k * n2..j_lo + j_len + k * n2]);
+                let mut b_cols = zeros(w_s * n1, ways);
+                if homogenous {
+                    for_columns(&mut b_cols, w_s, n1, w_s, ways, |j, column| {
+                        column.copy_from_slice(&w[s_lo + j * n2..s_lo + w_s + j * n2]);
                     });
-                    let mut prod = zeros((j_lo + j_len) * j_len, ways);
-                    let m_sub = j_lo + j_len;
-                    let mut w_sub = zeros(m_sub * n1, ways);
-                    for_columns(&mut w_sub, m_sub, n1, m_sub, ways, |k, column| {
-                        column.copy_from_slice(&w[k * n2..m_sub + k * n2]);
+                } else {
+                    for_columns(&mut b_cols, w_s, n1, w_s, ways, |j, column| {
+                        column.copy_from_slice(&l21[s_lo + j * ld..s_lo + w_s + j * ld]);
                     });
-                    exact_product(
-                        (b'N', b'T'),
-                        (m_sub, j_len, n1),
-                        (&w_sub, m_sub),
-                        (&b_cols, j_len),
-                        &mut prod,
-                        ways,
-                    );
-                    for dj in 0..j_len {
-                        let j = j_lo + dj;
-                        gram[j * n2..j * n2 + j + 1]
-                            .copy_from_slice(&prod[dj * m_sub..dj * m_sub + j + 1]);
-                    }
                 }
-                let mut pos = 0usize;
-                for j in j_lo..j_lo + j_len {
-                    my_tri[pos..pos + j + 1].copy_from_slice(&gram[j * n2..j * n2 + j + 1]);
-                    pos += j + 1;
-                }
-            }
-            drop(w);
-            let mut all_tri = zeros(off, ways);
-            w_mpi.gather_slice(&my_tri, &tri_ranges, &mut all_tri);
-            drop(my_tri);
-            // `all_tri` holds upper triangle `(i <= j)` at `j*(j+1)/2 + i`;
-            // symmetry maps `(i, j)` to lower-triangle entry `(row = j, col = i)`
-            // in `right[n1 + j + i * ld]`.
-            for_columns(right, ld, n2, n2, ways, |a, column| {
-                if all_neg {
-                    for b in a..n2 {
-                        let idx = b * (b + 1) / 2 + a;
-                        column[n1 + b] += all_tri[idx];
-                    }
-                } else {
-                    for b in a..n2 {
-                        let idx = b * (b + 1) / 2 + a;
-                        column[n1 + b] -= all_tri[idx];
-                    }
-                }
-            });
-            drop(all_tri);
-        } else {
-            // Indefinite (mixed-sign) pivots: distributed lower-triangle GEMM.
-            let col_costs: Vec<u64> = (0..n2).map(|a| (n2 - a) as u64).collect();
-            let col_ranges = crate::mpi::cost_ranges(&col_costs, w_mpi.size());
-            let (a_lo, n_loc) = col_ranges[w_mpi.rank()];
-            let tri_len = |lo: usize, len: usize| -> usize {
-                if len == 0 {
-                    0
-                } else {
-                    len * (2 * n2 - 2 * lo - len + 1) / 2
-                }
-            };
-            let mut tri_ranges = Vec::with_capacity(w_mpi.size());
-            let mut off = 0usize;
-            for &(lo, len) in &col_ranges {
-                let tl = tri_len(lo, len);
-                tri_ranges.push((off, tl));
-                off += tl;
-            }
-            let mut my_tri = Vec::with_capacity(tri_ranges[w_mpi.rank()].1);
-            if n_loc > 0 {
-                let m_loc = n2 - a_lo;
-                let mut w_rows = zeros(m_loc * n1, ways);
-                for_columns(&mut w_rows, m_loc, n1, m_loc, ways, |j, column| {
-                    column.copy_from_slice(&w[a_lo + j * n2..n2 + j * n2]);
-                });
-                let mut b_cols = zeros(n_loc * n1, ways);
-                for_columns(&mut b_cols, n_loc, n1, n_loc, ways, |j, column| {
-                    column.copy_from_slice(&l21[a_lo + j * ld..a_lo + n_loc + j * ld]);
-                });
-                let mut prod = zeros(m_loc * n_loc, ways);
+                let mut prod = zeros(m_s * w_s, ways);
                 exact_product(
                     (b'N', b'T'),
-                    (m_loc, n_loc, n1),
-                    (&w_rows, m_loc),
-                    (&b_cols, n_loc),
+                    (m_s, w_s, n1),
+                    (&w_rows, m_s),
+                    (&b_cols, w_s),
                     &mut prod,
                     ways,
                 );
-                for da in 0..n_loc {
-                    let col_slice = &prod[da * m_loc..(da + 1) * m_loc];
-                    my_tri.extend_from_slice(&col_slice[da..m_loc]);
+                for da in 0..w_s {
+                    let col_slice = &prod[da * m_s..(da + 1) * m_s];
+                    my_tri.extend_from_slice(&col_slice[da..m_s]);
                 }
+                s_off += w_s;
             }
-            drop(w);
-            let mut all_tri = zeros(off, ways);
-            w_mpi.gather_slice(&my_tri, &tri_ranges, &mut all_tri);
-            drop(my_tri);
-            for_columns(right, ld, n2, n2, ways, |a, column| {
-                let col_off = a * n2 - a * a.saturating_sub(1) / 2;
-                let src = &all_tri[col_off..col_off + (n2 - a)];
+        }
+        drop(w);
+        let mut all_tri = zeros(off, ways);
+        w_mpi.gather_slice(&my_tri, &tri_ranges, &mut all_tri);
+        drop(my_tri);
+        let add_sign = homogenous && all_neg;
+        for_columns(right, ld, n2, n2, ways, |a, column| {
+            let col_off = a * n2 - a * a.saturating_sub(1) / 2;
+            let src = &all_tri[col_off..col_off + (n2 - a)];
+            if add_sign {
+                for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
+                    *dst += v;
+                }
+            } else {
                 for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
                     *dst -= v;
                 }
-            });
-            drop(all_tri);
-        }
+            }
+        });
+        drop(all_tri);
     } else if T::IS_MPFR && (all_pos || all_neg) {
         let scales: Vec<T> = d1.iter().map(|d| d.abs().sqrt()).collect();
         for_columns(&mut w, n2, n1, n2, ways, |j, column| {
