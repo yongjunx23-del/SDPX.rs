@@ -1,4 +1,4 @@
-//! Compact binary conic problem format (`.sdpxb`).
+//! Compact binary conic problem format (`.sdpxb` v1.0).
 //!
 //! Layout (all multi-byte integers and scalars are little-endian):
 //! - Fixed 80-byte header:

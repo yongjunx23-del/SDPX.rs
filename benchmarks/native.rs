@@ -47,24 +47,61 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
     };
     let mut pmp_s = 0.0;
     let mut p = match &o.source {
-        Some(path) if path.is_dir() => {
-            let s = read_sdpb_sampled::<T>(path)?;
-            offset = s.objective_constant;
-            s.problem
-        }
         Some(path) if o.pmp => {
-            let input = sdpx_pmp::PolynomialMatrixProgram::read(path).map_err(|e| e.to_string())?;
-            let norm = input.normalization::<T>().map_err(|e| e.to_string())?;
-            let blocks = input
-                .matrices
-                .par_iter()
-                .enumerate()
-                .map(|(i, m)| m.sample(&norm, true).map_err(|e| format!("block {i}: {e}")))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let s = sampled::sampled_from_numeric(&norm, blocks)?;
-            offset = s.objective_constant;
-            pmp_s = now.elapsed().as_secs_f64();
-            s.problem
+            if path.extension().and_then(|e| e.to_str()) == Some("pmpb") {
+                let pmp = sdpx_pmp::BinaryPmp::<T>::read_file(path).map_err(|e| e.to_string())?;
+                let norm_vec = match &pmp.normalization {
+                    Some(v) => v.clone(),
+                    None => {
+                        let mut v = vec![T::zero(); pmp.objective.len()];
+                        v[0] = T::one();
+                        v
+                    }
+                };
+                let norm =
+                    sdpx_pmp::Normalization::new(&pmp.objective, norm_vec, None).map_err(|e| e.to_string())?;
+                let blocks = pmp
+                    .matrices
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, m)| -> std::result::Result<_, String> {
+                        let max_len = m
+                            .upper
+                            .iter()
+                            .flatten()
+                            .map(|p| p.len().max(1))
+                            .max()
+                            .unwrap_or(1);
+                        let grid = sdpx_pmp::SamplingGrid::<T>::new(
+                            max_len,
+                            m.prefactor_constant,
+                            m.prefactor_base,
+                            m.poles.clone(),
+                        )
+                        .map_err(|e| format!("block {i}: {e}"))?;
+                        grid.sample(m.dim, &norm, |r, c, k| &m.upper[c * (c + 1) / 2 + r][k])
+                            .map_err(|e| format!("block {i}: {e}"))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let s = sampled::sampled_from_numeric(&norm, blocks)?;
+                offset = s.objective_constant;
+                pmp_s = now.elapsed().as_secs_f64();
+                s.problem
+            } else {
+                let input =
+                    sdpx_pmp::PolynomialMatrixProgram::read(path).map_err(|e| e.to_string())?;
+                let norm = input.normalization::<T>().map_err(|e| e.to_string())?;
+                let blocks = input
+                    .matrices
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, m)| m.sample(&norm, true).map_err(|e| format!("block {i}: {e}")))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let s = sampled::sampled_from_numeric(&norm, blocks)?;
+                offset = s.objective_constant;
+                pmp_s = now.elapsed().as_secs_f64();
+                s.problem
+            }
         }
         Some(path) => {
             JsonProblem::<T>::read_auto(BufReader::with_capacity(4 << 20, File::open(path)?))?

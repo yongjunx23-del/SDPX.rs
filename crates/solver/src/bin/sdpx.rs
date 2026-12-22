@@ -14,21 +14,20 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "SDPX — native conic solver\n\
+const USAGE: &str = "SDPX — native conic solver (v1.0)\n\
 Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
-                     [--threads N] [--quiet]\n\
+                     [--threads N] [--quiet] [--summary-only]\n\
                      [--checkpoint FILE [--checkpoint-every N]] [--warm-checkpoint FILE]\n\
                      [--restart FILE]\n\
 BITS defaults to 53 (Float64); see the compiled precision list below.\n\
-INPUT is conic JSON, compact binary (.sdpxb), an SDPB sampled JSON directory,\n\
-or '-' for stdin (auto-detected). MPFR JSON coefficients use decimal strings,\n\
-never fractional JSON numbers. --settings replaces input settings; unspecified\n\
-settings use core defaults. Progress goes to stderr, one JSON result to stdout\n\
-or --output.\n\
+INPUT is canonical binary (.sdpxb v1.0), conic JSON, or '-' for stdin (auto-detected).\n\
+--settings replaces input settings; unspecified settings use core defaults.\n\
+Progress goes to stderr, one decimal JSON result to stdout or --output.\n\
+--summary-only omits large x/s/z vectors from the decimal JSON output (keeping objectives, residuals, and sampled_y).\n\
 Under MPI (`mpirun -np R sdpx INPUT --threads T`), all ranks share the unified\n\
 hybrid MPI+Rayon solver path.\n\
 --checkpoint writes the accepted iterate every N (default 10) iterations and\n\
-on solve completion;\n\
+on solve completion in binary SDPXCKP1 (v1.0) format;\n\
 --restart starts from such a file: an exact continuation for the same input,\n\
 a hot start for a nearby input (e.g. rotated q), or an append-cone warm start\n\
 when new cones/rows are appended (cutting-plane / active-set).\n\
@@ -47,6 +46,7 @@ struct Options {
     warm_checkpoint: Option<PathBuf>,
     restart: Option<PathBuf>,
     quiet: bool,
+    summary_only: bool,
 }
 
 // Borrow large solution vectors so writing a point doesn't allocate a second
@@ -156,6 +156,7 @@ where
                 return Ok(None);
             }
             "--quiet" | "-q" => out.quiet = true,
+            "--summary-only" => out.summary_only = true,
             "--precision" | "--threads" | "--settings" | "--output" | "--checkpoint"
             | "--checkpoint-every" | "--warm-checkpoint" | "--restart" => {
                 let value = args
@@ -221,19 +222,7 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     let problem = stage(
         mpi,
         (|| -> CliResult<JsonProblem<T>> {
-            let (mut problem, bin_meta_json) = if path.is_dir() {
-                // Block files parse in parallel; keep that within --threads
-                // (the batch also bounds how many parsed blocks are alive).
-                let sampled = within_threads(load_threads, || read_sdpb_sampled::<T>(path))??;
-                sdpx_solver::receipt::memory_mark("input read");
-                objective_constant = sampled.objective_constant;
-                equalities = sampled.num_equalities;
-                sampled_metadata = Some(serde_json::json!({
-                    "objective_constant": objective_constant,
-                    "num_equalities": equalities, "grams": sampled.grams,
-                }));
-                (sampled.problem, Vec::new())
-            } else if path.as_os_str() == "-" {
+            let (mut problem, bin_meta_json) = if path.as_os_str() == "-" {
                 if mpi.size() > 1 {
                     return Err("MPI stdin is not supported; use a shared input file".into());
                 }
@@ -244,6 +233,12 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                     ))
                 })??
             } else {
+                if path.is_dir() {
+                    return Err(
+                        "directory inputs are removed in v1.0; convert PMP inputs to .sdpxb with `sdpx-pmp2sdp`"
+                            .into(),
+                    );
+                }
                 // High-precision arrays decode on the pool after the read.
                 // A 4 MiB buffer avoids tens of thousands of 8 KiB reads on parallel filesystems.
                 let file = BufReader::with_capacity(4 << 20, File::open(path)?);
@@ -353,9 +348,9 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                 dual_objective: s.obj_val_dual.is_finite().then_some(s.obj_val_dual),
                 primal_residual: s.r_prim.is_finite().then_some(s.r_prim),
                 dual_residual: s.r_dual.is_finite().then_some(s.r_dual),
-                x: &s.x,
-                s: &s.s,
-                z: &s.z,
+                x: if options.summary_only { &[] } else { &s.x },
+                s: if options.summary_only { &[] } else { &s.s },
+                z: if options.summary_only { &[] } else { &s.z },
                 native_seconds: s.solve_time,
                 api_seconds,
                 load_seconds,

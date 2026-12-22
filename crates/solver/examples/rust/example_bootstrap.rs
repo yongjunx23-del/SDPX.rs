@@ -1,14 +1,29 @@
-//! Solve an SDPB `pmp2sdp --outputFormat=json` bootstrap problem at 512 bits.
+//! Solve a canonical binary `.sdpxb` (v1.0) bootstrap problem at 512 bits.
 use sdpx_arithmetic::Bits512;
 use sdpx_solver::solver::*;
+use std::fs::File;
+use std::io::BufReader;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Directory written by `pmp2sdp --outputFormat=json`.
-    let dir = std::env::args()
+    let path = std::env::args()
         .nth(1)
-        .expect("usage: bootstrap <pmp2sdp-json-dir>");
-    let sdp = read_sdpb_sampled::<Bits512>(dir)?;
-    let mut problem = sdp.problem;
+        .expect("usage: example_bootstrap <problem.sdpxb>");
+    let (mut problem, meta_json) =
+        JsonProblem::<Bits512>::read_auto_with_meta(BufReader::with_capacity(
+            4 << 20,
+            File::open(path)?,
+        ))?;
+    let zero: Bits512 = "0".parse().unwrap();
+    let objective_constant: Bits512 = if meta_json.is_empty() {
+        zero
+    } else {
+        let v: serde_json::Value = serde_json::from_slice(&meta_json)?;
+        v["objective_constant"]
+            .as_str()
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(zero)
+    };
 
     let tol: Bits512 = "1e-30".parse().unwrap();
     problem.settings.tol_gap_abs = tol;
@@ -20,8 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut solver = problem.into_solver()?;
     solver.solve();
 
-    // Add the objective constant to recover SDPB's objective.
-    let objective = solver.solution.obj_val + sdp.objective_constant;
+    let objective = solver.solution.obj_val + objective_constant;
     println!(
         "{:?} after {} iterations",
         solver.solution.status, solver.solution.iterations

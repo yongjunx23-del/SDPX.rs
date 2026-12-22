@@ -662,12 +662,12 @@ mod tests {
             );
         }
 
-        // Verify on-disk `--warm-checkpoint` (`SDPXCKP4`) roundtrip preserves
+        // Verify on-disk `--warm-checkpoint` (`SDPXCKP1` v1.0) roundtrip preserves
         // extreme-boosted iterates without collapsing `1 +/- 2^(-400)` to boundary.
         let dir = tempfile::tempdir().unwrap();
         let ckpt_path = dir.path().join("extreme_boost.ckpt");
         solver.write_warm_checkpoint(&ckpt_path).unwrap();
-        assert_eq!(&std::fs::read(&ckpt_path).unwrap()[..8], b"SDPXCKP4");
+        assert_eq!(&std::fs::read(&ckpt_path).unwrap()[..8], b"SDPXCKP1");
 
         let c2 = F::from_f64(0.5).unwrap();
         let q3 = vec![-one, -c2];

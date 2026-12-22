@@ -73,13 +73,6 @@ impl<T: Scalar + FromStr> Damped<T> {
         }
         Ok(out)
     }
-    pub fn metadata(&self) -> Prefactor {
-        Prefactor {
-            constant: self.constant.to_string(),
-            base: self.base.to_string(),
-            poles: self.poles.iter().map(ToString::to_string).collect(),
-        }
-    }
 }
 fn number<T: Scalar>(n: usize) -> T {
     T::from_usize(n).unwrap()

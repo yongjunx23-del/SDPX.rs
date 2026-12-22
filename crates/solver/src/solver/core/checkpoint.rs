@@ -1,21 +1,15 @@
-//! Iterate checkpoint/restart for the replicated solver.
+//! Iterate checkpoint/restart for the replicated solver (v1.0, `SDPXCKP1`).
 //!
 //! A file holds an accepted iterate `(x, s, z, τ, κ)` in internal coordinates
-//! together with the writer's equilibration `(d, e, c)`, in the pointer-free
-//! scalar wire format. Version 3 (`SDPXCKP3`) appends a compact trailer of
-//! internal cone descriptors so `--restart` (and in-memory warm starts) can
-//! also initialize newly appended cones for cutting-plane / active-set loops,
-//! while remaining backward-compatible with reading `SDPXCKP2` files.
-//! Version 4 stores the row maps with the boosted iterate so a restart
-//! need not pass through a nearly singular inverse transform.
+//! together with equilibration `(d, e, c)`, internal cone descriptors (supporting
+//! append-cone warm starts), and exact row automorphism maps, all in the
+//! pointer-free canonical scalar wire format.
 use crate::algebra::FloatT;
 use crate::solver::SupportedConeT;
 use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
-const MAGIC_V2: &[u8; 8] = b"SDPXCKP2";
-const MAGIC_V3: &[u8; 8] = b"SDPXCKP3";
-const MAGIC_V4: &[u8; 8] = b"SDPXCKP4";
+const MAGIC: &[u8; 8] = b"SDPXCKP1";
 const HEADER: usize = 8 + 8 + 8 + 8 + 4 + 8 + 8;
 
 /// Checkpoint and restart requests attached to a solver.
@@ -78,8 +72,7 @@ pub struct Checkpoint<T> {
     pub(crate) values: u64,
     pub(crate) iter: u32,
     pub(crate) presolved: bool,
-    /// Internal cone descriptors when written by `SDPXCKP3`, `SDPXCKP4` or in-memory
-    /// snapshot; `None` only for legacy `SDPXCKP2` files.
+    /// Internal cone descriptors recorded in this checkpoint.
     pub(crate) cones: Option<Vec<SupportedConeT>>,
     pub(crate) tau: T,
     pub(crate) kappa: T,
@@ -89,8 +82,7 @@ pub struct Checkpoint<T> {
     pub(crate) z: Vec<T>,
     pub(crate) d: Vec<T>,
     pub(crate) e: Vec<T>,
-    /// Row automorphisms active for this in-memory or V4 iterate. V2 and
-    /// V3 files store unboosted `(s, z)` and have no row maps.
+    /// Row automorphisms active for this iterate.
     pub(crate) soc3_boosts: Vec<crate::solver::default::Soc3Boost>,
     pub(crate) lin_shifts: Vec<(usize, i64)>,
 }
@@ -472,10 +464,8 @@ fn decode_automorphisms(
     Ok((soc, lin))
 }
 
-/// Write atomically (temporary file, then rename). `vectors` are
-/// `[x, s, z, d, e]`; `scalars` are `[τ, κ, c]`. Emits `SDPXCKP3` when no row
-/// automorphisms are active, or `SDPXCKP4` with boosted `(s, z)` and exact
-/// automorphism descriptors when boosts/shifts are present.
+/// Write atomically (temporary file, then rename) in canonical `SDPXCKP1` (v1.0)
+/// format. `vectors` are `[x, s, z, d, e]`; `scalars` are `[τ, κ, c]`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write<T: FloatT>(
     path: &Path,
@@ -491,14 +481,9 @@ pub(crate) fn write<T: FloatT>(
     let size = wire_size::<T>()?;
     let (n, m) = (vectors[0].len(), vectors[1].len());
     let count = 3 + vectors.iter().map(|v| v.len()).sum::<usize>();
-    let has_auto = !soc3_boosts.is_empty() || !lin_shifts.is_empty();
-    let auto_bytes = if has_auto {
-        16 + soc3_boosts.len() * 14 + lin_shifts.len() * 16
-    } else {
-        0
-    };
+    let auto_bytes = 16 + soc3_boosts.len() * 14 + lin_shifts.len() * 16;
     let mut out = Vec::with_capacity(HEADER + size * count + 1 + 8 + cones.len() * 16 + auto_bytes);
-    out.extend_from_slice(if has_auto { MAGIC_V4 } else { MAGIC_V3 });
+    out.extend_from_slice(MAGIC);
     for w in [T::wire_tag(), id.structure, id.values] {
         out.extend_from_slice(&w.to_le_bytes());
     }
@@ -510,30 +495,21 @@ pub(crate) fn write<T: FloatT>(
     }
     out.push(u8::from(presolved));
     encode_cones(&mut out, cones)?;
-    if has_auto {
-        encode_automorphisms(&mut out, soc3_boosts, lin_shifts);
-    }
+    encode_automorphisms(&mut out, soc3_boosts, lin_shifts);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".part");
     std::fs::write(&tmp, out)?;
     std::fs::rename(&tmp, path)
 }
 
-/// Read a checkpoint file (`SDPXCKP4`, `SDPXCKP3`, or legacy `SDPXCKP2`) and
-/// validate precision, scalar finiteness, positivity, and dimension bounds
-/// (`ck.n == n`, `ck.m <= m`).
+/// Read a canonical `SDPXCKP1` (v1.0) checkpoint file and validate precision,
+/// scalar finiteness, positivity, cone layout, and dimension bounds (`ck.n == n`, `ck.m <= m`).
 pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Checkpoint<T>> {
     let size = wire_size::<T>()?;
     let bytes = std::fs::read(path)?;
-    if bytes.len() < HEADER {
-        return Err(bad("not an SDPX checkpoint"));
+    if bytes.len() < HEADER || &bytes[..8] != MAGIC {
+        return Err(bad("not an SDPX v1.0 checkpoint"));
     }
-    let version = match &bytes[..8] {
-        b if b == MAGIC_V4 => 4u8,
-        b if b == MAGIC_V3 => 3u8,
-        b if b == MAGIC_V2 => 2u8,
-        _ => return Err(bad("not an SDPX checkpoint")),
-    };
     let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
     if u64_at(8) != T::wire_tag() {
         return Err(bad("checkpoint precision differs from the solver's"));
@@ -560,11 +536,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
     let scalars_end = HEADER
         .checked_add(scalar_bytes)
         .ok_or_else(|| bad("length overflow"))?;
-    if version >= 3 {
-        if bytes.len().saturating_sub(scalars_end) < 9 {
-            return Err(bad("checkpoint has the wrong length"));
-        }
-    } else if bytes.len() != scalars_end {
+    if bytes.len().saturating_sub(scalars_end) < 25 {
         return Err(bad("checkpoint has the wrong length"));
     }
     let mut values = bytes[HEADER..scalars_end].chunks_exact(size).map(|chunk| {
@@ -593,32 +565,23 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
             "checkpoint homogenization and scaling must be positive",
         ));
     }
-    let (presolved, cones, soc3_boosts, lin_shifts) = if version >= 3 {
-        let mut cursor = scalars_end;
-        let presolved_byte = bytes[cursor];
-        if presolved_byte > 1 {
-            return Err(bad("invalid presolved flag in checkpoint trailer"));
-        }
-        cursor += 1;
-        let cones = decode_cones(&bytes, &mut cursor, ck_m)?;
-        let (soc, lin) = if version == 4 {
-            decode_automorphisms(&bytes, &mut cursor, ck_m, &cones)?
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        if cursor != bytes.len() {
-            return Err(bad("checkpoint has trailing bytes"));
-        }
-        (presolved_byte != 0, Some(cones), soc, lin)
-    } else {
-        (false, None, Vec::new(), Vec::new())
-    };
+    let mut cursor = scalars_end;
+    let presolved_byte = bytes[cursor];
+    if presolved_byte > 1 {
+        return Err(bad("invalid presolved flag in checkpoint trailer"));
+    }
+    cursor += 1;
+    let cones = decode_cones(&bytes, &mut cursor, ck_m)?;
+    let (soc3_boosts, lin_shifts) = decode_automorphisms(&bytes, &mut cursor, ck_m, &cones)?;
+    if cursor != bytes.len() {
+        return Err(bad("checkpoint has trailing bytes"));
+    }
     Ok(Checkpoint {
         structure,
         values: values_hash,
         iter,
-        presolved,
-        cones,
+        presolved: presolved_byte != 0,
+        cones: Some(cones),
         tau: head[0],
         kappa: head[1],
         c: head[2],
@@ -633,7 +596,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
 }
 
 #[test]
-fn row_map_wire_roundtrip_and_legacy_read() {
+fn checkpoint_v1_wire_roundtrip_and_row_map_validation() {
     use crate::solver::default::Soc3Boost;
     use num_traits::One;
     type T = sdpx_arithmetic::Bits256;
@@ -665,16 +628,12 @@ fn row_map_wire_roundtrip_and_legacy_read() {
         .unwrap();
         std::fs::read(&path).unwrap()
     };
-    let mut legacy = write_maps(&[], &[]);
-    assert_eq!(&legacy[..8], MAGIC_V3);
+    let plain = write_maps(&[], &[]);
+    assert_eq!(&plain[..8], MAGIC);
     assert_eq!(
         read::<T>(&path, 1, 5).unwrap().cones.as_deref(),
         Some(&cones[..])
     );
-    legacy.truncate(HEADER + 20 * wire_size::<T>().unwrap());
-    legacy[..8].copy_from_slice(MAGIC_V2);
-    std::fs::write(&path, &legacy).unwrap();
-    assert!(read::<T>(&path, 1, 5).unwrap().cones.is_none());
     let b = Soc3Boost {
         r0: 0,
         axis: 2,
@@ -683,7 +642,7 @@ fn row_map_wire_roundtrip_and_legacy_read() {
     };
     let shifts = [(3, 6000), (4, -5000)];
     let bytes = write_maps(&[b], &shifts);
-    assert_eq!(&bytes[..8], MAGIC_V4);
+    assert_eq!(&bytes[..8], MAGIC);
     let ck = read::<T>(&path, 1, 5).unwrap();
     assert_eq!(ck.soc3_boosts, [b]);
     assert_eq!(ck.lin_shifts, shifts);

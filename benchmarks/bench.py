@@ -224,12 +224,16 @@ def binary(profile, var, name):
 
 
 def navigator(argv):
-    # The island algorithm and option parsing live exclusively in Rust.
-    profile = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    profile.add_argument("--profile", choices=("release", "fast"), default="release")
-    args, rest = profile.parse_known_args(argv)
-    exe = binary(args.profile, "SDPX_NAVIGATOR", "ising3d_navigator")
-    os.execv(exe, [exe, *["--help" if s == "--nav-help" else s for s in rest]])
+    # The bootstrap PMP generator, Navigator, and Skydive engines now live in
+    # the standalone `CFT-bootstrap-play` repository (`cft-bootstrap`).
+    exe = os.environ.get("SDPX_NAVIGATOR")
+    if exe and Path(exe).is_file():
+        os.execv(exe, [exe, *["--help" if s == "--nav-help" else s for s in argv]])
+    raise ValueError(
+        "The CFT bootstrap generator, Navigator, and Skydive engines have moved to "
+        "https://github.com/yongjunx23-del/CFT-bootstrap-play (`cft-bootstrap`). "
+        "Pass --input FILE.{pmpb,json,xml} here or set SDPX_NAVIGATOR."
+    )
 
 
 def settings(a):

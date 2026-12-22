@@ -161,30 +161,46 @@ fn native_cli_rejects_bad_cones_and_reports_infeasibility() {
     }
 }
 
-fn sampled_fixture(path: &std::path::Path) {
-    for (name, text) in [
-        ("control.json", r#"{"num_blocks":1,"command":"pmp2sdp"}"#),
-        ("objectives.json", r#"{"constant":"3","b":["1"]}"#),
-        ("block_info_0.json", r#"{"dim":2,"num_points":1}"#),
-        (
-            "block_data_0.json",
-            r#"{"bilinear_bases_even":[["2"]],"bilinear_bases_odd":[],"c":["1","0","1"],"B":[["1"],["0"],["1"]]}"#,
-        ),
-    ] {
-        fs::write(path.join(name), text).unwrap();
-    }
+fn sampled_fixture_sdpxb<T: sdpx_arithmetic::Scalar + std::str::FromStr>(
+    path: &std::path::Path,
+) {
+    let norm = sdpx_pmp::Normalization {
+        constant: T::from_f64(3.0).unwrap(),
+        rhs: vec![T::one()],
+        pivot: 0,
+        norm: vec![T::one(), T::zero()],
+    };
+    let two = T::from_f64(2.0).unwrap();
+    let block = sdpx_pmp::SampledColumns {
+        dim: 2,
+        points: 1,
+        width: 1,
+        c: vec![T::one(), T::zero(), T::one()],
+        b: vec![vec![(0, T::one())], vec![], vec![(0, T::one())]],
+        bases: [vec![two], vec![]],
+    };
+    sdpx_pmp::write_sdpxb(&norm, &[block], path).unwrap();
 }
 
 #[test]
-fn sdpb_reader_matches_trace_map_and_native_results() {
+fn sdpxb_sampled_matches_trace_map_and_native_cli_results() {
+    use sdpx_arithmetic::Bits256;
+    use std::io::BufReader;
     let temp = tempfile::tempdir().unwrap();
-    sampled_fixture(temp.path());
-    let data = read_sdpb_sampled::<f64>(temp.path()).unwrap();
-    assert_eq!(data.objective_constant, 3.0);
-    assert_eq!(data.num_equalities, 1);
-    assert_eq!((data.grams[0].row_start, data.grams[0].side), (1, 2));
-    let operator =
-        SampledOperator::new(data.problem.A.clone(), data.problem.sampled.clone()).unwrap();
+    let sdpxb_f64 = temp.path().join("sampled_f64.sdpxb");
+    let sdpxb_256 = temp.path().join("sampled_256.sdpxb");
+    sampled_fixture_sdpxb::<f64>(&sdpxb_f64);
+    sampled_fixture_sdpxb::<Bits256>(&sdpxb_256);
+
+    let (problem, meta_json) =
+        JsonProblem::<f64>::read_auto_with_meta(BufReader::new(fs::File::open(&sdpxb_f64).unwrap()))
+            .unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&meta_json).unwrap();
+    assert_eq!(meta["objective_constant"], "3");
+    assert_eq!(meta["num_equalities"], 1);
+    assert_eq!(meta["grams"][0]["row_start"], 1);
+    assert_eq!(meta["grams"][0]["side"], 2);
+    let operator = SampledOperator::new(problem.A.clone(), problem.sampled.clone()).unwrap();
     let matrix = operator.materialize();
     let mut ax = vec![0.; 4];
     for (column, x) in [1., 2., 3.].iter().enumerate() {
@@ -196,10 +212,10 @@ fn sdpb_reader_matches_trace_map_and_native_results() {
     assert_eq!(ax[1], -4.);
     assert!((ax[2] + 4. * 2f64.sqrt()).abs() < 1e-14);
     assert_eq!(ax[3], -12.);
-    for precision in ["53", "256"] {
+    for (precision, path) in [("53", &sdpxb_f64), ("256", &sdpxb_256)] {
         let output = Command::new(env!("CARGO_BIN_EXE_sdpx"))
-            .arg(temp.path())
-            .args(["--precision", precision, "--threads", "1", "--quiet"])
+            .arg(path)
+            .args(["--precision", precision, "--threads", "1", "--quiet", "--summary-only"])
             .output()
             .unwrap();
         assert!(
@@ -209,6 +225,7 @@ fn sdpb_reader_matches_trace_map_and_native_results() {
         );
         let point: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(point["status"], "Solved");
+        assert!(point["x"].as_array().unwrap().is_empty());
         let objective = &point["original_objective"];
         let value = objective
             .as_f64()
@@ -216,57 +233,41 @@ fn sdpb_reader_matches_trace_map_and_native_results() {
         assert!((value - 4.).abs() < 1e-8);
         assert_eq!(point["sampled_y"].as_array().unwrap().len(), 1);
     }
-    let file = temp.path().join("block_data_0.json");
-    let bad = fs::read_to_string(&file)
-        .unwrap()
-        .replace("[[\"2\"]]", "[[2]]");
-    fs::write(file, bad).unwrap();
-    assert!(read_sdpb_sampled::<MpFloat<4>>(temp.path()).is_err());
-}
-
-#[test]
-fn sampled_input_boundary_checks_and_optional_command() {
-    let temp = tempfile::tempdir().unwrap();
-    sampled_fixture(temp.path());
-    fs::write(temp.path().join("control.json"), r#"{"num_blocks":1}"#).unwrap();
-    assert!(read_sdpb_sampled::<f64>(temp.path()).is_ok());
-    fs::write(temp.path().join("unexpected.json"), "{}").unwrap();
-    assert!(read_sdpb_sampled::<f64>(temp.path()).is_err());
-    fs::remove_file(temp.path().join("unexpected.json")).unwrap();
-    let file = temp.path().join("block_data_0.json");
-    let source = fs::read_to_string(&file).unwrap();
-    fs::write(&file, source.replacen('{', "{\"extra\":0,", 1)).unwrap();
-    assert!(read_sdpb_sampled::<f64>(temp.path()).is_err());
-    for value in ["1e200", "1e-200"] {
-        fs::write(
-            &file,
-            source.replace("[[\"2\"]]", &format!("[[\"{value}\"]]")),
-        )
+    // Directories are cleanly rejected in v1.0
+    let dir_out = Command::new(env!("CARGO_BIN_EXE_sdpx"))
+        .arg(temp.path())
+        .args(["--precision", "53", "--threads", "1", "--quiet"])
+        .output()
         .unwrap();
-        let data = read_sdpb_sampled::<f64>(temp.path()).unwrap();
-        let result = data.problem.into_solver();
-        assert!(matches!(result, Err(SolverError::SampledInput(_))));
-    }
+    assert!(!dir_out.status.success());
 }
 
 #[test]
-fn sampled_reader_keeps_matrix_sample_and_parity_order() {
-    let temp = tempfile::tempdir().unwrap();
-    sampled_fixture(temp.path());
-    fs::write(
-        temp.path().join("block_info_0.json"),
-        r#"{"dim":2,"num_points":2}"#,
-    )
-    .unwrap();
-    fs::write(
-        temp.path().join("block_data_0.json"),
-        r#"{
-      "bilinear_bases_even":[["1","2"],["3","4"]],"bilinear_bases_odd":[["5","6"]],
-      "c":["1","2","3","4","5","6"],"B":[["1"],["2"],["3"],["4"],["5"],["6"]]
-    }"#,
-    )
-    .unwrap();
-    let data = read_sdpb_sampled::<f64>(temp.path()).unwrap();
+fn sampled_numeric_keeps_matrix_sample_and_parity_order() {
+    use sdpx_solver::solver::sampled::sampled_from_numeric;
+    let norm = sdpx_pmp::Normalization {
+        constant: 3.0f64,
+        rhs: vec![1.0],
+        pivot: 0,
+        norm: vec![1.0, 0.0],
+    };
+    let block = sdpx_pmp::SampledColumns {
+        dim: 2,
+        points: 2,
+        width: 1,
+        c: vec![1., 2., 3., 4., 5., 6.],
+        b: vec![
+            vec![(0, 1.)],
+            vec![(0, 2.)],
+            vec![(0, 3.)],
+            vec![(0, 4.)],
+            vec![(0, 5.)],
+            vec![(0, 6.)],
+        ],
+        // Column-major: col 0 = [1, 3], col 1 = [2, 4] for even; col 0 = [5], col 1 = [6] for odd.
+        bases: [vec![1., 3., 2., 4.], vec![5., 6.]],
+    };
+    let data = sampled_from_numeric(&norm, [block]).unwrap();
     assert_eq!(
         data.grams
             .iter()
@@ -284,8 +285,6 @@ fn sampled_reader_keeps_matrix_sample_and_parity_order() {
         }
         values
     };
-    // The third primitive is the first sample of the off-diagonal polynomial
-    // entry: sym(e0*e1') carries one half before svec multiplies by sqrt(2).
     let cross = column(2);
     for (row, value) in [
         (0, 3.),

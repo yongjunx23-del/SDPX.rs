@@ -1,9 +1,9 @@
-//! Direct compact binary (`.sdpxb`) writer for sampled PMP outputs.
+//! Direct compact binary (`.sdpxb` v1.0) writer for sampled PMP outputs.
 //!
 //! Emits the exact canonical wire format read by `sdpx_solver::solver::BinaryProblem::read`
 //! with `FLAG_SCALAR_WIRE | FLAG_HAS_SAMPLED | FLAG_HAS_SAMPLED_META`, avoiding MPFR-to-decimal
 //! string formatting on export and decimal-to-MPFR parsing on solver load while preserving
-//! SDPB objective offset and Gram matrix layout metadata.
+//! objective offset and Gram matrix layout metadata.
 
 use crate::{require, Normalization, Result, SampledColumns};
 use sdpx_arithmetic::Scalar;

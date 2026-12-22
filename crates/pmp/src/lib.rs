@@ -1,11 +1,12 @@
-//! Polynomial matrix programs to SDPB sampled SDP directories.
+//! Polynomial matrix programs to canonical binary `.sdpxb` (v1.0) files.
 //!
 //! Adapted from SDPB 3.1.0 pmp2sdp (MIT); see provenance/SDPB-LICENSE.
-//! Decimal strings are parsed directly at the caller's MPFR precision. No
-//! solver, MPI installation, Julia runtime, or BLAS provider is required.
+//! Supports binary `.pmpb` (v1.0) plus external SDPB `.json` and `.xml` inputs,
+//! emitting compact canonical binary `.sdpxb` (v1.0) without decimal intermediates.
 mod numeric;
 pub use numeric::{Normalization, SampledColumns, SamplingGrid};
-pub mod post;
+pub mod pmpb;
+pub use pmpb::{BinaryPmp, BinaryPmpMatrix};
 mod resample;
 mod sampling;
 mod sdpxb;
@@ -17,12 +18,7 @@ pub use sampling::Prefactor;
 use sampling::Damped;
 use sdpx_arithmetic::Scalar;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::{BufWriter, Write},
-    path::Path,
-    str::FromStr,
-};
+use std::{fs, path::Path, str::FromStr};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn require(ok: bool, message: &str) -> Result<()> {
@@ -37,10 +33,6 @@ fn decimal<T: Scalar + FromStr>(s: &str) -> Result<T> {
 }
 fn numbers<T: Scalar + FromStr>(values: &[String]) -> Result<Vec<T>> {
     values.iter().map(|s| decimal(s)).collect()
-}
-
-fn strings<T: Scalar>(values: &[T]) -> Vec<String> {
-    values.iter().map(Scalar::decimal_string).collect()
 }
 type Polynomials = Vec<Vec<Vec<Vec<String>>>>;
 
@@ -103,102 +95,77 @@ impl PolynomialMatrixProgram {
         }
     }
 
-    /// Convert at T's fixed precision into a new SDPB JSON directory.
-    /// Existing paths are refused. Blocks are converted and written one at a
-    /// time, without constructing the expanded SDP coefficient matrix.
-    pub fn write_sdp<T: Scalar + FromStr>(&self, destination: impl AsRef<Path>) -> Result<()> {
-        self.write_sdp_with_threads::<T>(destination, 1)
+    /// Convert at T's fixed precision directly into a canonical binary `.sdpxb` (v1.0) file.
+    pub fn write_sdpxb<T: Scalar + FromStr>(&self, destination: impl AsRef<Path>) -> Result<()> {
+        self.write_sdpxb_with_threads::<T>(destination, 1)
     }
 
-    /// Convert independent blocks with at most `threads` workers, writing each
-    /// output row immediately. Files and block order equal serial output.
-    /// The output directory is removed on failure after all workers join.
-    pub fn write_sdp_with_threads<T: Scalar + FromStr>(
+    /// Convert independent blocks with at most `threads` workers and write directly
+    /// to a canonical binary `.sdpxb` (v1.0) file. Output is bitwise identical across
+    /// thread counts; existing destination paths are refused.
+    pub fn write_sdpxb_with_threads<T: Scalar + FromStr>(
         &self,
         destination: impl AsRef<Path>,
         threads: usize,
     ) -> Result<()> {
         require(threads > 0, "threads must be positive")?;
-        write_output::<T>(
-            &self.objective,
-            self.normalization.as_deref(),
-            self.matrices.len(),
-            destination.as_ref(),
-            false,
-            |prepared| {
-                let destination = destination.as_ref();
-                let write_block = |index: usize| -> Result<_> {
-                    write_block(&self.matrices[index], prepared, index, destination)
-                };
-                let workers = threads.min(self.matrices.len());
-                let mut completed = if workers == 1 {
-                    (0..self.matrices.len())
-                        .map(write_block)
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    // Dispatch largest blocks first (LPT) to avoid tail stragglers;
-                    // claim the next block only after writing the current one.
-                    let mut order: Vec<usize> = (0..self.matrices.len()).collect();
-                    order.sort_by_key(|&i| {
-                        let m = &self.matrices[i];
-                        let dim = m.polynomials.len();
-                        let deg = m
-                            .polynomials
-                            .first()
-                            .and_then(|r| r.first())
-                            .and_then(|v| v.first())
-                            .map_or(1, Vec::len);
-                        std::cmp::Reverse(dim.saturating_mul(dim).saturating_mul(deg))
-                    });
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let order = &order;
-                    std::thread::scope(|scope| -> Result<Vec<_>> {
-                        let mut handles = Vec::with_capacity(workers);
-                        let mut spawn_error = None;
-                        for _ in 0..workers {
-                            let task = || -> Result<Vec<_>> {
-                                let mut completed = Vec::new();
-                                loop {
-                                    let slot =
-                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let Some(&index) = order.get(slot) else {
-                                        return Ok(completed);
-                                    };
-                                    completed.push(write_block(index)?);
-                                }
+        require(!self.matrices.is_empty(), "PMP must contain at least one matrix")?;
+        let destination = destination.as_ref();
+        require(!destination.exists(), "output path already exists")?;
+        let (norm, prepared) =
+            init_sdpxb_prep::<T>(&self.objective, self.normalization.as_deref(), false)?;
+        let workers = threads.min(self.matrices.len());
+        let blocks: Vec<SampledColumns<T>> = if workers == 1 {
+            self.matrices
+                .iter()
+                .enumerate()
+                .map(|(i, m)| sample_block(m, &prepared, i))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let mut order: Vec<usize> = (0..self.matrices.len()).collect();
+            order.sort_by_key(|&i| {
+                let m = &self.matrices[i];
+                let dim = m.polynomials.len();
+                let deg = m
+                    .polynomials
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| v.first())
+                    .map_or(1, Vec::len);
+                std::cmp::Reverse(dim.saturating_mul(dim).saturating_mul(deg))
+            });
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let order = &order;
+            let mats = &self.matrices;
+            let prep = &prepared;
+            let mut completed = std::thread::scope(|scope| -> Result<Vec<_>> {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(|| -> Result<Vec<_>> {
+                        let mut local = Vec::new();
+                        loop {
+                            let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&idx) = order.get(slot) else {
+                                return Ok(local);
                             };
-                            match std::thread::Builder::new().spawn_scoped(scope, task) {
-                                Ok(handle) => handles.push(handle),
-                                Err(error) => {
-                                    spawn_error = Some(error);
-                                    break;
-                                }
-                            }
+                            local.push((idx, sample_block(&mats[idx], prep, idx)?));
                         }
-                        // Join every worker before propagating errors or cleaning up.
-                        let results: Vec<_> = handles
-                            .into_iter()
-                            .map(|handle| {
-                                handle
-                                    .join()
-                                    .unwrap_or_else(|_| Err("conversion worker panicked".into()))
-                            })
-                            .collect();
-                        if let Some(error) = spawn_error {
-                            return Err(error.into());
-                        }
-                        Ok(results
-                            .into_iter()
-                            .collect::<Result<Vec<_>>>()?
-                            .into_iter()
-                            .flatten()
-                            .collect())
-                    })?
-                };
-                completed.sort_unstable_by_key(|(index, _)| *index);
-                Ok(completed.into_iter().map(|(_, info)| info).collect())
-            },
-        )
+                    }));
+                }
+                let mut all = Vec::with_capacity(mats.len());
+                for handle in handles {
+                    all.extend(
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("conversion worker panicked".into()))?,
+                    );
+                }
+                Ok(all)
+            })?;
+            completed.sort_unstable_by_key(|(idx, _)| *idx);
+            completed.into_iter().map(|(_, cols)| cols).collect()
+        };
+        write_sdpxb(&norm, &blocks, destination)
     }
 }
 
@@ -242,11 +209,10 @@ impl PolynomialMatrix {
         resample: bool,
     ) -> Result<SampledColumns<T>> {
         let matrix = sampling_source(self, resample)?;
-        let (grid, _) = rule(
+        let grid = rule(
             matrix.as_ref().unwrap_or(self),
             &self.polynomials,
             &obj.norm,
-            None,
         )?;
         let dim = self.polynomials.len();
         let mut entries = Vec::with_capacity(dim * (dim + 1) / 2);
@@ -303,8 +269,7 @@ fn rule<T: Scalar + FromStr>(
     m: &PolynomialMatrix,
     polynomials: &Polynomials,
     norm: &[T],
-    index: Option<usize>,
-) -> Result<(SamplingGrid<T>, Option<serde_json::Value>)> {
+) -> Result<SamplingGrid<T>> {
     let dim = polynomials.len();
     require(
         dim > 0 && polynomials.iter().all(|row| row.len() == dim),
@@ -419,49 +384,15 @@ fn rule<T: Scalar + FromStr>(
         }
         result
     };
-    let metadata = index.map(|index| serde_json::json!({"index":index,"path":"","dim":dim,"prefactor":prefactor.metadata(),"reducedPrefactor":reduced.metadata(),"samplePoints":strings(&points),"sampleScalings":strings(&scales),"reducedSampleScalings":strings(rscales)}));
     let grid = SamplingGrid::from_rule(points, scales, reduced_scalings, &basis, degree + 1)?;
-    Ok((grid, metadata))
+    Ok(grid)
 }
 
-struct Prepared<T> {
+pub(crate) struct Prepared<T> {
     norm: Vec<T>,
     pivot: usize,
     /// Replace explicit sample points by the SDPB 3.1 rule (the CLI default).
     resample: bool,
-}
-
-fn write_block<T: Scalar + FromStr>(
-    matrix: &PolynomialMatrix,
-    prepared: &Prepared<T>,
-    index: usize,
-    destination: &Path,
-) -> Result<(usize, serde_json::Value)> {
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination.join(format!("block_data_{index}.json")))?;
-    let mut output = BufWriter::with_capacity(1 << 20, file);
-    let polynomials = &matrix.polynomials;
-    let resampled =
-        sampling_source(matrix, prepared.resample).map_err(|e| format!("block {index}: {e}"))?;
-    let matrix = resampled.as_ref().unwrap_or(matrix);
-    let (count, info) = convert::<T>(
-        matrix,
-        polynomials,
-        &prepared.norm,
-        prepared.pivot,
-        index,
-        &mut output,
-    )
-    .map_err(|e| format!("block {index}: {e}"))?;
-    output.flush()?;
-    write_json(
-        destination,
-        &format!("block_info_{index}.json"),
-        &serde_json::json!({"dim":info["dim"],"num_points":count}),
-    )?;
-    Ok((index, info))
 }
 
 pub(crate) fn init_sdpxb_prep<T: Scalar + FromStr>(
@@ -491,14 +422,8 @@ pub(crate) fn sample_block<T: Scalar + FromStr>(
     let resampled =
         sampling_source(matrix, prepared.resample).map_err(|e| format!("block {index}: {e}"))?;
     let matrix = resampled.as_ref().unwrap_or(matrix);
-    sample_columns::<T>(
-        matrix,
-        polynomials,
-        &prepared.norm,
-        prepared.pivot,
-        index,
-    )
-    .map_err(|e| format!("block {index}: {e}").into())
+    sample_columns::<T>(matrix, polynomials, &prepared.norm, prepared.pivot)
+        .map_err(|e| format!("block {index}: {e}").into())
 }
 
 fn sample_columns<T: Scalar + FromStr>(
@@ -506,10 +431,9 @@ fn sample_columns<T: Scalar + FromStr>(
     polynomials: &Polynomials,
     norm: &[T],
     pivot: usize,
-    index: usize,
 ) -> Result<SampledColumns<T>> {
     let dim = polynomials.len();
-    let (grid, _) = rule(m, polynomials, norm, Some(index))?;
+    let grid = rule(m, polynomials, norm)?;
     let count = grid.points.len();
     let total_cols = dim * (dim + 1) / 2 * count;
     let width = norm.len() - 1;
@@ -572,205 +496,4 @@ fn sample_columns<T: Scalar + FromStr>(
         b: b_out,
         bases: grid.bases,
     })
-}
-
-pub(crate) fn init_output<T: Scalar + FromStr>(
-    objective: &[String],
-    normalization: Option<&[String]>,
-    destination: &Path,
-    resample: bool,
-) -> Result<Prepared<T>> {
-    require(
-        T::precision_bits() >= 128,
-        "PMP conversion requires MPFR precision of at least 128 bits",
-    )?;
-    let Normalization {
-        pivot,
-        constant,
-        norm,
-        rhs: b,
-    } = self::normalization::<T>(objective, normalization)?;
-    require(!destination.exists(), "output path already exists")?;
-    fs::create_dir(destination)?;
-    if let Err(err) = write_json(
-        destination,
-        "objectives.json",
-        &serde_json::json!({"constant":constant.decimal_string(),"b":strings(&b)}),
-    ) {
-        let _ = fs::remove_dir_all(destination);
-        return Err(err);
-    }
-    Ok(Prepared {
-        norm,
-        pivot,
-        resample,
-    })
-}
-
-pub(crate) fn finish_output<T: Scalar + FromStr>(
-    prepared: &Prepared<T>,
-    has_normalization: bool,
-    metadata: &[serde_json::Value],
-    destination: &Path,
-) -> Result<()> {
-    require(!metadata.is_empty(), "PMP must contain at least one matrix")?;
-    if has_normalization {
-        write_json(
-            destination,
-            "normalization.json",
-            &serde_json::json!({"normalization":strings(&prepared.norm)}),
-        )?;
-    }
-    write_json(destination, "pmp_info.json", metadata)?;
-    // Publish control last, only after all workers and input validation finish.
-    write_json(
-        destination,
-        "control.json",
-        &serde_json::json!({"num_blocks":metadata.len(),"command":format!("sdpx-pmp2sdp --precision {}", T::precision_bits())}),
-    )
-}
-
-fn write_output<T: Scalar + FromStr>(
-    objective: &[String],
-    normalization: Option<&[String]>,
-    count: usize,
-    destination: &Path,
-    resample: bool,
-    blocks: impl FnOnce(&Prepared<T>) -> Result<Vec<serde_json::Value>>,
-) -> Result<()> {
-    require(count > 0, "PMP must contain at least one matrix")?;
-    let prepared = init_output::<T>(objective, normalization, destination, resample)?;
-    let result = (|| {
-        let metadata = blocks(&prepared)?;
-        require(
-            metadata.len() == count,
-            "matrix count changed while reading input",
-        )?;
-        finish_output::<T>(&prepared, normalization.is_some(), &metadata, destination)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(destination);
-    }
-    result
-}
-
-fn write_json(path: &Path, name: &str, value: &(impl Serialize + ?Sized)) -> Result<()> {
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path.join(name))?;
-    let mut output = BufWriter::with_capacity(1 << 20, file);
-    serde_json::to_writer(&mut output, value)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
-}
-fn convert<T: Scalar + FromStr>(
-    m: &PolynomialMatrix,
-    polynomials: &Polynomials,
-    norm: &[T],
-    pivot: usize,
-    index: usize,
-    output: &mut impl Write,
-) -> Result<(usize, serde_json::Value)> {
-    let dim = polynomials.len();
-    let (grid, metadata) = rule(m, polynomials, norm, Some(index))?;
-    let count = grid.points.len();
-    output.write_all(b"{\"bilinear_bases_even\":[")?;
-    for (parity, basis) in grid.bases.iter().enumerate() {
-        if parity == 1 {
-            output.write_all(b"],\"bilinear_bases_odd\":[")?;
-        }
-        let h = basis.len() / count;
-        for j in 0..h {
-            if j > 0 {
-                output.write_all(b",")?;
-            }
-            output.write_all(b"[")?;
-            for k in 0..count {
-                if k > 0 {
-                    output.write_all(b",")?;
-                }
-                output.write_all(b"\"")?;
-                basis[k * h + j].write_decimal(output)?;
-                output.write_all(b"\"")?;
-            }
-            output.write_all(b"]")?;
-        }
-    }
-    output.write_all(b"],\"c\":[")?;
-    let inverse = T::one() / norm[pivot];
-    let mut first = true;
-    let mut cps = Vec::with_capacity(dim * (dim + 1) / 2);
-    for c in 0..dim {
-        for row in polynomials.iter().take(c + 1) {
-            let cp: Vec<_> = numbers::<T>(&row[c][pivot])?
-                .into_iter()
-                .map(|a| a * inverse)
-                .collect();
-            for k in 0..count {
-                let value = grid.eval_scaled(k, &cp);
-                require(value.is_finite(), "constraint constant overflow")?;
-                if !first {
-                    output.write_all(b",")?;
-                }
-                first = false;
-                output.write_all(b"\"")?;
-                value.write_decimal(output)?;
-                output.write_all(b"\"")?;
-            }
-            cps.push(cp);
-        }
-    }
-    output.write_all(b"],\"B\":[")?;
-    let mut first = true;
-    let mut cp_idx = 0usize;
-    for c in 0..dim {
-        for row in polynomials.iter().take(c + 1) {
-            let v = &row[c];
-            let cp = &cps[cp_idx];
-            cp_idx += 1;
-            let mut adjusted = Vec::with_capacity(norm.len() - 1);
-            for i in 0..norm.len() {
-                if i != pivot {
-                    let mut p = numbers::<T>(&v[i])?;
-                    if !norm[i].is_zero() {
-                        p.resize(p.len().max(cp.len()), T::zero());
-                        for (a, &b) in p.iter_mut().zip(cp) {
-                            *a -= norm[i] * b;
-                        }
-                    }
-                    adjusted.push(p);
-                }
-            }
-            let is_zero: Vec<bool> = adjusted
-                .iter()
-                .map(|p| p.iter().all(|c| c.is_zero()))
-                .collect();
-            for k in 0..count {
-                if !first {
-                    output.write_all(b",")?;
-                }
-                first = false;
-                output.write_all(b"[")?;
-                for (ai, p) in adjusted.iter().enumerate() {
-                    if ai > 0 {
-                        output.write_all(b",")?;
-                    }
-                    if is_zero[ai] {
-                        output.write_all(b"\"0\"")?;
-                    } else {
-                        let value = -grid.eval_scaled(k, p);
-                        require(value.is_finite(), "constraint coefficient overflow")?;
-                        output.write_all(b"\"")?;
-                        value.write_decimal(output)?;
-                        output.write_all(b"\"")?;
-                    }
-                }
-                output.write_all(b"]")?;
-            }
-        }
-    }
-    output.write_all(b"]}\n")?;
-    Ok((count, metadata.unwrap()))
 }

@@ -1,7 +1,7 @@
-//! Golden checks on the README example: maximize y subject to 1 - y + x^2 >= 0 for x >= 0.
+//! Golden checks on binary `.sdpxb` (v1.0) & `.pmpb` (v1.0) PMP conversion.
 use sdpx_arithmetic::Bits128;
-use sdpx_pmp::PolynomialMatrixProgram;
-use std::{collections::BTreeMap, fs, path::Path};
+use sdpx_pmp::{BinaryPmp, BinaryPmpMatrix, PolynomialMatrixProgram};
+use std::fs;
 
 const PMP: &str = r#"{
   "objective": ["0", "1"],
@@ -15,7 +15,6 @@ const PMP: &str = r#"{
 
 #[test]
 fn omit_unset_sampling_fields_for_sdpb() {
-    // SDPB's streaming parser rejects JSON null for optional fields.
     let program: PolynomialMatrixProgram = serde_json::from_str(PMP).unwrap();
     assert_eq!(
         serde_json::to_value(&program).unwrap(),
@@ -23,54 +22,65 @@ fn omit_unset_sampling_fields_for_sdpb() {
     );
 }
 
-fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fs::read_dir(dir)
-        .unwrap()
-        .map(|e| {
-            let e = e.unwrap();
-            (
-                e.file_name().to_string_lossy().into_owned(),
-                fs::read(e.path()).unwrap(),
-            )
-        })
-        .collect()
-}
-
-fn convert(name: &str, threads: usize) -> BTreeMap<String, Vec<u8>> {
-    let root = std::env::temp_dir().join(format!("sdpx-pmp-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+fn convert_bytes(name: &str, threads: usize) -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!("sdpx-pmp-{}-{name}.sdpxb", std::process::id()));
+    let _ = fs::remove_file(&path);
     let pmp: PolynomialMatrixProgram = serde_json::from_str(PMP).unwrap();
-    pmp.write_sdp_with_threads::<Bits128>(&root, threads)
+    pmp.write_sdpxb_with_threads::<Bits128>(&path, threads)
         .unwrap();
-    let files = read_dir(&root);
-    fs::remove_dir_all(&root).unwrap();
-    files
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    bytes
 }
 
 #[test]
-fn readme_example_writes_expected_layout() {
-    let files = convert("layout", 1);
-    assert!(files.contains_key("control.json"), "{:?}", files.keys());
-    assert!(
-        files.keys().any(|k| k.starts_with("block_data")),
-        "{:?}",
-        files.keys()
-    );
-    let control: serde_json::Value = serde_json::from_slice(&files["control.json"]).unwrap();
-    assert!(control.is_object());
-}
-
-#[test]
-fn output_is_identical_across_thread_counts() {
-    assert_eq!(convert("t1", 1), convert("t2", 2));
+fn sdpxb_output_has_magic_and_matches_across_thread_counts() {
+    let b1 = convert_bytes("t1", 1);
+    let b2 = convert_bytes("t2", 2);
+    assert_eq!(&b1[..8], b"SDPXB\0\x01\0");
+    assert_eq!(b1, b2);
 }
 
 #[test]
 fn existing_output_path_is_refused() {
-    let root = std::env::temp_dir().join(format!("sdpx-pmp-{}-exists", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
+    let path = std::env::temp_dir().join(format!("sdpx-pmp-{}-exists.sdpxb", std::process::id()));
+    fs::write(&path, b"occupied").unwrap();
     let pmp: PolynomialMatrixProgram = serde_json::from_str(PMP).unwrap();
-    assert!(pmp.write_sdp::<Bits128>(&root).is_err());
+    assert!(pmp.write_sdpxb::<Bits128>(&path).is_err());
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn pmpb_binary_roundtrip_matches_json_bit_identically() {
+    let root = std::env::temp_dir().join(format!("sdpx-pmp-{}-pmpb", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+
+    let json_in = root.join("in.json");
+    fs::write(&json_in, PMP).unwrap();
+    let from_json = root.join("from_json.sdpxb");
+    sdpx_pmp::convert_file::<Bits128>(&json_in, &from_json, 1, false).unwrap();
+
+    let pmpb_in = root.join("in.pmpb");
+    let zero: Bits128 = "0".parse().unwrap();
+    let one: Bits128 = "1".parse().unwrap();
+    let half: Bits128 = "0.5".parse().unwrap();
+    let bin = BinaryPmp::<Bits128> {
+        objective: vec![zero, one],
+        normalization: None,
+        matrices: vec![BinaryPmpMatrix {
+            dim: 1,
+            prefactor_constant: one,
+            prefactor_base: half,
+            poles: vec![],
+            upper: vec![vec![vec![one, zero, one], vec![-one]]],
+        }],
+    };
+    bin.write_file(&pmpb_in).unwrap();
+    let from_pmpb = root.join("from_pmpb.sdpxb");
+    sdpx_pmp::convert_file::<Bits128>(&pmpb_in, &from_pmpb, 2, false).unwrap();
+
+    assert_eq!(fs::read(&from_json).unwrap(), fs::read(&from_pmpb).unwrap());
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -86,21 +96,22 @@ fn explicit_samples_survive_default_resampling_and_still_validate() {
     matrix["sampleScalings"] = serde_json::json!(["1", "1", "1"]);
     let input = root.join("input.json");
     fs::write(&input, serde_json::to_vec(&pmp).unwrap()).unwrap();
-    let preserved = root.join("preserved");
-    let default = root.join("default");
+    let preserved = root.join("preserved.sdpxb");
+    let default = root.join("default.sdpxb");
     sdpx_pmp::convert_file::<Bits128>(&input, &preserved, 1, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&input, &default, 1, true).unwrap();
-    assert_eq!(read_dir(&preserved), read_dir(&default));
+    assert_eq!(fs::read(&preserved).unwrap(), fs::read(&default).unwrap());
     pmp["PositiveMatrixWithPrefactorArray"][0]
         .as_object_mut()
         .unwrap()
         .remove("sampleScalings");
     fs::write(&input, serde_json::to_vec(&pmp).unwrap()).unwrap();
-    sdpx_pmp::convert_file::<Bits128>(&input, root.join("implicit_scalings"), 1, true).unwrap();
+    sdpx_pmp::convert_file::<Bits128>(&input, root.join("implicit_scalings.sdpxb"), 1, true)
+        .unwrap();
     pmp["PositiveMatrixWithPrefactorArray"][0]["sampleScalings"] =
         serde_json::json!(["1", "0", "1"]);
     fs::write(&input, serde_json::to_vec(&pmp).unwrap()).unwrap();
-    let invalid = root.join("invalid");
+    let invalid = root.join("invalid.sdpxb");
     assert!(sdpx_pmp::convert_file::<Bits128>(&input, &invalid, 1, true).is_err());
     assert!(!invalid.exists());
     fs::remove_dir_all(root).unwrap();
@@ -148,16 +159,17 @@ fn xml_single_pass_matches_two_pass_and_handles_reversed_order() {
     let f_rev = root.join("rev.xml");
     fs::write(&f_norm, xml_normal).unwrap();
     fs::write(&f_rev, xml_reversed).unwrap();
-    let d0 = root.join("out_t0");
-    let d1 = root.join("out_t1");
-    let d2 = root.join("out_t2");
-    let dr = root.join("out_rev");
+    let d0 = root.join("out_t0.sdpxb");
+    let d1 = root.join("out_t1.sdpxb");
+    let d2 = root.join("out_t2.sdpxb");
+    let dr = root.join("out_rev.sdpxb");
     sdpx_pmp::convert_file::<Bits128>(&f_norm, &d0, 0, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&f_norm, &d1, 1, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&f_norm, &d2, 2, false).unwrap();
     sdpx_pmp::convert_file::<Bits128>(&f_rev, &dr, 2, false).unwrap();
-    assert_eq!(read_dir(&d1), read_dir(&d0));
-    assert_eq!(read_dir(&d1), read_dir(&d2));
-    assert_eq!(read_dir(&d1), read_dir(&dr));
+    let b1 = fs::read(&d1).unwrap();
+    assert_eq!(b1, fs::read(&d0).unwrap());
+    assert_eq!(b1, fs::read(&d2).unwrap());
+    assert_eq!(b1, fs::read(&dr).unwrap());
     fs::remove_dir_all(root).unwrap();
 }

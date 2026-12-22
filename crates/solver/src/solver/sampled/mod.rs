@@ -671,7 +671,7 @@ use split::*;
 #[cfg(feature = "serde")]
 mod json;
 #[cfg(feature = "serde")]
-pub use json::{read_sdpb_sampled, sampled_from_numeric, SampledGramLayout, SampledJsonProblem};
+pub use json::{sampled_from_numeric, SampledGramLayout, SampledJsonProblem};
 
 #[cfg(test)]
 mod tests;

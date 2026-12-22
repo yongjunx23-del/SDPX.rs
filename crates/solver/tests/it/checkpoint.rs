@@ -573,28 +573,22 @@ fn append_cone_rejects_shrunken_m_wrong_n_and_presolved_elimination() {
 }
 
 #[test]
-fn legacy_v2_checkpoint_file_is_still_readable() {
+fn non_v1_checkpoint_magic_is_rejected() {
     let (p, q, a, b, cones) = lp();
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("v3.ckpt");
+    let file = dir.path().join("v1.ckpt");
     let first = checkpointed(&q, &file, 1, 200);
     assert_eq!(first.solution.status, SolverStatus::Solved);
 
-    // Strip the v3 cone trailer and downgrade magic to SDPXCKP2
-    let v3 = std::fs::read(&file).unwrap();
-    let (n, m) = (3usize, 6usize);
-    let v2_len = 52 + 8 * (3 + 2 * n + 3 * m);
-    let mut v2 = v3[..v2_len].to_vec();
-    v2[..8].copy_from_slice(b"SDPXCKP2");
-    let v2_file = dir.path().join("v2.ckpt");
-    std::fs::write(&v2_file, v2).unwrap();
+    let mut bad_magic = std::fs::read(&file).unwrap();
+    assert_eq!(&bad_magic[..8], b"SDPXCKP1");
+    bad_magic[..8].copy_from_slice(b"SDPXCKP2");
+    let bad_file = dir.path().join("bad.ckpt");
+    std::fs::write(&bad_file, bad_magic).unwrap();
 
     let mut second = DefaultSolver::new(&p, &q, &a, &b, &cones, tight()).unwrap();
-    second.set_restart(&v2_file);
-    second.check_restart().unwrap();
-    second.solve();
-    assert_eq!(second.solution.status, SolverStatus::Solved);
-    assert!((second.solution.obj_val + 3.).abs() <= 1e-8);
+    second.set_restart(&bad_file);
+    assert!(second.check_restart().is_err());
 }
 
 #[test]

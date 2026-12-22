@@ -19,7 +19,3 @@ system-gmp = ["sdpx-arithmetic/system-gmp"]
 [[bin]]
 name = "sdpx-pmp2sdp"
 path = "src/main.rs"
-
-[[bin]]
-name = "sdpx-bootstrap"
-path = "src/bootstrap_main.rs"
