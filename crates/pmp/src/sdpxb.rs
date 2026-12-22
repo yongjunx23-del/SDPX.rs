@@ -1,11 +1,13 @@
-//! Direct compact binary (`.sdpxb` v1) writer for sampled PMP outputs.
+//! Direct compact binary (`.sdpxb`) writer for sampled PMP outputs.
 //!
 //! Emits the exact canonical wire format read by `sdpx_solver::solver::BinaryProblem::read`
-//! with `FLAG_SCALAR_WIRE | FLAG_HAS_SAMPLED`, avoiding MPFR-to-decimal string formatting
-//! on export and decimal-to-MPFR parsing on solver load.
+//! with `FLAG_SCALAR_WIRE | FLAG_HAS_SAMPLED | FLAG_HAS_SAMPLED_META`, avoiding MPFR-to-decimal
+//! string formatting on export and decimal-to-MPFR parsing on solver load while preserving
+//! SDPB objective offset and Gram matrix layout metadata.
 
 use crate::{require, Normalization, Result, SampledColumns};
 use sdpx_arithmetic::Scalar;
+use serde::Serialize;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -14,6 +16,7 @@ const SDPXB_MAGIC: &[u8; 8] = b"SDPXB\0\x01\0";
 const FLAG_INDEX_U32: u32 = 1 << 0;
 const FLAG_SCALAR_WIRE: u32 = 1 << 1;
 const FLAG_HAS_SAMPLED: u32 = 1 << 3;
+const FLAG_HAS_SAMPLED_META: u32 = 1 << 4;
 
 const CONE_KIND_ZERO: u32 = 0;
 const CONE_KIND_PSD_TRIANGLE: u32 = 3;
@@ -123,7 +126,22 @@ struct SampledHeader {
     weights_len: usize,
 }
 
-/// Write sampled polynomial matrix blocks directly to a canonical `.sdpxb` v1 file.
+#[derive(Serialize)]
+struct GramMeta {
+    block_index: usize,
+    parity: usize,
+    row_start: usize,
+    side: usize,
+}
+
+#[derive(Serialize)]
+struct SampledMeta {
+    objective_constant: String,
+    num_equalities: usize,
+    grams: Vec<GramMeta>,
+}
+
+/// Write sampled polynomial matrix blocks directly to a canonical `.sdpxb` file.
 pub fn write_sdpxb<T: Scalar>(
     norm: &Normalization<T>,
     blocks: &[SampledColumns<T>],
@@ -201,6 +219,20 @@ pub fn write_sdpxb<T: Scalar>(
     if sampled_count > 0 {
         flags |= FLAG_HAS_SAMPLED;
     }
+    let meta_json = serde_json::to_vec(&SampledMeta {
+        objective_constant: norm.constant.decimal_string(),
+        num_equalities: equalities,
+        grams: sampled_meta
+            .iter()
+            .map(|sm| GramMeta {
+                block_index: sm.block_index,
+                parity: sm.parity,
+                row_start: sm.row_start,
+                side: sm.side,
+            })
+            .collect(),
+    })?;
+    flags |= FLAG_HAS_SAMPLED_META;
 
     let file = OpenOptions::new()
         .write(true)
@@ -313,6 +345,10 @@ pub fn write_sdpxb<T: Scalar>(
             write_wire_slice(&mut w, basis, wire_size, &mut wire_scratch)?;
             write_repeated_wire(&mut w, neg_one, sm.weights_len, wire_size)?;
         }
+
+        // Trailing sampled metadata JSON (FLAG_HAS_SAMPLED_META)
+        w.write_all(&(meta_json.len() as u64).to_le_bytes())?;
+        w.write_all(&meta_json)?;
 
         w.flush()?;
         Ok(())

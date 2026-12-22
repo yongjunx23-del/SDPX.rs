@@ -482,6 +482,7 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--generate-single") => return blocks::single::run(std::env::args().skip(2)),
         Some("--generate-mixed") => return blocks::mixed::run(std::env::args().skip(2)),
+        Some("--generate-stress-bench") => return blocks::stress::run(std::env::args().skip(2)),
         _ => (),
     }
     let opts = Options::parse()?;

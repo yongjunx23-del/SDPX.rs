@@ -1023,9 +1023,14 @@ pub(super) fn panel_residues_with_weights(
 /// General products match the exact-bit fingerprint, alignment and prime
 /// width, re-encoding changed operands. Constant-A diagonal congruences skip
 /// the operand scan; their owner must reset the cache when A changes.
+/// Maximum number of distinct `(fingerprint, prime_width, alignment)` encodings kept per cache.
+/// Prevents thrashing when the same operand is multiplied at oscillating prime widths
+/// (e.g. ORE/MQM blocks alternating between 23-, 24-, and 25-bit prime plans).
+const CACHE_MAX_SLOTS: usize = 4;
+
 #[derive(Clone, Debug, Default)]
 pub struct ResidueCache {
-    pub(super) entry: Arc<Mutex<Option<Arc<CacheEntry>>>>,
+    pub(super) entries: Arc<Mutex<Vec<Arc<CacheEntry>>>>,
     /// Serializes concurrent cache-miss rebuilds so worker threads sharing a
     /// cloned cache (`ginv_cache`) do not all re-encode the same matrix at once.
     pub(super) build_gate: Arc<Mutex<()>>,
@@ -1881,6 +1886,28 @@ impl ResidueCache {
         prime_bits(first) == prime_bits(second)
     }
 
+    /// Exponent range `(lo, lo + spread)` from the most recently cached entry, if any.
+    /// Used by constant-A diagonal congruences to avoid re-scanning `A`.
+    pub(super) fn latest_exponent_range(&self) -> Option<(i64, i64)> {
+        let entries = self.entries.lock().unwrap();
+        entries.last().map(|e| (e.lo, e.lo + e.spread))
+    }
+
+    /// Look up a cached constant-A encoding matching `(bits, >= count)` without
+    /// fingerprinting, promoting the hit to MRU order.
+    pub(super) fn lookup_by_plan(&self, bits: u32, count: usize) -> Option<Arc<CacheEntry>> {
+        let mut entries = self.entries.lock().unwrap();
+        let idx = entries
+            .iter()
+            .rposition(|c| c.bits == bits && c.count >= count)?;
+        let hit = entries[idx].clone();
+        if idx + 1 < entries.len() {
+            let item = entries.remove(idx);
+            entries.push(item);
+        }
+        Some(hit)
+    }
+
     /// The operand's residues for `plan` (`lo`/`spread` are its alignment),
     /// from the cache when it matches, otherwise freshly encoded and stored.
     pub(super) fn operand<const N: usize>(
@@ -1898,31 +1925,52 @@ impl ResidueCache {
             .then(crate::receipt::start)
             .flatten();
         let fp = fingerprint(x);
-        let lookup = |entry: &Option<Arc<CacheEntry>>| -> Option<Arc<CacheEntry>> {
-            let c = entry.as_ref()?;
-            (c.fingerprint == fp
-                && c.bits == plan.bits
-                && c.lo == lo
-                && c.spread == spread
-                && c.len == x.len()
-                && c.count >= plan.count())
-            .then(|| c.clone())
+        let lookup = |entries: &mut Vec<Arc<CacheEntry>>| -> Option<Arc<CacheEntry>> {
+            let idx = entries.iter().rposition(|c| {
+                c.fingerprint == fp
+                    && c.bits == plan.bits
+                    && c.lo == lo
+                    && c.spread == spread
+                    && c.len == x.len()
+                    && c.count >= plan.count()
+            })?;
+            let hit = entries[idx].clone();
+            if idx + 1 < entries.len() {
+                let item = entries.remove(idx);
+                entries.push(item);
+            }
+            Some(hit)
         };
-        if let Some(cached) = lookup(&self.entry.lock().unwrap()) {
+        if let Some(cached) = lookup(&mut self.entries.lock().unwrap()) {
             crate::receipt::finish("rns.cache.hit", timer);
             return Operand::Cached(cached);
         }
         // Single-flight rebuild: if another worker is encoding this same cache,
-        // wait on `build_gate` and re-check `entry` before doing any work.
+        // wait on `build_gate` and re-check `entries` before doing any work.
         let _gate = self.build_gate.lock().unwrap();
         let stale = {
-            let mut entry = self.entry.lock().unwrap();
-            if let Some(cached) = lookup(&entry) {
-                drop(entry);
+            let mut entries = self.entries.lock().unwrap();
+            if let Some(cached) = lookup(&mut entries) {
+                drop(entries);
                 crate::receipt::finish("rns.cache.hit", timer);
                 return Operand::Cached(cached);
             }
-            entry.take()
+            // Prefer extracting an extendable slot (same key, fewer primes);
+            // otherwise evict the LRU slot only when at capacity.
+            if let Some(ext_idx) = entries.iter().rposition(|c| {
+                c.fingerprint == fp
+                    && c.bits == plan.bits
+                    && c.lo == lo
+                    && c.spread == spread
+                    && c.len == x.len()
+                    && c.count > 0
+            }) {
+                Some(entries.remove(ext_idx))
+            } else if entries.len() >= CACHE_MAX_SLOTS {
+                Some(entries.remove(0))
+            } else {
+                None
+            }
         };
         let count = (plan.count() + CACHE_SPARE_PRIMES).min(primes(plan.bits).len());
         let wide = Plan::with_count(plan.bits, count);
@@ -1971,7 +2019,12 @@ impl ResidueCache {
                 count,
                 res,
             });
-            *self.entry.lock().unwrap() = Some(entry.clone());
+            let mut entries = self.entries.lock().unwrap();
+            if entries.len() >= CACHE_MAX_SLOTS {
+                entries.remove(0);
+            }
+            entries.push(entry.clone());
+            drop(entries);
             crate::receipt::finish("rns.cache.rebuild", timer);
             if crate::receipt::profile_requested() {
                 eprintln!(
@@ -1983,5 +2036,45 @@ impl ResidueCache {
             }
             Operand::Cached(entry)
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_slot_cache_tests {
+    use super::*;
+
+    #[test]
+    fn residue_cache_retains_multiple_prime_widths_without_eviction() {
+        let data: Vec<F<4>> = (0..64)
+            .map(|i| F::<4>::from_f64(1.0 + (i as f64) * 0.125).unwrap())
+            .collect();
+        let view = View {
+            data: &data,
+            rows: 8,
+            cols: 8,
+            ld: 8,
+        };
+        let (lo, hi) = view.exponent_range().unwrap();
+        let spread = hi - lo;
+        let plan23 = Plan::with_count(23, 12);
+        let plan24 = Plan::with_count(24, 12);
+        let plan25 = Plan::with_count(25, 12);
+        let mut cache = ResidueCache::default();
+
+        let _ = cache.operand(view, lo, spread, &plan23, &Split::Serial);
+        let _ = cache.operand(view, lo, spread, &plan24, &Split::Serial);
+        let _ = cache.operand(view, lo, spread, &plan25, &Split::Serial);
+        assert_eq!(cache.entries.lock().unwrap().len(), 3);
+
+        // Alternating widths must hit existing slots without adding or rebuilding.
+        for plan in [&plan23, &plan24, &plan25, &plan23, &plan24] {
+            let Operand::Cached(entry) = cache.operand(view, lo, spread, plan, &Split::Serial)
+            else {
+                panic!("expected cached operand");
+            };
+            assert_eq!(entry.bits, plan.bits);
+            assert!(entry.count >= plan.count());
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), 3);
     }
 }

@@ -221,7 +221,7 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     let problem = stage(
         mpi,
         (|| -> CliResult<JsonProblem<T>> {
-            let mut problem = if path.is_dir() {
+            let (mut problem, bin_meta_json) = if path.is_dir() {
                 // Block files parse in parallel; keep that within --threads
                 // (the batch also bounds how many parsed blocks are alive).
                 let sampled = within_threads(load_threads, || read_sdpb_sampled::<T>(path))??;
@@ -232,13 +232,13 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                     "objective_constant": objective_constant,
                     "num_equalities": equalities, "grams": sampled.grams,
                 }));
-                sampled.problem
+                (sampled.problem, Vec::new())
             } else if path.as_os_str() == "-" {
                 if mpi.size() > 1 {
                     return Err("MPI stdin is not supported; use a shared input file".into());
                 }
                 within_threads(load_threads, || {
-                    JsonProblem::<T>::read_auto(BufReader::with_capacity(
+                    JsonProblem::<T>::read_auto_with_meta(BufReader::with_capacity(
                         4 << 20,
                         io::stdin().lock(),
                     ))
@@ -247,8 +247,32 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                 // High-precision arrays decode on the pool after the read.
                 // A 4 MiB buffer avoids tens of thousands of 8 KiB reads on parallel filesystems.
                 let file = BufReader::with_capacity(4 << 20, File::open(path)?);
-                within_threads(load_threads, move || JsonProblem::<T>::read_auto(file))??
+                within_threads(load_threads, move || {
+                    JsonProblem::<T>::read_auto_with_meta(file)
+                })??
             };
+            if !bin_meta_json.is_empty() {
+                #[derive(serde::Deserialize)]
+                struct EmbeddedSampledMeta {
+                    objective_constant: String,
+                    num_equalities: usize,
+                    grams: serde_json::Value,
+                }
+                let meta: EmbeddedSampledMeta = serde_json::from_slice(&bin_meta_json)?;
+                if meta.num_equalities > problem.b.len() {
+                    return Err("embedded sampled num_equalities exceeds constraint rows".into());
+                }
+                objective_constant = meta
+                    .objective_constant
+                    .parse::<T>()
+                    .map_err(|_| "invalid objective_constant in .sdpxb sampled metadata")?;
+                equalities = meta.num_equalities;
+                sampled_metadata = Some(serde_json::json!({
+                    "objective_constant": objective_constant,
+                    "num_equalities": equalities,
+                    "grams": meta.grams,
+                }));
+            }
             if let Some(path) = &options.settings {
                 problem.settings = serde_json::from_reader(BufReader::new(File::open(path)?))?;
             }
@@ -257,6 +281,18 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
             }
             if options.quiet {
                 problem.settings.verbose = false;
+            }
+            if mpi.rank() == 0
+                && mpi.size() > 1
+                && !options.quiet
+                && problem.settings.max_threads > 64
+            {
+                eprintln!(
+                    "sdpx note: MPI run with {} ranks x {} threads/rank; on dual-socket nodes, \
+                     2 ranks/node x 64 threads/rank (--map-by ppr:2:node) typically avoids cross-NUMA contention.",
+                    mpi.size(),
+                    problem.settings.max_threads
+                );
             }
             Ok(problem)
         })(),

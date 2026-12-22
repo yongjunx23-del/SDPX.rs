@@ -679,15 +679,15 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
     scratch: &mut [F<N>],
 ) {
     let mut start_k = 0usize;
-    // Lower the blocked WY threshold on wide precisions so medium PSD cones
-    // (n = 28..64 in 3D Ising Lambda=27/35) run fused 2*nb RNS-BLAS GEMM
-    // instead of serial BLAS-2 reflector loops.
+    // Blocked bidiagonalization only pays off above n >= 48 (512-bit) / 40 (>512-bit),
+    // where trailing fused 2*nb RNS-GEMM outweighs panel WY setup; smaller cones (n = 28..47)
+    // still use BLAS-3 WY in apply_reflectors (wy_min_n = 24).
     let min_blocked_n = if N <= 2 {
         64
-    } else if N <= 4 {
-        36
+    } else if N <= 8 {
+        48
     } else {
-        28
+        40
     };
     if n >= min_blocked_n {
         let nb_max = if n >= 96 {

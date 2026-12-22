@@ -936,11 +936,9 @@ pub(crate) fn diag_congruence<const N: usize>(
         cols: 1,
         ld: k,
     };
-    let cached = cache_a.entry.lock().unwrap().clone();
-    let range_a = cached.as_ref().map_or_else(
-        || av.exponent_range(),
-        |entry| Some((entry.lo, entry.lo + entry.spread)),
-    );
+    let range_a = cache_a
+        .latest_exponent_range()
+        .or_else(|| av.exponent_range());
     let (Some((lo_a, hi_a)), Some((lo_d, hi_d))) = (range_a, dv.exponent_range()) else {
         return false;
     };
@@ -969,7 +967,7 @@ pub(crate) fn diag_congruence<const N: usize>(
     let count = plan.count();
     let elem_res_bytes: u128 = if plan.bits <= 24 { 3 } else { 4 };
     let full_cache_bytes = (k as u128) * (m as u128) * (count as u128) * elem_res_bytes;
-    let hit = cached.filter(|e| e.bits == plan.bits && e.count >= count);
+    let hit = cache_a.lookup_by_plan(plan.bits, count);
     // Avoid allocating multi-gigabyte persistent or ephemeral residue tables
     // (e.g. 512-bit FixedRows or ArrowLDLSolver scalar leaves on large SOCPs):
     // when a cache miss would exceed 512 MiB, stream row tiles of <= 128 MiB

@@ -8,6 +8,7 @@
 //!       - bit 1 (`2`): scalars encoded in SDPX canonical wire format (else raw IEEE-754 `f64`)
 //!       - bit 2 (`4`): trailing UTF-8 JSON settings object present
 //!       - bit 3 (`8`): sampled PSD blocks section present
+//!       - bit 4 (`16`): trailing length-prefixed UTF-8 sampled metadata JSON present
 //!   - `[12..16]` `scalar_bytes: u32` (`8` for raw `f64`, `T::wire_size()` for wire scalars)
 //!   - `[16..24]` `scalar_wire_tag: u64` (`0` for raw `f64`, `T::wire_tag()` for wire scalars)
 //!   - `[24..32]` `n: u64` (number of primal variables)
@@ -26,6 +27,7 @@
 //!   `(row_start, column_start, dim, basis_rows, basis_cols)` as `u64`,
 //!   then `basis[basis_rows * basis_cols]` and `weights[dim*(dim+1)/2 * basis_cols]`.
 //! - Optional settings JSON blob (`settings_len` UTF-8 bytes).
+//! - Optional sampled metadata section (when bit 4 is set): `meta_len: u64` followed by `meta_len` UTF-8 JSON bytes.
 
 use crate::algebra::{CscMatrix, FloatT};
 use crate::solver::{DefaultSolver, SampledBlock, SolverError, SupportedConeT};
@@ -40,7 +42,9 @@ const FLAG_INDEX_U32: u32 = 1 << 0;
 const FLAG_SCALAR_WIRE: u32 = 1 << 1;
 const FLAG_HAS_SETTINGS: u32 = 1 << 2;
 const FLAG_HAS_SAMPLED: u32 = 1 << 3;
-const ALL_FLAGS: u32 = FLAG_INDEX_U32 | FLAG_SCALAR_WIRE | FLAG_HAS_SETTINGS | FLAG_HAS_SAMPLED;
+const FLAG_HAS_SAMPLED_META: u32 = 1 << 4;
+const ALL_FLAGS: u32 =
+    FLAG_INDEX_U32 | FLAG_SCALAR_WIRE | FLAG_HAS_SETTINGS | FLAG_HAS_SAMPLED | FLAG_HAS_SAMPLED_META;
 
 const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
 /// Elements decoded per streaming chunk (bounds scratch memory & prevents corrupt-header OOM).
@@ -100,6 +104,9 @@ pub struct BinaryProblem<T: FloatT> {
     pub sampled: Vec<SampledBlock<T>>,
     /// Raw UTF-8 JSON bytes of optional embedded settings (empty if absent).
     pub settings_json: Vec<u8>,
+    /// Raw UTF-8 JSON bytes of optional sampled recovery metadata (`objective_constant`,
+    /// `num_equalities`, `grams`; empty if absent).
+    pub sampled_meta_json: Vec<u8>,
 }
 
 fn bad(msg: impl Into<String>) -> SolverError {
@@ -452,6 +459,18 @@ impl<T: FloatT> BinaryProblem<T> {
             reader.read_exact(&mut settings_json)?;
         }
 
+        let mut sampled_meta_json = Vec::new();
+        if (flags & FLAG_HAS_SAMPLED_META) != 0 {
+            let mut len_buf = [0u8; 8];
+            reader.read_exact(&mut len_buf)?;
+            let meta_len = to_usize(u64::from_le_bytes(len_buf), "sampled_meta_len")?;
+            if meta_len > MAX_SETTINGS_BYTES {
+                return Err(bad("embedded sampled metadata JSON exceeds 16 MiB limit"));
+            }
+            sampled_meta_json.resize(meta_len, 0);
+            reader.read_exact(&mut sampled_meta_json)?;
+        }
+
         // Reject unexpected trailing bytes so truncated/misaligned files never pass silently.
         let mut extra = [0u8; 1];
         if reader.read(&mut extra)? != 0 {
@@ -466,6 +485,7 @@ impl<T: FloatT> BinaryProblem<T> {
             cones,
             sampled,
             settings_json,
+            sampled_meta_json,
         })
     }
 
@@ -596,34 +616,45 @@ impl<T: FloatT> BinaryProblem<T> {
 
 #[cfg(feature = "serde")]
 impl<T: FloatT + serde::Serialize + serde::de::DeserializeOwned> super::JsonProblem<T> {
-    /// Read a `.sdpxb` binary conic problem file into a `JsonProblem<T>`.
-    pub fn read_binary(reader: impl Read) -> Result<Self, SolverError> {
+    /// Read a `.sdpxb` binary conic problem file into a `JsonProblem<T>` along with
+    /// any embedded sampled recovery metadata JSON bytes.
+    pub fn read_binary_with_meta(reader: impl Read) -> Result<(Self, Vec<u8>), SolverError> {
         let bin = BinaryProblem::<T>::read(reader)?;
         let settings = if bin.settings_json.is_empty() {
             super::DefaultSettings::<T>::default()
         } else {
             serde_json::from_slice(&bin.settings_json)?
         };
-        Ok(Self {
-            P: bin.P,
-            q: bin.q,
-            A: bin.A,
-            b: bin.b,
-            cones: bin.cones,
-            settings,
-            sampled: bin.sampled,
-        })
+        Ok((
+            Self {
+                P: bin.P,
+                q: bin.q,
+                A: bin.A,
+                b: bin.b,
+                cones: bin.cones,
+                settings,
+                sampled: bin.sampled,
+            },
+            bin.sampled_meta_json,
+        ))
     }
 
-    /// Read either a `.sdpxb` binary problem or a conic JSON problem,
-    /// auto-detecting the format from the leading 8 magic bytes.
-    pub fn read_auto(mut reader: impl std::io::BufRead) -> Result<Self, SolverError> {
+    /// Read a `.sdpxb` binary conic problem file into a `JsonProblem<T>`.
+    pub fn read_binary(reader: impl Read) -> Result<Self, SolverError> {
+        Self::read_binary_with_meta(reader).map(|(p, _)| p)
+    }
+
+    /// Read either a `.sdpxb` binary problem or a conic JSON problem, returning
+    /// any embedded `.sdpxb` sampled recovery metadata JSON bytes.
+    pub fn read_auto_with_meta(
+        mut reader: impl std::io::BufRead,
+    ) -> Result<(Self, Vec<u8>), SolverError> {
         let peek = reader.fill_buf()?;
         if peek.len() >= SDPXB_MAGIC.len() {
             return if &peek[..SDPXB_MAGIC.len()] == SDPXB_MAGIC {
-                Self::read_binary(reader)
+                Self::read_binary_with_meta(reader)
             } else {
-                Self::read(reader)
+                Self::read(reader).map(|p| (p, Vec::new()))
             };
         }
         let mut prefix = [0u8; 8];
@@ -637,10 +668,17 @@ impl<T: FloatT + serde::Serialize + serde::de::DeserializeOwned> super::JsonProb
         }
         let chained = std::io::Cursor::new(prefix[..filled].to_vec()).chain(reader);
         if filled == SDPXB_MAGIC.len() && &prefix == SDPXB_MAGIC {
-            Self::read_binary(chained)
+            Self::read_binary_with_meta(chained)
         } else {
             Self::read(std::io::BufReader::with_capacity(4 << 20, chained))
+                .map(|p| (p, Vec::new()))
         }
+    }
+
+    /// Read either a `.sdpxb` binary problem or a conic JSON problem,
+    /// auto-detecting the format from the leading 8 magic bytes.
+    pub fn read_auto(reader: impl std::io::BufRead) -> Result<Self, SolverError> {
+        Self::read_auto_with_meta(reader).map(|(p, _)| p)
     }
 
     /// Write this problem in `.sdpxb` binary format using precision-appropriate defaults.

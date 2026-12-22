@@ -100,6 +100,10 @@ pub(super) struct MixedF64Precond {
     /// and unscaling use zero MPFR multiplications and output 1-limb updates.
     diag_m: Vec<f64>,
     diag_e: Vec<i64>,
+    /// Equilibrated diagonal magnitude `|K_ii| * d_i^2` (1.0 under standard
+    /// diagonal scaling; `< 1.0` down to `0.0` for saddle-point / `ZeroCone`
+    /// negative rows scaled by their off-diagonal coupling norm).
+    diag_scaled: Vec<f64>,
     /// Sign-partition permutation for `Backend::DenseBlock`.
     is_identity_perm: bool,
     pos_idx: Vec<usize>,
@@ -138,6 +142,7 @@ impl MixedF64Precond {
             n_neg: 0,
             diag_m: Vec::new(),
             diag_e: Vec::new(),
+            diag_scaled: Vec::new(),
             is_identity_perm: true,
             pos_idx: Vec::new(),
             neg_idx: Vec::new(),
@@ -478,11 +483,23 @@ impl MixedF64Precond {
         Self::equilibrate_parts(diag_m, diag_e, vm, ve, i, j, sums)
     }
 
-    /// Extract diagonal and compute `|K_ii|^{-1/2} = diag_m[i] * 2^{diag_e[i]}`.
+    /// Extract diagonal and compute equilibration factors `d_i = diag_m[i] * 2^{diag_e[i]}`.
+    ///
+    /// Positive-sign rows (`dsigns[i] == 1`) use standard diagonal scaling `|K_ii|^{-1/2}`.
+    /// Negative-sign rows (`dsigns[j] == -1`) normally use `|K_jj|^{-1/2}`, except when
+    /// `K_jj` is a tiny static regularizer (e.g. `ZeroCone` equality rows with `-δ ≈ -1e-150`)
+    /// relative to its positive-block off-diagonal coupling `d_i K_ij`: in that saddle-point
+    /// regime, scaling by the off-diagonal coupling norm `2^{-max_off_exp}` keeps the
+    /// equilibrated off-diagonal entries `O(1)` and sets `diag_scaled[j] = |K_jj| * d_j^2`
+    /// instead of blowing up `B_eq` to `1e+75`.
     fn extract_equilibration<T: FloatT>(&mut self, kkt: &CscMatrix<T>, dsigns: &[i8]) -> bool {
         let dim = kkt.n;
         self.diag_m.resize(dim, 0.0);
         self.diag_e.resize(dim, 0);
+        self.diag_scaled.resize(dim, 1.0);
+        let mut neg_dm = vec![0.0f64; dim];
+        let mut neg_de = vec![0i64; dim];
+        let mut has_neg = false;
         for j in 0..dim {
             let start = kkt.colptr[j];
             let end = kkt.colptr[j + 1];
@@ -515,6 +532,61 @@ impl MixedF64Precond {
             }
             self.diag_m[j] = m;
             self.diag_e[j] = e;
+            self.diag_scaled[j] = 1.0;
+            if !expected_pos {
+                has_neg = true;
+                neg_dm[j] = am;
+                neg_de[j] = de;
+            }
+        }
+        if !has_neg {
+            return true;
+        }
+        // Scan positive-negative off-diagonal couplings to detect saddle-point
+        // rows whose diagonal is much smaller than their coupling block.
+        let mut max_off_exp = vec![i64::MIN; dim];
+        for j in 0..dim {
+            let sj = dsigns[j];
+            for p in kkt.colptr[j]..kkt.colptr[j + 1] {
+                let i = kkt.rowval[p];
+                if i == j {
+                    continue;
+                }
+                let si = dsigns[i];
+                if si == sj {
+                    continue;
+                }
+                let Some((vm, ve)) = kkt.nzval[p].frexp_f64() else {
+                    return false;
+                };
+                if vm == 0.0 {
+                    continue;
+                }
+                let (pos_row, neg_row) = if si == 1 { (i, j) } else { (j, i) };
+                let off_e = ve + self.diag_e[pos_row];
+                if off_e > max_off_exp[neg_row] {
+                    max_off_exp[neg_row] = off_e;
+                }
+            }
+        }
+        for j in 0..dim {
+            if dsigns[j] != -1 {
+                continue;
+            }
+            let off_e = max_off_exp[j];
+            if off_e == i64::MIN {
+                continue;
+            }
+            // If standard diagonal scaling would amplify off-diagonals beyond 2^20 (~1e6),
+            // switch this negative row to off-diagonal block-norm equilibration.
+            if off_e.saturating_add(self.diag_e[j]) > 20 {
+                let new_e = -off_e;
+                let diag_shift = neg_de[j].saturating_add(new_e.saturating_mul(2));
+                let scaled = (neg_dm[j] * pow2_f64(diag_shift)).clamp(0.0, 1.0);
+                self.diag_m[j] = 1.0;
+                self.diag_e[j] = new_e;
+                self.diag_scaled[j] = scaled;
+            }
         }
         true
     }
@@ -577,7 +649,7 @@ impl MixedF64Precond {
         self.n_pos = n_pos;
         self.n_neg = n_neg;
 
-        let mut sums = vec![1.0; dim];
+        let mut sums = self.diag_scaled.clone();
         if dense {
             if !self.try_factor_dense(kkt, dsigns, &mut sums) {
                 return false;
@@ -687,7 +759,7 @@ impl MixedF64Precond {
                     if sj == 1 {
                         self.h[ri + rj * n_pos] = 1.0;
                     } else {
-                        self.s[ri + rj * n_neg] = 1.0;
+                        self.s[ri + rj * n_neg] = self.diag_scaled[j];
                     }
                     continue;
                 }
@@ -716,14 +788,18 @@ impl MixedF64Precond {
         let dim = self.dim;
         self.qdldl_vals.resize(kkt.nzval.len(), 0.0);
         for j in 0..dim {
-            let dsign_j = if dsigns[j] == 1 { 1.0 } else { -1.0 };
+            let dval_j = if dsigns[j] == 1 {
+                1.0
+            } else {
+                -self.diag_scaled[j]
+            };
             for p in kkt.colptr[j]..kkt.colptr[j + 1] {
                 let i = kkt.rowval[p];
                 if i > j {
                     return false;
                 }
                 self.qdldl_vals[p] = if i == j {
-                    dsign_j
+                    dval_j
                 } else {
                     let Some(f) = Self::equilibrate_entry(
                         &self.diag_m,
@@ -1005,4 +1081,89 @@ fn dense_budget_counts_the_sign_partition_instead_of_capping_dimension() {
     assert!(!dense_fits(usize::MAX, usize::MAX, false, s, usize::MAX));
     assert!(!dense_fits(0, 10, false, s, usize::MAX));
     assert!(!dense_fits(1 << 30, 1 << 30, true, s, usize::MAX));
+}
+
+#[test]
+fn saddle_point_zero_cone_equilibration_factors_and_solves() {
+    use num_traits::{FromPrimitive, ToPrimitive, Zero};
+    use sdpx_arithmetic::{Bits256, Scalar};
+    let n_pos = 120usize;
+    let n_neg = 24usize;
+    let dim = n_pos + n_neg;
+    let mut colptr = Vec::with_capacity(dim + 1);
+    let mut rowval = Vec::new();
+    let mut nzval = Vec::new();
+    colptr.push(0);
+    // Dense SPD leading block H (n_pos x n_pos) + full-rank coupling B (n_pos x n_neg)
+    // + tiny ZeroCone static regularizer -1e-60 on negative diagonal.
+    for j in 0..n_pos {
+        for i in 0..=j {
+            rowval.push(i);
+            let v = if i == j {
+                Bits256::from_f64(10.0 + (j as f64) * 0.05).unwrap()
+            } else {
+                Bits256::from_f64(0.02 / (1.0 + ((j - i) as f64))).unwrap()
+            };
+            nzval.push(v);
+        }
+        colptr.push(rowval.len());
+    }
+    let tiny_reg: Bits256 = "-1e-60".parse().unwrap();
+    for c in 0..n_neg {
+        let j = n_pos + c;
+        for i in 0..n_pos {
+            rowval.push(i);
+            let v = if i == c * 4 {
+                Bits256::from_f64(2.0).unwrap()
+            } else {
+                Bits256::from_f64(0.01 * (((i + c) % 7) as f64 - 3.0)).unwrap()
+            };
+            nzval.push(v);
+        }
+        rowval.push(j);
+        nzval.push(tiny_reg);
+        colptr.push(rowval.len());
+    }
+    let kkt = CscMatrix::new(dim, dim, colptr, rowval, nzval);
+    let mut dsigns = vec![1i8; n_pos];
+    dsigns.resize(dim, -1i8);
+
+    let mut pre = MixedF64Precond::new();
+    assert!(
+        pre.try_factor(&kkt, &dsigns, None),
+        "saddle-point ZeroCone (-1e-60 diag) should equilibrate and factor cleanly"
+    );
+    for j in n_pos..dim {
+        assert!(
+            pre.diag_scaled[j] < 1e-12,
+            "ZeroCone row {j} should use off-diagonal block-norm equilibration"
+        );
+    }
+
+    // Verify M^{-1} (K x_true) approximates x_true to f64 precision (~1e-12).
+    let x_true: Vec<Bits256> = (0..dim)
+        .map(|i| Bits256::from_f64(1.0 + 0.1 * ((i % 11) as f64)).unwrap())
+        .collect();
+    let mut rhs = vec![Bits256::zero(); dim];
+    for j in 0..dim {
+        for p in kkt.colptr[j]..kkt.colptr[j + 1] {
+            let i = kkt.rowval[p];
+            let v = kkt.nzval[p];
+            rhs[i] += v * x_true[j];
+            if i != j {
+                rhs[j] += v * x_true[i];
+            }
+        }
+    }
+    let mut x_est = vec![Bits256::zero(); dim];
+    assert!(pre.solve_many(&mut x_est, &rhs, 1));
+    let max_err = x_est
+        .iter()
+        .zip(&x_true)
+        .map(|(a, b)| (*a - *b).abs().to_f64().unwrap())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_err < 1e-10,
+        "saddle-point f64 preconditioner error too large: {max_err:e}"
+    );
 }

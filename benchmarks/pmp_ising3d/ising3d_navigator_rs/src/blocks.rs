@@ -3,6 +3,7 @@ use crate::{jet::Field, NavConfig};
 use rayon::prelude::*;
 pub(crate) mod mixed;
 pub(crate) mod single;
+pub(crate) mod stress;
 mod xml;
 pub(crate) fn r_cross<T: Field>() -> T {
     T::i(3) - T::i(2) * T::i(2).root()

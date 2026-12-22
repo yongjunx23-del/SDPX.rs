@@ -1058,29 +1058,33 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 crate::receipt::finish("arrow.contribution", timer);
             };
             if let Some(ranks) = &self.ranks {
-                // Compute each rank's leaf contributions into a local triangle
-                // concurrently BEFORE the ordered reduction, so MPI ranks do
-                // not serialize `subtract_contributions` across the Bcast chain.
+                // Compute each rank's leaf contributions concurrently into a
+                // packed upper triangle, then sum across ranks in exact rank
+                // order via reduce-scatter + allgatherv (O(2·t²/2) vs O(P·t²/2)).
                 let timer = crate::receipt::start();
                 let tri_t = triangular_number(t);
                 let mut local_s = vec![T::zero(); t * t];
                 apply(&mut local_s);
-                self.border.resize(tri_t, T::zero());
-                if ranks.is_root() {
-                    for (j, col) in s.chunks(t).enumerate() {
-                        let start = triangular_number(j);
-                        self.border[start..start + j + 1].copy_from_slice(&col[..=j]);
+                let mut local_tri = vec![T::zero(); tri_t];
+                let is_root = ranks.is_root();
+                for j in 0..t {
+                    let start = triangular_number(j);
+                    let dst = &mut local_tri[start..start + j + 1];
+                    let lcol = &local_s[j * t..j * t + j + 1];
+                    if is_root {
+                        let ccol = &s[j * t..j * t + j + 1];
+                        for ((o, &c0), &d) in dst.iter_mut().zip(ccol).zip(lcol) {
+                            *o = c0 + d;
+                        }
+                    } else {
+                        dst.copy_from_slice(lcol);
                     }
                 }
-                LeafRanks::ordered(Some(ranks), &mut self.border, |packed| {
-                    for (j, col) in local_s.chunks(t).enumerate() {
-                        let start = triangular_number(j);
-                        for (dst, &delta) in packed[start..start + j + 1].iter_mut().zip(&col[..=j])
-                        {
-                            *dst += delta;
-                        }
-                    }
-                });
+                drop(local_s);
+                self.border.resize(tri_t, T::zero());
+                ranks
+                    .world
+                    .allreduce_sum_ordered(&local_tri, &mut self.border, pool);
                 for (j, col) in s.chunks_mut(t).enumerate() {
                     let start = triangular_number(j);
                     col[..=j].copy_from_slice(&self.border[start..start + j + 1]);
@@ -1105,10 +1109,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let tf = &mut self.tf;
         // Wide types factor as leaves do: exact dots, recursive residue
         // products from `REC_FACTOR_MIN` (BFSS L13 t5: 13156 border columns).
+        // Under MPI, large MPFR borders distribute `solve_unit_lower_t` and
+        // the O(t³) Schur update across all ranks bit-identically.
         let signs = &self.border_signs;
+        let world = self.ranks.as_ref().map(|r| r.world);
         let factor = |tf: &mut DenseLeaf<T>, count: &mut usize, split: bool| {
             if T::IS_MPFR {
-                tf.factor_loaded(None, signs, reg, count, split)
+                tf.factor_loaded_mpi(None, signs, reg, count, split, world)
             } else {
                 tf.factor_signed_loaded(signs, reg, count, split)
             }

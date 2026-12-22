@@ -412,6 +412,7 @@ impl<T: Scalar> Typed<T> {
                     cones,
                     sampled: Vec::new(),
                     settings_json: Vec::new(),
+                    sampled_meta_json: Vec::new(),
                 },
                 settings,
             ),

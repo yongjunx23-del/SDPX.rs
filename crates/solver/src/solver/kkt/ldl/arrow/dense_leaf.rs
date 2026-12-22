@@ -123,6 +123,7 @@ fn ldl_rec<T: FloatT>(
     regularize_count: &mut usize,
     ways: usize,
     dinv: &mut [T],
+    world: Option<crate::mpi::World>,
 ) -> Result<(), &'static str> {
     if n <= rec_base::<T>() {
         return ldl_dots(l, ld, n, first, sign, reg, regularize_count, ways > 1, dinv);
@@ -142,6 +143,8 @@ fn ldl_rec<T: FloatT>(
         let tail: Vec<usize> = first[c..].iter().map(|&f| f - c).collect();
         let sign2 = |k: usize| sign(c + k);
         let mut count2 = 0;
+        // Pass `None` for MPI inside concurrent `rayon::join` branches so two
+        // threads never contend on the same communicator.
         let first_side = || {
             ldl_rec(
                 left,
@@ -153,6 +156,7 @@ fn ldl_rec<T: FloatT>(
                 regularize_count,
                 ways,
                 d1,
+                None,
             )
         };
         let second_side = || {
@@ -166,6 +170,7 @@ fn ldl_rec<T: FloatT>(
                 &mut count2,
                 ways,
                 d2,
+                None,
             )
         };
         // The larger side stays on this worker: a worker waiting for a
@@ -180,6 +185,7 @@ fn ldl_rec<T: FloatT>(
         *regularize_count += count2;
         return r1.and(r2);
     }
+    let mpi_world = world.filter(|w| w.size() > 1 && n >= 256);
     let (n1, n2) = (n / 2, n - n / 2);
     let (left, right) = l.split_at_mut(n1 * ld);
     let (d1, d2) = dinv.split_at_mut(n1);
@@ -193,15 +199,46 @@ fn ldl_rec<T: FloatT>(
         regularize_count,
         ways,
         d1,
+        mpi_world,
     )?;
-    // Copy A21 into contiguous `w` first so `solve_unit_lower_t` reads L11
-    // directly from `left` without allocating or copying an `n1 × n1` buffer.
-    let mut w = zeros(n2 * n1, ways);
-    for_columns(&mut w, n2, n1, n2, ways, |j, column| {
-        column.copy_from_slice(&left[n1 + j * ld..n1 + j * ld + n2])
-    });
+    // Copy A21 into contiguous `w` and solve W21 = A21·L11⁻ᵀ. Under MPI with
+    // `n >= 256`, each rank solves only its `n2 / P` rows (100% independent)
+    // and gathers row-major `W21` across ranks bit-identically.
     let low: Vec<usize> = first[n1..].iter().map(|&f| f.min(n1)).collect();
-    solve_unit_lower_t(n2, n1, left, ld, &mut w, n2, &low, ways);
+    let mut w = zeros(n2 * n1, ways);
+    if let Some(w_mpi) = mpi_world {
+        let row_ranges = crate::mpi::ranges(n2, w_mpi.size());
+        let (r0, rlen) = row_ranges[w_mpi.rank()];
+        let mut my_w = zeros(rlen * n1, ways);
+        if rlen > 0 {
+            for_columns(&mut my_w, rlen, n1, rlen, ways, |j, column| {
+                column.copy_from_slice(&left[n1 + r0 + j * ld..n1 + r0 + j * ld + rlen]);
+            });
+            solve_unit_lower_t(rlen, n1, left, ld, &mut my_w, rlen, &low[r0..r0 + rlen], ways);
+        }
+        let mut my_rm = vec![T::zero(); rlen * n1];
+        for j in 0..n1 {
+            for r in 0..rlen {
+                my_rm[r * n1 + j] = my_w[r + j * rlen];
+            }
+        }
+        drop(my_w);
+        let elem_ranges: Vec<(usize, usize)> =
+            row_ranges.iter().map(|&(o, l)| (o * n1, l * n1)).collect();
+        let mut all_rm = vec![T::zero(); n2 * n1];
+        w_mpi.gather_slice(&my_rm, &elem_ranges, &mut all_rm);
+        drop(my_rm);
+        for_columns(&mut w, n2, n1, n2, ways, |j, column| {
+            for r in 0..n2 {
+                column[r] = all_rm[r * n1 + j];
+            }
+        });
+    } else {
+        for_columns(&mut w, n2, n1, n2, ways, |j, column| {
+            column.copy_from_slice(&left[n1 + j * ld..n1 + j * ld + n2])
+        });
+        solve_unit_lower_t(n2, n1, left, ld, &mut w, n2, &low, ways);
+    }
     // W21 is now in `w`; write L21 = W21·D1⁻¹ into `left[n1..]`.
     for_columns(left, ld, n1, n2, ways, |j, column| {
         let dj = d1[j];
@@ -217,7 +254,89 @@ fn ldl_rec<T: FloatT>(
     // AVX2 paired-i16 `xsyrk_rows_upper_exact` when `n1 >= 64`).
     let all_pos = d1.iter().all(|d| *d > T::zero());
     let all_neg = !all_pos && d1.iter().all(|d| *d < T::zero());
-    if T::IS_MPFR && (all_pos || all_neg) {
+    if let Some(w_mpi) = mpi_world {
+        // Distributed O(n2² · n1) Schur complement update across all MPI ranks:
+        // balance lower-triangle columns `a in 0..n2` by `(n2 - a)` entries per
+        // column, compute only each rank's `(n2 - a_lo) × n_loc` block via
+        // exact RNS-GEMM, gather the packed lower triangle, and update `right`.
+        let homogenous = T::IS_MPFR && (all_pos || all_neg);
+        if homogenous {
+            let scales: Vec<T> = d1.iter().map(|d| d.abs().sqrt()).collect();
+            for_columns(&mut w, n2, n1, n2, ways, |j, column| {
+                let sj = scales[j];
+                for v in column.iter_mut() {
+                    *v *= sj;
+                }
+            });
+        }
+        let col_costs: Vec<u64> = (0..n2).map(|a| (n2 - a) as u64).collect();
+        let col_ranges = crate::mpi::cost_ranges(&col_costs, w_mpi.size());
+        let (a_lo, n_loc) = col_ranges[w_mpi.rank()];
+        let tri_len = |lo: usize, len: usize| -> usize {
+            if len == 0 {
+                0
+            } else {
+                len * (2 * n2 - 2 * lo - len + 1) / 2
+            }
+        };
+        let mut tri_ranges = Vec::with_capacity(w_mpi.size());
+        let mut off = 0usize;
+        for &(lo, len) in &col_ranges {
+            let tl = tri_len(lo, len);
+            tri_ranges.push((off, tl));
+            off += tl;
+        }
+        let mut my_tri = Vec::with_capacity(tri_ranges[w_mpi.rank()].1);
+        if n_loc > 0 {
+            let m_loc = n2 - a_lo;
+            let mut w_rows = zeros(m_loc * n1, ways);
+            for_columns(&mut w_rows, m_loc, n1, m_loc, ways, |j, column| {
+                column.copy_from_slice(&w[a_lo + j * n2..n2 + j * n2]);
+            });
+            let mut b_cols = zeros(n_loc * n1, ways);
+            if homogenous {
+                for_columns(&mut b_cols, n_loc, n1, n_loc, ways, |j, column| {
+                    column.copy_from_slice(&w[a_lo + j * n2..a_lo + n_loc + j * n2]);
+                });
+            } else {
+                for_columns(&mut b_cols, n_loc, n1, n_loc, ways, |j, column| {
+                    column.copy_from_slice(&l21[a_lo + j * ld..a_lo + n_loc + j * ld]);
+                });
+            }
+            let mut prod = zeros(m_loc * n_loc, ways);
+            exact_product(
+                (b'N', b'T'),
+                (m_loc, n_loc, n1),
+                (&w_rows, m_loc),
+                (&b_cols, n_loc),
+                &mut prod,
+                ways,
+            );
+            for da in 0..n_loc {
+                let col_slice = &prod[da * m_loc..(da + 1) * m_loc];
+                my_tri.extend_from_slice(&col_slice[da..m_loc]);
+            }
+        }
+        drop(w);
+        let mut all_tri = vec![T::zero(); off];
+        w_mpi.gather_slice(&my_tri, &tri_ranges, &mut all_tri);
+        drop(my_tri);
+        let add_sign = homogenous && all_neg;
+        for_columns(right, ld, n2, n2, ways, |a, column| {
+            let col_off = a * n2 - a * a.saturating_sub(1) / 2;
+            let src = &all_tri[col_off..col_off + (n2 - a)];
+            if add_sign {
+                for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
+                    *dst += v;
+                }
+            } else {
+                for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
+                    *dst -= v;
+                }
+            }
+        });
+        drop(all_tri);
+    } else if T::IS_MPFR && (all_pos || all_neg) {
         let scales: Vec<T> = d1.iter().map(|d| d.abs().sqrt()).collect();
         for_columns(&mut w, n2, n1, n2, ways, |j, column| {
             let sj = scales[j];
@@ -354,6 +473,7 @@ fn ldl_rec<T: FloatT>(
         regularize_count,
         ways,
         d2,
+        mpi_world,
     )
 }
 
@@ -984,6 +1104,18 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
     ) -> Result<(), &'static str> {
+        self.factor_loaded_mpi(a, signs, reg, regularize_count, split, None)
+    }
+
+    pub(super) fn factor_loaded_mpi(
+        &mut self,
+        a: Option<&[T]>,
+        signs: &[i8],
+        reg: Option<(T, T)>,
+        regularize_count: &mut usize,
+        split: bool,
+        world: Option<crate::mpi::World>,
+    ) -> Result<(), &'static str> {
         self.envelope(split);
         if T::IS_MPFR {
             let n = self.n;
@@ -997,7 +1129,10 @@ impl<T: FloatT> DenseLeaf<T> {
                     None => self.l.iter().step_by(n + 1).copied().collect(),
                 };
                 let mut count = 0;
-                if self.factor_rec(signs, reg, &mut count, split).is_ok() {
+                if self
+                    .factor_rec_mpi(signs, reg, &mut count, split, world)
+                    .is_ok()
+                {
                     *regularize_count += count;
                     return Ok(());
                 }
@@ -1066,12 +1201,25 @@ impl<T: FloatT> DenseLeaf<T> {
     /// instead of every entry taking its own exact dot. Thread-invariant but
     /// not bitwise equal to [`Self::factor_dots`] (one rounding per level).
     /// `split`: the leaf may use the pool's spare workers.
+    /// `world`: optional MPI world for distributed border factorization.
+    #[cfg(test)]
     pub(super) fn factor_rec(
         &mut self,
         signs: &[i8],
         reg: Option<(T, T)>,
         regularize_count: &mut usize,
         split: bool,
+    ) -> Result<(), &'static str> {
+        self.factor_rec_mpi(signs, reg, regularize_count, split, None)
+    }
+
+    pub(super) fn factor_rec_mpi(
+        &mut self,
+        signs: &[i8],
+        reg: Option<(T, T)>,
+        regularize_count: &mut usize,
+        split: bool,
+        world: Option<crate::mpi::World>,
     ) -> Result<(), &'static str> {
         let n = self.n;
         let sign = |k: usize| T::from_i8(signs[if signs.len() == 1 { 0 } else { k }]).unwrap();
@@ -1091,6 +1239,7 @@ impl<T: FloatT> DenseLeaf<T> {
             &mut count,
             ways,
             &mut self.dinv,
+            world,
         );
         *regularize_count += count;
         ok

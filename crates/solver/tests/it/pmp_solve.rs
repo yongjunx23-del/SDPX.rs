@@ -147,10 +147,31 @@ fn pmp_direct_sdpxb_matches_sdpb_json_and_solves_identically() {
         sdpx_pmp::convert_file::<Bits256>(&input, &sdp_dir, 2, false).unwrap();
         sdpx_pmp::convert_file::<Bits256>(&input, &sdpxb_path, 2, false).unwrap();
 
-        let from_json = read_sdpb_sampled::<Bits256>(&sdp_dir).unwrap().problem;
-        let from_bin =
-            JsonProblem::<Bits256>::read_auto(BufReader::new(File::open(&sdpxb_path).unwrap()))
-                .unwrap();
+        let from_json_sampled = read_sdpb_sampled::<Bits256>(&sdp_dir).unwrap();
+        let from_json = from_json_sampled.problem;
+        let (from_bin, meta_json) = JsonProblem::<Bits256>::read_auto_with_meta(BufReader::new(
+            File::open(&sdpxb_path).unwrap(),
+        ))
+        .unwrap();
+        assert!(
+            !meta_json.is_empty(),
+            "{tag} .sdpxb should carry embedded sampled metadata"
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&meta_json).unwrap();
+        assert_eq!(
+            meta["num_equalities"].as_u64().unwrap() as usize,
+            from_json_sampled.num_equalities
+        );
+        let bin_const: Bits256 = meta["objective_constant"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(bin_const, from_json_sampled.objective_constant);
+        assert_eq!(
+            meta["grams"].as_array().unwrap().len(),
+            from_json_sampled.grams.len()
+        );
 
         assert_eq!(from_json.cones, from_bin.cones, "{tag} cones mismatch");
         assert_eq!(from_json.q, from_bin.q, "{tag} q mismatch");
