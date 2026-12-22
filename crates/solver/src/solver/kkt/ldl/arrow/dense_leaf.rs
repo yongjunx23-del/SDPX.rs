@@ -1427,13 +1427,12 @@ impl<T: FloatT> DenseLeaf<T> {
             return;
         }
         let block_mpfr = if T::IS_MPFR { block.max(64) } else { block };
-        let mut done_cols: Vec<T> = Vec::new();
         let mut r0 = 0;
         while r0 < n {
             let r1 = (r0 + block_mpfr).min(n);
-            let blen = r1 - r0;
             // Column-outer loop reads `self.l[i + k * n]` at unit stride while
-            // updating every row `i` in the exact ascending `k` order.
+            // updating every row `i` in the exact ascending `k` order (bitwise
+            // identical to serial `forward` / `forward_many`).
             for k in r0..r1 {
                 let col = &self.l[k * n..];
                 let (head, tail) = x.split_at_mut((k + 1) * cols);
@@ -1451,59 +1450,21 @@ impl<T: FloatT> DenseLeaf<T> {
             let (head, tail) = x.split_at_mut(r1 * cols);
             let done = &head[r0 * cols..r1 * cols];
             let rows_per = (block_mpfr / 2).max(1);
-            if T::IS_MPFR {
-                if cols > 1 {
-                    done_cols.resize(cols * blen, T::zero());
-                    for k in 0..blen {
-                        for c in 0..cols {
-                            done_cols[c * blen + k] = done[k * cols + c];
+            tail.par_chunks_mut(rows_per * cols)
+                .enumerate()
+                .for_each(|(p, rows)| {
+                    let i_start = r1 + p * rows_per;
+                    let nrows = rows.len() / cols;
+                    for (k, xk) in (r0..r1).zip(done.chunks(cols)) {
+                        let l_col = &self.l[i_start + k * n..i_start + nrows + k * n];
+                        for (row, &lk) in rows.chunks_mut(cols).zip(l_col) {
+                            let l = -lk;
+                            for (v, &xk_c) in row.iter_mut().zip(xk) {
+                                *v = crate::algebra::fast_fma(l, xk_c, *v);
+                            }
                         }
                     }
-                }
-                let done_ref = if cols == 1 {
-                    done
-                } else {
-                    &done_cols[..cols * blen]
-                };
-                tail.par_chunks_mut(rows_per * cols)
-                    .enumerate()
-                    .for_each_init(
-                        || Vec::<T>::with_capacity(rows_per * blen),
-                        |tile, (p, rows)| {
-                            let i_start = r1 + p * rows_per;
-                            let nrows = rows.len() / cols;
-                            tile.resize(nrows * blen, T::zero());
-                            for (dk, k) in (r0..r1).enumerate() {
-                                let l_col = &self.l[i_start + k * n..i_start + nrows + k * n];
-                                for j in 0..nrows {
-                                    tile[j * blen + dk] = l_col[j];
-                                }
-                            }
-                            for (j, row) in rows.chunks_mut(cols).enumerate() {
-                                let l_row = &tile[j * blen..(j + 1) * blen];
-                                for (c, v) in row.iter_mut().enumerate() {
-                                    *v -= T::dot_slices(l_row, &done_ref[c * blen..(c + 1) * blen]);
-                                }
-                            }
-                        },
-                    );
-            } else {
-                tail.par_chunks_mut(rows_per * cols)
-                    .enumerate()
-                    .for_each(|(p, rows)| {
-                        let i_start = r1 + p * rows_per;
-                        let nrows = rows.len() / cols;
-                        for (k, xk) in (r0..r1).zip(done.chunks(cols)) {
-                            let l_col = &self.l[i_start + k * n..i_start + nrows + k * n];
-                            for (row, &lk) in rows.chunks_mut(cols).zip(l_col) {
-                                let l = -lk;
-                                for (v, &xk_c) in row.iter_mut().zip(xk) {
-                                    *v = crate::algebra::fast_fma(l, xk_c, *v);
-                                }
-                            }
-                        }
-                    });
-            }
+                });
             r0 = r1;
         }
     }
