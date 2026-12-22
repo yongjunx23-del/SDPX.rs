@@ -1511,6 +1511,8 @@ impl<T: FloatT> OreOracle<T> for Oracle<T> {
 pub(crate) struct OpRelEntropyRows<T> {
     n: usize,
     q: Vec<T>,
+    /// Shared RNS residue cache for `q` across all threads during one iteration.
+    q_cache: ResidueCache,
     /// DD in svec form: the X (c) and Y (g⁽¹⁾) coefficients
     dc: Vec<T>,
     dk: Vec<T>,
@@ -1566,15 +1568,14 @@ impl<T: FloatT> OpRelEntropyRows<T> {
             self.minus_dd(v);
             return;
         }
-        crate::algebra::scratch::with_scratch(|q_cache: &mut ResidueCache| {
-            for (p, part) in v.chunks_exact_mut(m).enumerate() {
-                let lo = nz.partition_point(|&k| k < p * m);
-                let hi = nz.partition_point(|&k| k < (p + 1) * m);
-                if lo < hi {
-                    congruence_sparse(n, &self.q, Some(q_cache), &nz[lo..hi], p * m, part);
-                }
+        let mut q_cache = self.q_cache.clone();
+        for (p, part) in v.chunks_exact_mut(m).enumerate() {
+            let lo = nz.partition_point(|&k| k < p * m);
+            let hi = nz.partition_point(|&k| k < (p + 1) * m);
+            if lo < hi {
+                congruence_sparse(n, &self.q, Some(&mut q_cache), &nz[lo..hi], p * m, part);
             }
-        });
+        }
         self.minus_dd(v);
     }
 
@@ -1606,7 +1607,8 @@ impl<T: FloatT> OpRelEntropyRows<T> {
 
     /// v ← N⁻ᵀv
     pub(crate) fn from_eigen(&self, v: &mut [T]) {
-        self.from_eigen_cached(v, None);
+        let mut q_cache = self.q_cache.clone();
+        self.from_eigen_cached(v, Some(&mut q_cache));
     }
 }
 
@@ -1823,6 +1825,7 @@ pub struct OpRelEntropyConeData<T> {
     p: Vec<T>,
     zh: Vec<T>,
     lzi: Vec<T>,
+    lzi_cache: ResidueCache,
     s0l: SchurFactor<T>,
     s0i: LazyInverse<T>,
     work: Vec<T>,
@@ -1861,6 +1864,7 @@ impl<T: FloatT> OpRelEntropyCone<T> {
                 p: Vec::new(),
                 zh: Vec::new(),
                 lzi: Vec::new(),
+                lzi_cache: ResidueCache::default(),
                 s0l: SchurFactor::default(),
                 s0i: LazyInverse::default(),
                 work: vec![T::zero(); d],
@@ -1885,6 +1889,7 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         dst.p.clone_from(&src.p);
         dst.zh.clone_from(&src.zh);
         dst.lzi.clone_from(&src.lzi);
+        dst.lzi_cache = src.lzi_cache.clone();
         dst.s0l.clone_from(&src.s0l);
         dst.s0i = LazyInverse::default();
         if other.matrix_free() {
@@ -2106,6 +2111,10 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         &self.data.rows
     }
 
+    pub(crate) fn lzi_cache(&self) -> ResidueCache {
+        self.data.lzi_cache.clone()
+    }
+
     /// z passes the Dikin test at the primal point s of `oracle`:
     /// r = (ν−1)⟨z, ∇²f(s)⁻¹z⟩/⟨s,z⟩² < 1 certifies z ∈ int K* (r₀ =
     /// (ν−1)/ν on the central path). The O(n³) bound first, then the exact
@@ -2215,9 +2224,11 @@ where
             }
         }
         rows.q = oracle.q.clone();
+        rows.q_cache = ResidueCache::default();
         data.p = oracle.p.clone();
         data.zh = oracle.zh.clone();
         data.lzi = lzi;
+        data.lzi_cache = ResidueCache::default();
         data.at_s = Some(oracle);
         data.free_kernels = free_kernels;
         data.s0l = s0l;

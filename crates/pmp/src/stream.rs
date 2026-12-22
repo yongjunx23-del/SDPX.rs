@@ -293,8 +293,25 @@ pub fn convert_file<T: Scalar + FromStr>(
             .map(|(i, m)| crate::sample_block(m, &prepared, i))
             .collect::<Result<Vec<_>>>()?
     } else {
+        // Longest-processing-time (LPT) order avoids straggler tail latency
+        // when large dim×dim blocks sit near the end of the input file.
+        let mut order: Vec<usize> = (0..matrices.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let cost = |m: &PolynomialMatrix| -> usize {
+                let d = m.polynomials.len();
+                let deg = m
+                    .polynomials
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| v.first())
+                    .map_or(1, Vec::len);
+                d * d * deg
+            };
+            cost(&matrices[b]).cmp(&cost(&matrices[a]))
+        });
         let next = std::sync::atomic::AtomicUsize::new(0);
         let matrices_ref = &matrices;
+        let order_ref = &order;
         let prep_ref = &prepared;
         let mut results: Vec<(usize, crate::SampledColumns<T>)> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(used_workers);
@@ -302,11 +319,11 @@ pub fn convert_file<T: Scalar + FromStr>(
                 handles.push(scope.spawn(|| -> Result<Vec<_>> {
                     let mut out = Vec::new();
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(m) = matrices_ref.get(i) else {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&i) = order_ref.get(k) else {
                             return Ok(out);
                         };
-                        out.push((i, crate::sample_block(m, prep_ref, i)?));
+                        out.push((i, crate::sample_block(&matrices_ref[i], prep_ref, i)?));
                     }
                 }));
             }
@@ -322,6 +339,8 @@ pub fn convert_file<T: Scalar + FromStr>(
         results.sort_unstable_by_key(|(i, _)| *i);
         results.into_iter().map(|(_, cols)| cols).collect()
     };
+    // Release raw polynomial string DOM before serializing the binary `.sdpxb`.
+    drop(matrices);
     let count = blocks.len();
     crate::write_sdpxb::<T>(&norm, &blocks, destination)?;
     Ok((count, used_workers))

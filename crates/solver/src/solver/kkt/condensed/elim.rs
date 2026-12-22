@@ -794,6 +794,11 @@ pub(super) struct Projected<T> {
     /// Bounded streaming panel (`<= 192 MiB`) reused across all Gram passes.
     stream_panel: Vec<T>,
     gram: GramWorkspace<T>,
+    split: GramSplit,
+    /// Maps global shared-column id `g in 0..t` to this rank's local column
+    /// index `0..local_d` (or `usize::MAX` if not needed by this rank).
+    local_col: Vec<usize>,
+    local_d: usize,
     out: Vec<usize>,
 }
 
@@ -1124,13 +1129,31 @@ impl<T: FloatT> Projected<T> {
             );
         }
 
+        let mpi_split = crate::mpi::World::get()
+            .filter(|w| w.size() > 1 && t >= w.size())
+            .map(|w| GramSplit::Columns(GramOwner::plan(t, w.size(), 128)));
+        let need_mpi = mpi_split.is_some();
+        let (local_col, local_d) = match &mpi_split {
+            Some(GramSplit::Columns(parts)) => {
+                let owner = &parts[crate::mpi::World::get().unwrap().rank()];
+                let mut map = vec![usize::MAX; t];
+                for (loc, &g) in owner.order.iter().enumerate() {
+                    map[g] = loc;
+                }
+                (map, owner.order.len())
+            }
+            _ => ((0..t).collect(), t),
+        };
         Some(Self {
             global,
             single,
             secondary,
             stream_rows,
             stream_panel: Vec::new(),
-            gram: GramWorkspace::new(t, true, false),
+            gram: GramWorkspace::new(t, true, need_mpi),
+            split: mpi_split.unwrap_or(GramSplit::Local),
+            local_col,
+            local_d,
             number,
             fixed,
             sparse,
@@ -1332,11 +1355,12 @@ impl<T: FloatT> Projected<T> {
 
         let timer = crate::receipt::start();
         let total_rows = self.stream_rows.len();
-        if total_rows > 0 {
+        let ld = self.local_d;
+        if total_rows > 0 && ld > 0 {
             let threads = pool.map_or(1, |p| p.current_num_threads());
-            let cap_rows = ((192usize << 20) / (t * std::mem::size_of::<T>()).max(1)).max(128);
+            let cap_rows = ((192usize << 20) / (ld * std::mem::size_of::<T>()).max(1)).max(128);
             let target_rows = (96 * threads).max(4096).min(cap_rows).min(total_rows);
-            let panel_elems = target_rows * t;
+            let panel_elems = target_rows * ld;
             if self.stream_panel.len() < panel_elems {
                 self.stream_panel = pool
                     .and_then(|p| {
@@ -1348,6 +1372,7 @@ impl<T: FloatT> Projected<T> {
             let single = &self.single;
             let fixed = &self.fixed;
             let number = &self.number;
+            let local_col = &self.local_col;
             let fill_row = |(idx, dst): (usize, &mut [T])| {
                 dst.fill(T::zero());
                 match stream_rows[idx] {
@@ -1366,7 +1391,10 @@ impl<T: FloatT> Projected<T> {
                                     rows.for_each(b.rows.start, 0, |c, q| {
                                         let g = number[c];
                                         if g < t {
-                                            dst[g] = xx * a[q];
+                                            let lc = local_col[g];
+                                            if lc < ld {
+                                                dst[lc] = xx * a[q];
+                                            }
                                         }
                                     });
                                 }
@@ -1374,7 +1402,10 @@ impl<T: FloatT> Projected<T> {
                                     rows.for_each(b.rows.start, other, |c, q| {
                                         let g = number[c];
                                         if g < t {
-                                            dst[g] = xz.mul_add(a[q], dst[g]);
+                                            let lc = local_col[g];
+                                            if lc < ld {
+                                                dst[lc] = xz.mul_add(a[q], dst[lc]);
+                                            }
                                         }
                                     });
                                 }
@@ -1387,7 +1418,10 @@ impl<T: FloatT> Projected<T> {
                                         rows.for_each(b.rows.start, r, |c, q| {
                                             let g = number[c];
                                             if g < t {
-                                                dst[g] = cr.mul_add(a[q], dst[g]);
+                                                let lc = local_col[g];
+                                                if lc < ld {
+                                                    dst[lc] = cr.mul_add(a[q], dst[lc]);
+                                                }
                                             }
                                         });
                                     }
@@ -1409,7 +1443,10 @@ impl<T: FloatT> Projected<T> {
                                     rows.for_each(b.rows.start, other, |c, q| {
                                         let g = number[c];
                                         if g < t {
-                                            dst[g] = tail * a[q];
+                                            let lc = local_col[g];
+                                            if lc < ld {
+                                                dst[lc] = tail * a[q];
+                                            }
                                         }
                                     });
                                 }
@@ -1422,7 +1459,10 @@ impl<T: FloatT> Projected<T> {
                                         rows.for_each(b.rows.start, r, |c, q| {
                                             let g = number[c];
                                             if g < t {
-                                                dst[g] = cr.mul_add(a[q], dst[g]);
+                                                let lc = local_col[g];
+                                                if lc < ld {
+                                                    dst[lc] = cr.mul_add(a[q], dst[lc]);
+                                                }
                                             }
                                         });
                                     }
@@ -1452,7 +1492,10 @@ impl<T: FloatT> Projected<T> {
                                     rows.for_each(b.rows.start, r, |c, q| {
                                         let g = number[c];
                                         if g < t {
-                                            dst[g] = cr.mul_add(a[q], dst[g]);
+                                            let lc = local_col[g];
+                                            if lc < ld {
+                                                dst[lc] = cr.mul_add(a[q], dst[lc]);
+                                            }
                                         }
                                     });
                                 }
@@ -1467,22 +1510,25 @@ impl<T: FloatT> Projected<T> {
                         };
                         let inv = w[o.row].recip();
                         rows.for_each(b.rows.start, o.row, |c, q| {
-                            dst[number[c]] = inv * a[q];
+                            let lc = local_col[number[c]];
+                            if lc < ld {
+                                dst[lc] = inv * a[q];
+                            }
                         });
                     }
                 }
             };
             let mut fill = |row: usize, dst: &mut [T]| {
-                let count = dst.len() / t;
+                let count = dst.len() / ld;
                 let fill_timer = crate::receipt::start();
                 match pool.filter(|p| p.current_num_threads() > 1) {
                     Some(pool) => pool.install(|| {
-                        dst.par_chunks_exact_mut(t)
+                        dst.par_chunks_exact_mut(ld)
                             .enumerate()
                             .for_each(|(i, out)| fill_row((row + i, out)));
                     }),
                     None => {
-                        for (i, out) in dst.chunks_exact_mut(t).enumerate() {
+                        for (i, out) in dst.chunks_exact_mut(ld).enumerate() {
                             fill_row((row + i, out));
                         }
                     }
@@ -1491,21 +1537,28 @@ impl<T: FloatT> Projected<T> {
                 count
             };
             let panel = &mut self.stream_panel[..panel_elems];
+            let columns = match &self.split {
+                GramSplit::Columns(parts) => {
+                    parts[crate::mpi::World::get().unwrap().rank()].first..ld
+                }
+                _ => 0..ld,
+            };
             self.gram
-                .add_upper(total_rows, &GramSplit::Local, &self.out, schur, pool, |dst| {
+                .add_upper(total_rows, &self.split, &self.out, schur, pool, |dst| {
+                    let dst = &mut dst[..ld * ld];
                     if !T::xsyrk_row_panels_exact(
-                        t,
+                        ld,
                         total_rows,
-                        0..t,
+                        columns.clone(),
                         panel,
                         dst,
                         pool,
                         &mut fill,
                     ) {
-                        let mut full = vec![T::zero(); total_rows * t];
+                        let mut full = vec![T::zero(); total_rows * ld];
                         fill(0, &mut full);
                         exact_gram_upper(
-                            t,
+                            ld,
                             total_rows,
                             &full,
                             GramLayout::Rows,

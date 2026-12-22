@@ -476,7 +476,11 @@ impl<T: FloatT> OreElimBlock<T> {
             }
         };
 
-        let make_state = || (Vec::<T>::new(), crate::algebra::ResidueCache::default());
+        let shared_lzi_cache = match cone {
+            OreScaling::Full(c) => c.lzi_cache(),
+            OreScaling::Limit(c) => c.lzi_cache(),
+        };
+        let make_state = || (Vec::<T>::new(), shared_lzi_cache.clone());
         match pool.filter(|p| p.current_num_threads() > 1 && d >= 4) {
             Some(pool) => pool.install(|| {
                 f_mat
@@ -887,7 +891,11 @@ impl<T: FloatT> OreElimBlock<T> {
             );
             factor.gather(&v[m..dim], &mut z_col[m..dim]);
         };
-        let make_state = || (Vec::<T>::new(), crate::algebra::ResidueCache::default());
+        let shared_lzi_cache = match cone {
+            OreScaling::Full(c) => c.lzi_cache(),
+            OreScaling::Limit(c) => c.lzi_cache(),
+        };
+        let make_state = || (Vec::<T>::new(), shared_lzi_cache.clone());
         let small = d <= 16 && dim <= 64;
         match pool.filter(|p| !small && p.current_num_threads() > 1 && d >= 4) {
             Some(pool) => pool.install(|| {

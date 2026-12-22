@@ -105,6 +105,44 @@ impl<T> Checkpoint<T> {
 }
 
 impl<T: FloatT> Checkpoint<T> {
+    /// Convert this checkpoint to another scalar precision `U` (e.g., lifting a
+    /// converged `Bits256` cruise iterate into a `Bits512` warm start).
+    pub fn cast_precision<U: FloatT>(&self) -> io::Result<Checkpoint<U>>
+    where
+        T: std::fmt::Display,
+        U: std::str::FromStr,
+    {
+        let conv = |v: &T| -> io::Result<U> {
+            let u = v
+                .to_string()
+                .parse::<U>()
+                .map_err(|_| bad("checkpoint precision cast failed"))?;
+            if !u.is_finite() {
+                return Err(bad("non-finite scalar during checkpoint precision cast"));
+            }
+            Ok(u)
+        };
+        let conv_vec = |vs: &[T]| -> io::Result<Vec<U>> { vs.iter().map(conv).collect() };
+        Ok(Checkpoint {
+            // Force value-remap warm start rather than exact same-precision continuation.
+            structure: self.structure,
+            values: self.values.wrapping_add(1),
+            iter: self.iter,
+            presolved: self.presolved,
+            cones: self.cones.clone(),
+            tau: conv(&self.tau)?,
+            kappa: conv(&self.kappa)?,
+            c: conv(&self.c)?,
+            x: conv_vec(&self.x)?,
+            s: conv_vec(&self.s)?,
+            z: conv_vec(&self.z)?,
+            d: conv_vec(&self.d)?,
+            e: conv_vec(&self.e)?,
+            soc3_boosts: self.soc3_boosts.clone(),
+            lin_shifts: self.lin_shifts.clone(),
+        })
+    }
+
     /// Embed the old columns into a strictly larger primal space. Entry
     /// `columns[j]` is the new index of old column j. New coordinates start
     /// at zero. Row prefixes and cone interiors are handled by the ordinary

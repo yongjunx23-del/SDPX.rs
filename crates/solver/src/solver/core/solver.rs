@@ -188,6 +188,19 @@ impl<T: FloatT> Solver<T> {
         self.set_warm_start(WarmStart {
             checkpoint,
             centered_disc: false,
+            preserve_barrier: false,
+        });
+    }
+
+    /// Start the next `solve` from an in-memory [`Checkpoint`] while preserving
+    /// its barrier scale μ (skipping the adaptive interior pullback). Intended
+    /// for Skydive / interior-point continuation steps where `(x, s, z)` has
+    /// already been kept strictly interior by a cone-safe predictor step.
+    pub fn set_skydive_checkpoint(&mut self, checkpoint: crate::solver::core::Checkpoint<T>) {
+        self.set_warm_start(WarmStart {
+            checkpoint,
+            centered_disc: false,
+            preserve_barrier: true,
         });
     }
 
@@ -275,12 +288,14 @@ impl<T: FloatT> Solver<T> {
                 return Ok(WarmStart {
                     checkpoint: (**centered).clone(),
                     centered_disc: self.data.has_wide_disc_boost(),
+                    preserve_barrier: false,
                 });
             }
         }
         Ok(WarmStart {
             checkpoint: self.snapshot_checkpoint()?,
             centered_disc: false,
+            preserve_barrier: false,
         })
     }
 
@@ -665,6 +680,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
 pub(crate) struct WarmStart<T: FloatT> {
     checkpoint: crate::solver::core::Checkpoint<T>,
     centered_disc: bool,
+    preserve_barrier: bool,
 }
 
 /// Scalars carried from one interior-point iteration to the next.
@@ -706,16 +722,21 @@ impl<T: FloatT> Solver<T> {
     /// Keep the iteration budget local even for exact continuation.
     fn start_point(&mut self) -> Option<RestartKind> {
         let from_file;
-        let (ckpt, centered_disc) = if let Some(start) = self.restart_checkpoint.as_deref() {
-            (&start.checkpoint, start.centered_disc)
-        } else if let Some(path) = self.callbacks.checkpoint.restart.as_deref() {
-            from_file = super::checkpoint::read(path, self.data.n, self.data.m)
-                .unwrap_or_else(|e| panic!("restart from {}: {e}", path.display()));
-            (&from_file, false)
-        } else {
-            self.default_start();
-            return None;
-        };
+        let (ckpt, centered_disc, preserve_barrier) =
+            if let Some(start) = self.restart_checkpoint.as_deref() {
+                (
+                    &start.checkpoint,
+                    start.centered_disc,
+                    start.preserve_barrier,
+                )
+            } else if let Some(path) = self.callbacks.checkpoint.restart.as_deref() {
+                from_file = super::checkpoint::read(path, self.data.n, self.data.m)
+                    .unwrap_or_else(|e| panic!("restart from {}: {e}", path.display()));
+                (&from_file, false, false)
+            } else {
+                self.default_start();
+                return None;
+            };
         let kind = self
             .variables
             .apply_checkpoint(
@@ -724,6 +745,7 @@ impl<T: FloatT> Solver<T> {
                 Some(&mut self.residuals),
                 ckpt,
                 centered_disc,
+                preserve_barrier,
             )
             .unwrap_or_else(|e| panic!("warm start failed: {e}"));
         Some(if ckpt.iter == 0 {
@@ -1056,6 +1078,166 @@ impl<T: FloatT> Solver<T> {
         }
         point.unscale(&self.data, false);
         (point.x.is_finite() && point.z.is_finite()).then_some((point.x, point.z))
+    }
+
+    /// Solve the linearized KKT system at the last interior iterate (reusing
+    /// the current NT scaling & factorization when available) for an arbitrary
+    /// external perturbation `(rx_orig, rz_orig)` in original problem coordinates:
+    ///
+    /// ```text
+    /// P dx + Aᵀ dz = rx_orig
+    /// A dx + ds    = rz_orig
+    /// ds + H dz    = 0
+    /// ```
+    ///
+    /// Returns `(dx, ds, dz)` in original coordinates. Intended for Skydive
+    /// exact linear-response tangent & Hessian computation (arXiv:2307.09561)
+    /// at the cost of a single backsolve per external parameter direction.
+    pub fn solve_kkt_tangent(
+        &mut self,
+        rx_orig: &[T],
+        rz_orig: &[T],
+    ) -> Option<(Vec<T>, Vec<T>, Vec<T>)> {
+        let (n, m) = (self.data.n, self.data.m);
+        if rx_orig.len() != n
+            || rz_orig.len() != m
+            || self.data.presolver.is_some()
+            || self.last_iterate_meta.is_none()
+            || !self.cones.is_symmetric()
+            || self.data.equilibration.has_row_automorphisms()
+        {
+            return None;
+        }
+        let mut point = self.step_lhs.new_like();
+        point.copy_from(&self.step_lhs);
+        if !(point.τ.is_finite() && point.τ > T::zero()) {
+            return None;
+        }
+        point.fixed_tau = true;
+        // Ensure KKT factor matches `point`.
+        if self.prescaled.is_none() {
+            let mu = point.calc_mu(&self.residuals, &self.cones);
+            if !point.scale_cones(&mut self.cones, mu)
+                || !self
+                    .kktsystem
+                    .update(&self.data, &self.cones, &self.settings)
+            {
+                return None;
+            }
+            self.prescaled = Some(true);
+        }
+        let eq = &self.data.equilibration;
+        for j in 0..n {
+            self.step_rhs.x[j] = eq.c * eq.d[j] * rx_orig[j];
+        }
+        for i in 0..m {
+            // `rz = A x + s - τ b`, so cancelling `A dx + ds = rz_orig` sets `rhs.z = -e ∘ rz_orig`.
+            self.step_rhs.z[i] = -(eq.e[i] * rz_orig[i]);
+        }
+        self.step_rhs.s.fill(T::zero());
+        self.step_rhs.τ = T::zero();
+        self.step_rhs.κ = T::zero();
+        if !self.kktsystem.solve(
+            &mut self.prev_vars,
+            &self.step_rhs,
+            &self.data,
+            &point,
+            &mut self.cones,
+            StepDirection::Combined,
+            &self.settings,
+        ) {
+            return None;
+        }
+        let cinv = T::recip(eq.c);
+        let dx: Vec<T> = self
+            .prev_vars
+            .x
+            .iter()
+            .zip(&eq.d)
+            .map(|(&v, &d)| v * d)
+            .collect();
+        let ds: Vec<T> = self
+            .prev_vars
+            .s
+            .iter()
+            .zip(&eq.einv)
+            .map(|(&v, &ei)| v * ei)
+            .collect();
+        let dz: Vec<T> = self
+            .prev_vars
+            .z
+            .iter()
+            .zip(&eq.e)
+            .map(|(&v, &e)| v * e * cinv)
+            .collect();
+        if dx.is_finite() && ds.is_finite() && dz.is_finite() {
+            Some((dx, ds, dz))
+        } else {
+            None
+        }
+    }
+
+    /// Extrapolate the last interior iterate along a linear-response predictor
+    /// `(dx_orig, ds_orig, dz_orig)` in original coordinates, clamping to the
+    /// cone-safe fraction `min(1, safety * α_max)` so `(s, z)` stays strictly
+    /// interior at the same barrier scale μ. Returns `(checkpoint, alpha_used)`.
+    pub fn extrapolate_checkpoint(
+        &mut self,
+        dx_orig: &[T],
+        ds_orig: &[T],
+        dz_orig: &[T],
+        safety: T,
+    ) -> Option<(crate::solver::core::Checkpoint<T>, T)> {
+        let (n, m) = (self.data.n, self.data.m);
+        if dx_orig.len() != n
+            || ds_orig.len() != m
+            || dz_orig.len() != m
+            || self.data.presolver.is_some()
+            || self.data.equilibration.has_row_automorphisms()
+        {
+            return None;
+        }
+        let (iter, id) = self.last_iterate_meta?;
+        let mut point = self.step_lhs.new_like();
+        point.copy_from(&self.step_lhs);
+        if !(point.τ.is_finite() && point.τ > T::zero()) {
+            return None;
+        }
+        let eq = &self.data.equilibration;
+        let tau = point.τ;
+        let mut step = self.step_lhs.new_like();
+        for j in 0..n {
+            step.x[j] = (dx_orig[j] * eq.dinv[j]) * tau;
+        }
+        for i in 0..m {
+            step.s[i] = (ds_orig[i] * eq.e[i]) * tau;
+            step.z[i] = (dz_orig[i] * eq.einv[i] * eq.c) * tau;
+        }
+        step.τ = T::zero();
+        step.κ = T::zero();
+        if !(step.x.is_finite() && step.s.is_finite() && step.z.is_finite()) {
+            return None;
+        }
+        let cap = if safety > T::zero() {
+            T::one() / safety
+        } else {
+            T::one()
+        };
+        let (az, as_) = self.cones.step_length(
+            &step.z,
+            &step.s,
+            &point.z,
+            &point.s,
+            &self.settings,
+            cap,
+        );
+        let alpha = T::min(T::one(), safety * T::min(az, as_));
+        if !(alpha.is_finite() && alpha > T::zero()) {
+            return None;
+        }
+        point.add_step(&step, alpha);
+        let ck = point.snapshot_checkpoint(&self.data, iter, id).ok()?;
+        Some((ck, alpha))
     }
 
     fn feasibility_rhs(rhs: &mut DefaultVariables<T>, residual: &DefaultResiduals<T>) {

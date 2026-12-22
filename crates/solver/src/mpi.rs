@@ -1128,11 +1128,10 @@ impl World {
             out.copy_from_slice(local);
             return;
         }
-        let is_f64 = std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
-        let width = if is_f64 {
-            std::mem::size_of::<f64>()
-        } else {
-            T::wire_size().expect("MPI scalar type must have a wire encoding")
+        let direct = self.direct_type::<T>();
+        let width = match direct {
+            Some((_, _)) => std::mem::size_of::<T>(),
+            None => T::wire_size().expect("MPI scalar type must have a wire encoding"),
         };
         #[derive(Default)]
         struct ReduceScratch {
@@ -1140,7 +1139,6 @@ impl World {
             sdispls: Vec<c_int>,
             recvcounts: Vec<c_int>,
             rdispls: Vec<c_int>,
-            recv_f64: Vec<f64>,
             send_bytes: Vec<u8>,
             recv_bytes: Vec<u8>,
         }
@@ -1155,6 +1153,8 @@ impl World {
         // (`size * my_len * width ≈ slab * width`) byte counts stay well below
         // INT_MAX (at most ~256 MiB per slab).
         let max_slab_elems = ((256usize << 20) / width).max(1);
+        let mut recv_direct: Vec<T> = Vec::new();
+        let mut my_sum: Vec<T> = Vec::new();
         let mut start = 0usize;
         while start < len {
             let slab = (len - start).min(max_slab_elems);
@@ -1163,10 +1163,13 @@ impl World {
             let slices = ranges(slab, size);
             let my_len = slices[self.rank as usize].1;
 
-            let mut my_sum = vec![T::zero(); my_len];
+            my_sum.resize(my_len, T::zero());
             REDUCE_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
-                let elem_scale = if is_f64 { 1 } else { width };
+                let elem_scale = match direct {
+                    Some((_, units)) => units,
+                    None => width,
+                };
                 sc.sendcounts.clear();
                 sc.sdispls.clear();
                 sc.recvcounts.clear();
@@ -1191,27 +1194,48 @@ impl World {
                     ));
                 }
 
-                let mut empty_f64 = 0.0f64;
+                let mut empty_t = T::zero();
                 let mut empty_u8 = 0u8;
-                let (send_ptr, recv_ptr, mpi_ty) = if is_f64 {
-                    sc.recv_f64.resize(size * my_len, 0.0);
+                let (send_ptr, recv_ptr, mpi_ty) = if let Some((dt, _)) = direct {
+                    recv_direct.resize(size * my_len, T::zero());
                     let send = if local_slab.is_empty() {
-                        (&empty_f64 as *const f64).cast::<c_void>()
+                        (&empty_t as *const T).cast::<c_void>()
                     } else {
                         local_slab.as_ptr().cast::<c_void>()
                     };
-                    let recv = if sc.recv_f64.is_empty() {
-                        (&mut empty_f64 as *mut f64).cast::<c_void>()
+                    let recv = if recv_direct.is_empty() {
+                        (&mut empty_t as *mut T).cast::<c_void>()
                     } else {
-                        sc.recv_f64.as_mut_ptr().cast::<c_void>()
+                        recv_direct.as_mut_ptr().cast::<c_void>()
                     };
-                    (send, recv, self.fns.double)
+                    (send, recv, dt)
                 } else {
                     sc.send_bytes.resize(slab * width, 0);
-                    for (i, &val) in local_slab.iter().enumerate() {
-                        if !val.write_wire(&mut sc.send_bytes[i * width..(i + 1) * width]) {
-                            self.abort("wire encoding failed");
+                    let send_bytes: &mut [u8] = &mut sc.send_bytes;
+                    let encode_failed = std::sync::atomic::AtomicBool::new(false);
+                    match pool.filter(|p| p.current_num_threads() > 1 && slab >= 1024) {
+                        Some(pool) => pool.install(|| {
+                            send_bytes
+                                .par_chunks_exact_mut(width)
+                                .zip(local_slab.par_iter())
+                                .for_each(|(dst, &val)| {
+                                    if !val.write_wire(dst) {
+                                        encode_failed
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                });
+                        }),
+                        None => {
+                            for (i, &val) in local_slab.iter().enumerate() {
+                                if !val.write_wire(&mut send_bytes[i * width..(i + 1) * width]) {
+                                    encode_failed
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
                         }
+                    }
+                    if encode_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.abort("wire encoding failed");
                     }
                     sc.recv_bytes.resize(size * my_units, 0);
                     let send = if sc.send_bytes.is_empty() {
@@ -1247,24 +1271,21 @@ impl World {
                         self.abort("MPI_Alltoallv failed");
                     }
                 }
-                if is_f64 {
-                    let recv_f64: &[f64] = &sc.recv_f64;
-                    // SAFETY: checked `T == f64`.
-                    let sum_f64 = unsafe {
-                        std::slice::from_raw_parts_mut(my_sum.as_mut_ptr().cast::<f64>(), my_len)
-                    };
-                    let sum_slice = |(i, dst): (usize, &mut f64)| {
-                        let mut acc = recv_f64[i];
+                if direct.is_some() {
+                    let recv_slice: &[T] = &recv_direct[..size * my_len];
+                    let sum_slice = |(i, dst): (usize, &mut T)| {
+                        let mut acc = recv_slice[i];
                         for r in 1..size {
-                            acc += recv_f64[r * my_len + i];
+                            acc += recv_slice[r * my_len + i];
                         }
                         *dst = acc;
                     };
-                    match pool.filter(|p| p.current_num_threads() > 1 && my_len >= 4096) {
+                    let min_par = if T::IS_MPFR { 512 } else { 4096 };
+                    match pool.filter(|p| p.current_num_threads() > 1 && my_len >= min_par) {
                         Some(pool) => pool.install(|| {
-                            sum_f64.par_iter_mut().enumerate().for_each(sum_slice);
+                            my_sum.par_iter_mut().enumerate().for_each(sum_slice);
                         }),
-                        None => sum_f64.iter_mut().enumerate().for_each(sum_slice),
+                        None => my_sum.iter_mut().enumerate().for_each(sum_slice),
                     }
                 } else {
                     let recv_bytes: &[u8] = &sc.recv_bytes;
@@ -1296,20 +1317,20 @@ impl World {
                         self.abort("wire decoding failed");
                     }
                 }
-                const CAP_LIMIT: usize = 64 << 20;
-                if sc.recv_f64.capacity() * std::mem::size_of::<f64>() > CAP_LIMIT {
-                    sc.recv_f64 = Vec::new();
-                }
-                if sc.send_bytes.capacity() > CAP_LIMIT {
-                    sc.send_bytes = Vec::new();
-                }
-                if sc.recv_bytes.capacity() > CAP_LIMIT {
-                    sc.recv_bytes = Vec::new();
-                }
             });
             self.gather_slice(&my_sum, &slices, out_slab);
             start += slab;
         }
+        REDUCE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            const CAP_LIMIT: usize = 64 << 20;
+            if sc.send_bytes.capacity() > CAP_LIMIT {
+                sc.send_bytes = Vec::new();
+            }
+            if sc.recv_bytes.capacity() > CAP_LIMIT {
+                sc.recv_bytes = Vec::new();
+            }
+        });
     }
 
     pub(crate) fn allreduce_max_f64(&self, v: f64) -> f64 {

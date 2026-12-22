@@ -457,6 +457,7 @@ fn sample_columns<T: Scalar + FromStr>(
     }
     let mut col_base = 0usize;
     let mut cp_idx = 0usize;
+    let mut p_buf: Vec<T> = Vec::with_capacity(count);
     for col in 0..dim {
         for row in polynomials.iter().take(col + 1) {
             let v = &row[col];
@@ -467,16 +468,26 @@ fn sample_columns<T: Scalar + FromStr>(
                 if i == pivot {
                     continue;
                 }
-                let mut p = numbers::<T>(&v[i])?;
+                p_buf.clear();
+                for s in &v[i] {
+                    let val = s
+                        .parse::<T>()
+                        .map_err(|_| format!("invalid number {s:?}"))?;
+                    require(val.is_finite(), "non-finite polynomial coefficient")?;
+                    p_buf.push(val);
+                }
                 if !norm[i].is_zero() {
-                    p.resize(p.len().max(cp.len()), T::zero());
-                    for (a, &b) in p.iter_mut().zip(cp) {
-                        *a -= norm[i] * b;
+                    if p_buf.len() < cp.len() {
+                        p_buf.resize(cp.len(), T::zero());
+                    }
+                    let ni = norm[i];
+                    for (a, &b) in p_buf.iter_mut().zip(cp) {
+                        *a -= ni * b;
                     }
                 }
-                if !p.iter().all(|x| x.is_zero()) {
+                if !p_buf.iter().all(|x| x.is_zero()) {
                     for k in 0..count {
-                        let value = -grid.eval_scaled(k, &p);
+                        let value = -grid.eval_scaled(k, &p_buf);
                         require(value.is_finite(), "constraint coefficient overflow")?;
                         if !value.is_zero() {
                             b_out[col_base + k].push((eq_row, value));

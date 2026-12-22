@@ -276,7 +276,7 @@ where
         let (n, m) = (self.x.len(), self.s.len());
         let ck = checkpoint::read::<T>(path, n, m)?;
         let mut cones = CompositeCone::new(&data.cones);
-        self.apply_checkpoint(data, &mut cones, None, &ck, false)
+        self.apply_checkpoint(data, &mut cones, None, &ck, false, false)
             .map(|kind| kind == RestartKind::Exact)
     }
 
@@ -355,6 +355,7 @@ where
         residuals: Option<&mut DefaultResiduals<T>>,
         ck: &Checkpoint<T>,
         centered_disc: bool,
+        skip_pullback: bool,
     ) -> std::io::Result<RestartKind> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         let id = data.checkpoint_identity();
@@ -590,7 +591,7 @@ where
         //   r_s t_z + r_z t_s + r_s r_z d_c <= 3 Δμ d_c
         // unconditionally, even under extreme Ruiz equilibration where ||s_c|| >> ||z_c||
         // or complementary-slackness orthogonality where ||s_c||*||z_c|| >> <s_c, z_c>.
-        if perturbation.is_finite() && perturbation > T::zero() {
+        if !skip_pullback && perturbation.is_finite() && perturbation > T::zero() {
             let delta_mu = T::min(perturbation * (0.01).as_T(), (1e-3).as_T());
             if delta_mu > T::max(mu_old, T::zero()) * (4.0).as_T() {
                 let sqrt_dmu = delta_mu.sqrt();

@@ -789,7 +789,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             );
         let mut projected = if T::IS_MPFR
             && operator.is_none()
-            && crate::mpi::World::get().is_none()
             && P.nnz() == 0
             && settings.direct_solve_method == "auto"
             && !settings.dynamic_regularization_enable
@@ -962,7 +961,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 work.enable_basis_caches();
                 (op, work)
             }),
-            sparse_products: (world.is_some() && crate::algebra::sparse_parallel::worthwhile(A))
+            sparse_products: (!only_sampled
+                && world.is_some()
+                && crate::algebra::sparse_parallel::worthwhile(A))
                 .then(|| crate::algebra::sparse_parallel::SparseParallel::new(A)),
             counters: Default::default(),
         };

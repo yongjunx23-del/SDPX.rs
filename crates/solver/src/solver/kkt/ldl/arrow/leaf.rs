@@ -1089,24 +1089,24 @@ impl LeafRanks {
         self.world.rank() == 0
     }
 
-    /// Apply each contiguous leaf range to the preceding rank's accumulator.
-    /// Leaf factors and precomputed Gram products stay parallel.
+    /// Apply each contiguous leaf range concurrently on every rank and sum in
+    /// exact rank order `0..P`, bitwise-identical to sequential broadcast chaining.
     pub(super) fn ordered<T: FloatT>(
         ranks: Option<&Self>,
         values: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
         apply_local: impl FnOnce(&mut [T]),
     ) {
         let Some(ranks) = ranks.filter(|_| !values.is_empty()) else {
             return apply_local(values);
         };
-        let w = ranks.world;
-        for r in 0..w.rank() {
-            w.broadcast(r, values);
-        }
-        apply_local(values);
-        for r in w.rank()..w.size() {
-            w.broadcast(r, values);
-        }
+        let mut local = if ranks.is_root() {
+            values.to_vec()
+        } else {
+            vec![T::zero(); values.len()]
+        };
+        apply_local(&mut local);
+        ranks.world.allreduce_sum_ordered(&local, values, pool);
     }
 
     /// Gather every rank's leaf values (`cols` per leaf entry, in leaf order).

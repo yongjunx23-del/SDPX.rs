@@ -1058,36 +1058,49 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 crate::receipt::finish("arrow.contribution", timer);
             };
             if let Some(ranks) = &self.ranks {
-                // Compute each rank's leaf contributions concurrently into a
-                // packed upper triangle, then sum across ranks in exact rank
-                // order via reduce-scatter + allgatherv (O(2·t²/2) vs O(P·t²/2)).
+                // `s` (`self.tf.l`) already holds `C` on rank 0 and `0` on
+                // non-root ranks (lines 1014-1047), so accumulate each rank's
+                // leaf contributions directly into `s` without a 4.8 GiB copy.
                 let timer = crate::receipt::start();
+                apply(s);
                 let tri_t = triangular_number(t);
-                let mut local_s = vec![T::zero(); t * t];
-                apply(&mut local_s);
-                let mut local_tri = vec![T::zero(); tri_t];
-                let is_root = ranks.is_root();
-                for j in 0..t {
+                let mut local_tri = pool
+                    .and_then(|p| crate::algebra::scratch::spread_vec(tri_t, |_| T::zero(), p))
+                    .unwrap_or_else(|| vec![T::zero(); tri_t]);
+                let dst_ptr = local_tri.as_mut_ptr() as usize;
+                let pack_col = |(j, col): (usize, &[T])| {
                     let start = triangular_number(j);
-                    let dst = &mut local_tri[start..start + j + 1];
-                    let lcol = &local_s[j * t..j * t + j + 1];
-                    if is_root {
-                        let ccol = &s[j * t..j * t + j + 1];
-                        for ((o, &c0), &d) in dst.iter_mut().zip(ccol).zip(lcol) {
-                            *o = c0 + d;
-                        }
-                    } else {
-                        dst.copy_from_slice(lcol);
+                    // SAFETY: columns `j in 0..t` write disjoint ranges
+                    // `triangular_number(j)..triangular_number(j) + j + 1`.
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut T).add(start),
+                            j + 1,
+                        );
+                        dst.copy_from_slice(&col[..=j]);
                     }
+                };
+                match pool.filter(|p| p.current_num_threads() > 1 && t >= 64) {
+                    Some(pool) => pool.install(|| {
+                        s.par_chunks_exact(t).enumerate().for_each(pack_col);
+                    }),
+                    None => s.chunks_exact(t).enumerate().for_each(pack_col),
                 }
-                drop(local_s);
                 self.border.resize(tri_t, T::zero());
                 ranks
                     .world
                     .allreduce_sum_ordered(&local_tri, &mut self.border, pool);
-                for (j, col) in s.chunks_mut(t).enumerate() {
+                drop(local_tri);
+                let border = &self.border;
+                let unpack_col = |(j, col): (usize, &mut [T])| {
                     let start = triangular_number(j);
-                    col[..=j].copy_from_slice(&self.border[start..start + j + 1]);
+                    col[..=j].copy_from_slice(&border[start..start + j + 1]);
+                };
+                match pool.filter(|p| p.current_num_threads() > 1 && t >= 64) {
+                    Some(pool) => pool.install(|| {
+                        s.par_chunks_exact_mut(t).enumerate().for_each(unpack_col);
+                    }),
+                    None => s.chunks_exact_mut(t).enumerate().for_each(unpack_col),
                 }
                 crate::receipt::finish("arrow.border_sum", timer);
             } else {
@@ -1215,9 +1228,11 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 }
             }
         };
-        LeafRanks::ordered(self.ranks.as_ref(), &mut self.tx, |tx| match &self.pool {
-            Some(pool) if t > 1 => pool.install(|| tx.par_iter_mut().enumerate().for_each(couple)),
-            _ => tx.iter_mut().enumerate().for_each(couple),
+        LeafRanks::ordered(self.ranks.as_ref(), &mut self.tx, self.pool.as_deref(), |tx| {
+            match &self.pool {
+                Some(pool) if t > 1 => pool.install(|| tx.par_iter_mut().enumerate().for_each(couple)),
+                _ => tx.iter_mut().enumerate().for_each(couple),
+            }
         });
         crate::receipt::finish("arrow.couple", timer);
         let timer = crate::receipt::start();
@@ -1414,11 +1429,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 }
             }
         };
-        LeafRanks::ordered(self.ranks.as_ref(), tx, |tx| match &self.pool {
-            Some(pool) if t > 1 => {
-                pool.install(|| tx.par_chunks_mut(cols).enumerate().for_each(couple))
+        LeafRanks::ordered(self.ranks.as_ref(), tx, self.pool.as_deref(), |tx| {
+            match &self.pool {
+                Some(pool) if t > 1 => {
+                    pool.install(|| tx.par_chunks_mut(cols).enumerate().for_each(couple))
+                }
+                _ => tx.chunks_mut(cols).enumerate().for_each(couple),
             }
-            _ => tx.chunks_mut(cols).enumerate().for_each(couple),
         });
         crate::receipt::finish("many.couple", prof);
         let prof = crate::receipt::start();
@@ -1736,6 +1753,21 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                     offsets,
                 }
             });
+        // Release factor/coupling storage for leaves owned by other MPI ranks
+        // before `set_pool`/`spread` touches their pages across NUMA nodes.
+        if let Some(ranks) = &self.ranks {
+            let owned = ranks.owned();
+            for (i, leaf) in self.leaves.iter_mut().enumerate() {
+                if !owned.contains(&i) {
+                    leaf.h = Vec::new();
+                    leaf.b = Vec::new();
+                    leaf.y = Vec::new();
+                    leaf.factor.l = Vec::new();
+                    leaf.factor.dinv = Vec::new();
+                    leaf.product = Vec::new();
+                }
+            }
+        }
     }
 }
 

@@ -287,19 +287,25 @@ impl<T: Scalar + FromStr> BinaryPmp<T> {
         let blocks: Vec<SampledColumns<T>> = if workers <= 1 {
             self.matrices.iter().map(sample_one).collect::<Result<Vec<_>>>()?
         } else {
+            let mut order: Vec<usize> = (0..self.matrices.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                let cost = |m: &BinaryPmpMatrix<T>| m.dim * m.dim * m.upper.len().max(1);
+                cost(&self.matrices[b]).cmp(&cost(&self.matrices[a]))
+            });
             let next = std::sync::atomic::AtomicUsize::new(0);
             let mats = &self.matrices;
+            let order_ref = &order;
             let mut results: Vec<(usize, SampledColumns<T>)> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(scope.spawn(|| -> Result<Vec<_>> {
                         let mut out = Vec::new();
                         loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(m) = mats.get(i) else {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&i) = order_ref.get(k) else {
                                 return Ok(out);
                             };
-                            out.push((i, sample_one(m)?));
+                            out.push((i, sample_one(&mats[i])?));
                         }
                     }));
                 }

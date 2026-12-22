@@ -1741,7 +1741,7 @@ impl CachedResidues {
 
 /// Spare primes encoded beyond the current plan, so later calls whose other
 /// operand has a slightly wider exponent spread still hit the cache.
-pub(super) const CACHE_SPARE_PRIMES: usize = 8;
+pub(super) const CACHE_SPARE_PRIMES: usize = 24;
 pub(super) const CACHE_MAX_BITS: u32 = 25;
 
 /// 64-bit mix of every stored entry's exact representation.

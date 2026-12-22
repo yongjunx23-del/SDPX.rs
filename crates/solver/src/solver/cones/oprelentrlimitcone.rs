@@ -589,6 +589,7 @@ pub(crate) struct OpRelEntropyLimitRows<T> {
     n: usize,
     m: usize,
     q: Vec<T>,
+    q_cache: crate::algebra::ResidueCache,
     /// B̂ = BQ (m×k)
     pub(crate) bh: Vec<T>,
     /// ñ = g[λ, 1, 1] and m̃ = −g[λ, 1] (k)
@@ -801,20 +802,22 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
             return;
         }
         let (nn, kk) = (n * n, k * k);
+        let mut q_cache = self.q_cache.clone();
         crate::algebra::scratch::with_scratch(
-            |(t, h, a, c, d, q_cache): &mut (
-                Vec<T>,
-                Vec<T>,
-                Vec<T>,
-                Vec<T>,
-                Vec<T>,
-                crate::algebra::ResidueCache,
-            )| {
+            |(t, h, a, c, d): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
                 t.resize(nn, T::zero());
                 if has_t {
                     smat(n, &v[..tn], &mut t[..nn]);
                     d.resize(nn, T::zero());
-                    pi_congruence_cached(n, m, &self.q, &t[..nn], true, &mut d[..nn], Some(q_cache));
+                    pi_congruence_cached(
+                        n,
+                        m,
+                        &self.q,
+                        &t[..nn],
+                        true,
+                        &mut d[..nn],
+                        Some(&mut q_cache),
+                    );
                     t[..nn].copy_from_slice(&d[..nn]);
                 } else {
                     t[..nn].fill(T::zero());
@@ -838,7 +841,7 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
                     super::oprelentrcone::congruence_sparse(
                         k,
                         &self.q,
-                        Some(q_cache),
+                        Some(&mut q_cache),
                         &nz[lo_a..lo_c],
                         tn + mk,
                         &mut v[tn + mk..tn + mk + tk],
@@ -852,7 +855,7 @@ impl<T: FloatT> OpRelEntropyLimitRows<T> {
                     super::oprelentrcone::congruence_sparse(
                         k,
                         &self.q,
-                        Some(q_cache),
+                        Some(&mut q_cache),
                         &nz[lo_c..],
                         tn + mk + tk,
                         &mut v[tn + mk + tk..],
@@ -1903,6 +1906,7 @@ pub struct OpRelEntropyLimitConeData<T> {
     s0l: SchurFactor<T>,
     /// Inverse triangular factor of Ŝ for the condensed Gram product.
     lzi: Vec<T>,
+    lzi_cache: crate::algebra::ResidueCache,
     s0i: LazyInverse<T>,
     work: Vec<T>,
     /// The scaling's oracle at s (kernels built), for the corrector's ∇²F(s).
@@ -1936,6 +1940,7 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
                 sh: Vec::new(),
                 s0l: SchurFactor::default(),
                 lzi: Vec::new(),
+                lzi_cache: crate::algebra::ResidueCache::default(),
                 s0i: LazyInverse::default(),
                 work: vec![T::zero(); d],
                 at_s: None,
@@ -2260,6 +2265,10 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         &self.data.rows
     }
 
+    pub(crate) fn lzi_cache(&self) -> crate::algebra::ResidueCache {
+        self.data.lzi_cache.clone()
+    }
+
     /// z passes the Dikin test at the primal point of `oracle`:
     /// (ν−1)⟨z, ∇²F(s)⁻¹z⟩ < ⟨s, z⟩² certifies z ∈ int K*.
     fn dual_ok(&self, oracle: &mut Oracle<T>, s: &[T], z: &[T]) -> bool {
@@ -2347,8 +2356,10 @@ where
         };
         let data = &mut self.data;
         data.rows.clone_from(&oracle.rows);
+        data.rows.q_cache = crate::algebra::ResidueCache::default();
         data.p.clone_from(&oracle.p);
         data.sh.clone_from(&oracle.sh);
+        data.lzi_cache = crate::algebra::ResidueCache::default();
         data.at_s = Some(oracle);
         data.s0l.lower = s0l.into();
         data.μ = μ;

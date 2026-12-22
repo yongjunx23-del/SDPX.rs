@@ -509,12 +509,22 @@ thread_local! {
 }
 
 /// Buffers kept per thread (enough for one call's operands, scratch and
-/// accumulator) and their total size cap, in entries (32 MiB/thread).
+/// accumulator) and their per-thread entry cap. Bounded inversely with the
+/// active thread count so 128-core MPI ranks stay under ~1 GiB total instead
+/// of pinning 32 MiB × 128 = 4 GiB per rank.
 const POOLED_BUFFERS: usize = 24;
-const POOLED_ENTRIES: usize = 4 << 20;
+const POOLED_ENTRIES_MAX: usize = 4 << 20;
+const POOLED_ENTRIES_MIN: usize = 512 << 10;
+const POOLED_PROCESS_ENTRIES: usize = 128 << 20;
 /// Buffers above this size are not pooled: the very tall operands of
 /// Schur-style products would otherwise pin hundreds of MiB per thread.
 const POOLED_MAX_ENTRIES: usize = 2 << 20;
+
+#[inline]
+fn pooled_entries_cap() -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    (POOLED_PROCESS_ENTRIES / threads).clamp(POOLED_ENTRIES_MIN, POOLED_ENTRIES_MAX)
+}
 struct BufferPool(Vec<Vec<f64>>);
 
 /// Release all thread-local RNS buffers on the calling thread.
@@ -642,7 +652,8 @@ fn release_buffer(v: Vec<f64>) {
                 b.swap_remove(min_i);
             }
         }
-        while held + cap > POOLED_ENTRIES {
+        let limit = pooled_entries_cap();
+        while held + cap > limit {
             let Some((min_i, min_cap)) = b
                 .iter()
                 .enumerate()
@@ -657,7 +668,7 @@ fn release_buffer(v: Vec<f64>) {
             held -= min_cap;
             b.swap_remove(min_i);
         }
-        if b.len() < POOLED_BUFFERS && held + cap <= POOLED_ENTRIES {
+        if b.len() < POOLED_BUFFERS && held + cap <= limit {
             b.push(v);
         }
     });

@@ -113,18 +113,20 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
             Some(i) => sets[..=i].rotate_right(1),
             None => {
                 sets.insert(0, PsdWork::new(n));
+                let threads = rayon::current_num_threads().max(1);
                 let work_bytes = if T::IS_MPFR {
-                    WORK_BYTES_MPFR
+                    ((384usize << 20) / threads).clamp(3 << 20, WORK_BYTES_MPFR)
                 } else {
-                    WORK_BYTES
+                    ((256usize << 20) / threads).clamp(2 << 20, WORK_BYTES)
                 };
                 let budget = work_bytes / std::mem::size_of::<T>();
                 // Most recent first; the current set is always kept.
+                // Each `PsdWork` retains ~10 n² scalars across chol/svd/eig/mat buffers.
                 let mut used = 0;
                 let keep = sets
                     .iter()
                     .position(|w| {
-                        used += 5 * w.n * w.n;
+                        used += 10 * w.n * w.n;
                         used > budget
                     })
                     .map_or(sets.len(), |i| i.max(1));
