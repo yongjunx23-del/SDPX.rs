@@ -1194,3 +1194,147 @@ fn reflector_norm_extreme_exponents() {
     check::<8>();
     check::<12>();
 }
+
+#[test]
+fn svd_blas3_wy_medium_blocks_accurate() {
+    fn check<const N: usize>(n: usize) {
+        let zero = F::<N>::zero();
+        let one = F::<N>::one();
+        // Deterministic well-conditioned dense matrix in the 3D Ising cone size range.
+        let mut orig = vec![zero; n * n];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (n as u64);
+        for j in 0..n {
+            for i in 0..n {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = ((state >> 33) as i64 - (1i64 << 30)) as f64 / (1i64 << 30) as f64;
+                orig[i + j * n] = F::<N>::from_f64(v).unwrap();
+            }
+            orig[j + j * n] += F::<N>::from_f64(3.0 + (j % 5) as f64).unwrap();
+        }
+        let tol = F::<N>::epsilon() * f::<N>((n * n * 64) as i64);
+
+        // 1) Right-only SVD (`uc = 0, vr = n`), matching `cone_svd` in 3D Ising.
+        let mut a = orig.clone();
+        let mut s_r = vec![zero; n];
+        let mut vt_r = vec![zero; n * n];
+        let mut work = vec![zero];
+        let mut info = 0;
+        F::xgesvd(
+            b'N',
+            b'A',
+            n as i32,
+            n as i32,
+            &mut a,
+            n as i32,
+            &mut s_r,
+            &mut [],
+            1,
+            &mut vt_r,
+            n as i32,
+            &mut work,
+            -1,
+            &mut info,
+        );
+        assert_eq!(info, 0);
+        let lwork = work[0].to_i32().unwrap();
+        work.resize(lwork as usize, zero);
+        F::xgesvd(
+            b'N',
+            b'A',
+            n as i32,
+            n as i32,
+            &mut a,
+            n as i32,
+            &mut s_r,
+            &mut [],
+            1,
+            &mut vt_r,
+            n as i32,
+            &mut work,
+            lwork,
+            &mut info,
+        );
+        assert_eq!(info, 0);
+        // Check V^T V = I and ||A^T A - V S^2 V^T|| small.
+        for i in 0..n {
+            for j in 0..n {
+                let mut dot = zero;
+                for k in 0..n {
+                    dot += vt_r[i + k * n] * vt_r[j + k * n];
+                }
+                let expected = if i == j { one } else { zero };
+                assert!(
+                    (dot - expected).abs() <= tol,
+                    "N={N} n={n} right orthogonality ({i},{j}) err={:?}",
+                    (dot - expected).abs()
+                );
+            }
+        }
+
+        // 2) Full SVD (`U, S, V^T`) verifying reconstruction A = U S V^T.
+        let mut a2 = orig.clone();
+        let mut s_f = vec![zero; n];
+        let mut u = vec![zero; n * n];
+        let mut vt = vec![zero; n * n];
+        work.resize(1, zero);
+        F::xgesvd(
+            b'A',
+            b'A',
+            n as i32,
+            n as i32,
+            &mut a2,
+            n as i32,
+            &mut s_f,
+            &mut u,
+            n as i32,
+            &mut vt,
+            n as i32,
+            &mut work,
+            -1,
+            &mut info,
+        );
+        assert_eq!(info, 0);
+        let lwork = work[0].to_i32().unwrap();
+        work.resize(lwork as usize, zero);
+        F::xgesvd(
+            b'A',
+            b'A',
+            n as i32,
+            n as i32,
+            &mut a2,
+            n as i32,
+            &mut s_f,
+            &mut u,
+            n as i32,
+            &mut vt,
+            n as i32,
+            &mut work,
+            lwork,
+            &mut info,
+        );
+        assert_eq!(info, 0);
+        for k in 0..n {
+            assert!(
+                (s_r[k] - s_f[k]).abs() <= tol * (one + s_f[k]),
+                "N={N} n={n} singular value mismatch at {k}"
+            );
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let mut acc = zero;
+                for k in 0..n {
+                    acc += u[i + k * n] * s_f[k] * vt[k + j * n];
+                }
+                assert!(
+                    (acc - orig[i + j * n]).abs() <= tol * (one + s_f[0]),
+                    "N={N} n={n} reconstruction ({i},{j}) err={:?}",
+                    (acc - orig[i + j * n]).abs()
+                );
+            }
+        }
+    }
+    for n in [28usize, 36, 48] {
+        check::<4>(n);
+        check::<8>(n);
+    }
+}

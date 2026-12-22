@@ -8,6 +8,8 @@ pub use numeric::{Normalization, SampledColumns, SamplingGrid};
 pub mod post;
 mod resample;
 mod sampling;
+mod sdpxb;
+pub use sdpxb::write_sdpxb;
 mod stream;
 pub use stream::convert_file;
 mod xml;
@@ -460,6 +462,116 @@ fn write_block<T: Scalar + FromStr>(
         &serde_json::json!({"dim":info["dim"],"num_points":count}),
     )?;
     Ok((index, info))
+}
+
+pub(crate) fn init_sdpxb_prep<T: Scalar + FromStr>(
+    objective: &[String],
+    normalization: Option<&[String]>,
+    resample: bool,
+) -> Result<(Normalization<T>, Prepared<T>)> {
+    require(
+        T::precision_bits() >= 128,
+        "PMP conversion requires MPFR precision of at least 128 bits",
+    )?;
+    let norm_obj = self::normalization::<T>(objective, normalization)?;
+    let prepared = Prepared {
+        norm: norm_obj.norm.clone(),
+        pivot: norm_obj.pivot,
+        resample,
+    };
+    Ok((norm_obj, prepared))
+}
+
+pub(crate) fn sample_block<T: Scalar + FromStr>(
+    matrix: &PolynomialMatrix,
+    prepared: &Prepared<T>,
+    index: usize,
+) -> Result<SampledColumns<T>> {
+    let polynomials = &matrix.polynomials;
+    let resampled =
+        sampling_source(matrix, prepared.resample).map_err(|e| format!("block {index}: {e}"))?;
+    let matrix = resampled.as_ref().unwrap_or(matrix);
+    sample_columns::<T>(
+        matrix,
+        polynomials,
+        &prepared.norm,
+        prepared.pivot,
+        index,
+    )
+    .map_err(|e| format!("block {index}: {e}").into())
+}
+
+fn sample_columns<T: Scalar + FromStr>(
+    m: &PolynomialMatrix,
+    polynomials: &Polynomials,
+    norm: &[T],
+    pivot: usize,
+    index: usize,
+) -> Result<SampledColumns<T>> {
+    let dim = polynomials.len();
+    let (grid, _) = rule(m, polynomials, norm, Some(index))?;
+    let count = grid.points.len();
+    let total_cols = dim * (dim + 1) / 2 * count;
+    let width = norm.len() - 1;
+    let inverse = T::one() / norm[pivot];
+    let mut c_out = Vec::with_capacity(total_cols);
+    let mut b_out: Vec<Vec<(usize, T)>> = (0..total_cols).map(|_| Vec::new()).collect();
+    let mut cps = Vec::with_capacity(dim * (dim + 1) / 2);
+    for col in 0..dim {
+        for row in polynomials.iter().take(col + 1) {
+            let cp: Vec<_> = numbers::<T>(&row[col][pivot])?
+                .into_iter()
+                .map(|a| a * inverse)
+                .collect();
+            for k in 0..count {
+                let value = grid.eval_scaled(k, &cp);
+                require(value.is_finite(), "constraint constant overflow")?;
+                c_out.push(value);
+            }
+            cps.push(cp);
+        }
+    }
+    let mut col_base = 0usize;
+    let mut cp_idx = 0usize;
+    for col in 0..dim {
+        for row in polynomials.iter().take(col + 1) {
+            let v = &row[col];
+            let cp = &cps[cp_idx];
+            cp_idx += 1;
+            let mut eq_row = 0usize;
+            for i in 0..norm.len() {
+                if i == pivot {
+                    continue;
+                }
+                let mut p = numbers::<T>(&v[i])?;
+                if !norm[i].is_zero() {
+                    p.resize(p.len().max(cp.len()), T::zero());
+                    for (a, &b) in p.iter_mut().zip(cp) {
+                        *a -= norm[i] * b;
+                    }
+                }
+                if !p.iter().all(|x| x.is_zero()) {
+                    for k in 0..count {
+                        let value = -grid.eval_scaled(k, &p);
+                        require(value.is_finite(), "constraint coefficient overflow")?;
+                        if !value.is_zero() {
+                            b_out[col_base + k].push((eq_row, value));
+                        }
+                    }
+                }
+                eq_row += 1;
+            }
+            col_base += count;
+        }
+    }
+    Ok(SampledColumns {
+        dim,
+        points: count,
+        width,
+        c: c_out,
+        b: b_out,
+        bases: grid.bases,
+    })
 }
 
 pub(crate) fn init_output<T: Scalar + FromStr>(

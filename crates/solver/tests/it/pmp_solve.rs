@@ -105,3 +105,90 @@ fn numeric_sampling_and_refresh_match_file_and_cold_solver() {
         assert!(delta < number("1e-14") && -delta < number("1e-14"));
     }
 }
+
+#[test]
+fn pmp_direct_sdpxb_matches_sdpb_json_and_solves_identically() {
+    use sdpx_arithmetic::{Bits256, Scalar};
+    use std::fs::File;
+    use std::io::BufReader;
+
+    let pmp_json = r#"{"objective":["0","1"],"PositiveMatrixWithPrefactorArray":[
+        {"prefactor":{"constant":"1","base":"0.5","poles":[]},
+         "polynomials":[[[["1","0","1"],["-1"]]]]},
+        {"prefactor":{"constant":"1","base":"0.25","poles":["-1"]},
+         "polynomials":[[[["2","1","0.5"],["0","0.25"]],[["0.1","-0.2"],["0.05"]]],
+                        [[["0.1","-0.2"],["0.05"]],[["3","0","1"],["-0.5","0.1"]]]]}
+    ]}"#;
+    let pmp_xml = r#"<sdp>
+  <objective><elt>0</elt><elt>1</elt></objective>
+  <polynomialVectorMatrices>
+    <polynomialVectorMatrix>
+      <rows>1</rows><cols>1</cols>
+      <elements>
+        <polynomialVector>
+          <polynomial><coeff>1</coeff><coeff>0</coeff><coeff>1</coeff></polynomial>
+          <polynomial><coeff>-1</coeff></polynomial>
+        </polynomialVector>
+      </elements>
+      <samplePoints><elt>0</elt><elt>1</elt><elt>2</elt></samplePoints>
+      <sampleScalings><elt>1</elt><elt>0.5</elt><elt>0.25</elt></sampleScalings>
+      <bilinearBasis><polynomial><coeff>1</coeff></polynomial><polynomial><coeff>0</coeff><coeff>1</coeff></polynomial></bilinearBasis>
+    </polynomialVectorMatrix>
+  </polynomialVectorMatrices>
+</sdp>"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (tag, ext, body) in [("json", "json", pmp_json), ("xml", "xml", pmp_xml)] {
+        let input = dir.path().join(format!("in_{tag}.{ext}"));
+        std::fs::write(&input, body).unwrap();
+        let sdp_dir = dir.path().join(format!("sdp_{tag}"));
+        let sdpxb_path = dir.path().join(format!("sdp_{tag}.sdpxb"));
+
+        sdpx_pmp::convert_file::<Bits256>(&input, &sdp_dir, 2, false).unwrap();
+        sdpx_pmp::convert_file::<Bits256>(&input, &sdpxb_path, 2, false).unwrap();
+
+        let from_json = read_sdpb_sampled::<Bits256>(&sdp_dir).unwrap().problem;
+        let from_bin =
+            JsonProblem::<Bits256>::read_auto(BufReader::new(File::open(&sdpxb_path).unwrap()))
+                .unwrap();
+
+        assert_eq!(from_json.cones, from_bin.cones, "{tag} cones mismatch");
+        assert_eq!(from_json.q, from_bin.q, "{tag} q mismatch");
+        assert_eq!(from_json.b, from_bin.b, "{tag} b mismatch");
+        assert_eq!(from_json.A, from_bin.A, "{tag} A mismatch");
+        assert_eq!(
+            from_json.sampled.len(),
+            from_bin.sampled.len(),
+            "{tag} sampled len mismatch"
+        );
+        for (a, b) in from_json.sampled.iter().zip(&from_bin.sampled) {
+            assert_eq!(a.row_start, b.row_start);
+            assert_eq!(a.column_start, b.column_start);
+            assert_eq!(a.dim, b.dim);
+            assert_eq!(a.basis_rows, b.basis_rows);
+            assert_eq!(a.basis_cols, b.basis_cols);
+            assert_eq!(a.basis, b.basis);
+            assert_eq!(a.weights, b.weights);
+        }
+
+        let tol: Bits256 = "1e-24".parse().unwrap();
+        let mut p1 = from_json;
+        let mut p2 = from_bin;
+        for p in [&mut p1, &mut p2] {
+            p.settings.tol_gap_abs = tol;
+            p.settings.tol_gap_rel = tol;
+            p.settings.tol_feas = tol;
+            p.settings.verbose = false;
+        }
+        let mut s1 = p1.into_solver().unwrap();
+        let mut s2 = p2.into_solver().unwrap();
+        s1.solve();
+        s2.solve();
+        assert_eq!(s1.solution.status, SolverStatus::Solved);
+        assert_eq!(s2.solution.status, SolverStatus::Solved);
+        assert_eq!(s1.solution.iterations, s2.solution.iterations);
+        let diff = (s1.solution.obj_val - s2.solution.obj_val).abs();
+        let eps: Bits256 = "1e-60".parse().unwrap();
+        assert!(diff < eps, "{tag} obj diff {diff:?}");
+    }
+}

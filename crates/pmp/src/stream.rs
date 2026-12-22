@@ -274,6 +274,195 @@ fn convert_xml_single_pass<T: Scalar + FromStr>(
     res
 }
 
+fn convert_xml_single_pass_sdpxb<T: Scalar + FromStr>(
+    input: &Path,
+    destination: &Path,
+    threads: usize,
+    resample: bool,
+) -> Result<Option<(usize, usize)>> {
+    require(!destination.exists(), "output path already exists")?;
+    let file = File::open(input)?;
+    let prep_cell: std::sync::OnceLock<(crate::Normalization<T>, Arc<crate::Prepared<T>>)> =
+        std::sync::OnceLock::new();
+    let failed = AtomicBool::new(false);
+    let (sender, receiver) = sync_channel::<(usize, Vec<u8>)>(threads.min(24).max(4));
+    let receiver = Arc::new(Mutex::new(receiver));
+
+    std::thread::scope(|scope| -> Result<Option<(usize, usize)>> {
+        let mut handles: Vec<
+            std::thread::ScopedJoinHandle<'_, Result<Vec<(usize, crate::SampledColumns<T>)>>>,
+        > = Vec::new();
+        let mut sender_opt = Some(sender);
+        let mut index = 0usize;
+
+        let mut on_objective = |objective: &[String]| -> Result<()> {
+            let (norm, prep) = crate::init_sdpxb_prep::<T>(objective, None, resample)?;
+            let prep = Arc::new(prep);
+            if threads > 1 {
+                handles.reserve(threads);
+                for _ in 0..threads {
+                    let rx = Arc::clone(&receiver);
+                    let prep = Arc::clone(&prep);
+                    let failed = &failed;
+                    let handle = std::thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> Result<Vec<_>> {
+                            let mut completed = Vec::new();
+                            loop {
+                                let next = rx.lock().map_err(|_| "input queue poisoned")?.recv();
+                                let Ok((idx, raw)) = next else {
+                                    return Ok(completed);
+                                };
+                                let matrix = match crate::xml::parse_matrix_bytes(&raw) {
+                                    Ok(m) => m,
+                                    Err(error) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Err(error);
+                                    }
+                                };
+                                drop(raw);
+                                match crate::sample_block(&matrix, &prep, idx) {
+                                    Ok(cols) => completed.push((idx, cols)),
+                                    Err(error) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                        },
+                    )?;
+                    handles.push(handle);
+                }
+            }
+            let _ = prep_cell.set((norm, prep));
+            Ok(())
+        };
+
+        let mut serial_completed: Vec<(usize, crate::SampledColumns<T>)> = Vec::new();
+        let mut emit_raw = |raw: Vec<u8>| -> Result<()> {
+            if threads == 1 {
+                let (_, prep) = prep_cell.get().expect("objective initialized");
+                let matrix = crate::xml::parse_matrix_bytes(&raw)?;
+                drop(raw);
+                serial_completed.push((index, crate::sample_block(&matrix, prep, index)?));
+                index += 1;
+                return Ok(());
+            }
+            require(!failed.load(Ordering::Relaxed), "conversion worker failed")?;
+            sender_opt
+                .as_ref()
+                .expect("sender open")
+                .send((index, raw))
+                .map_err(|_| "conversion workers stopped")?;
+            index += 1;
+            Ok(())
+        };
+
+        let parsed = crate::xml::frame_blocks_single_pass(file, &mut on_objective, &mut emit_raw);
+        drop(sender_opt.take());
+        drop(receiver);
+        let worker_results: Vec<_> = handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("conversion worker panicked".into()))
+            })
+            .collect();
+        let Some(count) = parsed? else {
+            return Ok(None);
+        };
+        let mut completed = if threads == 1 {
+            serial_completed
+        } else {
+            worker_results
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        require(
+            completed.len() == count,
+            "matrix count changed while reading input",
+        )?;
+        completed.sort_unstable_by_key(|(idx, _)| *idx);
+        let blocks: Vec<_> = completed.into_iter().map(|(_, cols)| cols).collect();
+        let (norm, _) = prep_cell.get().expect("objective initialized");
+        crate::write_sdpxb::<T>(norm, &blocks, destination)?;
+        Ok(Some((count, threads.min(count.max(1)))))
+    })
+}
+
+fn convert_file_sdpxb<T: Scalar + FromStr>(
+    input: &Path,
+    destination: &Path,
+    threads: usize,
+    resample: bool,
+) -> Result<(usize, usize)> {
+    require(!destination.exists(), "output path already exists")?;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = if threads > 0 { threads } else { cores }.max(1);
+    if input.extension().and_then(|v| v.to_str()) == Some("xml") {
+        if let Some(done) =
+            convert_xml_single_pass_sdpxb::<T>(input, destination, workers, resample)?
+        {
+            return Ok(done);
+        }
+    }
+    let mut matrices = Vec::new();
+    let mut collect = |matrix: PolynomialMatrix| {
+        matrices.push(matrix);
+        Ok(())
+    };
+    let header = scan(input, Some(&mut collect))?;
+    require(!matrices.is_empty(), "PMP must contain at least one matrix")?;
+    let (norm, prepared) = crate::init_sdpxb_prep::<T>(
+        &header.objective,
+        header.normalization.as_deref(),
+        resample,
+    )?;
+    let used_workers = workers.min(matrices.len());
+    let blocks: Vec<crate::SampledColumns<T>> = if used_workers <= 1 {
+        matrices
+            .iter()
+            .enumerate()
+            .map(|(i, m)| crate::sample_block(m, &prepared, i))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let matrices_ref = &matrices;
+        let prep_ref = &prepared;
+        let mut results: Vec<(usize, crate::SampledColumns<T>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(used_workers);
+            for _ in 0..used_workers {
+                handles.push(scope.spawn(|| -> Result<Vec<_>> {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(m) = matrices_ref.get(i) else {
+                            return Ok(out);
+                        };
+                        out.push((i, crate::sample_block(m, prep_ref, i)?));
+                    }
+                }));
+            }
+            let mut all = Vec::with_capacity(matrices_ref.len());
+            for h in handles {
+                all.extend(
+                    h.join()
+                        .unwrap_or_else(|_| Err("conversion worker panicked".into()))?,
+                );
+            }
+            Result::Ok(all)
+        })?;
+        results.sort_unstable_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, cols)| cols).collect()
+    };
+    let count = blocks.len();
+    crate::write_sdpxb::<T>(&norm, &blocks, destination)?;
+    Ok((count, used_workers))
+}
+
 pub fn convert_file<T: Scalar + FromStr>(
     input: impl AsRef<Path>,
     destination: impl AsRef<Path>,
@@ -281,6 +470,9 @@ pub fn convert_file<T: Scalar + FromStr>(
     resample: bool,
 ) -> Result<(usize, usize)> {
     let (input, destination) = (input.as_ref(), destination.as_ref());
+    if destination.extension().and_then(|v| v.to_str()) == Some("sdpxb") {
+        return convert_file_sdpxb::<T>(input, destination, threads, resample);
+    }
     if input.extension().and_then(|v| v.to_str()) == Some("xml") {
         let xml_threads = if threads > 0 {
             threads

@@ -309,7 +309,7 @@ fn reduce_bidiagonal_panel<const N: usize>(
     let bn = n - i;
     let row_stride = 2 * nb;
     let db_budget = ((F::<N>::PRECISION_BITS as i64) / 4).clamp(64, 192);
-    let rns_min = if N <= 4 { 56 } else { 48 };
+    let rns_min = if N <= 4 { 32 } else { 24 };
     let mut panel_rns = if bm >= rns_min && bn >= rns_min {
         super::super::rns_blas::PanelResidues::new(
             &a[i + i * m..],
@@ -396,8 +396,8 @@ fn reduce_bidiagonal_panel<const N: usize>(
             }
         } else {
             let c_slice = &c_pair[..2 * j];
-            let used_rns = cols_rem >= 24
-                && v_len >= 24
+            let used_rns = cols_rem >= 16
+                && v_len >= 16
                 && panel_rns.as_mut().is_some_and(|pr| {
                     pr.matvec_t_sub(
                         j,
@@ -527,8 +527,8 @@ fn reduce_bidiagonal_panel<const N: usize>(
                 vx_row[r * row_stride + 2 * j + 1] = x_mat[r + x_col_off];
             }
         } else {
-            let used_rns = rows_rem >= 24
-                && u_len >= 24
+            let used_rns = rows_rem >= 16
+                && u_len >= 16
                 && panel_rns.as_mut().is_some_and(|pr| {
                     pr.matvec_sub(
                         j + 1,
@@ -564,6 +564,110 @@ fn reduce_bidiagonal_panel<const N: usize>(
     }
 }
 
+/// Level-3 RNS-BLAS GEMM helper for SVD Householder WY trailing updates and
+/// reflector applications. Calls `rns_blas::gemm` directly (bypassing the
+/// generic `direct_panel` exactdot bypass which otherwise keeps multi-cone
+/// parallel PSD SVD blocks off RNS-BLAS) and falls back cleanly to `F::xgemm`
+/// only when the operand exponent spread exceeds RNS limits.
+fn svd_rns_gemm<const N: usize>(
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    neg: bool,
+    accumulate: bool,
+    a: &[F<N>],
+    lda: usize,
+    b: &[F<N>],
+    ldb: usize,
+    c: &mut [F<N>],
+    ldc: usize,
+    scratch: &mut Vec<F<N>>,
+) {
+    let profitable = (m >= 12 && n >= 12 && k >= 8)
+        && ((N >= 8 && m * n * k >= 2048) || (N >= 4 && m * n * k >= 4096));
+    if profitable {
+        if !neg && !accumulate && ldc == m {
+            if super::super::rns_blas::gemm(
+                ta,
+                tb,
+                m,
+                n,
+                k,
+                a,
+                lda,
+                b,
+                ldb,
+                false,
+                None,
+                &mut c[..m * n],
+                None,
+            ) {
+                return;
+            }
+        } else {
+            let need = m * n;
+            if scratch.len() < need {
+                scratch.resize(need, F::zero());
+            }
+            if super::super::rns_blas::gemm(
+                ta,
+                tb,
+                m,
+                n,
+                k,
+                a,
+                lda,
+                b,
+                ldb,
+                false,
+                None,
+                &mut scratch[..need],
+                None,
+            ) {
+                for j in 0..n {
+                    let src = &scratch[j * m..(j + 1) * m];
+                    let dst = &mut c[j * ldc..j * ldc + m];
+                    if accumulate {
+                        if neg {
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                *d -= s;
+                            }
+                        } else {
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                *d += s;
+                            }
+                        }
+                    } else if neg {
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d = -s;
+                        }
+                    } else {
+                        dst.copy_from_slice(src);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    F::xgemm(
+        ta,
+        tb,
+        m as i32,
+        n as i32,
+        k as i32,
+        if neg { -F::one() } else { F::one() },
+        a,
+        lda as i32,
+        b,
+        ldb as i32,
+        if accumulate { F::one() } else { F::zero() },
+        c,
+        ldc as i32,
+    );
+}
+
 pub(super) fn reduce_bidiagonal<const N: usize>(
     a: &mut [F<N>],
     m: usize,
@@ -575,29 +679,41 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
     scratch: &mut [F<N>],
 ) {
     let mut start_k = 0usize;
-    // At intermediate precision small panels spend more time building
-    // the two correction products than the direct reflector updates.
-    let min_blocked_n = if N <= 4 {
+    // Lower the blocked WY threshold on wide precisions so medium PSD cones
+    // (n = 28..64 in 3D Ising Lambda=27/35) run fused 2*nb RNS-BLAS GEMM
+    // instead of serial BLAS-2 reflector loops.
+    let min_blocked_n = if N <= 2 {
         64
-    } else if N <= 8 {
-        64
+    } else if N <= 4 {
+        36
     } else {
-        48
+        28
     };
     if n >= min_blocked_n {
-        let nb_max = if n >= 80 { 24 } else { 16 };
+        let nb_max = if n >= 96 {
+            24
+        } else if n >= 48 {
+            16
+        } else {
+            12
+        };
         let mut x_mat = vec![F::zero(); m * nb_max];
         let mut y_mat = vec![F::zero(); n * nb_max];
         let mut vx_row = vec![F::zero(); m * (2 * nb_max)];
         let mut yu_row = vec![F::zero(); n * (2 * nb_max)];
         let mut c_pair = vec![F::zero(); 2 * nb_max];
-        let mut u_panel = vec![F::zero(); nb_max * n];
+        let mut vx_panel = vec![F::zero(); m * (2 * nb_max)];
+        let mut yu_panel = vec![F::zero(); (2 * nb_max) * n];
+        let mut gemm_scratch = Vec::new();
         let mut t1 = vec![F::zero(); nb_max];
         let mut t2 = vec![F::zero(); nb_max];
         let mut row_tile = Vec::with_capacity(8 * n);
         let mut i = 0usize;
-        while n - i > nb_max {
-            let nb = nb_max;
+        while n - i >= 20 {
+            let nb = nb_max.min((n - i) / 2);
+            if nb < 8 {
+                break;
+            }
             let bm = m - i;
             let bn = n - i;
             reduce_bidiagonal_panel(
@@ -622,44 +738,40 @@ pub(super) fn reduce_bidiagonal<const N: usize>(
             );
             let tm = bm - nb;
             let tn = bn - nb;
-            // Pack A[i..i+nb, i+nb..n] into contiguous nb × tn buffer for GEMM 2.
-            for c in 0..tn {
-                let src_off = i + (i + nb + c) * m;
-                u_panel[c * nb..(c + 1) * nb].copy_from_slice(&a[src_off..src_off + nb]);
+            let k2 = 2 * nb;
+            // Fused trailing update via ONE 2*nb-wide Level-3 RNS-BLAS GEMM:
+            //   A22 -= [A[i+nb..m, i..i+nb], X[nb..bm, 0..nb]] * [Y[nb..bn, 0..nb]^T; A[i..i+nb, i+nb..n]]
+            // Halves CRT reconstructions and A22 accumulation passes vs two separate GEMMs.
+            for p in 0..nb {
+                let v_src = (i + nb) + (i + p) * m;
+                vx_panel[p * tm..(p + 1) * tm].copy_from_slice(&a[v_src..v_src + tm]);
+                let x_src = nb + p * bm;
+                vx_panel[(nb + p) * tm..(nb + p + 1) * tm]
+                    .copy_from_slice(&x_mat[x_src..x_src + tm]);
             }
-            // Trailing update via two Level-3 RNS-BLAS GEMMs:
-            //   A22 -= A[i+nb..m, i..i+nb] * Y[nb..bn, 0..nb]^T
-            //   A22 -= X[nb..bm, 0..nb] * A[i..i+nb, i+nb..n]
-            let (a_left, a_right) = a.split_at_mut((i + nb) * m);
-            F::xgemm(
-                b'N',
-                b'T',
-                tm as i32,
-                tn as i32,
-                nb as i32,
-                -F::one(),
-                &a_left[(i + nb) + i * m..],
-                m as i32,
-                &y_mat[nb..bn * nb],
-                bn as i32,
-                F::one(),
-                &mut a_right[i + nb..],
-                m as i32,
-            );
-            F::xgemm(
+            for c in 0..tn {
+                let dst = &mut yu_panel[c * k2..(c + 1) * k2];
+                for p in 0..nb {
+                    dst[p] = y_mat[(nb + c) + p * bn];
+                }
+                let u_src = i + (i + nb + c) * m;
+                dst[nb..k2].copy_from_slice(&a[u_src..u_src + nb]);
+            }
+            svd_rns_gemm(
                 b'N',
                 b'N',
-                tm as i32,
-                tn as i32,
-                nb as i32,
-                -F::one(),
-                &x_mat[nb..bm * nb],
-                bm as i32,
-                &u_panel[..nb * tn],
-                nb as i32,
-                F::one(),
-                &mut a_right[i + nb..],
-                m as i32,
+                tm,
+                tn,
+                k2,
+                true,
+                true,
+                &vx_panel[..tm * k2],
+                tm,
+                &yu_panel[..k2 * tn],
+                k2,
+                &mut a[(i + nb) + (i + nb) * m..],
+                m,
+                &mut gemm_scratch,
             );
             // Restore diagonal and superdiagonal values overwritten by unit 1s during panel.
             for j in 0..nb {
@@ -1648,20 +1760,22 @@ pub(super) fn build_wy_t<const N: usize>(
         if z.len() < nb {
             z.resize(nb, F::zero());
         }
-        let used_rns = F::xgemm_upper_exact(
-            b'T',
-            b'N',
-            nb,
-            nb,
-            len,
-            &v[..len * nb],
-            len,
-            &v[..len * nb],
-            len,
-            &mut g_upper[..tri],
-            None,
-            None,
-        );
+        let used_rns = (nb >= 10 && len >= 20 && N >= 4)
+            && super::super::rns_blas::gemm(
+                b'T',
+                b'N',
+                nb,
+                nb,
+                len,
+                &v[..len * nb],
+                len,
+                &v[..len * nb],
+                len,
+                true,
+                None,
+                &mut g_upper[..tri],
+                None,
+            );
         for j in (0..nb).rev() {
             let tau = taus[j];
             t_mat[j + j * nb] = tau;
@@ -1737,10 +1851,16 @@ pub(super) fn apply_reflectors<const N: usize>(
     uc: usize,
     v: &mut [F<N>],
 ) {
-    const WY_NB: usize = 64;
-    let wy_min_n = if N <= 4 { 56 } else { 40 };
-    let wy_left = uc >= 24 && m >= wy_min_n && n > 16;
-    let tail_start = if wy_left { n.saturating_sub(12) } else { 0 };
+    const WY_NB: usize = 48;
+    let wy_min_n = if N <= 2 {
+        56
+    } else if N <= 4 {
+        32
+    } else {
+        24
+    };
+    let wy_left = uc >= 16 && m >= wy_min_n && n > 12;
+    let tail_start = if wy_left { n.saturating_sub(8) } else { 0 };
     if uc > 0 {
         reflector_chain(u, m, uc, &left[tail_start..n], |j| {
             let k = tail_start + j;
@@ -1749,12 +1869,18 @@ pub(super) fn apply_reflectors<const N: usize>(
     }
     if wy_left {
         crate::algebra::scratch::with_scratch(
-            |(v_blk, t_mat, w1, w2): &mut (Vec<F<N>>, Vec<F<N>>, Vec<F<N>>, Vec<F<N>>)| {
+            |(v_blk, t_mat, w1, w2, g_scratch): &mut (
+                Vec<F<N>>,
+                Vec<F<N>>,
+                Vec<F<N>>,
+                Vec<F<N>>,
+                Vec<F<N>>,
+            )| {
                 v_blk.resize(m * WY_NB, F::zero());
                 t_mat.resize(WY_NB * WY_NB, F::zero());
                 w1.resize(WY_NB * uc, F::zero());
                 w2.resize(WY_NB * uc.max(m), F::zero());
-                let max_nb_u = WY_NB.min((m / 2).max(24));
+                let max_nb_u = WY_NB.min((m / 2).max(16));
                 let mut k_end = tail_start;
                 while k_end > 0 {
                     let blocks = k_end.div_ceil(max_nb_u);
@@ -1769,82 +1895,87 @@ pub(super) fn apply_reflectors<const N: usize>(
                         dst[j + 1..len].copy_from_slice(&a[k + 1 + k * m..m + k * m]);
                     }
                     build_wy_t(&v_blk[..len * nb], len, nb, &left[k0..k0 + nb], t_mat);
-                    F::xgemm(
+                    svd_rns_gemm(
                         b'T',
                         b'N',
-                        nb as i32,
-                        uc as i32,
-                        len as i32,
-                        F::one(),
+                        nb,
+                        uc,
+                        len,
+                        false,
+                        false,
                         &v_blk[..len * nb],
-                        len as i32,
+                        len,
                         &u[k0..],
-                        m as i32,
-                        F::zero(),
+                        m,
                         &mut w1[..nb * uc],
-                        nb as i32,
+                        nb,
+                        g_scratch,
                     );
                     if len < uc {
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'N',
                             b'N',
-                            len as i32,
-                            nb as i32,
-                            nb as i32,
-                            F::one(),
+                            len,
+                            nb,
+                            nb,
+                            false,
+                            false,
                             &v_blk[..len * nb],
-                            len as i32,
+                            len,
                             &t_mat[..nb * nb],
-                            nb as i32,
-                            F::zero(),
+                            nb,
                             &mut w2[..len * nb],
-                            len as i32,
+                            len,
+                            g_scratch,
                         );
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'N',
                             b'N',
-                            len as i32,
-                            uc as i32,
-                            nb as i32,
-                            -F::one(),
+                            len,
+                            uc,
+                            nb,
+                            true,
+                            true,
                             &w2[..len * nb],
-                            len as i32,
+                            len,
                             &w1[..nb * uc],
-                            nb as i32,
-                            F::one(),
+                            nb,
                             &mut u[k0..],
-                            m as i32,
+                            m,
+                            g_scratch,
                         );
                     } else {
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'N',
                             b'N',
-                            nb as i32,
-                            uc as i32,
-                            nb as i32,
-                            F::one(),
+                            nb,
+                            uc,
+                            nb,
+                            false,
+                            false,
                             &t_mat[..nb * nb],
-                            nb as i32,
+                            nb,
                             &w1[..nb * uc],
-                            nb as i32,
-                            F::zero(),
+                            nb,
                             &mut w2[..nb * uc],
-                            nb as i32,
+                            nb,
+                            g_scratch,
                         );
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'N',
                             b'N',
-                            len as i32,
-                            uc as i32,
-                            nb as i32,
-                            -F::one(),
+                            len,
+                            uc,
+                            nb,
+                            true,
+                            true,
                             &v_blk[..len * nb],
-                            len as i32,
+                            len,
                             &w2[..nb * uc],
-                            nb as i32,
-                            F::one(),
+                            nb,
                             &mut u[k0..],
-                            m as i32,
+                            m,
+                            g_scratch,
                         );
                     }
                     k_end = k0;
@@ -1854,9 +1985,9 @@ pub(super) fn apply_reflectors<const N: usize>(
     }
     if !v.is_empty() {
         let total_r = n.saturating_sub(1);
-        let wy_right = n >= wy_min_n && total_r > 16;
+        let wy_right = n >= wy_min_n && total_r > 12;
         let tail_start = if wy_right {
-            total_r.saturating_sub(12)
+            total_r.saturating_sub(8)
         } else {
             0
         };
@@ -1875,12 +2006,18 @@ pub(super) fn apply_reflectors<const N: usize>(
         });
         if wy_right {
             crate::algebra::scratch::with_scratch(
-                |(v_blk, t_mat, w1, w2): &mut (Vec<F<N>>, Vec<F<N>>, Vec<F<N>>, Vec<F<N>>)| {
+                |(v_blk, t_mat, w1, w2, g_scratch): &mut (
+                    Vec<F<N>>,
+                    Vec<F<N>>,
+                    Vec<F<N>>,
+                    Vec<F<N>>,
+                    Vec<F<N>>,
+                )| {
                     v_blk.resize(n * WY_NB, F::zero());
                     t_mat.resize(WY_NB * WY_NB, F::zero());
                     w1.resize(WY_NB * n, F::zero());
-                    w2.resize(WY_NB * n, F::zero());
-                    let max_nb_v = WY_NB.min((n / 2).max(24));
+                    w2.resize(n * WY_NB, F::zero());
+                    let max_nb_v = WY_NB.min((n / 2).max(16));
                     let mut k_end = tail_start;
                     while k_end > 0 {
                         let blocks = k_end.div_ceil(max_nb_v);
@@ -1898,50 +2035,53 @@ pub(super) fn apply_reflectors<const N: usize>(
                             }
                         }
                         build_wy_t(&v_blk[..len * nb], len, nb, &right[k0..k0 + nb], t_mat);
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'N',
                             b'N',
-                            len as i32,
-                            nb as i32,
-                            nb as i32,
-                            F::one(),
+                            len,
+                            nb,
+                            nb,
+                            false,
+                            false,
                             &v_blk[..len * nb],
-                            len as i32,
+                            len,
                             &t_mat[..nb * nb],
-                            nb as i32,
-                            F::zero(),
+                            nb,
                             &mut w2[..len * nb],
-                            len as i32,
+                            len,
+                            g_scratch,
                         );
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'T',
                             b'N',
-                            nb as i32,
-                            n as i32,
-                            len as i32,
-                            F::one(),
+                            nb,
+                            n,
+                            len,
+                            false,
+                            false,
                             &v_blk[..len * nb],
-                            len as i32,
+                            len,
                             &v[r0..],
-                            n as i32,
-                            F::zero(),
+                            n,
                             &mut w1[..nb * n],
-                            nb as i32,
+                            nb,
+                            g_scratch,
                         );
-                        F::xgemm(
+                        svd_rns_gemm(
                             b'N',
                             b'N',
-                            len as i32,
-                            n as i32,
-                            nb as i32,
-                            -F::one(),
+                            len,
+                            n,
+                            nb,
+                            true,
+                            true,
                             &w2[..len * nb],
-                            len as i32,
+                            len,
                             &w1[..nb * n],
-                            nb as i32,
-                            F::one(),
+                            nb,
                             &mut v[r0..],
-                            n as i32,
+                            n,
+                            g_scratch,
                         );
                         k_end = k0;
                     }

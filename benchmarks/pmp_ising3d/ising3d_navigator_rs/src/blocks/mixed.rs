@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const HELP: &str = "ising3d_navigator --generate-mixed --lambda 11|27|35 --output FILE.xml
+const HELP: &str = "ising3d_navigator --generate-mixed --lambda 11|27|35|43 --output FILE.xml
     [--precision 1216] [--threads N] [--delta-sigma 0.5181489] [--delta-epsilon 1.412625]
 Free OPE ratio, k_max=40, scalar gaps at 3. The isolated block has size 2.";
 
@@ -83,7 +83,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => return Err(format!("unknown option {key}").into()),
         }
     }
-    if !matches!(lambda, 11 | 27 | 35)
+    if !matches!(lambda, 11 | 27 | 35 | 43)
         || bits != 1216
         || dest.extension().and_then(|x| x.to_str()) != Some("xml")
     {
