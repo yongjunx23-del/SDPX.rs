@@ -45,6 +45,23 @@ pub struct BlockCertReport<T: Scalar> {
     pub parity_pivots: Vec<Option<T>>,
 }
 
+/// Returns true iff `x` is finite and either exact zero or normal (`|x| >= min_positive_value()`),
+/// preventing silent subnormal significand loss from corrupting certification bounds.
+#[inline]
+fn is_normal_or_zero<T: Scalar>(x: T) -> bool {
+    if !x.is_finite() {
+        return false;
+    }
+    let a = x.abs();
+    a == T::zero() || a >= T::min_positive_value()
+}
+
+/// Returns true iff `x` is strictly positive, finite, and normal (`x >= min_positive_value()`).
+#[inline]
+fn is_normal_pos<T: Scalar>(x: T) -> bool {
+    x.is_finite() && x >= T::min_positive_value()
+}
+
 fn vec_norm<T: Scalar>(v: &[T]) -> T {
     let mut max_abs = T::zero();
     for &x in v {
@@ -178,21 +195,24 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
         T::zero()
     };
     let eig_lb = hat_lb * scale;
-    if !eig_lb.is_finite() {
+    if !is_normal_pos(eig_lb) {
         return None;
     }
     Some((min_rel_pivot, eig_lb))
 }
 
 /// Factor SPD sample Gram `G` (scaled by its max diagonal) and return
-/// `(scale, L_hat, ||L_G^{-1}||_F)`.
-fn factor_sample_gram<T: Scalar>(g: &[T], np: usize) -> Option<(T, Vec<T>, T)> {
+/// `(scale, L_hat, ||L_hat^{-1}||_F^2, ||L_G^{-1}||_F)`.
+fn factor_sample_gram<T: Scalar>(g: &[T], np: usize) -> Option<(T, Vec<T>, T, T)> {
     let (scale, l, _min_rel_pivot, inv_frob_sq) = scaled_cholesky_with_inv_frob_sq(g, np, false)?;
-    let inv_frob = (inv_frob_sq / scale).sqrt();
-    if !(inv_frob > T::zero()) || !inv_frob.is_finite() {
+    if !is_normal_pos(scale) {
         return None;
     }
-    Some((scale, l, inv_frob))
+    let inv_frob = (inv_frob_sq / scale).sqrt();
+    if !is_normal_pos(inv_frob) {
+        return None;
+    }
+    Some((scale, l, inv_frob_sq, inv_frob))
 }
 
 /// Forward-solve `L_hat u = rhs` (returns `None` on non-finite entry).
@@ -295,9 +315,16 @@ fn eval_pair_sample<T: Scalar>(
         return Some((T::zero(), T::zero()));
     }
 
-    let q_scale_sq = q_max * q_max;
-    let scale = y_max * q_scale_sq;
-    if !(scale > T::zero()) || !scale.is_finite() {
+    // Exponent-safe scaling: `e(y_max * q_max)` is the midpoint of `e(y_max)` and
+    // `e(y_max * q_max^2)`, so multiplying `(y_max * q_max) * q_max` avoids subnormal
+    // precision loss when `q_max^2` alone would underflow into the subnormal range
+    // (e.g. `q_max ~ 2^-537`, `y_max ~ 2^1022`). Require normal intermediates throughout.
+    if !is_normal_pos(q_max) || !is_normal_pos(y_max) {
+        return None;
+    }
+    let yq = y_max * q_max;
+    let scale = yq * q_max;
+    if !is_normal_pos(yq) || !is_normal_pos(scale) {
         return None;
     }
 
@@ -324,10 +351,10 @@ fn eval_pair_sample<T: Scalar>(
     }
     let val = val_scaled * scale;
     let abs_sum = abs_scaled * scale;
-    if !val.is_finite()
-        || !abs_sum.is_finite()
-        || (val_scaled != T::zero() && val == T::zero())
-        || (abs_scaled > T::zero() && abs_sum == T::zero())
+    if !is_normal_or_zero(val)
+        || !is_normal_or_zero(abs_sum)
+        || (val_scaled != T::zero() && !is_normal_pos(val.abs()))
+        || (abs_scaled > T::zero() && !is_normal_pos(abs_sum))
     {
         return None;
     }
@@ -389,7 +416,7 @@ pub fn correct_and_verify_block_group<T: Scalar>(
             }
         }
     }
-    let (g_scale, g_lhat, g_inv_frob) =
+    let (g_scale, g_lhat, g_hat_inv_frob_sq, g_inv_frob) =
         factor_sample_gram(&g, np).ok_or("sample Gram system is singular")?;
     let g_scale_sqrt = g_scale.sqrt();
 
@@ -399,11 +426,10 @@ pub fn correct_and_verify_block_group<T: Scalar>(
     let eps = T::epsilon();
     let rel_tol = eps.sqrt().min(T::from_f64(1e-6).unwrap());
 
-    // Rigorous Neumann-series guard on sample Gram formation/factorization error:
-    // if ||L_hat^{-1}||_F^2 * ||Delta G||_F >= 1/2, the computed inverse norm bound
-    // cannot rigorously bound ||G^{-1}||_2 (e.g. near-collinear bases at low precision).
-    let g_err_bound = eval_ops * T::from_usize(np).unwrap() * eps * g_scale;
-    let g_cond_err = (g_inv_frob * g_inv_frob) * g_err_bound;
+    // Rigorous scale-invariant Neumann-series guard on sample Gram formation/factorization error:
+    // ||L_G^{-1}||_F^2 * ||Delta G||_F = ||L_hat^{-1}||_F^2 * (eval_ops * np * eps).
+    // If >= 1/2, the computed inverse norm bound cannot rigorously bound ||G^{-1}||_2.
+    let g_cond_err = g_hat_inv_frob_sq * (eval_ops * T::from_usize(np).unwrap() * eps);
     if !g_cond_err.is_finite() || g_cond_err >= half {
         return Err("sample Gram matrix is too ill-conditioned for rigorous certification");
     }
@@ -515,8 +541,8 @@ pub fn correct_and_verify_block_group<T: Scalar>(
                 let err_k = eval_ops * eps * abs_sum;
                 if !diff.is_finite()
                     || !abs_sum.is_finite()
-                    || !err_k.is_finite()
-                    || (abs_sum > T::zero() && !(err_k > T::zero()))
+                    || !is_normal_or_zero(err_k)
+                    || (abs_sum > T::zero() && !is_normal_pos(err_k))
                 {
                     residuals_ok = false;
                 }
@@ -568,9 +594,9 @@ pub fn correct_and_verify_block_group<T: Scalar>(
                     let eval_err_norm = vec_norm(&eval_err);
                     let round_term = g_inv_frob * eval_err_norm;
                     let pair_rem = exact_term + round_term;
-                    if !pair_rem.is_finite()
-                        || (u_norm > T::zero() && !(exact_term > T::zero()))
-                        || (eval_err_norm > T::zero() && !(round_term > T::zero()))
+                    if !is_normal_or_zero(pair_rem)
+                        || (u_norm > T::zero() && !is_normal_pos(exact_term))
+                        || (eval_err_norm > T::zero() && !is_normal_pos(round_term))
                     {
                         residuals_ok = false;
                         rem_terms.push(T::infinity());
@@ -832,6 +858,66 @@ mod tests {
         assert!(
             !rep2.certified,
             "must reject underflowing quadratic form evaluation: {rep2:?}"
+        );
+
+        // Codex subnormal-square counterexamples:
+        // (a) u = 2^-54, a = (9/8)*2^-537, Y1 = u*I_2, Y2 = [2^1022], targets = u*[5, 5, 22].
+        // Exact PSD requires T_3 <= 2*(T_1 + T_2) = 20*u < 22*u, so infeasible.
+        let u = 2.0f64.powi(-54);
+        let a1 = 1.125 * 2.0f64.powi(-537);
+        let q1_p0 = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let q1_p1 = [a1, a1, 2.0 * a1];
+        let mut y1_p0 = [u, 0.0, 0.0, u];
+        let mut y1_p1 = [2.0f64.powi(1022)];
+        let targets_sub1 = [5.0 * u, 5.0 * u, 22.0 * u];
+        let mut parts_sub1 = [
+            ParityGram {
+                h: 2,
+                side: 2,
+                basis_col_major: &q1_p0,
+                y: &mut y1_p0,
+            },
+            ParityGram {
+                h: 1,
+                side: 1,
+                basis_col_major: &q1_p1,
+                y: &mut y1_p1,
+            },
+        ];
+        let rep_sub1 =
+            correct_and_verify_block_group(1, 3, &targets_sub1, &mut parts_sub1).unwrap();
+        assert!(
+            !rep_sub1.certified,
+            "must reject infeasible targets when q_max^2 would be subnormal (9/8*2^-537): {rep_sub1:?}"
+        );
+
+        // (b) t = 2^-55, a = 19*2^-541, Y1 = t*I_2, Y2 = [2^1020], targets = t*[3, 3, 14].
+        // Exact PSD requires T_3 <= 2*(T_1 + T_2) = 12*t < 14*t, so infeasible.
+        let t = 2.0f64.powi(-55);
+        let a2 = 19.0 * 2.0f64.powi(-541);
+        let q2_p1 = [a2, a2, 2.0 * a2];
+        let mut y2_p0 = [t, 0.0, 0.0, t];
+        let mut y2_p1 = [2.0f64.powi(1020)];
+        let targets_sub2 = [3.0 * t, 3.0 * t, 14.0 * t];
+        let mut parts_sub2 = [
+            ParityGram {
+                h: 2,
+                side: 2,
+                basis_col_major: &q1_p0,
+                y: &mut y2_p0,
+            },
+            ParityGram {
+                h: 1,
+                side: 1,
+                basis_col_major: &q2_p1,
+                y: &mut y2_p1,
+            },
+        ];
+        let rep_sub2 =
+            correct_and_verify_block_group(1, 3, &targets_sub2, &mut parts_sub2).unwrap();
+        assert!(
+            !rep_sub2.certified,
+            "must reject infeasible targets when q_max^2 would be subnormal (19*2^-541): {rep_sub2:?}"
         );
     }
 }
