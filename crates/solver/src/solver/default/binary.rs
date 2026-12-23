@@ -491,7 +491,24 @@ impl<T: FloatT> BinaryProblem<T> {
 
     /// Write a conic problem to `.sdpxb` binary format.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn write_parts(
+        writer: impl Write,
+        P: &CscMatrix<T>,
+        q: &[T],
+        A: &CscMatrix<T>,
+        b: &[T],
+        cones: &[SupportedConeT],
+        sampled: &[SampledBlock<T>],
+        settings_json: &[u8],
+        opts: BinaryOptions,
+    ) -> Result<(), SolverError> {
+        Self::write_parts_with_meta(writer, P, q, A, b, cones, sampled, settings_json, &[], opts)
+    }
+
+    /// Write `.sdpxb` binary parts with optional trailing sampled metadata JSON.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_parts_with_meta(
         mut writer: impl Write,
         P: &CscMatrix<T>,
         q: &[T],
@@ -500,6 +517,7 @@ impl<T: FloatT> BinaryProblem<T> {
         cones: &[SupportedConeT],
         sampled: &[SampledBlock<T>],
         settings_json: &[u8],
+        sampled_meta_json: &[u8],
         opts: BinaryOptions,
     ) -> Result<(), SolverError> {
         let n = q.len();
@@ -552,6 +570,9 @@ impl<T: FloatT> BinaryProblem<T> {
         if !sampled.is_empty() {
             flags |= FLAG_HAS_SAMPLED;
         }
+        if !sampled_meta_json.is_empty() {
+            flags |= FLAG_HAS_SAMPLED_META;
+        }
 
         let mut hdr = [0u8; HEADER_BYTES];
         hdr[0..8].copy_from_slice(SDPXB_MAGIC);
@@ -581,6 +602,10 @@ impl<T: FloatT> BinaryProblem<T> {
         }
         if !settings_bytes.is_empty() {
             writer.write_all(settings_bytes)?;
+        }
+        if !sampled_meta_json.is_empty() {
+            writer.write_all(&(sampled_meta_json.len() as u64).to_le_bytes())?;
+            writer.write_all(sampled_meta_json)?;
         }
         Ok(())
     }
@@ -684,6 +709,32 @@ impl<T: FloatT + serde::Serialize + serde::de::DeserializeOwned> super::JsonProb
     /// Write this problem in `.sdpxb` binary format using precision-appropriate defaults.
     pub fn write_binary(&self, writer: impl Write) -> Result<(), SolverError> {
         self.write_binary_with(writer, BinaryOptions::default_for::<T>())
+    }
+
+    /// Write this problem in `.sdpxb` binary format with embedded sampled metadata JSON.
+    pub fn write_binary_with_meta(
+        &self,
+        writer: impl Write,
+        sampled_meta_json: &[u8],
+    ) -> Result<(), SolverError> {
+        let opts = BinaryOptions::default_for::<T>();
+        let settings_json = if opts.include_settings {
+            serde_json::to_vec(&self.settings)?
+        } else {
+            Vec::new()
+        };
+        BinaryProblem::write_parts_with_meta(
+            writer,
+            &self.P,
+            &self.q,
+            &self.A,
+            &self.b,
+            &self.cones,
+            &self.sampled,
+            &settings_json,
+            sampled_meta_json,
+            opts,
+        )
     }
 
     /// Write this problem in `.sdpxb` binary format with explicit encoding options.
