@@ -665,7 +665,11 @@ where
             } else {
                 T::zero()
             };
-            let mu_raw = (sz_warm + self.τ * self.κ) / T::from_usize(deg_old + 1).unwrap();
+            let mu_raw = if self.fixed_tau && deg_old > 0 {
+                sz_warm / T::from_usize(deg_old).unwrap()
+            } else {
+                (sz_warm + self.τ * self.κ) / T::from_usize(deg_old + 1).unwrap()
+            };
             let mu_warm = T::min(T::max(mu_raw, T::epsilon().sqrt()), (1e6).as_T());
             let scale = mu_warm.sqrt();
 

@@ -24,6 +24,59 @@ fn pack<T: FloatT>(data: &[T], side: usize, out: &mut [T]) {
     mat_to_svec(out, &m);
 }
 
+/// Exact-accumulated single-rounded evaluation of
+/// `q_p + sum(extra_terms) + sum_{i in col} lin.nzval[i] * z[lin.rowval[i]]`.
+/// Uses `Scalar::dot_slices` (exact superaccumulator / `mpfr_sum` on MPFR;
+/// widened `Bits256` exact dot on `f64`) so catastrophic cancellation in short
+/// or long columns never corrupts dual certification.
+fn exact_col_stationarity<T: FloatT>(
+    q_p: T,
+    extra_terms: &[T],
+    lin: &CscMatrix<T>,
+    col: usize,
+    z: &[T],
+) -> T {
+    let range = lin.colptr[col]..lin.colptr[col + 1];
+    let cap = 1 + extra_terms.len() + range.len();
+    if T::IS_MPFR {
+        let mut a = Vec::with_capacity(cap);
+        let mut b = Vec::with_capacity(cap);
+        let one = T::one();
+        a.push(q_p);
+        b.push(one);
+        for &t in extra_terms {
+            a.push(t);
+            b.push(one);
+        }
+        for idx in range {
+            a.push(lin.nzval[idx]);
+            b.push(z[lin.rowval[idx]]);
+        }
+        T::dot_slices(&a, &b)
+    } else {
+        use num_traits::{FromPrimitive, ToPrimitive};
+        use sdpx_arithmetic::{Bits256, Scalar};
+        let mut a = Vec::with_capacity(cap);
+        let mut b = Vec::with_capacity(cap);
+        let one = Bits256::from_f64(1.0).unwrap();
+        let to_b = |v: T| {
+            Bits256::from_f64(v.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(Bits256::nan)
+        };
+        a.push(to_b(q_p));
+        b.push(one);
+        for &t in extra_terms {
+            a.push(to_b(t));
+            b.push(one);
+        }
+        for idx in range {
+            a.push(to_b(lin.nzval[idx]));
+            b.push(to_b(z[lin.rowval[idx]]));
+        }
+        let exact = Bits256::dot_slices(&a, &b);
+        T::from_f64(exact.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(T::nan)
+    }
+}
+
 impl<T: FloatT> SampledOperator<T> {
     /// Attempt to construct and rigorously certify a corrected original-coordinate
     /// dual witness `z_corr` satisfying `q + A^T z_corr = 0` and dual cone
@@ -108,10 +161,7 @@ impl<T: FloatT> SampledOperator<T> {
             col_abs_scale[p] = s;
         }
 
-        let lin_col = |p: usize| {
-            (lin.colptr[p]..lin.colptr[p + 1])
-                .fold(q[p], |acc, i| acc + lin.nzval[i] * z[lin.rowval[i]])
-        };
+        let lin_col = |p: usize| exact_col_stationarity(q[p], &[], lin, p, z);
 
         for (col_start, block_indices) in groups {
             if col_start < prev_col_end {
@@ -212,22 +262,78 @@ impl<T: FloatT> SampledOperator<T> {
             }
         }
 
-        // Re-evaluate EVERY stationarity equation q + A^T z_corr = 0 using the
-        // full original SampledOperator (including uncovered and linear-only columns).
-        let mut r_full = q.to_vec();
+        // Re-evaluate EVERY stationarity equation q + A^T z_corr = 0 using exact
+        // joint accumulation over q[p], all sampled PSD adjoint terms, and all
+        // linear CSC entries (including short <4-nnz columns and uncovered columns).
         let mut work = SampledWorkspace::new(self);
-        self.apply_transpose(&mut r_full, &z_corr, T::one(), T::one(), &mut work);
+        let mut psd_terms: Vec<Vec<T>> = vec![Vec::new(); lin.n];
+        for (b, w) in self.blocks.iter().zip(&mut work.blocks) {
+            w.adjoint_terms(b, block_rows(b, &z_corr), T::one(), |i, term| {
+                psd_terms[b.column_start + i].push(term);
+            });
+        }
 
         let strict_tol = tol_feas.min(T::epsilon().sqrt()).min((1e-6).as_T());
         for p in 0..lin.n {
-            if !r_full[p].is_finite() || !col_abs_scale[p].is_finite() {
+            let r_p = exact_col_stationarity(q[p], &psd_terms[p], lin, p, &z_corr);
+            if !r_p.is_finite() || !col_abs_scale[p].is_finite() {
                 return None;
             }
-            if r_full[p].abs() > strict_tol * col_abs_scale[p] {
+            if r_p.abs() > strict_tol * col_abs_scale[p] {
                 return None;
             }
         }
 
         Some(z_corr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_traits::{FromPrimitive, One};
+    use sdpx_arithmetic::Bits256;
+
+    #[test]
+    fn dual_jump_rejects_infeasible_witness_under_catastrophic_cancellation() {
+        // Codex C-N1 256-bit counterexample with H = 2^300 and short (<=3 nnz) columns.
+        let one = Bits256::one();
+        let two = Bits256::from_u64(2).unwrap();
+        let three = Bits256::from_u64(3).unwrap();
+        let half = one / two;
+        let h = one.scale_pow2(300);
+        let a_lin = CscMatrix::new(
+            6,
+            3,
+            vec![0, 3, 6, 7],
+            vec![0, 1, 2, 0, 1, 2, 1],
+            vec![h, -h, -one, -h, h, -one, one],
+        );
+        let q = vec![-three, half, two];
+        let blocks: Vec<SampledBlock<Bits256>> = (0..3)
+            .map(|bi| SampledBlock {
+                row_start: 3 + bi,
+                column_start: bi,
+                dim: 1,
+                basis_rows: 1,
+                basis_cols: 1,
+                basis: vec![one],
+                weights: vec![-one],
+            })
+            .collect();
+        let op = SampledOperator::new(a_lin, blocks).unwrap();
+        let cones = vec![
+            SupportedConeT::ZeroConeT(3),
+            SupportedConeT::PSDTriangleConeT(1),
+            SupportedConeT::PSDTriangleConeT(1),
+            SupportedConeT::PSDTriangleConeT(1),
+        ];
+        // z_eq = -y = (-1, -1, -1); initial Gram values (1, 1, 1).
+        let z = vec![-one, -one, -one, one, one, one];
+        assert!(
+            op.dual_jump(&q, &z, &cones, Bits256::from_f64(1e-12).unwrap())
+                .is_none(),
+            "dual_jump must reject infeasible witness despite 2^300 cancellation"
+        );
     }
 }

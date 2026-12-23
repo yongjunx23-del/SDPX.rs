@@ -229,11 +229,11 @@ fn ldl_rec<T: FloatT>(
     // `n >= 512`, each rank solves only its `n2 / P` rows (100% independent)
     // and gathers row-major `W21` across ranks on the MPI control thread.
     let low: Vec<usize> = first[n1..].iter().map(|&f| f.min(n1)).collect();
-    let mut w = zeros(n2 * n1, ways);
+    let mut w = run_on_pool(pool, || zeros(n2 * n1, ways));
     if let Some(w_mpi) = mpi_world {
         let row_ranges = crate::mpi::ranges(n2, w_mpi.size());
         let (r0, rlen) = row_ranges[w_mpi.rank()];
-        let mut my_rm = zeros(rlen * n1, ways);
+        let mut my_rm = run_on_pool(pool, || zeros(rlen * n1, ways));
         if rlen > 0 {
             run_on_pool(pool, || {
                 let mut my_w = zeros(rlen * n1, ways);
@@ -270,7 +270,7 @@ fn ldl_rec<T: FloatT>(
         }
         let elem_ranges: Vec<(usize, usize)> =
             row_ranges.iter().map(|&(o, l)| (o * n1, l * n1)).collect();
-        let mut all_rm = zeros(n2 * n1, ways);
+        let mut all_rm = run_on_pool(pool, || zeros(n2 * n1, ways));
         w_mpi.gather_slice(&my_rm, &elem_ranges, &mut all_rm);
         drop(my_rm);
         run_on_pool(pool, || {
@@ -395,7 +395,7 @@ fn ldl_rec<T: FloatT>(
             });
         }
         drop(w);
-        let mut all_tri = zeros(off, ways);
+        let mut all_tri = run_on_pool(pool, || zeros(off, ways));
         w_mpi.gather_slice(&my_tri, &tri_ranges, &mut all_tri);
         drop(my_tri);
         let add_sign = homogenous && all_neg;

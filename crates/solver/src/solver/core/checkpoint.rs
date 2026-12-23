@@ -133,6 +133,12 @@ impl<T: FloatT> Checkpoint<T> {
         };
         let conv_vec = |vs: &[T]| -> io::Result<Vec<U>> { vs.iter().map(conv).collect() };
         let conv_pos_vec = |vs: &[T]| -> io::Result<Vec<U>> { vs.iter().map(conv_pos).collect() };
+        let tau = conv_pos(&self.tau)?;
+        let kappa = conv_pos(&self.kappa)?;
+        let c = conv_pos(&self.c)?;
+        if !(U::recip(tau).is_finite() && U::recip(c).is_finite()) {
+            return Err(bad("checkpoint homogenization or scaling reciprocal overflowed"));
+        }
         Ok(Checkpoint {
             // Force value-remap warm start rather than exact same-precision continuation.
             structure: self.structure,
@@ -141,9 +147,9 @@ impl<T: FloatT> Checkpoint<T> {
             presolved: self.presolved,
             fixed_tau: self.fixed_tau,
             cones: self.cones.clone(),
-            tau: conv_pos(&self.tau)?,
-            kappa: conv_pos(&self.kappa)?,
-            c: conv_pos(&self.c)?,
+            tau,
+            kappa,
+            c,
             x: conv_vec(&self.x)?,
             s: conv_vec(&self.s)?,
             z: conv_vec(&self.z)?,
@@ -717,7 +723,7 @@ fn checkpoint_v1_wire_roundtrip_and_row_map_validation() {
 #[test]
 fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
     use num_traits::{FromPrimitive, One};
-    use sdpx_arithmetic::{Bits128, Bits256};
+    use sdpx_arithmetic::{Bits128, Bits256, Scalar};
 
     // Binary widening f64(0.1) -> Bits128 must match exact IEEE-754 dyadic value,
     // not decimal "0.1".
@@ -742,6 +748,30 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
     let ck128 = ck64.cast_precision::<Bits128>().unwrap();
     assert!(ck128.fixed_tau);
     assert_eq!(ck128.x[0], Bits128::from_f64(0.1f64).unwrap());
+
+    // Extreme MPFR exponent near `emin` (`Bits128::min_positive_value()`) must
+    // widen into `Bits256` with the exact exponent (no clamping error).
+    let min128 = Bits128::min_positive_value();
+    let ck_min = Checkpoint::<Bits128> {
+        structure: 1,
+        values: 2,
+        iter: 5,
+        presolved: false,
+        fixed_tau: true,
+        cones: Some(vec![SupportedConeT::NonnegativeConeT(1)]),
+        tau: Bits128::one(),
+        kappa: Bits128::one(),
+        c: Bits128::one(),
+        x: vec![min128],
+        s: vec![Bits128::one()],
+        z: vec![Bits128::one()],
+        d: vec![Bits128::one()],
+        e: vec![Bits128::one()],
+        soc3_boosts: Vec::new(),
+        lin_shifts: Vec::new(),
+    };
+    let ck_min256 = ck_min.cast_precision::<Bits256>().unwrap();
+    assert_eq!(ck_min256.x[0], Bits256::min_positive_value());
 
     // Narrowing MPFR kappa = 1e-400 -> f64 underflows to 0 and must be rejected.
     let tiny = "1e-400".parse::<Bits256>().unwrap();

@@ -295,9 +295,9 @@ pub fn convert_file<T: Scalar + FromStr>(
     } else {
         // Longest-processing-time (LPT) order avoids straggler tail latency
         // when large dim×dim blocks sit near the end of the input file.
-        let mut order: Vec<usize> = (0..matrices.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            let cost = |m: &PolynomialMatrix| -> usize {
+        let costs: Vec<usize> = matrices
+            .iter()
+            .map(|m| {
                 let d = m.polynomials.len();
                 let max_deg = m
                     .polynomials
@@ -308,9 +308,10 @@ pub fn convert_file<T: Scalar + FromStr>(
                     .max()
                     .unwrap_or(1);
                 d * d * max_deg
-            };
-            cost(&matrices[b]).cmp(&cost(&matrices[a]))
-        });
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..matrices.len()).collect();
+        order.sort_unstable_by(|&a, &b| costs[b].cmp(&costs[a]));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let matrices_ref = &matrices;
         let order_ref = &order;

@@ -270,11 +270,11 @@ macro_rules! primitive_scalar {
                 if !v.is_finite() {
                     return None;
                 }
+                let neg = v.is_sign_negative();
                 if v == 0.0 {
-                    return Some((false, Vec::new(), 0));
+                    return Some((neg, Vec::new(), 0));
                 }
                 let bits = v.to_bits();
-                let neg = (bits >> 63) != 0;
                 let e = ((bits >> 52) & 0x7ff) as i64;
                 let m = bits & ((1u64 << 52) - 1);
                 let (mantissa, exp2) = if e == 0 {
@@ -286,7 +286,7 @@ macro_rules! primitive_scalar {
             }
             fn from_dyadic(negative: bool, limbs: &[u64], exp2: i64) -> Option<Self> {
                 if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
-                    return Some(0.0 as $t);
+                    return Some((if negative { -0.0f64 } else { 0.0f64 }) as $t);
                 }
                 let prec = (limbs.len().saturating_mul(64)).max(64);
                 let val = unsafe {
@@ -295,14 +295,25 @@ macro_rules! primitive_scalar {
                     let mut tmp = tmp.assume_init();
                     mpfr::set_ui(&mut tmp, 0, ROUND);
                     for &word in limbs.iter().rev() {
-                        mpfr::mul_2ui(&mut tmp, &tmp, 64, ROUND);
-                        mpfr::add_ui(&mut tmp, &tmp, word as _, ROUND);
+                        mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
+                        mpfr::add_ui(&mut tmp, &tmp, (word >> 32) as _, ROUND);
+                        mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
+                        mpfr::add_ui(&mut tmp, &tmp, (word & 0xffff_ffff) as _, ROUND);
                     }
                     if negative {
                         mpfr::neg(&mut tmp, &tmp, ROUND);
                     }
-                    let exp_clamped = exp2.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2));
-                    mpfr::mul_2si(&mut tmp, &tmp, exp_clamped as _, ROUND);
+                    // Apply `exp2` in safe signed chunks without premature clamping.
+                    let mut rem = exp2;
+                    let chunk: i64 = 1i64 << 29;
+                    while rem != 0 {
+                        let step = rem.clamp(-chunk, chunk);
+                        mpfr::mul_2si(&mut tmp, &tmp, step as _, ROUND);
+                        rem -= step;
+                        if mpfr::regular_p(&tmp) == 0 {
+                            break;
+                        }
+                    }
                     let d = mpfr::get_d(&tmp, ROUND);
                     mpfr::clear(&mut tmp);
                     d as $t
@@ -4269,7 +4280,7 @@ impl<const N: usize> Scalar for MpFloat<N> {
             return None;
         }
         if self.kind.abs() == mpfr::ZERO_KIND {
-            return Some((false, Vec::new(), 0));
+            return Some((self.kind < 0, Vec::new(), 0));
         }
         Some((
             self.kind < 0,
@@ -4279,7 +4290,7 @@ impl<const N: usize> Scalar for MpFloat<N> {
     }
     fn from_dyadic(negative: bool, limbs: &[u64], exp2: i64) -> Option<Self> {
         if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
-            return Some(Self::zero());
+            return Some(if negative { -Self::zero() } else { Self::zero() });
         }
         let prec = (limbs.len().saturating_mul(64)).max(Self::PRECISION_BITS);
         let out = unsafe {
@@ -4288,14 +4299,26 @@ impl<const N: usize> Scalar for MpFloat<N> {
             let mut tmp = tmp.assume_init();
             mpfr::set_ui(&mut tmp, 0, ROUND);
             for &word in limbs.iter().rev() {
-                mpfr::mul_2ui(&mut tmp, &tmp, 64, ROUND);
-                mpfr::add_ui(&mut tmp, &tmp, word as _, ROUND);
+                mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
+                mpfr::add_ui(&mut tmp, &tmp, (word >> 32) as _, ROUND);
+                mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
+                mpfr::add_ui(&mut tmp, &tmp, (word & 0xffff_ffff) as _, ROUND);
             }
             if negative {
                 mpfr::neg(&mut tmp, &tmp, ROUND);
             }
-            let exp_clamped = exp2.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2));
-            mpfr::mul_2si(&mut tmp, &tmp, exp_clamped as _, ROUND);
+            // Apply `exp2` in safe signed chunks without premature clamping so
+            // values near MPFR's `emin` / `emax` reconstruct with exact exponents.
+            let mut rem = exp2;
+            let chunk: i64 = 1i64 << 29;
+            while rem != 0 {
+                let step = rem.clamp(-chunk, chunk);
+                mpfr::mul_2si(&mut tmp, &tmp, step as _, ROUND);
+                rem -= step;
+                if mpfr::regular_p(&tmp) == 0 {
+                    break;
+                }
+            }
             let res = Self::try_from_mpfr_descriptor(&tmp);
             mpfr::clear(&mut tmp);
             res

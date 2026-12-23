@@ -556,6 +556,12 @@ impl<T: FloatT> BinaryProblem<T> {
         } else {
             &[]
         };
+        if settings_bytes.len() > MAX_SETTINGS_BYTES {
+            return Err(bad("embedded settings JSON exceeds 16 MiB limit"));
+        }
+        if sampled_meta_json.len() > MAX_SETTINGS_BYTES {
+            return Err(bad("embedded sampled metadata JSON exceeds 16 MiB limit"));
+        }
 
         let mut flags = 0u32;
         if index_u32 {

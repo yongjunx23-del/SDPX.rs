@@ -343,6 +343,7 @@ impl<T: FloatT> Solver<T> {
         settings.validate_as_update(&self.settings)?;
         self.settings = settings;
         self.sampled_gap_limits = None;
+        self.step_lhs_kkt_valid = false;
         Ok(())
     }
 
@@ -1057,6 +1058,8 @@ impl<T: FloatT> Solver<T> {
         residual.update_with_pool(&point, &self.data, pool.clone());
         let mu = point.calc_mu(&residual, &self.cones);
         self.prescaled = None;
+        self.step_lhs_cones_scaled = false;
+        self.step_lhs_kkt_valid = false;
         if !point.scale_cones(&mut self.cones, mu)
             || !self
                 .kktsystem
@@ -1161,6 +1164,7 @@ impl<T: FloatT> Solver<T> {
             StepDirection::Combined,
             &self.settings,
         ) {
+            self.step_lhs_kkt_valid = false;
             return None;
         }
         let cinv = T::recip(eq.c);
@@ -1208,6 +1212,7 @@ impl<T: FloatT> Solver<T> {
             || ds_orig.len() != m
             || dz_orig.len() != m
             || !(safety.is_finite() && safety > T::zero() && safety < T::one())
+            || !self.cones.is_symmetric()
             || self.data.presolver.is_some()
             || self.data.equilibration.has_row_automorphisms()
         {
@@ -1216,8 +1221,19 @@ impl<T: FloatT> Solver<T> {
         let (iter, id) = self.last_iterate_meta?;
         let mut point = self.step_lhs.new_like();
         point.copy_from(&self.step_lhs);
+        point.fixed_tau = self.step_lhs.fixed_tau;
         if !(point.τ.is_finite() && point.τ > T::zero()) {
             return None;
+        }
+        // Equality constraints require both the original direction `ds_orig`
+        // and the base equality slack to be identically zero.
+        for (cone, rng) in self.cones.iter().zip(&self.cones.rng_cones) {
+            if matches!(cone, crate::solver::cones::SupportedCone::ZeroCone(_))
+                && (ds_orig[rng.clone()].iter().any(|v| *v != T::zero())
+                    || point.s[rng.clone()].iter().any(|v| *v != T::zero()))
+            {
+                return None;
+            }
         }
         let eq = &self.data.equilibration;
         let tau = point.τ;
@@ -1233,15 +1249,6 @@ impl<T: FloatT> Solver<T> {
         step.κ = T::zero();
         if !(step.x.is_finite() && step.s.is_finite() && step.z.is_finite()) {
             return None;
-        }
-        // Equality constraints require `ds == 0` identically; `ZeroCone::step_length`
-        // ignores `ds`, so reject any nonzero equality-slack direction explicitly.
-        for (cone, rng) in self.cones.iter().zip(&self.cones.rng_cones) {
-            if matches!(cone, crate::solver::cones::SupportedCone::ZeroCone(_))
-                && step.s[rng.clone()].iter().any(|v| *v != T::zero())
-            {
-                return None;
-            }
         }
         // Ensure cone scalings (R, R⁻¹, Λ⁻¹/²) correspond to `point` before
         // calling `cones.step_length`, which relies on cached PSD scalings.
@@ -1267,20 +1274,13 @@ impl<T: FloatT> Solver<T> {
             return None;
         }
         point.add_step(&step, alpha);
-        // Independently verify strict interior cone membership of `(s', z')`.
-        let mut s_check = point.s.clone();
-        let mut z_check = point.z.clone();
-        let (s_margin, _) = self
-            .cones
-            .margins(&mut s_check, crate::solver::cones::PrimalOrDualCone::PrimalCone);
-        let (z_margin, _) = self
-            .cones
-            .margins(&mut z_check, crate::solver::cones::PrimalOrDualCone::DualCone);
-        if !(s_margin.is_finite()
-            && z_margin.is_finite()
-            && s_margin > T::zero()
-            && z_margin > T::zero())
-        {
+        // Verify strict interior membership of `(point.s, point.z)` via fallible
+        // cone scaling (Cholesky on PSD cones, strict positivity on orthants/SOCs)
+        // rather than `margins()`, which can panic on extreme `eigvals2` overflow.
+        self.step_lhs_cones_scaled = false;
+        self.step_lhs_kkt_valid = false;
+        let mu_next = point.calc_mu(&self.residuals, &self.cones);
+        if !(mu_next.is_finite() && point.scale_cones(&mut self.cones, mu_next)) {
             return None;
         }
         let ck = point.snapshot_checkpoint(&self.data, iter, id).ok()?;
@@ -1543,6 +1543,7 @@ impl<T: FloatT> Solver<T> {
             && self.variables.κ.is_finite()
         {
             self.step_lhs.copy_from(&self.variables);
+            self.step_lhs.fixed_tau = self.variables.fixed_tau;
             let id = *snapshot_id.get_or_insert_with(|| self.data.checkpoint_identity());
             self.last_iterate_meta = Some((self.info.iterations, id));
             self.write_checkpoint(self.info.iterations, &mut snapshot_id, true);
