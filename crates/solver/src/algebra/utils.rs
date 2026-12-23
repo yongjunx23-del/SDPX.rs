@@ -192,14 +192,25 @@ impl<T> Base<T> {
 /// nanoseconds, a binary64 row about one). The one splitting rule for
 /// row-separable work: orthant cones, orthant scalings, eliminated orthant
 /// rows. Splitting rows never changes a value.
+/// Number of threads in the currently active Rayon pool, or `1` when called off
+/// a Rayon worker thread (avoiding implicit initialization of Rayon's global pool).
+#[inline]
+pub(crate) fn active_pool_threads() -> usize {
+    if rayon::current_thread_index().is_some() {
+        rayon::current_num_threads().max(1)
+    } else {
+        1
+    }
+}
+
 pub(crate) fn row_chunk<T: crate::algebra::FloatT>(n: usize) -> Option<usize> {
     let min = if T::IS_MPFR { 1024 } else { 16384 };
     // Off a worker, `current_num_threads` would start rayon's global pool.
-    if n < 2 * min || rayon::current_thread_index().is_none() {
+    let threads = active_pool_threads();
+    if n < 2 * min || threads <= 1 {
         return None;
     }
-    let threads = rayon::current_num_threads();
-    (threads > 1).then(|| n.div_ceil(threads).max(min))
+    Some(n.div_ceil(threads).max(min))
 }
 
 /// A queued job: estimated seconds, size (tie break) and the work.

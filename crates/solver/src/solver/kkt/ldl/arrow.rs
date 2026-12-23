@@ -1126,18 +1126,29 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // the O(t³) Schur update across all ranks bit-identically.
         let signs = &self.border_signs;
         let world = self.ranks.as_ref().map(|r| r.world);
-        let factor = |tf: &mut DenseLeaf<T>, count: &mut usize, split: bool| {
-            if T::IS_MPFR {
-                tf.factor_loaded_mpi(None, signs, reg, count, split, world)
-            } else {
-                tf.factor_signed_loaded(signs, reg, count, split)
+        let use_pool = self
+            .pool
+            .as_deref()
+            .filter(|_| tf.n >= f64_scaled::<T>(SPLIT_BORDER_FACTOR_MIN, 8));
+        let ok = if T::IS_MPFR {
+            // Keep MPI collectives on the caller (MPI control) thread while
+            // running local parallel compute sections on `use_pool`.
+            tf.factor_loaded_mpi(
+                None,
+                signs,
+                reg,
+                &mut border_count,
+                use_pool.is_some(),
+                world,
+                use_pool,
+            )
+        } else {
+            match use_pool {
+                Some(pool) => {
+                    pool.install(|| tf.factor_signed_loaded(signs, reg, &mut border_count, true))
+                }
+                None => tf.factor_signed_loaded(signs, reg, &mut border_count, false),
             }
-        };
-        let ok = match &self.pool {
-            Some(pool) if tf.n >= f64_scaled::<T>(SPLIT_BORDER_FACTOR_MIN, 8) => {
-                pool.install(|| factor(tf, &mut border_count, true))
-            }
-            _ => factor(tf, &mut border_count, false),
         }
         .is_ok();
         crate::receipt::finish("arrow.border_factor", timer);

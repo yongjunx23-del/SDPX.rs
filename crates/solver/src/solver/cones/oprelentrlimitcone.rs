@@ -1970,6 +1970,7 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         dst.lzi.resize(self.n * self.n, T::zero());
         let oracle = src.at_s.as_ref().expect("current limit-cone scaling");
         lower_inverse(self.n, &oracle.ls, &mut dst.lzi);
+        dst.lzi_cache = crate::algebra::ResidueCache::default();
         if other.matrix_free() {
             return;
         }

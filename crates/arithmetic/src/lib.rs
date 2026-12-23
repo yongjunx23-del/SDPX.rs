@@ -105,6 +105,20 @@ pub trait Scalar:
     fn read_wire(_bytes: &[u8]) -> Option<Self> {
         None
     }
+    /// Decompose a finite scalar into exact binary dyadic form
+    /// `(negative, limbs_le, exp2)` representing `± (Σ limbs[i] · 2^{64i}) · 2^{exp2}`
+    /// (with `limbs` empty for zero). Returns `None` for non-finite values.
+    #[doc(hidden)]
+    fn into_dyadic(self) -> Option<(bool, Vec<u64>, i64)> {
+        None
+    }
+    /// Reconstruct a scalar from exact binary dyadic form `(negative, limbs_le, exp2)`
+    /// with a single round-to-nearest-even at `Self`'s precision (bit-exact on widening).
+    /// Returns `None` if the rounded result overflows to non-finite.
+    #[doc(hidden)]
+    fn from_dyadic(_negative: bool, _limbs: &[u64], _exp2: i64) -> Option<Self> {
+        None
+    }
     fn abs(self) -> Self;
     fn sqrt(self) -> Self;
     fn cbrt(self) -> Self;
@@ -250,6 +264,50 @@ macro_rules! primitive_scalar {
                 let mut word = [0u8; 8];
                 word[..bytes.len()].copy_from_slice(&bytes);
                 Some(Self::from_bits(u64::from_le_bytes(word) as _))
+            }
+            fn into_dyadic(self) -> Option<(bool, Vec<u64>, i64)> {
+                let v = self as f64;
+                if !v.is_finite() {
+                    return None;
+                }
+                if v == 0.0 {
+                    return Some((false, Vec::new(), 0));
+                }
+                let bits = v.to_bits();
+                let neg = (bits >> 63) != 0;
+                let e = ((bits >> 52) & 0x7ff) as i64;
+                let m = bits & ((1u64 << 52) - 1);
+                let (mantissa, exp2) = if e == 0 {
+                    (m, -1074)
+                } else {
+                    (m | (1u64 << 52), e - 1075)
+                };
+                Some((neg, vec![mantissa], exp2))
+            }
+            fn from_dyadic(negative: bool, limbs: &[u64], exp2: i64) -> Option<Self> {
+                if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
+                    return Some(0.0 as $t);
+                }
+                let prec = (limbs.len().saturating_mul(64)).max(64);
+                let val = unsafe {
+                    let mut tmp = MaybeUninit::uninit();
+                    mpfr::init2(tmp.as_mut_ptr(), prec as _);
+                    let mut tmp = tmp.assume_init();
+                    mpfr::set_ui(&mut tmp, 0, ROUND);
+                    for &word in limbs.iter().rev() {
+                        mpfr::mul_2ui(&mut tmp, &tmp, 64, ROUND);
+                        mpfr::add_ui(&mut tmp, &tmp, word as _, ROUND);
+                    }
+                    if negative {
+                        mpfr::neg(&mut tmp, &tmp, ROUND);
+                    }
+                    let exp_clamped = exp2.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2));
+                    mpfr::mul_2si(&mut tmp, &tmp, exp_clamped as _, ROUND);
+                    let d = mpfr::get_d(&tmp, ROUND);
+                    mpfr::clear(&mut tmp);
+                    d as $t
+                };
+                val.is_finite().then_some(val)
             }
             const PRECISION_BITS: usize = Self::MANTISSA_DIGITS as usize;
             const IS_MPFR: bool = false;
@@ -4205,6 +4263,44 @@ impl<const N: usize> Scalar for MpFloat<N> {
     fn read_wire(bytes: &[u8]) -> Option<Self> {
         let (kind, exponent, limbs) = crate::wire::read_mp::<N>(bytes)?;
         Some(Self::exact_decode(kind, exponent, limbs))
+    }
+    fn into_dyadic(self) -> Option<(bool, Vec<u64>, i64)> {
+        if !self.is_finite() {
+            return None;
+        }
+        if self.kind.abs() == mpfr::ZERO_KIND {
+            return Some((false, Vec::new(), 0));
+        }
+        Some((
+            self.kind < 0,
+            self.limbs.to_vec(),
+            i64::from(self.exponent) - Self::PRECISION_BITS as i64,
+        ))
+    }
+    fn from_dyadic(negative: bool, limbs: &[u64], exp2: i64) -> Option<Self> {
+        if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
+            return Some(Self::zero());
+        }
+        let prec = (limbs.len().saturating_mul(64)).max(Self::PRECISION_BITS);
+        let out = unsafe {
+            let mut tmp = MaybeUninit::uninit();
+            mpfr::init2(tmp.as_mut_ptr(), prec as _);
+            let mut tmp = tmp.assume_init();
+            mpfr::set_ui(&mut tmp, 0, ROUND);
+            for &word in limbs.iter().rev() {
+                mpfr::mul_2ui(&mut tmp, &tmp, 64, ROUND);
+                mpfr::add_ui(&mut tmp, &tmp, word as _, ROUND);
+            }
+            if negative {
+                mpfr::neg(&mut tmp, &tmp, ROUND);
+            }
+            let exp_clamped = exp2.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2));
+            mpfr::mul_2si(&mut tmp, &tmp, exp_clamped as _, ROUND);
+            let res = Self::try_from_mpfr_descriptor(&tmp);
+            mpfr::clear(&mut tmp);
+            res
+        }?;
+        out.is_finite().then_some(out)
     }
     #[inline]
     fn epsilon() -> Self {

@@ -522,7 +522,7 @@ const POOLED_MAX_ENTRIES: usize = 2 << 20;
 
 #[inline]
 fn pooled_entries_cap() -> usize {
-    let threads = rayon::current_num_threads().max(1);
+    let threads = crate::algebra::utils::active_pool_threads();
     (POOLED_PROCESS_ENTRIES / threads).clamp(POOLED_ENTRIES_MIN, POOLED_ENTRIES_MAX)
 }
 struct BufferPool(Vec<Vec<f64>>);
@@ -630,7 +630,8 @@ fn pooled_buffer(len: usize) -> Vec<f64> {
 
 fn release_buffer(v: Vec<f64>) {
     let cap = v.capacity();
-    if cap == 0 || cap > POOLED_MAX_ENTRIES {
+    let limit = pooled_entries_cap();
+    if cap == 0 || cap > POOLED_MAX_ENTRIES || cap > limit {
         return;
     }
     BUFFERS.with(|b| {
@@ -652,7 +653,6 @@ fn release_buffer(v: Vec<f64>) {
                 b.swap_remove(min_i);
             }
         }
-        let limit = pooled_entries_cap();
         while held + cap > limit {
             let Some((min_i, min_cap)) = b
                 .iter()

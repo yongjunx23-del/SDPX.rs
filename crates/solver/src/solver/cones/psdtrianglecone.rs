@@ -113,7 +113,7 @@ fn with_work<T: FloatT, R>(n: usize, f: impl FnOnce(&mut PsdWork<T>) -> R) -> R 
             Some(i) => sets[..=i].rotate_right(1),
             None => {
                 sets.insert(0, PsdWork::new(n));
-                let threads = rayon::current_num_threads().max(1);
+                let threads = crate::algebra::active_pool_threads();
                 let work_bytes = if T::IS_MPFR {
                     ((384usize << 20) / threads).clamp(3 << 20, WORK_BYTES_MPFR)
                 } else {

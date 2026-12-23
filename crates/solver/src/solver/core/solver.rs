@@ -125,6 +125,12 @@ pub struct Solver<T: FloatT> {
     /// Iteration number of the most recently written checkpoint file during the
     /// current `solve()`, used to avoid duplicate writes at `finish()`.
     pub(crate) last_checkpoint_iter: Option<u32>,
+    /// Whether `self.cones` scaling currently matches the saved `self.step_lhs`
+    /// iterate (tracked independently of `self.prescaled`).
+    pub(crate) step_lhs_cones_scaled: bool,
+    /// Whether `self.kktsystem` currently holds a valid factorization for the
+    /// saved `self.step_lhs` iterate (tracked independently of `self.prescaled`).
+    pub(crate) step_lhs_kkt_valid: bool,
 }
 
 fn _print_banner(out: &mut dyn Write, is_verbose: bool) -> std::io::Result<()> {
@@ -430,6 +436,8 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         self.chase_sides = None;
         self.last_iterate_meta = None;
         self.centered_warm_snapshot = None;
+        self.step_lhs_cones_scaled = false;
+        self.step_lhs_kkt_valid = false;
         // Strong Lorentz boosts leave very little dual headroom near the
         // boundary. For repeated objective changes prefer a checkpoint
         // with at least 10% relative gap under the same residual gate.
@@ -1114,17 +1122,24 @@ impl<T: FloatT> Solver<T> {
             return None;
         }
         point.fixed_tau = true;
-        // Ensure KKT factor matches `point`.
-        if self.prescaled.is_none() {
+        // Ensure both cone scaling and KKT factorization match `point` (`step_lhs`).
+        // Never rely on `self.prescaled`, which only tracks cone scaling during
+        // `evaluate()` and does not guarantee that `kktsystem.update()` ran at `point`.
+        if !self.step_lhs_kkt_valid {
             let mu = point.calc_mu(&self.residuals, &self.cones);
-            if !point.scale_cones(&mut self.cones, mu)
-                || !self
-                    .kktsystem
-                    .update(&self.data, &self.cones, &self.settings)
+            if !self.step_lhs_cones_scaled {
+                if !point.scale_cones(&mut self.cones, mu) {
+                    return None;
+                }
+                self.step_lhs_cones_scaled = true;
+            }
+            if !self
+                .kktsystem
+                .update(&self.data, &self.cones, &self.settings)
             {
                 return None;
             }
-            self.prescaled = Some(true);
+            self.step_lhs_kkt_valid = true;
         }
         let eq = &self.data.equilibration;
         for j in 0..n {
@@ -1179,8 +1194,8 @@ impl<T: FloatT> Solver<T> {
 
     /// Extrapolate the last interior iterate along a linear-response predictor
     /// `(dx_orig, ds_orig, dz_orig)` in original coordinates, clamping to the
-    /// cone-safe fraction `min(1, safety * α_max)` so `(s, z)` stays strictly
-    /// interior at the same barrier scale μ. Returns `(checkpoint, alpha_used)`.
+    /// cone-safe fraction `min(1, safety * α_max)` (`0 < safety < 1`) so `(s, z)`
+    /// stays strictly interior. Returns `(checkpoint, alpha_used)`.
     pub fn extrapolate_checkpoint(
         &mut self,
         dx_orig: &[T],
@@ -1192,6 +1207,7 @@ impl<T: FloatT> Solver<T> {
         if dx_orig.len() != n
             || ds_orig.len() != m
             || dz_orig.len() != m
+            || !(safety.is_finite() && safety > T::zero() && safety < T::one())
             || self.data.presolver.is_some()
             || self.data.equilibration.has_row_automorphisms()
         {
@@ -1218,11 +1234,26 @@ impl<T: FloatT> Solver<T> {
         if !(step.x.is_finite() && step.s.is_finite() && step.z.is_finite()) {
             return None;
         }
-        let cap = if safety > T::zero() {
-            T::one() / safety
-        } else {
-            T::one()
-        };
+        // Equality constraints require `ds == 0` identically; `ZeroCone::step_length`
+        // ignores `ds`, so reject any nonzero equality-slack direction explicitly.
+        for (cone, rng) in self.cones.iter().zip(&self.cones.rng_cones) {
+            if matches!(cone, crate::solver::cones::SupportedCone::ZeroCone(_))
+                && step.s[rng.clone()].iter().any(|v| *v != T::zero())
+            {
+                return None;
+            }
+        }
+        // Ensure cone scalings (R, R⁻¹, Λ⁻¹/²) correspond to `point` before
+        // calling `cones.step_length`, which relies on cached PSD scalings.
+        if !self.step_lhs_cones_scaled {
+            let mu = point.calc_mu(&self.residuals, &self.cones);
+            if !point.scale_cones(&mut self.cones, mu) {
+                return None;
+            }
+            self.step_lhs_cones_scaled = true;
+            self.step_lhs_kkt_valid = false;
+        }
+        let cap = T::one() / safety;
         let (az, as_) = self.cones.step_length(
             &step.z,
             &step.s,
@@ -1236,6 +1267,22 @@ impl<T: FloatT> Solver<T> {
             return None;
         }
         point.add_step(&step, alpha);
+        // Independently verify strict interior cone membership of `(s', z')`.
+        let mut s_check = point.s.clone();
+        let mut z_check = point.z.clone();
+        let (s_margin, _) = self
+            .cones
+            .margins(&mut s_check, crate::solver::cones::PrimalOrDualCone::PrimalCone);
+        let (z_margin, _) = self
+            .cones
+            .margins(&mut z_check, crate::solver::cones::PrimalOrDualCone::DualCone);
+        if !(s_margin.is_finite()
+            && z_margin.is_finite()
+            && s_margin > T::zero()
+            && z_margin > T::zero())
+        {
+            return None;
+        }
         let ck = point.snapshot_checkpoint(&self.data, iter, id).ok()?;
         Some((ck, alpha))
     }
@@ -1488,6 +1535,8 @@ impl<T: FloatT> Solver<T> {
         self.info.post_process(&self.residuals, &self.settings);
         // Preserve the pre-unscale internal iterate for zero-disk warm starts
         // and write the final checkpoint if configured.
+        self.step_lhs_cones_scaled = false;
+        self.step_lhs_kkt_valid = false;
         if self.variables.τ > T::zero()
             && self.variables.κ > T::zero()
             && self.variables.τ.is_finite()
@@ -2062,4 +2111,64 @@ fn fixed_tau_restoration_respects_both_cone_bounds() {
         h.kktsystem.reset_solve();
         assert!(!h.kktsystem.has_refined_metric());
     }
+}
+
+#[test]
+fn extrapolate_checkpoint_guards_unscaled_psd_safety_and_zero_cone() {
+    use crate::solver::{DefaultSolver, SupportedConeT::{PSDTriangleConeT, ZeroConeT}};
+    // 1 equality row + PSD(2) (3 triangle rows)
+    let mut solver = DefaultSolver::<f64>::new(
+        &CscMatrix::zeros((1, 1)),
+        &[1.0],
+        &CscMatrix::new(4, 1, vec![0, 2], vec![0, 1], vec![1.0, 1.0]),
+        &[0.0, 1.0, 0.0, 1.0],
+        &[ZeroConeT(1), PSDTriangleConeT(2)],
+        DefaultSettings {
+            verbose: false,
+            presolve_enable: false,
+            equilibrate_enable: false,
+            ..DefaultSettings::default()
+        },
+    )
+    .unwrap();
+    // Stop at iteration 0 before any cone scaling runs (`Λisqrt == 0`).
+    solver.set_termination_callback(|_| true);
+    solver.solve();
+    assert!(!solver.step_lhs_cones_scaled);
+    assert!(!solver.step_lhs_kkt_valid);
+
+    let s_cur = solver.step_lhs.s.clone();
+    let tau = solver.step_lhs.τ;
+    // Direction ds = -2*S on PSD rows (0 on ZeroCone): α_max = 0.5, so with
+    // safety = 0.9, α must be clamped to ~0.45 and S' must remain strictly PSD!
+    let mut ds = vec![0.0; 4];
+    for i in 1..4 {
+        ds[i] = -2.0 * s_cur[i] / tau;
+    }
+    let (ck, alpha) = solver
+        .extrapolate_checkpoint(&[0.0], &ds, &[0.0; 4], 0.9)
+        .expect("extrapolation should scale PSD cone first and clamp step");
+    assert!(alpha > 0.0 && alpha < 0.5, "expected clamped alpha < 0.5, got {alpha}");
+    let mut s_check = ck.s.clone();
+    let (margin, _) = solver
+        .cones
+        .margins(&mut s_check, crate::solver::cones::PrimalOrDualCone::PrimalCone);
+    assert!(margin > 0.0, "extrapolated PSD slack must stay strictly interior");
+
+    // Invalid safety >= 1.0 must be rejected.
+    assert!(solver.extrapolate_checkpoint(&[0.0], &ds, &[0.0; 4], 1.0).is_none());
+    assert!(solver.extrapolate_checkpoint(&[0.0], &ds, &[0.0; 4], 2.0).is_none());
+
+    // Nonzero ZeroCone slack direction must be rejected.
+    assert!(solver
+        .extrapolate_checkpoint(&[0.0], &[1.0, 0.0, 0.0, 0.0], &[0.0; 4], 0.9)
+        .is_none());
+
+    // Even if `prescaled` were `Some(true)`, `solve_kkt_tangent` must rebuild KKT
+    // because `step_lhs_kkt_valid` is tracked independently.
+    solver.prescaled = Some(true);
+    solver.step_lhs_kkt_valid = false;
+    let tan = solver.solve_kkt_tangent(&[0.01], &[0.0; 4]);
+    assert!(tan.is_some());
+    assert!(solver.step_lhs_kkt_valid);
 }

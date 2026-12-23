@@ -98,6 +98,7 @@ where
             id,
             iter,
             data.presolver.is_some(),
+            self.fixed_tau,
             &data.cones,
             [self.τ, self.κ, eq.c],
             [&self.x, &self.s, &self.z, &eq.d, &eq.e],
@@ -251,6 +252,7 @@ where
             values: id.values,
             iter,
             presolved: data.presolver.is_some(),
+            fixed_tau: self.fixed_tau,
             cones: Some(data.cones.clone()),
             tau: self.τ,
             kappa: self.κ,
@@ -389,7 +391,7 @@ where
             self.z.copy_from_slice(&ck.z);
             self.τ = ck.tau;
             self.κ = ck.kappa;
-            self.fixed_tau = false;
+            self.fixed_tau = ck.fixed_tau;
             return Ok(RestartKind::Exact);
         }
 
@@ -433,7 +435,7 @@ where
         self.z[..m_old].scale(tau_inv);
         self.τ = T::one();
         self.κ = kappa_mapped * tau_inv;
-        self.fixed_tau = false;
+        self.fixed_tau = skip_pullback && ck.fixed_tau;
         if !(self.κ.is_finite()
             && self.κ > T::zero()
             && self.x.is_finite()

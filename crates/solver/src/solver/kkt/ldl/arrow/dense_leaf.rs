@@ -124,9 +124,21 @@ fn ldl_rec<T: FloatT>(
     ways: usize,
     dinv: &mut [T],
     world: Option<crate::mpi::World>,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<(), &'static str> {
+    fn run_on_pool<R: Send>(
+        pool: Option<&rayon::ThreadPool>,
+        f: impl FnOnce() -> R + Send,
+    ) -> R {
+        match pool {
+            Some(p) => p.install(f),
+            None => f(),
+        }
+    }
     if n <= rec_base::<T>() {
-        return ldl_dots(l, ld, n, first, sign, reg, regularize_count, ways > 1, dinv);
+        return run_on_pool(pool, || {
+            ldl_dots(l, ld, n, first, sign, reg, regularize_count, ways > 1, dinv)
+        });
     }
     // the cut nearest the middle, if any
     let mut low = n;
@@ -138,54 +150,65 @@ fn ldl_rec<T: FloatT>(
         }
     }
     if let Some(c) = cut {
-        let (left, right) = l.split_at_mut(c * ld);
-        let (d1, d2) = dinv.split_at_mut(c);
-        let tail: Vec<usize> = first[c..].iter().map(|&f| f - c).collect();
-        let sign2 = |k: usize| sign(c + k);
-        let mut count2 = 0;
-        // Pass `None` for MPI inside concurrent `rayon::join` branches so two
-        // threads never contend on the same communicator.
-        let first_side = || {
-            ldl_rec(
-                left,
-                ld,
-                c,
-                &first[..c],
-                sign,
-                reg,
-                regularize_count,
-                ways,
-                d1,
-                None,
-            )
-        };
-        let second_side = || {
-            ldl_rec(
-                &mut right[c..],
-                ld,
-                n - c,
-                &tail,
-                &sign2,
-                reg,
-                &mut count2,
-                ways,
-                d2,
-                None,
-            )
-        };
-        // The larger side stays on this worker: a worker waiting for a
-        // stolen larger side would take unrelated work meanwhile (BFSS
-        // L11u: the 2m side of a 3m ORE leaf, after the m side).
-        let (r1, r2) = if 2 * c >= n {
-            join_if(ways > 1, first_side, second_side)
-        } else {
-            let (r2, r1) = join_if(ways > 1, second_side, first_side);
-            (r1, r2)
-        };
-        *regularize_count += count2;
-        return r1.and(r2);
+        return run_on_pool(pool, || {
+            let (left, right) = l.split_at_mut(c * ld);
+            let (d1, d2) = dinv.split_at_mut(c);
+            let tail: Vec<usize> = first[c..].iter().map(|&f| f - c).collect();
+            let sign2 = |k: usize| sign(c + k);
+            let mut count2 = 0;
+            // Pass `None` for MPI inside concurrent `rayon::join` branches so two
+            // threads never contend on the same communicator.
+            let first_side = || {
+                ldl_rec(
+                    left,
+                    ld,
+                    c,
+                    &first[..c],
+                    sign,
+                    reg,
+                    regularize_count,
+                    ways,
+                    d1,
+                    None,
+                    None,
+                )
+            };
+            let second_side = || {
+                ldl_rec(
+                    &mut right[c..],
+                    ld,
+                    n - c,
+                    &tail,
+                    &sign2,
+                    reg,
+                    &mut count2,
+                    ways,
+                    d2,
+                    None,
+                    None,
+                )
+            };
+            // The larger side stays on this worker: a worker waiting for a
+            // stolen larger side would take unrelated work meanwhile (BFSS
+            // L11u: the 2m side of a 3m ORE leaf, after the m side).
+            let (r1, r2) = if 2 * c >= n {
+                join_if(ways > 1, first_side, second_side)
+            } else {
+                let (r2, r1) = join_if(ways > 1, second_side, first_side);
+                (r1, r2)
+            };
+            *regularize_count += count2;
+            r1.and(r2)
+        });
     }
     let mpi_world = world.filter(|w| w.size() > 1 && n >= 512);
+    if mpi_world.is_none() {
+        if let Some(p) = pool {
+            return p.install(|| {
+                ldl_rec(l, ld, n, first, sign, reg, regularize_count, ways, dinv, None, None)
+            });
+        }
+    }
     let (n1, n2) = (n / 2, n - n / 2);
     let (left, right) = l.split_at_mut(n1 * ld);
     let (d1, d2) = dinv.split_at_mut(n1);
@@ -200,51 +223,62 @@ fn ldl_rec<T: FloatT>(
         ways,
         d1,
         mpi_world,
+        pool,
     )?;
     // Copy A21 into contiguous `w` and solve W21 = A21·L11⁻ᵀ. Under MPI with
-    // `n >= 1024`, each rank solves only its `n2 / P` rows (100% independent)
-    // and gathers row-major `W21` across ranks bit-identically.
+    // `n >= 512`, each rank solves only its `n2 / P` rows (100% independent)
+    // and gathers row-major `W21` across ranks on the MPI control thread.
     let low: Vec<usize> = first[n1..].iter().map(|&f| f.min(n1)).collect();
     let mut w = zeros(n2 * n1, ways);
     if let Some(w_mpi) = mpi_world {
         let row_ranges = crate::mpi::ranges(n2, w_mpi.size());
         let (r0, rlen) = row_ranges[w_mpi.rank()];
-        let mut my_w = zeros(rlen * n1, ways);
-        if rlen > 0 {
-            for_columns(&mut my_w, rlen, n1, rlen, ways, |j, column| {
-                column.copy_from_slice(&left[n1 + r0 + j * ld..n1 + r0 + j * ld + rlen]);
-            });
-            solve_unit_lower_t(rlen, n1, left, ld, &mut my_w, rlen, &low[r0..r0 + rlen], ways);
-        }
         let mut my_rm = zeros(rlen * n1, ways);
         if rlen > 0 {
-            let transpose_row = |(r, row_out): (usize, &mut [T])| {
-                for j in 0..n1 {
-                    row_out[j] = my_w[r + j * rlen];
+            run_on_pool(pool, || {
+                let mut my_w = zeros(rlen * n1, ways);
+                for_columns(&mut my_w, rlen, n1, rlen, ways, |j, column| {
+                    column.copy_from_slice(&left[n1 + r0 + j * ld..n1 + r0 + j * ld + rlen]);
+                });
+                solve_unit_lower_t(
+                    rlen,
+                    n1,
+                    left,
+                    ld,
+                    &mut my_w,
+                    rlen,
+                    &low[r0..r0 + rlen],
+                    ways,
+                );
+                let transpose_row = |(r, row_out): (usize, &mut [T])| {
+                    for j in 0..n1 {
+                        row_out[j] = my_w[r + j * rlen];
+                    }
+                };
+                if ways > 1 && rlen >= 32 {
+                    my_rm
+                        .par_chunks_exact_mut(n1)
+                        .enumerate()
+                        .for_each(transpose_row);
+                } else {
+                    my_rm
+                        .chunks_exact_mut(n1)
+                        .enumerate()
+                        .for_each(transpose_row);
                 }
-            };
-            if ways > 1 && rlen >= 32 {
-                my_rm
-                    .par_chunks_exact_mut(n1)
-                    .enumerate()
-                    .for_each(transpose_row);
-            } else {
-                my_rm
-                    .chunks_exact_mut(n1)
-                    .enumerate()
-                    .for_each(transpose_row);
-            }
+            });
         }
-        drop(my_w);
         let elem_ranges: Vec<(usize, usize)> =
             row_ranges.iter().map(|&(o, l)| (o * n1, l * n1)).collect();
         let mut all_rm = zeros(n2 * n1, ways);
         w_mpi.gather_slice(&my_rm, &elem_ranges, &mut all_rm);
         drop(my_rm);
-        for_columns(&mut w, n2, n1, n2, ways, |j, column| {
-            for r in 0..n2 {
-                column[r] = all_rm[r * n1 + j];
-            }
+        run_on_pool(pool, || {
+            for_columns(&mut w, n2, n1, n2, ways, |j, column| {
+                for r in 0..n2 {
+                    column[r] = all_rm[r * n1 + j];
+                }
+            });
         });
     } else {
         for_columns(&mut w, n2, n1, n2, ways, |j, column| {
@@ -253,11 +287,16 @@ fn ldl_rec<T: FloatT>(
         solve_unit_lower_t(n2, n1, left, ld, &mut w, n2, &low, ways);
     }
     // W21 is now in `w`; write L21 = W21·D1⁻¹ into `left[n1..]`.
-    for_columns(left, ld, n1, n2, ways, |j, column| {
-        let dj = d1[j];
-        for (dst, &wj) in column[n1..n1 + n2].iter_mut().zip(&w[j * n2..(j + 1) * n2]) {
-            *dst = wj * dj;
-        }
+    run_on_pool(pool, || {
+        for_columns(left, ld, n1, n2, ways, |j, column| {
+            let dj = d1[j];
+            for (dst, &wj) in column[n1..n1 + n2]
+                .iter_mut()
+                .zip(&w[j * n2..(j + 1) * n2])
+            {
+                *dst = wj * dj;
+            }
+        });
     });
     let l21 = &left[n1..];
     // When all pivots in `d1` share a sign (always true on positive-definite
@@ -272,15 +311,18 @@ fn ldl_rec<T: FloatT>(
         // balance lower-triangle columns `a in 0..n2` by `(n2 - a)` entries per
         // column, tile wide rank ranges into strips so the strict-upper waste on
         // the trailing rank drops from 50% to ~10% while keeping full BLAS-3
-        // RNS-GEMM efficiency, gather the packed lower triangle, and update `right`.
+        // RNS-GEMM efficiency, gather the packed lower triangle on the MPI
+        // control thread, and update `right`.
         let homogenous = T::IS_MPFR && (all_pos || all_neg);
         if homogenous {
             let scales: Vec<T> = d1.iter().map(|d| d.abs().sqrt()).collect();
-            for_columns(&mut w, n2, n1, n2, ways, |j, column| {
-                let sj = scales[j];
-                for v in column.iter_mut() {
-                    *v *= sj;
-                }
+            run_on_pool(pool, || {
+                for_columns(&mut w, n2, n1, n2, ways, |j, column| {
+                    let sj = scales[j];
+                    for v in column.iter_mut() {
+                        *v *= sj;
+                    }
+                });
             });
         }
         let col_costs: Vec<u64> = (0..n2).map(|a| (n2 - a) as u64).collect();
@@ -302,66 +344,75 @@ fn ldl_rec<T: FloatT>(
         }
         let mut my_tri = Vec::with_capacity(tri_ranges[w_mpi.rank()].1);
         if n_loc > 0 {
-            // Split wide column ranges into <=4 strips (min width 256) so the
-            // strict upper triangle discarded on trailing ranks shrinks ~4×
-            // without hurting RNS-GEMM tile utilization.
-            let strip = if n_loc > 384 {
-                n_loc.div_ceil(4).max(256)
-            } else {
-                n_loc
-            };
-            let mut s_off = 0usize;
-            while s_off < n_loc {
-                let w_s = (n_loc - s_off).min(strip);
-                let s_lo = a_lo + s_off;
-                let m_s = n2 - s_lo;
-                let mut w_rows = zeros(m_s * n1, ways);
-                for_columns(&mut w_rows, m_s, n1, m_s, ways, |j, column| {
-                    column.copy_from_slice(&w[s_lo + j * n2..n2 + j * n2]);
-                });
-                let mut b_cols = zeros(w_s * n1, ways);
-                if homogenous {
-                    for_columns(&mut b_cols, w_s, n1, w_s, ways, |j, column| {
-                        column.copy_from_slice(&w[s_lo + j * n2..s_lo + w_s + j * n2]);
-                    });
+            run_on_pool(pool, || {
+                // Split wide column ranges into <=4 strips (min width 256) so the
+                // strict upper triangle discarded on trailing ranks shrinks ~4×
+                // without hurting RNS-GEMM tile utilization.
+                let strip = if n_loc > 384 {
+                    n_loc.div_ceil(4).max(256)
                 } else {
-                    for_columns(&mut b_cols, w_s, n1, w_s, ways, |j, column| {
-                        column.copy_from_slice(&l21[s_lo + j * ld..s_lo + w_s + j * ld]);
-                    });
+                    n_loc
+                };
+                let mut s_off = 0usize;
+                while s_off < n_loc {
+                    let w_s = (n_loc - s_off).min(strip);
+                    let s_lo = a_lo + s_off;
+                    let m_s = n2 - s_lo;
+                    let mut a_rows = zeros(m_s * n1, ways);
+                    let mut b_cols = zeros(w_s * n1, ways);
+                    if homogenous {
+                        for_columns(&mut a_rows, m_s, n1, m_s, ways, |j, column| {
+                            column.copy_from_slice(&w[s_lo + j * n2..n2 + j * n2]);
+                        });
+                        for_columns(&mut b_cols, w_s, n1, w_s, ways, |j, column| {
+                            column.copy_from_slice(&w[s_lo + j * n2..s_lo + w_s + j * n2]);
+                        });
+                    } else {
+                        // Match serial operand order: for `b >= a`, entry `(b, a)`
+                        // is `L21[b] · W[a]ᵀ = W[a] · round(W[b] D⁻¹)ᵀ`.
+                        for_columns(&mut a_rows, m_s, n1, m_s, ways, |j, column| {
+                            column.copy_from_slice(&l21[s_lo + j * ld..n2 + j * ld]);
+                        });
+                        for_columns(&mut b_cols, w_s, n1, w_s, ways, |j, column| {
+                            column.copy_from_slice(&w[s_lo + j * n2..s_lo + w_s + j * n2]);
+                        });
+                    }
+                    let mut prod = zeros(m_s * w_s, ways);
+                    exact_product(
+                        (b'N', b'T'),
+                        (m_s, w_s, n1),
+                        (&a_rows, m_s),
+                        (&b_cols, w_s),
+                        &mut prod,
+                        ways,
+                    );
+                    for da in 0..w_s {
+                        let col_slice = &prod[da * m_s..(da + 1) * m_s];
+                        my_tri.extend_from_slice(&col_slice[da..m_s]);
+                    }
+                    s_off += w_s;
                 }
-                let mut prod = zeros(m_s * w_s, ways);
-                exact_product(
-                    (b'N', b'T'),
-                    (m_s, w_s, n1),
-                    (&w_rows, m_s),
-                    (&b_cols, w_s),
-                    &mut prod,
-                    ways,
-                );
-                for da in 0..w_s {
-                    let col_slice = &prod[da * m_s..(da + 1) * m_s];
-                    my_tri.extend_from_slice(&col_slice[da..m_s]);
-                }
-                s_off += w_s;
-            }
+            });
         }
         drop(w);
         let mut all_tri = zeros(off, ways);
         w_mpi.gather_slice(&my_tri, &tri_ranges, &mut all_tri);
         drop(my_tri);
         let add_sign = homogenous && all_neg;
-        for_columns(right, ld, n2, n2, ways, |a, column| {
-            let col_off = a * n2 - a * a.saturating_sub(1) / 2;
-            let src = &all_tri[col_off..col_off + (n2 - a)];
-            if add_sign {
-                for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
-                    *dst += v;
+        run_on_pool(pool, || {
+            for_columns(right, ld, n2, n2, ways, |a, column| {
+                let col_off = a * n2 - a * a.saturating_sub(1) / 2;
+                let src = &all_tri[col_off..col_off + (n2 - a)];
+                if add_sign {
+                    for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
+                        *dst += v;
+                    }
+                } else {
+                    for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
+                        *dst -= v;
+                    }
                 }
-            } else {
-                for (dst, &v) in column[n1 + a..n1 + n2].iter_mut().zip(src) {
-                    *dst -= v;
-                }
-            }
+            });
         });
         drop(all_tri);
     } else if T::IS_MPFR && (all_pos || all_neg) {
@@ -502,6 +553,7 @@ fn ldl_rec<T: FloatT>(
         ways,
         d2,
         mpi_world,
+        pool,
     )
 }
 
@@ -1132,9 +1184,10 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
     ) -> Result<(), &'static str> {
-        self.factor_loaded_mpi(a, signs, reg, regularize_count, split, None)
+        self.factor_loaded_mpi(a, signs, reg, regularize_count, split, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn factor_loaded_mpi(
         &mut self,
         a: Option<&[T]>,
@@ -1143,8 +1196,12 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
         world: Option<crate::mpi::World>,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<(), &'static str> {
-        self.envelope(split);
+        match pool {
+            Some(p) => p.install(|| self.envelope(split)),
+            None => self.envelope(split),
+        }
         if T::IS_MPFR {
             let n = self.n;
             if n >= rec_factor_min::<T>() {
@@ -1158,7 +1215,7 @@ impl<T: FloatT> DenseLeaf<T> {
                 };
                 let mut count = 0;
                 if self
-                    .factor_rec_mpi(signs, reg, &mut count, split, world)
+                    .factor_rec_mpi(signs, reg, &mut count, split, world, pool)
                     .is_ok()
                 {
                     *regularize_count += count;
@@ -1177,9 +1234,15 @@ impl<T: FloatT> DenseLeaf<T> {
                     }
                 }
             }
-            return self.factor_dots(signs, reg, regularize_count, split);
+            return match pool {
+                Some(p) => p.install(|| self.factor_dots(signs, reg, regularize_count, split)),
+                None => self.factor_dots(signs, reg, regularize_count, split),
+            };
         }
-        self.factor_signed_loaded(signs, reg, regularize_count, split)
+        match pool {
+            Some(p) => p.install(|| self.factor_signed_loaded(signs, reg, regularize_count, split)),
+            None => self.factor_signed_loaded(signs, reg, regularize_count, split),
+        }
     }
 
     /// Each row's first nonzero column of `l` (`first`).
@@ -1238,7 +1301,7 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
     ) -> Result<(), &'static str> {
-        self.factor_rec_mpi(signs, reg, regularize_count, split, None)
+        self.factor_rec_mpi(signs, reg, regularize_count, split, None, None)
     }
 
     pub(super) fn factor_rec_mpi(
@@ -1248,11 +1311,15 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
         world: Option<crate::mpi::World>,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<(), &'static str> {
         let n = self.n;
         let sign = |k: usize| T::from_i8(signs[if signs.len() == 1 { 0 } else { k }]).unwrap();
         let ways = if split {
-            rayon::current_num_threads()
+            pool.map_or_else(
+                crate::algebra::active_pool_threads,
+                |p| p.current_num_threads().max(1),
+            )
         } else {
             1
         };
@@ -1268,6 +1335,7 @@ impl<T: FloatT> DenseLeaf<T> {
             ways,
             &mut self.dinv,
             world,
+            pool,
         );
         *regularize_count += count;
         ok

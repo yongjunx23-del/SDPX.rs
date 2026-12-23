@@ -1069,8 +1069,8 @@ pub(super) fn queued_contribution_columns<T: FloatT>(
 }
 
 /// Generic leaves shared over MPI ranks. Each rank factors and solves one
-/// contiguous, cost-balanced range of leaves. Apply the contributions to
-/// the running border in leaf order, independent of rank count.
+/// contiguous, cost-balanced range of leaves. Contributions are summed in
+/// deterministic rank order `0..P` for a fixed rank partition.
 pub(super) struct LeafRanks {
     pub(super) world: crate::mpi::World,
     /// `(first leaf, count)` per rank.
@@ -1090,7 +1090,8 @@ impl LeafRanks {
     }
 
     /// Apply each contiguous leaf range concurrently on every rank and sum in
-    /// exact rank order `0..P`, bitwise-identical to sequential broadcast chaining.
+    /// deterministic rank order `0..P` (associativity depends on the rank
+    /// partition, not on thread scheduling within a rank).
     pub(super) fn ordered<T: FloatT>(
         ranks: Option<&Self>,
         values: &mut [T],

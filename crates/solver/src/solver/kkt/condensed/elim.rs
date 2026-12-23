@@ -264,17 +264,25 @@ enum GramSplit {
 }
 
 impl<T: FloatT> GramWorkspace<T> {
-    fn new(d: usize, need_gram: bool, need_mpi: bool) -> Self {
+    fn new(d: usize, need_gram: bool, need_local_tri: bool, need_total_tri: bool) -> Self {
         let gram = if d > 0 && need_gram {
             Matrix::zeros((d, d))
         } else {
             Matrix::zeros((0, 0))
         };
-        let tri_len = if need_mpi { d * (d + 1) / 2 } else { 0 };
+        let tri_len = d * (d + 1) / 2;
         Self {
             gram,
-            local_tri: vec![T::zero(); tri_len],
-            total_tri: vec![T::zero(); tri_len],
+            local_tri: if need_local_tri {
+                vec![T::zero(); tri_len]
+            } else {
+                Vec::new()
+            },
+            total_tri: if need_total_tri {
+                vec![T::zero(); tri_len]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1150,7 +1158,7 @@ impl<T: FloatT> Projected<T> {
             secondary,
             stream_rows,
             stream_panel: Vec::new(),
-            gram: GramWorkspace::new(t, true, need_mpi),
+            gram: GramWorkspace::new(t, true, false, need_mpi),
             split: mpi_split.unwrap_or(GramSplit::Local),
             local_col,
             local_d,
@@ -2390,7 +2398,7 @@ impl<T: FloatT> EliminatedRows<T> {
         });
         let need_gram = fixed.is_some() || soc_panel.is_some() || k > 0;
         let need_mpi = fixed_sharded || soc_sharded;
-        let gram_work = GramWorkspace::new(dense.len(), need_gram, need_mpi);
+        let gram_work = GramWorkspace::new(dense.len(), need_gram, need_mpi, need_mpi);
         // Panel-only orthant rows are written to the panel directly; cone
         // rows always go through `values` unless handled by `soc_panel`.
         let cells = rows
@@ -3574,7 +3582,7 @@ mod soc3_rank2_tests {
         fn run<T: FloatT>() {
             let c = |v: i32| T::from_i32(v).unwrap();
             let d = 2usize;
-            let mut work = GramWorkspace::<T>::new(d, true, false);
+            let mut work = GramWorkspace::<T>::new(d, true, false, false);
             assert!(work.local_tri.is_empty());
             assert!(work.total_tri.is_empty());
 

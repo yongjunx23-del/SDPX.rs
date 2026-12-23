@@ -72,6 +72,7 @@ pub struct Checkpoint<T> {
     pub(crate) values: u64,
     pub(crate) iter: u32,
     pub(crate) presolved: bool,
+    pub(crate) fixed_tau: bool,
     /// Internal cone descriptors recorded in this checkpoint.
     pub(crate) cones: Option<Vec<SupportedConeT>>,
     pub(crate) tau: T,
@@ -107,37 +108,47 @@ impl<T> Checkpoint<T> {
 impl<T: FloatT> Checkpoint<T> {
     /// Convert this checkpoint to another scalar precision `U` (e.g., lifting a
     /// converged `Bits256` cruise iterate into a `Bits512` warm start).
-    pub fn cast_precision<U: FloatT>(&self) -> io::Result<Checkpoint<U>>
-    where
-        T: std::fmt::Display,
-        U: std::str::FromStr,
-    {
+    /// Widening conversions are bit-exact in binary; narrowing conversions use a
+    /// single round-to-nearest-even and reject non-positive homogenization/scaling.
+    pub fn cast_precision<U: FloatT>(&self) -> io::Result<Checkpoint<U>> {
         let conv = |v: &T| -> io::Result<U> {
-            let u = v
-                .to_string()
-                .parse::<U>()
-                .map_err(|_| bad("checkpoint precision cast failed"))?;
+            let (neg, limbs, exp2) = v
+                .into_dyadic()
+                .ok_or_else(|| bad("non-finite scalar during checkpoint precision cast"))?;
+            let u = U::from_dyadic(neg, &limbs, exp2)
+                .ok_or_else(|| bad("checkpoint precision cast overflowed"))?;
             if !u.is_finite() {
                 return Err(bad("non-finite scalar during checkpoint precision cast"));
             }
             Ok(u)
         };
+        let conv_pos = |v: &T| -> io::Result<U> {
+            let u = conv(v)?;
+            if u <= U::zero() {
+                return Err(bad(
+                    "checkpoint homogenization or scaling underflowed to nonpositive",
+                ));
+            }
+            Ok(u)
+        };
         let conv_vec = |vs: &[T]| -> io::Result<Vec<U>> { vs.iter().map(conv).collect() };
+        let conv_pos_vec = |vs: &[T]| -> io::Result<Vec<U>> { vs.iter().map(conv_pos).collect() };
         Ok(Checkpoint {
             // Force value-remap warm start rather than exact same-precision continuation.
             structure: self.structure,
             values: self.values.wrapping_add(1),
             iter: self.iter,
             presolved: self.presolved,
+            fixed_tau: self.fixed_tau,
             cones: self.cones.clone(),
-            tau: conv(&self.tau)?,
-            kappa: conv(&self.kappa)?,
-            c: conv(&self.c)?,
+            tau: conv_pos(&self.tau)?,
+            kappa: conv_pos(&self.kappa)?,
+            c: conv_pos(&self.c)?,
             x: conv_vec(&self.x)?,
             s: conv_vec(&self.s)?,
             z: conv_vec(&self.z)?,
-            d: conv_vec(&self.d)?,
-            e: conv_vec(&self.e)?,
+            d: conv_pos_vec(&self.d)?,
+            e: conv_pos_vec(&self.e)?,
             soc3_boosts: self.soc3_boosts.clone(),
             lin_shifts: self.lin_shifts.clone(),
         })
@@ -190,6 +201,7 @@ impl<T: FloatT> Checkpoint<T> {
             },
             self.iter,
             self.presolved,
+            self.fixed_tau,
             self.cones.as_deref().unwrap_or(fallback_cones),
             [self.tau, self.kappa, self.c],
             [&self.x, &self.s, &self.z, &self.d, &self.e],
@@ -510,6 +522,7 @@ pub(crate) fn write<T: FloatT>(
     id: Identity,
     iter: u32,
     presolved: bool,
+    fixed_tau: bool,
     cones: &[SupportedConeT],
     scalars: [T; 3],
     vectors: [&[T]; 5],
@@ -531,7 +544,7 @@ pub(crate) fn write<T: FloatT>(
     for &v in scalars.iter().chain(vectors.into_iter().flatten()) {
         push_scalar(&mut out, v, size)?;
     }
-    out.push(u8::from(presolved));
+    out.push(u8::from(presolved) | (u8::from(fixed_tau) << 1));
     encode_cones(&mut out, cones)?;
     encode_automorphisms(&mut out, soc3_boosts, lin_shifts);
     let mut tmp = path.as_os_str().to_owned();
@@ -604,9 +617,9 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         ));
     }
     let mut cursor = scalars_end;
-    let presolved_byte = bytes[cursor];
-    if presolved_byte > 1 {
-        return Err(bad("invalid presolved flag in checkpoint trailer"));
+    let flags_byte = bytes[cursor];
+    if flags_byte > 3 {
+        return Err(bad("invalid flags byte in checkpoint trailer"));
     }
     cursor += 1;
     let cones = decode_cones(&bytes, &mut cursor, ck_m)?;
@@ -618,7 +631,8 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         structure,
         values: values_hash,
         iter,
-        presolved: presolved_byte != 0,
+        presolved: (flags_byte & 1) != 0,
+        fixed_tau: (flags_byte & 2) != 0,
         cones: Some(cones),
         tau: head[0],
         kappa: head[1],
@@ -656,6 +670,7 @@ fn checkpoint_v1_wire_roundtrip_and_row_map_validation() {
             &path,
             id,
             17,
+            false,
             false,
             &cones,
             [one; 3],
@@ -697,4 +712,56 @@ fn checkpoint_v1_wire_roundtrip_and_row_map_validation() {
     }
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
     assert!(read::<T>(&path, 1, 5).is_err());
+}
+
+#[test]
+fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
+    use num_traits::{FromPrimitive, One};
+    use sdpx_arithmetic::{Bits128, Bits256};
+
+    // Binary widening f64(0.1) -> Bits128 must match exact IEEE-754 dyadic value,
+    // not decimal "0.1".
+    let ck64 = Checkpoint::<f64> {
+        structure: 1,
+        values: 2,
+        iter: 5,
+        presolved: false,
+        fixed_tau: true,
+        cones: Some(vec![SupportedConeT::NonnegativeConeT(1)]),
+        tau: 1.0,
+        kappa: 0.5,
+        c: 1.0,
+        x: vec![0.1f64],
+        s: vec![1.0],
+        z: vec![1.0],
+        d: vec![1.0],
+        e: vec![1.0],
+        soc3_boosts: Vec::new(),
+        lin_shifts: Vec::new(),
+    };
+    let ck128 = ck64.cast_precision::<Bits128>().unwrap();
+    assert!(ck128.fixed_tau);
+    assert_eq!(ck128.x[0], Bits128::from_f64(0.1f64).unwrap());
+
+    // Narrowing MPFR kappa = 1e-400 -> f64 underflows to 0 and must be rejected.
+    let tiny = "1e-400".parse::<Bits256>().unwrap();
+    let ck256 = Checkpoint::<Bits256> {
+        structure: 1,
+        values: 2,
+        iter: 5,
+        presolved: false,
+        fixed_tau: false,
+        cones: Some(vec![SupportedConeT::NonnegativeConeT(1)]),
+        tau: Bits256::one(),
+        kappa: tiny,
+        c: Bits256::one(),
+        x: vec![Bits256::one()],
+        s: vec![Bits256::one()],
+        z: vec![Bits256::one()],
+        d: vec![Bits256::one()],
+        e: vec![Bits256::one()],
+        soc3_boosts: Vec::new(),
+        lin_shifts: Vec::new(),
+    };
+    assert!(ck256.cast_precision::<f64>().is_err());
 }

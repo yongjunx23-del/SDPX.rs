@@ -138,6 +138,8 @@ where
             self.residuals.sampled_workspace = None;
             self.residuals.prepare_sparse(d, self.cones.thread_pool());
         }
+        self.step_lhs_cones_scaled = false;
+        self.step_lhs_kkt_valid = false;
         // Shapes and the update policy were checked before changing the KKT.
         self.update_q(&p.q[..]).expect("valid sampled objective");
         self.update_b(&p.b[..]).expect("valid sampled rhs");
@@ -169,6 +171,7 @@ where
 
         // flush unscaled norm. Will be recalculated during solve
         self.data.clear_normq();
+        self.step_lhs_kkt_valid = false;
 
         Ok(())
     }
@@ -222,6 +225,7 @@ where
 
         // flush unscaled norm. Will be recalculated during solve
         self.data.clear_normb();
+        self.step_lhs_kkt_valid = false;
 
         Ok(())
     }

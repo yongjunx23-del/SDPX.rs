@@ -289,7 +289,16 @@ impl<T: Scalar + FromStr> BinaryPmp<T> {
         } else {
             let mut order: Vec<usize> = (0..self.matrices.len()).collect();
             order.sort_unstable_by(|&a, &b| {
-                let cost = |m: &BinaryPmpMatrix<T>| m.dim * m.dim * m.upper.len().max(1);
+                let cost = |m: &BinaryPmpMatrix<T>| {
+                    let max_len = m
+                        .upper
+                        .iter()
+                        .flatten()
+                        .map(|p| p.len().max(1))
+                        .max()
+                        .unwrap_or(1);
+                    m.dim * m.dim * max_len
+                };
                 cost(&self.matrices[b]).cmp(&cost(&self.matrices[a]))
             });
             let next = std::sync::atomic::AtomicUsize::new(0);

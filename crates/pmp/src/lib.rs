@@ -470,11 +470,7 @@ fn sample_columns<T: Scalar + FromStr>(
                 }
                 p_buf.clear();
                 for s in &v[i] {
-                    let val = s
-                        .parse::<T>()
-                        .map_err(|_| format!("invalid number {s:?}"))?;
-                    require(val.is_finite(), "non-finite polynomial coefficient")?;
-                    p_buf.push(val);
+                    p_buf.push(decimal::<T>(s)?);
                 }
                 if !norm[i].is_zero() {
                     if p_buf.len() < cp.len() {

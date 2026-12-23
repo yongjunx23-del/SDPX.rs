@@ -299,13 +299,15 @@ pub fn convert_file<T: Scalar + FromStr>(
         order.sort_unstable_by(|&a, &b| {
             let cost = |m: &PolynomialMatrix| -> usize {
                 let d = m.polynomials.len();
-                let deg = m
+                let max_deg = m
                     .polynomials
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(|v| v.first())
-                    .map_or(1, Vec::len);
-                d * d * deg
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|p| p.len().max(1))
+                    .max()
+                    .unwrap_or(1);
+                d * d * max_deg
             };
             cost(&matrices[b]).cmp(&cost(&matrices[a]))
         });
