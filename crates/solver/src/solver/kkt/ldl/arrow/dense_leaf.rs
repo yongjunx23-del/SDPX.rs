@@ -640,7 +640,7 @@ fn ldl_rec<T: FloatT>(
 /// rows of B solve independently by exact dots from their first nonzero
 /// column (`low`, at most `n`: the skipped entries stay exact zeros).
 #[allow(clippy::too_many_arguments)]
-fn solve_unit_lower_t<T: FloatT>(
+pub(super) fn solve_unit_lower_t<T: FloatT>(
     m: usize,
     n: usize,
     l: &[T],
@@ -716,7 +716,7 @@ fn solve_unit_lower_t<T: FloatT>(
 
 /// `c = op(a)·op(b)` (`m × n`, inner `k`): one exact sum rounded once per
 /// entry, with `ways` offered to the residue product.
-fn exact_product<T: FloatT>(
+pub(super) fn exact_product<T: FloatT>(
     (ta, tb): (u8, u8),
     (m, n, k): (usize, usize, usize),
     (a, lda): (&[T], usize),
@@ -1285,7 +1285,7 @@ impl<T: FloatT> DenseLeaf<T> {
         regularize_count: &mut usize,
         split: bool,
     ) -> Result<(), &'static str> {
-        self.factor_loaded_mpi(a, signs, reg, regularize_count, split, None, None)
+        self.factor_loaded_mpi(a, signs, reg, regularize_count, split, None, None, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1298,6 +1298,7 @@ impl<T: FloatT> DenseLeaf<T> {
         split: bool,
         world: Option<crate::mpi::World>,
         pool: Option<&rayon::ThreadPool>,
+        exact_dots_only: bool,
     ) -> Result<(), &'static str> {
         match pool {
             Some(p) => p.install(|| self.envelope(split)),
@@ -1305,7 +1306,7 @@ impl<T: FloatT> DenseLeaf<T> {
         }
         if T::IS_MPFR {
             let n = self.n;
-            if n >= rec_factor_min::<T>() {
+            if !exact_dots_only && n >= rec_factor_min::<T>() {
                 // One rounding per level can cancel a pivot to an exact zero
                 // that exact dots keep nonzero (BFSS L13 t5 r2.368 max,
                 // iteration 85: the trunk fell back to serial QDLDL). Such a

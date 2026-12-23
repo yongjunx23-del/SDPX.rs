@@ -76,6 +76,7 @@ struct Fns {
     comm_size: unsafe extern "C" fn(MpiComm, *mut c_int) -> c_int,
     comm_rank: unsafe extern "C" fn(MpiComm, *mut c_int) -> c_int,
     comm_dup: unsafe extern "C" fn(MpiComm, *mut MpiComm) -> c_int,
+    comm_split: unsafe extern "C" fn(MpiComm, c_int, c_int, *mut MpiComm) -> c_int,
     comm_split_type: unsafe extern "C" fn(MpiComm, c_int, c_int, MpiInfo, *mut MpiComm) -> c_int,
     comm_free: unsafe extern "C" fn(*mut MpiComm) -> c_int,
     bcast: unsafe extern "C" fn(*mut c_void, c_int, MpiDatatype, c_int, MpiComm) -> c_int,
@@ -314,6 +315,7 @@ fn load() -> Option<Fns> {
                     comm_size: sym!(lib, "MPI_Comm_size"),
                     comm_rank: sym!(lib, "MPI_Comm_rank"),
                     comm_dup: sym!(lib, "MPI_Comm_dup"),
+                    comm_split: sym!(lib, "MPI_Comm_split"),
                     comm_split_type: sym!(lib, "MPI_Comm_split_type"),
                     comm_free: sym!(lib, "MPI_Comm_free"),
                     bcast: sym!(lib, "MPI_Bcast"),
@@ -856,6 +858,295 @@ impl World {
         // implementation returns from it, do not let this rank continue into
         // a mismatched collective.
         std::process::abort();
+    }
+
+    /// Broadcast a single boolean from `root` to all ranks in this communicator.
+    pub(crate) fn bcast_bool(&self, root: usize, value: bool) -> bool {
+        assert!(root < self.size());
+        if self.size == 1 {
+            return value;
+        }
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let _guard = CollectiveGuard::enter(self);
+        let mut byte = u8::from(value);
+        let rc = unsafe {
+            (self.fns.bcast)(
+                (&mut byte as *mut u8).cast::<c_void>(),
+                1,
+                self.fns.byte,
+                root as c_int,
+                self.comm,
+            )
+        };
+        if rc != MPI_SUCCESS {
+            self.abort("MPI_Bcast(bool) failed");
+        }
+        byte != 0
+    }
+
+    /// Split this communicator into a disjoint owned sub-communicator via
+    /// `MPI_Comm_split`. Every rank in `self` must call this collectively.
+    pub(crate) fn split_comm(&self, color: usize, key: usize) -> SubComm {
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let _guard = CollectiveGuard::enter(self);
+        let color_i =
+            c_int::try_from(color).unwrap_or_else(|_| self.abort("MPI_Comm_split color overflow"));
+        let key_i =
+            c_int::try_from(key).unwrap_or_else(|_| self.abort("MPI_Comm_split key overflow"));
+        let mut sub = std::ptr::null_mut();
+        let rc = unsafe { (self.fns.comm_split)(self.comm, color_i, key_i, &mut sub) };
+        if rc != MPI_SUCCESS || sub.is_null() {
+            self.abort("MPI_Comm_split failed");
+        }
+        let (mut sub_size, mut sub_rank) = (0, 0);
+        unsafe {
+            if (self.fns.comm_size)(sub, &mut sub_size) != MPI_SUCCESS
+                || (self.fns.comm_rank)(sub, &mut sub_rank) != MPI_SUCCESS
+            {
+                self.abort("MPI_Comm_size/rank failed on split communicator");
+            }
+        }
+        if sub_size < 1 || sub_rank < 0 || sub_rank >= sub_size {
+            self.abort("MPI_Comm_split returned invalid rank/size");
+        }
+        SubComm(World {
+            fns: self.fns,
+            comm: sub,
+            rank: sub_rank,
+            size: sub_size,
+            plan_memory: self.plan_memory,
+            plan_workers: self.plan_workers,
+            native_limbs: self.native_limbs,
+            owns_init: false,
+            init_thread: None,
+            collective_thread: self.collective_thread,
+        })
+    }
+
+    /// Gather a fixed-length byte slice from every rank onto every rank (`recv.len() == send.len() * size`).
+    pub(crate) fn allgather_bytes(&self, send: &[u8], recv: &mut [u8]) {
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let size = self.size();
+        let n = send.len();
+        let expected = n
+            .checked_mul(size)
+            .unwrap_or_else(|| self.abort("allgather_bytes recv length overflow"));
+        assert_eq!(recv.len(), expected);
+        let n_i32 = c_int::try_from(n)
+            .unwrap_or_else(|_| self.abort("allgather_bytes count > INT_MAX"));
+        let mut counts = Vec::with_capacity(size);
+        let mut displs = Vec::with_capacity(size);
+        for r in 0..size {
+            let off = r
+                .checked_mul(n)
+                .unwrap_or_else(|| self.abort("allgather_bytes displ overflow"));
+            counts.push(n_i32);
+            displs.push(
+                c_int::try_from(off)
+                    .unwrap_or_else(|_| self.abort("allgather_bytes displ > INT_MAX")),
+            );
+        }
+        let empty_s = 0u8;
+        let mut empty_r = 0u8;
+        let sptr = if send.is_empty() {
+            (&empty_s as *const u8).cast::<c_void>()
+        } else {
+            send.as_ptr().cast::<c_void>()
+        };
+        let rptr = if recv.is_empty() {
+            (&mut empty_r as *mut u8).cast::<c_void>()
+        } else {
+            recv.as_mut_ptr().cast::<c_void>()
+        };
+        let _guard = CollectiveGuard::enter(self);
+        let rc = unsafe {
+            (self.fns.allgatherv)(
+                sptr,
+                n_i32,
+                self.fns.byte,
+                rptr,
+                counts.as_ptr(),
+                displs.as_ptr(),
+                self.fns.byte,
+                self.comm,
+            )
+        };
+        if rc != MPI_SUCCESS {
+            self.abort("MPI_Allgatherv (bytes) failed");
+        }
+    }
+
+    /// Personalized all-to-all exchange of `T` elements (direct native limbs or
+    /// portable wire encoding), used by 1-stage 2D block-cyclic border assembly.
+    pub(crate) fn alltoall_tiles<T: Scalar>(
+        &self,
+        send_buf: &[T],
+        send_counts: &[usize],
+        recv_counts: &[usize],
+        recv_buf: &mut [T],
+    ) {
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let size = self.size();
+        assert_eq!(send_counts.len(), size);
+        assert_eq!(recv_counts.len(), size);
+        let total_send: usize = send_counts.iter().sum();
+        let total_recv: usize = recv_counts.iter().sum();
+        assert_eq!(send_buf.len(), total_send);
+        assert_eq!(recv_buf.len(), total_recv);
+        if let Some((datatype, units)) = self.direct_type::<T>() {
+            let mut sc = Vec::with_capacity(size);
+            let mut sd = Vec::with_capacity(size);
+            let mut rc_v = Vec::with_capacity(size);
+            let mut rd = Vec::with_capacity(size);
+            let (mut s_off, mut r_off) = (0usize, 0usize);
+            for r in 0..size {
+                let s_units = send_counts[r]
+                    .checked_mul(units)
+                    .unwrap_or_else(|| self.abort("alltoall_tiles send count overflow"));
+                let r_units = recv_counts[r]
+                    .checked_mul(units)
+                    .unwrap_or_else(|| self.abort("alltoall_tiles recv count overflow"));
+                sc.push(
+                    c_int::try_from(s_units)
+                        .unwrap_or_else(|_| self.abort("alltoall_tiles send count > INT_MAX")),
+                );
+                sd.push(
+                    c_int::try_from(s_off)
+                        .unwrap_or_else(|_| self.abort("alltoall_tiles send displ > INT_MAX")),
+                );
+                rc_v.push(
+                    c_int::try_from(r_units)
+                        .unwrap_or_else(|_| self.abort("alltoall_tiles recv count > INT_MAX")),
+                );
+                rd.push(
+                    c_int::try_from(r_off)
+                        .unwrap_or_else(|_| self.abort("alltoall_tiles recv displ > INT_MAX")),
+                );
+                s_off = s_off
+                    .checked_add(s_units)
+                    .unwrap_or_else(|| self.abort("alltoall_tiles send offset overflow"));
+                r_off = r_off
+                    .checked_add(r_units)
+                    .unwrap_or_else(|| self.abort("alltoall_tiles recv offset overflow"));
+            }
+            let empty_send = 0u64;
+            let mut empty_recv = 0u64;
+            let send_ptr = if send_buf.is_empty() {
+                (&empty_send as *const u64).cast::<c_void>()
+            } else {
+                send_buf.as_ptr().cast::<c_void>()
+            };
+            let recv_ptr = if recv_buf.is_empty() {
+                (&mut empty_recv as *mut u64).cast::<c_void>()
+            } else {
+                recv_buf.as_mut_ptr().cast::<c_void>()
+            };
+            let _guard = CollectiveGuard::enter(self);
+            let timer = crate::receipt::start();
+            let rc = unsafe {
+                (self.fns.alltoallv)(
+                    send_ptr,
+                    sc.as_ptr(),
+                    sd.as_ptr(),
+                    datatype,
+                    recv_ptr,
+                    rc_v.as_ptr(),
+                    rd.as_ptr(),
+                    datatype,
+                    self.comm,
+                )
+            };
+            crate::receipt::finish("mpi.alltoallv", timer);
+            if rc != MPI_SUCCESS {
+                self.abort("MPI_Alltoallv (tiles) failed");
+            }
+            return;
+        }
+        let width = T::wire_size().expect("MPI scalar type must have a wire encoding");
+        let total_send_bytes = total_send
+            .checked_mul(width)
+            .unwrap_or_else(|| self.abort("alltoall_tiles wire send bytes overflow"));
+        let total_recv_bytes = total_recv
+            .checked_mul(width)
+            .unwrap_or_else(|| self.abort("alltoall_tiles wire recv bytes overflow"));
+        let mut send_bytes = vec![0u8; total_send_bytes];
+        for (dst, v) in send_bytes.chunks_exact_mut(width).zip(send_buf) {
+            if !v.write_wire(dst) {
+                self.abort("wire encoding failed");
+            }
+        }
+        let mut recv_bytes = vec![0u8; total_recv_bytes];
+        let mut sc = Vec::with_capacity(size);
+        let mut sd = Vec::with_capacity(size);
+        let mut rc_v = Vec::with_capacity(size);
+        let mut rd = Vec::with_capacity(size);
+        let (mut s_off, mut r_off) = (0usize, 0usize);
+        for r in 0..size {
+            let sb = send_counts[r]
+                .checked_mul(width)
+                .unwrap_or_else(|| self.abort("alltoall_tiles wire send count overflow"));
+            let rb = recv_counts[r]
+                .checked_mul(width)
+                .unwrap_or_else(|| self.abort("alltoall_tiles wire recv count overflow"));
+            sc.push(
+                c_int::try_from(sb)
+                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire send > INT_MAX")),
+            );
+            sd.push(
+                c_int::try_from(s_off)
+                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire send displ > INT_MAX")),
+            );
+            rc_v.push(
+                c_int::try_from(rb)
+                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire recv > INT_MAX")),
+            );
+            rd.push(
+                c_int::try_from(r_off)
+                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire recv displ > INT_MAX")),
+            );
+            s_off = s_off
+                .checked_add(sb)
+                .unwrap_or_else(|| self.abort("alltoall_tiles wire send offset overflow"));
+            r_off = r_off
+                .checked_add(rb)
+                .unwrap_or_else(|| self.abort("alltoall_tiles wire recv offset overflow"));
+        }
+        let empty_send = 0u8;
+        let mut empty_recv = 0u8;
+        let send_ptr = if send_bytes.is_empty() {
+            (&empty_send as *const u8).cast::<c_void>()
+        } else {
+            send_bytes.as_ptr().cast::<c_void>()
+        };
+        let recv_ptr = if recv_bytes.is_empty() {
+            (&mut empty_recv as *mut u8).cast::<c_void>()
+        } else {
+            recv_bytes.as_mut_ptr().cast::<c_void>()
+        };
+        {
+            let _guard = CollectiveGuard::enter(self);
+            let timer = crate::receipt::start();
+            let rc = unsafe {
+                (self.fns.alltoallv)(
+                    send_ptr,
+                    sc.as_ptr(),
+                    sd.as_ptr(),
+                    self.fns.byte,
+                    recv_ptr,
+                    rc_v.as_ptr(),
+                    rd.as_ptr(),
+                    self.fns.byte,
+                    self.comm,
+                )
+            };
+            crate::receipt::finish("mpi.alltoallv", timer);
+            if rc != MPI_SUCCESS {
+                self.abort("MPI_Alltoallv (tiles wire) failed");
+            }
+        }
+        for (dst, chunk) in recv_buf.iter_mut().zip(recv_bytes.chunks_exact(width)) {
+            *dst = T::read_wire(chunk).unwrap_or_else(|| self.abort("wire decoding failed"));
+        }
     }
 
     /// Distribute a running sum without rounding a separate partial on each
@@ -1582,9 +1873,144 @@ pub(crate) fn cost_ranges_with_prefix(
     out
 }
 
+/// An owned MPI sub-communicator produced by `World::split_comm`.
+/// Frees its underlying `MPI_Comm` on drop (if MPI is not yet finalized).
+/// Collective methods borrow `&self` so the underlying communicator handle
+/// cannot outlive the owning `SubComm`.
+pub(crate) struct SubComm(World);
+
+impl SubComm {
+    #[inline]
+    pub(crate) fn size(&self) -> usize {
+        self.0.size()
+    }
+
+    #[inline]
+    pub(crate) fn rank(&self) -> usize {
+        self.0.rank()
+    }
+
+    #[inline]
+    pub(crate) fn broadcast<T: Scalar>(&self, root: usize, values: &mut [T]) {
+        self.0.broadcast(root, values);
+    }
+
+    #[inline]
+    pub(crate) fn gather_slice<T: Scalar>(
+        &self,
+        local: &[T],
+        ranges: &[(usize, usize)],
+        out: &mut [T],
+    ) {
+        self.0.gather_slice(local, ranges, out);
+    }
+
+    #[inline]
+    pub(crate) fn allreduce_sum_ordered<T: crate::algebra::FloatT>(
+        &self,
+        local: &[T],
+        out: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        self.0.allreduce_sum_ordered(local, out, pool);
+    }
+}
+
+impl Drop for SubComm {
+    fn drop(&mut self) {
+        if OWNED_SHUTDOWN.load(Ordering::Acquire) {
+            return;
+        }
+        let mut finalized = 0;
+        let rc = unsafe { (self.0.fns.finalized)(&mut finalized) };
+        if rc == MPI_SUCCESS && finalized == 0 && !self.0.comm.is_null() {
+            let mut comm = self.0.comm;
+            let _ = unsafe { (self.0.fns.comm_free)(&mut comm) };
+            self.0.comm = std::ptr::null_mut();
+        }
+    }
+}
+
+/// 2D process grid `(pr, pc)` with `pr * pc == world.size()`, owning dedicated
+/// row and column sub-communicators for `O(1/sqrt(P))` block-cyclic collectives.
+pub(crate) struct Grid2D {
+    pub(crate) pr: usize,
+    pub(crate) pc: usize,
+    pub(crate) my_r: usize,
+    pub(crate) my_c: usize,
+    pub(crate) world: World,
+    pub(crate) row_comm: SubComm,
+    pub(crate) col_comm: SubComm,
+}
+
+impl Grid2D {
+    /// Choose the most square `(pr, pc)` with `pr * pc == size` and `pr <= pc`.
+    pub(crate) fn dims(size: usize) -> (usize, usize) {
+        assert!(size >= 1);
+        let mut r = (size as f64).sqrt() as usize;
+        while r > 1 && size % r != 0 {
+            r -= 1;
+        }
+        (r.max(1), size / r.max(1))
+    }
+
+    pub(crate) fn new(world: World) -> Self {
+        let (pr, pc) = Self::dims(world.size());
+        let rank = world.rank();
+        let my_r = rank / pc;
+        let my_c = rank % pc;
+        let row_comm = world.split_comm(my_r, my_c);
+        let col_comm = world.split_comm(my_c, my_r);
+        debug_assert_eq!(row_comm.size(), pc);
+        debug_assert_eq!(row_comm.rank(), my_c);
+        debug_assert_eq!(col_comm.size(), pr);
+        debug_assert_eq!(col_comm.rank(), my_r);
+        Self {
+            pr,
+            pc,
+            my_r,
+            my_c,
+            world,
+            row_comm,
+            col_comm,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn owner(&self, br: usize, bc: usize) -> usize {
+        (br % self.pr) * self.pc + (bc % self.pc)
+    }
+
+    #[inline]
+    pub(crate) fn row_owner(&self, br: usize) -> usize {
+        br % self.pr
+    }
+
+    #[inline]
+    pub(crate) fn col_owner(&self, bc: usize) -> usize {
+        bc % self.pc
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid2d_dims_factors_squarest() {
+        assert_eq!(Grid2D::dims(1), (1, 1));
+        assert_eq!(Grid2D::dims(2), (1, 2));
+        assert_eq!(Grid2D::dims(4), (2, 2));
+        assert_eq!(Grid2D::dims(6), (2, 3));
+        assert_eq!(Grid2D::dims(8), (2, 4));
+        assert_eq!(Grid2D::dims(12), (3, 4));
+        assert_eq!(Grid2D::dims(16), (4, 4));
+        for p in 1..=64usize {
+            let (r, c) = Grid2D::dims(p);
+            assert_eq!(r * c, p);
+            assert!(r <= c);
+        }
+    }
 
     #[test]
     fn partition_covers_once() {

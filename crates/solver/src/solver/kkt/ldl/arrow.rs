@@ -22,6 +22,7 @@ use std::sync::{
 };
 
 mod dense_leaf;
+mod dist_border;
 mod leaf;
 mod local_cones;
 mod separator;
@@ -225,6 +226,13 @@ pub struct ArrowLDLSolver<T: FloatT> {
     border_world: Option<crate::mpi::World>,
     /// Running upper triangle for MPI border assembly.
     border: Vec<T>,
+    /// True 2D block-cyclic distributed border for large multi-rank MPFR arrows
+    /// (`t >= DIST2D_MIN`, `P >= 2`). `None` on single-node (`P == 1`) so the
+    /// contiguous `DenseLeaf` path has zero overhead.
+    dist_border: Option<dist_border::DistBorder2D<T>>,
+    /// True iff the current iteration's border factor lives in `dist_border`
+    /// (false when a rare pivot rejection fell back to `self.tf` exact-dot recovery).
+    dist_factor_active: bool,
     /// One plan per index map so large `update_values` calls route leaf
     /// entries in parallel without rebuilding the column map every iteration.
     value_plans: Vec<ValuePlan>,
@@ -667,7 +675,14 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             } else {
                 Vec::new()
             },
-            tf: DenseLeaf::new(t, FORWARD_BLOCK),
+            tf: if !local_cones
+                && T::IS_MPFR
+                && crate::mpi::World::get().is_some_and(|w| dist_border::qualifies(t, w.size()))
+            {
+                DenseLeaf::empty(t, FORWARD_BLOCK)
+            } else {
+                DenseLeaf::new(t, FORWARD_BLOCK)
+            },
             tx: vec![T::zero(); t],
             batch_tx: Vec::new(),
             scalar_y: Vec::new(),
@@ -683,6 +698,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             ranks: None,
             border_world: None,
             border: Vec::new(),
+            dist_border: None,
+            dist_factor_active: false,
             value_plans: Vec::new(),
         };
         if local_cones {
@@ -829,6 +846,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
     }
 
     fn factor_arrow(&mut self, kkt: &CscMatrix<T>) -> bool {
+        self.dist_factor_active = false;
         // Every value the arrow factors is a KKT entry.
         let finite = match &self.pool {
             Some(pool) => pool.install(|| kkt.nzval.par_chunks(1 << 16).all(|v| v.is_finite())),
@@ -1052,6 +1070,34 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         if t == 0 {
             return true;
         }
+        let mut dist_rejected = false;
+        if let Some(dist) = self.dist_border.as_mut() {
+            let leaves = &mut self.leaves[owned.clone()];
+            let pool = self.pool.as_deref();
+            dist.assemble_from_leaves(source, leaves, pool);
+            let mut border_count = 0usize;
+            if dist.factor(&self.border_signs, reg, &mut border_count, pool) {
+                self.regularize_count += border_count;
+                self.dist_factor_active = true;
+                // Release any temporary contiguous border from a prior exact-dot retry.
+                if !self.tf.l.is_empty() {
+                    self.tf.l = Vec::new();
+                    self.tf.dinv = Vec::new();
+                    self.border = Vec::new();
+                }
+                return true;
+            }
+            // Rare cancellation pivot in right-looking 2D factor (collectively
+            // agreed across all ranks via `bcast_bool`): fall through cleanly
+            // to unconditional exact-dot recovery (`factor_dots`) in `self.tf`.
+            dist_rejected = true;
+            if crate::receipt::profile_requested() && self.border_world.is_some_and(|w| w.rank() == 0) {
+                eprintln!("ARROW_DIST2D_EXACT_RETRY t={t}");
+            }
+        }
+        if self.tf.l.len() != t * t {
+            self.tf.ensure_storage(self.pool.as_deref());
+        }
         if self.ranks.as_ref().is_some_and(|r| !r.is_root()) {
             self.tf.l.fill(T::zero());
         } else if let Some(source) = source {
@@ -1156,10 +1202,10 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 None => mirror_upper(s, t, false),
             }
         }
-        self.factor_border()
+        self.factor_border(dist_rejected)
     }
 
-    fn factor_border(&mut self) -> bool {
+    fn factor_border(&mut self, exact_dots_only: bool) -> bool {
         let reg = super::pivot_rule(&self.settings);
         let mut border_count = 0usize;
         let timer = crate::receipt::start();
@@ -1186,6 +1232,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 use_pool.is_some(),
                 world,
                 use_pool,
+                exact_dots_only,
             )
         } else {
             match use_pool {
@@ -1296,7 +1343,14 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         });
         crate::receipt::finish("arrow.couple", timer);
         let timer = crate::receipt::start();
-        self.tf.solve_pooled(&mut self.tx, self.pool.as_deref());
+        if self.dist_factor_active {
+            self.dist_border
+                .as_ref()
+                .expect("dist_factor_active requires dist_border")
+                .solve_many(&mut self.tx, 1, self.pool.as_deref());
+        } else {
+            self.tf.solve_pooled(&mut self.tx, self.pool.as_deref());
+        }
         crate::receipt::finish("arrow.trunk", timer);
         let timer = crate::receipt::start();
         let tx = &self.tx;
@@ -1507,7 +1561,12 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let mpi_cols = self.border_world.filter(|w| {
             T::IS_MPFR && w.size() > 1 && cols >= 2 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16)
         });
-        if let Some(w_mpi) = mpi_cols {
+        if self.dist_factor_active {
+            self.dist_border
+                .as_ref()
+                .expect("dist_factor_active requires dist_border")
+                .solve_many(tx, cols, self.pool.as_deref());
+        } else if let Some(w_mpi) = mpi_cols {
             // Distribute independent RHS columns across MPI ranks so multi-RHS
             // solves (`update_affine`, `default_start`) split the O(t²·cols)
             // trunk triangular solve across nodes, then gather the tiny t×cols tx.
@@ -1876,6 +1935,27 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                 leaf.product = Vec::new();
             } else if !self.local_cones {
                 leaf.ensure_storage(pool);
+            }
+        }
+        // Enable true 2D block-cyclic distributed border for large multi-rank
+        // MPFR arrows (`t >= DIST2D_MIN`, true 2D grid `pr >= 2 && pc >= 2`,
+        // non-scalar, non-local-cones).
+        let t = self.trunk.len();
+        if let Some(dist) = self
+            .border_world
+            .filter(|w| !self.local_cones && !scalar && T::IS_MPFR && dist_border::qualifies(t, w.size()))
+            .and_then(|w| dist_border::DistBorder2D::try_new(t, w, pool))
+        {
+            self.tf.l = Vec::new();
+            self.tf.dinv = Vec::new();
+            self.border = Vec::new();
+            self.dist_border = Some(dist);
+            self.dist_factor_active = false;
+        } else {
+            self.dist_border = None;
+            self.dist_factor_active = false;
+            if t > 0 && self.tf.l.len() != t * t {
+                self.tf.ensure_storage(pool);
             }
         }
     }
