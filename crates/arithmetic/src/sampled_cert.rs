@@ -323,6 +323,15 @@ pub fn correct_and_verify_block_group<T: Scalar>(
     let eps = T::epsilon();
     let rel_tol = eps.sqrt().min(T::from_f64(1e-6).unwrap());
 
+    // Rigorous Neumann-series guard on sample Gram formation/factorization error:
+    // if ||L_hat^{-1}||_F^2 * ||Delta G||_F >= 1/2, the computed inverse norm bound
+    // cannot rigorously bound ||G^{-1}||_2 (e.g. near-collinear bases at low precision).
+    let g_err_bound = eval_ops * T::from_usize(np).unwrap() * eps * g_scale;
+    let g_cond_err = (g_inv_frob * g_inv_frob) * g_err_bound;
+    if !g_cond_err.is_finite() || g_cond_err >= half {
+        return Err("sample Gram matrix is too ill-conditioned for rigorous certification");
+    }
+
     let mut worst_before = T::zero();
     let mut worst_after = T::zero();
     let mut rem_norm_sq = T::zero();
@@ -500,14 +509,15 @@ pub fn correct_and_verify_block_group<T: Scalar>(
         }
     }
 
-    // Require Weyl spectral margin: 4 * ||Delta Y_rem||_F < lambda_min_lb(Y),
-    // guaranteeing lambda_min(Y + Delta Y_rem) > (3/4) lambda_min_lb(Y) > 0.
-    let four = T::from_usize(4).unwrap();
+    // Require Weyl spectral margin accounting for the Neumann-series factor
+    // ||G^{-1}||_2 <= 2 ||G_hat^{-1}||_2 (i.e. sqrt(2) on ||Delta Y_rem||_F):
+    // 6 * ||Delta Y_rem||_F < lambda_min_lb(Y) guarantees strict SPD after exact repair.
+    let six = T::from_usize(6).unwrap();
     let spectral_ok = all_pd
         && min_eig_lb > T::zero()
         && min_eig_lb.is_finite()
         && rem_correction_norm.is_finite()
-        && (four * rem_correction_norm < min_eig_lb);
+        && (six * rem_correction_norm < min_eig_lb);
 
     Ok(BlockCertReport {
         certified: residuals_ok && spectral_ok,
@@ -523,6 +533,36 @@ pub fn correct_and_verify_block_group<T: Scalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_gram_rejects_near_collinear_f64_false_positive() {
+        // Codex 53-bit counterexample: bases (1, 19) and (1, 19 + 2^-48),
+        // infeasible targets (2, 722 - 2^-38), initial Gram values (1, 1).
+        let b0 = [1.0f64, 19.0f64];
+        let b1 = [1.0f64, 19.0f64 + 2.0f64.powi(-48)];
+        let targets = [2.0f64, 722.0f64 - 2.0f64.powi(-38)];
+        let mut y0 = [1.0f64];
+        let mut y1 = [1.0f64];
+        let mut parts = [
+            ParityGram {
+                h: 1,
+                side: 1,
+                basis_col_major: &b0,
+                y: &mut y0,
+            },
+            ParityGram {
+                h: 1,
+                side: 1,
+                basis_col_major: &b1,
+                y: &mut y1,
+            },
+        ];
+        let res = correct_and_verify_block_group(1, 2, &targets, &mut parts);
+        assert!(
+            res.is_err() || !res.unwrap().certified,
+            "ill-conditioned near-collinear sample Gram must never certify infeasible targets"
+        );
+    }
     use crate::MpFloat;
     use num_traits::{FromPrimitive, One};
 

@@ -1274,8 +1274,53 @@ impl<T: FloatT> Solver<T> {
             return None;
         }
         point.add_step(&step, alpha);
-        // Verify strict interior membership of `(point.s, point.z)` via fallible
-        // cone scaling (Cholesky on PSD cones, strict positivity on orthants/SOCs)
+        // Explicitly verify strict cone interiority of `(point.s, point.z)`:
+        // - NonnegativeCone: `update_scaling` returns `true` unconditionally, so check `> 0`.
+        // - SecondOrderCone: check strict Lorentz interior `x[0] > ||x[1..]||` without overflow.
+        // - PSDTriangleCone: verified via fallible Cholesky in `point.scale_cones` below.
+        for (cone, rng) in self.cones.iter().zip(&self.cones.rng_cones) {
+            match cone {
+                crate::solver::cones::SupportedCone::NonnegativeCone(_) => {
+                    if point.s[rng.clone()]
+                        .iter()
+                        .chain(&point.z[rng.clone()])
+                        .any(|v| !(v.is_finite() && *v > T::zero()))
+                    {
+                        return None;
+                    }
+                }
+                crate::solver::cones::SupportedCone::SecondOrderCone(_) => {
+                    let strictly_soc = |v: &[T]| -> bool {
+                        if v.is_empty() || !(v[0].is_finite() && v[0] > T::zero()) {
+                            return false;
+                        }
+                        if v.len() == 1 {
+                            return true;
+                        }
+                        let inv0 = T::recip(v[0]);
+                        let mut sum_sq = T::zero();
+                        for &xi in &v[1..] {
+                            let r = xi * inv0;
+                            if !r.is_finite() {
+                                return false;
+                            }
+                            sum_sq += r * r;
+                        }
+                        sum_sq.is_finite() && sum_sq < T::one()
+                    };
+                    if !strictly_soc(&point.s[rng.clone()]) || !strictly_soc(&point.z[rng.clone()]) {
+                        return None;
+                    }
+                }
+                crate::solver::cones::SupportedCone::ZeroCone(_) => {
+                    if point.s[rng.clone()].iter().any(|v| *v != T::zero()) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Verify strict PSD interior membership via fallible cone scaling (Cholesky)
         // rather than `margins()`, which can panic on extreme `eigvals2` overflow.
         self.step_lhs_cones_scaled = false;
         self.step_lhs_kkt_valid = false;
@@ -2172,4 +2217,31 @@ fn extrapolate_checkpoint_guards_unscaled_psd_safety_and_zero_cone() {
     let tan = solver.solve_kkt_tangent(&[0.01], &[0.0; 4]);
     assert!(tan.is_some());
     assert!(solver.step_lhs_kkt_valid);
+
+    // Orthant boundary rounding regression (f64 subnormal step rounding to s' = 0):
+    let mut orth = DefaultSolver::<f64>::new(
+        &CscMatrix::zeros((1, 1)),
+        &[1.0],
+        &CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![1.0]),
+        &[1.0],
+        &[crate::solver::SupportedConeT::NonnegativeConeT(1)],
+        DefaultSettings {
+            verbose: false,
+            presolve_enable: false,
+            equilibrate_enable: false,
+            ..DefaultSettings::default()
+        },
+    )
+    .unwrap();
+    orth.set_termination_callback(|_| true);
+    orth.solve();
+    orth.step_lhs.τ = 1.0;
+    orth.step_lhs.s[0] = 2.0f64.powi(-60);
+    orth.step_lhs.z[0] = 1.0;
+    orth.step_lhs_cones_scaled = false;
+    assert!(
+        orth.extrapolate_checkpoint(&[0.0], &[-2.0f64.powi(1014)], &[0.0], 0.9)
+            .is_none(),
+        "extrapolation must reject orthant step that rounds to boundary s' = 0"
+    );
 }

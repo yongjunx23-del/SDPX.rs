@@ -279,7 +279,14 @@ impl<T: FloatT> SampledOperator<T> {
             if !r_p.is_finite() || !col_abs_scale[p].is_finite() {
                 return None;
             }
-            if r_p.abs() > strict_tol * col_abs_scale[p] {
+            if psd_terms[p].is_empty() {
+                // Columns not covered by any sampled PSD block cannot be repaired
+                // by Gram correction, so any nonzero exact stationarity residual
+                // is uncertified and must be rejected regardless of cancellation scale.
+                if r_p != T::zero() {
+                    return None;
+                }
+            } else if r_p.abs() > strict_tol * col_abs_scale[p] {
                 return None;
             }
         }
@@ -334,6 +341,43 @@ mod tests {
             op.dual_jump(&q, &z, &cones, Bits256::from_f64(1e-12).unwrap())
                 .is_none(),
             "dual_jump must reject infeasible witness despite 2^300 cancellation"
+        );
+    }
+
+    #[test]
+    fn dual_jump_rejects_contradictory_uncovered_linear_columns() {
+        // Codex sign-off counterexample: uncovered linear-only columns with
+        // H*(z1 - z2) = 0 and H*(z1 - z2) + 2^-30 = 0 at H = 2^300.
+        let one = Bits256::one();
+        let h = one.scale_pow2(300);
+        let tiny = one.scale_pow2(-30);
+        let a_lin = CscMatrix::new(
+            3,
+            3,
+            vec![0, 0, 2, 4],
+            vec![0, 1, 0, 1],
+            vec![h, -h, h, -h],
+        );
+        let q = vec![one, Bits256::from_u64(0).unwrap(), tiny];
+        let blocks = vec![SampledBlock {
+            row_start: 2,
+            column_start: 0,
+            dim: 1,
+            basis_rows: 1,
+            basis_cols: 1,
+            basis: vec![one],
+            weights: vec![-one],
+        }];
+        let op = SampledOperator::new(a_lin, blocks).unwrap();
+        let cones = vec![
+            SupportedConeT::ZeroConeT(2),
+            SupportedConeT::PSDTriangleConeT(1),
+        ];
+        let z = vec![one, one, one];
+        assert!(
+            op.dual_jump(&q, &z, &cones, Bits256::from_f64(1e-12).unwrap())
+                .is_none(),
+            "dual_jump must reject nonzero exact residual on uncovered linear-only column"
         );
     }
 }
