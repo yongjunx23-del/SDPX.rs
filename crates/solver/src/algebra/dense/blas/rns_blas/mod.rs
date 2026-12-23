@@ -1050,7 +1050,10 @@ mod panel;
 
 pub use encode::ResidueCache;
 pub(super) use congruence::{congruence, diag_congruence, svec_quadratic, symmetric_bilinear};
-pub(super) use gemm::{gemm, gemm_blocks_upper, syr2k_upper, syrk_panels, syrk_rows_upper};
+pub(super) use gemm::{
+    gemm, gemm_blocks_upper, syr2k_upper, syrk_panels, syrk_rows_upper,
+    syrk_rows_upper_packed_columns,
+};
 pub(super) use panel::PanelResidues;
 
 #[allow(unused_imports)]

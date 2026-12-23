@@ -2611,6 +2611,21 @@ impl ChunkedSlots {
             unsafe { *optr.get().add(row + col * m) = v };
         });
     }
+
+    /// Round packed upper-triangle slot chunks for `self.columns` directly into
+    /// packed upper-triangle slice `out[col * (col + 1) / 2 + row - first]`.
+    pub(super) fn finish_packed<const N: usize>(self, out: &mut [F<N>], split: &Split<'_>) {
+        let base = self.base;
+        let first = self.columns.start * (self.columns.start + 1) / 2;
+        assert!(out.len() >= self.outputs);
+        let optr = SendValues(out.as_mut_ptr());
+        self.finish_raw(split, &|row, col, negative, mag| {
+            let v = F::from_scaled_integer(negative, mag, base);
+            let idx = col * (col + 1) / 2 + row - first;
+            // SAFETY: `(row, col)` ranges bijectively over `first..first + self.outputs`.
+            unsafe { *optr.get().add(idx) = v };
+        });
+    }
 }
 
 /// Adds `value · 2^bit` to 64-bit-aligned signed slots.

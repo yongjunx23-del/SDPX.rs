@@ -266,11 +266,16 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 (norme, ok, active)
             }
         };
+        let sharded_world = self.sharded_rounding_world();
         let target: Vec<T> = (0..cols)
             .map(|c| {
-                if active[c] {
+                let any_active = match sharded_world {
+                    Some(w) => w.allreduce_max_f64(if active[c] { 1.0 } else { 0.0 }) > 0.0,
+                    None => active[c],
+                };
+                if any_active {
                     let floor = self.rounding_floor(&x[column(c)]);
-                    if floor.is_finite() {
+                    if active[c] && floor.is_finite() {
                         T::max(tol[c], floor)
                     } else {
                         tol[c]
@@ -398,27 +403,96 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         ok
     }
 
+    fn sharded_rounding_world(&self) -> Option<crate::mpi::World> {
+        self.exact_rows.as_ref().filter(|r| r.packed == 0)?;
+        self.residual_world.filter(|w| w.size() > 1)
+    }
+
     /// MPFR and shifted dense directions need an explicit residual for the current
     /// iterate. Only compute the rounding floor when the configured tolerance
     /// is exceeded. A failed Float64 trial can never pass this gate.
     fn certify(&mut self, ok: &mut [bool], x: &[T], norme: &[T], tol: &[T]) {
-        if !T::IS_MPFR && !self.ldlsolver.requires_residual_check() {
+        let check_here = T::IS_MPFR || self.ldlsolver.requires_residual_check();
+        let sharded_world = self.sharded_rounding_world();
+        let any_check = match sharded_world {
+            Some(w) => w.allreduce_max_f64(if check_here { 1.0 } else { 0.0 }) > 0.0,
+            None => check_here,
+        };
+        if !any_check {
             return;
         }
         let n = self.KKT.n;
         for (c, pass) in ok.iter_mut().enumerate() {
             let xc = &x[c * n..(c + 1) * n];
-            *pass &= norme[c].is_finite() && tol[c].is_finite() && xc.is_finite();
-            if *pass && norme[c] > tol[c] {
+            if check_here {
+                *pass &= norme[c].is_finite() && tol[c].is_finite() && xc.is_finite();
+            }
+            let want = check_here && *pass && norme[c] > tol[c];
+            let any_want = match sharded_world {
+                Some(w) => w.allreduce_max_f64(if want { 1.0 } else { 0.0 }) > 0.0,
+                None => want,
+            };
+            if any_want {
                 let floor = self.rounding_floor(xc);
-                *pass = floor.is_finite() && norme[c] <= floor;
+                if want {
+                    *pass = floor.is_finite() && norme[c] <= floor;
+                }
             }
         }
     }
 
     /// 4 eps(T) ‖ |K| |x| ‖∞. Compute the scale in T, including the
     /// symmetric mirrors, without keeping a binary64 copy of K.
+    /// Sharded across MPI ranks over `ExactRows::mpi_row_range` when active.
     fn rounding_floor(&mut self, x: &[T]) -> T {
+        if let (Some(rows), Some(world)) = (
+            self.exact_rows.as_ref().filter(|r| r.packed == 0),
+            self.residual_world.filter(|w| w.size() > 1),
+        ) {
+            let kkt = &self.KKT;
+            let (lo, hi, _) = rows.mpi_row_range(kkt.n, Some(world));
+            let row_val = |i: usize| -> T {
+                let mut sum = T::zero();
+                for p in kkt.colptr[i]..kkt.colptr[i + 1] {
+                    sum += kkt.nzval[p].abs() * x[kkt.rowval[p]].abs();
+                }
+                for &(p, j) in &rows.entries[rows.ptr[i]..rows.ptr[i + 1]] {
+                    sum += kkt.nzval[p as usize].abs() * x[j as usize].abs();
+                }
+                sum
+            };
+            let local_max = match self.residual_pool.as_deref() {
+                Some(pool) => {
+                    use rayon::prelude::*;
+                    pool.install(|| {
+                        (lo..hi)
+                            .into_par_iter()
+                            .map(row_val)
+                            .reduce(T::zero, |a, b| {
+                                if !a.is_finite() || !b.is_finite() {
+                                    T::nan()
+                                } else {
+                                    a.max(b)
+                                }
+                            })
+                    })
+                }
+                None => (lo..hi).map(row_val).fold(T::zero(), |a, b| {
+                    if !a.is_finite() || !b.is_finite() {
+                        T::nan()
+                    } else {
+                        a.max(b)
+                    }
+                }),
+            };
+            let ranges: Vec<(usize, usize)> = (0..world.size()).map(|r| (r, 1)).collect();
+            let mut all_max = vec![T::zero(); world.size()];
+            world.gather_slice(&[local_max], &ranges, &mut all_max);
+            if !all_max.is_finite() {
+                return T::nan();
+            }
+            return all_max.norm_inf() * (T::epsilon() * (4.0).as_T());
+        }
         let mut acc = vec![T::zero(); self.KKT.n];
         self.absolute_product(x, &mut acc);
         if !acc.is_finite() {

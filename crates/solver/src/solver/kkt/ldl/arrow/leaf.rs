@@ -87,6 +87,38 @@ impl<T: FloatT> Leaf<T> {
         }
     }
 
+    /// Lazy leaf descriptor for generic arrows: defers `factor.l` and `y`
+    /// allocation until `ensure_storage` runs on the owning MPI rank.
+    pub(super) fn new_lazy(ids: Vec<usize>) -> Self {
+        let g = ids.len();
+        Self {
+            ids,
+            signs: Vec::new(),
+            coupling_start: 0,
+            coupled: Vec::new(),
+            col_pos: Vec::new(),
+            h: Vec::new(),
+            b: Vec::new(),
+            factor: DenseLeaf::empty(g, LEAF_BLOCK),
+            y: Vec::new(),
+            w: Vec::new(),
+            v: Vec::new(),
+            batch_w: Vec::new(),
+            batch_v: Vec::new(),
+            product: Vec::new(),
+        }
+    }
+
+    pub(super) fn ensure_storage(&mut self, pool: Option<&rayon::ThreadPool>) {
+        self.factor.ensure_storage(pool);
+        let y_len = self.ids.len() * self.coupled.len();
+        if self.y.len() != y_len {
+            self.y = pool
+                .and_then(|p| crate::algebra::scratch::spread_vec(y_len, |_| T::zero(), p))
+                .unwrap_or_else(|| vec![T::zero(); y_len]);
+        }
+    }
+
     /// Storage column of border column `col` (`None` if uncoupled), in O(1).
     #[inline(always)]
     pub(super) fn column_opt(&self, col: usize) -> Option<usize> {

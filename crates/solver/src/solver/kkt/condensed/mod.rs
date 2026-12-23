@@ -1070,7 +1070,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         .map(|n| 8 * n as u128 * words * words)
                         .collect();
                     let pairs: u128 = costs.iter().sum();
-                    let lanes = if allow_inner {
+                    // Split any large sampled block across Rayon work-stealing lanes
+                    // even when active_psd >= workers (e.g. Mixed 3D Ising spin-0/2
+                    // 3x3 blocks dwarf spin-40 1x1 blocks and otherwise run on 1 core).
+                    let lanes = if workers > 1 && (allow_inner || pairs >= 16384) {
                         workers
                             .min((pairs / 4096).min(usize::MAX as u128) as usize)
                             .max(1)
@@ -1198,19 +1201,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                                 .sort_unstable_by_key(|&c| columns[c as usize].index);
                         }
                         let mut output = std::mem::take(&mut psd.schur_values);
-                        if inner_sampled == Some(block.rows.start) {
-                            if let Some(sampled) = psd.kind.sampled() {
-                                if sampled.pair_lanes.len() > 1 {
-                                    split_sampled_columns(
-                                        &psd.columns,
-                                        sampled,
-                                        &mut output,
-                                        &sampled.pair_lanes,
-                                        psd.columns.len(),
-                                    );
-                                    psd.schur_values = output;
-                                    return;
-                                }
+                        if let Some(sampled) = psd.kind.sampled() {
+                            if sampled.pair_lanes.len() > 1 && !output.is_empty() {
+                                split_sampled_columns(
+                                    &psd.columns,
+                                    sampled,
+                                    &mut output,
+                                    &sampled.pair_lanes,
+                                    psd.columns.len(),
+                                );
+                                psd.schur_values = output;
+                                return;
                             }
                         }
                         let split_columns = psd.kind.sampled().is_none()
@@ -1640,7 +1641,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             // The transformed basis and condensed RHS stay with the owner.
             // Only rows referenced by the linear adjoint need publishing.
             let ((y0, y1), _) = rank_rows(&self.blocks, world);
-            self.workz.fill(T::zero());
+            match self
+                .pool
+                .as_deref()
+                .filter(|p| self.workz.len() > 8192 && p.current_num_threads() > 1)
+            {
+                Some(pool) => pool.install(|| {
+                    self.workz
+                        .par_chunks_mut(8192)
+                        .for_each(|chunk| chunk.fill(T::zero()));
+                }),
+                None => self.workz.fill(T::zero()),
+            }
             scale_owned_into(
                 world,
                 &self.pool,
@@ -1942,7 +1954,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // hold every other worker, so the linear lanes ran on the calling
         // worker alone (Λ27: the 272k-term adjoint took 11.7 ms median).
         // Each output keeps its operation order (P, linear, then blocks).
-        let split = !reuse_forward
+        let local_split = !reuse_forward
             && pool.as_ref().is_some_and(|p| p.current_num_threads() > 1)
             && sampled.as_ref().is_some_and(|(operator, work)| {
                 if world.is_some() {
@@ -1951,6 +1963,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     operator.pooled_halves_apply(work, pool.as_ref())
                 }
             });
+        // Agree across MPI ranks so heterogeneous worker counts never reorder
+        // the linear vs. sampled-block collectives.
+        let split = match world {
+            Some(w) => w.all_true(local_split),
+            None => local_split,
+        };
         if split {
             let (operator, work) = sampled.as_mut().unwrap();
             P.sym_up().symv(ex, x, -T::one(), T::one());

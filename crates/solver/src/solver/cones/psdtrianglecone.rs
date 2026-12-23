@@ -201,14 +201,13 @@ where
     }
 
     /// Number of `T` values the scaling state exchange carries per cone:
-    /// R and Rinv in full (n² each) plus λ. Λisqrt and G are derived from
-    /// them locally on receipt, bitwise identical to the owner's values.
+    /// R and Rinv (n² each), λ (n), plus the authoritative upper triangle of
+    /// G = R·Rᵀ (n(n+1)/2) so receiving ranks never recompute O(n³) MPFR SYRK
+    /// on remote cones (eliminating anti-scaling `mpi.scale_restore`).
     pub(crate) fn scaling_state_len(&self) -> usize {
-        2 * self.n * self.n + self.n
+        2 * self.n * self.n + self.n + triangular_number(self.n)
     }
 
-    /// Append this cone's scaling state to `out` in `[R, Rinv, λ]` order.
-    /// Called on the owning rank only, after `update_scaling`.
     /// Cached R·Rᵀ; only the upper triangle is authoritative.
     pub(crate) fn scaling_gram(&self) -> &Matrix<T> {
         &self.data.G
@@ -225,29 +224,42 @@ where
         dst.G.data_mut().copy_from_slice(src.G.data());
     }
 
+    /// Pack `[R, Rinv, λ, triu(G)]` on the owning rank after `update_scaling`.
     pub(crate) fn pack_scaling_state(&self, out: &mut [T]) {
-        let (r, tail) = out.split_at_mut(self.n * self.n);
-        let (ri, lambda) = tail.split_at_mut(self.n * self.n);
+        let n = self.n;
+        let n2 = n * n;
+        let (r, tail) = out.split_at_mut(n2);
+        let (ri, tail) = tail.split_at_mut(n2);
+        let (lambda, g_triu) = tail.split_at_mut(n);
         r.copy_from_slice(self.data.R.data());
         ri.copy_from_slice(self.data.Rinv.data());
         lambda.copy_from_slice(&self.data.λ);
+        let g = self.data.G.data();
+        for j in 0..n {
+            let off = triangular_number(j);
+            g_triu[off..off + j + 1].copy_from_slice(&g[j * n..j * n + j + 1]);
+        }
     }
 
     /// Install a scaling state produced by another rank's `update_scaling`,
-    /// then recompute the derived caches exactly as `update_scaling` does:
-    /// Λisqrt = sqrt(λ)⁻¹ and G = R·Rᵀ (authoritative upper triangle) are
-    /// deterministic functions of the packed values, so the result is
-    /// bitwise identical to running the update locally.
+    /// restoring `G` directly from its packed upper triangle (O(n²)) instead
+    /// of recomputing O(n³) `R·Rᵀ`, and deriving `Λisqrt = sqrt(λ)⁻¹` (O(n)).
     pub(crate) fn unpack_scaling_state(&mut self, src: &[T]) {
-        let n2 = self.n * self.n;
+        let n = self.n;
+        let n2 = n * n;
         debug_assert_eq!(src.len(), self.scaling_state_len());
         let f = &mut self.data;
         f.R.data_mut().copy_from_slice(&src[..n2]);
         f.Rinv.data_mut().copy_from_slice(&src[n2..2 * n2]);
-        f.λ.copy_from_slice(&src[2 * n2..]);
+        f.λ.copy_from_slice(&src[2 * n2..2 * n2 + n]);
         f.Λisqrt.copy_from(&f.λ).sqrt().recip();
-        f.G.data_mut().set(T::zero());
-        f.G.syrk(&f.R, T::one(), T::zero(), MatrixTriangle::Triu);
+        let g_triu = &src[2 * n2 + n..];
+        let g = f.G.data_mut();
+        g.set(T::zero());
+        for j in 0..n {
+            let off = triangular_number(j);
+            g[j * n..j * n + j + 1].copy_from_slice(&g_triu[off..off + j + 1]);
+        }
     }
 }
 

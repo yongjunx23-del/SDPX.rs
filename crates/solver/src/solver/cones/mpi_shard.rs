@@ -68,6 +68,9 @@ impl<T: FloatT> CompositeCone<T> {
 
     /// Split caller-owned rows before entering the pool. A stateful cone
     /// runs on its owner; replicated cones run locally on every rank.
+    /// Schedules owned cones longest-first (LPT) with local `planned_ways`
+    /// split hints and `board::Offer` so ranks with few owned PSD cones
+    /// saturate all local worker threads instead of starving on 4+ nodes.
     fn mpi_eval_cones<B: cone_parallel::RowBuffers, R: Send>(
         &mut self,
         owned: &Range<usize>,
@@ -79,24 +82,39 @@ impl<T: FloatT> CompositeCone<T> {
             let (current, next) = buffers.split(r.len());
             buffers = next;
             if owned.contains(&i) || Self::scaling_state_len(c) == 0 {
-                jobs.push((i, c, r.clone(), current));
+                let cost = Self::mpi_work_cost(c);
+                jobs.push((cost, i, c, r.clone(), current));
             }
         }
         if let Some(t) = &self.threading {
-            let (inner, paired) = (t.inner_parallel, t.paired);
+            let workers = t.pool.current_num_threads().max(1);
+            let local_psd = jobs
+                .iter()
+                .filter(|(_, _, c, _, _)| Self::scaling_state_len(c) > 0)
+                .count();
+            // Compute inner parallelism from this rank's LOCAL cone count rather
+            // than the global count (which disables inner_parallel when global
+            // cones >= 64 even if each rank owns only 8 cones on 64 threads).
+            let inner = t.inner_parallel || (T::IS_MPFR && workers > local_psd && local_psd > 0);
+            let paired = t.paired || (workers > jobs.len() && local_psd > 0);
+            // Sort longest-first (LPT) so heavy PSD cones start immediately.
+            jobs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let costs: Vec<f64> = jobs.iter().map(|j| j.0 as f64).collect();
+            let ways = crate::algebra::planned_ways(&costs, workers);
             t.pool.install(|| {
                 jobs.into_par_iter()
-                    .map(|(i, cone, r, current)| {
+                    .zip(ways.into_par_iter())
+                    .map(|((_, i, cone, r, current), w)| {
                         let _guard = (inner || paired).then(|| {
                             sdpx_arithmetic::inner_parallel::Guard::enter_levels(inner, paired)
                         });
-                        eval(i, cone, r, current)
+                        crate::algebra::with_split_hint(w, || eval(i, cone, r, current))
                     })
                     .collect()
             })
         } else {
             jobs.into_iter()
-                .map(|(i, c, r, current)| eval(i, c, r, current))
+                .map(|(_, i, c, r, current)| eval(i, c, r, current))
                 .collect()
         }
     }

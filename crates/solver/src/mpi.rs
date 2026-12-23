@@ -28,14 +28,20 @@ type MpiInfo = *mut c_void;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
     fn atexit(callback: extern "C" fn()) -> c_int;
 }
 const RTLD_NOW: c_int = 2;
-// RTLD_LOCAL is 0 on Linux/macOS; the value 4 is RTLD_NOLOAD, which returns
-// null for not-yet-loaded libraries without setting dlerror.
-const RTLD_LOCAL: c_int = 0;
+// RTLD_GLOBAL exposes libmpi/libopen-pal symbols to dynamically loaded MCA
+// plugins (openib, ucx, tm, etc.) without breaking plugin symbol resolution.
+#[cfg(target_os = "linux")]
+const RTLD_GLOBAL: c_int = 0x100;
+#[cfg(target_os = "macos")]
+const RTLD_GLOBAL: c_int = 0x8;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const RTLD_GLOBAL: c_int = 0;
 const MPI_THREAD_MULTIPLE: c_int = 3;
 const MPI_SUCCESS: c_int = 0;
 
@@ -197,29 +203,77 @@ fn load() -> Option<Fns> {
     if std::env::var_os("OMPI_COMM_WORLD_SIZE").is_none() {
         names.sort_by_key(|n| !n.contains(".so.12"));
     }
-    let mut candidates: Vec<CString> = names.iter().map(|n| CString::new(*n).unwrap()).collect();
+    // Search explicit SDPX_MPI_LIBDIR / MPI_LIB directories FIRST (one
+    // directory at a time, preloading OpenMPI deps only when that directory
+    // actually provides a libmpi candidate) so an older distro libmpi never
+    // shadows the configured stack and unrelated dirs never pollute globals.
+    let mut dirs: Vec<Option<String>> = Vec::new();
     for var in ["SDPX_MPI_LIBDIR", "MPI_LIB"] {
         if let Ok(dir) = std::env::var(var) {
-            // OpenMPI's installed libmpi carries a dead build-host RPATH and
-            // needs libopen-pal/libopen-rte from its own dir; preload them by
-            // absolute path so the later soname lookup hits loaded objects.
-            for dep in ["libopen-pal.so.40", "libopen-rte.so.40"] {
-                if let Ok(p) = CString::new(format!("{dir}/{dep}")) {
-                    let h = unsafe { dlopen(p.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-                    if debug && h.is_null() {
-                        eprintln!("mpi: dep preload {dep} failed");
+            if !dir.is_empty() && !dirs.iter().any(|d| d.as_deref() == Some(dir.as_str())) {
+                dirs.push(Some(dir));
+            }
+        }
+    }
+    dirs.push(None);
+    let mut candidates: Vec<(Option<String>, CString)> = Vec::new();
+    for dir in &dirs {
+        match dir {
+            Some(d) => {
+                for n in &names {
+                    let path = format!("{d}/{n}");
+                    if std::path::Path::new(&path).exists() {
+                        if let Ok(p) = CString::new(path) {
+                            candidates.push((Some(d.clone()), p));
+                        }
                     }
                 }
             }
-            for n in &names {
-                if let Ok(p) = CString::new(format!("{dir}/{n}")) {
-                    candidates.push(p);
+            None => {
+                for n in &names {
+                    candidates.push((None, CString::new(*n).unwrap()));
                 }
             }
         }
     }
-    for name in &candidates {
-        let lib = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+    let mut preloaded_dir: Option<String> = None;
+    let mut preloaded_handles: Vec<*mut c_void> = Vec::new();
+    let close_handles = |handles: &mut Vec<*mut c_void>| {
+        for h in handles.drain(..).rev() {
+            unsafe {
+                let _ = dlclose(h);
+            }
+        }
+    };
+    for (dir, name) in &candidates {
+        if preloaded_dir.as_deref() != dir.as_deref() {
+            close_handles(&mut preloaded_handles);
+            preloaded_dir = dir.clone();
+            if let Some(d) = dir {
+                // OpenMPI's installed libmpi may carry a stale build-host RPATH
+                // and need libopen-pal / libopen-rte from its own dir (4.x:
+                // .so.40, 5.x: libopen-pal.so.80); preload them with RTLD_GLOBAL
+                // so MCA plugins (openib, ucx, tm) resolve symbols cleanly.
+                for dep in [
+                    "libopen-pal.so.40",
+                    "libopen-rte.so.40",
+                    "libopen-pal.so.80",
+                ] {
+                    let dep_path = format!("{d}/{dep}");
+                    if std::path::Path::new(&dep_path).exists() {
+                        if let Ok(p) = CString::new(dep_path) {
+                            let h = unsafe { dlopen(p.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                            if !h.is_null() {
+                                preloaded_handles.push(h);
+                            } else if debug {
+                                eprintln!("mpi: dep preload {d}/{dep} skipped");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let lib = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
         if lib.is_null() {
             if debug {
                 let err = unsafe { dlerror() };
@@ -239,41 +293,57 @@ fn load() -> Option<Fns> {
                 if debug {
                     eprintln!("mpi: {} lacks MPI_Comm_rank", name.to_string_lossy());
                 }
+                let _ = dlclose(lib);
                 continue;
             }
             let Some((handles, shared_type)) = handle_abi(lib) else {
                 if debug {
                     eprintln!("mpi: {} has an unknown handle ABI", name.to_string_lossy());
                 }
+                let _ = dlclose(lib);
                 continue;
             };
-            return Some(Fns {
-                init_thread: sym!(lib, "MPI_Init_thread"),
-                initialized: sym!(lib, "MPI_Initialized"),
-                query_thread: sym!(lib, "MPI_Query_thread"),
-                finalized: sym!(lib, "MPI_Finalized"),
-                finalize: sym!(lib, "MPI_Finalize"),
-                abort: sym!(lib, "MPI_Abort"),
-                comm_size: sym!(lib, "MPI_Comm_size"),
-                comm_rank: sym!(lib, "MPI_Comm_rank"),
-                comm_dup: sym!(lib, "MPI_Comm_dup"),
-                comm_split_type: sym!(lib, "MPI_Comm_split_type"),
-                comm_free: sym!(lib, "MPI_Comm_free"),
-                bcast: sym!(lib, "MPI_Bcast"),
-                allgatherv: sym!(lib, "MPI_Allgatherv"),
-                alltoallv: sym!(lib, "MPI_Alltoallv"),
-                allreduce: sym!(lib, "MPI_Allreduce"),
-                comm_world: handles[0],
-                byte: handles[1],
-                double: handles[2],
-                max: handles[3],
-                info_null: handles[4],
-                shared_type,
-                // The two handle ABIs identified above use different MPI_IN_PLACE sentinels.
-                in_place: if shared_type == 0 { 1usize } else { usize::MAX } as *const c_void,
-            });
+            let resolved = (|| -> Option<Fns> {
+                Some(Fns {
+                    init_thread: sym!(lib, "MPI_Init_thread"),
+                    initialized: sym!(lib, "MPI_Initialized"),
+                    query_thread: sym!(lib, "MPI_Query_thread"),
+                    finalized: sym!(lib, "MPI_Finalized"),
+                    finalize: sym!(lib, "MPI_Finalize"),
+                    abort: sym!(lib, "MPI_Abort"),
+                    comm_size: sym!(lib, "MPI_Comm_size"),
+                    comm_rank: sym!(lib, "MPI_Comm_rank"),
+                    comm_dup: sym!(lib, "MPI_Comm_dup"),
+                    comm_split_type: sym!(lib, "MPI_Comm_split_type"),
+                    comm_free: sym!(lib, "MPI_Comm_free"),
+                    bcast: sym!(lib, "MPI_Bcast"),
+                    allgatherv: sym!(lib, "MPI_Allgatherv"),
+                    alltoallv: sym!(lib, "MPI_Alltoallv"),
+                    allreduce: sym!(lib, "MPI_Allreduce"),
+                    comm_world: handles[0],
+                    byte: handles[1],
+                    double: handles[2],
+                    max: handles[3],
+                    info_null: handles[4],
+                    shared_type,
+                    // The two handle ABIs identified above use different MPI_IN_PLACE sentinels.
+                    in_place: if shared_type == 0 { 1usize } else { usize::MAX } as *const c_void,
+                })
+            })();
+            if let Some(fns) = resolved {
+                return Some(fns);
+            }
+            if debug {
+                eprintln!(
+                    "mpi: {} is missing required MPI symbols",
+                    name.to_string_lossy()
+                );
+            }
+            let _ = dlclose(lib);
+            continue;
         }
     }
+    close_handles(&mut preloaded_handles);
     None
 }
 
@@ -523,8 +593,9 @@ impl World {
         }
         let mut owns_init = false;
         if flag == 0 {
-            // MPI_THREAD_MULTIPLE: gathers may be issued from rayon worker
-            // threads on their dedicated per-site communicators.
+            // MPI_THREAD_MULTIPLE: sampled linear gathers may run inside
+            // `pool.install(...)` and panic hooks may invoke MPI_Abort from
+            // worker threads while another thread is in a collective.
             let mut provided = 0;
             let rc = unsafe {
                 (fns.init_thread)(
@@ -728,6 +799,11 @@ impl World {
         if OWNED_SHUTDOWN.load(Ordering::Acquire) {
             return;
         }
+        if self.init_thread != Some(std::thread::current().id()) {
+            self.abort(
+                "call sdpx_solver::mpi_finalize() on the MPI initialization thread before it exits",
+            );
+        }
         let mut finalized = 0;
         let finalized_rc = unsafe { (self.fns.finalized)(&mut finalized) };
         if finalized_rc != MPI_SUCCESS {
@@ -739,11 +815,6 @@ impl World {
         if finalized != 0 {
             OWNED_SHUTDOWN.store(true, Ordering::Release);
             return;
-        }
-        if self.init_thread != Some(std::thread::current().id()) {
-            self.abort(
-                "call sdpx_solver::mpi_finalize() on the MPI initialization thread before it exits",
-            );
         }
         let mut owned = self.comm;
         let rc = unsafe { (self.fns.comm_free)(&mut owned) };
@@ -1023,76 +1094,102 @@ impl World {
         }
         let width = T::wire_size().expect("MPI scalar type must have a wire encoding");
         let local_len = local_elems * width;
-        let send_count = c_int::try_from(local_len)
-            .unwrap_or_else(|_| self.abort("local MPI byte count exceeds INT_MAX"));
+        let max_len = ranges.iter().map(|&(_, l)| l).max().unwrap_or(0);
+        let total_packed_bytes: usize = ranges
+            .iter()
+            .try_fold(0usize, |acc, &(_, l)| {
+                acc.checked_add(l.checked_mul(width)?)
+            })
+            .unwrap_or(usize::MAX);
+        // Keep every MPI_Allgatherv byte count and displacement well below
+        // INT_MAX (1 GiB slab cap) so large portable wire payloads never overflow.
+        const MAX_SLAB_BYTES: usize = 1 << 30;
 
         GATHER_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.local_bytes.resize(local_len, 0);
             pack_local(out, &mut scratch.local_bytes, width);
-            scratch.lens.clear();
-            scratch.displs.clear();
-            scratch.lens.reserve(size);
-            scratch.displs.reserve(size);
-            let mut packed_bytes = 0usize;
-            for &(offset, length) in ranges {
-                debug_assert!(offset + length <= out.len());
-                let blen = length * width;
-                scratch.lens.push(
-                    c_int::try_from(blen)
-                        .unwrap_or_else(|_| self.abort("MPI gather length exceeds INT_MAX")),
-                );
-                scratch.displs.push(
-                    c_int::try_from(packed_bytes)
-                        .unwrap_or_else(|_| self.abort("MPI gather offset exceeds INT_MAX")),
-                );
-                packed_bytes += blen;
-            }
-            scratch.output_bytes.resize(packed_bytes, 0);
-            // OpenMPI treats address 1 (dangling empty Vec ptr) as MPI_IN_PLACE.
-            let empty_send = 0u8;
-            let send_buffer = if scratch.local_bytes.is_empty() {
-                &empty_send as *const u8
+            let step = if total_packed_bytes <= MAX_SLAB_BYTES {
+                max_len.max(1)
             } else {
-                scratch.local_bytes.as_ptr()
+                (MAX_SLAB_BYTES / (size.max(1) * width.max(1))).max(1)
             };
-            let mut empty_recv = 0u8;
-            let recv_buffer = if scratch.output_bytes.is_empty() {
-                &mut empty_recv as *mut u8
-            } else {
-                scratch.output_bytes.as_mut_ptr()
-            };
-            let timer = crate::receipt::start();
-            let rc = unsafe {
-                (self.fns.allgatherv)(
-                    send_buffer.cast(),
-                    send_count,
-                    self.fns.byte,
-                    recv_buffer.cast(),
-                    scratch.lens.as_ptr(),
-                    scratch.displs.as_ptr(),
-                    self.fns.byte,
-                    self.comm,
-                )
-            };
-            crate::receipt::finish("mpi.gather", timer);
-            if rc != MPI_SUCCESS {
-                self.abort("MPI_Allgatherv failed");
-            }
-            let mut packed_off = 0usize;
-            for (r, &(offset, length)) in ranges.iter().enumerate() {
-                let blen = length * width;
-                if !(skip_self_decode && r == rank) && length > 0 {
-                    let bytes = &scratch.output_bytes[packed_off..packed_off + blen];
-                    for (dst, chunk) in out[offset..offset + length]
-                        .iter_mut()
-                        .zip(bytes.chunks_exact(width))
-                    {
-                        *dst = T::read_wire(chunk)
-                            .unwrap_or_else(|| self.abort("wire decoding failed"));
-                    }
+            let mut elem_off = 0usize;
+            while elem_off < max_len || (max_len == 0 && elem_off == 0) {
+                scratch.lens.clear();
+                scratch.displs.clear();
+                scratch.lens.reserve(size);
+                scratch.displs.reserve(size);
+                let mut packed_bytes = 0usize;
+                for &(offset, length) in ranges {
+                    debug_assert!(offset + length <= out.len());
+                    let take = length.saturating_sub(elem_off).min(step);
+                    let blen = take * width;
+                    scratch.lens.push(
+                        c_int::try_from(blen)
+                            .unwrap_or_else(|_| self.abort("MPI gather length exceeds INT_MAX")),
+                    );
+                    scratch.displs.push(
+                        c_int::try_from(packed_bytes)
+                            .unwrap_or_else(|_| self.abort("MPI gather offset exceeds INT_MAX")),
+                    );
+                    packed_bytes += blen;
                 }
-                packed_off += blen;
+                let my_take = local_elems.saturating_sub(elem_off).min(step);
+                let my_send_bytes = my_take * width;
+                let send_count = c_int::try_from(my_send_bytes)
+                    .unwrap_or_else(|_| self.abort("local MPI byte count exceeds INT_MAX"));
+                scratch.output_bytes.resize(packed_bytes, 0);
+                // OpenMPI treats address 1 (dangling empty Vec ptr) as MPI_IN_PLACE.
+                let empty_send = 0u8;
+                let send_buffer = if my_send_bytes == 0 {
+                    &empty_send as *const u8
+                } else {
+                    scratch.local_bytes[elem_off * width..].as_ptr()
+                };
+                let mut empty_recv = 0u8;
+                let recv_buffer = if scratch.output_bytes.is_empty() {
+                    &mut empty_recv as *mut u8
+                } else {
+                    scratch.output_bytes.as_mut_ptr()
+                };
+                let timer = crate::receipt::start();
+                let rc = unsafe {
+                    (self.fns.allgatherv)(
+                        send_buffer.cast(),
+                        send_count,
+                        self.fns.byte,
+                        recv_buffer.cast(),
+                        scratch.lens.as_ptr(),
+                        scratch.displs.as_ptr(),
+                        self.fns.byte,
+                        self.comm,
+                    )
+                };
+                crate::receipt::finish("mpi.gather", timer);
+                if rc != MPI_SUCCESS {
+                    self.abort("MPI_Allgatherv failed");
+                }
+                let mut packed_off = 0usize;
+                for (r, &(offset, length)) in ranges.iter().enumerate() {
+                    let take = length.saturating_sub(elem_off).min(step);
+                    let blen = take * width;
+                    if !(skip_self_decode && r == rank) && take > 0 {
+                        let bytes = &scratch.output_bytes[packed_off..packed_off + blen];
+                        for (dst, chunk) in out[offset + elem_off..offset + elem_off + take]
+                            .iter_mut()
+                            .zip(bytes.chunks_exact(width))
+                        {
+                            *dst = T::read_wire(chunk)
+                                .unwrap_or_else(|| self.abort("wire decoding failed"));
+                        }
+                    }
+                    packed_off += blen;
+                }
+                if max_len == 0 {
+                    break;
+                }
+                elem_off += step;
             }
             // Release transient oversized buffers (> 64 MiB) so peak RSS does
             // not stay pinned across subsequent iterations.
@@ -1151,10 +1248,10 @@ impl World {
         };
         // Slab so per-rank alltoallv send (`slab * width`) and recv
         // (`size * my_len * width ≈ slab * width`) byte counts stay well below
-        // INT_MAX (at most ~256 MiB per slab).
+        // INT_MAX (at most ~256 MiB per slab). Reuse typed scratch across calls
+        // to avoid 256 MiB mmap/munmap + page-fault churn on every iteration.
         let max_slab_elems = ((256usize << 20) / width).max(1);
-        let mut recv_direct: Vec<T> = Vec::new();
-        let mut my_sum: Vec<T> = Vec::new();
+        crate::algebra::scratch::with_scratch(|(recv_direct, my_sum): &mut (Vec<T>, Vec<T>)| {
         let mut start = 0usize;
         while start < len {
             let slab = (len - start).min(max_slab_elems);
@@ -1272,45 +1369,67 @@ impl World {
                     }
                 }
                 if direct.is_some() {
+                    // Cache-blocked reduction (TILE=64): streams sequentially through
+                    // each rank's slice while preserving exact rank order `0..size`
+                    // (bitwise identical to per-element accumulation).
+                    const TILE: usize = 64;
                     let recv_slice: &[T] = &recv_direct[..size * my_len];
-                    let sum_slice = |(i, dst): (usize, &mut T)| {
-                        let mut acc = recv_slice[i];
+                    let sum_tile = |(blk, dst_blk): (usize, &mut [T])| {
+                        let base = blk * TILE;
+                        let count = dst_blk.len();
+                        dst_blk.copy_from_slice(&recv_slice[base..base + count]);
                         for r in 1..size {
-                            acc += recv_slice[r * my_len + i];
+                            let src = &recv_slice[r * my_len + base..r * my_len + base + count];
+                            for (d, &s) in dst_blk.iter_mut().zip(src) {
+                                *d += s;
+                            }
                         }
-                        *dst = acc;
                     };
                     let min_par = if T::IS_MPFR { 512 } else { 4096 };
                     match pool.filter(|p| p.current_num_threads() > 1 && my_len >= min_par) {
                         Some(pool) => pool.install(|| {
-                            my_sum.par_iter_mut().enumerate().for_each(sum_slice);
+                            my_sum.par_chunks_mut(TILE).enumerate().for_each(sum_tile);
                         }),
-                        None => my_sum.iter_mut().enumerate().for_each(sum_slice),
+                        None => my_sum.chunks_mut(TILE).enumerate().for_each(sum_tile),
                     }
                 } else {
+                    const TILE: usize = 64;
                     let recv_bytes: &[u8] = &sc.recv_bytes;
                     let decode_failed = std::sync::atomic::AtomicBool::new(false);
-                    let sum_slice = |(i, dst): (usize, &mut T)| {
-                        let b0 = &recv_bytes[i * width..(i + 1) * width];
-                        let Some(mut acc) = T::read_wire(b0) else {
-                            decode_failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return;
-                        };
-                        for r in 1..size {
-                            let off = (r * my_len + i) * width;
-                            let Some(v) = T::read_wire(&recv_bytes[off..off + width]) else {
-                                decode_failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return;
-                            };
-                            acc += v;
+                    let sum_tile = |(blk, dst_blk): (usize, &mut [T])| {
+                        let base = blk * TILE;
+                        let count = dst_blk.len();
+                        for j in 0..count {
+                            let off = (base + j) * width;
+                            match T::read_wire(&recv_bytes[off..off + width]) {
+                                Some(v) => dst_blk[j] = v,
+                                None => {
+                                    decode_failed
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                            }
                         }
-                        *dst = acc;
+                        for r in 1..size {
+                            let rbase = (r * my_len + base) * width;
+                            for j in 0..count {
+                                let off = rbase + j * width;
+                                match T::read_wire(&recv_bytes[off..off + width]) {
+                                    Some(v) => dst_blk[j] += v,
+                                    None => {
+                                        decode_failed
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                     };
                     match pool.filter(|p| p.current_num_threads() > 1 && my_len >= 512) {
                         Some(pool) => pool.install(|| {
-                            my_sum.par_iter_mut().enumerate().for_each(sum_slice);
+                            my_sum.par_chunks_mut(TILE).enumerate().for_each(sum_tile);
                         }),
-                        None => my_sum.iter_mut().enumerate().for_each(sum_slice),
+                        None => my_sum.chunks_mut(TILE).enumerate().for_each(sum_tile),
                     }
                     // Abort on the collective thread (never from a Rayon worker).
                     if decode_failed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1318,9 +1437,20 @@ impl World {
                     }
                 }
             });
-            self.gather_slice(&my_sum, &slices, out_slab);
+            self.gather_slice(&my_sum[..my_len], &slices, out_slab);
             start += slab;
         }
+        // Release oversized typed scratch buffers (> 64 MiB) so peak RSS does
+        // not remain elevated during subsequent border factorization.
+        const TYPED_CAP_LIMIT: usize = 64 << 20;
+        let elem_bytes = std::mem::size_of::<T>().max(1);
+        if recv_direct.capacity() * elem_bytes > TYPED_CAP_LIMIT {
+            *recv_direct = Vec::new();
+        }
+        if my_sum.capacity() * elem_bytes > TYPED_CAP_LIMIT {
+            *my_sum = Vec::new();
+        }
+        });
         REDUCE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
             const CAP_LIMIT: usize = 64 << 20;

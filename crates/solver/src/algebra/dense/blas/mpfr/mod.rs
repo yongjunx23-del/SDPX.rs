@@ -584,6 +584,17 @@ impl<const N: usize> XgemmScalar for F<N> {
     ) -> bool {
         Self::residue_gram_applies(m, k, false) && super::rns_blas::syrk_rows_upper(m, k, b, c, pool)
     }
+    fn xsyrk_rows_upper_packed_columns_exact(
+        m: usize,
+        k: usize,
+        columns: std::ops::Range<usize>,
+        b: &[Self],
+        c: &mut [Self],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> bool {
+        Self::residue_gram_applies(m, k, false)
+            && super::rns_blas::syrk_rows_upper_packed_columns(m, k, columns, b, c, pool)
+    }
     fn xgemm(
         ta: u8,
         tb: u8,

@@ -220,6 +220,9 @@ pub struct ArrowLDLSolver<T: FloatT> {
     border_signs: Vec<i8>,
     cone_panels: Option<local_cones::ConePanels<T>>,
     ranks: Option<LeafRanks>,
+    /// MPI world used for distributed border factorization even when leaves
+    /// are local/scalar (e.g. dual S-matrix SOCP/arrow problems).
+    border_world: Option<crate::mpi::World>,
     /// Running upper triangle for MPI border assembly.
     border: Vec<T>,
     /// One plan per index map so large `update_values` calls route leaf
@@ -570,11 +573,18 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         } else {
             Vec::new()
         };
+        let lazy_mpi = !local_cones && crate::mpi::World::get().is_some_and(|w| w.size() > 1);
         let leaves: Vec<Leaf<T>> = groups
             .into_iter()
             .enumerate()
             .map(|(gi, g)| {
-                let mut leaf = Leaf::new(g);
+                let mut leaf = if lazy_mpi {
+                    // Under multi-rank MPI, defer factor.l and y allocation until
+                    // `set_world` / first refactor so remote leaves never spike peak RSS.
+                    Leaf::new_lazy(g)
+                } else {
+                    Leaf::new(g)
+                };
                 if local_cones {
                     leaf.h = vec![T::zero(); leaf.ids.len().pow(2)];
                     let width = leaf.ids.len() - links[gi].1;
@@ -600,7 +610,9 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     for (p, &c) in leaf.coupled.iter().enumerate() {
                         leaf.col_pos[c] = p as u32;
                     }
-                    leaf.y = vec![T::zero(); leaf.ids.len() * leaf.coupled.len()];
+                    if !lazy_mpi {
+                        leaf.y = vec![T::zero(); leaf.ids.len() * leaf.coupled.len()];
+                    }
                 }
                 leaf
             })
@@ -669,6 +681,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             classes,
             cone_panels,
             ranks: None,
+            border_world: None,
             border: Vec::new(),
             value_plans: Vec::new(),
         };
@@ -821,6 +834,10 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             Some(pool) => pool.install(|| kkt.nzval.par_chunks(1 << 16).all(|v| v.is_finite())),
             None => kkt.nzval.is_finite(),
         };
+        let finite = match self.border_world {
+            Some(w) => w.all_true(finite),
+            None => finite,
+        };
         if !finite {
             return false;
         }
@@ -835,6 +852,12 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let reg = super::pivot_rule(&self.settings);
         let t = self.trunk.len();
         let owned = self.owned_leaves();
+        if !self.local_cones {
+            let pool = self.pool.as_deref();
+            for leaf in &mut self.leaves[owned.clone()] {
+                leaf.ensure_storage(pool);
+            }
+        }
         let timer = crate::receipt::start();
         let leaves_ok = if let Some(pool) = &self.pool {
             let threads = pool.current_num_threads();
@@ -869,12 +892,20 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             // them every worker.
             let mut admitted = vec![false; owned.len()];
             if !self.local_cones {
+                // Compare each leaf's contribution work against the GLOBAL total
+                // across all ranks so adding MPI ranks does not spuriously mark
+                // every remaining local leaf as "wide" and defer it into border_sum.
+                let global_total: f64 = self
+                    .leaves
+                    .iter()
+                    .filter(|l| residue_contribution(l))
+                    .map(product_work)
+                    .sum();
                 let leaves = &self.leaves[owned.clone()];
                 let mut eligible: Vec<usize> = (0..leaves.len())
                     .filter(|&k| residue_contribution(&leaves[k]))
                     .collect();
-                let total: f64 = eligible.iter().map(|&k| product_work(&leaves[k])).sum();
-                eligible.retain(|&k| !wide_product(product_work(&leaves[k]), total, threads));
+                eligible.retain(|&k| !wide_product(product_work(&leaves[k]), global_total, threads));
                 eligible.sort_by(|&a, &b| {
                     product_work(&leaves[b]).total_cmp(&product_work(&leaves[a]))
                 });
@@ -941,12 +972,21 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 let (entered, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
                 let idle_lanes = AtomicUsize::new(0);
                 pool.broadcast(|_| {
+                    struct FailOnUnwind<'a>(&'a AtomicBool, bool);
+                    impl Drop for FailOnUnwind<'_> {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                self.0.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    let mut unwind_guard = FailOnUnwind(&failed, false);
                     entered.fetch_add(1, Ordering::AcqRel);
-                    while entered.load(Ordering::Acquire) < threads {
+                    while entered.load(Ordering::Acquire) < threads && !failed.load(Ordering::Acquire) {
                         std::thread::yield_now();
                     }
                     let _offer = sdpx_arithmetic::inner_parallel::board::Offer::enter();
-                    while !failed.load(Ordering::Relaxed) {
+                    while !failed.load(Ordering::Acquire) {
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         let Some((slot, admit)) = order.get(idx) else {
                             break;
@@ -968,13 +1008,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                                 });
                         }
                         if result.is_err() {
-                            failed.store(true, Ordering::Relaxed);
+                            failed.store(true, Ordering::Release);
                         }
                         finished.fetch_add(1, Ordering::Release);
                     }
                     idle_lanes.fetch_add(1, Ordering::AcqRel);
                     while finished.load(Ordering::Acquire) < order.len()
-                        && !failed.load(Ordering::Relaxed)
+                        && !failed.load(Ordering::Acquire)
                     {
                         if sdpx_arithmetic::inner_parallel::board::help() {
                             continue;
@@ -983,6 +1023,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                             std::thread::yield_now();
                         }
                     }
+                    unwind_guard.1 = true;
                 });
                 self.regularize_count += count.into_inner();
                 !failed.into_inner()
@@ -995,8 +1036,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 .is_ok()
         };
         crate::receipt::finish("arrow.leaves", timer);
-        let leaves_ok = match &self.ranks {
-            Some(ranks) => ranks.world.all_true(leaves_ok),
+        let leaves_ok = match self.border_world {
+            Some(world) => world.all_true(leaves_ok),
             None => leaves_ok,
         };
         if !leaves_ok {
@@ -1086,7 +1127,11 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                     }),
                     None => s.chunks_exact(t).enumerate().for_each(pack_col),
                 }
-                self.border.resize(tri_t, T::zero());
+                if self.border.len() != tri_t {
+                    self.border = pool
+                        .and_then(|p| crate::algebra::scratch::spread_vec(tri_t, |_| T::zero(), p))
+                        .unwrap_or_else(|| vec![T::zero(); tri_t]);
+                }
                 ranks
                     .world
                     .allreduce_sum_ordered(&local_tri, &mut self.border, pool);
@@ -1125,7 +1170,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // Under MPI, large MPFR borders distribute `solve_unit_lower_t` and
         // the O(t³) Schur update across all ranks bit-identically.
         let signs = &self.border_signs;
-        let world = self.ranks.as_ref().map(|r| r.world);
+        let world = self.border_world;
         let use_pool = self
             .pool
             .as_deref()
@@ -1151,6 +1196,10 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
         }
         .is_ok();
+        let ok = match world {
+            Some(w) => w.all_true(ok),
+            None => ok,
+        };
         crate::receipt::finish("arrow.border_factor", timer);
         self.regularize_count += border_count;
         ok
@@ -1455,20 +1504,63 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // on two workers). Otherwise independent column chunks share the
         // pool. Every column keeps the serial per-column order.
         let tf = &self.tf;
-        match self
-            .pool
-            .as_ref()
-            .filter(|p| p.current_num_threads() > 1 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16))
-        {
-            Some(pool) if cols <= 8 => tf.solve_many_pooled(tx, cols, Some(pool)),
-            Some(pool) if cols < pool.current_num_threads() => {
-                pool.install(|| tf.chunked(tx, cols, cols, |tf, x, _| tf.solve_blocked(x)))
+        let mpi_cols = self.border_world.filter(|w| {
+            T::IS_MPFR && w.size() > 1 && cols >= 2 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16)
+        });
+        if let Some(w_mpi) = mpi_cols {
+            // Distribute independent RHS columns across MPI ranks so multi-RHS
+            // solves (`update_affine`, `default_start`) split the O(t²·cols)
+            // trunk triangular solve across nodes, then gather the tiny t×cols tx.
+            let c_ranges = crate::mpi::ranges(cols, w_mpi.size());
+            let (c0, clen) = c_ranges[w_mpi.rank()];
+            let mut local_tx = Vec::with_capacity(t * clen);
+            if clen > 0 {
+                for row in tx.chunks_exact(cols) {
+                    local_tx.extend_from_slice(&row[c0..c0 + clen]);
+                }
+                match self.pool.as_ref().filter(|p| p.current_num_threads() > 1) {
+                    Some(pool) if clen <= 8 => tf.solve_many_pooled(&mut local_tx, clen, Some(pool)),
+                    Some(pool) if clen < pool.current_num_threads() => {
+                        pool.install(|| {
+                            tf.chunked(&mut local_tx, clen, clen, |tf, x, _| tf.solve_blocked(x))
+                        })
+                    }
+                    Some(pool) => {
+                        let chunks = pool.current_num_threads();
+                        pool.install(|| tf.chunked(&mut local_tx, clen, chunks, DenseLeaf::solve_many))
+                    }
+                    None => tf.solve_many(&mut local_tx, clen),
+                }
             }
-            Some(pool) => {
-                let chunks = pool.current_num_threads();
-                pool.install(|| tf.chunked(tx, cols, chunks, DenseLeaf::solve_many))
+            let elem_ranges: Vec<(usize, usize)> =
+                c_ranges.iter().map(|&(o, l)| (o * t, l * t)).collect();
+            let mut all_tx = vec![T::zero(); t * cols];
+            w_mpi.gather_slice(&local_tx, &elem_ranges, &mut all_tx);
+            for &(co, cl) in &c_ranges {
+                if cl == 0 {
+                    continue;
+                }
+                let src = &all_tx[co * t..(co + cl) * t];
+                for (i, row) in tx.chunks_exact_mut(cols).enumerate() {
+                    row[co..co + cl].copy_from_slice(&src[i * cl..(i + 1) * cl]);
+                }
             }
-            None => tf.solve_many(tx, cols),
+        } else {
+            match self
+                .pool
+                .as_ref()
+                .filter(|p| p.current_num_threads() > 1 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16))
+            {
+                Some(pool) if cols <= 8 => tf.solve_many_pooled(tx, cols, Some(pool)),
+                Some(pool) if cols < pool.current_num_threads() => {
+                    pool.install(|| tf.chunked(tx, cols, cols, |tf, x, _| tf.solve_blocked(x)))
+                }
+                Some(pool) => {
+                    let chunks = pool.current_num_threads();
+                    pool.install(|| tf.chunked(tx, cols, chunks, DenseLeaf::solve_many))
+                }
+                None => tf.solve_many(tx, cols),
+            }
         }
         crate::receipt::finish("many.trunk", prof);
         let prof = crate::receipt::start();
@@ -1681,6 +1773,10 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
             self.first_entry(leaf, kkt)
                 .is_some_and(|d| DenseLeaf::pivot(d, sign, reg, &mut 0) == Err("zero_pivot"))
         });
+        let zero = match self.border_world {
+            Some(w) => !w.all_true(!zero),
+            None => zero,
+        };
         self.use_arrow = !zero && self.factor_arrow(kkt);
         if zero && self.fallback_meets_zero(kkt) {
             // As after a failed fallback, no older factor stays in use.
@@ -1723,8 +1819,10 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
     }
 
     fn set_world(&mut self, world: crate::MpiContext) {
+        self.border_world = world.world().filter(|w| w.size() > 1);
         // Local structures and all-scalar MPFR arrows use a single exact
-        // Gram or dot over every leaf. Keep these operations indivisible.
+        // Gram or dot over every leaf. Keep leaf operations indivisible while
+        // still distributing the border factorization via `border_world`.
         let scalar = self.scalar_leaves() && !self.trunk.is_empty();
         self.ranks = world
             .world()
@@ -1765,18 +1863,19 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                 }
             });
         // Release factor/coupling storage for leaves owned by other MPI ranks
-        // before `set_pool`/`spread` touches their pages across NUMA nodes.
-        if let Some(ranks) = &self.ranks {
-            let owned = ranks.owned();
-            for (i, leaf) in self.leaves.iter_mut().enumerate() {
-                if !owned.contains(&i) {
-                    leaf.h = Vec::new();
-                    leaf.b = Vec::new();
-                    leaf.y = Vec::new();
-                    leaf.factor.l = Vec::new();
-                    leaf.factor.dinv = Vec::new();
-                    leaf.product = Vec::new();
-                }
+        // and lazily allocate ONLY owned leaves (NUMA-spread on `self.pool`).
+        let owned = self.owned_leaves();
+        let pool = self.pool.as_deref();
+        for (i, leaf) in self.leaves.iter_mut().enumerate() {
+            if !owned.contains(&i) {
+                leaf.h = Vec::new();
+                leaf.b = Vec::new();
+                leaf.y = Vec::new();
+                leaf.factor.l = Vec::new();
+                leaf.factor.dinv = Vec::new();
+                leaf.product = Vec::new();
+            } else if !self.local_cones {
+                leaf.ensure_storage(pool);
             }
         }
     }

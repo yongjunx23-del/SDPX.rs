@@ -640,37 +640,52 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         tol: T,
     ) -> bool {
         let n = self.n;
-        if error[..n].norm_inf() > tol {
+        let world = self.mpi_world();
+        let x_ok = error[..n].norm_inf() <= tol;
+        if !x_ok && world.is_none() {
             return false;
         }
         let timer = crate::receipt::start();
-        let (x, z) = point.split_at(n);
-        let (e, b) = (&error[n..], &rhs[n..]);
-        let offset = self.blocks.first().map_or(0, |b| b.rows.start);
-        let a = self.linear_rows(a_mat);
-        let linear = std::sync::OnceLock::new();
-        // Run the row plan before launching block checks. A matrix-free
-        // ORE row couples every scale in its block through |Hs⁻¹|.
-        if self.sampled.is_none() && self.mpi_world().is_none() {
-            if let Some(plan) = &self.sparse_products {
-                let coupled = self.blocks.iter().any(
-                    |block| matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free()),
-                );
-                linear
-                    .get_or_init(|| plan.abs_forward_local(a, x, |i| coupled || e[i].abs() > tol));
+        let local_floor = if !x_ok {
+            false
+        } else {
+            let (x, z) = point.split_at(n);
+            let (e, b) = (&error[n..], &rhs[n..]);
+            let offset = self.blocks.first().map_or(0, |b| b.rows.start);
+            let a = self.linear_rows(a_mat);
+            let linear = std::sync::OnceLock::new();
+            // Run the row plan before launching block checks. A matrix-free
+            // ORE row couples every scale in its block through |Hs⁻¹|.
+            if self.sampled.is_none() && world.is_none() {
+                if let Some(plan) = &self.sparse_products {
+                    let coupled = self.blocks.iter().any(|block| {
+                        matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free())
+                    });
+                    linear.get_or_init(|| {
+                        plan.abs_forward_local(a, x, |i| coupled || e[i].abs() > tol)
+                    });
+                }
             }
-        }
-        let check = |block: &Block<T>| {
-            let r = block.rows.start - offset..block.rows.end - offset;
-            let zero = || &linear.get_or_init(|| abs_product(a, x))[r.clone()];
-            let (e, z, b) = (&e[r.clone()], &z[r.clone()], &b[r.clone()]);
-            rows_at_floor(block, e, z, b, x, tol, zero, self.pool.is_some())
+            let check = |block: &Block<T>| {
+                let r = block.rows.start - offset..block.rows.end - offset;
+                let zero = || &linear.get_or_init(|| abs_product(a, x))[r.clone()];
+                let (e, z, b) = (&e[r.clone()], &z[r.clone()], &b[r.clone()]);
+                rows_at_floor(block, e, z, b, x, tol, zero, self.pool.is_some())
+            };
+            let owned_range = world
+                .map(|w| {
+                    let parts = scaling_parts(&self.blocks, w.size());
+                    let (b0, len) = parts[w.rank()];
+                    b0..b0 + len
+                })
+                .unwrap_or(0..self.blocks.len());
+            let blocks = &self.blocks[owned_range];
+            match &self.pool {
+                Some(pool) => pool.install(|| blocks.par_iter().all(check)),
+                None => blocks.iter().all(check),
+            }
         };
-        let blocks = &self.blocks;
-        let floor = match &self.pool {
-            Some(pool) => pool.install(|| blocks.par_iter().all(check)),
-            None => blocks.iter().all(check),
-        };
+        let floor = crate::mpi::all_succeeded(x_ok && local_floor);
         crate::receipt::finish("refine.floor", timer);
         floor
     }
@@ -897,12 +912,11 @@ impl<T: FloatT> LocalRefinement<'_, T> {
     }
 
     fn at_floor(&self, tol: T) -> bool {
-        // Use the same per-row roundoff check regardless of rank count.
+        // `kernel.at_floor` already performs a single MPI consensus across owned blocks.
         T::IS_MPFR
-            && crate::mpi::all_succeeded(
-                self.kernel
-                    .at_floor(self.a_mat, self.error, self.x, self.b, tol),
-            )
+            && self
+                .kernel
+                .at_floor(self.a_mat, self.error, self.x, self.b, tol)
     }
 }
 

@@ -298,6 +298,12 @@ pub trait XgemmScalar: Sized {
         _m: usize, _k: usize, _b: &[Self], _c: &mut [Self],
         _pool: Option<&rayon::ThreadPool>
     ) -> bool { false }
+    // Upper triangle of `bᵀ·b` restricted to columns `columns`, written directly
+    // into packed upper-triangle slice `c` of length `tri(columns.end) - tri(columns.start)`.
+    fn xsyrk_rows_upper_packed_columns_exact(
+        _m: usize, _k: usize, _columns: std::ops::Range<usize>, _b: &[Self], _c: &mut [Self],
+        _pool: Option<&rayon::ThreadPool>
+    ) -> bool { false }
     // As above, but repeatedly fill a reusable row panel. The first argument
     // to fill is its global row offset. Return the number of complete rows
     // produced so no variable-height block straddles a tile.

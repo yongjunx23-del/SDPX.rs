@@ -283,7 +283,7 @@ impl DenseBlockSolver {
         crate::receipt::finish("dense.border_y", timer);
         let timer = crate::receipt::start();
         // S += Y'Y: 2D tile x tile upper blocks are independent and balanced.
-        if m >= 2 * tile_m {
+        let schur_ok = if m >= 2 * tile_m {
             let p = m.div_ceil(tile_m);
             let size = |b: usize| tile_m.min(m - b * tile_m);
             let y = &self.y;
@@ -311,9 +311,7 @@ impl DenseBlockSolver {
                     None => tile_jobs.iter_mut().for_each(eval_tile),
                 }
             }
-            if !tiled_potrf_from_tiles(&mut self.s, m, tile_m, blocked, &mut self.tiles, rule) {
-                return false;
-            }
+            tiled_potrf_from_tiles(&mut self.s, m, tile_m, blocked, &mut self.tiles, rule)
         } else {
             unsafe {
                 blas::dsyrk(
@@ -329,20 +327,26 @@ impl DenseBlockSolver {
                     m as i32,
                 );
             }
-            if !factor_block(&mut self.s, m, blocked, &mut self.tiles, rule) {
-                return false;
-            }
-        }
-        crate::receipt::finish("dense.border_s", timer);
-        let y_ok = match pool {
-            Some(pool) => pool.install(|| {
-                self.y
-                    .par_chunks(tile_m * n)
-                    .all(|chunk| chunk.iter().all(|v| v.is_finite()))
-            }),
-            None => self.y.iter().all(|v| v.is_finite()),
+            factor_block(&mut self.s, m, blocked, &mut self.tiles, rule)
         };
-        y_ok && self.valid_factor(&self.s, m)
+        crate::receipt::finish("dense.border_s", timer);
+        let ok = if schur_ok {
+            let y_ok = match pool {
+                Some(pool) => pool.install(|| {
+                    self.y
+                        .par_chunks(tile_m * n)
+                        .all(|chunk| chunk.iter().all(|v| v.is_finite()))
+                }),
+                None => self.y.iter().all(|v| v.is_finite()),
+            };
+            y_ok && self.valid_factor(&self.s, m)
+        } else {
+            false
+        };
+        match self.world {
+            Some(w) => w.all_true(ok),
+            None => ok,
+        }
     }
 
     fn valid_factor(&self, a: &[f64], n: usize) -> bool {
@@ -840,11 +844,10 @@ pub(in crate::solver::kkt) fn cholesky_tiles(
     // replicated, with the same SYRK and pivot order as the local factor.
     let mut exchange = Vec::new();
     let (rank, ranks) = world.map_or((0, 1), |w| (w.rank(), w.size()));
-    // Splitting off the next row adds a second trip through the pool.
-    // Overlap only when the opening panel has a column per MPI worker.
-    // A single decision per factor pairs each deferred update with its
-    // completion, even when the last panel is narrower than a full tile.
-    let overlap = ranks > 1 && p > ranks.saturating_mul(pool.current_num_threads());
+    // Overlap panel exchange with the trailing update whenever each rank has
+    // at least ~2 panel columns (previously `p > ranks * threads` required
+    // n > 98,304 on 4x64 nodes and never activated).
+    let overlap = ranks > 1 && p >= 2 * ranks;
     let mut factor = || {
         for k in 0..p {
             let kk = size(k) as i32;

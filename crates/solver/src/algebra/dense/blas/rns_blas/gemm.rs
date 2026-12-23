@@ -1318,6 +1318,93 @@ pub(crate) fn syrk_rows_upper<const N: usize>(
     syrk_rows_bounded(m, b, out, pool, SLOT_BUDGET)
 }
 
+/// Upper triangle of `bᵀ·b` restricted to columns `columns` (`0..=j` for `j in columns`),
+/// written directly in packed column-major upper-triangle order into `out` of length
+/// `tri(columns.end) - tri(columns.start)`. Encodes `b` once per 256-row exponent window
+/// with zero strict-lower waste — ideal for MPI column-sharded border Schur updates.
+pub(crate) fn syrk_rows_upper_packed_columns<const N: usize>(
+    m: usize,
+    k: usize,
+    columns: std::ops::Range<usize>,
+    b: &[F<N>],
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+) -> bool {
+    let expected = k
+        .checked_mul(m)
+        .expect("syrk_rows_upper_packed_columns dimensions overflow");
+    assert_eq!(b.len(), expected);
+    assert!(columns.start <= columns.end && columns.end <= m);
+    let tri = |n: usize| n * (n + 1) / 2;
+    let first_tri = tri(columns.start);
+    let total_out = tri(columns.end) - first_tri;
+    assert_eq!(out.len(), total_out);
+    if columns.is_empty() {
+        return true;
+    }
+    let (mut start, mut end) = (columns.start, columns.end);
+    let mut capacity = total_out;
+    while start < columns.end {
+        let slab_off = tri(start) - first_tri;
+        let slab_len = tri(end) - tri(start);
+        match syrk_columns_packed(
+            m,
+            start..end,
+            &mut out[slab_off..slab_off + slab_len],
+            pool,
+            SLOT_BUDGET,
+            |push| push(b),
+        ) {
+            Ok(()) => start = end,
+            Err(limit) if limit >= columns.end && limit < slab_len => capacity = limit,
+            Err(_) => return false,
+        }
+        if start == columns.end {
+            break;
+        }
+        let remaining = tri(columns.end) - tri(start);
+        let target = remaining.div_ceil(remaining.div_ceil(capacity));
+        end = start + 1;
+        while end < columns.end && tri(end + 1) - tri(start) <= target {
+            end += 1;
+        }
+    }
+    true
+}
+
+fn syrk_columns_packed<const N: usize>(
+    m: usize,
+    columns: std::ops::Range<usize>,
+    out: &mut [F<N>],
+    pool: Option<&rayon::ThreadPool>,
+    max_slots: usize,
+    generate: impl FnOnce(&mut dyn FnMut(&[F<N>]) -> bool) -> bool,
+) -> Result<(), usize> {
+    let timer = crate::receipt::start();
+    let mut acc = None;
+    let mut limit = 0;
+    let ok = generate(&mut |rows| {
+        accumulate_rows(
+            m,
+            columns.clone(),
+            rows,
+            pool,
+            &mut acc,
+            max_slots,
+            &mut limit,
+        )
+    });
+    if ok {
+        if let Some(slots) = acc {
+            slots.finish_packed(out, &split_plan(pool, u128::MAX));
+        } else {
+            out.fill(F::zero());
+        }
+    }
+    crate::receipt::finish("rns.syrk_rows", timer);
+    ok.then_some(()).ok_or(limit)
+}
+
 /// A resident operand can be replayed. If the exact exponent window
 /// exceeds the slot budget, split the output triangle into column slabs
 /// of similar area. Each entry still sees every input row before rounding.

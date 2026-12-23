@@ -1284,6 +1284,42 @@ fn syrk_rows_upper_shared_parallel_matches_serial() {
 }
 
 #[test]
+fn syrk_rows_upper_packed_columns_matches_full_bitwise() {
+    fn check<const N: usize>(m: usize, k: usize, seed: u64, splits: &[std::ops::Range<usize>]) {
+        let mut rng = Lcg(seed);
+        let b = random::<N>(&mut rng, k * m, 40);
+        let mut full = vec![F::<N>::zero(); m * m];
+        assert!(syrk_rows_upper(m, k, &b, &mut full, None));
+        let tri = |n: usize| n * (n + 1) / 2;
+        for range in splits {
+            let len = tri(range.end) - tri(range.start);
+            let mut packed = vec![F::<N>::zero(); len];
+            assert!(syrk_rows_upper_packed_columns(
+                m,
+                k,
+                range.clone(),
+                &b,
+                &mut packed,
+                None
+            ));
+            let first = tri(range.start);
+            for col in range.clone() {
+                for row in 0..=col {
+                    let idx = tri(col) + row - first;
+                    assert_eq!(
+                        packed[idx].exact_encode(),
+                        full[row + col * m].exact_encode(),
+                        "packed mismatch at ({row}, {col}) for N={N}"
+                    );
+                }
+            }
+        }
+    }
+    check::<8>(137, 80, 0xfeed_face_0123_4567, &[0..0, 0..17, 17..64, 64..113, 113..137, 137..137]);
+    check::<4>(73, 290, 0x1234_5678_9abc_def0, &[0..0, 0..1, 1..37, 37..73, 73..73]);
+}
+
+#[test]
 fn shifted_crt_groups_preserve_cancellation_across_windows() {
     // The two large off-diagonal contributions cancel exactly. Both the
     // low-word shift and the signed high carry matter for the remaining rows.
