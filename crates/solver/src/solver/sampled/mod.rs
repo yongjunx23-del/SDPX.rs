@@ -316,36 +316,125 @@ impl<T: FloatT> SampledOperator<T> {
         }
     }
 
-    /// Maximum entry of the svec operator, without materializing its
-    /// rank-one columns. A diagonal tile needs only the two largest |Q_i|.
-    #[cfg(feature = "serde")]
-    pub(crate) fn max_entry(&self) -> T {
-        let mut peak = self.linear.nzval.norm_inf();
+    /// Validate every generated svec coefficient against overflow and
+    /// nonzero-factor underflow-to-zero (matching cold checked materialization
+    /// in `fill_column::<true, true>`) and return the operator's peak entry.
+    ///
+    /// Uses an O(h) mathematically sufficient min/max bound per `(block, k, j)`
+    /// and falls back to exact O(h²) pair verification only when the fast bound
+    /// indicates potential overflow or underflow.
+    #[cfg(any(feature = "serde", test))]
+    pub(crate) fn validated_max_entry(&self) -> Result<T, &'static str> {
+        let mut peak = T::zero();
+        for &v in &self.linear.nzval {
+            if !v.is_finite() {
+                return Err("sampled linear entry nonfinite");
+            }
+            peak = peak.max(v.abs());
+        }
         for b in &self.blocks {
+            let h = b.basis_rows;
             for k in 0..b.basis_cols {
-                let (mut hi, mut lo) = (T::zero(), T::zero());
-                for x in &b.basis[k * b.basis_rows..(k + 1) * b.basis_rows] {
+                let qcol = &b.basis[k * h..(k + 1) * h];
+                let mut hi = T::zero();
+                let mut min_nz: Option<T> = None;
+                for &x in qcol {
+                    if !x.is_finite() {
+                        return Err("sampled basis entry nonfinite");
+                    }
                     let v = x.abs();
+                    if !v.is_zero() {
+                        min_nz = Some(match min_nz {
+                            Some(cur) if cur < v => cur,
+                            _ => v,
+                        });
+                    }
                     if v > hi {
-                        lo = hi;
                         hi = v;
-                    } else if v > lo {
-                        lo = v;
                     }
                 }
-                for (j, &w) in b.weights[k..].iter().step_by(b.basis_cols).enumerate() {
-                    let (r, s) = level_pair(j);
-                    let y = w.abs() * hi;
-                    let v = if r == s {
-                        (y * hi).max(y * lo * T::SQRT_2())
-                    } else {
-                        y * hi * T::FRAC_1_SQRT_2()
+                for (j, &w_raw) in b.weights[k..].iter().step_by(b.basis_cols).enumerate() {
+                    if !w_raw.is_finite() {
+                        return Err("sampled weight nonfinite");
+                    }
+                    if w_raw.is_zero() {
+                        continue;
+                    }
+                    let Some(mn) = min_nz else {
+                        continue;
                     };
-                    peak = peak.max(v);
+                    let (s, r) = level_pair(j);
+                    let w = w_raw.abs();
+                    // Preserve `fill_column::<true, true>` operand order
+                    // `((w * qi) * qj) * scale` via O(h) prefix/global bounds
+                    // (monotonic under IEEE-754 and MPFR RNDN multiplication).
+                    let mut prefix_max_wq = T::zero();
+                    let mut min_wq: Option<T> = None;
+                    let mut diag_ub = T::zero();
+                    let mut offdiag_ub = T::zero();
+                    for (col_j, &x) in qcol.iter().enumerate() {
+                        let qj = x.abs();
+                        if qj.is_zero() {
+                            continue;
+                        }
+                        let wqj = w * qj;
+                        min_wq = Some(match min_wq {
+                            Some(cur) if cur < wqj => cur,
+                            _ => wqj,
+                        });
+                        if r == s {
+                            diag_ub = diag_ub.max(wqj * qj);
+                            if col_j > 0 && !prefix_max_wq.is_zero() {
+                                offdiag_ub = offdiag_ub.max((prefix_max_wq * qj) * T::SQRT_2());
+                            }
+                        }
+                        if wqj > prefix_max_wq {
+                            prefix_max_wq = wqj;
+                        }
+                    }
+                    let v_max = if r == s {
+                        diag_ub.max(offdiag_ub)
+                    } else {
+                        (prefix_max_wq * hi) * T::FRAC_1_SQRT_2()
+                    };
+                    let scale_min = if r == s { T::one() } else { T::FRAC_1_SQRT_2() };
+                    let v_min = (min_wq.unwrap() * mn) * scale_min;
+                    if v_max.is_finite() && !v_min.is_zero() {
+                        peak = peak.max(v_max);
+                    } else {
+                        // Fast range bound cannot prove both finiteness and
+                        // non-underflow: verify every pair with exact
+                        // `fill_column::<true, true>` operand order.
+                        for col_j in 0..h {
+                            let qj = qcol[col_j];
+                            if qj.is_zero() {
+                                continue;
+                            }
+                            let i_end = if r == s { col_j + 1 } else { h };
+                            for row_i in 0..i_end {
+                                let qi = qcol[row_i];
+                                if qi.is_zero() {
+                                    continue;
+                                }
+                                let scale = if r != s {
+                                    T::FRAC_1_SQRT_2()
+                                } else if row_i != col_j {
+                                    T::SQRT_2()
+                                } else {
+                                    T::one()
+                                };
+                                let value = w_raw * qi * qj * scale;
+                                if !value.is_finite() || value.is_zero() {
+                                    return Err("sampled coefficient overflow or underflow");
+                                }
+                                peak = peak.max(value.abs());
+                            }
+                        }
+                    }
                 }
             }
         }
-        peak
+        Ok(peak)
     }
 
     /// Materialize at T's working precision without changing factor semantics.
@@ -519,44 +608,7 @@ impl<T: FloatT> SampledOperator<T> {
             let h = b.basis_rows;
             let k = p % b.basis_cols;
             let (s, r) = level_pair(p / b.basis_cols);
-            if MAXIMA && !CHECK {
-                // O(h) peak magnitude: max_{i,j} |w * q_i * q_j * scale| depends only
-                // on the top-2 |q_i| (and nonzero count determines `skipped`).
-                let w = b.weights[p].abs();
-                if !w.is_zero() {
-                    let qcol = &b.basis[k * h..(k + 1) * h];
-                    let (mut m1, mut m2, mut nz) = (T::zero(), T::zero(), 0usize);
-                    for &qv in qcol {
-                        let a = qv.abs();
-                        if !a.is_zero() {
-                            nz += 1;
-                            if a >= m1 {
-                                m2 = m1;
-                                m1 = a;
-                            } else if a > m2 {
-                                m2 = a;
-                            }
-                        }
-                    }
-                    if nz > 0 {
-                        let peak = if r != s {
-                            w * m1 * m1 * T::FRAC_1_SQRT_2()
-                        } else {
-                            let diag = w * m1 * m1;
-                            let off = w * m1 * m2 * T::SQRT_2();
-                            T::max(diag, off)
-                        };
-                        let pairs = if r == s { nz * (nz + 1) / 2 } else { nz * nz };
-                        if !peak.is_zero() {
-                            rows[len] = b.row_start;
-                            vals[len] = peak;
-                            len += 1;
-                            skipped += pairs.saturating_sub(1);
-                        }
-                    }
-                }
-                continue;
-            }
+            debug_assert!(!MAXIMA || CHECK);
             let mut peak = T::zero();
             for j in 0..h {
                 for i in 0..if r == s { j + 1 } else { h } {
@@ -670,8 +722,10 @@ use split::*;
 
 #[cfg(feature = "serde")]
 mod json;
+#[cfg(feature = "pmp")]
+pub use json::sampled_from_numeric;
 #[cfg(feature = "serde")]
-pub use json::{sampled_from_numeric, SampledGramLayout, SampledJsonProblem};
+pub use json::{SampledGramLayout, SampledJsonProblem};
 
 #[cfg(test)]
 mod tests;

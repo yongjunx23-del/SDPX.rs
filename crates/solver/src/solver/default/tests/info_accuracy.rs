@@ -65,14 +65,14 @@ fn large_iterate_upstream_normalization<T: FloatT>() {
             },
             T::one()
         );
-        info.check_convergence_full(&residuals, &settings);
+        info.check_convergence_full(&settings);
         assert_eq!(info.status, SolverStatus::Solved);
 
         // An opt-in audit must not be fooled by growth in the null space.
         data.data_scaled_residuals = true;
         let mut audit = DefaultInfo::new();
         audit.update(&mut data, &variables, &residuals, &Timers::default());
-        audit.check_convergence_full(&residuals, &settings);
+        audit.check_convergence_full(&settings);
         assert_eq!(audit.status, SolverStatus::Unsolved);
         close(audit.res_primal, residuals.rz.norm());
         close(audit.res_dual, residuals.rx.norm());
@@ -270,10 +270,10 @@ fn affine_scale_accuracy<T: FloatT>(tiny: T) {
     // convergence uses the global norms and does not impose a per-row gate.
     assert_eq!(residuals.rz[1], -tiny);
     assert_eq!(residuals.rx[1], -tiny);
-    info.check_convergence_full(&residuals, &settings);
+    info.check_convergence_full(&settings);
     assert_eq!(info.status, SolverStatus::Solved);
     info.status = SolverStatus::MaxIterations;
-    info.post_process(&residuals, &settings);
+    info.post_process(&settings);
     assert_eq!(info.status, SolverStatus::AlmostSolved);
 }
 
@@ -312,7 +312,6 @@ fn homogeneous_boundary_equations_still_solve() {
 
 #[test]
 fn ordinary_convergence_uses_live_non_nested_tolerances() {
-    let residuals = DefaultResiduals::<f64>::new(1, 1);
     let mut info = DefaultInfo::new();
     info.res_primal = 1e-5;
     info.res_dual = 1e-5;
@@ -320,10 +319,10 @@ fn ordinary_convergence_uses_live_non_nested_tolerances() {
     info.gap_rel = 1e-5;
     info.ktratio = 0.;
     let mut settings = settings();
-    info.check_convergence_full(&residuals, &settings);
+    info.check_convergence_full(&settings);
     assert_eq!(info.status, SolverStatus::Unsolved);
     info.status = SolverStatus::MaxIterations;
-    info.post_process(&residuals, &settings);
+    info.post_process(&settings);
     assert_eq!(info.status, SolverStatus::AlmostSolved);
 
     // Swap the two sets: full-only convergence must use current settings,
@@ -332,10 +331,10 @@ fn ordinary_convergence_uses_live_non_nested_tolerances() {
     std::mem::swap(&mut settings.tol_gap_rel, &mut settings.reduced_tol_gap_rel);
     std::mem::swap(&mut settings.tol_feas, &mut settings.reduced_tol_feas);
     info.status = SolverStatus::Unsolved;
-    info.check_convergence_full(&residuals, &settings);
+    info.check_convergence_full(&settings);
     assert_eq!(info.status, SolverStatus::Solved);
     info.status = SolverStatus::MaxIterations;
-    info.post_process(&residuals, &settings);
+    info.post_process(&settings);
     assert_eq!(info.status, SolverStatus::MaxIterations);
 }
 
@@ -370,13 +369,9 @@ fn ordinary_recovery_restores_accepted_metrics_and_variables() {
     assert_eq!((info.cost_primal, info.cost_dual), (3., 3.));
     assert_eq!((info.res_primal, info.res_dual), (1e-12, 2e-12));
     assert_eq!((info.gap_abs, info.gap_rel), (0., 0.));
-    // Residuals can still belong to a rejected iterate after rollback;
-    // ordinary solved checks consume the restored Info metrics.
-    let mut stale = DefaultResiduals::new(1, 1);
-    stale.rx[0] = 1.;
-    stale.rz[0] = 1.;
+    // Ordinary solved checks consume the restored Info metrics directly.
     info.status = SolverStatus::InsufficientProgress;
-    info.post_process(&stale, &settings());
+    info.post_process(&settings());
     assert_eq!(info.status, SolverStatus::AlmostSolved);
     info.reset(&mut Timers::default());
     assert_eq!(info.status, SolverStatus::Unsolved);
@@ -384,7 +379,6 @@ fn ordinary_recovery_restores_accepted_metrics_and_variables() {
 
 #[test]
 fn ordinary_convergence_requires_gap_and_both_residuals() {
-    let residuals = DefaultResiduals::<f64>::new(1, 1);
     let settings = settings();
     for fault in 0..3 {
         let mut info = DefaultInfo::new();
@@ -396,10 +390,10 @@ fn ordinary_convergence_requires_gap_and_both_residuals() {
             1 => info.res_primal = 1.,
             _ => info.res_dual = 1.,
         }
-        info.check_convergence_full(&residuals, &settings);
+        info.check_convergence_full(&settings);
         assert_eq!(info.status, SolverStatus::Unsolved);
         info.status = SolverStatus::MaxIterations;
-        info.post_process(&residuals, &settings);
+        info.post_process(&settings);
         assert_eq!(info.status, SolverStatus::MaxIterations);
     }
 }
@@ -463,14 +457,14 @@ fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() 
     res.update(&vars_bad, &data_tgt);
     let mut info = DefaultInfo::new();
     info.update(&mut data_tgt, &vars_bad, &res, &Timers::default());
-    info.check_convergence_full(&res, &cfg);
+    info.check_convergence_full(&cfg);
     assert_eq!(
         info.status,
         SolverStatus::Unsolved,
         "bounded LP ray with ||Ax+s||/(-q^Tx) > 1 must never pass DualInfeasible"
     );
     info.status = SolverStatus::MaxIterations;
-    info.post_process(&res, &cfg);
+    info.post_process(&cfg);
     assert_eq!(
         info.status,
         SolverStatus::MaxIterations,
@@ -510,7 +504,7 @@ fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() 
             r.update(&v_ok, &d_pinf);
             let mut inf = DefaultInfo::new();
             inf.update(&mut d_pinf, &v_ok, &r, &Timers::default());
-            inf.check_convergence_full(&r, &s);
+            inf.check_convergence_full(&s);
             assert_eq!(
                 inf.status,
                 SolverStatus::PrimalInfeasible,
@@ -529,7 +523,7 @@ fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() 
             r.update(&v_bad, &d_pinf);
             let mut inf2 = DefaultInfo::new();
             inf2.update(&mut d_pinf, &v_bad, &r, &Timers::default());
-            inf2.check_convergence_full(&r, &s);
+            inf2.check_convergence_full(&s);
             assert_eq!(
                 inf2.status,
                 SolverStatus::Unsolved,
@@ -565,7 +559,7 @@ fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() 
             r.update(&v_ok, &d_dinf);
             let mut inf = DefaultInfo::new();
             inf.update(&mut d_dinf, &v_ok, &r, &Timers::default());
-            inf.check_convergence_full(&r, &s);
+            inf.check_convergence_full(&s);
             assert_eq!(
                 inf.status,
                 SolverStatus::DualInfeasible,
@@ -584,7 +578,7 @@ fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() 
             r.update(&v_bad, &d_dinf);
             let mut inf2 = DefaultInfo::new();
             inf2.update(&mut d_dinf, &v_bad, &r, &Timers::default());
-            inf2.check_convergence_full(&r, &s);
+            inf2.check_convergence_full(&s);
             assert_eq!(
                 inf2.status,
                 SolverStatus::Unsolved,

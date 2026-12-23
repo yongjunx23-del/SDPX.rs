@@ -1561,6 +1561,19 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         let mpi_cols = self.border_world.filter(|w| {
             T::IS_MPFR && w.size() > 1 && cols >= 2 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16)
         });
+        let solve_local_trunk = |buf: &mut [T], n_cols: usize, pool: Option<&rayon::ThreadPool>| {
+            match pool {
+                Some(p) if n_cols <= 8 => tf.solve_many_pooled(buf, n_cols, Some(p)),
+                Some(p) if n_cols < p.current_num_threads() => {
+                    p.install(|| tf.chunked(buf, n_cols, n_cols, |tf, x, _| tf.solve_blocked(x)))
+                }
+                Some(p) => {
+                    let chunks = p.current_num_threads();
+                    p.install(|| tf.chunked(buf, n_cols, chunks, DenseLeaf::solve_many))
+                }
+                None => tf.solve_many(buf, n_cols),
+            }
+        };
         if self.dist_factor_active {
             self.dist_border
                 .as_ref()
@@ -1577,19 +1590,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 for row in tx.chunks_exact(cols) {
                     local_tx.extend_from_slice(&row[c0..c0 + clen]);
                 }
-                match self.pool.as_ref().filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) if clen <= 8 => tf.solve_many_pooled(&mut local_tx, clen, Some(pool)),
-                    Some(pool) if clen < pool.current_num_threads() => {
-                        pool.install(|| {
-                            tf.chunked(&mut local_tx, clen, clen, |tf, x, _| tf.solve_blocked(x))
-                        })
-                    }
-                    Some(pool) => {
-                        let chunks = pool.current_num_threads();
-                        pool.install(|| tf.chunked(&mut local_tx, clen, chunks, DenseLeaf::solve_many))
-                    }
-                    None => tf.solve_many(&mut local_tx, clen),
-                }
+                let pool = self.pool.as_deref().filter(|p| p.current_num_threads() > 1);
+                solve_local_trunk(&mut local_tx, clen, pool);
             }
             let elem_ranges: Vec<(usize, usize)> =
                 c_ranges.iter().map(|&(o, l)| (o * t, l * t)).collect();
@@ -1605,21 +1607,11 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 }
             }
         } else {
-            match self
+            let pool = self
                 .pool
-                .as_ref()
-                .filter(|p| p.current_num_threads() > 1 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16))
-            {
-                Some(pool) if cols <= 8 => tf.solve_many_pooled(tx, cols, Some(pool)),
-                Some(pool) if cols < pool.current_num_threads() => {
-                    pool.install(|| tf.chunked(tx, cols, cols, |tf, x, _| tf.solve_blocked(x)))
-                }
-                Some(pool) => {
-                    let chunks = pool.current_num_threads();
-                    pool.install(|| tf.chunked(tx, cols, chunks, DenseLeaf::solve_many))
-                }
-                None => tf.solve_many(tx, cols),
-            }
+                .as_deref()
+                .filter(|p| p.current_num_threads() > 1 && t >= f64_scaled::<T>(2 * FORWARD_BLOCK, 16));
+            solve_local_trunk(tx, cols, pool);
         }
         crate::receipt::finish("many.trunk", prof);
         let prof = crate::receipt::start();

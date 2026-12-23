@@ -270,7 +270,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let target: Vec<T> = (0..cols)
             .map(|c| {
                 let any_active = match sharded_world {
-                    Some(w) => w.allreduce_max_f64(if active[c] { 1.0 } else { 0.0 }) > 0.0,
+                    Some(w) => w.any_true(active[c]),
                     None => active[c],
                 };
                 if any_active {
@@ -415,7 +415,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         let check_here = T::IS_MPFR || self.ldlsolver.requires_residual_check();
         let sharded_world = self.sharded_rounding_world();
         let any_check = match sharded_world {
-            Some(w) => w.allreduce_max_f64(if check_here { 1.0 } else { 0.0 }) > 0.0,
+            Some(w) => w.any_true(check_here),
             None => check_here,
         };
         if !any_check {
@@ -429,7 +429,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             }
             let want = check_here && *pass && norme[c] > tol[c];
             let any_want = match sharded_world {
-                Some(w) => w.allreduce_max_f64(if want { 1.0 } else { 0.0 }) > 0.0,
+                Some(w) => w.any_true(want),
                 None => want,
             };
             if any_want {

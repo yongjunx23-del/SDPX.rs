@@ -181,8 +181,7 @@ impl<T: FloatT> CompositeCone<T> {
         });
         // Scaling success must agree on every rank before any collective:
         // a rank that returned early while another gathers would deadlock.
-        let failed = world.allreduce_max_f64(if ok { 0.0 } else { 1.0 }) > 0.0;
-        if failed {
+        if !world.all_true(ok) {
             return false;
         }
         let offsets = Self::field_offsets(&lens);

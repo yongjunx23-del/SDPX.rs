@@ -7,7 +7,7 @@ use std::{
     env,
     error::Error,
     fs::File,
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::PathBuf,
     process::ExitCode,
     str::FromStr,
@@ -19,7 +19,7 @@ Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
                      [--threads N] [--quiet] [--summary-only]\n\
                      [--checkpoint FILE [--checkpoint-every N]] [--warm-checkpoint FILE]\n\
                      [--restart FILE]\n\
-BITS defaults to 53 (Float64); see the compiled precision list below.\n\
+BITS defaults to wire precision for wire-encoded .sdpxb, or 53 (Float64) otherwise.\n\
 INPUT is canonical binary (.sdpxb v1.0), conic JSON, or '-' for stdin (auto-detected).\n\
 --settings replaces input settings; unspecified settings use core defaults.\n\
 Progress goes to stderr, one decimal JSON result to stdout or --output.\n\
@@ -200,12 +200,78 @@ fn options(mpi: MpiContext) -> CliResult<Option<Options>> {
     parse_options(env::args().skip(1), mpi.rank())
 }
 
+fn read_prefix(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; limit];
+    let mut filled = 0usize;
+    while filled < limit {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+enum OpenedInput {
+    Stdin(Vec<u8>),
+    File { prefix: Vec<u8>, file: File },
+}
+
+/// Probe effective solver precision before typed dispatch:
+/// - Wire `.sdpxb` with omitted `--precision` auto-selects the file's wire precision.
+/// - Wire `.sdpxb` with explicit mismatched `--precision` fails clearly.
+/// - Raw f64 `.sdpxb` and JSON inputs default to 53 bits unless `--precision` is given.
+/// Keeps the opened handle and consumed prefix for BOTH stdin and named paths
+/// so FIFOs and process-substitution streams are never opened twice.
+fn resolve_precision(options: &Options, mpi: MpiContext) -> CliResult<(usize, OpenedInput)> {
+    let path = options.input.as_ref().unwrap();
+    let (prec, opened) = stage(
+        mpi,
+        (|| -> CliResult<(usize, OpenedInput)> {
+            let (prefix, opened) = if path.as_os_str() == "-" {
+                if mpi.size() > 1 {
+                    return Err("MPI stdin is not supported; use a shared input file".into());
+                }
+                let p = read_prefix(&mut io::stdin().lock(), sdpx_arithmetic::sdpxb::HEADER_BYTES)?;
+                (p.clone(), OpenedInput::Stdin(p))
+            } else {
+                if path.is_dir() {
+                    return Err(
+                        "directory inputs are removed in v1.0; convert PMP inputs to .sdpxb with `sdpx-pmp2sdp`"
+                            .into(),
+                    );
+                }
+                let mut f = File::open(path)?;
+                let p = read_prefix(&mut f, sdpx_arithmetic::sdpxb::HEADER_BYTES)?;
+                (p.clone(), OpenedInput::File { prefix: p, file: f })
+            };
+            let detected = sdpx_arithmetic::sdpxb::probe_wire_precision(&prefix)?;
+            let effective = match (detected, options.precision) {
+                (Some(wire_prec), Some(req)) if wire_prec != req => {
+                    return Err(format!(
+                        ".sdpxb input is wire-encoded at {wire_prec}-bit precision, which does not match --precision {req}"
+                    )
+                    .into());
+                }
+                (Some(wire_prec), _) => wire_prec,
+                (None, req) => req.unwrap_or(53),
+            };
+            Ok((effective, opened))
+        })(),
+    )?;
+    agree(mpi, &prec)?;
+    Ok((prec, opened))
+}
+
 fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     options: Options,
+    opened: OpenedInput,
     mpi: MpiContext,
 ) -> CliResult<u8> {
     let start = Instant::now();
-    let path = options.input.as_ref().unwrap();
     let mut objective_constant = T::zero();
     let mut sampled_metadata = None::<serde_json::Value>;
     let mut equalities = 0;
@@ -222,29 +288,27 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     let problem = stage(
         mpi,
         (|| -> CliResult<JsonProblem<T>> {
-            let (mut problem, bin_meta_json) = if path.as_os_str() == "-" {
-                if mpi.size() > 1 {
-                    return Err("MPI stdin is not supported; use a shared input file".into());
+            let (mut problem, bin_meta_json) = match opened {
+                OpenedInput::Stdin(prefix) => {
+                    if mpi.size() > 1 {
+                        return Err("MPI stdin is not supported; use a shared input file".into());
+                    }
+                    within_threads(load_threads, || {
+                        let chained = io::Cursor::new(prefix).chain(io::stdin().lock());
+                        JsonProblem::<T>::read_auto_with_meta(BufReader::with_capacity(
+                            4 << 20,
+                            chained,
+                        ))
+                    })??
                 }
-                within_threads(load_threads, || {
-                    JsonProblem::<T>::read_auto_with_meta(BufReader::with_capacity(
-                        4 << 20,
-                        io::stdin().lock(),
-                    ))
-                })??
-            } else {
-                if path.is_dir() {
-                    return Err(
-                        "directory inputs are removed in v1.0; convert PMP inputs to .sdpxb with `sdpx-pmp2sdp`"
-                            .into(),
-                    );
+                OpenedInput::File { prefix, file } => {
+                    // High-precision arrays decode on the pool after the read.
+                    // A 4 MiB buffer avoids tens of thousands of 8 KiB reads on parallel filesystems.
+                    let reader = BufReader::with_capacity(4 << 20, io::Cursor::new(prefix).chain(file));
+                    within_threads(load_threads, move || {
+                        JsonProblem::<T>::read_auto_with_meta(reader)
+                    })??
                 }
-                // High-precision arrays decode on the pool after the read.
-                // A 4 MiB buffer avoids tens of thousands of 8 KiB reads on parallel filesystems.
-                let file = BufReader::with_capacity(4 << 20, File::open(path)?);
-                within_threads(load_threads, move || {
-                    JsonProblem::<T>::read_auto_with_meta(file)
-                })??
             };
             if !bin_meta_json.is_empty() {
                 #[derive(serde::Deserialize)]
@@ -257,10 +321,11 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                 if meta.num_equalities > problem.b.len() {
                     return Err("embedded sampled num_equalities exceeds constraint rows".into());
                 }
-                objective_constant = meta
-                    .objective_constant
-                    .parse::<T>()
-                    .map_err(|_| "invalid objective_constant in .sdpxb sampled metadata")?;
+                objective_constant =
+                    sdpx_arithmetic::sys::parse_finite_decimal::<T>(&meta.objective_constant, true)
+                        .map_err(|e| {
+                            format!("invalid objective_constant in .sdpxb sampled metadata: {e}")
+                        })?;
                 equalities = meta.num_equalities;
                 sampled_metadata = Some(serde_json::json!({
                     "objective_constant": objective_constant,
@@ -424,10 +489,18 @@ fn tune_allocator() {
 
 macro_rules! precision_runner {
     ([] $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
-        fn run_precision(options: Options, mpi: MpiContext) -> CliResult<u8> {
-            match options.precision.unwrap_or(53) {
-                $($bits => run::<$scalar>(options, mpi),)*
-                _ => Err(format!("unsupported precision; use {FRONTEND_PRECISION_HELP}").into()),
+        fn run_precision(
+            precision: usize,
+            options: Options,
+            opened: OpenedInput,
+            mpi: MpiContext,
+        ) -> CliResult<u8> {
+            match precision {
+                $($bits => run::<$scalar>(options, opened, mpi),)*
+                other => Err(format!(
+                    "unsupported precision {other}; compiled choices: {FRONTEND_PRECISION_HELP}"
+                )
+                .into()),
             }
         }
     };
@@ -460,7 +533,10 @@ fn main() -> ExitCode {
     .and_then(|_| stage(mpi, options(mpi)))
     .and_then(|options| match options {
         None => Ok(0),
-        Some(options) => run_precision(options, mpi),
+        Some(options) => {
+            let (precision, opened) = resolve_precision(&options, mpi)?;
+            run_precision(precision, options, opened, mpi)
+        }
     });
     mpi.finish();
     match result {

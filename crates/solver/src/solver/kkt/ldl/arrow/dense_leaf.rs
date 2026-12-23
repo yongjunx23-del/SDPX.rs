@@ -102,6 +102,17 @@ pub(super) fn ldl_dots<T: FloatT>(
     Ok(())
 }
 
+#[inline]
+pub(super) fn run_on_pool<R: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    f: impl FnOnce() -> R + Send,
+) -> R {
+    match pool {
+        Some(p) => p.install(f),
+        None => f(),
+    }
+}
+
 /// Recursive [`ldl_dots`] of the order-`n` block at `l` (leading dimension
 /// `ld`, row envelope `first` local to the block). A cut of the envelope
 /// (no row from `c` on reaches a column before `c`) leaves the coupling
@@ -126,15 +137,6 @@ fn ldl_rec<T: FloatT>(
     world: Option<crate::mpi::World>,
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<(), &'static str> {
-    fn run_on_pool<R: Send>(
-        pool: Option<&rayon::ThreadPool>,
-        f: impl FnOnce() -> R + Send,
-    ) -> R {
-        match pool {
-            Some(p) => p.install(f),
-            None => f(),
-        }
-    }
     if n <= rec_base::<T>() {
         return run_on_pool(pool, || {
             ldl_dots(l, ld, n, first, sign, reg, regularize_count, ways > 1, dinv)

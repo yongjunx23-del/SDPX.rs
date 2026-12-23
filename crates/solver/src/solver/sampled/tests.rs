@@ -1324,3 +1324,286 @@ fn dual_jump_rejects_uncovered_column_and_impossible_scalar_gram() {
     assert!((w_na[0] + w_na[2] - 3.0).abs() < 1e-12);
     assert!((4.0 * w_na[1] - 4.0).abs() < 1e-12);
 }
+
+#[test]
+fn validated_max_entry_rejects_underflow_and_nonassociative_overflow() {
+    // Codex M1 counterexample 1: Q = [1, 2^-600]^T, weight = 1 in f64.
+    // Diagonal entry q_1^2 = 2^-1200 underflows f64 to 0 even though q_1 != 0.
+    let tiny = 2.0f64.powi(-600);
+    let underflow_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![1.0, tiny],
+        weights: vec![1.0],
+    };
+    let underflow_op =
+        SampledOperator::new(CscMatrix::zeros((3, 1)), vec![underflow_block]).unwrap();
+    assert_eq!(
+        underflow_op.validated_max_entry().unwrap_err(),
+        underflow_op.materialize_checked().unwrap_err()
+    );
+
+    // Codex sign-off counterexample: non-associative off-diagonal overflow
+    // where `(w * hi * lo) * sqrt(2)` is finite but `(w * lo * hi) * sqrt(2)` is inf.
+    let overflow_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![0.9765, 1.05],
+        weights: vec![1.2397639832771522e308],
+    };
+    let overflow_op =
+        SampledOperator::new(CscMatrix::zeros((3, 1)), vec![overflow_block]).unwrap();
+    assert_eq!(
+        overflow_op.validated_max_entry().unwrap_err(),
+        overflow_op.materialize_checked().unwrap_err()
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn try_update_sampled_rejects_underflow_overflow_and_scaled_weight_loss() {
+    use crate::solver::{DefaultSettings, DefaultSolver, IPSolver, SupportedConeT};
+
+    let good_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![1.0, 0.5],
+        weights: vec![1.0],
+    };
+    let p = CscMatrix::zeros((1, 1));
+    let q = vec![-1.0];
+    let a_lin = CscMatrix::zeros((3, 1));
+    let b = vec![1.0, 0.0, 1.0];
+    let cones = vec![SupportedConeT::PSDTriangleConeT(2)];
+    let settings = DefaultSettings::<f64> {
+        verbose: false,
+        presolve_enable: false,
+        equilibrate_enable: false,
+        kkt_form: "condensed".to_string(),
+        ..DefaultSettings::default()
+    };
+    let mut solver = DefaultSolver::new_sampled(
+        &p,
+        &q,
+        &a_lin,
+        &b,
+        &cones,
+        vec![good_block],
+        settings.clone(),
+    )
+    .unwrap();
+    solver.solve();
+    assert_eq!(solver.solution.status, crate::solver::SolverStatus::Solved);
+    // Positive control: condensed backend genuinely refreshes valid same-pattern blocks.
+    let control_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![1.0, 0.75],
+        weights: vec![1.0],
+    };
+    assert!(
+        solver
+            .try_update_sampled(&crate::solver::JsonProblem {
+                P: p.clone(),
+                q: q.clone(),
+                A: a_lin.clone(),
+                b: b.clone(),
+                cones: cones.clone(),
+                settings: DefaultSettings::default(),
+                sampled: vec![control_block],
+            })
+            .unwrap(),
+        "condensed backend must support positive control in-place refresh"
+    );
+    // Restore original block before testing rejection paths.
+    assert!(solver
+        .try_update_sampled(&crate::solver::JsonProblem {
+            P: p.clone(),
+            q: q.clone(),
+            A: a_lin.clone(),
+            b: b.clone(),
+            cones: cones.clone(),
+            settings: DefaultSettings::default(),
+            sampled: vec![SampledBlock {
+                row_start: 0,
+                column_start: 0,
+                dim: 1,
+                basis_rows: 2,
+                basis_cols: 1,
+                basis: vec![1.0, 0.5],
+                weights: vec![1.0],
+            }],
+        })
+        .unwrap());
+    let before_b = solver.data.b.clone();
+    let before_q = solver.data.q.clone();
+    let before_basis = solver.data.sampled.as_ref().unwrap().blocks()[0]
+        .basis
+        .clone();
+
+    // 1. Unscaled underflow-to-zero must return Err without mutating solver state.
+    let underflow_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![1.0, 2.0f64.powi(-600)],
+        weights: vec![1.0],
+    };
+    let err = solver.try_update_sampled(&crate::solver::JsonProblem {
+        P: p.clone(),
+        q: q.clone(),
+        A: a_lin.clone(),
+        b: vec![2.0, 0.0, 2.0],
+        cones: cones.clone(),
+        settings: DefaultSettings::default(),
+        sampled: vec![underflow_block],
+    });
+    assert!(
+        err.is_err(),
+        "try_update_sampled must reject nonzero-factor underflow-to-zero"
+    );
+
+    // 2. Non-associative off-diagonal overflow must also return Err without mutation.
+    let overflow_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![0.9765, 1.05],
+        weights: vec![1.2397639832771522e308],
+    };
+    let err2 = solver.try_update_sampled(&crate::solver::JsonProblem {
+        P: p.clone(),
+        q: q.clone(),
+        A: a_lin.clone(),
+        b: vec![2.0, 0.0, 2.0],
+        cones: cones.clone(),
+        settings: DefaultSettings::default(),
+        sampled: vec![overflow_block],
+    });
+    assert!(
+        err2.is_err(),
+        "try_update_sampled must reject non-associative off-diagonal overflow"
+    );
+
+    assert_eq!(solver.data.b, before_b);
+    assert_eq!(solver.data.q, before_q);
+    assert_eq!(
+        solver.data.sampled.as_ref().unwrap().blocks()[0].basis,
+        before_basis
+    );
+
+    // 3. Scaled weight underflow-to-zero (`e = d = 0.5`, `weight = 2^-1074`,
+    //    `basis = [2^537, 2^536]`): valid unscaled, but scaled weight rounds to 0.
+    //    `try_update_sampled` must return `Ok(false)` (refuse in-place refresh)
+    //    and leave solver state untouched, matching cold solve behavior.
+    solver.data.equilibration.d[0] = 0.5;
+    solver.data.equilibration.dinv[0] = 2.0;
+    solver.data.equilibration.e.fill(0.5);
+    solver.data.equilibration.einv.fill(2.0);
+    let subnormal_w = f64::from_bits(1); // 2^-1074
+    let scale_underflow_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![2.0f64.powi(537), 2.0f64.powi(536)],
+        weights: vec![subnormal_w],
+    };
+    let refresh = solver
+        .try_update_sampled(&crate::solver::JsonProblem {
+            P: p.clone(),
+            q: q.clone(),
+            A: a_lin.clone(),
+            b: vec![2.0, 0.0, 2.0],
+            cones: cones.clone(),
+            settings: DefaultSettings::default(),
+            sampled: vec![scale_underflow_block.clone()],
+        })
+        .expect("unscaled block is valid, so scaled weight underflow should return Ok(false)");
+    assert!(
+        !refresh,
+        "try_update_sampled must return Ok(false) when scaling underflows a nonzero weight to zero"
+    );
+    assert_eq!(solver.data.b, before_b);
+    assert_eq!(
+        solver.data.sampled.as_ref().unwrap().blocks()[0].basis,
+        before_basis
+    );
+    // Cold construction of Codex's valid unscaled block succeeds (matching Ok(false)
+    // rather than Err).
+    assert!(DefaultSolver::new_sampled(
+        &p,
+        &q,
+        &a_lin,
+        &[2.0, 0.0, 2.0],
+        &cones,
+        vec![scale_underflow_block],
+        settings.clone(),
+    )
+    .is_ok());
+
+    // Also verify cold-vs-refreshed agreement on a well-conditioned unscaled block
+    // whose weight underflows only under extreme existing equilibration (`e=d=1e-120`).
+    solver.data.equilibration.d[0] = 1e-120;
+    solver.data.equilibration.dinv[0] = 1e120;
+    solver.data.equilibration.e.fill(1e-120);
+    solver.data.equilibration.einv.fill(1e120);
+    let tiny_w_block = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 1,
+        basis: vec![1e50, 5e49],
+        weights: vec![1e-100],
+    };
+    let refresh2 = solver
+        .try_update_sampled(&crate::solver::JsonProblem {
+            P: p.clone(),
+            q: q.clone(),
+            A: a_lin.clone(),
+            b: vec![2.0, 0.0, 2.0],
+            cones: cones.clone(),
+            settings: DefaultSettings::default(),
+            sampled: vec![tiny_w_block.clone()],
+        })
+        .unwrap();
+    assert!(!refresh2);
+    let mut cold = DefaultSolver::new_sampled(
+        &p,
+        &q,
+        &a_lin,
+        &[2.0, 0.0, 2.0],
+        &cones,
+        vec![tiny_w_block],
+        settings,
+    )
+    .unwrap();
+    cold.solve();
+    assert_eq!(cold.solution.status, crate::solver::SolverStatus::Solved);
+
+    // Original solver remains intact and solves cleanly.
+    solver.data.equilibration.d[0] = 1.0;
+    solver.data.equilibration.dinv[0] = 1.0;
+    solver.data.equilibration.e.fill(1.0);
+    solver.data.equilibration.einv.fill(1.0);
+    solver.solve();
+    assert_eq!(solver.solution.status, crate::solver::SolverStatus::Solved);
+}

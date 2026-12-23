@@ -6,20 +6,15 @@
 //! objective offset and Gram matrix layout metadata.
 
 use crate::{require, Normalization, Result, SampledColumns};
+use sdpx_arithmetic::sdpxb::{
+    CONE_KIND_PSD_TRIANGLE, CONE_KIND_ZERO, FLAG_HAS_SAMPLED, FLAG_HAS_SAMPLED_META,
+    FLAG_INDEX_U32, FLAG_SCALAR_WIRE, HEADER_BYTES, MAX_JSON_BYTES, SDPXB_MAGIC,
+};
 use sdpx_arithmetic::Scalar;
 use serde::Serialize;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-
-const SDPXB_MAGIC: &[u8; 8] = b"SDPXB\0\x01\0";
-const FLAG_INDEX_U32: u32 = 1 << 0;
-const FLAG_SCALAR_WIRE: u32 = 1 << 1;
-const FLAG_HAS_SAMPLED: u32 = 1 << 3;
-const FLAG_HAS_SAMPLED_META: u32 = 1 << 4;
-
-const CONE_KIND_ZERO: u32 = 0;
-const CONE_KIND_PSD_TRIANGLE: u32 = 3;
 
 const CHUNK_ELEMS: usize = 1 << 15;
 
@@ -232,6 +227,10 @@ pub fn write_sdpxb<T: Scalar>(
             })
             .collect(),
     })?;
+    require(
+        meta_json.len() <= MAX_JSON_BYTES,
+        "sampled metadata exceeds 16 MiB .sdpxb limit",
+    )?;
     flags |= FLAG_HAS_SAMPLED_META;
 
     let file = OpenOptions::new()
@@ -240,7 +239,7 @@ pub fn write_sdpxb<T: Scalar>(
         .open(destination)?;
     let write_res = (|| -> Result<()> {
         let mut w = BufWriter::with_capacity(8 << 20, file);
-        let mut hdr = [0u8; 80];
+        let mut hdr = [0u8; HEADER_BYTES];
         hdr[0..8].copy_from_slice(SDPXB_MAGIC);
         hdr[8..12].copy_from_slice(&flags.to_le_bytes());
         hdr[12..16].copy_from_slice(&(wire_size as u32).to_le_bytes());

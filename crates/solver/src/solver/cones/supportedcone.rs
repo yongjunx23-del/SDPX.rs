@@ -161,33 +161,83 @@ impl SupportedConeT {
     /// Encode this cone into the canonical `(kind, aux, dim)` 16-byte wire tuple
     /// shared by `.sdpxb`, checkpoints, and the C ABI.
     pub fn to_wire_record(&self) -> Result<(u32, u32, u64), &'static str> {
+        use sdpx_arithmetic::sdpxb::{
+            CONE_KIND_NONNEGATIVE, CONE_KIND_ORE, CONE_KIND_ORE_LIMIT, CONE_KIND_PSD_TRIANGLE,
+            CONE_KIND_SOC, CONE_KIND_ZERO,
+        };
         Ok(match self {
-            SupportedConeT::ZeroConeT(d) => (0, 0, *d as u64),
-            SupportedConeT::NonnegativeConeT(d) => (1, 0, *d as u64),
-            SupportedConeT::SecondOrderConeT(d) => (2, 0, *d as u64),
-            SupportedConeT::PSDTriangleConeT(d) => (3, 0, *d as u64),
-            SupportedConeT::OpRelEntropyConeT(d) => (7, 0, *d as u64),
+            SupportedConeT::ZeroConeT(d) => (CONE_KIND_ZERO, 0, *d as u64),
+            SupportedConeT::NonnegativeConeT(d) => (CONE_KIND_NONNEGATIVE, 0, *d as u64),
+            SupportedConeT::SecondOrderConeT(d) => (CONE_KIND_SOC, 0, *d as u64),
+            SupportedConeT::PSDTriangleConeT(d) => (CONE_KIND_PSD_TRIANGLE, 0, *d as u64),
+            SupportedConeT::OpRelEntropyConeT(d) => (CONE_KIND_ORE, 0, *d as u64),
             SupportedConeT::OpRelEntropyLimitConeT(d, rank) => {
                 let aux = u32::try_from(*rank)
                     .map_err(|_| "operator relative entropy limit rank exceeds u32")?;
-                (8, aux, *d as u64)
+                (CONE_KIND_ORE_LIMIT, aux, *d as u64)
             }
         })
     }
 
     /// Decode a canonical `(kind, aux, dim)` wire tuple.
     pub fn from_wire_record(kind: u32, aux: u32, dim: usize) -> Result<Self, &'static str> {
-        if aux != 0 && kind != 8 {
+        use sdpx_arithmetic::sdpxb::{
+            CONE_KIND_NONNEGATIVE, CONE_KIND_ORE, CONE_KIND_ORE_LIMIT, CONE_KIND_PSD_TRIANGLE,
+            CONE_KIND_SOC, CONE_KIND_ZERO,
+        };
+        if aux != 0 && kind != CONE_KIND_ORE_LIMIT {
             return Err("nonzero aux field for cone record");
         }
         match kind {
-            0 => Ok(SupportedConeT::ZeroConeT(dim)),
-            1 => Ok(SupportedConeT::NonnegativeConeT(dim)),
-            2 => Ok(SupportedConeT::SecondOrderConeT(dim)),
-            3 => Ok(SupportedConeT::PSDTriangleConeT(dim)),
-            7 => Ok(SupportedConeT::OpRelEntropyConeT(dim)),
-            8 => Ok(SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize)),
+            CONE_KIND_ZERO => Ok(SupportedConeT::ZeroConeT(dim)),
+            CONE_KIND_NONNEGATIVE => Ok(SupportedConeT::NonnegativeConeT(dim)),
+            CONE_KIND_SOC => Ok(SupportedConeT::SecondOrderConeT(dim)),
+            CONE_KIND_PSD_TRIANGLE => Ok(SupportedConeT::PSDTriangleConeT(dim)),
+            CONE_KIND_ORE => Ok(SupportedConeT::OpRelEntropyConeT(dim)),
+            CONE_KIND_ORE_LIMIT => Ok(SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize)),
             _ => Err("unknown cone kind"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod wire_record_tests {
+    use super::SupportedConeT;
+    use sdpx_arithmetic::sdpxb::*;
+
+    #[test]
+    fn wire_record_codes_match_shared_sdpxb_and_abi_constants() {
+        let cases = [
+            (SupportedConeT::ZeroConeT(3), CONE_KIND_ZERO, 0u32, 0u32),
+            (
+                SupportedConeT::NonnegativeConeT(4),
+                CONE_KIND_NONNEGATIVE,
+                0,
+                1,
+            ),
+            (SupportedConeT::SecondOrderConeT(5), CONE_KIND_SOC, 0, 2),
+            (
+                SupportedConeT::PSDTriangleConeT(6),
+                CONE_KIND_PSD_TRIANGLE,
+                0,
+                3,
+            ),
+            (SupportedConeT::OpRelEntropyConeT(2), CONE_KIND_ORE, 0, 7),
+            (
+                SupportedConeT::OpRelEntropyLimitConeT(3, 2),
+                CONE_KIND_ORE_LIMIT,
+                2,
+                8,
+            ),
+        ];
+        for (cone, shared_code, expected_aux, abi_code) in cases {
+            assert_eq!(shared_code, abi_code);
+            let (kind, aux, dim) = cone.to_wire_record().unwrap();
+            assert_eq!((kind, aux), (abi_code, expected_aux));
+            assert_eq!(
+                SupportedConeT::from_wire_record(kind, aux, dim as usize).unwrap(),
+                cone
+            );
         }
     }
 }

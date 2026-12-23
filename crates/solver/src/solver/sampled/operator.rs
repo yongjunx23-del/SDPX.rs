@@ -243,38 +243,10 @@ impl<T: FloatT> SampledOperator<T> {
                 let mut terms = std::mem::take(&mut w.forward);
                 terms.resize(b.row_count(), T::zero());
                 if chunks > 1 {
-                    // The split writer accumulates, so the reused workspace
-                    // buffer must start from zero on every call.
+                    // `forward_leaf` accumulates into the slice, so the reused
+                    // workspace buffer must start from zero on every call.
                     terms.fill(T::zero());
-                    let h = b.basis_rows;
-                    let kmax = b.basis_cols;
-                    let sqrt2 = if h > 1 { T::SQRT_2() } else { T::zero() };
-                    let inv_sqrt2 = if h > 0 && b.dim > 1 {
-                        T::FRAC_1_SQRT_2()
-                    } else {
-                        T::zero()
-                    };
-                    let q = BorrowedMatrix {
-                        size: (h, kmax),
-                        data: b.basis.as_slice(),
-                        phantom: std::marker::PhantomData,
-                    };
-                    with_panels(h, kmax, |square, panel| {
-                        forward_split_chunks(
-                            b,
-                            &q,
-                            x,
-                            alpha,
-                            0..b.dim,
-                            &mut terms[..],
-                            sqrt2,
-                            inv_sqrt2,
-                            chunks,
-                            square,
-                            panel,
-                            w.q_fwd_cache.as_mut(),
-                        )
-                    });
+                    forward_leaf(b, w, &mut terms[..], x, alpha, chunks);
                 } else {
                     w.forward_terms(b, x, alpha, |i, term| terms[i] = term);
                 }

@@ -24,12 +24,69 @@ fn pack<T: FloatT>(data: &[T], side: usize, out: &mut [T]) {
     mat_to_svec(out, &m);
 }
 
-/// Check exact-accumulated stationarity
+enum ExactSum<T: FloatT> {
+    Native(T),
+    Widened(sdpx_arithmetic::Bits256),
+}
+
+fn f64_to_b256<T: FloatT>(v: T) -> sdpx_arithmetic::Bits256 {
+    use num_traits::FromPrimitive;
+    use sdpx_arithmetic::{Bits256, Scalar};
+    Bits256::from_f64(v.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(Bits256::nan)
+}
+
+/// Exact-accumulated evaluation of
 /// `q_p + sum(extra_terms) + sum_{i in col} lin.nzval[i] * z[lin.rowval[i]]`
-/// directly in the exact accumulator precision (without narrowing `f64` sums
-/// back to `f64`, preventing sub-`2^-1074` underflow from spoofing exact zero).
-/// When `tol_scale` is `None`, requires exact zero; when `Some((tol, scale))`,
-/// requires `|exact| <= tol * scale`.
+/// in the native MPFR precision or widened `Bits256` (for `f64`).
+fn exact_col_sum<T: FloatT>(
+    q_p: T,
+    extra_terms: &[T],
+    lin: &CscMatrix<T>,
+    col: usize,
+    z: &[T],
+) -> ExactSum<T> {
+    let range = lin.colptr[col]..lin.colptr[col + 1];
+    let cap = 1 + extra_terms.len() + range.len();
+    if T::IS_MPFR {
+        let mut a = Vec::with_capacity(cap);
+        let mut b = Vec::with_capacity(cap);
+        let one = T::one();
+        a.push(q_p);
+        b.push(one);
+        for &t in extra_terms {
+            a.push(t);
+            b.push(one);
+        }
+        for idx in range {
+            a.push(lin.nzval[idx]);
+            b.push(z[lin.rowval[idx]]);
+        }
+        ExactSum::Native(T::dot_slices(&a, &b))
+    } else {
+        use num_traits::FromPrimitive;
+        use sdpx_arithmetic::{Bits256, Scalar};
+        let mut a = Vec::with_capacity(cap);
+        let mut b = Vec::with_capacity(cap);
+        let one = Bits256::from_f64(1.0).unwrap();
+        a.push(f64_to_b256(q_p));
+        b.push(one);
+        for &t in extra_terms {
+            a.push(f64_to_b256(t));
+            b.push(one);
+        }
+        for idx in range {
+            a.push(f64_to_b256(lin.nzval[idx]));
+            b.push(f64_to_b256(z[lin.rowval[idx]]));
+        }
+        ExactSum::Widened(Bits256::dot_slices(&a, &b))
+    }
+}
+
+/// Check exact-accumulated stationarity directly in the exact accumulator
+/// precision (without narrowing `f64` sums back to `f64`, preventing
+/// sub-`2^-1074` underflow from spoofing exact zero). When `tol_scale` is
+/// `None`, requires exact zero; when `Some((tol, scale))`, requires
+/// `|exact| <= tol * scale`.
 fn exact_col_stationarity_within_tol<T: FloatT>(
     q_p: T,
     extra_terms: &[T],
@@ -38,57 +95,27 @@ fn exact_col_stationarity_within_tol<T: FloatT>(
     z: &[T],
     tol_scale: Option<(T, T)>,
 ) -> bool {
-    let range = lin.colptr[col]..lin.colptr[col + 1];
-    let cap = 1 + extra_terms.len() + range.len();
-    if T::IS_MPFR {
-        let mut a = Vec::with_capacity(cap);
-        let mut b = Vec::with_capacity(cap);
-        let one = T::one();
-        a.push(q_p);
-        b.push(one);
-        for &t in extra_terms {
-            a.push(t);
-            b.push(one);
+    match exact_col_sum(q_p, extra_terms, lin, col, z) {
+        ExactSum::Native(exact) => {
+            if !exact.is_finite() {
+                return false;
+            }
+            match tol_scale {
+                None => exact == T::zero(),
+                Some((tol, scale)) => scale.is_finite() && exact.abs() <= tol * scale,
+            }
         }
-        for idx in range {
-            a.push(lin.nzval[idx]);
-            b.push(z[lin.rowval[idx]]);
-        }
-        let exact = T::dot_slices(&a, &b);
-        if !exact.is_finite() {
-            return false;
-        }
-        match tol_scale {
-            None => exact == T::zero(),
-            Some((tol, scale)) => scale.is_finite() && exact.abs() <= tol * scale,
-        }
-    } else {
-        use num_traits::{FromPrimitive, Zero};
-        use sdpx_arithmetic::{Bits256, Scalar};
-        let mut a = Vec::with_capacity(cap);
-        let mut b = Vec::with_capacity(cap);
-        let one = Bits256::from_f64(1.0).unwrap();
-        let to_b = |v: T| {
-            Bits256::from_f64(v.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(Bits256::nan)
-        };
-        a.push(to_b(q_p));
-        b.push(one);
-        for &t in extra_terms {
-            a.push(to_b(t));
-            b.push(one);
-        }
-        for idx in range {
-            a.push(to_b(lin.nzval[idx]));
-            b.push(to_b(z[lin.rowval[idx]]));
-        }
-        let exact = Bits256::dot_slices(&a, &b);
-        if !exact.is_finite() {
-            return false;
-        }
-        match tol_scale {
-            None => exact == Bits256::zero(),
-            Some((tol, scale)) => {
-                scale.is_finite() && exact.abs() <= to_b(tol) * to_b(scale)
+        ExactSum::Widened(exact) => {
+            use num_traits::Zero;
+            use sdpx_arithmetic::{Bits256, Scalar};
+            if !exact.is_finite() {
+                return false;
+            }
+            match tol_scale {
+                None => exact == Bits256::zero(),
+                Some((tol, scale)) => {
+                    scale.is_finite() && exact.abs() <= f64_to_b256(tol) * f64_to_b256(scale)
+                }
             }
         }
     }
@@ -96,9 +123,6 @@ fn exact_col_stationarity_within_tol<T: FloatT>(
 
 /// Exact-accumulated single-rounded evaluation of
 /// `q_p + sum(extra_terms) + sum_{i in col} lin.nzval[i] * z[lin.rowval[i]]`.
-/// Uses `Scalar::dot_slices` (exact superaccumulator / `mpfr_sum` on MPFR;
-/// widened `Bits256` exact dot on `f64`) so catastrophic cancellation in short
-/// or long columns never corrupts dual certification.
 fn exact_col_stationarity<T: FloatT>(
     q_p: T,
     extra_terms: &[T],
@@ -106,44 +130,12 @@ fn exact_col_stationarity<T: FloatT>(
     col: usize,
     z: &[T],
 ) -> T {
-    let range = lin.colptr[col]..lin.colptr[col + 1];
-    let cap = 1 + extra_terms.len() + range.len();
-    if T::IS_MPFR {
-        let mut a = Vec::with_capacity(cap);
-        let mut b = Vec::with_capacity(cap);
-        let one = T::one();
-        a.push(q_p);
-        b.push(one);
-        for &t in extra_terms {
-            a.push(t);
-            b.push(one);
+    match exact_col_sum(q_p, extra_terms, lin, col, z) {
+        ExactSum::Native(exact) => exact,
+        ExactSum::Widened(exact) => {
+            use num_traits::ToPrimitive;
+            T::from_f64(exact.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(T::nan)
         }
-        for idx in range {
-            a.push(lin.nzval[idx]);
-            b.push(z[lin.rowval[idx]]);
-        }
-        T::dot_slices(&a, &b)
-    } else {
-        use num_traits::{FromPrimitive, ToPrimitive};
-        use sdpx_arithmetic::{Bits256, Scalar};
-        let mut a = Vec::with_capacity(cap);
-        let mut b = Vec::with_capacity(cap);
-        let one = Bits256::from_f64(1.0).unwrap();
-        let to_b = |v: T| {
-            Bits256::from_f64(v.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(Bits256::nan)
-        };
-        a.push(to_b(q_p));
-        b.push(one);
-        for &t in extra_terms {
-            a.push(to_b(t));
-            b.push(one);
-        }
-        for idx in range {
-            a.push(to_b(lin.nzval[idx]));
-            b.push(to_b(z[lin.rowval[idx]]));
-        }
-        let exact = Bits256::dot_slices(&a, &b);
-        T::from_f64(exact.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(T::nan)
     }
 }
 

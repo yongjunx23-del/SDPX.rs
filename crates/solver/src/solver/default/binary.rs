@@ -34,19 +34,13 @@ use crate::solver::{DefaultSolver, SampledBlock, SolverError, SupportedConeT};
 use rayon::prelude::*;
 use std::io::{Error, ErrorKind, Read, Write};
 
+use sdpx_arithmetic::sdpxb::{
+    ALL_FLAGS, FLAG_HAS_SAMPLED, FLAG_HAS_SAMPLED_META, FLAG_HAS_SETTINGS, FLAG_INDEX_U32,
+    FLAG_SCALAR_WIRE, HEADER_BYTES, MAX_JSON_BYTES as MAX_SETTINGS_BYTES,
+};
+
 /// 8-byte file header magic for `.sdpxb` binary conic problem files (version 1).
-pub const SDPXB_MAGIC: &[u8; 8] = b"SDPXB\0\x01\0";
-
-const HEADER_BYTES: usize = 80;
-const FLAG_INDEX_U32: u32 = 1 << 0;
-const FLAG_SCALAR_WIRE: u32 = 1 << 1;
-const FLAG_HAS_SETTINGS: u32 = 1 << 2;
-const FLAG_HAS_SAMPLED: u32 = 1 << 3;
-const FLAG_HAS_SAMPLED_META: u32 = 1 << 4;
-const ALL_FLAGS: u32 =
-    FLAG_INDEX_U32 | FLAG_SCALAR_WIRE | FLAG_HAS_SETTINGS | FLAG_HAS_SAMPLED | FLAG_HAS_SAMPLED_META;
-
-const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+pub use sdpx_arithmetic::sdpxb::SDPXB_MAGIC;
 /// Elements decoded per streaming chunk (bounds scratch memory & prevents corrupt-header OOM).
 const CHUNK_ELEMS: usize = 1 << 18;
 /// Parallel decode threshold within a chunk.

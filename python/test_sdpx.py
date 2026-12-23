@@ -239,6 +239,128 @@ class TestSdpxFfiAndCli(unittest.TestCase):
             rw2 = s.result_wire()
             self.assertLess(abs(rw2["x"][0] - fractions.Fraction(big2)), fractions.Fraction(1, 10 ** 20))
 
+    def test_sdpxb_sampled_meta_roundtrip_and_abi_v5_bindings(self):
+        meta = {
+            "objective_constant": "1.25",
+            "num_equalities": 1,
+            "grams": [{"block_index": 0, "parity": 0, "row_start": 1, "side": 2}],
+        }
+        P = (2, 2, [0, 0, 0], [], [])
+        q = [1.0, 2.0]
+        A = (2, 2, [0, 1, 2], [0, 1], [-1.0, -1.0])
+        b = [-1.0, -1.0]
+        cones = [sdpx.NonnegativeCone(2)]
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "with_meta.sdpxb")
+            sdpx.write_sdpxb(
+                fp,
+                P,
+                q,
+                A,
+                b,
+                cones,
+                sampled_meta=meta,
+                precision_bits=256,
+                wire_scalars=True,
+            )
+            got = sdpx.read_sdpxb(fp, as_fraction=True)
+            self.assertEqual(got["precision_bits"], 256)
+            self.assertEqual(got["sampled_meta"], meta)
+            self.assertEqual(sdpx.mpi_world_size(self.lib_path), 1)
+            with sdpx.Solver.from_sdpxb(fp, lib_path=self.lib_path, precision_bits=256, presolve=False) as s:
+                name = s.solver_name()
+                self.assertTrue(len(name) > 0)
+                s.set_max_correctors(0)
+                s.set_max_correctors(None)
+                s.set_initial_primal([2.0, 2.0])
+                info = s.solve()
+                self.assertEqual(info["status"], "Solved")
+                with self.assertRaises(ValueError):
+                    s.set_max_correctors(-1)
+                with self.assertRaises(ValueError):
+                    s.set_max_correctors(1 << 32)
+            # Numeric objective_constant and invalid JSON bytes must be rejected
+            # to match the Rust CLI EmbeddedSampledMeta contract.
+            bad_num = os.path.join(td, "bad_num.sdpxb")
+            for bad_meta in (
+                {"objective_constant": 1.25, "num_equalities": 0, "grams": []},
+                {"objective_constant": " 1.25 ", "num_equalities": 0, "grams": []},
+                {"objective_constant": "1_000", "num_equalities": 0, "grams": []},
+                {"objective_constant": "\uff11.\uff12\uff15", "num_equalities": 0, "grams": []},
+                {"objective_constant": "1e\u0662", "num_equalities": 0, "grams": []},
+                {"objective_constant": "\u0663", "num_equalities": 0, "grams": []},
+                {"objective_constant": "1.25", "num_equalities": 99, "grams": []},
+                b"{not-json",
+                b'{"objective_constant":"1","num_equalities":0,"grams":[],"extra":NaN}',
+            ):
+                with self.assertRaises(ValueError):
+                    sdpx.write_sdpxb(bad_num, P, q, A, b, cones, sampled_meta=bad_meta)
+                self.assertFalse(os.path.exists(bad_num))
+            for bad_f64_const in ("1e400", "1e-400"):
+                with self.assertRaises(ValueError):
+                    sdpx.write_sdpxb(
+                        bad_num,
+                        P,
+                        q,
+                        A,
+                        b,
+                        cones,
+                        precision_bits=53,
+                        wire_scalars=True,
+                        sampled_meta={"objective_constant": bad_f64_const, "num_equalities": 0, "grams": []},
+                    )
+                self.assertFalse(os.path.exists(bad_num))
+
+    def test_extended_precision_numpy_float_rejected_when_wider_than_f64(self):
+        if sdpx._np is None:
+            return
+
+        class _FakeWideFloat(sdpx._np.floating):
+            pass
+
+        class _FakeWideScalar(sdpx._np.float64):
+            @property
+            def dtype(self):
+                class _D:
+                    itemsize = 16
+                    kind = "f"
+                return _D()
+
+        fake_obj = sdpx._np.empty(1, dtype=object)
+        fake_obj[0] = _FakeWideScalar(1.0)
+        nested_list = [[_FakeWideScalar(1.0)], [0.5]]
+        nested_obj = sdpx._np.empty(2, dtype=object)
+        nested_obj[0] = [_FakeWideScalar(1.0)]
+        nested_obj[1] = [0.5]
+        for bits in (53, 128):
+            for payload in (fake_obj, nested_list, nested_obj):
+                with self.assertRaises(TypeError):
+                    sdpx.encode_wire(payload, bits)
+                with self.assertRaises(TypeError):
+                    sdpx._make_scalars(payload, bits, [])
+        with tempfile.TemporaryDirectory() as td:
+            bad_fp = os.path.join(td, "should_not_exist.sdpxb")
+            with self.assertRaises(TypeError):
+                sdpx.write_sdpxb(
+                    bad_fp,
+                    (1, 1, [0, 0], [], []),
+                    fake_obj,
+                    (1, 1, [0, 1], [0], [-1.0]),
+                    [-1.0],
+                    [sdpx.NonnegativeCone(1)],
+                )
+            self.assertFalse(os.path.exists(bad_fp))
+
+        if sdpx._np.dtype(sdpx._np.longdouble).itemsize > 8:
+            arr = sdpx._np.array([1.0], dtype=sdpx._np.longdouble)
+            obj_arr = sdpx._np.array([arr[0]], dtype=object)
+            for bits in (53, 128):
+                for payload in (arr, [arr[0]], obj_arr):
+                    with self.assertRaises(TypeError):
+                        sdpx._make_scalars(payload, bits, [])
+                    with self.assertRaises(TypeError):
+                        sdpx.encode_wire(payload, bits)
+
 
 if __name__ == "__main__":
     unittest.main()

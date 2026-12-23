@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -212,6 +213,9 @@ class Benchmarks(unittest.TestCase):
     def test_navigator(self):
         if not NAVIGATOR:
             self.skipTest("use --navigator for three full Lambda=11 solves")
+        nav_exe = os.environ.get("SDPX_NAVIGATOR")
+        if not nav_exe or not Path(nav_exe).is_file():
+            self.skipTest("set SDPX_NAVIGATOR to an installed CFT-bootstrap-play binary")
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "point.json"
             cfg = Path(work) / "options.json"

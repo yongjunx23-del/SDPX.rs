@@ -252,11 +252,7 @@ where
         timers.start_solve();
     }
 
-    pub(crate) fn post_process(
-        &mut self,
-        residuals: &DefaultResiduals<T>,
-        settings: &DefaultSettings<T>,
-    ) {
+    pub(crate) fn post_process(&mut self, settings: &DefaultSettings<T>) {
         // if there was an error or we ran out of time
         // or iterations, check for partial convergence
 
@@ -264,7 +260,7 @@ where
             || matches!(self.status, SolverStatus::MaxIterations)
             || matches!(self.status, SolverStatus::MaxTime)
         {
-            self.check_convergence_almost(residuals, settings);
+            self.check_convergence_almost(settings);
         }
     }
 
@@ -298,15 +294,10 @@ where
         self.update_impl(data, variables, residuals, timers, pool);
     }
 
-    pub(crate) fn check_termination(
-        &mut self,
-        residuals: &DefaultResiduals<T>,
-        settings: &DefaultSettings<T>,
-        iter: u32,
-    ) -> bool {
+    pub(crate) fn check_termination(&mut self, settings: &DefaultSettings<T>, iter: u32) -> bool {
         //  optimality or infeasibility
         // ---------------------
-        self.check_convergence_full(residuals, settings);
+        self.check_convergence_full(settings);
 
         //  poor progress
         // ----------------------
@@ -407,11 +398,7 @@ impl<T> DefaultInfo<T>
 where
     T: FloatT,
 {
-    fn check_convergence_full(
-        &mut self,
-        residuals: &DefaultResiduals<T>,
-        settings: &DefaultSettings<T>,
-    ) {
+    fn check_convergence_full(&mut self, settings: &DefaultSettings<T>) {
         // "full" tolerances
         let tol_gap_abs = settings.tol_gap_abs;
         let tol_gap_rel = settings.tol_gap_rel;
@@ -425,7 +412,6 @@ where
         let dinf_status = SolverStatus::DualInfeasible;
 
         self.check_convergence(
-            residuals,
             tol_gap_abs,
             tol_gap_rel,
             tol_feas,
@@ -438,11 +424,7 @@ where
         );
     }
 
-    fn check_convergence_almost(
-        &mut self,
-        residuals: &DefaultResiduals<T>,
-        settings: &DefaultSettings<T>,
-    ) {
+    fn check_convergence_almost(&mut self, settings: &DefaultSettings<T>) {
         // "almost" tolerances
         let tol_gap_abs = settings.reduced_tol_gap_abs;
         let tol_gap_rel = settings.reduced_tol_gap_rel;
@@ -456,7 +438,6 @@ where
         let dinf_status = SolverStatus::AlmostDualInfeasible;
 
         self.check_convergence(
-            residuals,
             tol_gap_abs,
             tol_gap_rel,
             tol_feas,
@@ -472,7 +453,6 @@ where
     #[allow(clippy::too_many_arguments)]
     fn check_convergence(
         &mut self,
-        residuals: &DefaultResiduals<T>,
         tol_gap_abs: T,
         tol_gap_rel: T,
         tol_feas: T,
@@ -487,9 +467,9 @@ where
             self.status = solved_status;
         // hardcoded factor 1000 here should be fixed
         } else if self.ktratio.is_finite() && self.ktratio > tol_ktratio.recip() * (1000.0).as_T() {
-            if self.is_primal_infeasible(residuals, tol_infeas_abs, tol_infeas_rel) {
+            if self.is_primal_infeasible(tol_infeas_abs, tol_infeas_rel) {
                 self.status = pinf_status;
-            } else if self.is_dual_infeasible(residuals, tol_infeas_abs, tol_infeas_rel) {
+            } else if self.is_dual_infeasible(tol_infeas_abs, tol_infeas_rel) {
                 self.status = dinf_status;
             }
         }
@@ -501,12 +481,7 @@ where
             && (self.res_dual < tol_feas)
     }
 
-    fn is_primal_infeasible(
-        &self,
-        _residuals: &DefaultResiduals<T>,
-        tol_infeas_abs: T,
-        tol_infeas_rel: T,
-    ) -> bool {
+    fn is_primal_infeasible(&self, tol_infeas_abs: T, tol_infeas_rel: T) -> bool {
         self.pinf_margin.is_finite()
             && self.pinf_margin > T::zero()
             && self.pinf_margin_scale.is_finite()
@@ -515,12 +490,7 @@ where
             && self.pinf_cert_ratio < tol_infeas_rel
     }
 
-    pub(in crate::solver) fn is_dual_infeasible(
-        &self,
-        _residuals: &DefaultResiduals<T>,
-        tol_infeas_abs: T,
-        tol_infeas_rel: T,
-    ) -> bool {
+    pub(in crate::solver) fn is_dual_infeasible(&self, tol_infeas_abs: T, tol_infeas_rel: T) -> bool {
         self.dinf_margin.is_finite()
             && self.dinf_margin > T::zero()
             && self.dinf_margin_scale.is_finite()

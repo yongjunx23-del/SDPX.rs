@@ -3,11 +3,9 @@
 //! Accepts binary `.pmpb` (v1.0) plus external SDPB `.xml` and `.json` inputs,
 //! sampling all polynomial matrix blocks in parallel and writing a single compact
 //! `.sdpxb` (v1.0) binary file without decimal intermediates.
-use crate::{require, BinaryPmp, PolynomialMatrix, Result};
+use crate::{require, BinaryPmp, PolynomialMatrix, PolynomialMatrixProgram, Result};
 use sdpx_arithmetic::Scalar;
-use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::{
-    fmt,
     fs::File,
     io::BufReader,
     path::Path,
@@ -26,109 +24,21 @@ pub(crate) struct Header {
     pub count: usize,
 }
 
-type Emit<'a> = Option<&'a mut dyn FnMut(PolynomialMatrix) -> Result<()>>;
-struct Matrices<'a>(Emit<'a>);
-impl<'de> DeserializeSeed<'de> for Matrices<'_> {
-    type Value = usize;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        d: D,
-    ) -> std::result::Result<usize, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-impl<'de> Visitor<'de> for Matrices<'_> {
-    type Value = usize;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a polynomial matrix array")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<usize, A::Error> {
-        let mut count = 0usize;
-        if let Some(emit) = &mut self.0 {
-            while let Some(matrix) = seq.next_element::<PolynomialMatrix>()? {
-                emit(matrix).map_err(A::Error::custom)?;
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| A::Error::custom("too many matrices"))?;
-            }
-        } else {
-            while seq.next_element::<IgnoredAny>()?.is_some() {
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| A::Error::custom("too many matrices"))?;
-            }
-        }
-        Ok(count)
-    }
-}
-struct Program<'a>(Emit<'a>);
-impl<'de> DeserializeSeed<'de> for Program<'_> {
-    type Value = Header;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        d: D,
-    ) -> std::result::Result<Header, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-impl<'de> Visitor<'de> for Program<'_> {
-    type Value = Header;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a polynomial matrix program")
-    }
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Header, A::Error> {
-        let (mut objective, mut normalization, mut count) = (None, None, None);
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "objective" => {
-                    if objective.is_some() {
-                        return Err(A::Error::duplicate_field("objective"));
-                    }
-                    objective = Some(map.next_value()?);
-                }
-                "normalization" => {
-                    if normalization.is_some() {
-                        return Err(A::Error::duplicate_field("normalization"));
-                    }
-                    normalization = Some(map.next_value()?);
-                }
-                "PositiveMatrixWithPrefactorArray" => {
-                    if count.is_some() {
-                        return Err(A::Error::duplicate_field(
-                            "PositiveMatrixWithPrefactorArray",
-                        ));
-                    }
-                    count = Some(map.next_value_seed(Matrices(self.0.take()))?);
-                }
-                _ => {
-                    return Err(A::Error::unknown_field(
-                        &key,
-                        &[
-                            "objective",
-                            "normalization",
-                            "PositiveMatrixWithPrefactorArray",
-                        ],
-                    ))
-                }
-            }
-        }
-        Ok(Header {
-            objective: objective.ok_or_else(|| A::Error::missing_field("objective"))?,
-            normalization: normalization.flatten(),
-            count: count
-                .ok_or_else(|| A::Error::missing_field("PositiveMatrixWithPrefactorArray"))?,
-        })
-    }
-}
-fn scan(path: &Path, emit: Emit<'_>) -> Result<Header> {
-    let input = BufReader::with_capacity(4 << 20, File::open(path)?);
+fn load_program(path: &Path) -> Result<(Vec<String>, Option<Vec<String>>, Vec<PolynomialMatrix>)> {
     match path.extension().and_then(|v| v.to_str()) {
-        Some("xml") => crate::xml::scan(input, emit),
         Some("json") => {
-            let mut d = serde_json::Deserializer::from_reader(input);
-            let header = Program(emit).deserialize(&mut d)?;
-            d.end()?;
-            Ok(header)
+            let pmp = PolynomialMatrixProgram::read(path)?;
+            Ok((pmp.objective, pmp.normalization, pmp.matrices))
+        }
+        Some("xml") => {
+            let mut matrices = Vec::new();
+            let mut collect = |matrix: PolynomialMatrix| {
+                matrices.push(matrix);
+                Ok(())
+            };
+            let input = BufReader::with_capacity(4 << 20, File::open(path)?);
+            let header = crate::xml::scan(input, Some(&mut collect))?;
+            Ok((header.objective, header.normalization, matrices))
         }
         _ => Err("PMP input must have a .pmpb, .json, or .xml extension".into()),
     }
@@ -146,7 +56,7 @@ fn convert_xml_single_pass_sdpxb<T: Scalar + FromStr>(
         std::sync::OnceLock::new();
     let failed = AtomicBool::new(false);
     let (sender, receiver) = sync_channel::<(usize, Vec<u8>)>(threads.min(24).max(4));
-    let receiver = Arc::new(Mutex::new(receiver));
+    let mut receiver_opt = Some(Arc::new(Mutex::new(receiver)));
 
     std::thread::scope(|scope| -> Result<Option<(usize, usize)>> {
         let mut handles = Vec::new();
@@ -157,8 +67,16 @@ fn convert_xml_single_pass_sdpxb<T: Scalar + FromStr>(
             let (norm, prep) = crate::init_sdpxb_prep::<T>(objective, None, resample)?;
             let prep = Arc::new(prep);
             if threads > 1 {
+                // Relinquish the producer's handle to `receiver` as soon as
+                // workers are spawned so that if every worker exits on error
+                // or panic, the channel disconnects immediately and any
+                // blocked `sender.send(...)` wakes with `Err` instead of
+                // deadlocking.
+                let rx_shared = receiver_opt
+                    .take()
+                    .ok_or("duplicate objective in XML stream")?;
                 for _ in 0..threads {
-                    let rx = Arc::clone(&receiver);
+                    let rx = Arc::clone(&rx_shared);
                     let prep = Arc::clone(&prep);
                     let failed = &failed;
                     let handle = std::thread::Builder::new().spawn_scoped(
@@ -190,6 +108,9 @@ fn convert_xml_single_pass_sdpxb<T: Scalar + FromStr>(
                     )?;
                     handles.push(handle);
                 }
+                drop(rx_shared);
+            } else {
+                drop(receiver_opt.take());
             }
             let _ = prep_cell.set((norm, prep));
             Ok(())
@@ -217,7 +138,7 @@ fn convert_xml_single_pass_sdpxb<T: Scalar + FromStr>(
 
         let parsed = crate::xml::frame_blocks_single_pass(file, &mut on_objective, &mut emit_raw);
         drop(sender_opt.take());
-        drop(receiver);
+        drop(receiver_opt.take());
         let worker_results: Vec<_> = handles
             .into_iter()
             .map(|h| {
@@ -273,75 +194,28 @@ pub fn convert_file<T: Scalar + FromStr>(
             return Ok(done);
         }
     }
-    let mut matrices = Vec::new();
-    let mut collect = |matrix: PolynomialMatrix| {
-        matrices.push(matrix);
-        Ok(())
-    };
-    let header = scan(input, Some(&mut collect))?;
+    let (objective, normalization, matrices) = load_program(input)?;
     require(!matrices.is_empty(), "PMP must contain at least one matrix")?;
-    let (norm, prepared) = crate::init_sdpxb_prep::<T>(
-        &header.objective,
-        header.normalization.as_deref(),
-        resample,
-    )?;
+    let (norm, prepared) =
+        crate::init_sdpxb_prep::<T>(&objective, normalization.as_deref(), resample)?;
     let used_workers = workers.min(matrices.len());
-    let blocks: Vec<crate::SampledColumns<T>> = if used_workers <= 1 {
-        matrices
-            .iter()
-            .enumerate()
-            .map(|(i, m)| crate::sample_block(m, &prepared, i))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        // Longest-processing-time (LPT) order avoids straggler tail latency
-        // when large dim×dim blocks sit near the end of the input file.
-        let costs: Vec<usize> = matrices
-            .iter()
-            .map(|m| {
-                let d = m.polynomials.len();
-                let max_deg = m
-                    .polynomials
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .map(|p| p.len().max(1))
-                    .max()
-                    .unwrap_or(1);
-                d * d * max_deg
-            })
-            .collect();
-        let mut order: Vec<usize> = (0..matrices.len()).collect();
-        order.sort_unstable_by(|&a, &b| costs[b].cmp(&costs[a]));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let matrices_ref = &matrices;
-        let order_ref = &order;
-        let prep_ref = &prepared;
-        let mut results: Vec<(usize, crate::SampledColumns<T>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(used_workers);
-            for _ in 0..used_workers {
-                handles.push(scope.spawn(|| -> Result<Vec<_>> {
-                    let mut out = Vec::new();
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&i) = order_ref.get(k) else {
-                            return Ok(out);
-                        };
-                        out.push((i, crate::sample_block(&matrices_ref[i], prep_ref, i)?));
-                    }
-                }));
-            }
-            let mut all = Vec::with_capacity(matrices_ref.len());
-            for h in handles {
-                all.extend(
-                    h.join()
-                        .unwrap_or_else(|_| Err("conversion worker panicked".into()))?,
-                );
-            }
-            Result::Ok(all)
-        })?;
-        results.sort_unstable_by_key(|(i, _)| *i);
-        results.into_iter().map(|(_, cols)| cols).collect()
-    };
+    let blocks = crate::parallel_lpt_map(
+        &matrices,
+        used_workers,
+        |m| {
+            let d = m.polynomials.len();
+            let max_deg = m
+                .polynomials
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|p| p.len().max(1))
+                .max()
+                .unwrap_or(1);
+            d.saturating_mul(d).saturating_mul(max_deg)
+        },
+        |i, m| crate::sample_block(m, &prepared, i),
+    )?;
     // Release raw polynomial string DOM before serializing the binary `.sdpxb`.
     drop(matrices);
     let count = blocks.len();

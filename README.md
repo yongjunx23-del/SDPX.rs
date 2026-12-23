@@ -23,7 +23,7 @@ export PATH="$PWD/target/release:$PATH"
 cargo run --locked --release -p sdpx-solver --example socp
 ```
 
-The build produces `sdpx`, `sdpx-pmp2sdp`, `sdpx-bootstrap` and the shared library
+The build produces `sdpx`, `sdpx-pmp2sdp`, and the shared library `libsdpx`
 used by Python and C. The last command runs a small [Rust example](crates/solver/examples/rust/example_socp.rs)
 without an input file.
 
@@ -84,29 +84,32 @@ sdpx disc1.sdpxb --precision 256 --restart disc.ckpt \
 
 Use `--warm-checkpoint` to save an interior iterate for a nearby problem when
 available. For an interrupted run, use `--checkpoint` to save accepted iterates
-periodically and `--restart` to resume. The CLI also reads conic JSON and sampled
-SDP directories. Check `status`, both residuals and the objective gap before using a result.
+periodically and `--restart` to resume. The CLI reads canonical binary `.sdpxb`
+files (auto-detecting wire precision when `--precision` is omitted) as well as
+conic JSON. Check `status`, both residuals and the objective gap before using a
+result.
 
 ## Polynomial matrix programs
 
-Given a polynomial matrix program in SDPB XML or JSON format, convert it to a
-new directory and solve at the same working precision. For an Ising
-feasibility problem saved as `pmp.xml`, run
+Given a polynomial matrix program in binary `.pmpb`, SDPB XML, or JSON format,
+convert it directly to a canonical binary `.sdpxb` file and solve at the same
+working precision. For an Ising feasibility problem saved as `pmp.xml`, run
 
 ```sh
-sdpx-pmp2sdp --input pmp.xml --output sampled \
+sdpx-pmp2sdp --input pmp.xml --output problem.sdpxb \
     --precision 512 --threads 64
-sdpx sampled --precision 512 --threads 64 \
+sdpx problem.sdpxb --threads 64 \
     --settings benchmarks/pmp_ising3d/settings_ising3d.json \
     --output point.json
 ```
 
 The [Ising settings](benchmarks/pmp_ising3d/settings_ising3d.json) disable early
 feasibility termination and request primal and dual errors and a gap below $10^{-30}$.
-Choose settings appropriate to your own input. For a candidate exclusion
-functional, `sdpx-bootstrap certify --sdp sampled --solution point.json` checks
-the corrected Gram matrices. For an extremal solution, use `sdpx-bootstrap spectrum`
-to locate zeros. See the [converter guide](crates/pmp/README.md) for sampling and normalization.
+Choose settings appropriate to your own input. Standalone CFT bootstrap PMP
+generators, Navigator/Skydive search, and spectrum/certification tools live in
+[CFT-bootstrap-play](https://github.com/yongjunx23-del/CFT-bootstrap-play).
+See the [converter guide](crates/pmp/README.md) for `.pmpb` and `.sdpxb` usage,
+sampling, and normalization.
 
 ## Paper benchmarks
 

@@ -28,6 +28,57 @@ fn require(ok: bool, message: &str) -> Result<()> {
         Err(message.into())
     }
 }
+
+/// Evaluate `work(index, &items[index])` across at most `workers` scoped
+/// threads in longest-processing-time (LPT) order, returning outputs in
+/// original input order `0..items.len()`.
+pub(crate) fn parallel_lpt_map<Item: Sync, Out: Send>(
+    items: &[Item],
+    workers: usize,
+    cost: impl Fn(&Item) -> usize,
+    work: impl Fn(usize, &Item) -> Result<Out> + Sync,
+) -> Result<Vec<Out>> {
+    let used = workers.max(1).min(items.len().max(1));
+    if used <= 1 {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| work(i, item))
+            .collect();
+    }
+    let costs: Vec<usize> = items.iter().map(cost).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_unstable_by(|&a, &b| costs[b].cmp(&costs[a]));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let order_ref = &order;
+    let work_ref = &work;
+    let mut results: Vec<(usize, Out)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(used);
+        for _ in 0..used {
+            handles.push(scope.spawn(|| -> Result<Vec<_>> {
+                let mut out = Vec::new();
+                loop {
+                    let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&idx) = order_ref.get(slot) else {
+                        return Ok(out);
+                    };
+                    out.push((idx, work_ref(idx, &items[idx])?));
+                }
+            }));
+        }
+        let mut all = Vec::with_capacity(items.len());
+        for handle in handles {
+            all.extend(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("conversion worker panicked".into()))?,
+            );
+        }
+        Result::Ok(all)
+    })?;
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(results.into_iter().map(|(_, out)| out).collect())
+}
 fn decimal<T: Scalar + FromStr>(s: &str) -> Result<T> {
     sdpx_arithmetic::sys::parse_finite_decimal(s, true).map_err(|e| format!("{e}: {s}").into())
 }
@@ -79,14 +130,30 @@ pub struct PolynomialMatrix {
     pub bilinear_basis_odd: Option<Vec<Vec<String>>>,
 }
 impl PolynomialMatrixProgram {
-    /// Read SDPB JSON or legacy XML. JSON numerical fields must be strings.
+    /// Read SDPB JSON or legacy XML. JSON numerical fields must be strings and
+    /// the top-level JSON value must be an object (not a positional array).
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
+        use std::io::BufRead;
         let path = path.as_ref();
         match path.extension().and_then(|v| v.to_str()) {
-            Some("json") => Ok(serde_json::from_reader(std::io::BufReader::with_capacity(
-                4 << 20,
-                fs::File::open(path)?,
-            ))?),
+            Some("json") => {
+                let mut reader = std::io::BufReader::with_capacity(4 << 20, fs::File::open(path)?);
+                loop {
+                    let buf = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        return Err("empty JSON PMP input".into());
+                    }
+                    if let Some(pos) = buf.iter().position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                        if buf[pos] != b'{' {
+                            return Err("JSON PMP input must be a top-level object".into());
+                        }
+                        break;
+                    }
+                    let n = buf.len();
+                    reader.consume(n);
+                }
+                Ok(serde_json::from_reader(reader)?)
+            }
             Some("xml") => xml::read(std::io::BufReader::with_capacity(
                 4 << 20,
                 fs::File::open(path)?,
@@ -114,57 +181,23 @@ impl PolynomialMatrixProgram {
         require(!destination.exists(), "output path already exists")?;
         let (norm, prepared) =
             init_sdpxb_prep::<T>(&self.objective, self.normalization.as_deref(), false)?;
-        let workers = threads.min(self.matrices.len());
-        let blocks: Vec<SampledColumns<T>> = if workers == 1 {
-            self.matrices
-                .iter()
-                .enumerate()
-                .map(|(i, m)| sample_block(m, &prepared, i))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            let mut order: Vec<usize> = (0..self.matrices.len()).collect();
-            order.sort_by_key(|&i| {
-                let m = &self.matrices[i];
+        let blocks = parallel_lpt_map(
+            &self.matrices,
+            threads,
+            |m| {
                 let dim = m.polynomials.len();
                 let deg = m
                     .polynomials
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(|v| v.first())
-                    .map_or(1, Vec::len);
-                std::cmp::Reverse(dim.saturating_mul(dim).saturating_mul(deg))
-            });
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let order = &order;
-            let mats = &self.matrices;
-            let prep = &prepared;
-            let mut completed = std::thread::scope(|scope| -> Result<Vec<_>> {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| -> Result<Vec<_>> {
-                        let mut local = Vec::new();
-                        loop {
-                            let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&idx) = order.get(slot) else {
-                                return Ok(local);
-                            };
-                            local.push((idx, sample_block(&mats[idx], prep, idx)?));
-                        }
-                    }));
-                }
-                let mut all = Vec::with_capacity(mats.len());
-                for handle in handles {
-                    all.extend(
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("conversion worker panicked".into()))?,
-                    );
-                }
-                Ok(all)
-            })?;
-            completed.sort_unstable_by_key(|(idx, _)| *idx);
-            completed.into_iter().map(|(_, cols)| cols).collect()
-        };
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|p| p.len().max(1))
+                    .max()
+                    .unwrap_or(1);
+                dim.saturating_mul(dim).saturating_mul(deg)
+            },
+            |i, m| sample_block(m, &prepared, i),
+        )?;
         write_sdpxb(&norm, &blocks, destination)
     }
 }

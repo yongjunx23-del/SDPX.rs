@@ -74,7 +74,7 @@ pub struct Checkpoint<T> {
     pub(crate) presolved: bool,
     pub(crate) fixed_tau: bool,
     /// Internal cone descriptors recorded in this checkpoint.
-    pub(crate) cones: Option<Vec<SupportedConeT>>,
+    pub(crate) cones: Vec<SupportedConeT>,
     pub(crate) tau: T,
     pub(crate) kappa: T,
     pub(crate) c: T,
@@ -192,13 +192,8 @@ impl<T: FloatT> Checkpoint<T> {
         Ok(self)
     }
 
-    /// Atomically serialize this snapshot to disk (`SDPXCKP3`, or `SDPXCKP4` when
-    /// exact row automorphisms are active so boosted `(s, z)` are preserved losslessly).
-    pub(crate) fn write_file(
-        &self,
-        path: &Path,
-        fallback_cones: &[SupportedConeT],
-    ) -> io::Result<()> {
+    /// Atomically serialize this snapshot to disk (`SDPXCKP1`).
+    pub(crate) fn write_file(&self, path: &Path) -> io::Result<()> {
         write(
             path,
             Identity {
@@ -208,7 +203,7 @@ impl<T: FloatT> Checkpoint<T> {
             self.iter,
             self.presolved,
             self.fixed_tau,
-            self.cones.as_deref().unwrap_or(fallback_cones),
+            &self.cones,
             [self.tau, self.kappa, self.c],
             [&self.x, &self.s, &self.z, &self.d, &self.e],
             &self.soc3_boosts,
@@ -320,22 +315,13 @@ pub(crate) fn match_cones<T: FloatT>(
             "checkpoint has more constraint rows m than the target problem",
         ));
     }
-    // A legacy V2 checkpoint has no descriptors to compare.
     if ck.structure == target_structure && m_old == target_m {
-        if ck
-            .cones
-            .as_deref()
-            .is_some_and(|cones| cones != target_cones)
-        {
+        if ck.cones != target_cones {
             return Err(bad("checkpoint descriptors disagree with its structure"));
         }
         return Ok(ConeMatch::SameCones);
     }
-    let Some(old_cones) = ck.cones.as_deref() else {
-        return Err(bad(
-            "checkpoint was written for a problem of different structure",
-        ));
-    };
+    let old_cones = ck.cones.as_slice();
     let old_rows: usize = old_cones
         .iter()
         .try_fold(0usize, |acc, c| acc.checked_add(c.nvars()))
@@ -639,7 +625,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         iter,
         presolved: (flags_byte & 1) != 0,
         fixed_tau: (flags_byte & 2) != 0,
-        cones: Some(cones),
+        cones,
         tau: head[0],
         kappa: head[1],
         c: head[2],
@@ -689,10 +675,7 @@ fn checkpoint_v1_wire_roundtrip_and_row_map_validation() {
     };
     let plain = write_maps(&[], &[]);
     assert_eq!(&plain[..8], MAGIC);
-    assert_eq!(
-        read::<T>(&path, 1, 5).unwrap().cones.as_deref(),
-        Some(&cones[..])
-    );
+    assert_eq!(read::<T>(&path, 1, 5).unwrap().cones, cones);
     let b = Soc3Boost {
         r0: 0,
         axis: 2,
@@ -733,7 +716,7 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         iter: 5,
         presolved: false,
         fixed_tau: true,
-        cones: Some(vec![SupportedConeT::NonnegativeConeT(1)]),
+        cones: vec![SupportedConeT::NonnegativeConeT(1)],
         tau: 1.0,
         kappa: 0.5,
         c: 1.0,
@@ -758,7 +741,7 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         iter: 5,
         presolved: false,
         fixed_tau: true,
-        cones: Some(vec![SupportedConeT::NonnegativeConeT(1)]),
+        cones: vec![SupportedConeT::NonnegativeConeT(1)],
         tau: Bits128::one(),
         kappa: Bits128::one(),
         c: Bits128::one(),
@@ -781,7 +764,7 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         iter: 5,
         presolved: false,
         fixed_tau: false,
-        cones: Some(vec![SupportedConeT::NonnegativeConeT(1)]),
+        cones: vec![SupportedConeT::NonnegativeConeT(1)],
         tau: Bits256::one(),
         kappa: tiny,
         c: Bits256::one(),

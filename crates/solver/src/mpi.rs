@@ -464,11 +464,9 @@ impl MpiContext {
     /// digest covers configuration or input, not the local filesystem path.
     pub fn agree_signature(self, signature: [u8; 32]) -> bool {
         let Some(world) = self.0 else { return true };
-        let local = signature.map(f64::from);
-        let ranges: Vec<_> = (0..world.size()).map(|r| (r * 32, 32)).collect();
-        let mut all = vec![0.0; world.size() * 32];
-        world.gather_slice(&local, &ranges, &mut all);
-        all.chunks_exact(32).all(|part| part == local)
+        let mut all = vec![0u8; world.size() * 32];
+        world.allgather_bytes(&signature, &mut all);
+        all.chunks_exact(32).all(|part| part == signature)
     }
 
     /// Abort a distributed application after a failure that prevents stage
@@ -512,7 +510,7 @@ fn activation_requested() -> (usize, bool) {
 fn activation_failed(advertised: usize, requested: bool, reason: &str) -> Option<World> {
     if requested {
         eprintln!(
-            "mpi: activation failed (advertised ranks={advertised}): {reason}; only OpenMPI's exported-handle ABI is supported"
+            "mpi: activation failed (advertised ranks={advertised}): {reason}"
         );
     }
     // An explicit SDPX_MPI opt-in is also a hard request. Returning `None`
@@ -556,6 +554,10 @@ extern "C" fn finalize_owned_world() {
 impl World {
     pub(crate) fn all_true(&self, value: bool) -> bool {
         self.allreduce_max_f64(if value { 0.0 } else { 1.0 }) == 0.0
+    }
+
+    pub(crate) fn any_true(&self, value: bool) -> bool {
+        !self.all_true(!value)
     }
 
     /// The shared world, initialized once. `None` unless the environment
@@ -831,7 +833,7 @@ impl World {
         OWNED_SHUTDOWN.store(true, Ordering::Release);
     }
 
-    /// The `[begin, end)` range of `count` items owned by this rank.
+    /// Abort the MPI world on a fatal collective error.
     pub(crate) fn abort(&self, reason: &str) -> ! {
         eprintln!(
             "mpi: rank {}/{} fatal collective error: {reason}",
@@ -976,6 +978,38 @@ impl World {
         }
     }
 
+    /// Shared guarded, timed `MPI_Alltoallv` invocation.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn alltoallv_raw(
+        &self,
+        send_ptr: *const c_void,
+        sendcounts: &[c_int],
+        sdispls: &[c_int],
+        recv_ptr: *mut c_void,
+        recvcounts: &[c_int],
+        rdispls: &[c_int],
+        datatype: MpiDatatype,
+        err_msg: &str,
+    ) {
+        let _guard = CollectiveGuard::enter(self);
+        let timer = crate::receipt::start();
+        let rc = (self.fns.alltoallv)(
+            send_ptr,
+            sendcounts.as_ptr(),
+            sdispls.as_ptr(),
+            datatype,
+            recv_ptr,
+            recvcounts.as_ptr(),
+            rdispls.as_ptr(),
+            datatype,
+            self.comm,
+        );
+        crate::receipt::finish("mpi.alltoallv", timer);
+        if rc != MPI_SUCCESS {
+            self.abort(err_msg);
+        }
+    }
+
     /// Personalized all-to-all exchange of `T` elements (direct native limbs or
     /// portable wire encoding), used by 1-stage 2D block-cyclic border assembly.
     pub(crate) fn alltoall_tiles<T: Scalar>(
@@ -993,7 +1027,7 @@ impl World {
         let total_recv: usize = recv_counts.iter().sum();
         assert_eq!(send_buf.len(), total_send);
         assert_eq!(recv_buf.len(), total_recv);
-        if let Some((datatype, units)) = self.direct_type::<T>() {
+        let build_counts = |scale: usize, label: &str| {
             let mut sc = Vec::with_capacity(size);
             let mut sd = Vec::with_capacity(size);
             let mut rc_v = Vec::with_capacity(size);
@@ -1001,34 +1035,38 @@ impl World {
             let (mut s_off, mut r_off) = (0usize, 0usize);
             for r in 0..size {
                 let s_units = send_counts[r]
-                    .checked_mul(units)
-                    .unwrap_or_else(|| self.abort("alltoall_tiles send count overflow"));
+                    .checked_mul(scale)
+                    .unwrap_or_else(|| self.abort(&format!("{label} send count overflow")));
                 let r_units = recv_counts[r]
-                    .checked_mul(units)
-                    .unwrap_or_else(|| self.abort("alltoall_tiles recv count overflow"));
+                    .checked_mul(scale)
+                    .unwrap_or_else(|| self.abort(&format!("{label} recv count overflow")));
                 sc.push(
                     c_int::try_from(s_units)
-                        .unwrap_or_else(|_| self.abort("alltoall_tiles send count > INT_MAX")),
+                        .unwrap_or_else(|_| self.abort(&format!("{label} send count > INT_MAX"))),
                 );
                 sd.push(
                     c_int::try_from(s_off)
-                        .unwrap_or_else(|_| self.abort("alltoall_tiles send displ > INT_MAX")),
+                        .unwrap_or_else(|_| self.abort(&format!("{label} send displ > INT_MAX"))),
                 );
                 rc_v.push(
                     c_int::try_from(r_units)
-                        .unwrap_or_else(|_| self.abort("alltoall_tiles recv count > INT_MAX")),
+                        .unwrap_or_else(|_| self.abort(&format!("{label} recv count > INT_MAX"))),
                 );
                 rd.push(
                     c_int::try_from(r_off)
-                        .unwrap_or_else(|_| self.abort("alltoall_tiles recv displ > INT_MAX")),
+                        .unwrap_or_else(|_| self.abort(&format!("{label} recv displ > INT_MAX"))),
                 );
                 s_off = s_off
                     .checked_add(s_units)
-                    .unwrap_or_else(|| self.abort("alltoall_tiles send offset overflow"));
+                    .unwrap_or_else(|| self.abort(&format!("{label} send offset overflow")));
                 r_off = r_off
                     .checked_add(r_units)
-                    .unwrap_or_else(|| self.abort("alltoall_tiles recv offset overflow"));
+                    .unwrap_or_else(|| self.abort(&format!("{label} recv offset overflow")));
             }
+            (sc, sd, rc_v, rd)
+        };
+        if let Some((datatype, units)) = self.direct_type::<T>() {
+            let (sc, sd, rc_v, rd) = build_counts(units, "alltoall_tiles");
             let empty_send = 0u64;
             let mut empty_recv = 0u64;
             let send_ptr = if send_buf.is_empty() {
@@ -1041,24 +1079,17 @@ impl World {
             } else {
                 recv_buf.as_mut_ptr().cast::<c_void>()
             };
-            let _guard = CollectiveGuard::enter(self);
-            let timer = crate::receipt::start();
-            let rc = unsafe {
-                (self.fns.alltoallv)(
+            unsafe {
+                self.alltoallv_raw(
                     send_ptr,
-                    sc.as_ptr(),
-                    sd.as_ptr(),
-                    datatype,
+                    &sc,
+                    &sd,
                     recv_ptr,
-                    rc_v.as_ptr(),
-                    rd.as_ptr(),
+                    &rc_v,
+                    &rd,
                     datatype,
-                    self.comm,
-                )
-            };
-            crate::receipt::finish("mpi.alltoallv", timer);
-            if rc != MPI_SUCCESS {
-                self.abort("MPI_Alltoallv (tiles) failed");
+                    "MPI_Alltoallv (tiles) failed",
+                );
             }
             return;
         }
@@ -1076,41 +1107,7 @@ impl World {
             }
         }
         let mut recv_bytes = vec![0u8; total_recv_bytes];
-        let mut sc = Vec::with_capacity(size);
-        let mut sd = Vec::with_capacity(size);
-        let mut rc_v = Vec::with_capacity(size);
-        let mut rd = Vec::with_capacity(size);
-        let (mut s_off, mut r_off) = (0usize, 0usize);
-        for r in 0..size {
-            let sb = send_counts[r]
-                .checked_mul(width)
-                .unwrap_or_else(|| self.abort("alltoall_tiles wire send count overflow"));
-            let rb = recv_counts[r]
-                .checked_mul(width)
-                .unwrap_or_else(|| self.abort("alltoall_tiles wire recv count overflow"));
-            sc.push(
-                c_int::try_from(sb)
-                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire send > INT_MAX")),
-            );
-            sd.push(
-                c_int::try_from(s_off)
-                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire send displ > INT_MAX")),
-            );
-            rc_v.push(
-                c_int::try_from(rb)
-                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire recv > INT_MAX")),
-            );
-            rd.push(
-                c_int::try_from(r_off)
-                    .unwrap_or_else(|_| self.abort("alltoall_tiles wire recv displ > INT_MAX")),
-            );
-            s_off = s_off
-                .checked_add(sb)
-                .unwrap_or_else(|| self.abort("alltoall_tiles wire send offset overflow"));
-            r_off = r_off
-                .checked_add(rb)
-                .unwrap_or_else(|| self.abort("alltoall_tiles wire recv offset overflow"));
-        }
+        let (sc, sd, rc_v, rd) = build_counts(width, "alltoall_tiles wire");
         let empty_send = 0u8;
         let mut empty_recv = 0u8;
         let send_ptr = if send_bytes.is_empty() {
@@ -1123,26 +1120,17 @@ impl World {
         } else {
             recv_bytes.as_mut_ptr().cast::<c_void>()
         };
-        {
-            let _guard = CollectiveGuard::enter(self);
-            let timer = crate::receipt::start();
-            let rc = unsafe {
-                (self.fns.alltoallv)(
-                    send_ptr,
-                    sc.as_ptr(),
-                    sd.as_ptr(),
-                    self.fns.byte,
-                    recv_ptr,
-                    rc_v.as_ptr(),
-                    rd.as_ptr(),
-                    self.fns.byte,
-                    self.comm,
-                )
-            };
-            crate::receipt::finish("mpi.alltoallv", timer);
-            if rc != MPI_SUCCESS {
-                self.abort("MPI_Alltoallv (tiles wire) failed");
-            }
+        unsafe {
+            self.alltoallv_raw(
+                send_ptr,
+                &sc,
+                &sd,
+                recv_ptr,
+                &rc_v,
+                &rd,
+                self.fns.byte,
+                "MPI_Alltoallv (tiles wire) failed",
+            );
         }
         for (dst, chunk) in recv_buf.iter_mut().zip(recv_bytes.chunks_exact(width)) {
             *dst = T::read_wire(chunk).unwrap_or_else(|| self.abort("wire decoding failed"));
@@ -1638,26 +1626,17 @@ impl World {
                     };
                     (send, recv, self.fns.byte)
                 };
-                {
-                    let _guard = CollectiveGuard::enter(self);
-                    let timer = crate::receipt::start();
-                    let rc = unsafe {
-                        (self.fns.alltoallv)(
-                            send_ptr,
-                            sc.sendcounts.as_ptr(),
-                            sc.sdispls.as_ptr(),
-                            mpi_ty,
-                            recv_ptr,
-                            sc.recvcounts.as_ptr(),
-                            sc.rdispls.as_ptr(),
-                            mpi_ty,
-                            self.comm,
-                        )
-                    };
-                    crate::receipt::finish("mpi.alltoallv", timer);
-                    if rc != MPI_SUCCESS {
-                        self.abort("MPI_Alltoallv failed");
-                    }
+                unsafe {
+                    self.alltoallv_raw(
+                        send_ptr,
+                        &sc.sendcounts,
+                        &sc.sdispls,
+                        recv_ptr,
+                        &sc.recvcounts,
+                        &sc.rdispls,
+                        mpi_ty,
+                        "MPI_Alltoallv failed",
+                    );
                 }
                 if direct.is_some() {
                     // Cache-blocked reduction (TILE=64): streams sequentially through

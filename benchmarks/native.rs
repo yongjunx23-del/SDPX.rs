@@ -50,39 +50,9 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + std::str::FromStr>(
         Some(path) if o.pmp => {
             if path.extension().and_then(|e| e.to_str()) == Some("pmpb") {
                 let pmp = sdpx_pmp::BinaryPmp::<T>::read_file(path).map_err(|e| e.to_string())?;
-                let norm_vec = match &pmp.normalization {
-                    Some(v) => v.clone(),
-                    None => {
-                        let mut v = vec![T::zero(); pmp.objective.len()];
-                        v[0] = T::one();
-                        v
-                    }
-                };
-                let norm =
-                    sdpx_pmp::Normalization::new(&pmp.objective, norm_vec, None).map_err(|e| e.to_string())?;
-                let blocks = pmp
-                    .matrices
-                    .par_iter()
-                    .enumerate()
-                    .map(|(i, m)| -> std::result::Result<_, String> {
-                        let max_len = m
-                            .upper
-                            .iter()
-                            .flatten()
-                            .map(|p| p.len().max(1))
-                            .max()
-                            .unwrap_or(1);
-                        let grid = sdpx_pmp::SamplingGrid::<T>::new(
-                            max_len,
-                            m.prefactor_constant,
-                            m.prefactor_base,
-                            m.poles.clone(),
-                        )
-                        .map_err(|e| format!("block {i}: {e}"))?;
-                        grid.sample(m.dim, &norm, |r, c, k| &m.upper[c * (c + 1) / 2 + r][k])
-                            .map_err(|e| format!("block {i}: {e}"))
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let (norm, blocks, _) = pmp
+                    .sample_blocks(o.threads as usize)
+                    .map_err(|e| e.to_string())?;
                 let s = sampled::sampled_from_numeric(&norm, blocks)?;
                 offset = s.objective_constant;
                 pmp_s = now.elapsed().as_secs_f64();

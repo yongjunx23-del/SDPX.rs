@@ -26,7 +26,7 @@ thiserror      = "1.0"
 
 [features]
 # BLAS defaults come from build.rs.
-default = ["serde"]
+default = ["serde", "pmp"]
 
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
 # Native Rust `MpFloat<N>` types are unaffected.
@@ -36,8 +36,11 @@ all-precisions = ["sdpx-arithmetic/all-precisions"]
 system-gmp = ["sdpx-arithmetic/system-gmp"]
 
 
-# enable reading / writing of problems from json files 
-serde = ["dep:sdpx-pmp", "dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
+# enable reading / writing of problems from json / .sdpxb files
+serde = ["dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
+
+# enable in-memory PMP numeric sampling helpers (`sampled_from_numeric`)
+pmp = ["serde", "dep:sdpx-pmp"]
 
 # BLAS/LAPACK are always linked. Without `sdp-openblas`, build.rs links
 # Accelerate on macOS and the system dynamic OpenBLAS on other Unix targets
@@ -112,7 +115,7 @@ required-features = ["serde"]
 [[example]]
 name = "physics"
 path = "../../benchmarks/native.rs"
-required-features = ["serde"]
+required-features = ["pmp"]
 
 # ------------------------------
 # JSON input, settings, and CLI receipts

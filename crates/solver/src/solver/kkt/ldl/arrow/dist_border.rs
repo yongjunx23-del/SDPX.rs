@@ -19,7 +19,7 @@
 //!   with `O(t * cols)` total communication.
 //! - Single-node (`P == 1`) never constructs `DistBorder2D<T>` (0% overhead).
 
-use super::dense_leaf::{exact_product, ldl_dots, solve_unit_lower_t, zeros};
+use super::dense_leaf::{exact_product, ldl_dots, run_on_pool, solve_unit_lower_t, zeros};
 use super::leaf::{contribution_product, residue_contribution, Leaf};
 use super::{triangular_number, Source};
 use crate::algebra::FloatT;
@@ -49,11 +49,86 @@ pub(super) fn qualifies(t: usize, p_size: usize) -> bool {
 /// 1024-bit portable-wire grids.
 const MAX_ASSEMBLY_SLAB_BYTES: usize = 192 << 20;
 
+/// Coupled index subranges `(ra0, ra1, cb0, cb1)` of a leaf intersecting the
+/// lower-triangle tile `[r0..r0+m_i] × [c0..c0+n_j]`.
 #[inline]
-fn run_on_pool<R: Send>(pool: Option<&rayon::ThreadPool>, f: impl FnOnce() -> R + Send) -> R {
-    match pool {
-        Some(p) => p.install(f),
-        None => f(),
+fn tile_coupled_range(
+    coupled: &[usize],
+    r0: usize,
+    m_i: usize,
+    c0: usize,
+    n_j: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let ra0 = coupled.partition_point(|&x| x < c0);
+    let ra1 = coupled.partition_point(|&x| x < c0 + n_j);
+    if ra0 >= ra1 {
+        return None;
+    }
+    let cb0 = coupled.partition_point(|&x| x < r0.max(c0));
+    let cb1 = coupled.partition_point(|&x| x < r0 + m_i);
+    (cb0 < cb1 && ra0 < cb1).then_some((ra0, ra1, cb0, cb1))
+}
+
+/// Visit every lower-triangle `C` entry `(lr, lc, value)` in tile
+/// `[r0..r0+m_i] × [c0..c0+n_j]`. Stops early and returns `true` when `f`
+/// returns `true`.
+#[inline]
+fn for_each_c_entry_in_tile<T: FloatT>(
+    src: &Source<'_, T>,
+    r0: usize,
+    m_i: usize,
+    c0: usize,
+    n_j: usize,
+    mut f: impl FnMut(usize, usize, T) -> bool,
+) -> bool {
+    let (kkt, owner, local) = (src.kkt, src.owner, src.local);
+    let first_row_id = src.trunk[c0];
+    let last_row_id = src.trunk[c0 + n_j - 1];
+    for lr in 0..m_i {
+        let b = r0 + lr;
+        let j = src.trunk[b];
+        let p0 = kkt.colptr[j];
+        let p1 = kkt.colptr[j + 1];
+        let col_rows = &kkt.rowval[p0..p1];
+        let start_q = p0 + col_rows.partition_point(|&rid| rid < first_row_id);
+        for q in start_q..p1 {
+            let rid = kkt.rowval[q];
+            if rid > last_row_id {
+                break;
+            }
+            if owner[rid] == usize::MAX {
+                let a = local[rid];
+                if a >= c0 && a < c0 + n_j && a <= b && f(lr, a - c0, src.value(q)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Split `sbuf` into disjoint per-destination slices matching `send_counts`
+/// and apply `f(&dest_tiles[dest], dst_slice)` across destinations (in parallel
+/// when `split_pool` is present and `p_size > 1`).
+fn scatter_into_dests<T: FloatT>(
+    sbuf: &mut [T],
+    send_counts: &[usize],
+    dest_tiles: &[Vec<(usize, usize)>],
+    split_pool: Option<&rayon::ThreadPool>,
+    f: impl Fn(&[(usize, usize)], &mut [T]) + Sync,
+) {
+    let p_size = send_counts.len();
+    let mut dest_slices: Vec<(usize, &mut [T])> = Vec::with_capacity(p_size);
+    let mut srest = sbuf;
+    for (dest, &cnt) in send_counts.iter().enumerate() {
+        let (head, tail) = srest.split_at_mut(cnt);
+        dest_slices.push((dest, head));
+        srest = tail;
+    }
+    let run = |(dest, dst): &mut (usize, &mut [T])| f(&dest_tiles[*dest], dst);
+    match split_pool.filter(|_| p_size > 1) {
+        Some(p) => p.install(|| dest_slices.par_iter_mut().for_each(run)),
+        None => dest_slices.iter_mut().for_each(run),
     }
 }
 
@@ -417,25 +492,24 @@ impl<T: FloatT> DistBorder2D<T> {
         // Precompute the last slab index each pending residue leaf intersects so
         // bounded symmetric `SYRK` products can be computed ONCE and freed
         // immediately after their final slab.
+        // Track each leaf's final intersecting slab so BOTH precomputed
+        // admitted `leaf.product` buffers and temporary `temp_prods` buffers
+        // are released incrementally as soon as their last slab is packed.
         let mut last_slab_for_leaf: Vec<Option<usize>> = vec![None; leaves.len()];
         for (l_idx, leaf) in leaves.iter().enumerate() {
-            if !leaf.product.is_empty() || !residue_contribution(leaf) {
+            if leaf.product.is_empty() && !residue_contribution(leaf) {
                 continue;
             }
             for (s_idx, slab) in slabs.iter().enumerate() {
                 let touches = slab.iter().any(|&(br, bc)| {
-                    let r0 = br * nb;
-                    let c0 = bc * nb;
-                    let m_i = self.block_len(br);
-                    let n_j = self.block_len(bc);
-                    let ra0 = leaf.coupled.partition_point(|&x| x < c0);
-                    let ra1 = leaf.coupled.partition_point(|&x| x < c0 + n_j);
-                    if ra0 >= ra1 {
-                        return false;
-                    }
-                    let cb0 = leaf.coupled.partition_point(|&x| x < r0.max(c0));
-                    let cb1 = leaf.coupled.partition_point(|&x| x < r0 + m_i);
-                    cb0 < cb1 && ra0 < cb1
+                    tile_coupled_range(
+                        &leaf.coupled,
+                        br * nb,
+                        self.block_len(br),
+                        bc * nb,
+                        self.block_len(bc),
+                    )
+                    .is_some()
                 });
                 if touches {
                     last_slab_for_leaf[l_idx] = Some(s_idx);
@@ -483,49 +557,14 @@ impl<T: FloatT> DistBorder2D<T> {
                 let c0 = bc * nb;
                 let m_i = self.block_len(br);
                 let n_j = self.block_len(bc);
-                let mut touched = false;
-                if is_root {
-                    if let Some(src) = source {
-                        let (kkt, owner, local) = (src.kkt, src.owner, src.local);
-                        let first_row_id = src.trunk[c0];
-                        let last_row_id = src.trunk[c0 + n_j - 1];
-                        'c_scan: for lr in 0..m_i {
-                            let b = r0 + lr;
-                            let j = src.trunk[b];
-                            let p0 = kkt.colptr[j];
-                            let p1 = kkt.colptr[j + 1];
-                            let col_rows = &kkt.rowval[p0..p1];
-                            let start_q =
-                                p0 + col_rows.partition_point(|&rid| rid < first_row_id);
-                            for q in start_q..p1 {
-                                let rid = kkt.rowval[q];
-                                if rid > last_row_id {
-                                    break;
-                                }
-                                if owner[rid] == usize::MAX {
-                                    let a = local[rid];
-                                    if a >= c0 && a < c0 + n_j && a <= b {
-                                        touched = true;
-                                        break 'c_scan;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut touched = is_root
+                    && source.is_some_and(|src| {
+                        for_each_c_entry_in_tile(src, r0, m_i, c0, n_j, |_, _, _| true)
+                    });
                 if !touched {
-                    for leaf in leaves.iter() {
-                        let ra0 = leaf.coupled.partition_point(|&x| x < c0);
-                        let ra1 = leaf.coupled.partition_point(|&x| x < c0 + n_j);
-                        if ra0 < ra1 {
-                            let cb0 = leaf.coupled.partition_point(|&x| x < r0.max(c0));
-                            let cb1 = leaf.coupled.partition_point(|&x| x < r0 + m_i);
-                            if cb0 < cb1 && ra0 < cb1 {
-                                touched = true;
-                                break;
-                            }
-                        }
-                    }
+                    touched = leaves
+                        .iter()
+                        .any(|leaf| tile_coupled_range(&leaf.coupled, r0, m_i, c0, n_j).is_some());
                 }
                 if touched {
                     local_mask[t_idx] = 1u8;
@@ -615,34 +654,11 @@ impl<T: FloatT> DistBorder2D<T> {
                 // Rank 0 seeds `C` entries for locally touched tiles in this slab.
                 if is_root {
                     if let Some(src) = source {
-                        let (kkt, owner, local) = (src.kkt, src.owner, src.local);
                         for &(br, bc, off, m_i, n_j) in &slab_tile_info {
-                            let r0 = br * nb;
-                            let c0 = bc * nb;
-                            let first_row_id = src.trunk[c0];
-                            let last_row_id = src.trunk[c0 + n_j - 1];
-                            for lr in 0..m_i {
-                                let b = r0 + lr;
-                                let j = src.trunk[b];
-                                let p0 = kkt.colptr[j];
-                                let p1 = kkt.colptr[j + 1];
-                                let col_rows = &kkt.rowval[p0..p1];
-                                let start_q =
-                                    p0 + col_rows.partition_point(|&rid| rid < first_row_id);
-                                for q in start_q..p1 {
-                                    let rid = kkt.rowval[q];
-                                    if rid > last_row_id {
-                                        break;
-                                    }
-                                    if owner[rid] == usize::MAX {
-                                        let a = local[rid];
-                                        if a >= c0 && a < c0 + n_j && a <= b {
-                                            let lc = a - c0;
-                                            sbuf[off + lc * m_i + lr] = src.value(q);
-                                        }
-                                    }
-                                }
-                            }
+                            for_each_c_entry_in_tile(src, br * nb, m_i, bc * nb, n_j, |lr, lc, v| {
+                                sbuf[off + lc * m_i + lr] = v;
+                                false
+                            });
                         }
                     }
                 }
@@ -650,63 +666,50 @@ impl<T: FloatT> DistBorder2D<T> {
                 // Helper: scatter a symmetric upper-triangle product `prod` of `leaf`
                 // into disjoint per-destination slices of `sbuf` in parallel.
                 let scatter_upper = |leaf: &Leaf<T>, prod: &[T], sbuf: &mut [T]| {
-                    let mut dest_slices: Vec<(usize, &mut [T])> = Vec::with_capacity(p_size);
-                    let mut srest = sbuf;
-                    for dest in 0..p_size {
-                        let (head, tail) = srest.split_at_mut(send_counts[dest]);
-                        dest_slices.push((dest, head));
-                        srest = tail;
-                    }
-                    let scatter_one = |(dest, dst): &mut (usize, &mut [T])| {
+                    scatter_into_dests(sbuf, &send_counts, &dest_tiles, split_pool, |tiles, dst| {
                         let mut off = 0usize;
-                        for &(br, bc) in &dest_tiles[*dest] {
+                        for &(br, bc) in tiles {
                             let m_i = self.block_len(br);
                             let n_j = self.block_len(bc);
                             let r0 = br * nb;
                             let c0 = bc * nb;
-                            let ra0 = leaf.coupled.partition_point(|&x| x < c0);
-                            let ra1 = leaf.coupled.partition_point(|&x| x < c0 + n_j);
-                            if ra0 < ra1 {
-                                let cb0 = leaf.coupled.partition_point(|&x| x < r0.max(c0));
-                                let cb1 = leaf.coupled.partition_point(|&x| x < r0 + m_i);
-                                if cb0 < cb1 && ra0 < cb1 {
-                                    let tile_dst = &mut dst[off..off + m_i * n_j];
-                                    for r in ra0..ra1 {
-                                        let lc = leaf.coupled[r] - c0;
-                                        let c_start = cb0.max(r);
-                                        for cc in c_start..cb1 {
-                                            let lr = leaf.coupled[cc] - r0;
-                                            tile_dst[lc * m_i + lr] -=
-                                                prod[r + triangular_number(cc)];
-                                        }
+                            if let Some((ra0, ra1, cb0, cb1)) =
+                                tile_coupled_range(&leaf.coupled, r0, m_i, c0, n_j)
+                            {
+                                let tile_dst = &mut dst[off..off + m_i * n_j];
+                                for r in ra0..ra1 {
+                                    let lc = leaf.coupled[r] - c0;
+                                    let c_start = cb0.max(r);
+                                    for cc in c_start..cb1 {
+                                        let lr = leaf.coupled[cc] - r0;
+                                        tile_dst[lc * m_i + lr] -=
+                                            prod[r + triangular_number(cc)];
                                     }
                                 }
                             }
                             off += m_i * n_j;
                         }
-                    };
-                    match split_pool.filter(|_| p_size > 1) {
-                        Some(p) => p.install(|| dest_slices.par_iter_mut().for_each(scatter_one)),
-                        None => dest_slices.iter_mut().for_each(scatter_one),
-                    }
+                    });
                 };
 
                 // Subtract ALL owned leaves in strict original ascending leaf order
                 // `0..leaves.len()` (preserving deterministic rounding order).
-                for (l_idx, leaf) in leaves.iter().enumerate() {
-                    let ra_slab0 = leaf.coupled.partition_point(|&x| x < col_lo);
-                    let ra_slab1 = leaf.coupled.partition_point(|&x| x < col_hi);
-                    if ra_slab0 == ra_slab1 {
+                for (l_idx, leaf) in leaves.iter_mut().enumerate() {
+                    let Some((ra_slab0, ra_slab1, cb_slab0, cb_slab1)) = tile_coupled_range(
+                        &leaf.coupled,
+                        row_lo,
+                        row_hi - row_lo,
+                        col_lo,
+                        col_hi - col_lo,
+                    ) else {
                         continue;
-                    }
-                    let cb_slab0 = leaf.coupled.partition_point(|&x| x < row_lo.max(col_lo));
-                    let cb_slab1 = leaf.coupled.partition_point(|&x| x < row_hi);
-                    if cb_slab0 == cb_slab1 || ra_slab0 >= cb_slab1 {
-                        continue;
-                    }
+                    };
 
                     if !leaf.product.is_empty() {
                         scatter_upper(leaf, &leaf.product, sbuf);
+                        if last_slab_for_leaf[l_idx] == Some(slab_idx) {
+                            leaf.product = Vec::new();
+                        }
                     } else if residue_contribution(leaf) {
                         let prod_bytes =
                             triangular_number(leaf.coupled.len()) * std::mem::size_of::<T>();
@@ -801,34 +804,26 @@ impl<T: FloatT> DistBorder2D<T> {
                             drop(a_mat);
                             drop(b_mat);
 
-                            let mut dest_slices: Vec<(usize, &mut [T])> =
-                                Vec::with_capacity(p_size);
-                            let mut srest = &mut sbuf[..];
-                            for dest in 0..p_size {
-                                let (head, tail) = srest.split_at_mut(send_counts[dest]);
-                                dest_slices.push((dest, head));
-                                srest = tail;
-                            }
-                            let scatter_rect = |(dest, dst): &mut (usize, &mut [T])| {
-                                let mut off = 0usize;
-                                for &(br, bc) in &dest_tiles[*dest] {
-                                    let m_i = self.block_len(br);
-                                    let n_j = self.block_len(bc);
-                                    let r0 = br * nb;
-                                    let c0 = bc * nb;
-                                    let ra0 = leaf.coupled.partition_point(|&x| x < c0);
-                                    let ra1 = leaf.coupled.partition_point(|&x| x < c0 + n_j);
-                                    if ra0 < ra1 {
-                                        let cb0 =
-                                            leaf.coupled.partition_point(|&x| x < r0.max(c0));
-                                        let cb1 =
-                                            leaf.coupled.partition_point(|&x| x < r0 + m_i);
-                                        if cb0 < cb1 && ra0 < cb1 {
+                            scatter_into_dests(
+                                sbuf,
+                                &send_counts,
+                                &dest_tiles,
+                                split_pool,
+                                |tiles, dst| {
+                                    let mut off = 0usize;
+                                    for &(br, bc) in tiles {
+                                        let m_i = self.block_len(br);
+                                        let n_j = self.block_len(bc);
+                                        let r0 = br * nb;
+                                        let c0 = bc * nb;
+                                        if let Some((ra0, ra1, cb0, cb1)) =
+                                            tile_coupled_range(&leaf.coupled, r0, m_i, c0, n_j)
+                                        {
                                             let tile_dst = &mut dst[off..off + m_i * n_j];
                                             for r in ra0..ra1 {
                                                 let lc = leaf.coupled[r] - c0;
-                                                let col = &slab_prod
-                                                    [(r - ra_slab0) * q_b..(r - ra_slab0 + 1) * q_b];
+                                                let col = &slab_prod[(r - ra_slab0) * q_b
+                                                    ..(r - ra_slab0 + 1) * q_b];
                                                 let c_start = cb0.max(r);
                                                 for cc in c_start..cb1 {
                                                     let lr = leaf.coupled[cc] - r0;
@@ -841,16 +836,10 @@ impl<T: FloatT> DistBorder2D<T> {
                                                 }
                                             }
                                         }
+                                        off += m_i * n_j;
                                     }
-                                    off += m_i * n_j;
-                                }
-                            };
-                            match split_pool.filter(|_| p_size > 1) {
-                                Some(p) => {
-                                    p.install(|| dest_slices.par_iter_mut().for_each(scatter_rect))
-                                }
-                                None => dest_slices.iter_mut().for_each(scatter_rect),
-                            }
+                                },
+                            );
                             drop(slab_prod);
                         }
                         if last_slab_for_leaf[l_idx] == Some(slab_idx)
@@ -864,29 +853,22 @@ impl<T: FloatT> DistBorder2D<T> {
                         // rounding orientation (matching `leaf.rs:999-1016` bitwise).
                         let g = leaf.ids.len();
                         let (y, dinv) = (&leaf.y, &leaf.factor.dinv);
-                        let mut dest_slices: Vec<(usize, &mut [T])> = Vec::with_capacity(p_size);
-                        let mut srest = &mut sbuf[..];
-                        for dest in 0..p_size {
-                            let (head, tail) = srest.split_at_mut(send_counts[dest]);
-                            dest_slices.push((dest, head));
-                            srest = tail;
-                        }
-                        let scatter_small = |(dest, dst): &mut (usize, &mut [T])| {
-                            let mut off = 0usize;
-                            crate::algebra::scratch::with_scratch(|z: &mut Vec<T>| {
-                                for &(br, bc) in &dest_tiles[*dest] {
-                                    let m_i = self.block_len(br);
-                                    let n_j = self.block_len(bc);
-                                    let r0 = br * nb;
-                                    let c0 = bc * nb;
-                                    let ra0 = leaf.coupled.partition_point(|&x| x < c0);
-                                    let ra1 = leaf.coupled.partition_point(|&x| x < c0 + n_j);
-                                    if ra0 < ra1 {
-                                        let cb0 =
-                                            leaf.coupled.partition_point(|&x| x < r0.max(c0));
-                                        let cb1 =
-                                            leaf.coupled.partition_point(|&x| x < r0 + m_i);
-                                        if cb0 < cb1 && ra0 < cb1 {
+                        scatter_into_dests(
+                            sbuf,
+                            &send_counts,
+                            &dest_tiles,
+                            split_pool,
+                            |tiles, dst| {
+                                let mut off = 0usize;
+                                crate::algebra::scratch::with_scratch(|z: &mut Vec<T>| {
+                                    for &(br, bc) in tiles {
+                                        let m_i = self.block_len(br);
+                                        let n_j = self.block_len(bc);
+                                        let r0 = br * nb;
+                                        let c0 = bc * nb;
+                                        if let Some((ra0, ra1, cb0, cb1)) =
+                                            tile_coupled_range(&leaf.coupled, r0, m_i, c0, n_j)
+                                        {
                                             let tile_dst = &mut dst[off..off + m_i * n_j];
                                             for cc in cb0..cb1 {
                                                 let b = leaf.coupled[cc];
@@ -909,17 +891,11 @@ impl<T: FloatT> DistBorder2D<T> {
                                                 }
                                             }
                                         }
+                                        off += m_i * n_j;
                                     }
-                                    off += m_i * n_j;
-                                }
-                            });
-                        };
-                        match split_pool.filter(|_| p_size > 1) {
-                            Some(p) => {
-                                p.install(|| dest_slices.par_iter_mut().for_each(scatter_small))
-                            }
-                            None => dest_slices.iter_mut().for_each(scatter_small),
-                        }
+                                });
+                            },
+                        );
                     }
                 }
             }

@@ -31,6 +31,7 @@ mod exactdot;
 mod integer;
 pub use exact::Exact;
 pub mod sampled_cert;
+pub mod sdpxb;
 pub mod sys;
 mod wire;
 
@@ -226,287 +227,294 @@ pub trait Scalar:
     /// overflowing or underflowing `f64` at extreme exponents.
     fn frexp_f64(self) -> Option<(f64, i64)>;
 }
-macro_rules! primitive_scalar {
-    ($t:ty) => {
-        impl Scalar for $t {
-            fn exact(&self) -> Option<Exact> {
-                self.is_finite().then(|| Exact::from_f64(*self as f64))
-            }
-            fn mersenne31(&self) -> Option<u32> {
-                let v = *self as f64;
-                if !v.is_finite() {
-                    return None;
-                }
-                let bits = v.to_bits();
-                let (e, m) = (((bits >> 52) & 0x7ff) as i64, bits & ((1 << 52) - 1));
-                let (mantissa, exponent) = if e == 0 {
-                    (m, -1074)
-                } else {
-                    (m | 1 << 52, e - 1075)
-                };
-                Some(exact::mersenne31_dyadic(v < 0.0, &[mantissa], exponent))
-            }
-            fn wire_size() -> Option<usize> {
-                Some(std::mem::size_of::<$t>())
-            }
-            fn wire_tag() -> u64 {
-                crate::wire::primitive_tag(std::mem::size_of::<$t>())
-            }
-            fn write_wire(self, out: &mut [u8]) -> bool {
-                if out.len() != std::mem::size_of::<$t>() {
-                    return false;
-                }
-                out.copy_from_slice(&self.to_bits().to_le_bytes());
-                true
-            }
-            fn read_wire(bytes: &[u8]) -> Option<Self> {
-                let bytes: [u8; std::mem::size_of::<$t>()] = bytes.try_into().ok()?;
-                let mut word = [0u8; 8];
-                word[..bytes.len()].copy_from_slice(&bytes);
-                Some(Self::from_bits(u64::from_le_bytes(word) as _))
-            }
-            fn into_dyadic(self) -> Option<(bool, Vec<u64>, i64)> {
-                let v = self as f64;
-                if !v.is_finite() {
-                    return None;
-                }
-                let neg = v.is_sign_negative();
-                if v == 0.0 {
-                    return Some((neg, Vec::new(), 0));
-                }
-                let bits = v.to_bits();
-                let e = ((bits >> 52) & 0x7ff) as i64;
-                let m = bits & ((1u64 << 52) - 1);
-                let (mantissa, exp2) = if e == 0 {
-                    (m, -1074)
-                } else {
-                    (m | (1u64 << 52), e - 1075)
-                };
-                Some((neg, vec![mantissa], exp2))
-            }
-            fn from_dyadic(negative: bool, limbs: &[u64], exp2: i64) -> Option<Self> {
-                if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
-                    return Some((if negative { -0.0f64 } else { 0.0f64 }) as $t);
-                }
-                let prec = (limbs.len().saturating_mul(64)).max(64);
-                let val = unsafe {
-                    let mut tmp = MaybeUninit::uninit();
-                    mpfr::init2(tmp.as_mut_ptr(), prec as _);
-                    let mut tmp = tmp.assume_init();
-                    mpfr::set_ui(&mut tmp, 0, ROUND);
-                    for &word in limbs.iter().rev() {
-                        mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
-                        mpfr::add_ui(&mut tmp, &tmp, (word >> 32) as _, ROUND);
-                        mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
-                        mpfr::add_ui(&mut tmp, &tmp, (word & 0xffff_ffff) as _, ROUND);
-                    }
-                    if negative {
-                        mpfr::neg(&mut tmp, &tmp, ROUND);
-                    }
-                    // Apply `exp2` in safe signed chunks without premature clamping.
-                    let mut rem = exp2;
-                    let chunk: i64 = 1i64 << 29;
-                    while rem != 0 {
-                        let step = rem.clamp(-chunk, chunk);
-                        mpfr::mul_2si(&mut tmp, &tmp, step as _, ROUND);
-                        rem -= step;
-                        if mpfr::regular_p(&tmp) == 0 {
-                            break;
-                        }
-                    }
-                    let d = mpfr::get_d(&tmp, ROUND);
-                    mpfr::clear(&mut tmp);
-                    d as $t
-                };
-                val.is_finite().then_some(val)
-            }
-            const PRECISION_BITS: usize = Self::MANTISSA_DIGITS as usize;
-            const IS_MPFR: bool = false;
-            #[inline]
-            fn epsilon() -> Self {
-                Self::EPSILON
-            }
-            #[inline]
-            fn max_value() -> Self {
-                Self::MAX
-            }
-            #[inline]
-            fn min_value() -> Self {
-                Self::MIN
-            }
-            #[inline]
-            fn min_positive_value() -> Self {
-                Self::MIN_POSITIVE
-            }
-            #[inline]
-            fn infinity() -> Self {
-                Self::INFINITY
-            }
-            #[inline]
-            fn neg_infinity() -> Self {
-                Self::NEG_INFINITY
-            }
-            #[inline]
-            fn nan() -> Self {
-                Self::NAN
-            }
-            #[inline]
-            fn abs(self) -> Self {
-                self.abs()
-            }
-            #[inline]
-            fn sqrt(self) -> Self {
-                self.sqrt()
-            }
-            #[inline]
-            fn cbrt(self) -> Self {
-                self.cbrt()
-            }
-            #[inline]
-            fn mul_add(self, a: Self, b: Self) -> Self {
-                self.mul_add(a, b)
-            }
-            #[inline]
-            fn ln(self) -> Self {
-                self.ln()
-            }
-            #[inline]
-            fn exp(self) -> Self {
-                self.exp()
-            }
-            #[inline]
-            fn sin(self) -> Self {
-                self.sin()
-            }
-            #[inline]
-            fn cos(self) -> Self {
-                self.cos()
-            }
-            #[inline]
-            fn atan(self) -> Self {
-                self.atan()
-            }
-            #[inline]
-            fn atan2(self, other: Self) -> Self {
-                self.atan2(other)
-            }
-            #[inline]
-            fn acos(self) -> Self {
-                self.acos()
-            }
-            #[inline]
-            fn powi(self, n: i32) -> Self {
-                self.powi(n)
-            }
-            #[inline]
-            fn powf(self, n: Self) -> Self {
-                self.powf(n)
-            }
-            #[inline]
-            fn scale_pow2(self, shift: i64) -> Self {
-                let v = (self as f64) * 2.0f64.powi(shift.clamp(-2048, 2048) as i32);
-                v as $t
-            }
-            #[inline]
-            fn frexp_f64(self) -> Option<(f64, i64)> {
-                let v = self as f64;
-                if !v.is_finite() {
-                    return None;
-                }
-                if v == 0.0 {
-                    return Some((0.0, 0));
-                }
-                let bits = v.to_bits();
-                let sign = bits & (1u64 << 63);
-                let exp = ((bits >> 52) & 0x7ff) as i64;
-                if exp == 0 {
-                    // Subnormal: normalize by 2^54.
-                    let vn = v * (1u64 << 54) as f64;
-                    let nb = vn.to_bits();
-                    let ne = ((nb >> 52) & 0x7ff) as i64 - 1022 - 54;
-                    let m = f64::from_bits(sign | (1022u64 << 52) | (nb & ((1u64 << 52) - 1)));
-                    Some((m, ne))
-                } else {
-                    let m = f64::from_bits(sign | (1022u64 << 52) | (bits & ((1u64 << 52) - 1)));
-                    Some((m, exp - 1022))
-                }
-            }
-            #[inline]
-            fn signum(self) -> Self {
-                self.signum()
-            }
-            #[inline]
-            fn is_nan(self) -> bool {
-                self.is_nan()
-            }
-            #[inline]
-            fn is_infinite(self) -> bool {
-                self.is_infinite()
-            }
-            #[inline]
-            fn is_finite(self) -> bool {
-                self.is_finite()
-            }
-            #[inline]
-            fn is_sign_negative(self) -> bool {
-                self.is_sign_negative()
-            }
-            #[inline]
-            fn min(self, b: Self) -> Self {
-                self.min(b)
-            }
-            #[inline]
-            fn max(self, b: Self) -> Self {
-                self.max(b)
-            }
-            #[inline]
-            fn dot_slices(a: &[Self], b: &[Self]) -> Self {
-                debug_assert_eq!(a.len(), b.len());
-                #[cfg(target_arch = "x86_64")]
-                if f64_has_fma() {
-                    // SAFETY: `f64_has_fma()` checked CPU FMA support.
-                    return unsafe { f64_dot_slices_fma(0.0, a, b) };
-                }
-                let mut acc = 0.0;
-                for (&x, &y) in a.iter().zip(b) {
-                    acc = x.mul_add(y, acc);
-                }
-                acc
-            }
-            #[inline]
-            fn dot_fma<'a, I>(pairs: I) -> Self
-            where
-                I: IntoIterator<Item = (&'a Self, &'a Self)>,
-                I::IntoIter: Clone,
-            {
-                #[cfg(target_arch = "x86_64")]
-                if f64_has_fma() {
-                    let mut acc = 0.0;
-                    let mut xs = [0.0f64; 32];
-                    let mut ys = [0.0f64; 32];
-                    let mut n = 0usize;
-                    for (&x, &y) in pairs {
-                        xs[n] = x;
-                        ys[n] = y;
-                        n += 1;
-                        if n == 32 {
-                            // SAFETY: `f64_has_fma()` checked CPU FMA support.
-                            acc = unsafe { f64_dot_slices_fma(acc, &xs, &ys) };
-                            n = 0;
-                        }
-                    }
-                    if n > 0 {
-                        // SAFETY: `f64_has_fma()` checked CPU FMA support.
-                        acc = unsafe { f64_dot_slices_fma(acc, &xs[..n], &ys[..n]) };
-                    }
-                    return acc;
-                }
-                pairs
-                    .into_iter()
-                    .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+/// Reconstruct a nonzero dyadic value `(-1)^negative * limbs * 2^exp2` into a
+/// temporary MPFR accumulator with at least `min_prec` bits of precision, apply
+/// `extract`, and clear the accumulator before returning.
+fn with_dyadic_mpfr<R>(
+    negative: bool,
+    limbs: &[u64],
+    exp2: i64,
+    min_prec: usize,
+    extract: impl FnOnce(&mpfr::mpfr_t) -> R,
+) -> R {
+    let prec = (limbs.len().saturating_mul(64)).max(min_prec);
+    unsafe {
+        let mut tmp = MaybeUninit::uninit();
+        mpfr::init2(tmp.as_mut_ptr(), prec as _);
+        let mut tmp = tmp.assume_init();
+        mpfr::set_ui(&mut tmp, 0, ROUND);
+        for &word in limbs.iter().rev() {
+            mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
+            mpfr::add_ui(&mut tmp, &tmp, (word >> 32) as _, ROUND);
+            mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
+            mpfr::add_ui(&mut tmp, &tmp, (word & 0xffff_ffff) as _, ROUND);
+        }
+        if negative {
+            mpfr::neg(&mut tmp, &tmp, ROUND);
+        }
+        // Apply `exp2` in safe signed chunks without premature clamping so
+        // values near MPFR's `emin` / `emax` reconstruct with exact exponents.
+        let mut rem = exp2;
+        let chunk: i64 = 1i64 << 29;
+        while rem != 0 {
+            let step = rem.clamp(-chunk, chunk);
+            mpfr::mul_2si(&mut tmp, &tmp, step as _, ROUND);
+            rem -= step;
+            if mpfr::regular_p(&tmp) == 0 {
+                break;
             }
         }
-    };
+        let res = extract(&tmp);
+        mpfr::clear(&mut tmp);
+        res
+    }
+}
+
+impl Scalar for f64 {
+    fn exact(&self) -> Option<Exact> {
+        self.is_finite().then(|| Exact::from_f64(*self))
+    }
+    fn mersenne31(&self) -> Option<u32> {
+        let v = *self;
+        if !v.is_finite() {
+            return None;
+        }
+        let bits = v.to_bits();
+        let (e, m) = (((bits >> 52) & 0x7ff) as i64, bits & ((1 << 52) - 1));
+        let (mantissa, exponent) = if e == 0 {
+            (m, -1074)
+        } else {
+            (m | 1 << 52, e - 1075)
+        };
+        Some(exact::mersenne31_dyadic(v < 0.0, &[mantissa], exponent))
+    }
+    fn wire_size() -> Option<usize> {
+        Some(8)
+    }
+    fn wire_tag() -> u64 {
+        crate::wire::primitive_tag(8)
+    }
+    fn write_wire(self, out: &mut [u8]) -> bool {
+        if out.len() != 8 {
+            return false;
+        }
+        out.copy_from_slice(&self.to_bits().to_le_bytes());
+        true
+    }
+    fn read_wire(bytes: &[u8]) -> Option<Self> {
+        let bytes: [u8; 8] = bytes.try_into().ok()?;
+        Some(f64::from_bits(u64::from_le_bytes(bytes)))
+    }
+    fn into_dyadic(self) -> Option<(bool, Vec<u64>, i64)> {
+        if !self.is_finite() {
+            return None;
+        }
+        let neg = self.is_sign_negative();
+        if self == 0.0 {
+            return Some((neg, Vec::new(), 0));
+        }
+        let bits = self.to_bits();
+        let e = ((bits >> 52) & 0x7ff) as i64;
+        let m = bits & ((1u64 << 52) - 1);
+        let (mantissa, exp2) = if e == 0 {
+            (m, -1074)
+        } else {
+            (m | (1u64 << 52), e - 1075)
+        };
+        Some((neg, vec![mantissa], exp2))
+    }
+    fn from_dyadic(negative: bool, limbs: &[u64], exp2: i64) -> Option<Self> {
+        if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
+            return Some(if negative { -0.0 } else { 0.0 });
+        }
+        let val = with_dyadic_mpfr(negative, limbs, exp2, 64, |tmp| unsafe {
+            mpfr::get_d(tmp, ROUND)
+        });
+        val.is_finite().then_some(val)
+    }
+    const PRECISION_BITS: usize = Self::MANTISSA_DIGITS as usize;
+    const IS_MPFR: bool = false;
+    #[inline]
+    fn epsilon() -> Self {
+        Self::EPSILON
+    }
+    #[inline]
+    fn max_value() -> Self {
+        Self::MAX
+    }
+    #[inline]
+    fn min_value() -> Self {
+        Self::MIN
+    }
+    #[inline]
+    fn min_positive_value() -> Self {
+        Self::MIN_POSITIVE
+    }
+    #[inline]
+    fn infinity() -> Self {
+        Self::INFINITY
+    }
+    #[inline]
+    fn neg_infinity() -> Self {
+        Self::NEG_INFINITY
+    }
+    #[inline]
+    fn nan() -> Self {
+        Self::NAN
+    }
+    #[inline]
+    fn abs(self) -> Self {
+        self.abs()
+    }
+    #[inline]
+    fn sqrt(self) -> Self {
+        self.sqrt()
+    }
+    #[inline]
+    fn cbrt(self) -> Self {
+        self.cbrt()
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        self.mul_add(a, b)
+    }
+    #[inline]
+    fn ln(self) -> Self {
+        self.ln()
+    }
+    #[inline]
+    fn exp(self) -> Self {
+        self.exp()
+    }
+    #[inline]
+    fn sin(self) -> Self {
+        self.sin()
+    }
+    #[inline]
+    fn cos(self) -> Self {
+        self.cos()
+    }
+    #[inline]
+    fn atan(self) -> Self {
+        self.atan()
+    }
+    #[inline]
+    fn atan2(self, other: Self) -> Self {
+        self.atan2(other)
+    }
+    #[inline]
+    fn acos(self) -> Self {
+        self.acos()
+    }
+    #[inline]
+    fn powi(self, n: i32) -> Self {
+        self.powi(n)
+    }
+    #[inline]
+    fn powf(self, n: Self) -> Self {
+        self.powf(n)
+    }
+    #[inline]
+    fn scale_pow2(self, shift: i64) -> Self {
+        self * 2.0f64.powi(shift.clamp(-2048, 2048) as i32)
+    }
+    #[inline]
+    fn frexp_f64(self) -> Option<(f64, i64)> {
+        if !self.is_finite() {
+            return None;
+        }
+        if self == 0.0 {
+            return Some((0.0, 0));
+        }
+        let bits = self.to_bits();
+        let sign = bits & (1u64 << 63);
+        let exp = ((bits >> 52) & 0x7ff) as i64;
+        if exp == 0 {
+            // Subnormal: normalize by 2^54.
+            let vn = self * (1u64 << 54) as f64;
+            let nb = vn.to_bits();
+            let ne = ((nb >> 52) & 0x7ff) as i64 - 1022 - 54;
+            let m = f64::from_bits(sign | (1022u64 << 52) | (nb & ((1u64 << 52) - 1)));
+            Some((m, ne))
+        } else {
+            let m = f64::from_bits(sign | (1022u64 << 52) | (bits & ((1u64 << 52) - 1)));
+            Some((m, exp - 1022))
+        }
+    }
+    #[inline]
+    fn signum(self) -> Self {
+        self.signum()
+    }
+    #[inline]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+    #[inline]
+    fn is_infinite(self) -> bool {
+        self.is_infinite()
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        self.is_finite()
+    }
+    #[inline]
+    fn is_sign_negative(self) -> bool {
+        self.is_sign_negative()
+    }
+    #[inline]
+    fn min(self, b: Self) -> Self {
+        self.min(b)
+    }
+    #[inline]
+    fn max(self, b: Self) -> Self {
+        self.max(b)
+    }
+    #[inline]
+    fn dot_slices(a: &[Self], b: &[Self]) -> Self {
+        debug_assert_eq!(a.len(), b.len());
+        #[cfg(target_arch = "x86_64")]
+        if f64_has_fma() {
+            // SAFETY: `f64_has_fma()` checked CPU FMA support.
+            return unsafe { f64_dot_slices_fma(0.0, a, b) };
+        }
+        let mut acc = 0.0;
+        for (&x, &y) in a.iter().zip(b) {
+            acc = x.mul_add(y, acc);
+        }
+        acc
+    }
+    #[inline]
+    fn dot_fma<'a, I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a Self, &'a Self)>,
+        I::IntoIter: Clone,
+    {
+        #[cfg(target_arch = "x86_64")]
+        if f64_has_fma() {
+            let mut acc = 0.0;
+            let mut xs = [0.0f64; 32];
+            let mut ys = [0.0f64; 32];
+            let mut n = 0usize;
+            for (&x, &y) in pairs {
+                xs[n] = x;
+                ys[n] = y;
+                n += 1;
+                if n == 32 {
+                    // SAFETY: `f64_has_fma()` checked CPU FMA support.
+                    acc = unsafe { f64_dot_slices_fma(acc, &xs, &ys) };
+                    n = 0;
+                }
+            }
+            if n > 0 {
+                // SAFETY: `f64_has_fma()` checked CPU FMA support.
+                acc = unsafe { f64_dot_slices_fma(acc, &xs[..n], &ys[..n]) };
+            }
+            return acc;
+        }
+        pairs
+            .into_iter()
+            .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+    }
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -531,7 +539,6 @@ unsafe fn f64_dot_slices_fma(mut acc: f64, a: &[f64], b: &[f64]) -> f64 {
     }
     acc
 }
-primitive_scalar!(f64);
 
 const ROUND: mpfr::rnd_t = mpfr::rnd_t::RNDN;
 // The inline representation is deliberately limited to 64-bit GMP builds.
@@ -4292,37 +4299,9 @@ impl<const N: usize> Scalar for MpFloat<N> {
         if limbs.is_empty() || limbs.iter().all(|&w| w == 0) {
             return Some(if negative { -Self::zero() } else { Self::zero() });
         }
-        let prec = (limbs.len().saturating_mul(64)).max(Self::PRECISION_BITS);
-        let out = unsafe {
-            let mut tmp = MaybeUninit::uninit();
-            mpfr::init2(tmp.as_mut_ptr(), prec as _);
-            let mut tmp = tmp.assume_init();
-            mpfr::set_ui(&mut tmp, 0, ROUND);
-            for &word in limbs.iter().rev() {
-                mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
-                mpfr::add_ui(&mut tmp, &tmp, (word >> 32) as _, ROUND);
-                mpfr::mul_2ui(&mut tmp, &tmp, 32, ROUND);
-                mpfr::add_ui(&mut tmp, &tmp, (word & 0xffff_ffff) as _, ROUND);
-            }
-            if negative {
-                mpfr::neg(&mut tmp, &tmp, ROUND);
-            }
-            // Apply `exp2` in safe signed chunks without premature clamping so
-            // values near MPFR's `emin` / `emax` reconstruct with exact exponents.
-            let mut rem = exp2;
-            let chunk: i64 = 1i64 << 29;
-            while rem != 0 {
-                let step = rem.clamp(-chunk, chunk);
-                mpfr::mul_2si(&mut tmp, &tmp, step as _, ROUND);
-                rem -= step;
-                if mpfr::regular_p(&tmp) == 0 {
-                    break;
-                }
-            }
-            let res = Self::try_from_mpfr_descriptor(&tmp);
-            mpfr::clear(&mut tmp);
-            res
-        }?;
+        let out = with_dyadic_mpfr(negative, limbs, exp2, Self::PRECISION_BITS, |tmp| unsafe {
+            Self::try_from_mpfr_descriptor(tmp)
+        })?;
         out.is_finite().then_some(out)
     }
     #[inline]

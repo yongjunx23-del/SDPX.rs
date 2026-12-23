@@ -1020,17 +1020,8 @@ pub(super) fn subtract_contributions_columns<T: FloatT>(
     if let Some(pool) = pool.filter(|p| t > 1 && p.current_num_threads() > 1) {
         return queued_contribution_columns(leaves, s, t, pool);
     }
-    let mut cols: Vec<(usize, &mut [T])> = s.chunks_mut(t).enumerate().collect();
-    match pool {
-        Some(pool) if t > 1 => {
-            cols.reverse();
-            pool.install(|| {
-                cols.par_iter_mut()
-                    .with_max_len(1)
-                    .for_each(|(j, col)| column(*j, col))
-            });
-        }
-        _ => cols.into_iter().for_each(|(j, col)| column(j, col)),
+    for (j, col) in s.chunks_mut(t).enumerate() {
+        column(j, col);
     }
 }
 

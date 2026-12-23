@@ -243,6 +243,95 @@ impl<T: Scalar> BinaryPmp<T> {
 }
 
 impl<T: Scalar + FromStr> BinaryPmp<T> {
+    /// Sample all matrices in parallel (LPT-scheduled across up to `threads`
+    /// workers; `threads == 0` uses all available cores), returning
+    /// `(normalization, blocks, workers_used)`.
+    pub fn sample_blocks(
+        &self,
+        threads: usize,
+    ) -> Result<(Normalization<T>, Vec<SampledColumns<T>>, usize)> {
+        let n_comp = self.objective.len();
+        require(n_comp > 0, "objective must contain a constant coordinate")?;
+        require(!self.matrices.is_empty(), "empty .pmpb program")?;
+        let norm_vec = match &self.normalization {
+            Some(v) => {
+                require(v.len() == n_comp, "normalization length must match objective")?;
+                v.clone()
+            }
+            None => {
+                let mut v = vec![T::zero(); n_comp];
+                v[0] = T::one();
+                v
+            }
+        };
+        for (i, m) in self.matrices.iter().enumerate() {
+            require(m.dim > 0, "zero matrix dimension in BinaryPmp")?;
+            let tri = m
+                .dim
+                .checked_add(1)
+                .and_then(|v| m.dim.checked_mul(v))
+                .map(|v| v / 2)
+                .ok_or("BinaryPmp matrix dimension overflow")?;
+            if m.upper.len() != tri {
+                return Err(format!(
+                    "block {i}: upper triangle has {} entries, expected {tri} for dim={}",
+                    m.upper.len(),
+                    m.dim
+                )
+                .into());
+            }
+            for (entry_idx, entry) in m.upper.iter().enumerate() {
+                if entry.len() != n_comp {
+                    return Err(format!(
+                        "block {i}, entry {entry_idx}: has {} objective components, expected {n_comp}",
+                        entry.len()
+                    )
+                    .into());
+                }
+            }
+        }
+        let norm = Normalization::new(&self.objective, norm_vec, None)?;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = if threads > 0 { threads } else { cores }
+            .max(1)
+            .min(self.matrices.len());
+        let blocks = crate::parallel_lpt_map(
+            &self.matrices,
+            workers,
+            |m| {
+                let max_len = m
+                    .upper
+                    .iter()
+                    .flatten()
+                    .map(|p| p.len().max(1))
+                    .max()
+                    .unwrap_or(1);
+                m.dim.saturating_mul(m.dim).saturating_mul(max_len)
+            },
+            |i, m| {
+                let max_len = m
+                    .upper
+                    .iter()
+                    .flatten()
+                    .map(|p| p.len().max(1))
+                    .max()
+                    .unwrap_or(1);
+                let grid = SamplingGrid::<T>::new(
+                    max_len,
+                    m.prefactor_constant,
+                    m.prefactor_base,
+                    m.poles.clone(),
+                )
+                .map_err(|e| format!("block {i}: {e}"))?;
+                grid.sample(m.dim, &norm, |row, col, comp| {
+                    &m.upper[col * (col + 1) / 2 + row][comp]
+                })
+                .map_err(|e| format!("block {i}: {e}").into())
+            },
+        )?;
+        Ok((norm, blocks, workers))
+    }
+
     /// Sample all matrices in parallel and write directly to `.sdpxb` v1.0.
     pub fn write_sdpxb(&self, destination: impl AsRef<Path>, threads: usize) -> Result<(usize, usize)> {
         let destination = destination.as_ref();
@@ -251,88 +340,7 @@ impl<T: Scalar + FromStr> BinaryPmp<T> {
             T::precision_bits() >= 128,
             "PMP conversion requires MPFR precision of at least 128 bits",
         )?;
-        let norm_vec = match &self.normalization {
-            Some(v) => v.clone(),
-            None => {
-                let mut v = vec![T::zero(); self.objective.len()];
-                v[0] = T::one();
-                v
-            }
-        };
-        let norm = Normalization::new(&self.objective, norm_vec, None)?;
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let workers = if threads > 0 { threads } else { cores }
-            .max(1)
-            .min(self.matrices.len());
-
-        let sample_one = |m: &BinaryPmpMatrix<T>| -> Result<SampledColumns<T>> {
-            let max_len = m
-                .upper
-                .iter()
-                .flatten()
-                .map(|p| p.len().max(1))
-                .max()
-                .unwrap_or(1);
-            let grid = SamplingGrid::<T>::new(
-                max_len,
-                m.prefactor_constant,
-                m.prefactor_base,
-                m.poles.clone(),
-            )?;
-            grid.sample(m.dim, &norm, |row, col, comp| {
-                &m.upper[col * (col + 1) / 2 + row][comp]
-            })
-        };
-
-        let blocks: Vec<SampledColumns<T>> = if workers <= 1 {
-            self.matrices.iter().map(sample_one).collect::<Result<Vec<_>>>()?
-        } else {
-            let costs: Vec<usize> = self
-                .matrices
-                .iter()
-                .map(|m| {
-                    let max_len = m
-                        .upper
-                        .iter()
-                        .flatten()
-                        .map(|p| p.len().max(1))
-                        .max()
-                        .unwrap_or(1);
-                    m.dim * m.dim * max_len
-                })
-                .collect();
-            let mut order: Vec<usize> = (0..self.matrices.len()).collect();
-            order.sort_unstable_by(|&a, &b| costs[b].cmp(&costs[a]));
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let mats = &self.matrices;
-            let order_ref = &order;
-            let mut results: Vec<(usize, SampledColumns<T>)> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| -> Result<Vec<_>> {
-                        let mut out = Vec::new();
-                        loop {
-                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&i) = order_ref.get(k) else {
-                                return Ok(out);
-                            };
-                            out.push((i, sample_one(&mats[i])?));
-                        }
-                    }));
-                }
-                let mut all = Vec::with_capacity(mats.len());
-                for h in handles {
-                    all.extend(
-                        h.join()
-                            .unwrap_or_else(|_| Err("conversion worker panicked".into()))?,
-                    );
-                }
-                Result::Ok(all)
-            })?;
-            results.sort_unstable_by_key(|(i, _)| *i);
-            results.into_iter().map(|(_, b)| b).collect()
-        };
-
+        let (norm, blocks, workers) = self.sample_blocks(threads)?;
         let count = blocks.len();
         crate::write_sdpxb(&norm, &blocks, destination)?;
         Ok((count, workers))

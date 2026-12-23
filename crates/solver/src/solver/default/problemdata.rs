@@ -460,59 +460,20 @@ where
             operator = SampledOperator::new(linear, blocks)
                 .expect("presolve retains complete sampled blocks");
         }
-        // Each sampled block takes its first row's scale; blocks own disjoint
-        // rows, so they are rescaled in parallel (one division per row).
-        let e_changed = {
-            let eq = &mut self.equilibration;
-            let mut spans: Vec<(usize, usize, T)> = operator
-                .blocks()
-                .iter()
-                .map(|b| (b.row_start, b.row_count(), eq.e[b.row_start]))
-                .collect();
-            spans.sort_unstable_by_key(|s| s.0);
-            let mut rest = (&mut self.b[..], &mut eq.e[..], &mut eq.einv[..]);
-            let mut offset = 0;
-            let mut parts = Vec::with_capacity(spans.len());
-            for &(start, len, sigma) in &spans {
-                let (_, b) = std::mem::take(&mut rest.0).split_at_mut(start - offset);
-                let (_, e) = std::mem::take(&mut rest.1).split_at_mut(start - offset);
-                let (_, einv) = std::mem::take(&mut rest.2).split_at_mut(start - offset);
-                let (b, b_rest) = b.split_at_mut(len);
-                let (e, e_rest) = e.split_at_mut(len);
-                let (einv, einv_rest) = einv.split_at_mut(len);
-                rest = (b_rest, e_rest, einv_rest);
-                offset = start + len;
-                parts.push((b, e, einv, sigma));
-            }
-            let changed = std::sync::atomic::AtomicBool::new(false);
-            let rescale = |(b, e, einv, sigma): (&mut [T], &mut [T], &mut [T], T)| {
-                let mut local_changed = false;
-                for ((b, e), einv) in b.iter_mut().zip(e.iter_mut()).zip(einv.iter_mut()) {
-                    if *e != sigma {
-                        *b *= sigma / *e;
-                        *e = sigma;
-                        *einv = sigma.recip();
-                        local_changed = true;
-                    }
-                }
-                if local_changed {
-                    changed.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            };
-            match pool {
-                Some(p) if p.current_num_threads() > 1 => {
-                    use rayon::prelude::*;
-                    p.install(|| parts.into_par_iter().for_each(rescale))
-                }
-                _ => parts.into_iter().for_each(rescale),
-            }
-            changed.into_inner()
-        };
+        // Every sampled block covers one complete PSD cone, and Ruiz
+        // equilibration fills each PSD cone with its uniform block maximum
+        // on every iteration (and leaves identity scaling when disabled).
         let (d, e) = (&self.equilibration.d, &self.equilibration.e);
+        debug_assert!(operator.blocks().iter().all(|b| {
+            let sigma = e[b.row_start];
+            e[b.row_start..b.row_start + b.row_count()]
+                .iter()
+                .all(|&v| v == sigma)
+        }));
         operator.scale_with(d, e, |linear| lrscale_pooled(linear, e, Some(d), pool));
         // The condensed sampled solver only needs PSD column incidence.
         // Other forms must see real coefficients, including after rescaling.
-        if !skip_rematerialize || e_changed {
+        if !skip_rematerialize {
             self.A = CscMatrix::zeros((0, 0));
             self.A = operator.materialize_pooled(pool);
             omitted = 0;

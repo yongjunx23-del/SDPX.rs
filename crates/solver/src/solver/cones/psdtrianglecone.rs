@@ -1255,15 +1255,14 @@ fn mul_Wx_mat<T>(
     workmat1: &mut Matrix<T>,
     workmat2: &mut Matrix<T>,
     workmat3: &mut Matrix<T>,
-) -> bool
-where
+) where
     T: FloatT,
 {
     let (X, Y, tmp) = (workmat1, workmat2, workmat3);
     svec_to_mat(X, x);
 
     let __ts = crate::receipt::start();
-    let upper_only = if !T::IS_MPFR {
+    if !T::IS_MPFR {
         match is_transpose {
             MatrixShape::T => {
                 tmp.mul(X, &Rx.t(), T::one(), T::zero());
@@ -1274,8 +1273,10 @@ where
                 gemm_sym_upper(Y, tmp, Rx);
             }
         }
-        true
     } else {
+        // Both `congruence_exact_sym` and `pooled_gemm_sym` mirror the exact
+        // upper triangle into the lower triangle, so `upper_to_svec` is exact
+        // without redundant `(Y[i,j] + Y[j,i]) * 0.5` averaging.
         match is_transpose {
             MatrixShape::T => {
                 if !congruence_exact_sym(Y, Rx, false, X, None, cache_a) {
@@ -1290,13 +1291,8 @@ where
                 }
             }
         }
-        // Both `congruence_exact_sym` and `pooled_gemm_sym` mirror the exact
-        // upper triangle into the lower triangle, so `upper_to_svec` is exact
-        // without redundant `(Y[i,j] + Y[j,i]) * 0.5` averaging.
-        true
-    };
+    }
     crate::receipt::finish("cone_wprod", __ts);
-    upper_only
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1314,15 +1310,11 @@ fn mul_Wx_scratch<T>(
 ) where
     T: FloatT,
 {
-    let upper_only = mul_Wx_mat(is_transpose, x, Rx, cache_a, workmat1, workmat2, workmat3);
+    mul_Wx_mat(is_transpose, x, Rx, cache_a, workmat1, workmat2, workmat3);
     let Y = &*workmat2;
     if α == T::one() && β == T::zero() {
-        if upper_only {
-            upper_to_svec(y, Y);
-        } else {
-            mat_to_svec(y, Y);
-        }
-    } else if upper_only {
+        upper_to_svec(y, Y);
+    } else {
         let scale = if Y.ncols() > 1 {
             T::SQRT_2()
         } else {
@@ -1345,29 +1337,6 @@ fn mul_Wx_scratch<T>(
                     idx += 1;
                 }
                 y[idx] = α * src[col] + β * y[idx];
-                idx += 1;
-            }
-        }
-    } else {
-        let scale = if Y.ncols() > 1 {
-            T::FRAC_1_SQRT_2()
-        } else {
-            T::zero()
-        };
-        let beta_zero = β.is_zero();
-        let mut idx = 0;
-        for col in 0..Y.ncols() {
-            for row in 0..=col {
-                let entry = if row == col {
-                    Y[(row, col)]
-                } else {
-                    (Y[(row, col)] + Y[(col, row)]) * scale
-                };
-                y[idx] = if beta_zero {
-                    α * entry
-                } else {
-                    α * entry + β * y[idx]
-                };
                 idx += 1;
             }
         }
@@ -1517,7 +1486,7 @@ where
     if direction.is_empty() {
         return αmax;
     }
-    let upper_only = mul_Wx_mat(
+    mul_Wx_mat(
         if primal {
             MatrixShape::T
         } else {
@@ -1531,11 +1500,7 @@ where
         wm3,
     );
     if let Some(wv) = save_wv {
-        if upper_only {
-            upper_to_svec(wv, wm2);
-        } else {
-            mat_to_svec(wv, wm2);
-        }
+        upper_to_svec(wv, wm2);
     }
     // `wm2` already holds the symmetric matrix (upper triangle authoritative),
     // avoiding a redundant svec pack/unpack round-trip.

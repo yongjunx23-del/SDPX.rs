@@ -33,6 +33,7 @@ Quick start (zero-disk FFI + warm-start):
 """
 
 import ctypes
+import re
 import decimal
 import fractions
 import json
@@ -63,6 +64,15 @@ _SDPXB_FLAG_INDEX_U32 = 1 << 0
 _SDPXB_FLAG_SCALAR_WIRE = 1 << 1
 _SDPXB_FLAG_HAS_SETTINGS = 1 << 2
 _SDPXB_FLAG_HAS_SAMPLED = 1 << 3
+_SDPXB_FLAG_HAS_SAMPLED_META = 1 << 4
+_SDPXB_ALL_FLAGS = (
+    _SDPXB_FLAG_INDEX_U32
+    | _SDPXB_FLAG_SCALAR_WIRE
+    | _SDPXB_FLAG_HAS_SETTINGS
+    | _SDPXB_FLAG_HAS_SAMPLED
+    | _SDPXB_FLAG_HAS_SAMPLED_META
+)
+_SDPXB_MAX_JSON_BYTES = 16 * 1024 * 1024
 
 _WIRE_MAGIC = 0x53445058
 _WIRE_VERSION = 1
@@ -277,6 +287,14 @@ def _value_to_mp_parts(value, precision_bits):
                 mp_exp += 1
         return (-_MPFR_REGULAR_KIND if sign else _MPFR_REGULAR_KIND), mp_exp, q
 
+    if _np is not None and isinstance(value, _np.floating) and value.dtype.itemsize > 8:
+        raise TypeError(
+            "extended-precision NumPy float {!r} ({} bytes) would silently narrow to float64; "
+            "pass exact Fraction/Decimal/str or canonical wire bytes instead".format(
+                value.dtype, value.dtype.itemsize
+            )
+        )
+
     if isinstance(value, float) or (_np is not None and isinstance(value, _np.floating)):
         fval = float(value)
         if math.isnan(fval):
@@ -319,6 +337,97 @@ def _value_to_mp_parts(value, precision_bits):
     )
 
 
+_STRICT_DECIMAL_RE = re.compile(
+    r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$", re.ASCII
+)
+
+
+def _reject_extended_numpy_float(value):
+    if _np is None:
+        return
+    if isinstance(value, _np.ndarray):
+        if value.dtype.kind == "f" and value.dtype.itemsize > 8:
+            raise TypeError(
+                "extended-precision NumPy float array {!r} ({} bytes/element) would silently "
+                "narrow to float64; pass exact Fraction/Decimal/str or canonical wire bytes instead".format(
+                    value.dtype, value.dtype.itemsize
+                )
+            )
+        if value.dtype == object:
+            for x in value.flat:
+                _reject_extended_numpy_float(x)
+    elif isinstance(value, (list, tuple)):
+        for x in value:
+            _reject_extended_numpy_float(x)
+    elif isinstance(value, _np.floating) and value.dtype.itemsize > 8:
+        raise TypeError(
+            "extended-precision NumPy float {!r} ({} bytes) would silently narrow to float64; "
+            "pass exact Fraction/Decimal/str or canonical wire bytes instead".format(
+                value.dtype, value.dtype.itemsize
+            )
+        )
+
+
+def _reject_extended_numpy_in_sequence(seq):
+    if _np is None:
+        return
+    for x in seq:
+        _reject_extended_numpy_float(x)
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-standard JSON constant {token!r} is not permitted")
+
+
+def _validate_sampled_meta(sampled_meta, m, precision_bits=53, wire_scalars=False):
+    if isinstance(sampled_meta, (bytes, bytearray)):
+        raw = bytes(sampled_meta)
+        try:
+            obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid sampled_meta UTF-8 JSON: {exc}") from exc
+    elif isinstance(sampled_meta, dict):
+        obj = sampled_meta
+    else:
+        raise TypeError("sampled_meta must be a dict or UTF-8 JSON bytes")
+    if not isinstance(obj, dict):
+        raise ValueError("sampled_meta must be a JSON object")
+    oc = obj.get("objective_constant")
+    if not isinstance(oc, str) or _STRICT_DECIMAL_RE.fullmatch(oc) is None:
+        raise ValueError(
+            f"sampled_meta['objective_constant'] must be a strict ASCII decimal string (got {oc!r})"
+        )
+    try:
+        dec = decimal.Decimal(oc)
+    except decimal.InvalidOperation as exc:
+        raise ValueError(f"sampled_meta['objective_constant'] is not a valid decimal string: {oc!r}") from exc
+    if not dec.is_finite():
+        raise ValueError("sampled_meta['objective_constant'] must be finite")
+    if wire_scalars and int(precision_bits) == 53:
+        fval = float(oc)
+        if not math.isfinite(fval):
+            raise ValueError(f"sampled_meta['objective_constant'] overflows f64: {oc!r}")
+        if dec != 0 and fval == 0.0:
+            raise ValueError(f"sampled_meta['objective_constant'] underflows f64 to zero: {oc!r}")
+    ne = obj.get("num_equalities")
+    if isinstance(ne, bool) or not isinstance(ne, int) or ne < 0 or ne > m:
+        raise ValueError("sampled_meta['num_equalities'] must be an int in 0..=m")
+    grams = obj.get("grams")
+    if not isinstance(grams, list):
+        raise ValueError("sampled_meta['grams'] must be a list of gram layout objects")
+    for g in grams:
+        if not isinstance(g, dict):
+            raise ValueError("each entry in sampled_meta['grams'] must be an object")
+        for key in ("block_index", "parity", "row_start", "side"):
+            v = g.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"sampled_meta gram field {key!r} must be a non-negative int")
+    meta_bytes = json.dumps(obj, allow_nan=False).encode("utf-8")
+    if len(meta_bytes) > _SDPXB_MAX_JSON_BYTES:
+        raise ValueError("sampled metadata JSON exceeds 16 MiB .sdpxb limit")
+    return meta_bytes
+
+
 def encode_wire(values, precision_bits):
     """Encode an iterable of numeric scalars into SDPX canonical LE wire bytes.
 
@@ -328,8 +437,14 @@ def encode_wire(values, precision_bits):
     """
     precision_bits = int(precision_bits)
     if precision_bits == 53:
+        _reject_extended_numpy_float(values)
         if _np is not None:
-            arr = _np.ascontiguousarray(values, dtype="<f8")
+            if isinstance(values, _np.ndarray):
+                arr = _np.ascontiguousarray(values, dtype="<f8")
+                return arr.tobytes()
+            vals = list(values)
+            _reject_extended_numpy_in_sequence(vals)
+            arr = _np.ascontiguousarray(vals, dtype="<f8")
             return arr.tobytes()
         vals = list(values)
         return struct.pack("<{}d".format(len(vals)), *vals)
@@ -451,8 +566,9 @@ def write_sdpxb(
     index_u32=True,
     precision_bits=53,
     wire_scalars=False,
+    sampled_meta=None,
 ):
-    """Write a conic problem to SDPX's compact binary `.sdpxb` format.
+    """Write a conic problem to SDPX's compact binary `.sdpxb` (v1.0) format.
 
     Parameters
     ----------
@@ -476,6 +592,9 @@ def write_sdpxb(
         If False, store raw IEEE-754 `f64` (8 bytes/scalar; loadable into any
         solver precision). If True, store canonical SDPX binary wire scalars
         for exact lossless `precision_bits` MPFR input.
+    sampled_meta : dict or bytes or None, optional
+        Optional sampled recovery metadata (JSON-serializable dict or UTF-8
+        JSON bytes, e.g. `{"objective_constant": ..., "num_equalities": ..., "grams": ...}`).
     """
     pm, pn, p_cp, p_ri, p_nz = _extract_csc(P)
     am, an, a_cp, a_ri, a_nz = _extract_csc(A)
@@ -492,7 +611,14 @@ def write_sdpxb(
     sampled = list(sampled) if sampled else []
     settings_bytes = b""
     if settings is not None:
-        settings_bytes = json.dumps(settings).encode("utf-8")
+        settings_bytes = json.dumps(settings, allow_nan=False).encode("utf-8")
+        if len(settings_bytes) > _SDPXB_MAX_JSON_BYTES:
+            raise ValueError("settings JSON exceeds 16 MiB .sdpxb limit")
+    meta_bytes = None
+    if sampled_meta is not None:
+        meta_bytes = _validate_sampled_meta(
+            sampled_meta, m, precision_bits=precision_bits, wire_scalars=wire_scalars
+        )
 
     flags = 0
     if use_u32:
@@ -508,6 +634,8 @@ def write_sdpxb(
         flags |= _SDPXB_FLAG_HAS_SETTINGS
     if sampled:
         flags |= _SDPXB_FLAG_HAS_SAMPLED
+    if meta_bytes is not None:
+        flags |= _SDPXB_FLAG_HAS_SAMPLED_META
 
     header = struct.pack(
         "<8sIIQQQQQQQQ",
@@ -524,33 +652,40 @@ def write_sdpxb(
         len(settings_bytes),
     )
 
-    with open(str(path), "wb") as f:
-        f.write(header)
-        for c in cones:
-            f.write(struct.pack("<IIQ", c.kind, c.aux, c.dim))
-        f.write(_pack_indices(p_cp, use_u32))
-        f.write(_pack_indices(p_ri, use_u32))
-        f.write(_pack_scalars(p_nz, precision_bits, wire_scalars))
-        f.write(_pack_scalars(q, precision_bits, wire_scalars))
-        f.write(_pack_indices(a_cp, use_u32))
-        f.write(_pack_indices(a_ri, use_u32))
-        f.write(_pack_scalars(a_nz, precision_bits, wire_scalars))
-        f.write(_pack_scalars(b, precision_bits, wire_scalars))
-        for blk in sampled:
-            f.write(
-                struct.pack(
-                    "<QQQQQ",
-                    blk.row_start,
-                    blk.column_start,
-                    blk.dim,
-                    blk.basis_rows,
-                    blk.basis_cols,
-                )
+    # Encode and validate all payloads BEFORE opening/truncating the destination file.
+    chunks = [header]
+    for c in cones:
+        chunks.append(struct.pack("<IIQ", c.kind, c.aux, c.dim))
+    chunks.append(_pack_indices(p_cp, use_u32))
+    chunks.append(_pack_indices(p_ri, use_u32))
+    chunks.append(_pack_scalars(p_nz, precision_bits, wire_scalars))
+    chunks.append(_pack_scalars(q, precision_bits, wire_scalars))
+    chunks.append(_pack_indices(a_cp, use_u32))
+    chunks.append(_pack_indices(a_ri, use_u32))
+    chunks.append(_pack_scalars(a_nz, precision_bits, wire_scalars))
+    chunks.append(_pack_scalars(b, precision_bits, wire_scalars))
+    for blk in sampled:
+        chunks.append(
+            struct.pack(
+                "<QQQQQ",
+                blk.row_start,
+                blk.column_start,
+                blk.dim,
+                blk.basis_rows,
+                blk.basis_cols,
             )
-            f.write(_pack_scalars(blk.basis, precision_bits, wire_scalars))
-            f.write(_pack_scalars(blk.weights, precision_bits, wire_scalars))
-        if settings_bytes:
-            f.write(settings_bytes)
+        )
+        chunks.append(_pack_scalars(blk.basis, precision_bits, wire_scalars))
+        chunks.append(_pack_scalars(blk.weights, precision_bits, wire_scalars))
+    if settings_bytes:
+        chunks.append(settings_bytes)
+    if meta_bytes is not None:
+        chunks.append(struct.pack("<Q", len(meta_bytes)))
+        chunks.append(meta_bytes)
+
+    with open(str(path), "wb") as f:
+        for chunk in chunks:
+            f.write(chunk)
 
 
 def read_sdpxb(path, as_fraction=False):
@@ -572,9 +707,32 @@ def read_sdpxb(path, as_fraction=False):
         sampled_count,
         settings_len,
     ) = struct.unpack_from("<8sIIQQQQQQQQ", data, 0)
+    if flags & ~_SDPXB_ALL_FLAGS:
+        raise ValueError("unsupported .sdpxb header flags: {:#x}".format(flags))
     use_u32 = bool(flags & _SDPXB_FLAG_INDEX_U32)
     is_wire = bool(flags & _SDPXB_FLAG_SCALAR_WIRE)
-    prec = (s_tag & ((1 << 20) - 1)) if is_wire else 53
+    has_settings = bool(flags & _SDPXB_FLAG_HAS_SETTINGS)
+    has_sampled = bool(flags & _SDPXB_FLAG_HAS_SAMPLED)
+    has_meta = bool(flags & _SDPXB_FLAG_HAS_SAMPLED_META)
+    if (settings_len > 0) != has_settings:
+        raise ValueError("inconsistent .sdpxb settings flag and length")
+    if settings_len > _SDPXB_MAX_JSON_BYTES:
+        raise ValueError("settings JSON exceeds 16 MiB .sdpxb limit")
+    if (sampled_count > 0) != has_sampled:
+        raise ValueError("inconsistent .sdpxb sampled flag and block count")
+    if is_wire:
+        prec = s_tag & ((1 << 20) - 1)
+        try:
+            expected_tag = wire_tag(prec)
+            expected_bytes = wire_size(prec)
+        except ValueError as exc:
+            raise ValueError("invalid .sdpxb scalar wire header") from exc
+        if s_tag != expected_tag or s_bytes != expected_bytes:
+            raise ValueError("inconsistent .sdpxb scalar wire tag or width")
+    else:
+        if s_bytes != 8 or s_tag != 0:
+            raise ValueError("invalid raw f64 scalar header in .sdpxb")
+        prec = 53
     pos = [80]
 
     def take_bytes(nb):
@@ -621,6 +779,14 @@ def read_sdpxb(path, as_fraction=False):
     if settings_len > 0:
         settings = json.loads(take_bytes(settings_len).decode("utf-8"))
 
+    sampled_meta = None
+    if has_meta:
+        (meta_len,) = struct.unpack("<Q", take_bytes(8))
+        if meta_len > _SDPXB_MAX_JSON_BYTES:
+            raise ValueError("sampled metadata JSON exceeds 16 MiB .sdpxb limit")
+        if meta_len > 0:
+            sampled_meta = json.loads(take_bytes(meta_len).decode("utf-8"))
+
     if pos[0] != len(data):
         raise ValueError("unexpected trailing bytes in .sdpxb file")
 
@@ -636,6 +802,7 @@ def read_sdpxb(path, as_fraction=False):
         "cones": cones,
         "sampled": sampled,
         "settings": settings,
+        "sampled_meta": sampled_meta,
     }
 
 
@@ -755,6 +922,7 @@ def load_library(lib_path=None):
     root = os.path.dirname(here)
     for base in (
         os.path.join(root, "target", "release"),
+        os.path.join(root, "target", "fast"),
         os.path.join(root, "target", "debug"),
         here,
         root,
@@ -794,6 +962,12 @@ def load_library(lib_path=None):
 
     lib.sdpx_default_settings_v5.argtypes = [ctypes.POINTER(_SdpxSettings)]
     lib.sdpx_default_settings_v5.restype = c_i32
+
+    lib.sdpx_mpi_world_size.argtypes = []
+    lib.sdpx_mpi_world_size.restype = c_i32
+
+    lib.sdpx_mpi_finalize.argtypes = []
+    lib.sdpx_mpi_finalize.restype = c_i32
 
     lib.sdpx_wire_info.argtypes = [c_u32, ctypes.POINTER(c_u64), ctypes.POINTER(c_u32)]
     lib.sdpx_wire_info.restype = c_i32
@@ -836,6 +1010,12 @@ def load_library(lib_path=None):
     lib.sdpx_warm_start_from.argtypes = [c_void_p, c_void_p]
     lib.sdpx_warm_start_from.restype = c_i32
 
+    lib.sdpx_set_initial_primal.argtypes = [c_void_p, ctypes.POINTER(_SdpxScalars)]
+    lib.sdpx_set_initial_primal.restype = c_i32
+
+    lib.sdpx_set_max_correctors.argtypes = [c_void_p, c_u32]
+    lib.sdpx_set_max_correctors.restype = c_i32
+
     lib.sdpx_solve.argtypes = [c_void_p]
     lib.sdpx_solve.restype = c_i32
 
@@ -848,6 +1028,14 @@ def load_library(lib_path=None):
 
     lib.sdpx_get_info.argtypes = [c_void_p, ctypes.POINTER(_SdpxInfo)]
     lib.sdpx_get_info.restype = c_i32
+
+    lib.sdpx_get_solver_name.argtypes = [
+        c_void_p,
+        ctypes.c_char_p,
+        c_u64,
+        ctypes.POINTER(c_u64),
+    ]
+    lib.sdpx_get_solver_name.restype = c_i32
 
     lib.sdpx_result_f64.argtypes = [
         c_void_p,
@@ -910,8 +1098,9 @@ def _make_scalars(values, precision_bits, keepalive):
         return sc
 
     if _np is not None and isinstance(values, _np.ndarray):
+        _reject_extended_numpy_float(values)
         kind = values.dtype.kind
-        # Keep the zero-copy binary64 path for actual floating-point arrays,
+        # Keep the zero-copy binary64 path for actual <=64-bit floating-point arrays,
         # for 53-bit solves, and for <=32-bit integer arrays (exact in f64).
         if kind == "f" or (kind in ("i", "u") and (precision_bits == 53 or values.dtype.itemsize <= 4)):
             arr = _np.ascontiguousarray(values, dtype=ctypes.c_double)
@@ -936,6 +1125,10 @@ def _make_scalars(values, precision_bits, keepalive):
         sc.f64 = None
         sc.wire = None
         return sc
+
+    # Reject extended-precision NumPy floats on ALL precisions (including 53-bit)
+    # so callers never silently narrow longdouble/float128 values to float64.
+    _reject_extended_numpy_in_sequence(seq)
 
     # Classify the entire sequence so a leading int/float never downgrades
     # later Decimal/Fraction/str/mpf/wide-int entries to binary64.
@@ -1218,6 +1411,27 @@ class Solver(object):
         """
         _check(self._lib, self._lib.sdpx_warm_start_from(self._handle, src._handle))
 
+    def set_initial_primal(self, x):
+        """Set an original-coordinate primal start (LP/SOCP only) in working precision."""
+        keepalive = []
+        c_x = _make_scalars(x, self._precision_bits, keepalive)
+        _check(self._lib, self._lib.sdpx_set_initial_primal(self._handle, ctypes.byref(c_x)))
+
+    def set_max_correctors(self, limit):
+        """Set extra Gondzio corrections per step (`0` disables, `None` or `0xFFFFFFFF` restores automatic)."""
+        val = 0xFFFFFFFF if limit is None else int(limit)
+        if val < 0 or val > 0xFFFFFFFF:
+            raise ValueError("max_correctors limit must fit in uint32 (0..=4294967295)")
+        _check(self._lib, self._lib.sdpx_set_max_correctors(self._handle, val))
+
+    def solver_name(self):
+        """Return the active KKT factorization name (e.g. `qdldl`, `arrow`, `condensed_dense_block`)."""
+        req = ctypes.c_uint64()
+        _check(self._lib, self._lib.sdpx_get_solver_name(self._handle, None, 0, ctypes.byref(req)))
+        buf = ctypes.create_string_buffer(max(req.value, 1))
+        _check(self._lib, self._lib.sdpx_get_solver_name(self._handle, buf, len(buf), ctypes.byref(req)))
+        return buf.value.decode("utf-8", errors="replace")
+
     def info(self):
         """Return solver status and summary statistics as a dict."""
         raw = _SdpxInfo()
@@ -1305,6 +1519,24 @@ class Solver(object):
             "gap_abs": vals[n + 2 * m + 4],
             "gap_rel": vals[n + 2 * m + 5],
         }
+
+
+def mpi_world_size(lib_path=None):
+    """Initialize optional MPI and return active world size (`1` in serial).
+
+    Note: calling this may initialize MPI if not already initialized by the host.
+    """
+    lib = load_library(lib_path)
+    rc = lib.sdpx_mpi_world_size()
+    if rc < 0:
+        _check(lib, rc)
+    return int(rc)
+
+
+def mpi_finalize(lib_path=None):
+    """Explicit application-level MPI finalization (no-op if host owns MPI)."""
+    lib = load_library(lib_path)
+    _check(lib, lib.sdpx_mpi_finalize())
 
 
 def solve_angle_scan(P, q_sequence, A, b, cones, **solver_kwargs):

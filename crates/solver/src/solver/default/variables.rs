@@ -74,8 +74,7 @@ impl<T> DefaultVariables<T>
 where
     T: FloatT,
 {
-    /// Write the iterate to a checkpoint file (`SDPXCKP3`, or `SDPXCKP4` when
-    /// exact row automorphisms are active).
+    /// Write the iterate to a checkpoint file (`SDPXCKP1`).
     pub fn write_checkpoint(
         &self,
         data: &DefaultProblemData<T>,
@@ -253,7 +252,7 @@ where
             iter,
             presolved: data.presolver.is_some(),
             fixed_tau: self.fixed_tau,
-            cones: Some(data.cones.clone()),
+            cones: data.cones.clone(),
             tau: self.τ,
             kappa: self.κ,
             c: eq.c,
@@ -909,45 +908,6 @@ where
         self.κ += α * step.κ;
     }
 
-    pub(crate) fn add_step_with_pool(
-        &mut self,
-        step: &Self,
-        α: T,
-        pool: Option<std::sync::Arc<rayon::ThreadPool>>,
-    ) {
-        let Some(pool) = pool else {
-            self.add_step(step, α);
-            return;
-        };
-        // Elementwise axpby on disjoint chunks — every element uses the
-        // identical expression as the serial path, so results are bitwise
-        // identical.  The scalar τ/κ updates stay sequential.
-        const CHUNK: usize = 2048;
-        fn par_axpby<T: FloatT>(y: &mut [T], a: T, x: &[T], b: T) {
-            y.par_chunks_mut(CHUNK)
-                .zip(x.par_chunks(CHUNK))
-                .for_each(|(y, x)| {
-                    for (y, x) in y.iter_mut().zip(x) {
-                        *y = a * (*x) + b * (*y);
-                    }
-                });
-        }
-        let (x, s, z) = (&mut self.x, &mut self.s, &mut self.z);
-        pool.install(|| {
-            rayon::join(
-                || par_axpby(x, α, &step.x, T::one()),
-                || {
-                    rayon::join(
-                        || par_axpby(s, α, &step.s, T::one()),
-                        || par_axpby(z, α, &step.z, T::one()),
-                    )
-                },
-            );
-        });
-        self.τ += α * step.τ;
-        self.κ += α * step.κ;
-    }
-
     pub(crate) fn advance_from(
         &mut self,
         prev: &mut Self,
@@ -955,13 +915,12 @@ where
         α: T,
         pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) {
-        let same = |a: &[T], b: &[T]| a.len() == b.len();
-        let shaped = same(&self.x, &prev.x) && same(&self.s, &prev.s) && same(&self.z, &prev.z);
-        if !shaped {
-            prev.copy_from(self);
-            self.add_step_with_pool(step, α, pool);
-            return;
-        }
+        assert_eq!(self.x.len(), prev.x.len());
+        assert_eq!(self.s.len(), prev.s.len());
+        assert_eq!(self.z.len(), prev.z.len());
+        assert_eq!(self.x.len(), step.x.len());
+        assert_eq!(self.s.len(), step.s.len());
+        assert_eq!(self.z.len(), step.z.len());
         // The current buffers become the previous iterate, and the step is
         // written into the other ones with `add_step`'s expression (avoids
         // copying `self` into `prev` on both serial and pooled paths).

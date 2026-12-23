@@ -1333,7 +1333,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // collective. Merge the flag before any rank leaves the call.
         let valid = match world {
             // Every rank must enter the collective, including a failing owner.
-            Some(w) => w.allreduce_max_f64(if valid { 0.0 } else { 1.0 }) == 0.0,
+            Some(w) => w.all_true(valid),
             None => valid,
         };
         if !valid {

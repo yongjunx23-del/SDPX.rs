@@ -160,11 +160,12 @@ def parse(argv):
             p.add_argument("--guard-prec", type=positive)
         else:
             p.add_argument(
-                "--input", help="PMP XML/JSON or sampled directory. Omit for the Rust navigator."
+                "--input",
+                help="PMP file (.pmpb, .json, or .xml). Omit to forward to SDPX_NAVIGATOR.",
             )
             p.epilog = (
-                "Use --generate-single --help or --generate-mixed --help to generate a PMP. "
-                "Use --nav-help for in-memory island tracing."
+                "Pass --input FILE.{pmpb,json,xml} for fixed PMP solves, or set "
+                "SDPX_NAVIGATOR to a CFT-bootstrap-play binary (`cft-bootstrap`)."
             )
     a = parser.parse_args(argv)
     a.solve |= not a.export
@@ -228,7 +229,19 @@ def navigator(argv):
     # the standalone `CFT-bootstrap-play` repository (`cft-bootstrap`).
     exe = os.environ.get("SDPX_NAVIGATOR")
     if exe and Path(exe).is_file():
-        os.execv(exe, [exe, *["--help" if s == "--nav-help" else s for s in argv]])
+        forwarded = []
+        i = 0
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--profile":
+                i += 2
+                continue
+            if arg.startswith("--profile="):
+                i += 1
+                continue
+            forwarded.append("--help" if arg == "--nav-help" else arg)
+            i += 1
+        os.execv(exe, [exe, *forwarded])
     raise ValueError(
         "The CFT bootstrap generator, Navigator, and Skydive engines have moved to "
         "https://github.com/yongjunx23-del/CFT-bootstrap-play (`cft-bootstrap`). "

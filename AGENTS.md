@@ -14,9 +14,8 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   solver (`solver/default`, `mpi.rs`), cones (`solver/cones`), augmented &
   condensed KKT solvers (`solver/kkt`), sampled PSD operators (`solver/sampled`),
   dense/RNS-BLAS (`algebra/dense/blas`), CLI.
-- `crates/pmp` — PMP JSON/XML reader, `sdpx-pmp2sdp` converter, and
-  `sdpx-bootstrap` postprocessing (`spectrum`, `certify`, `sdpb-out`,
-  `approx-objective`).
+- `crates/pmp` — Binary `.pmpb`, JSON, and XML PMP reader plus `sdpx-pmp2sdp`
+  converter to canonical binary `.sdpxb` (v1.0).
 - `crates/ffi` — C ABI (`libsdpx.so`, header in `include/sdpx.h`).
 
 ## Engineering Rules
@@ -55,8 +54,8 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Cluster Release Layout (`~/projects/SDPX.rs`)
 
 - Immutable releases live in `~/projects/SDPX.rs/releases/<commit>/` with
-  `source/target/release/{sdpx,sdpx-bootstrap,sdpx-pmp2sdp,libsdpx.so}`,
-  `source.tar.gz`, `deployment.json`, and `abi-smoke`.
+  `source/target/release/{sdpx,sdpx-pmp2sdp,libsdpx.so}`,
+  `source.tar.gz`, `deployment.json`, and `SHA256SUMS`.
 - `~/projects/SDPX.rs/current` symlinks to the active `releases/<commit>/source`.
 - Never mutate an existing release directory in place; publish a new release
   and atomically swap `current` after cluster tests and smoke checks pass.

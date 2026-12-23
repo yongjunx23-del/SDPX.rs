@@ -112,11 +112,28 @@ where
         if op.linear().rowval != d.A.rowval {
             return Ok(false);
         }
+        // Validate unscaled coefficient range first (matching cold `new_sampled`),
+        // then validate again under the existing equilibration (returning
+        // `Ok(false)` if reusing old scaling causes a nonzero weight to underflow
+        // to zero or pushes any coefficient out of range).
+        op.validated_max_entry()
+            .map_err(|e| SolverError::SampledInput(e.to_string()))?;
         let eq = &d.equilibration;
         op.scale(&eq.d, &eq.e);
-        let peak = op.max_entry();
+        let scaled_weight_underflow = op.blocks().iter().zip(&p.sampled).any(|(scaled, raw)| {
+            scaled
+                .weights
+                .iter()
+                .zip(&raw.weights)
+                .any(|(sw, rw)| !rw.is_zero() && sw.is_zero())
+        });
+        if scaled_weight_underflow {
+            return Ok(false);
+        }
+        let Ok(peak) = op.validated_max_entry() else {
+            return Ok(false);
+        };
         let valid = peak.is_finite()
-            && op.linear().nzval.iter().all(|v| v.is_finite())
             && p.q
                 .iter()
                 .zip(&eq.d)

@@ -19,6 +19,15 @@ iteration-limited runs and diagnostics.
   `sdpx_qr_factor_wire`, `dev-precisions`, `sdp-accelerate`, `enum_dispatch`,
   dead Clarabel legacy APIs/settings, and obsolete examples/docs; unified
   `benchmarks/build.py` and de-monomorphized hot closure/frontend codegen.
+- Architecture hardening and simplification: eliminated dead multi-GiB MPFR
+  `SparseParallel` allocation in `DirectLinearSolver::set_residual_pool` and
+  unused ORE pattern index allocation; added coefficient-range validation to
+  `try_update_sampled`; fixed XML multi-worker channel-ownership deadlock;
+  centralized `.sdpxb` constants/header probing with 16 MiB metadata enforcement
+  and automatic CLI wire-precision detection; completed Python ABI v5 bindings
+  with `.sdpxb` sampled metadata support and extended-precision NumPy rejection;
+  added incremental `DistBorder2D` leaf-product release; split optional `pmp`
+  feature (kept enabled by default) and refreshed repository documentation.
 
 ## [1.0.0] - 2026-12-15
 

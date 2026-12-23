@@ -4,8 +4,8 @@ SDPX is one homogeneous self-dual (HSD) interior-point engine, derived from
 Clarabel.rs, generic over the scalar
 `FloatT = Scalar + BlasFloatT + LDLConfiguration`. The same code serves
 Float64 and every MPFR width. The native Rust API, the `sdpx` CLI and the C
-ABI are thin frontends over it; the PMP converter only produces inputs and
-audits or postprocesses solutions.
+ABI are thin frontends over it; `crates/pmp` converts polynomial matrix programs
+(`.pmpb`/JSON/XML) into canonical binary `.sdpxb` inputs.
 
 This file describes the design. Working rules and numerical contracts are in
 [AGENTS.md](../AGENTS.md).
@@ -14,19 +14,17 @@ This file describes the design. Working rules and numerical contracts are in
 
 | Crate | Responsibility |
 |---|---|
-| `crates/arithmetic` | `Scalar` trait, `MpFloat<N>` (MPFR value with owned limbs), inline rounded arithmetic, `exactdot`, decimal and wire formats. |
+| `crates/arithmetic` | `Scalar` trait, `MpFloat<N>` (MPFR value with owned limbs), inline rounded arithmetic, `exactdot`, `sampled_cert`, shared `.sdpxb` constants, decimal and wire formats. |
 | `crates/solver` | Generic solver, native Rust API, shared pre-monomorphized frontend dispatch (`PrecompiledSolver`) and the `sdpx` CLI. |
-| `crates/pmp` | PMP JSON/XML reader, `sdpx-pmp2sdp` converter to sampled SDP inputs, and `sdpx-bootstrap` postprocessing (`spectrum`, `certify`, `sdpb-out`, `approx-objective`). |
+| `crates/pmp` | Binary `.pmpb`, JSON, and XML PMP reader plus `sdpx-pmp2sdp` converter to canonical binary `.sdpxb` (v1.0) inputs. |
 | `crates/ffi` | C ABI and prepared handles; header in `include/sdpx.h`. |
 
-PMP conversion streams blocks and writes rows directly. Each worker releases
-the parsed/generated basis after both parity arrays are written, before
-building normalized `c`/`B` coefficients. Resampling borrows the original
-polynomial coefficients; only the replacement sampling metadata is owned.
-Repeated and nearby prefactor poles are isolated through derivative roots;
-valid supplied samples are retained when inference is unavailable. Automatic
-workers budget the largest block's precision-dependent workspace against
-half the effective host, cgroup or PBS memory allocation.
+PMP conversion samples blocks in parallel (LPT-ordered for `.pmpb`/JSON and
+single-pass streaming for XML) and emits a single compact `.sdpxb` (v1.0)
+binary file with embedded sampled recovery metadata. Resampling borrows the
+original polynomial coefficients; only the replacement sampling metadata is
+owned. Repeated and nearby prefactor poles are isolated through derivative
+roots; valid supplied samples are retained when inference is unavailable.
 
 ## Solver modules
 
@@ -349,8 +347,10 @@ columns (adjoint) or by its entry-holding rows (forward). Sharded, pooled and
 serial sparse products use the same per-output arithmetic, so results do not
 depend on the thread count. The generic `arrow` backend distributes its leaves:
 each rank factors a cost-balanced contiguous range of leaves, the border Schur
-complement is summed in rank order and factored on every rank, and solves gather
-the leaf solutions. Exact refinement residual rows are split across ranks by work.
+complement is assembled in rank order (replicated for moderate borders or 2D
+block-cyclic distributed via `DistBorder2D` on large multi-node grids), and
+solves gather the leaf solutions. Exact refinement residual rows are split
+across ranks by work.
 
 ## Build features
 
@@ -363,7 +363,8 @@ Accelerate on macOS and the system dynamic OpenBLAS on other Unix targets
 |---|---|
 | `sdp-openblas` | Opt-in source-built/static OpenBLAS via `openblas-src` (solver and FFI crates). |
 | `system-gmp` | Link system GMP/MPFR libraries via `gmp-mpfr-sys/use-system-libs` instead of building from source. |
-| `serde` (solver default) | JSON input, output and settings; required by `sdpx`. |
+| `serde` (solver default) | JSON and `.sdpxb` input, output, and settings; required by `sdpx`. |
+| `pmp` (solver default) | In-memory PMP numeric sampling helpers (`sampled_from_numeric`, depends on `sdpx-pmp`). |
 | `all-precisions` | Frontend MPFR dispatch for 128–2048 bits in steps of 64 (default: 128, 256, 512, 1024). Native `MpFloat<N>` types are unaffected. |
 
 The converter dispatches only MPFR widths. Build and verification commands

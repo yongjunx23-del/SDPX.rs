@@ -30,10 +30,8 @@ the JSON version with the default precisions and available generator modes.
 | `sdp_su2_lym` | SDP, lattice SU(2) | plaquette | `--dim`, `--L` or `--lambda` |
 | `sdp_matrix_quartic` | SDP, massive planar singlet | ground energy $E_0/N^2$ | `--L` |
 | `ore_thermal_mqm` | ORE, ungauged massive planar Gibbs state | internal energy $E(\beta)/N^2$ | `--L`, `--beta` |
-| `pmp_ising3d --generate-single` | PMP generation | stress tensor | `--lambda`, `--l-max`, `--k-max` |
-| `pmp_ising3d --generate-mixed` | PMP generation | mixed-correlator feasibility | `--lambda`, scalar dimensions |
-| `pmp_ising3d --input FILE` | fixed PMP | supplied objective | supplied truncation |
-| `pmp_ising3d` | repeated PMP, Rust navigator | zero contour in $(\Delta_\sigma,\Delta_\epsilon)$ | `--lambda`, `--nav-tol` |
+| `pmp_ising3d --input FILE` | fixed PMP (`.pmpb`, `.json`, `.xml`) | supplied objective | supplied truncation |
+| `pmp_ising3d` | external CFT bootstrap bridge (`SDPX_NAVIGATOR`) | zero contour in $(\Delta_\sigma,\Delta_\epsilon)$ | forwarded to `cft-bootstrap` |
 
 ## Generate, solve and replay
 
@@ -48,7 +46,7 @@ python3 benchmarks/bench.py sdp_matrix_quartic --read h.sdpxb --threads 8
   `FILE.bench.json` alongside each export to preserve the sign, objective
   offset and precision on replay. A bare conic file has only the solver's
   objective convention. Use `--read` for a saved problem and `--input` for a
-  PMP (XML, JSON or a sampled directory).
+  PMP (`.pmpb`, `.json`, or `.xml`).
 * `--bound lower|upper` refers to the physical quantity. Most models support
   `--precision 53|128|256|512|1024`, `--threads N`, `--tol-feas`, `--tol-gap`,
   `--max-iter` and `--settings FILE`. Use `MODEL --help` for model defaults.
@@ -163,88 +161,27 @@ python3 benchmarks/bench.py ore_thermal_mqm --L 8 --mass 1 --lambda 1 --beta 1 \
 python3 benchmarks/matrix_certificate.py energy.json
 ```
 
-## Single-correlator Ising PMP
+## Fixed PMP benchmarks and external CFT bootstrap bridge
 
-Generate the squared stress-tensor OPE coefficient bound for four identical
-scalars in three dimensions. The first argument after `pmp_ising3d` selects
-the generator. It writes one scalar polynomial vector per even spin.
-Use a `.json` extension to retain the stress-tensor normalization at
-$(\Delta,\ell)=(3,2)$ or `.xml` to eliminate it in the generator and include
-the sampling grid, weights and polynomial basis. Use the same file for both
-solvers.
+Convert any `.pmpb`, `.json`, or `.xml` PMP directly into canonical binary
+`.sdpxb` with `sdpx-pmp2sdp` or pass `--input FILE` to `benchmarks/bench.py`:
 
 ```sh
-python3 benchmarks/bench.py pmp_ising3d --generate-single --lambda 27 --l-max 50 \
-  --k-max 60 --delta-sigma 0.5181489 --scalar-gap 1.412625 \
-  --precision 1216 --threads 64 --output single27.xml
-target/release/sdpx-pmp2sdp --input single27.xml --output single27_sdp --precision 1024 --threads 64
+target/release/sdpx-pmp2sdp --input mixed27.xml --output mixed27.sdpxb --precision 1024 --threads 64
+python3 benchmarks/bench.py pmp_ising3d --input mixed27.xml --precision 1024 --threads 64
 ```
 
-Use `--lambda 35 --l-max 70` for the larger case. The cutoff includes all
-odd-$m$ derivatives with $m+2n\leq\Lambda$ and both endpoints of
-$\ell=0,2,\ldots,\ell_{\max}$. Generation supports 768, 1024 or 1216 bits.
-Conversion at a higher precision preserves the accuracy of the supplied
-coefficients. To isolate a change in the spin set, generate once with the
-largest cutoff and take prefixes of `PositiveMatrixWithPrefactorArray`.
-The radial recursion itself uses the maximum spin to size its intermediate
-tables. The JSON retains the damped rational prefactors and lets the
-converter choose a sampling rule. Legacy XML can specify a different grid.
-
-## Mixed Ising PMP with a free OPE ratio
-
-The mixed-correlator generator uses a zero objective, identity normalization
-and a scalar gap of 3 in both parity sectors. It leaves the ratio
-$\lambda_{\epsilon\epsilon\epsilon}/\lambda_{\sigma\sigma\epsilon}$ free.
-The isolated even and odd contributions enter a single $2\times2$ matrix
-with their respective $(4\rho)^\Delta$ prefactors. The navigator uses the
-same matrix positivity condition.
-
-```sh
-python3 benchmarks/bench.py pmp_ising3d --generate-mixed --lambda 27 --precision 1216 \
-  --delta-sigma 0.5181489 --delta-epsilon 1.412625 \
-  --threads 64 --output mixed27.xml
-target/release/sdpx-pmp2sdp --input mixed27.xml --output mixed27_sdp --precision 1024 --threads 64
-```
-
-The 1216-bit generator uses $k_{\max}=40$ and spins 0 through 64,
-followed by 67, 68, 71, 72, 75, 76, 79, 80, 83, 84, 87 and 88.
-At $\Lambda=27$ there are 525 components and 117 blocks, comprising 39
-matrix continua, 77 scalar continua and one isolated matrix.
-Use `--lambda 11` for a small input with spins 0 through 8, or
-`--lambda 35` for a larger derivative set. XML includes the normalization
-elimination, sample points, positive weights and bilinear basis. Generation
-and solve precision are independent. Give the same XML to each converter.
-
-## Ising navigator
-
-Omit `--input` to run the [Rust navigator](pmp_ising3d/ising3d_navigator_rs/)
-or call `target/release/ising3d_navigator` directly. Use `--nav-help` for
-the full CLI. Each saved point is a sampled conic problem.
-
-```sh
-python3 benchmarks/bench.py pmp_ising3d --lambda 11 --mode point --precision 512 --export one.sdpxb --solve
-python3 benchmarks/bench.py pmp_ising3d --lambda 11 --check-optimum --threads 16 --result gradient.json
-python3 benchmarks/bench.py pmp_ising3d --lambda 19 --precision 512 --threads 64 --certify --result island.json
-```
-
-The cutoff is inclusive, $m+2n\le\Lambda$, with $\Lambda=11,19,27$.
-A typed sampling grid feeds a reusable solver. The envelope derivative
-holds the physical functional fixed and differentiates the crossing vector
-and normalization together. See [Navigator Function for the Conformal
-Bootstrap](https://arxiv.org/abs/2104.09518). The optional 1D Chebyshev
-cache for $g_2,g_3$ depends only on $\Delta_\epsilon-\Delta_\sigma$.
-Use `--cheb-nodes 0` for a direct baseline. `--cruise-precision 256` and
-looser search tolerances apply only to predictions. Boundary acceptance
-uses direct recursion, target precision and the original-coordinate audit.
-`--certify` adds opposite-sign checks on both normal offsets. The
-certificates apply to the truncated bootstrap, not the infinite CFT.
-`--replay island.json` holds the coordinates fixed for an A/B timing.
+The standalone 3D Ising PMP generators, Navigator, and Skydive engines now live
+in [CFT-bootstrap-play](https://github.com/yongjunx23-del/CFT-bootstrap-play)
+(`cft-bootstrap`). Set `SDPX_NAVIGATOR=/path/to/cft-bootstrap` if you want
+`benchmarks/bench.py pmp_ising3d` (without `--input`) or
+`python3 benchmarks/test_e2e.py --navigator` to hand off to that binary.
 
 ## Checks
 
 ```sh
 python3 benchmarks/test_models.py
 python3 benchmarks/sdp_su2_lym/test_generate_su2_lym.py
-python3 benchmarks/test_e2e.py --navigator
+python3 benchmarks/test_e2e.py
 cargo test --workspace --locked --offline --profile fast
 ```

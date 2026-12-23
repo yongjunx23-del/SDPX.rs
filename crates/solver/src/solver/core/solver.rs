@@ -268,15 +268,14 @@ impl<T: FloatT> Solver<T> {
     }
 
     /// Write the centered mid-solve warm-start snapshot (if captured before
-    /// deep boundary convergence) to a checkpoint file (`SDPXCKP3` / `SDPXCKP4`)
+    /// deep boundary convergence) to a checkpoint file (`SDPXCKP1`)
     /// for nearby parameter scans (`--warm-checkpoint` / Navigator workflows).
     /// Falls back to the final accepted iterate if no mid-solve snapshot was captured.
     pub fn write_warm_checkpoint(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(ref centered) = self.centered_warm_snapshot {
-            centered.write_file(path, &self.data.cones)
+            centered.write_file(path)
         } else {
-            self.snapshot_checkpoint()?
-                .write_file(path, &self.data.cones)
+            self.snapshot_checkpoint()?.write_file(path)
         }
     }
 
@@ -830,7 +829,6 @@ impl<T: FloatT> Solver<T> {
             && self.data.m == 0
             && self.data.P.nnz() == 0
             && self.info.is_dual_infeasible(
-                &self.residuals,
                 self.settings.tol_infeas_abs,
                 self.settings.tol_infeas_rel,
             )
@@ -838,9 +836,7 @@ impl<T: FloatT> Solver<T> {
             self.info.status = SolverStatus::DualInfeasible;
             return Flow::Stop;
         }
-        let is_done = self
-            .info
-            .check_termination(&self.residuals, &self.settings, state.iter);
+        let is_done = self.info.check_termination(&self.settings, state.iter);
         if !is_done {
             let jump = self.settings.find_dual_feasible
                 && T::max(self.info.res_primal, self.info.res_dual) < self.settings.tol_feas.sqrt()
@@ -1607,7 +1603,7 @@ impl<T: FloatT> Solver<T> {
             // infeasibility products before the reduced convergence test.
             self.refresh_residuals(timers);
         }
-        self.info.post_process(&self.residuals, &self.settings);
+        self.info.post_process(&self.settings);
         // Preserve the pre-unscale internal iterate for zero-disk warm starts
         // and write the final checkpoint if configured.
         self.step_lhs_cones_scaled = false;

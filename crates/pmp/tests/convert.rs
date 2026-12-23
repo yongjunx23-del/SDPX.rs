@@ -173,3 +173,124 @@ fn xml_single_pass_matches_two_pass_and_handles_reversed_order() {
     assert_eq!(b1, fs::read(&dr).unwrap());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn xml_single_pass_worker_error_does_not_deadlock_producer() {
+    // Emit far more polynomialVectorMatrix elements than the bounded channel
+    // capacity so workers fail early while the parser still tries to send.
+    // Before relinquishing the producer's receiver Arc, this deadlocked.
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sdp>\n\
+         <objective><elt>0</elt><elt>1</elt></objective>\n\
+         <polynomialVectorMatrices>\n",
+    );
+    for idx in 0..64 {
+        let scaling = if idx < 4 { "0" } else { "1" };
+        xml.push_str(&format!(
+            "<polynomialVectorMatrix>\
+             <rows>1</rows><cols>1</cols>\
+             <elements><polynomialVector>\
+               <polynomial><coeff>1</coeff></polynomial>\
+               <polynomial><coeff>-1</coeff></polynomial>\
+             </polynomialVector></elements>\
+             <samplePoints><elt>0</elt></samplePoints>\
+             <sampleScalings><elt>{scaling}</elt></sampleScalings>\
+             </polynomialVectorMatrix>\n"
+        ));
+    }
+    xml.push_str("</polynomialVectorMatrices>\n</sdp>\n");
+
+    let root = std::env::temp_dir().join(format!("sdpx-pmp-{}-xml-err", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let xml_in = root.join("bad.xml");
+    let sdpxb_out = root.join("out.sdpxb");
+    fs::write(&xml_in, xml).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let in_clone = xml_in.clone();
+    let out_clone = sdpxb_out.clone();
+    std::thread::spawn(move || {
+        let res = sdpx_pmp::convert_file::<Bits128>(&in_clone, &out_clone, 2, false);
+        let _ = tx.send(res.is_err());
+    });
+    let errored = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("single-pass XML conversion deadlocked instead of returning Err");
+    assert!(errored, "invalid sampleScalings=0 must return Err");
+    assert!(!sdpxb_out.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn json_pmp_rejects_positional_top_level_array_and_binary_pmp_validates_shapes() {
+    let root = std::env::temp_dir().join(format!("sdpx-pmp-{}-shapes", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let arr_json = root.join("positional.json");
+    let out_sdpxb = root.join("out.sdpxb");
+    fs::write(
+        &arr_json,
+        r#"  [["0","1"], null, [{"prefactor":{"constant":"1","base":"0.5","poles":[]},"polynomials":[[[["1","0","1"],["-1"]]]]}]]"#,
+    )
+    .unwrap();
+    assert!(PolynomialMatrixProgram::read(&arr_json).is_err());
+    assert!(sdpx_pmp::convert_file::<Bits128>(&arr_json, &out_sdpxb, 1, false).is_err());
+    assert!(!out_sdpxb.exists());
+    fs::remove_dir_all(root).unwrap();
+
+    // Malformed BinaryPmp structs must return Err instead of panicking in sample_blocks.
+    let one: Bits128 = "1".parse().unwrap();
+    let half: Bits128 = "0.5".parse().unwrap();
+    let empty_obj = BinaryPmp::<Bits128> {
+        objective: vec![],
+        normalization: None,
+        matrices: vec![BinaryPmpMatrix {
+            dim: 1,
+            prefactor_constant: one,
+            prefactor_base: half,
+            poles: vec![],
+            upper: vec![vec![]],
+        }],
+    };
+    assert!(empty_obj.sample_blocks(1).is_err());
+
+    let bad_tri = BinaryPmp::<Bits128> {
+        objective: vec![one, one],
+        normalization: None,
+        matrices: vec![BinaryPmpMatrix {
+            dim: 2,
+            prefactor_constant: one,
+            prefactor_base: half,
+            poles: vec![],
+            upper: vec![vec![vec![one], vec![one]]], // dim=2 expects tri=3
+        }],
+    };
+    assert!(bad_tri.sample_blocks(1).is_err());
+
+    let bad_comp = BinaryPmp::<Bits128> {
+        objective: vec![one, one],
+        normalization: None,
+        matrices: vec![BinaryPmpMatrix {
+            dim: 1,
+            prefactor_constant: one,
+            prefactor_base: half,
+            poles: vec![],
+            upper: vec![vec![vec![one]]], // 1 component instead of 2
+        }],
+    };
+    assert!(bad_comp.sample_blocks(1).is_err());
+
+    let overflow_dim = BinaryPmp::<Bits128> {
+        objective: vec![one, one],
+        normalization: None,
+        matrices: vec![BinaryPmpMatrix {
+            dim: usize::MAX,
+            prefactor_constant: one,
+            prefactor_base: half,
+            poles: vec![],
+            upper: vec![],
+        }],
+    };
+    assert!(overflow_dim.sample_blocks(1).is_err());
+}

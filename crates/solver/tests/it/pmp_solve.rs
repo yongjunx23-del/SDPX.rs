@@ -1,6 +1,6 @@
 //! End to end: PMP (JSON / XML / binary .pmpb) -> canonical `.sdpxb` (v1.0) -> solve.
 //! Maximize y subject to 1 - y + x^2 >= 0 for x >= 0, whose optimum is y = 1.
-#![cfg(feature = "serde")]
+#![cfg(feature = "pmp")]
 use sdpx_arithmetic::Bits128;
 use sdpx_pmp::PolynomialMatrixProgram;
 use sdpx_solver::solver::*;

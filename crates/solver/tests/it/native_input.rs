@@ -161,6 +161,7 @@ fn native_cli_rejects_bad_cones_and_reports_infeasibility() {
     }
 }
 
+#[cfg(feature = "pmp")]
 fn sampled_fixture_sdpxb<T: sdpx_arithmetic::Scalar + std::str::FromStr>(
     path: &std::path::Path,
 ) {
@@ -182,6 +183,7 @@ fn sampled_fixture_sdpxb<T: sdpx_arithmetic::Scalar + std::str::FromStr>(
     sdpx_pmp::write_sdpxb(&norm, &[block], path).unwrap();
 }
 
+#[cfg(feature = "pmp")]
 #[test]
 fn sdpxb_sampled_matches_trace_map_and_native_cli_results() {
     use sdpx_arithmetic::Bits256;
@@ -233,6 +235,56 @@ fn sdpxb_sampled_matches_trace_map_and_native_cli_results() {
         assert!((value - 4.).abs() < 1e-8);
         assert_eq!(point["sampled_y"].as_array().unwrap().len(), 1);
     }
+    // Auto-detect wire precision from `.sdpxb` header without `--precision`
+    // (both from file path and from stdin `-`).
+    let auto_file = Command::new(env!("CARGO_BIN_EXE_sdpx"))
+        .arg(&sdpxb_256)
+        .args(["--threads", "1", "--quiet", "--summary-only"])
+        .output()
+        .unwrap();
+    assert!(
+        auto_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auto_file.stderr)
+    );
+    let auto_point: serde_json::Value = serde_json::from_slice(&auto_file.stdout).unwrap();
+    assert_eq!(auto_point["status"], "Solved");
+    assert_eq!(auto_point["precision_bits"], 256);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sdpx"))
+        .args(["-", "--threads", "1", "--quiet", "--summary-only"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&fs::read(&sdpxb_256).unwrap())
+            .unwrap();
+    }
+    let auto_stdin = child.wait_with_output().unwrap();
+    assert!(
+        auto_stdin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auto_stdin.stderr)
+    );
+    let stdin_point: serde_json::Value = serde_json::from_slice(&auto_stdin.stdout).unwrap();
+    assert_eq!(stdin_point["status"], "Solved");
+    assert_eq!(stdin_point["precision_bits"], 256);
+
+    // Explicit mismatched `--precision` against wire `.sdpxb` must still fail cleanly.
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_sdpx"))
+        .arg(&sdpxb_256)
+        .args(["--precision", "128", "--threads", "1", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+
     // Directories are cleanly rejected in v1.0
     let dir_out = Command::new(env!("CARGO_BIN_EXE_sdpx"))
         .arg(temp.path())
@@ -242,6 +294,7 @@ fn sdpxb_sampled_matches_trace_map_and_native_cli_results() {
     assert!(!dir_out.status.success());
 }
 
+#[cfg(feature = "pmp")]
 #[test]
 fn sampled_numeric_keeps_matrix_sample_and_parity_order() {
     use sdpx_solver::solver::sampled::sampled_from_numeric;

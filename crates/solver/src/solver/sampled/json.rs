@@ -3,6 +3,7 @@
 //! File-based sampled problems use the canonical binary `.sdpxb` (v1.0) format
 //! produced by `sdpx-pmp2sdp` / `sdpx_pmp::write_sdpxb`.
 use super::*;
+#[cfg(feature = "pmp")]
 use crate::solver::SupportedConeT;
 use serde::{Deserialize, Serialize};
 
@@ -32,10 +33,12 @@ pub struct SampledJsonProblem<T: FloatT> {
     pub grams: Vec<SampledGramLayout>,
 }
 
+#[cfg(feature = "pmp")]
 fn bad(message: impl Into<String>) -> SolverError {
     SolverError::SampledInput(message.into())
 }
 
+#[cfg(feature = "pmp")]
 fn triangle(n: usize) -> Result<usize, SolverError> {
     n.checked_add(1)
         .and_then(|v| n.checked_mul(v))
@@ -45,6 +48,7 @@ fn triangle(n: usize) -> Result<usize, SolverError> {
 
 /// Build the structured sampled conic input directly from in-memory
 /// `sdpx_pmp::SampledColumns<T>` without any file or decimal serialization round trip.
+#[cfg(feature = "pmp")]
 pub fn sampled_from_numeric<T: FloatT>(
     objective: &sdpx_pmp::Normalization<T>,
     blocks: impl IntoIterator<Item = sdpx_pmp::SampledColumns<T>>,

@@ -375,17 +375,6 @@ where
     }
 }
 
-// compute the residual at z + \alpha dz
-// without storing the intermediate vector
-fn _soc_residual_shifted<T>(z: &[T], dz: &[T], α: T) -> T
-where
-    T: FloatT,
-{
-    let x0 = z[0] + α * dz[0];
-    let x1norm = z[1..].norm_shifted(&dz[1..], α);
-    (x0 - x1norm) * (x0 + x1norm)
-}
-
 // find the maximum step length α≥0 so that
 // x + αy stays in the SOC
 fn _step_length_soc_component<T>(x: &[T], y: &[T], αmax: T) -> T

@@ -67,16 +67,12 @@ struct OreRows<T> {
 }
 
 /// A with each operator relative entropy cone's rows dense over the columns
-/// touching them, each A entry's position in it, and the cones' rows.
+/// touching them, and the cones' rows.
 #[allow(clippy::type_complexity)]
 fn ore_pattern<T: FloatT>(
     A: &CscMatrix<T>,
     cones: &CompositeCone<T>,
-) -> Option<(
-    CscMatrix<T>,
-    Vec<usize>,
-    Vec<(usize, std::ops::Range<usize>)>,
-)> {
+) -> Option<(CscMatrix<T>, Vec<(usize, std::ops::Range<usize>)>)> {
     let blocks: Vec<_> = cones
         .iter()
         .enumerate()
@@ -87,33 +83,24 @@ fn ore_pattern<T: FloatT>(
         return None;
     }
     let (mut colptr, mut rowval, mut nzval) = (vec![0], Vec::new(), Vec::new());
-    let mut index = vec![0; A.nnz()];
     for col in 0..A.n {
         let span = A.colptr[col]..A.colptr[col + 1];
         let have = &A.rowval[span.clone()];
-        let mut entries: Vec<(usize, T, Option<usize>)> =
-            span.map(|p| (A.rowval[p], A.nzval[p], Some(p))).collect();
+        let mut entries: Vec<(usize, T)> = span.map(|p| (A.rowval[p], A.nzval[p])).collect();
         for (_, rows) in &blocks {
             if have.iter().any(|r| rows.contains(r)) {
                 let missing = rows.clone().filter(|r| have.binary_search(r).is_err());
-                entries.extend(missing.map(|r| (r, T::zero(), None)));
+                entries.extend(missing.map(|r| (r, T::zero())));
             }
         }
         entries.sort_unstable_by_key(|e| e.0);
-        for (r, v, p) in entries {
-            if let Some(p) = p {
-                index[p] = rowval.len();
-            }
+        for (r, v) in entries {
             rowval.push(r);
             nzval.push(v);
         }
         colptr.push(rowval.len());
     }
-    Some((
-        CscMatrix::new(A.m, A.n, colptr, rowval, nzval),
-        index,
-        blocks,
-    ))
+    Some((CscMatrix::new(A.m, A.n, colptr, rowval, nzval), blocks))
 }
 
 #[cfg(test)]
@@ -210,7 +197,7 @@ where
 
         //construct a KKT matrix of the right shape
         let ore = ore_pattern(A, cones);
-        let (A0, A) = (A, ore.as_ref().map_or(A, |(a, _, _)| a));
+        let (A0, A) = (A, ore.as_ref().map_or(A, |(a, _)| a));
         let packed_primal = if matches!(primal, KktPrimal::DenseSchur) {
             n
         } else {
@@ -240,7 +227,7 @@ where
         crate::receipt::memory_mark("kkt assembled");
         let ore = match ore {
             None => Vec::new(),
-            Some((ref ak, ref _index, ref blocks)) => {
+            Some((ref ak, ref blocks)) => {
                 let rows = blocks.iter().map(|(cone, rows)| {
                     let mut pos = Vec::new();
                     let (mut ptr, mut nz, mut a) = (vec![0], Vec::new(), Vec::new());
@@ -399,9 +386,9 @@ where
 
     fn update(&mut self, cones: &CompositeCone<T>, settings: &CoreSettings<T>) -> bool {
         let pool = cones.thread_pool();
-        // Wide types refine through exact rows, which `residual_full` also
-        // prefers, so a residual plan would never be read (Hubbard all3 at
-        // 128 bits: 2.2 GB). Built here instead of on the first refinement.
+        // Wide types always refine through `ExactRows`, never `residual_plan`
+        // (Hubbard all3 at 128 bits: 2.2 GB saved). Built here instead of on
+        // the first refinement.
         if T::IS_MPFR && self.exact_rows.is_none() {
             self.exact_rows = Some(ExactRows::new(&self.KKT, self.packed_primal));
         }
@@ -1024,11 +1011,13 @@ where
                 && (has_ore || work >= 4096 * p.current_num_threads() as u128)
         });
         self.residual_pool = pool.clone();
-        // `residual_full` borrows immutably and cannot build the plan on first
-        // use as `refine_residual` does; without it an owner's reduced
-        // residual ran a serial symv (MPI ranks: 27 of 85 s at 32 threads).
-        // The row plan keeps every row's addition order, so bits are unchanged.
-        if self.residual_plan.is_none()
+        // Wide (MPFR) types always refine via `ExactRows` and never consult
+        // `residual_plan`; skip eager construction so condensed MPFR KKT
+        // solvers do not allocate an unused `SparseParallel` plan.
+        // For f64, keep the row plan ready when a pool is attached; row
+        // addition order is unchanged, so bits are identical.
+        if !T::IS_MPFR
+            && self.residual_plan.is_none()
             && !self.packed_residual
             && self.residual_dense.is_none()
             && self.exact_rows.is_none()
@@ -1521,7 +1510,10 @@ mod parallel_residual_tests {
             // This arbitrary point is not a certified MPFR solution. With
             // zero corrections its original residual must still be computed.
             assert_eq!(solver.refine(&mut x, &rhs, 1, &settings), [!T::IS_MPFR]);
-            if let Some(plan) = &solver.residual_plan {
+            if T::IS_MPFR {
+                // MPFR must never allocate a dead `SparseParallel` residual plan.
+                assert!(solver.residual_plan.is_none());
+            } else if let Some(plan) = &solver.residual_plan {
                 let (actual_workers, address) = plan.test_pool_and_storage();
                 assert_eq!(actual_workers, workers);
                 if let Some(previous) = storage {
@@ -1530,7 +1522,7 @@ mod parallel_residual_tests {
                     storage = Some(address);
                 }
             } else {
-                assert!(T::IS_MPFR || workers == 1);
+                assert_eq!(workers, 1);
             }
             assert_eq!(solver.work1, expected);
             assert_eq!(solver.work1.norm_inf(), en);
