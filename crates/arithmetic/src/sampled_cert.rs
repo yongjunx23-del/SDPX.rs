@@ -46,8 +46,25 @@ pub struct BlockCertReport<T: Scalar> {
 }
 
 fn vec_norm<T: Scalar>(v: &[T]) -> T {
-    let sum = v.iter().fold(T::zero(), |acc, &x| acc + x * x);
-    sum.sqrt()
+    let mut max_abs = T::zero();
+    for &x in v {
+        let a = x.abs();
+        if !a.is_finite() {
+            return T::infinity();
+        }
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == T::zero() {
+        return T::zero();
+    }
+    let mut sum = T::zero();
+    for &x in v {
+        let r = x / max_abs;
+        sum += r * r;
+    }
+    max_abs * sum.sqrt()
 }
 
 /// Factor scaled `A_hat = (1/scale) * A = L_hat L_hat^T` (lower triangle, row-major)
@@ -172,7 +189,7 @@ pub fn cholesky_spectral_lb<T: Scalar>(a: &[T], n: usize) -> Option<(T, T)> {
 fn factor_sample_gram<T: Scalar>(g: &[T], np: usize) -> Option<(T, Vec<T>, T)> {
     let (scale, l, _min_rel_pivot, inv_frob_sq) = scaled_cholesky_with_inv_frob_sq(g, np, false)?;
     let inv_frob = (inv_frob_sq / scale).sqrt();
-    if !inv_frob.is_finite() {
+    if !(inv_frob > T::zero()) || !inv_frob.is_finite() {
         return None;
     }
     Some((scale, l, inv_frob))
@@ -229,16 +246,65 @@ pub fn solve_gram_with_bound<T: Scalar>(g: &[T], n: usize, rhs: &[T]) -> Option<
 }
 
 /// Evaluate `q_k^T ((Y_{rs} + Y_{sr})/2) q_k` and an absolute-value sum for
-/// evaluation rounding bounds.
-fn eval_pair_sample<T: Scalar>(part: &ParityGram<'_, T>, r: usize, s: usize, k: usize) -> (T, T) {
+/// evaluation rounding bounds in scale-safe coordinates. Returns `None` if
+/// extreme scaling would overflow or underflow a nonzero result to zero.
+fn eval_pair_sample<T: Scalar>(
+    part: &ParityGram<'_, T>,
+    r: usize,
+    s: usize,
+    k: usize,
+) -> Option<(T, T)> {
     let h = part.h;
     let side = part.side;
     let qk = &part.basis_col_major[k * h..(k + 1) * h];
     let half = T::one() / T::from_usize(2).unwrap();
-    let mut val = T::zero();
-    let mut abs_sum = T::zero();
+
+    let mut q_max = T::zero();
+    for &q in qk {
+        let a = q.abs();
+        if !a.is_finite() {
+            return None;
+        }
+        if a > q_max {
+            q_max = a;
+        }
+    }
+    if q_max == T::zero() {
+        return Some((T::zero(), T::zero()));
+    }
+
+    let mut y_max = T::zero();
     for a in 0..h {
-        let qa = qk[a];
+        for b in 0..h {
+            let y_ab = if r == s {
+                part.y[(r * h + a) * side + r * h + b]
+            } else {
+                (part.y[(r * h + a) * side + s * h + b] + part.y[(s * h + b) * side + r * h + a])
+                    * half
+            };
+            let ay = y_ab.abs();
+            if !ay.is_finite() {
+                return None;
+            }
+            if ay > y_max {
+                y_max = ay;
+            }
+        }
+    }
+    if y_max == T::zero() {
+        return Some((T::zero(), T::zero()));
+    }
+
+    let q_scale_sq = q_max * q_max;
+    let scale = y_max * q_scale_sq;
+    if !(scale > T::zero()) || !scale.is_finite() {
+        return None;
+    }
+
+    let mut val_scaled = T::zero();
+    let mut abs_scaled = T::zero();
+    for a in 0..h {
+        let qa = qk[a] / q_max;
         let qa_abs = qa.abs();
         let mut inner = T::zero();
         let mut inner_abs = T::zero();
@@ -248,14 +314,24 @@ fn eval_pair_sample<T: Scalar>(part: &ParityGram<'_, T>, r: usize, s: usize, k: 
             } else {
                 (part.y[(r * h + a) * side + s * h + b] + part.y[(s * h + b) * side + r * h + a])
                     * half
-            };
-            inner += y_ab * qk[b];
-            inner_abs += y_ab.abs() * qk[b].abs();
+            } / y_max;
+            let qb = qk[b] / q_max;
+            inner += y_ab * qb;
+            inner_abs += y_ab.abs() * qb.abs();
         }
-        val += qa * inner;
-        abs_sum += qa_abs * inner_abs;
+        val_scaled += qa * inner;
+        abs_scaled += qa_abs * inner_abs;
     }
-    (val, abs_sum)
+    let val = val_scaled * scale;
+    let abs_sum = abs_scaled * scale;
+    if !val.is_finite()
+        || !abs_sum.is_finite()
+        || (val_scaled != T::zero() && val == T::zero())
+        || (abs_scaled > T::zero() && abs_sum == T::zero())
+    {
+        return None;
+    }
+    Some((val, abs_sum))
 }
 
 /// Apply the Frobenius-minimal Gram correction to one polynomial block group and
@@ -334,7 +410,7 @@ pub fn correct_and_verify_block_group<T: Scalar>(
 
     let mut worst_before = T::zero();
     let mut worst_after = T::zero();
-    let mut rem_norm_sq = T::zero();
+    let mut rem_terms: Vec<T> = Vec::with_capacity(pairs * 2);
     let mut residuals_ok = true;
 
     let mut e = 0usize;
@@ -348,11 +424,26 @@ pub fn correct_and_verify_block_group<T: Scalar>(
             // Two correction passes eliminate cancellation when Y_0 >> target.
             for pass in 0..2 {
                 let mut res = Vec::with_capacity(np);
+                let mut eval_ok = true;
                 for k in 0..np {
-                    let val = parts.iter().fold(T::zero(), |acc, part| {
-                        acc + eval_pair_sample(part, r, s, k).0
-                    });
+                    let mut val = T::zero();
+                    for part in parts.iter() {
+                        match eval_pair_sample(part, r, s, k) {
+                            Some((v, _)) => val += v,
+                            None => {
+                                eval_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !eval_ok {
+                        break;
+                    }
                     res.push(target[k] - val);
+                }
+                if !eval_ok {
+                    residuals_ok = false;
+                    break;
                 }
                 if pass == 0 {
                     let r_norm = vec_norm(&res);
@@ -410,16 +501,27 @@ pub fn correct_and_verify_block_group<T: Scalar>(
                 let mut val = T::zero();
                 let mut abs_sum = target[k].abs();
                 for part in parts.iter() {
-                    let (v, a) = eval_pair_sample(part, r, s, k);
-                    val += v;
-                    abs_sum += a;
+                    match eval_pair_sample(part, r, s, k) {
+                        Some((v, a)) => {
+                            val += v;
+                            abs_sum += a;
+                        }
+                        None => {
+                            residuals_ok = false;
+                        }
+                    }
                 }
                 let diff = target[k] - val;
-                if !diff.is_finite() || !abs_sum.is_finite() {
+                let err_k = eval_ops * eps * abs_sum;
+                if !diff.is_finite()
+                    || !abs_sum.is_finite()
+                    || !err_k.is_finite()
+                    || (abs_sum > T::zero() && !(err_k > T::zero()))
+                {
                     residuals_ok = false;
                 }
                 res_after.push(diff);
-                eval_err.push(eval_ops * eps * abs_sum);
+                eval_err.push(err_k);
             }
 
             let r_after_norm = vec_norm(&res_after);
@@ -434,7 +536,7 @@ pub fn correct_and_verify_block_group<T: Scalar>(
                 }
             } else if r_after_norm > T::zero() {
                 // Target is identically zero (e.g. exact-zero off-diagonal sample):
-                // the Weyl spectral margin `4 * ||Delta Y_rem||_F < lambda_min_lb`
+                // the Weyl spectral margin `6 * ||Delta Y_rem||_F < lambda_min_lb`
                 // below is the exact mathematical authority for certifying whether
                 // the remaining defect can disturb positive definiteness.
                 let block_scale = parts
@@ -442,11 +544,8 @@ pub fn correct_and_verify_block_group<T: Scalar>(
                     .fold(T::zero(), |m, part| {
                         let y_diag = (0..part.side)
                             .fold(T::zero(), |d, i| d.max(part.y[i * part.side + i].abs()));
-                        let q_sq = part
-                            .basis_col_major
-                            .iter()
-                            .fold(T::zero(), |acc, &v| acc + v * v);
-                        m.max(y_diag * q_sq)
+                        let q_norm = vec_norm(part.basis_col_major);
+                        m.max((y_diag * q_norm) * q_norm)
                     })
                     .max(T::min_positive_value());
                 let rel = r_after_norm / block_scale;
@@ -460,22 +559,31 @@ pub fn correct_and_verify_block_group<T: Scalar>(
             //   diagonal (r == s):  ||L_G^{-1} r_after||_2
             //   off-diag (r < s):   sqrt(2) * ||L_G^{-1} r_after||_2
             // plus conservative rounding allowance ||L_G^{-1}||_F * ||eval_err||_2.
-            let pair_wt = if r == s { T::one() } else { two };
+            // Push terms into `rem_terms` (twice for off-diagonal) so the combined
+            // norm is computed scale-safely without squaring underflow.
             match forward_solve(&g_lhat, np, &res_after) {
                 Some(u) => {
-                    let exact_term = vec_norm(&u) / g_scale_sqrt;
-                    let round_term = g_inv_frob * vec_norm(&eval_err);
+                    let u_norm = vec_norm(&u);
+                    let exact_term = u_norm / g_scale_sqrt;
+                    let eval_err_norm = vec_norm(&eval_err);
+                    let round_term = g_inv_frob * eval_err_norm;
                     let pair_rem = exact_term + round_term;
-                    if !pair_rem.is_finite() {
+                    if !pair_rem.is_finite()
+                        || (u_norm > T::zero() && !(exact_term > T::zero()))
+                        || (eval_err_norm > T::zero() && !(round_term > T::zero()))
+                    {
                         residuals_ok = false;
-                        rem_norm_sq = T::infinity();
+                        rem_terms.push(T::infinity());
                     } else {
-                        rem_norm_sq += pair_wt * pair_rem * pair_rem;
+                        rem_terms.push(pair_rem);
+                        if r != s {
+                            rem_terms.push(pair_rem);
+                        }
                     }
                 }
                 None => {
                     residuals_ok = false;
-                    rem_norm_sq = T::infinity();
+                    rem_terms.push(T::infinity());
                 }
             }
 
@@ -483,7 +591,7 @@ pub fn correct_and_verify_block_group<T: Scalar>(
         }
     }
 
-    let rem_correction_norm = rem_norm_sq.sqrt();
+    let rem_correction_norm = vec_norm(&rem_terms);
     if !rem_correction_norm.is_finite() {
         residuals_ok = false;
     }
@@ -513,11 +621,13 @@ pub fn correct_and_verify_block_group<T: Scalar>(
     // ||G^{-1}||_2 <= 2 ||G_hat^{-1}||_2 (i.e. sqrt(2) on ||Delta Y_rem||_F):
     // 6 * ||Delta Y_rem||_F < lambda_min_lb(Y) guarantees strict SPD after exact repair.
     let six = T::from_usize(6).unwrap();
+    let scaled_rem = six * rem_correction_norm;
     let spectral_ok = all_pd
         && min_eig_lb > T::zero()
         && min_eig_lb.is_finite()
         && rem_correction_norm.is_finite()
-        && (six * rem_correction_norm < min_eig_lb);
+        && scaled_rem.is_finite()
+        && (scaled_rem < min_eig_lb);
 
     Ok(BlockCertReport {
         certified: residuals_ok && spectral_ok,
@@ -686,5 +796,42 @@ mod tests {
         }];
         let rep = correct_and_verify_block_group(1, 1, &target, &mut parts).unwrap();
         assert!(!rep.certified, "zero scalar target yields singular Gram");
+    }
+
+    #[test]
+    fn rejects_underflowing_scalar_f64_counterexamples() {
+        // Codex sign-off counterexample: basis = 2^200, Y = 2^-1000, target = -2^-600.
+        // Naive squared norms underflow to 0 and certify an impossible negative target.
+        let b1 = [2.0f64.powi(200)];
+        let t1 = [-2.0f64.powi(-600)];
+        let mut y1 = [2.0f64.powi(-1000)];
+        let mut parts1 = [ParityGram {
+            h: 1,
+            side: 1,
+            basis_col_major: &b1,
+            y: &mut y1,
+        }];
+        let rep1 = correct_and_verify_block_group(1, 1, &t1, &mut parts1).unwrap();
+        assert!(
+            !rep1.certified,
+            "must reject impossible negative target despite f64 underflow: {rep1:?}"
+        );
+
+        // Extreme evaluation underflow: basis = 2^-200, Y = 2^-1000, target = 0.
+        // Exact q^2 * Y = 2^-1400 > 0, so Y_exact = 0 is singular.
+        let b2 = [2.0f64.powi(-200)];
+        let t2 = [0.0f64];
+        let mut y2 = [2.0f64.powi(-1000)];
+        let mut parts2 = [ParityGram {
+            h: 1,
+            side: 1,
+            basis_col_major: &b2,
+            y: &mut y2,
+        }];
+        let rep2 = correct_and_verify_block_group(1, 1, &t2, &mut parts2).unwrap();
+        assert!(
+            !rep2.certified,
+            "must reject underflowing quadratic form evaluation: {rep2:?}"
+        );
     }
 }

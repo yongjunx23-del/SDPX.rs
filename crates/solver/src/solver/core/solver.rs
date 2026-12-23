@@ -1294,19 +1294,49 @@ impl<T: FloatT> Solver<T> {
                         if v.is_empty() || !(v[0].is_finite() && v[0] > T::zero()) {
                             return false;
                         }
-                        if v.len() == 1 {
+                        if v[1..]
+                            .iter()
+                            .any(|&xi| !(xi.is_finite() && xi.abs() < v[0]))
+                        {
+                            return false;
+                        }
+                        if v.len() <= 2 {
                             return true;
                         }
-                        let inv0 = T::recip(v[0]);
-                        let mut sum_sq = T::zero();
-                        for &xi in &v[1..] {
-                            let r = xi * inv0;
-                            if !r.is_finite() {
-                                return false;
+                        // Exact Lorentz margin v[0]^2 - sum_{i>=1} v[i]^2 > 0 via
+                        // exact superaccumulator dot product (no round-to-even loss
+                        // near the SOC boundary).
+                        if T::IS_MPFR {
+                            let mut a = Vec::with_capacity(v.len());
+                            let mut b = Vec::with_capacity(v.len());
+                            a.push(v[0]);
+                            b.push(v[0]);
+                            for &xi in &v[1..] {
+                                a.push(-xi);
+                                b.push(xi);
                             }
-                            sum_sq += r * r;
+                            let margin = T::dot_slices(&a, &b);
+                            margin.is_finite() && margin > T::zero()
+                        } else {
+                            use num_traits::{FromPrimitive, Zero};
+                            use sdpx_arithmetic::{Bits256, Scalar};
+                            let to_b = |val: T| {
+                                Bits256::from_f64(val.to_f64().unwrap_or(f64::NAN))
+                                    .unwrap_or_else(Bits256::nan)
+                            };
+                            let mut a = Vec::with_capacity(v.len());
+                            let mut b = Vec::with_capacity(v.len());
+                            let v0 = to_b(v[0]);
+                            a.push(v0);
+                            b.push(v0);
+                            for &xi in &v[1..] {
+                                let bx = to_b(xi);
+                                a.push(-bx);
+                                b.push(bx);
+                            }
+                            let margin = Bits256::dot_slices(&a, &b);
+                            margin.is_finite() && margin > Bits256::zero()
                         }
-                        sum_sq.is_finite() && sum_sq < T::one()
                     };
                     if !strictly_soc(&point.s[rng.clone()]) || !strictly_soc(&point.z[rng.clone()]) {
                         return None;
@@ -2243,5 +2273,36 @@ fn extrapolate_checkpoint_guards_unscaled_psd_safety_and_zero_cone() {
         orth.extrapolate_checkpoint(&[0.0], &[-2.0f64.powi(1014)], &[0.0], 0.9)
             .is_none(),
         "extrapolation must reject orthant step that rounds to boundary s' = 0"
+    );
+
+    // Codex SOC boundary rounding regression:
+    // h = 2^-27, s = (1, 1 - 2^-53, h, h, h, 0), ds = (0, 0, 0, 0, 0, h).
+    // Exact squared tail norm of s + ds is 1 + 2^-106 > 1, even though naive f64
+    // sum-of-squares absorbs the 4*2^-54 terms by round-to-even.
+    let mut soc = DefaultSolver::<f64>::new(
+        &CscMatrix::zeros((1, 1)),
+        &[1.0],
+        &CscMatrix::new(6, 1, vec![0, 1], vec![0], vec![1.0]),
+        &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        &[crate::solver::SupportedConeT::SecondOrderConeT(6)],
+        DefaultSettings {
+            verbose: false,
+            presolve_enable: false,
+            equilibrate_enable: false,
+            ..DefaultSettings::default()
+        },
+    )
+    .unwrap();
+    soc.set_termination_callback(|_| true);
+    soc.solve();
+    let h = 2.0f64.powi(-27);
+    soc.step_lhs.τ = 1.0;
+    soc.step_lhs.s = vec![1.0, 1.0 - 2.0f64.powi(-53), h, h, h, 0.0];
+    soc.step_lhs.z = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    soc.step_lhs_cones_scaled = false;
+    assert!(
+        soc.extrapolate_checkpoint(&[0.0], &[0.0, 0.0, 0.0, 0.0, 0.0, h], &[0.0; 6], 0.9)
+            .is_none(),
+        "extrapolation must reject SOC step whose exact tail norm exceeds s[0]"
     );
 }

@@ -24,6 +24,76 @@ fn pack<T: FloatT>(data: &[T], side: usize, out: &mut [T]) {
     mat_to_svec(out, &m);
 }
 
+/// Check exact-accumulated stationarity
+/// `q_p + sum(extra_terms) + sum_{i in col} lin.nzval[i] * z[lin.rowval[i]]`
+/// directly in the exact accumulator precision (without narrowing `f64` sums
+/// back to `f64`, preventing sub-`2^-1074` underflow from spoofing exact zero).
+/// When `tol_scale` is `None`, requires exact zero; when `Some((tol, scale))`,
+/// requires `|exact| <= tol * scale`.
+fn exact_col_stationarity_within_tol<T: FloatT>(
+    q_p: T,
+    extra_terms: &[T],
+    lin: &CscMatrix<T>,
+    col: usize,
+    z: &[T],
+    tol_scale: Option<(T, T)>,
+) -> bool {
+    let range = lin.colptr[col]..lin.colptr[col + 1];
+    let cap = 1 + extra_terms.len() + range.len();
+    if T::IS_MPFR {
+        let mut a = Vec::with_capacity(cap);
+        let mut b = Vec::with_capacity(cap);
+        let one = T::one();
+        a.push(q_p);
+        b.push(one);
+        for &t in extra_terms {
+            a.push(t);
+            b.push(one);
+        }
+        for idx in range {
+            a.push(lin.nzval[idx]);
+            b.push(z[lin.rowval[idx]]);
+        }
+        let exact = T::dot_slices(&a, &b);
+        if !exact.is_finite() {
+            return false;
+        }
+        match tol_scale {
+            None => exact == T::zero(),
+            Some((tol, scale)) => scale.is_finite() && exact.abs() <= tol * scale,
+        }
+    } else {
+        use num_traits::{FromPrimitive, Zero};
+        use sdpx_arithmetic::{Bits256, Scalar};
+        let mut a = Vec::with_capacity(cap);
+        let mut b = Vec::with_capacity(cap);
+        let one = Bits256::from_f64(1.0).unwrap();
+        let to_b = |v: T| {
+            Bits256::from_f64(v.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(Bits256::nan)
+        };
+        a.push(to_b(q_p));
+        b.push(one);
+        for &t in extra_terms {
+            a.push(to_b(t));
+            b.push(one);
+        }
+        for idx in range {
+            a.push(to_b(lin.nzval[idx]));
+            b.push(to_b(z[lin.rowval[idx]]));
+        }
+        let exact = Bits256::dot_slices(&a, &b);
+        if !exact.is_finite() {
+            return false;
+        }
+        match tol_scale {
+            None => exact == Bits256::zero(),
+            Some((tol, scale)) => {
+                scale.is_finite() && exact.abs() <= to_b(tol) * to_b(scale)
+            }
+        }
+    }
+}
+
 /// Exact-accumulated single-rounded evaluation of
 /// `q_p + sum(extra_terms) + sum_{i in col} lin.nzval[i] * z[lin.rowval[i]]`.
 /// Uses `Scalar::dot_slices` (exact superaccumulator / `mpfr_sum` on MPFR;
@@ -275,18 +345,25 @@ impl<T: FloatT> SampledOperator<T> {
 
         let strict_tol = tol_feas.min(T::epsilon().sqrt()).min((1e-6).as_T());
         for p in 0..lin.n {
-            let r_p = exact_col_stationarity(q[p], &psd_terms[p], lin, p, &z_corr);
-            if !r_p.is_finite() || !col_abs_scale[p].is_finite() {
+            if !col_abs_scale[p].is_finite() {
                 return None;
             }
-            if psd_terms[p].is_empty() {
+            let tol_scale = if psd_terms[p].is_empty() {
                 // Columns not covered by any sampled PSD block cannot be repaired
                 // by Gram correction, so any nonzero exact stationarity residual
-                // is uncertified and must be rejected regardless of cancellation scale.
-                if r_p != T::zero() {
-                    return None;
-                }
-            } else if r_p.abs() > strict_tol * col_abs_scale[p] {
+                // is uncertified and must be rejected BEFORE narrowing to f64.
+                None
+            } else {
+                Some((strict_tol, col_abs_scale[p]))
+            };
+            if !exact_col_stationarity_within_tol(
+                q[p],
+                &psd_terms[p],
+                lin,
+                p,
+                &z_corr,
+                tol_scale,
+            ) {
                 return None;
             }
         }
@@ -378,6 +455,37 @@ mod tests {
             op.dual_jump(&q, &z, &cones, Bits256::from_f64(1e-12).unwrap())
                 .is_none(),
             "dual_jump must reject nonzero exact residual on uncovered linear-only column"
+        );
+
+        // Codex f64 underflow counterexample: a = 2^-600, contradictory uncovered
+        // equations z = a and a * z = 0 (exact residual 2^-1200 underflows f64 to 0).
+        let a = 2.0f64.powi(-600);
+        let a_lin_f64 = CscMatrix::new(
+            2,
+            3,
+            vec![0, 0, 1, 2],
+            vec![0, 0],
+            vec![1.0, a],
+        );
+        let q_f64 = vec![1.0, -a, 0.0];
+        let blocks_f64 = vec![SampledBlock {
+            row_start: 1,
+            column_start: 0,
+            dim: 1,
+            basis_rows: 1,
+            basis_cols: 1,
+            basis: vec![1.0],
+            weights: vec![-1.0],
+        }];
+        let op_f64 = SampledOperator::new(a_lin_f64, blocks_f64).unwrap();
+        let cones_f64 = vec![
+            SupportedConeT::ZeroConeT(1),
+            SupportedConeT::PSDTriangleConeT(1),
+        ];
+        let z_f64 = vec![a, 1.0];
+        assert!(
+            op_f64.dual_jump(&q_f64, &z_f64, &cones_f64, 1e-12).is_none(),
+            "dual_jump must check uncovered linear residual before narrowing to f64"
         );
     }
 }

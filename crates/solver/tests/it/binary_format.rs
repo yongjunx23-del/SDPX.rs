@@ -251,6 +251,20 @@ fn sdpxb_rejects_corrupt_truncated_trailing_and_nonfinite() {
     let mut nan_buf = Vec::new();
     bad_q.write_binary(&mut nan_buf).unwrap();
     assert!(JsonProblem::<f64>::read_binary(Cursor::new(&nan_buf)).is_err());
+
+    // Malformed terminal colptr[n] != nnz must return Err, never panic in CscMatrix::new.
+    // Header = 80 bytes; each cone record = 16 bytes; p_colptr = (n + 1) u32 entries.
+    let mut bad_colptr = valid.clone();
+    let p_colptr_last_off = 80 + bad_q.cones.len() * 16 + bad_q.P.n * 4;
+    bad_colptr[p_colptr_last_off..p_colptr_last_off + 4].copy_from_slice(&99u32.to_le_bytes());
+    let err = match JsonProblem::<f64>::read_binary(Cursor::new(&bad_colptr)) {
+        Err(err) => err,
+        Ok(_) => panic!("malformed colptr[n] must be rejected"),
+    };
+    assert!(
+        err.to_string().contains("malformed CSC column pointers"),
+        "expected malformed CSC column pointers error, got: {err}"
+    );
 }
 
 #[test]

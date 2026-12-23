@@ -434,21 +434,39 @@ impl<T: FloatT> BinaryProblem<T> {
 
         let cones = read_cones(&mut reader, cone_count)?;
 
+        let checked_csc = |rows: usize,
+                           cols: usize,
+                           colptr: Vec<usize>,
+                           rowval: Vec<usize>,
+                           nzval: Vec<T>,
+                           label: &str|
+         -> Result<CscMatrix<T>, SolverError> {
+            if colptr.len() != cols + 1
+                || rowval.len() != nzval.len()
+                || colptr.first().copied() != Some(0)
+                || colptr.last().copied() != Some(rowval.len())
+            {
+                return Err(bad(format!(
+                    "malformed CSC column pointers for {label} in .sdpxb"
+                )));
+            }
+            let mat = CscMatrix::new(rows, cols, colptr, rowval, nzval);
+            mat.check_format()
+                .map_err(|_| bad(format!("malformed CSC format for {label} in .sdpxb")))?;
+            Ok(mat)
+        };
+
         let p_colptr = read_indices(&mut reader, colptr_len, index_u32)?;
         let p_rowval = read_indices(&mut reader, nnz_p, index_u32)?;
         let p_nzval = read_scalars(&mut reader, nnz_p, fmt, false)?;
-        let P = CscMatrix::new(n, n, p_colptr, p_rowval, p_nzval);
-        P.check_format()
-            .map_err(|_| bad("malformed CSC format for P in .sdpxb"))?;
+        let P = checked_csc(n, n, p_colptr, p_rowval, p_nzval, "P")?;
 
         let q = read_scalars(&mut reader, n, fmt, false)?;
 
         let a_colptr = read_indices(&mut reader, colptr_len, index_u32)?;
         let a_rowval = read_indices(&mut reader, nnz_a, index_u32)?;
         let a_nzval = read_scalars(&mut reader, nnz_a, fmt, false)?;
-        let A = CscMatrix::new(m, n, a_colptr, a_rowval, a_nzval);
-        A.check_format()
-            .map_err(|_| bad("malformed CSC format for A in .sdpxb"))?;
+        let A = checked_csc(m, n, a_colptr, a_rowval, a_nzval, "A")?;
 
         let b = read_scalars(&mut reader, m, fmt, true)?;
         let sampled = if sampled_count > 0 {
