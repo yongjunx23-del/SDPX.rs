@@ -872,15 +872,17 @@ where
         //     r_s = (Δμ d_c) / max(t_z, d_c sqrt(Δμ)),
         //     r_z = (Δμ d_c) / max(t_s, d_c sqrt(Δμ)),
         //   which bounds added complementarity by `3 Δμ d_c` unconditionally.
-        // Dimensional scaling: primal/dual residuals scale linearly with
-        // `(s, z)`, whereas complementarity `μ = s·z` scales quadratically.
-        // Setting `Δμ = min(perturbation², 1e-4)` bounds the scalar shift
-        // coefficients `r_s, r_z` by `√Δμ ≤ perturbation` (with individual
-        // coordinate displacements scaled by each cone's unit-direction
-        // components), avoiding orders-of-magnitude `√perturbation` inflation
-        // on high-precision warm starts.
+        // Homogeneous self-dual scaling: setting `Δμ = min(0.5 · perturbation, 1e-4)`
+        // matches the pullback complementarity `μ` and `κ/τ` directly to the
+        // cut/problem perturbation scale `O(perturbation)` so the homogeneous
+        // IPM does not waste iterations growing `κ/τ` from `O(perturbation²)`
+        // up to `O(perturbation)`. On active constraints (`z_i = O(1)`), the
+        // trace-balanced formula gives `r_s = Δμ / z_i = O(perturbation)`,
+        // keeping primal residuals at the perturbation scale while scalar shift
+        // coefficients remain bounded by `√Δμ` (and individual coordinate
+        // displacements scaled by each cone's unit-direction components).
         if !skip_pullback && perturbation.is_finite() && perturbation > T::zero() {
-            let delta_mu = T::min(perturbation * perturbation, (1e-4).as_T());
+            let delta_mu = T::min(perturbation * (0.5).as_T(), (1e-4).as_T());
             if delta_mu > T::zero() {
                 let sqrt_dmu = delta_mu.sqrt();
                 let round_bump = T::one() + T::epsilon() * (4.0).as_T();
