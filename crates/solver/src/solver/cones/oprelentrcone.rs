@@ -2129,6 +2129,21 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         let nu1 = self.nu() - T::one();
         oracle.dual_ok(z, |q| nu1 * q < sz * sz, cg, (&self.data.p, &self.data.s0l))
     }
+
+    /// Certify strict primal (`s ∈ int K`) and dual (`z ∈ int K*`) cone
+    /// membership for checkpoint restoration.
+    pub(crate) fn verify_primal_dual_interior(&mut self, s: &[T], z: &[T], μ: T) -> bool {
+        if !self.update_scaling(s, z, μ) {
+            return false;
+        }
+        let Some(mut oracle) = self.data.at_s.take() else {
+            return false;
+        };
+        let mut cg = 0u32;
+        let ok = self.dual_ok(&mut oracle, s, z, &mut cg);
+        self.data.at_s = Some(oracle);
+        ok
+    }
 }
 
 impl<T> Cone<T> for OpRelEntropyCone<T>

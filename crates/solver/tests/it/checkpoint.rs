@@ -642,3 +642,392 @@ fn grow_and_permute_primal_columns_in_one_warm_start() {
     assert!((full.solution.obj_val + 2.).abs() < 1e-8);
     assert!(full.solution.r_prim < 1e-8 && full.solution.r_dual < 1e-8);
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn per_component_nn_pullback_lifts_starved_rows_under_extreme_scale_contrast() {
+    // One inactive row with huge slack (~1e8) alongside tightly active rows
+    // (~1e-24 slack) after a converged solve. Appending a violated cut must
+    // pull back starved rows individually rather than starving them via a
+    // global NonnegativeCone trace sum.
+    use num_traits::{FromPrimitive, Zero};
+    use sdpx_arithmetic::{Bits256, Scalar};
+    let f = |v: f64| -> Bits256 { Bits256::from_f64(v).unwrap() };
+    let n = 2usize;
+    let p = CscMatrix::<Bits256>::zeros((n, n));
+    let q = vec![f(-1.0), f(-1.0)];
+    // x0 <= 1, x1 <= 1, x0 >= 0, x1 >= 0, x0 + x1 <= 1e8 (huge slack!)
+    let a = CscMatrix::new(
+        5,
+        2,
+        vec![0, 3, 6],
+        vec![0, 2, 4, 1, 3, 4],
+        vec![f(1.0), f(-1.0), f(1.0), f(1.0), f(-1.0), f(1.0)],
+    );
+    let b = vec![f(1.0), f(1.0), f(0.0), f(0.0), f(1e8)];
+    let cones = vec![NonnegativeConeT(5)];
+    let settings = DefaultSettings {
+        presolve_enable: false,
+        verbose: false,
+        tol_gap_abs: f(1e-22),
+        tol_gap_rel: f(1e-22),
+        tol_feas: f(1e-40),
+        ..Default::default()
+    };
+    let mut base = DefaultSolver::new(&p, &q, &a, &b, &cones, settings.clone()).unwrap();
+    base.solve();
+    assert_eq!(base.solution.status, SolverStatus::Solved);
+
+    // Append a violated linear cut: x0 + x1 <= 1.5 (violated by 0.5 at x=(1,1)).
+    let mut prob = JsonProblem {
+        P: p.clone(),
+        q: q.clone(),
+        A: a.clone(),
+        b: b.clone(),
+        cones: cones.clone(),
+        settings: settings.clone(),
+        sampled: Vec::new(),
+    };
+    let delta = JsonProblem {
+        P: CscMatrix::zeros((n, n)),
+        q: vec![Bits256::zero(); n],
+        A: CscMatrix::new(1, 2, vec![0, 1, 2], vec![0, 0], vec![f(1.0), f(1.0)]),
+        b: vec![f(1.5)],
+        cones: vec![NonnegativeConeT(1)],
+        settings: DefaultSettings::default(),
+        sampled: Vec::new(),
+    };
+    prob.append_cones_from(delta).unwrap();
+    // Verify pre-iteration-0 restoration (max_iter = 0) lifts every starved
+    // orthant row individually before the first Newton step.
+    let probe_prob = JsonProblem {
+        P: prob.P.clone(),
+        q: prob.q.clone(),
+        A: prob.A.clone(),
+        b: prob.b.clone(),
+        cones: prob.cones.clone(),
+        settings: DefaultSettings {
+            max_iter: 0,
+            ..prob.settings.clone()
+        },
+        sampled: Vec::new(),
+    };
+    let mut probe = probe_prob.into_solver().unwrap();
+    probe.warm_start_from(&base).unwrap();
+    probe.solve();
+    let base_min_sz = (0..5)
+        .map(|i| base.solution.s[i] * base.solution.z[i])
+        .reduce(|a, b| if a < b { a } else { b })
+        .unwrap();
+    assert!(
+        base_min_sz < f(1e-20),
+        "base converged solve should have tightly complementary rows, got {base_min_sz}"
+    );
+    let min_eq_sz = (0..5)
+        .map(|i| probe.step_lhs.s[i] * probe.step_lhs.z[i])
+        .reduce(|a, b| if a < b { a } else { b })
+        .unwrap();
+    // Perturbation from x0 + x1 <= 1.5 at x=(1,1) exceeds 0.1, so delta_mu = 1e-4
+    // exactly in equilibrated coordinates (`probe.step_lhs` preserves the
+    // pre-unscale internal iterate); verify every starved row meets the exact
+    // complementarity floor `>= 1e-4` before iteration 0.
+    assert!(
+        min_eq_sz >= f(1e-4),
+        "expected per-component pullback floor >= 1e-4 on every old orthant row before iter 0, got min s_i*z_i = {min_eq_sz} (base orig {base_min_sz})"
+    );
+
+    let mut warm = prob.into_solver().unwrap();
+    warm.warm_start_from(&base).unwrap();
+    warm.solve();
+    assert_eq!(warm.solution.status, SolverStatus::Solved);
+    assert!(warm.variables.fixed_tau, "warm restart should enter fixed_tau_phase");
+    assert!(
+        (warm.solution.obj_val + f(1.5)).abs() < f(1e-20),
+        "unexpected objective {}",
+        warm.solution.obj_val
+    );
+    assert!(warm.solution.r_prim <= f(1e-40));
+    assert!(warm.solution.r_dual <= f(1e-40));
+}
+
+#[test]
+fn cross_precision_file_restart_and_warm_gap_override() {
+    use num_traits::FromPrimitive;
+    use sdpx_arithmetic::{Bits128, Bits256};
+    let f128 = |v: f64| -> Bits128 { Bits128::from_f64(v).unwrap() };
+    let f256 = |v: f64| -> Bits256 { Bits256::from_f64(v).unwrap() };
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt_128 = dir.path().join("cruise128.ckpt");
+    let warm_256 = dir.path().join("warm256.ckpt");
+
+    let (p128, q128, a128, b128, cones) = smooth_sdp::<Bits128>(&[], false);
+    let mut s128 = DefaultSolver::new(
+        &p128,
+        &q128,
+        &a128,
+        &b128,
+        &cones,
+        DefaultSettings {
+            presolve_enable: false,
+            verbose: false,
+            tol_gap_abs: f128(1e-12),
+            tol_gap_rel: f128(1e-12),
+            tol_feas: f128(1e-12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s128.set_checkpoint(&ckpt_128, 100);
+    s128.solve();
+    assert_eq!(s128.solution.status, SolverStatus::Solved);
+
+    // Restart a 256-bit solve directly from the 128-bit checkpoint file!
+    let (p256, q256, a256, b256, cones256) = smooth_sdp::<Bits256>(&[], false);
+    let mut s256 = DefaultSolver::new(
+        &p256,
+        &q256,
+        &a256,
+        &b256,
+        &cones256,
+        DefaultSettings {
+            presolve_enable: false,
+            verbose: false,
+            tol_gap_abs: f256(1e-24),
+            tol_gap_rel: f256(1e-24),
+            tol_feas: f256(1e-24),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(s256.set_warm_checkpoint_gap(Some(f256(0.0))).is_err());
+    assert!(s256.set_warm_checkpoint_gap(Some(f256(1.0))).is_err());
+    assert!(s256.set_warm_checkpoint_gap(Some(f256(20.0))).is_err());
+    // s128 converged to ~1e-12; requesting a warm gap at 1e-16 (below 1e-12,
+    // above 1e-24) captures a genuinely mid-solve interior snapshot.
+    s256.set_warm_checkpoint_gap(Some(f256(1e-16))).unwrap();
+    s256.set_restart(&ckpt_128);
+    s256.check_restart().unwrap();
+    s256.solve();
+    assert_eq!(s256.solution.status, SolverStatus::Solved);
+    assert!(s256.has_centered_warm_snapshot());
+    let warm_ck = s256.warm_checkpoint().unwrap();
+    let final_ck = s256.snapshot_checkpoint().unwrap();
+    assert!(
+        warm_ck.iter() < final_ck.iter(),
+        "expected mid-solve warm snapshot (iter {}) before final iterate (iter {})",
+        warm_ck.iter(),
+        final_ck.iter()
+    );
+    // Verify the captured warm snapshot's actual relative gap sits in the
+    // requested target window [1e-17, 1e-13].
+    let mut gap_probe = DefaultSolver::new(
+        &p256,
+        &q256,
+        &a256,
+        &b256,
+        &cones256,
+        DefaultSettings {
+            presolve_enable: false,
+            verbose: false,
+            max_iter: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    gap_probe.set_restart_checkpoint(warm_ck);
+    gap_probe.solve();
+    assert!(
+        gap_probe.info.gap_rel >= f256(1e-17) && gap_probe.info.gap_rel <= f256(1e-13),
+        "expected warm snapshot gap_rel in [1e-17, 1e-13], got {}",
+        gap_probe.info.gap_rel
+    );
+    s256.write_warm_checkpoint(&warm_256).unwrap();
+    assert!(warm_256.exists());
+    assert!(s256.solution.r_prim <= f256(1e-24));
+    assert!(s256.solution.r_dual <= f256(1e-24));
+
+    // Narrowing file restart (256-bit -> 128-bit) must be rejected cleanly.
+    let mut s128_narrow = DefaultSolver::new(
+        &p128,
+        &q128,
+        &a128,
+        &b128,
+        &cones,
+        DefaultSettings {
+            presolve_enable: false,
+            verbose: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s128_narrow.set_restart(&warm_256);
+    assert!(s128_narrow.check_restart().is_err());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn append_cones_from_validates_delta_invariants() {
+    let (p, q, a, b, cones) = lp();
+    let mut base = JsonProblem {
+        P: p.clone(),
+        q: q.clone(),
+        A: a.clone(),
+        b: b.clone(),
+        cones: cones.clone(),
+        settings: DefaultSettings::default(),
+        sampled: Vec::new(),
+    };
+    // Reject nonzero q in delta
+    let bad_q = JsonProblem {
+        P: CscMatrix::zeros((3, 3)),
+        q: vec![1.0, 0.0, 0.0],
+        A: CscMatrix::new(1, 3, vec![0, 1, 1, 1], vec![0], vec![1.0]),
+        b: vec![1.0],
+        cones: vec![NonnegativeConeT(1)],
+        settings: DefaultSettings::default(),
+        sampled: Vec::new(),
+    };
+    assert!(base.append_cones_from(bad_q).is_err());
+
+    // Reject wrong variable count n
+    let bad_n = JsonProblem {
+        P: CscMatrix::zeros((2, 2)),
+        q: vec![0.0, 0.0],
+        A: CscMatrix::new(1, 2, vec![0, 1, 1], vec![0], vec![1.0]),
+        b: vec![1.0],
+        cones: vec![NonnegativeConeT(1)],
+        settings: DefaultSettings::default(),
+        sampled: Vec::new(),
+    };
+    assert!(base.append_cones_from(bad_n).is_err());
+
+    // Reject malformed CSC in delta without panicking
+    let bad_csc = JsonProblem {
+        P: CscMatrix::zeros((3, 3)),
+        q: vec![0.0; 3],
+        A: CscMatrix::new(1, 3, vec![0, 2, 1, 1], vec![0], vec![1.0]),
+        b: vec![1.0],
+        cones: vec![NonnegativeConeT(1)],
+        settings: DefaultSettings::default(),
+        sampled: Vec::new(),
+    };
+    assert!(base.append_cones_from(bad_csc).is_err());
+
+    // Reject invalid OpRelEntropyLimitConeT(1, 2) without panicking.
+    let bad_ore = JsonProblem {
+        P: CscMatrix::zeros((3, 3)),
+        q: vec![0.0; 3],
+        A: CscMatrix::new(1, 3, vec![0, 1, 1, 1], vec![0], vec![1.0]),
+        b: vec![1.0],
+        cones: vec![OpRelEntropyLimitConeT(1, 2)],
+        settings: DefaultSettings::default(),
+        sampled: Vec::new(),
+    };
+    assert!(base.append_cones_from(bad_ore).is_err());
+}
+
+#[test]
+fn exact_checkpoint_rejects_negative_orthant_and_nonzero_zerocone_slacks() {
+    // Regression for P0-1: a forged checkpoint with matching identity but
+    // negative NonnegativeCone slack or nonzero ZeroCone slack must be
+    // rejected before committing (and never produce a false Solved at iter 0).
+    let dir = tempfile::tempdir().unwrap();
+    let p = CscMatrix::<f64>::zeros((1, 1));
+    let a = CscMatrix::new(2, 1, vec![0, 2], vec![0, 1], vec![1.0, 1.0]);
+    let b = vec![-1.0, 1.0];
+    let q = vec![-2.0];
+    let cones = vec![NonnegativeConeT(2)];
+    let settings = DefaultSettings {
+        presolve_enable: false,
+        equilibrate_enable: false,
+        verbose: false,
+        ..tight()
+    };
+    let mut s = DefaultSolver::new(&p, &q, &a, &b, &cones, settings.clone()).unwrap();
+    let ck_path = dir.path().join("exact_nn.ckpt");
+    s.set_checkpoint(&ck_path, 1);
+    s.solve();
+    assert_eq!(s.solution.status, SolverStatus::Solved);
+    let mut raw = std::fs::read(&ck_path).unwrap();
+    // Forge Codex's exact counterexample: x=0, s=(-1,1), z=(1,1), tau=1, kappa=1
+    // so s·z = 0 (mu > 0) and residuals vanish, exercising the cone interior check.
+    let set_f64 = |buf: &mut [u8], idx: usize, val: f64| {
+        let off = 52 + 8 * idx;
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    set_f64(&mut raw, 0, 1.0); // tau
+    set_f64(&mut raw, 1, 1.0); // kappa
+    set_f64(&mut raw, 3, 0.0); // x[0]
+    set_f64(&mut raw, 4, -1.0); // s[0] < 0!
+    set_f64(&mut raw, 5, 1.0); // s[1]
+    set_f64(&mut raw, 6, 1.0); // z[0]
+    set_f64(&mut raw, 7, 1.0); // z[1]
+    let forged = dir.path().join("forged_nn.ckpt");
+    std::fs::write(&forged, &raw).unwrap();
+    let mut check = DefaultSolver::new(&p, &q, &a, &b, &cones, settings.clone()).unwrap();
+    check.set_restart(&forged);
+    let err = check.check_restart().unwrap_err();
+    assert!(
+        err.to_string().contains("NonnegativeCone interior"),
+        "unexpected error: {err}"
+    );
+
+    // ZeroCone with nonzero slack must also be rejected on exact continuation.
+    let az = CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![1.0]);
+    let bz = vec![1.0];
+    let qz = vec![0.0];
+    let zcones = vec![ZeroConeT(1)];
+    let mut sz = DefaultSolver::new(&p, &qz, &az, &bz, &zcones, settings.clone()).unwrap();
+    let z_path = dir.path().join("exact_zero.ckpt");
+    sz.set_checkpoint(&z_path, 1);
+    sz.solve();
+    assert_eq!(sz.solution.status, SolverStatus::Solved);
+    let mut zraw = std::fs::read(&z_path).unwrap();
+    // s[0] is at offset 52 + 8*(3 + 1) = 84.
+    zraw[84..92].copy_from_slice(&1.0f64.to_le_bytes());
+    let forged_z = dir.path().join("forged_zero.ckpt");
+    std::fs::write(&forged_z, &zraw).unwrap();
+    let mut check_z = DefaultSolver::new(&p, &qz, &az, &bz, &zcones, settings.clone()).unwrap();
+    check_z.set_restart(&forged_z);
+    let zerr = check_z.check_restart().unwrap_err();
+    assert!(
+        zerr.to_string().contains("ZeroCone slack"),
+        "unexpected error: {zerr}"
+    );
+
+    // ORE cone with valid primal s=(1,1,1) but infeasible dual z=(-1,1,0) must
+    // be rejected by dual_ok certification (P0-1 regression).
+    let a_ore = CscMatrix::new(3, 1, vec![0, 1], vec![0], vec![1.0]);
+    let b_ore = vec![1.0, 1.0, 1.0];
+    let q_ore = vec![1.0];
+    let ore_cones = vec![OpRelEntropyConeT(1)];
+    let mut s_ore = DefaultSolver::new(&p, &q_ore, &a_ore, &b_ore, &ore_cones, settings.clone()).unwrap();
+    let ore_path = dir.path().join("ore_base.ckpt");
+    s_ore.set_checkpoint(&ore_path, 1);
+    s_ore.solve();
+    let mut oraw = std::fs::read(&ore_path).unwrap();
+    // Overwrite x=[0], s=[1,1,1], z=[-1,1,0], tau=1, kappa=1 (c=1, d=[1], e=[1,1,1]).
+    // Offset 52: tau(0), kappa(1), c(2), x(3), s(4..7), z(7..10).
+    let set_f64 = |buf: &mut [u8], idx: usize, val: f64| {
+        let off = 52 + 8 * idx;
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    set_f64(&mut oraw, 0, 1.0);
+    set_f64(&mut oraw, 1, 1.0);
+    set_f64(&mut oraw, 3, 0.0);
+    set_f64(&mut oraw, 4, 1.0);
+    set_f64(&mut oraw, 5, 1.0);
+    set_f64(&mut oraw, 6, 1.0);
+    set_f64(&mut oraw, 7, -1.0);
+    set_f64(&mut oraw, 8, 1.0);
+    set_f64(&mut oraw, 9, 0.0);
+    let forged_ore = dir.path().join("forged_ore.ckpt");
+    std::fs::write(&forged_ore, &oraw).unwrap();
+    let mut check_ore = DefaultSolver::new(&p, &q_ore, &a_ore, &b_ore, &ore_cones, settings).unwrap();
+    check_ore.set_restart(&forged_ore);
+    let oerr = check_ore.check_restart().unwrap_err();
+    assert!(
+        oerr.to_string().contains("ORE cone interior"),
+        "unexpected error: {oerr}"
+    );
+}

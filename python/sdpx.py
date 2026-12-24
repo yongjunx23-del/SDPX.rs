@@ -39,10 +39,12 @@ import fractions
 import json
 import math
 import numbers
+import operator
 import os
 import platform
 import struct
 import sys
+import tempfile
 
 try:
     import numpy as _np
@@ -539,11 +541,70 @@ def _extract_csc(mat):
     raise TypeError("matrix must be a scipy.sparse CSC matrix or (m, n, colptr, rowval, nzval) tuple")
 
 
+def _exact_int(x, what):
+    if isinstance(x, bool):
+        raise TypeError("{} must be an integer, not bool".format(what))
+    try:
+        return operator.index(x)
+    except TypeError as exc:
+        raise TypeError("{} must be an exact integer, got {!r}".format(what, x)) from exc
+
+
+def _validate_csc(m, n, colptr, rowval, nzval, name):
+    if m < 0 or n < 0:
+        raise ValueError("{} dimensions must be non-negative".format(name))
+    cp = [_exact_int(x, "{} colptr".format(name)) for x in colptr]
+    ri = [_exact_int(x, "{} rowval".format(name)) for x in rowval]
+    nnz = len(ri)
+    if len(cp) != n + 1 or nnz != len(nzval):
+        raise ValueError("inconsistent {} CSC array lengths".format(name))
+    if cp[0] != 0 or cp[-1] != nnz:
+        raise ValueError("{} CSC colptr bounds do not match nnz".format(name))
+    for j in range(n):
+        if cp[j] > cp[j + 1] or cp[j] < 0 or cp[j + 1] > nnz:
+            raise ValueError("{} CSC colptr is not monotonic in [0, nnz] at col {}".format(name, j))
+    for j in range(n):
+        prev_r = -1
+        for k in range(cp[j], cp[j + 1]):
+            r = ri[k]
+            if r < 0 or r >= m:
+                raise ValueError("{} CSC row index {} out of range [0, {})".format(name, r, m))
+            if r <= prev_r:
+                raise ValueError("{} CSC row indices must be strictly increasing in col {}".format(name, j))
+            prev_r = r
+    return cp, ri
+
+
+def _cone_rows(cone):
+    if cone.kind in (0, 1, 2):
+        if cone.dim < 0:
+            raise ValueError("negative cone dimension")
+        return cone.dim
+    if cone.kind == 3:
+        if cone.dim < 0:
+            raise ValueError("negative PSD cone dimension")
+        return cone.dim * (cone.dim + 1) // 2
+    if cone.kind == 7:
+        if cone.dim <= 0:
+            raise ValueError("ORE cone dimension must be positive")
+        return 3 * (cone.dim * (cone.dim + 1) // 2)
+    if cone.kind == 8:
+        if cone.dim <= 0 or cone.aux < 0 or cone.aux >= cone.dim:
+            raise ValueError("invalid ORE-limit cone parameters")
+        k = cone.dim - cone.aux
+        return cone.dim * (cone.dim + 1) // 2 + cone.aux * k + k * (k + 1)
+    raise ValueError("unsupported cone kind {}".format(cone.kind))
+
+
 def _pack_indices(arr, use_u32):
+    limit = 0xFFFFFFFF if use_u32 else 0xFFFFFFFFFFFFFFFF
+    vals = [_exact_int(x, "CSC index") for x in arr]
+    for v in vals:
+        if v < 0 or v > limit:
+            raise ValueError("index {} out of range for {}".format(v, "u32" if use_u32 else "u64"))
     if _np is not None:
         dtype = "<u4" if use_u32 else "<u8"
-        return _np.ascontiguousarray(arr, dtype=dtype).tobytes()
-    vals = list(arr)
+        return _np.asarray(vals, dtype=dtype).tobytes()
     fmt = "<{}I".format(len(vals)) if use_u32 else "<{}Q".format(len(vals))
     return struct.pack(fmt, *vals)
 
@@ -602,10 +663,12 @@ def write_sdpxb(
     m = len(b)
     if pm != n or pn != n or am != m or an != n:
         raise ValueError("inconsistent P/q/A/b dimensions")
+    p_cp, p_ri = _validate_csc(pm, pn, p_cp, p_ri, p_nz, "P")
+    a_cp, a_ri = _validate_csc(am, an, a_cp, a_ri, a_nz, "A")
     nnz_p = len(p_nz)
     nnz_a = len(a_nz)
-    if len(p_cp) != n + 1 or len(p_ri) != nnz_p or len(a_cp) != n + 1 or len(a_ri) != nnz_a:
-        raise ValueError("inconsistent CSC array lengths")
+    if sum(_cone_rows(c) for c in cones) != m:
+        raise ValueError("cone row dimensions do not sum to m={}".format(m))
 
     use_u32 = bool(index_u32) and max(n, m, nnz_p, nnz_a) <= 0xFFFFFFFF
     sampled = list(sampled) if sampled else []
@@ -683,9 +746,60 @@ def write_sdpxb(
         chunks.append(struct.pack("<Q", len(meta_bytes)))
         chunks.append(meta_bytes)
 
-    with open(str(path), "wb") as f:
-        for chunk in chunks:
-            f.write(chunk)
+    dest = str(path)
+    parent = os.path.dirname(os.path.abspath(dest)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".sdpxb.", suffix=".part", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks:
+                f.write(chunk)
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_sdpxb_cuts(
+    path,
+    n,
+    A_cuts,
+    b_cuts,
+    cones_cuts,
+    index_u32=True,
+    precision_bits=53,
+    wire_scalars=None,
+):
+    """Write a compact delta `.sdpxb` cut file for `sdpx BASE.sdpxb --append-cuts CUTS.sdpxb`.
+
+    The delta file stores zero `P` (`nnz=0`), zero `q` (length `n`), and only the
+    newly appended rows `(A_cuts, b_cuts, cones_cuts)`, avoiding rewriting large
+    base `.sdpxb` files across cutting-plane rounds. When `wire_scalars` is
+    omitted (`None`), canonical wire encoding is enabled automatically whenever
+    `precision_bits != 53` so high-precision coefficients are never truncated
+    through binary64.
+    """
+    n = int(n)
+    if n < 0:
+        raise ValueError("n must be non-negative")
+    precision_bits = int(precision_bits)
+    if wire_scalars is None:
+        wire_scalars = precision_bits != 53
+    empty_p = (n, n, [0] * (n + 1), [], [])
+    zero_q = [0.0] * n
+    write_sdpxb(
+        path,
+        empty_p,
+        zero_q,
+        A_cuts,
+        b_cuts,
+        cones_cuts,
+        index_u32=index_u32,
+        precision_bits=precision_bits,
+        wire_scalars=wire_scalars,
+    )
 
 
 def read_sdpxb(path, as_fraction=False):

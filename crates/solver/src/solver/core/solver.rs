@@ -114,6 +114,11 @@ pub struct Solver<T: FloatT> {
     pub(crate) prescaled: Option<bool>,
     /// Optional in-memory warm-start checkpoint (zero-disk warm start for FFI/Rust).
     pub(crate) restart_checkpoint: Option<Box<WarmStart<T>>>,
+    /// Validated file checkpoint cached by `check_restart(&self)` so a
+    /// subsequent `solve()` reuses the exact agreed payload without re-reading
+    /// the pathname from disk.
+    pub(crate) validated_file_restart:
+        std::sync::Mutex<Option<(std::path::PathBuf, Box<crate::solver::core::Checkpoint<T>>)>>,
     /// `(iter, identity)` of the pre-unscale internal iterate preserved in
     /// `self.step_lhs` at the end of the last `solve()`.
     pub(crate) last_iterate_meta: Option<(u32, Identity)>,
@@ -122,6 +127,10 @@ pub struct Solver<T: FloatT> {
     /// for nearby-parameter hot starts (`q` / `b` updates) to avoid boundary
     /// sticking while keeping exact continuation on the final iterate.
     pub(crate) centered_warm_snapshot: Option<Box<crate::solver::core::Checkpoint<T>>>,
+    /// Optional target relative gap floor for capturing `centered_warm_snapshot`
+    /// (`--warm-checkpoint` / `--warm-gap`). When `None`, adapts automatically
+    /// to the problem type and requested `tol_gap_rel`.
+    pub(crate) warm_checkpoint_gap: Option<T>,
     /// Iteration number of the most recently written checkpoint file during the
     /// current `solve()`, used to avoid duplicate writes at `finish()`.
     pub(crate) last_checkpoint_iter: Option<u32>,
@@ -186,6 +195,7 @@ impl<T: FloatT> Solver<T> {
     pub fn set_restart(&mut self, path: impl Into<std::path::PathBuf>) {
         self.callbacks.checkpoint.restart = Some(path.into());
         self.restart_checkpoint = None;
+        *self.validated_file_restart.get_mut().unwrap() = None;
     }
 
     /// Start the next `solve` from an in-memory [`Checkpoint`] (exact
@@ -213,6 +223,7 @@ impl<T: FloatT> Solver<T> {
     fn set_warm_start(&mut self, start: WarmStart<T>) {
         self.restart_checkpoint = Some(Box::new(start));
         self.callbacks.checkpoint.restart = None;
+        *self.validated_file_restart.get_mut().unwrap() = None;
     }
 
     /// Configure an infeasible-start HSD iterate from original primal
@@ -243,6 +254,7 @@ impl<T: FloatT> Solver<T> {
     pub fn clear_restart(&mut self) {
         self.callbacks.checkpoint.restart = None;
         self.restart_checkpoint = None;
+        *self.validated_file_restart.get_mut().unwrap() = None;
     }
 
     /// Snapshot the last solved internal iterate as an in-memory [`Checkpoint`]
@@ -265,6 +277,29 @@ impl<T: FloatT> Solver<T> {
             Some(ck) => Ok((**ck).clone()),
             None => self.snapshot_checkpoint(),
         }
+    }
+
+    /// Configure the target relative duality gap floor for capturing the
+    /// centered warm-start snapshot (`warm_checkpoint` / `write_warm_checkpoint`).
+    /// Must satisfy `0 < gap < 1` so the capture window is non-empty.
+    /// Pass `None` to restore automatic adaptation.
+    pub fn set_warm_checkpoint_gap(&mut self, gap: Option<T>) -> std::io::Result<()> {
+        if let Some(g) = gap {
+            if !(g.is_finite() && g > T::zero() && g < T::one()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "warm checkpoint gap must be finite and strictly in (0, 1)",
+                ));
+            }
+        }
+        self.warm_checkpoint_gap = gap;
+        Ok(())
+    }
+
+    /// Whether the most recent solve captured a genuinely centered mid-solve
+    /// warm-start snapshot (as opposed to falling back to the final iterate).
+    pub fn has_centered_warm_snapshot(&self) -> bool {
+        self.centered_warm_snapshot.is_some()
     }
 
     /// Write the centered mid-solve warm-start snapshot (if captured before
@@ -365,21 +400,81 @@ impl<T: FloatT> Solver<T> {
         Ok(())
     }
 
+    /// Read and validate a checkpoint file once against this solver's problem
+    /// (for MPI payload agreement and single-read CLI restart).
+    pub fn load_restart_file(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
+        let ckpt = crate::solver::core::checkpoint::read::<T>(path, self.data.n, self.data.m)?;
+        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
+        Ok(ckpt)
+    }
+
     /// Check that the restart source (file or in-memory checkpoint) matches
     /// this problem (exact structure, nearby same-cone structure, or compatible
-    /// cone prefix) and precision.
+    /// cone prefix) and precision, and can be restored into a valid cone
+    /// interior without mutating the solver.
+    ///
+    /// Under MPI, verifies all ranks load an identical checkpoint before
+    /// running trial restoration (which may execute distributed residual
+    /// collectives).
     pub fn check_restart(&self) -> std::io::Result<()> {
-        if let Some(start) = &self.restart_checkpoint {
-            return DefaultVariables::validate_checkpoint(&self.data, &start.checkpoint);
+        let mut from_file_path: Option<std::path::PathBuf> = None;
+        let loaded = if let Some(start) = &self.restart_checkpoint {
+            Ok(Some((
+                start.checkpoint.clone(),
+                start.centered_disc,
+                start.preserve_barrier,
+            )))
+        } else if let Some(path) = &self.callbacks.checkpoint.restart {
+            from_file_path = Some(path.clone());
+            self.load_restart_file(path).map(|ck| Some((ck, false, false)))
+        } else {
+            Ok(None)
+        };
+        if !crate::mpi::all_succeeded(loaded.is_ok()) {
+            return Err(loaded.err().unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "another MPI rank failed to load or validate the restart checkpoint",
+                )
+            }));
         }
-        match &self.callbacks.checkpoint.restart {
-            None => Ok(()),
-            Some(path) => {
-                let ckpt =
-                    crate::solver::core::checkpoint::read::<T>(path, self.data.n, self.data.m)?;
-                DefaultVariables::validate_checkpoint(&self.data, &ckpt)
+        let maybe = loaded?;
+        if crate::mpi::World::get().is_some() {
+            let (ck_ref, cd, pb) = match maybe.as_ref() {
+                Some((c, cd, pb)) => (Some(c), *cd, *pb),
+                None => (None, false, false),
+            };
+            let sig = super::checkpoint::Checkpoint::mpi_signature(ck_ref, cd, pb)?;
+            if !crate::mpi::agree_signature(sig) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MPI ranks disagree on restart checkpoint payload or presence",
+                ));
             }
         }
+        let Some((ckpt, centered_disc, preserve_barrier)) = maybe else {
+            return Ok(());
+        };
+        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
+        let mut trial_vars = self.variables.new_like();
+        let mut trial_cones = CompositeCone::new(&self.data.cones);
+        trial_vars.apply_checkpoint(
+            &self.data,
+            &mut trial_cones,
+            None,
+            &ckpt,
+            centered_disc,
+            preserve_barrier,
+        )?;
+        if let Some(path) = from_file_path {
+            if let Ok(mut guard) = self.validated_file_restart.lock() {
+                *guard = Some((path, Box::new(ckpt)));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -441,7 +536,15 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         // Strong Lorentz boosts leave very little dual headroom near the
         // boundary. For repeated objective changes prefer a checkpoint
         // with at least 10% relative gap under the same residual gate.
-        let (lo, hi, residual_limit) = if self.data.has_wide_disc_boost() {
+        let (lo, hi, residual_limit) = if let Some(target) = self.warm_checkpoint_gap {
+            let hi = T::min(T::one(), target * (1e3).as_T());
+            let res_gate = if self.data.has_wide_disc_boost() {
+                (1e-2).as_T()
+            } else {
+                (1e-3).as_T()
+            };
+            (target, hi, res_gate)
+        } else if self.data.has_wide_disc_boost() {
             ((1e-1).as_T(), T::one(), (1e-2).as_T())
         } else {
             // For sampled PSD operators, keep the restart away from a
@@ -450,20 +553,67 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             let residual = (1e-3).as_T();
             let floor = if T::IS_MPFR && self.data.sampled.is_some() {
                 residual
+            } else if T::IS_MPFR && self.settings.tol_gap_rel < (1e-10).as_T() {
+                T::min(
+                    T::max(self.settings.tol_gap_rel.sqrt(), (1e-8).as_T()),
+                    (1e-5).as_T(),
+                )
             } else {
                 (1e-5).as_T()
             };
             (floor, (1e-2).as_T(), residual)
         };
+        let fallback_lo = if self.warm_checkpoint_gap.is_some() {
+            lo * (0.1).as_T()
+        } else {
+            T::min(lo * (0.1).as_T(), (1e-6).as_T())
+        };
         self.last_checkpoint_iter = None;
+        let mut start_ok = false;
         timeit! {"default start"; {
-            state.restart = self.start_point();
+            if let Ok(kind) = self.start_point() {
+                state.restart = kind;
+                start_ok = true;
+            }
         }}
+        if !crate::mpi::all_succeeded(start_ok) {
+            self.info.status = SolverStatus::NumericalError;
+            self.info.cost_primal = T::nan();
+            self.info.cost_dual = T::nan();
+            self.info.res_primal = T::infinity();
+            self.info.res_dual = T::infinity();
+            self.info.res_primal_inf = T::infinity();
+            self.info.res_dual_inf = T::infinity();
+            self.info.gap_abs = T::infinity();
+            self.info.gap_rel = T::infinity();
+            self.info.ktratio = T::nan();
+            self.info.mu = T::nan();
+            self.info.sigma = T::nan();
+            self.info.step_length = T::zero();
+            self.info.iterations = 0;
+            self.solution.status = SolverStatus::NumericalError;
+            self.solution.obj_val = T::nan();
+            self.solution.obj_val_dual = T::nan();
+            self.solution.r_prim = T::infinity();
+            self.solution.r_dual = T::infinity();
+            self.solution.iterations = 0;
+            self.solution.x.fill(T::nan());
+            self.solution.s.fill(T::nan());
+            self.solution.z.fill(T::nan());
+            self.last_iterate_meta = None;
+            self.centered_warm_snapshot = None;
+            timers.stop_solve();
+            self.info.finalize(&mut timers);
+            self.solution.finalize(&self.info);
+            self.timers.replace(timers);
+            return;
+        }
         timeit! {"IP iteration"; {
         'attempts: loop {
         let mut chase = TauChase::default();
         let mut switch = FixedTauSwitch::default();
-        let mut tried_restoration = false;
+        let mut restoration_attempts: u32 = 0;
+        let mut last_restoration_iter: u32 = 0;
         let mut chase_tau = None;
         let mut best_gap = T::infinity();
         let mut last_residual = None;
@@ -474,7 +624,7 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 && self.info.gap_rel <= hi
                 && (self.info.gap_rel >= lo
                     || (self.centered_warm_snapshot.is_none()
-                        && self.info.gap_rel >= (1e-6).as_T()));
+                        && self.info.gap_rel >= fallback_lo));
             if state.iter >= 1
                 && !self.variables.fixed_tau
                 && self.variables.τ > T::zero()
@@ -550,14 +700,19 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             if gap.is_finite() {
                 best_gap = T::min(best_gap, gap);
             }
+            let warm_restart = matches!(
+                state.restart,
+                Some(RestartKind::Warm | RestartKind::Exact)
+            );
             if self.settings.fixed_tau_phase
                 && !self.variables.fixed_tau
-                && matches!(state.restart, None | Some(RestartKind::CenteredDisc))
                 && switch.observe(
                     gap,
                     tau,
+                    self.info.ktratio,
                     T::max(self.info.res_primal, self.info.res_dual),
                     state.α,
+                    warm_restart,
                 )
             {
                 self.variables.fixed_tau = true;
@@ -586,7 +741,10 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             // but any positive cone metric. Reuse the previous refined
             // disc system only when it supplies its own Hs * dz. The cone
             // scalings can already be at the new point in evaluate().
-            let repair = !tried_restoration && self.feasibility_lags();
+            let repair_eligible = restoration_attempts == 0
+                || (restoration_attempts < 2
+                    && state.iter >= last_restoration_iter.saturating_add(3));
+            let repair = repair_eligible && self.feasibility_lags();
             let reused = repair
                 && crate::mpi::all_succeeded(
                     self.data.has_wide_disc_boost() && self.kktsystem.has_refined_metric(),
@@ -601,10 +759,13 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 }
             }
             if repair {
-                tried_restoration = true;
+                last_restoration_iter = state.iter;
                 if reused || self.try_feasibility_step() {
+                    restoration_attempts = u32::MAX;
                     state.α = T::one();
                     state.σ = T::zero();
+                } else {
+                    restoration_attempts += 1;
                 }
             }
             // Keep the previous iterate in case the next one is a dud
@@ -728,39 +889,76 @@ impl Flow {
 
 impl<T: FloatT> Solver<T> {
     /// Keep the iteration budget local even for exact continuation.
-    fn start_point(&mut self) -> Option<RestartKind> {
+    fn start_point(&mut self) -> std::io::Result<Option<RestartKind>> {
         let from_file;
-        let (ckpt, centered_disc, preserve_barrier) =
+        let cached = self
+            .validated_file_restart
+            .get_mut()
+            .ok()
+            .and_then(|slot| slot.take());
+        let loaded: std::io::Result<Option<(&crate::solver::core::Checkpoint<T>, bool, bool)>> =
             if let Some(start) = self.restart_checkpoint.as_deref() {
-                (
+                Ok(Some((
                     &start.checkpoint,
                     start.centered_disc,
                     start.preserve_barrier,
-                )
+                )))
             } else if let Some(path) = self.callbacks.checkpoint.restart.as_deref() {
-                from_file = super::checkpoint::read(path, self.data.n, self.data.m)
-                    .unwrap_or_else(|e| panic!("restart from {}: {e}", path.display()));
-                (&from_file, false, false)
+                if let Some((cached_path, ck)) = cached.filter(|(p, _)| p.as_path() == path) {
+                    let _ = cached_path;
+                    from_file = *ck;
+                    Ok(Some((&from_file, false, false)))
+                } else {
+                    match super::checkpoint::read(path, self.data.n, self.data.m) {
+                        Ok(ck) => {
+                            from_file = ck;
+                            Ok(Some((&from_file, false, false)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
             } else {
-                self.default_start();
-                return None;
+                Ok(None)
             };
-        let kind = self
-            .variables
-            .apply_checkpoint(
-                &self.data,
-                &mut self.cones,
-                Some(&mut self.residuals),
-                ckpt,
-                centered_disc,
-                preserve_barrier,
-            )
-            .unwrap_or_else(|e| panic!("warm start failed: {e}"));
-        Some(if ckpt.iter == 0 {
+        if !crate::mpi::all_succeeded(loaded.is_ok()) {
+            return Err(loaded.err().unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "another MPI rank failed to read the restart checkpoint",
+                )
+            }));
+        }
+        let maybe = loaded?;
+        if crate::mpi::World::get().is_some() {
+            let (ck_ref, cd, pb) = match maybe {
+                Some((c, cd, pb)) => (Some(c), cd, pb),
+                None => (None, false, false),
+            };
+            let sig = super::checkpoint::Checkpoint::mpi_signature(ck_ref, cd, pb)?;
+            if !crate::mpi::agree_signature(sig) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MPI ranks disagree on restart checkpoint payload or presence",
+                ));
+            }
+        }
+        let Some((ckpt, centered_disc, preserve_barrier)) = maybe else {
+            self.default_start();
+            return Ok(None);
+        };
+        let kind = self.variables.apply_checkpoint(
+            &self.data,
+            &mut self.cones,
+            Some(&mut self.residuals),
+            ckpt,
+            centered_disc,
+            preserve_barrier,
+        )?;
+        Ok(Some(if ckpt.iter == 0 {
             RestartKind::Warm
         } else {
             kind
-        })
+        }))
     }
 
     /// Residuals, μ and convergence measures of the current iterate.
@@ -1286,55 +1484,9 @@ impl<T: FloatT> Solver<T> {
                     }
                 }
                 crate::solver::cones::SupportedCone::SecondOrderCone(_) => {
-                    let strictly_soc = |v: &[T]| -> bool {
-                        if v.is_empty() || !(v[0].is_finite() && v[0] > T::zero()) {
-                            return false;
-                        }
-                        if v[1..]
-                            .iter()
-                            .any(|&xi| !(xi.is_finite() && xi.abs() < v[0]))
-                        {
-                            return false;
-                        }
-                        if v.len() <= 2 {
-                            return true;
-                        }
-                        // Exact Lorentz margin v[0]^2 - sum_{i>=1} v[i]^2 > 0 via
-                        // exact superaccumulator dot product (no round-to-even loss
-                        // near the SOC boundary).
-                        if T::IS_MPFR {
-                            let mut a = Vec::with_capacity(v.len());
-                            let mut b = Vec::with_capacity(v.len());
-                            a.push(v[0]);
-                            b.push(v[0]);
-                            for &xi in &v[1..] {
-                                a.push(-xi);
-                                b.push(xi);
-                            }
-                            let margin = T::dot_slices(&a, &b);
-                            margin.is_finite() && margin > T::zero()
-                        } else {
-                            use num_traits::{FromPrimitive, Zero};
-                            use sdpx_arithmetic::{Bits256, Scalar};
-                            let to_b = |val: T| {
-                                Bits256::from_f64(val.to_f64().unwrap_or(f64::NAN))
-                                    .unwrap_or_else(Bits256::nan)
-                            };
-                            let mut a = Vec::with_capacity(v.len());
-                            let mut b = Vec::with_capacity(v.len());
-                            let v0 = to_b(v[0]);
-                            a.push(v0);
-                            b.push(v0);
-                            for &xi in &v[1..] {
-                                let bx = to_b(xi);
-                                a.push(-bx);
-                                b.push(bx);
-                            }
-                            let margin = Bits256::dot_slices(&a, &b);
-                            margin.is_finite() && margin > Bits256::zero()
-                        }
-                    };
-                    if !strictly_soc(&point.s[rng.clone()]) || !strictly_soc(&point.z[rng.clone()]) {
+                    if !crate::solver::default::is_strictly_soc(&point.s[rng.clone()])
+                        || !crate::solver::default::is_strictly_soc(&point.z[rng.clone()])
+                    {
                         return None;
                     }
                 }
@@ -2098,15 +2250,15 @@ fn disc_centering_limits_only_a_wide_boost_and_keeps_the_requested_floor() {
     disc.last_iterate_meta = Some((12, id));
     disc.info.gap_rel = z;
     disc.set_restart_checkpoint(snap.clone());
-    assert_eq!(disc.start_point(), Some(RestartKind::Exact));
+    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::Exact));
     disc.data.q[0] += o.scale_pow2(-10);
     disc.set_restart_checkpoint(snap);
-    assert_eq!(disc.start_point(), Some(RestartKind::Warm));
+    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::Warm));
     disc.warm_start_from_self().unwrap();
-    assert_eq!(disc.start_point(), Some(RestartKind::CenteredDisc));
+    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::CenteredDisc));
     let change = o + disc.data.q.norm_inf();
     disc.data.q[0] += change;
-    assert_eq!(disc.start_point(), Some(RestartKind::Warm));
+    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::Warm));
     disc.clear_restart();
     assert!(!disc.has_restart());
 }

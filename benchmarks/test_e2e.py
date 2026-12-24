@@ -132,7 +132,9 @@ class Benchmarks(unittest.TestCase):
         self.assertTrue(discs["checks"]["threshold_checked"])
         self.assertTrue(discs["checks"]["disc_ok"])
         self.assertEqual(discs["checks"]["all_discs_checked"], 3 * 20 * 6 + 1)
-        self.assertEqual({"columns", "rows"}, {s["phase"] for s in discs["stages"] if s["warm"]})
+        warm_phases = {s["phase"] for s in discs["stages"] if s["warm"]}
+        self.assertTrue({"columns", "rows"}.issubset(warm_phases))
+        self.assertTrue(warm_phases.issubset({"columns", "rows", "polish"}))
         for model in (lp, discs):
             for stage in model["stages"]:
                 if stage["warm"]:

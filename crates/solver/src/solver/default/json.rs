@@ -66,6 +66,99 @@ impl<T: FloatT + Serialize + DeserializeOwned> JsonProblem<T> {
         Ok(hash.finalize().into())
     }
 
+    /// Append new constraint rows and cones from a delta problem onto `self`
+    /// in place (cutting-plane / active-set workflow without rewriting large
+    /// base `.sdpxb` files).
+    ///
+    /// Requires both problems to have ordinary (non-sampled) constraints, the
+    /// same number of primal variables `n`, zero `delta.P`, and zero `delta.q`.
+    pub fn append_cones_from(&mut self, delta: Self) -> Result<(), SolverError> {
+        let bad = |msg: &str| {
+            SolverError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                msg.to_string(),
+            ))
+        };
+        if !self.sampled.is_empty() || !delta.sampled.is_empty() {
+            return Err(bad(
+                "append_cones_from does not support sampled PSD blocks",
+            ));
+        }
+        let n = self.q.len();
+        let m_old = self.b.len();
+        self.P
+            .check_format()
+            .map_err(|e| bad(&format!("invalid base problem CSC matrix P: {e}")))?;
+        self.A
+            .check_format()
+            .map_err(|e| bad(&format!("invalid base problem CSC matrix A: {e}")))?;
+        delta
+            .A
+            .check_format()
+            .map_err(|e| bad(&format!("invalid delta cut CSC matrix A: {e}")))?;
+        delta
+            .P
+            .check_format()
+            .map_err(|e| bad(&format!("invalid delta cut CSC matrix P: {e}")))?;
+        if self.P.n != n || self.P.m != n || self.A.n != n || self.A.m != m_old {
+            return Err(bad("base problem P/A dimensions do not match q/b"));
+        }
+        let base_cone_rows = super::checked_cone_rows(&self.cones)?;
+        if base_cone_rows != m_old {
+            return Err(bad("base problem cone dimensions do not match b length"));
+        }
+        if delta.q.len() != n || delta.A.n != n || delta.P.n != n || delta.P.m != n {
+            return Err(bad(
+                "delta cut problem variable dimension n differs from base problem",
+            ));
+        }
+        if delta.P.nnz() != 0 || delta.q.iter().any(|v| *v != T::zero()) {
+            return Err(bad(
+                "delta cut problem must have zero P and zero q (rows/cones only)",
+            ));
+        }
+        let m_add = delta.b.len();
+        if delta.A.m != m_add {
+            return Err(bad("delta cut problem A row count does not match b"));
+        }
+        let delta_cone_rows = super::checked_cone_rows(&delta.cones)?;
+        if delta_cone_rows != m_add {
+            return Err(bad(
+                "delta cut cone dimensions do not match delta b length",
+            ));
+        }
+        if m_add == 0 {
+            return Ok(());
+        }
+        let m_new = m_old
+            .checked_add(m_add)
+            .ok_or_else(|| bad("combined row count overflow"))?;
+        let nnz_new = self
+            .A
+            .nzval
+            .len()
+            .checked_add(delta.A.nzval.len())
+            .ok_or_else(|| bad("combined nnz overflow"))?;
+
+        let mut colptr = Vec::with_capacity(n + 1);
+        let mut rowval = Vec::with_capacity(nnz_new);
+        let mut nzval = Vec::with_capacity(nnz_new);
+        colptr.push(0);
+        for j in 0..n {
+            let r_old = self.A.colptr[j]..self.A.colptr[j + 1];
+            rowval.extend_from_slice(&self.A.rowval[r_old.clone()]);
+            nzval.extend_from_slice(&self.A.nzval[r_old]);
+            let r_add = delta.A.colptr[j]..delta.A.colptr[j + 1];
+            rowval.extend(delta.A.rowval[r_add.clone()].iter().map(|&r| m_old + r));
+            nzval.extend_from_slice(&delta.A.nzval[r_add]);
+            colptr.push(rowval.len());
+        }
+        self.A = CscMatrix::new(m_new, n, colptr, rowval, nzval);
+        self.b.extend(delta.b);
+        self.cones.extend(delta.cones);
+        Ok(())
+    }
+
     /// Build the shared Rust solver, validating serialized dimensions first.
     pub fn into_solver(self) -> Result<DefaultSolver<T>, SolverError> {
         DefaultSolver::from_prepared(self.into_prepared()?)

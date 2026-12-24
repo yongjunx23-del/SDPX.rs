@@ -50,6 +50,15 @@ pub(crate) fn all_succeeded(value: bool) -> bool {
     World::get().map_or(value, |world| world.all_true(value))
 }
 
+pub(crate) fn agree_signature(signature: [u8; 32]) -> bool {
+    let Some(world) = World::get() else {
+        return true;
+    };
+    let mut all = vec![0u8; world.size() * 32];
+    world.allgather_bytes(&signature, &mut all);
+    all.chunks_exact(32).all(|part| part == signature)
+}
+
 /// Whether any rank holds `value` (identity in serial runs).
 pub(crate) fn any_true(value: bool) -> bool {
     World::get().map_or(value, |world| !world.all_true(!value))

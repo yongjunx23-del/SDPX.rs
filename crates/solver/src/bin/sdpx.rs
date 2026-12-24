@@ -17,10 +17,12 @@ use std::{
 const USAGE: &str = "SDPX — native conic solver (v1.0)\n\
 Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
                      [--threads N] [--quiet] [--summary-only]\n\
-                     [--checkpoint FILE [--checkpoint-every N]] [--warm-checkpoint FILE]\n\
-                     [--restart FILE]\n\
+                     [--append-cuts FILE]... [--checkpoint FILE [--checkpoint-every N]]\n\
+                     [--warm-checkpoint FILE [--warm-gap GAP]] [--restart FILE]\n\
 BITS defaults to wire precision for wire-encoded .sdpxb, or 53 (Float64) otherwise.\n\
 INPUT is canonical binary (.sdpxb v1.0), conic JSON, or '-' for stdin (auto-detected).\n\
+--append-cuts merges one or more delta .sdpxb/JSON cut files (new rows/cones with zero P, q)\n\
+onto INPUT in memory without rewriting large base problem files.\n\
 --settings replaces input settings; unspecified settings use core defaults.\n\
 Progress goes to stderr, one decimal JSON result to stdout or --output.\n\
 --summary-only omits large x/s/z vectors from the decimal JSON output (keeping objectives, residuals, and sampled_y).\n\
@@ -28,15 +30,17 @@ Under MPI (`mpirun -np R sdpx INPUT --threads T`), all ranks share the unified\n
 hybrid MPI+Rayon solver path.\n\
 --checkpoint writes the accepted iterate every N (default 10) iterations and\n\
 on solve completion in binary SDPXCKP1 (v1.0) format;\n\
---restart starts from such a file: an exact continuation for the same input,\n\
-a hot start for a nearby input (e.g. rotated q), or an append-cone warm start\n\
-when new cones/rows are appended (cutting-plane / active-set).\n\
+--warm-checkpoint writes a centered mid-solve snapshot (target gap controlled by --warm-gap);\n\
+--restart starts from such a file (including automatic cross-precision casting):\n\
+an exact continuation for the same input, a hot start for a nearby input (e.g. rotated q),\n\
+or an append-cone warm start when new cones/rows are appended (cutting-plane / active-set).\n\
 The iteration counter restarts from zero.\n\
 Exit: 0 fully solved/infeasible; 2 incomplete/reduced accuracy; 1 input/I/O error.";
 
 #[derive(Default)]
 struct Options {
     input: Option<PathBuf>,
+    append_cuts: Vec<PathBuf>,
     output: Option<PathBuf>,
     settings: Option<PathBuf>,
     precision: Option<usize>,
@@ -44,6 +48,7 @@ struct Options {
     checkpoint: Option<PathBuf>,
     checkpoint_every: Option<u32>,
     warm_checkpoint: Option<PathBuf>,
+    warm_gap: Option<String>,
     restart: Option<PathBuf>,
     quiet: bool,
     summary_only: bool,
@@ -80,6 +85,8 @@ struct ResultRecord<'a, T: Serialize> {
     sampled: Option<serde_json::Value>,
     mpi_world_size: usize,
     output_rank: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warm_checkpoint_centered: Option<bool>,
 }
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -158,7 +165,8 @@ where
             "--quiet" | "-q" => out.quiet = true,
             "--summary-only" => out.summary_only = true,
             "--precision" | "--threads" | "--settings" | "--output" | "--checkpoint"
-            | "--checkpoint-every" | "--warm-checkpoint" | "--restart" => {
+            | "--checkpoint-every" | "--warm-checkpoint" | "--warm-gap" | "--restart"
+            | "--append-cuts" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {arg}"))?;
@@ -170,7 +178,14 @@ where
                     "--checkpoint" => out.checkpoint = Some(value.into()),
                     "--checkpoint-every" => out.checkpoint_every = Some(value.parse()?),
                     "--warm-checkpoint" => out.warm_checkpoint = Some(value.into()),
+                    "--warm-gap" => {
+                        if value.trim().is_empty() {
+                            return Err("--warm-gap must be a positive decimal in (0, 1)".into());
+                        }
+                        out.warm_gap = Some(value);
+                    }
                     "--restart" => out.restart = Some(value.into()),
+                    "--append-cuts" => out.append_cuts.push(value.into()),
                     _ => unreachable!(),
                 }
             }
@@ -333,6 +348,12 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                     "grams": meta.grams,
                 }));
             }
+            for cuts_path in &options.append_cuts {
+                let file = File::open(cuts_path)?;
+                let reader = BufReader::with_capacity(4 << 20, file);
+                let delta = within_threads(load_threads, move || JsonProblem::<T>::read_auto(reader))??;
+                problem.append_cones_from(delta)?;
+            }
             if let Some(path) = &options.settings {
                 problem.settings = serde_json::from_reader(BufReader::new(File::open(path)?))?;
             }
@@ -374,8 +395,16 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     if let Some(path) = &options.checkpoint {
         solver.set_checkpoint(path, options.checkpoint_every.unwrap_or(10));
     }
+    if let Some(ref gap_str) = options.warm_gap {
+        let gap_t = sdpx_arithmetic::sys::parse_finite_decimal::<T>(gap_str, true)
+            .map_err(|e| format!("invalid --warm-gap '{gap_str}': {e}"))?;
+        stage(mpi, solver.set_warm_checkpoint_gap(Some(gap_t)).map_err(Into::into))?;
+    }
     if let Some(path) = &options.restart {
-        solver.set_restart(path);
+        let ckpt = stage(mpi, solver.load_restart_file(path).map_err(Into::into))?;
+        let digest = stage(mpi, ckpt.canonical_digest().map_err(Into::into))?;
+        agree(mpi, &digest)?;
+        solver.set_restart_checkpoint(ckpt);
         stage(mpi, solver.check_restart().map_err(Into::into))?;
     }
     if mpi.rank() == 0 {
@@ -400,9 +429,12 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
             if mpi.rank() != 0 {
                 return Ok(());
             }
-            if let Some(ref warm_path) = options.warm_checkpoint {
+            let warm_checkpoint_centered = if let Some(ref warm_path) = options.warm_checkpoint {
                 solver.write_warm_checkpoint(warm_path)?;
-            }
+                Some(solver.has_centered_warm_snapshot())
+            } else {
+                None
+            };
             let receipt_settings = solver.settings().clone();
             let result = ResultRecord {
                 version: env!("CARGO_PKG_VERSION"),
@@ -446,6 +478,7 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                 sampled: sampled_metadata,
                 mpi_world_size: mpi.size(),
                 output_rank: mpi.rank(),
+                warm_checkpoint_centered,
             };
             let mut output: Box<dyn Write> = match options.output {
                 Some(path) => Box::new(BufWriter::with_capacity(1 << 20, File::create(path)?)),
@@ -568,5 +601,28 @@ mod tests {
         assert_eq!(options.threads, Some(8));
         assert!(options.quiet);
         assert!(parse_options(args(&["input.json", "--partitions", "2"]), 0).is_err());
+    }
+
+    #[test]
+    fn parses_append_cuts_and_warm_gap_options() {
+        let options = parse_options(
+            args(&[
+                "base.sdpxb",
+                "--append-cuts",
+                "c1.sdpxb",
+                "--append-cuts",
+                "c2.sdpxb",
+                "--warm-checkpoint",
+                "w.ckpt",
+                "--warm-gap",
+                "1e-8",
+            ]),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.append_cuts.len(), 2);
+        assert_eq!(options.warm_gap.as_deref(), Some("1e-8"));
+        assert!(parse_options(args(&["base.sdpxb", "--warm-gap", ""]), 0).is_err());
     }
 }

@@ -134,13 +134,16 @@ where
         let zscale = _sqrt_soc_residual(z);
         let sscale = _sqrt_soc_residual(s);
 
-        //Fail if either s or z is not an interior point
-        if zscale.is_zero() || sscale.is_zero() {
+        // Fail if either s or z is not an interior point or its determinant overflowed.
+        if !(zscale.is_finite() && zscale > T::zero() && sscale.is_finite() && sscale > T::zero()) {
             return false;
         }
 
         //the leading scalar term for W^TW
         self.η = T::sqrt(sscale / zscale);
+        if !(self.η.is_finite() && self.η > T::zero()) {
+            return false;
+        }
 
         // construct w and normalize in one fused pass
         let sinv = sscale.recip();
@@ -152,8 +155,8 @@ where
         }
 
         let wscale = _sqrt_soc_residual(w);
-        // Fail if w is not an interior point
-        if wscale.is_zero() {
+        // Fail if w is not an interior point or overflowed.
+        if !(wscale.is_finite() && wscale > T::zero()) {
             return false;
         }
         w.scale(wscale.recip());
@@ -195,9 +198,34 @@ where
             sparse_data.u[1..].axpby(u1, &self.w[1..], T::zero());
             sparse_data.v[0] = v0;
             sparse_data.v[1..].axpby(v1, &self.w[1..], T::zero());
+            if !(sparse_data.d.is_finite()
+                && sparse_data.u.is_finite()
+                && sparse_data.v.is_finite())
+            {
+                return false;
+            }
         }
 
-        true
+        // Verify that the SOC KKT metric assembled by `get_Hs()` and
+        // `csc_update_sparsecone()` is finite, using the exact floating-point
+        // expressions written into the KKT matrix.
+        let eta_sq = self.η * self.η;
+        let metric_ok = if let Some(sparse_data) = &self.sparse_data {
+            let neg_eta_sq = -eta_sq;
+            (eta_sq * sparse_data.d).is_finite()
+                && sparse_data.u.iter().all(|&x| (neg_eta_sq * x).is_finite())
+                && sparse_data.v.iter().all(|&x| (neg_eta_sq * x).is_finite())
+        } else {
+            let h00_factor =
+                (T::SQRT_2() * self.w[0] - T::one()) * (T::SQRT_2() * self.w[0] + T::one());
+            let h_diag_bound = (two * self.w[0] * self.w[0] + T::one()) * eta_sq;
+            (h00_factor * eta_sq).is_finite() && h_diag_bound.is_finite()
+        };
+        self.η.is_finite()
+            && eta_sq.is_finite()
+            && metric_ok
+            && self.w.is_finite()
+            && self.λ.is_finite()
     }
 
     fn Hs_is_diagonal(&self) -> bool {

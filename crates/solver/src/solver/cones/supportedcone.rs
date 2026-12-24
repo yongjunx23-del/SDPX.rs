@@ -193,8 +193,18 @@ impl SupportedConeT {
             CONE_KIND_NONNEGATIVE => Ok(SupportedConeT::NonnegativeConeT(dim)),
             CONE_KIND_SOC => Ok(SupportedConeT::SecondOrderConeT(dim)),
             CONE_KIND_PSD_TRIANGLE => Ok(SupportedConeT::PSDTriangleConeT(dim)),
-            CONE_KIND_ORE => Ok(SupportedConeT::OpRelEntropyConeT(dim)),
-            CONE_KIND_ORE_LIMIT => Ok(SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize)),
+            CONE_KIND_ORE => {
+                if dim == 0 {
+                    return Err("operator relative entropy cone dimension must be positive");
+                }
+                Ok(SupportedConeT::OpRelEntropyConeT(dim))
+            }
+            CONE_KIND_ORE_LIMIT => {
+                if dim == 0 || (aux as usize) >= dim {
+                    return Err("invalid operator relative entropy limit cone parameters");
+                }
+                Ok(SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize))
+            }
             _ => Err("unknown cone kind"),
         }
     }

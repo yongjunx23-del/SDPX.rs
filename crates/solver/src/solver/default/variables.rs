@@ -252,6 +252,7 @@ where
             iter,
             presolved: data.presolver.is_some(),
             fixed_tau: self.fixed_tau,
+            cross_precision: false,
             cones: data.cones.clone(),
             tau: self.τ,
             kappa: self.κ,
@@ -275,7 +276,25 @@ where
         path: &std::path::Path,
     ) -> std::io::Result<bool> {
         let (n, m) = (self.x.len(), self.s.len());
-        let ck = checkpoint::read::<T>(path, n, m)?;
+        let loaded = checkpoint::read::<T>(path, n, m);
+        if !crate::mpi::all_succeeded(loaded.is_ok()) {
+            return Err(loaded.err().unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "another MPI rank failed to read the checkpoint",
+                )
+            }));
+        }
+        let ck = loaded?;
+        if crate::mpi::World::get().is_some() {
+            let sig = Checkpoint::mpi_signature(Some(&ck), false, false)?;
+            if !crate::mpi::agree_signature(sig) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MPI ranks disagree on checkpoint payload",
+                ));
+            }
+        }
         let mut cones = CompositeCone::new(&data.cones);
         self.apply_checkpoint(data, &mut cones, None, &ck, false, false)
             .map(|kind| kind == RestartKind::Exact)
@@ -348,7 +367,8 @@ where
     }
 
     /// Apply a validated [`Checkpoint`] (exact continuation, nearby hot start,
-    /// or append-cone warm start). Fails atomically without mutating `self`.
+    /// or append-cone warm start). Transactional: fails atomically without
+    /// mutating `self` or `residuals`.
     pub(crate) fn apply_checkpoint(
         &mut self,
         data: &DefaultProblemData<T>,
@@ -371,7 +391,8 @@ where
         )?;
         let m_old = ck.s.len();
         let eq = &data.equilibration;
-        let exact = cone_match == checkpoint::ConeMatch::SameCones
+        let exact = !ck.cross_precision
+            && cone_match == checkpoint::ConeMatch::SameCones
             && m_old == m
             && ck.structure == id.structure
             && ck.values == id.values
@@ -384,38 +405,127 @@ where
             eq.remap_row_automorphisms(&ck.soc3_boosts, &ck.lin_shifts, s_vec, z_vec, limit);
         };
 
+        let mut cand = self.new_like();
         if exact {
-            self.x.copy_from_slice(&ck.x);
-            self.s.copy_from_slice(&ck.s);
-            self.z.copy_from_slice(&ck.z);
-            self.τ = ck.tau;
-            self.κ = ck.kappa;
-            self.fixed_tau = ck.fixed_tau;
+            cand.x.copy_from_slice(&ck.x);
+            cand.s.copy_from_slice(&ck.s);
+            cand.z.copy_from_slice(&ck.z);
+            cand.τ = ck.tau;
+            cand.κ = ck.kappa;
+            cand.fixed_tau = ck.fixed_tau;
+            if !(cand.τ.is_finite()
+                && cand.κ.is_finite()
+                && cand.τ > T::zero()
+                && cand.κ > T::zero()
+                && cand.x.is_finite()
+                && cand.s.is_finite()
+                && cand.z.is_finite())
+            {
+                return Err(bad("exact checkpoint iterate contains invalid entries"));
+            }
+            if cand.fixed_tau && !(cand.κ <= cand.τ) {
+                return Err(bad(
+                    "exact checkpoint has fixed_tau enabled with kappa > tau",
+                ));
+            }
+            // Verify strict cone membership on every cone before committing
+            // (prevents forged or corrupted checkpoints from returning false
+            // Solved at iteration 0).
+            let deg = cones.degree();
+            let sz = cand.s.dot(&cand.z);
+            let mu = if cand.fixed_tau && deg > 0 {
+                sz / T::from_usize(deg).unwrap()
+            } else {
+                (sz + cand.τ * cand.κ) / T::from_usize(deg + 1).unwrap()
+            };
+            if !(mu.is_finite() && mu >= T::zero()) {
+                return Err(bad("exact checkpoint complementarity is nonfinite"));
+            }
+            let mu_test = if mu > T::zero() { mu } else { T::epsilon() };
+            let (cone_list, rng_cones) = cones.cones_and_ranges_mut();
+            for (cone, rng) in cone_list.iter_mut().zip(rng_cones.iter()) {
+                match cone {
+                    SupportedCone::ZeroCone(_) => {
+                        if cand.s[rng.clone()].iter().any(|&v| v != T::zero()) {
+                            return Err(bad("exact checkpoint has nonzero ZeroCone slack"));
+                        }
+                    }
+                    SupportedCone::NonnegativeCone(_) => {
+                        if cand.s[rng.clone()]
+                            .iter()
+                            .chain(&cand.z[rng.clone()])
+                            .any(|&v| !(v > T::zero()))
+                        {
+                            return Err(bad(
+                                "exact checkpoint is outside NonnegativeCone interior",
+                            ));
+                        }
+                    }
+                    SupportedCone::SecondOrderCone(_) => {
+                        if !is_strictly_soc(&cand.s[rng.clone()])
+                            || !is_strictly_soc(&cand.z[rng.clone()])
+                            || !cone.update_scaling(
+                                &cand.s[rng.clone()],
+                                &cand.z[rng.clone()],
+                                mu_test,
+                            )
+                        {
+                            return Err(bad(
+                                "exact checkpoint is outside SecondOrderCone interior",
+                            ));
+                        }
+                    }
+                    SupportedCone::OpRelEntropyCone(c) => {
+                        if !c.verify_primal_dual_interior(
+                            &cand.s[rng.clone()],
+                            &cand.z[rng.clone()],
+                            mu_test,
+                        ) {
+                            return Err(bad("exact checkpoint is outside ORE cone interior"));
+                        }
+                    }
+                    SupportedCone::OpRelEntropyLimitCone(c) => {
+                        if !c.verify_primal_dual_interior(
+                            &cand.s[rng.clone()],
+                            &cand.z[rng.clone()],
+                            mu_test,
+                        ) {
+                            return Err(bad(
+                                "exact checkpoint is outside ORE-limit cone interior",
+                            ));
+                        }
+                    }
+                    _ => {
+                        if !cone.update_scaling(&cand.s[rng.clone()], &cand.z[rng.clone()], mu_test)
+                        {
+                            return Err(bad("exact checkpoint is outside cone interior"));
+                        }
+                    }
+                }
+            }
+            std::mem::swap(self, &mut cand);
             return Ok(RestartKind::Exact);
         }
 
         // Map old variables through original coordinates into the new scaling:
         // x̂ = d∘x, ŝ = L_dst L_src^{-1}(s/e_src * e_dst), ẑ = L_dst^{-1} L_src(e_src∘z/c_src * c_dst/e_dst), κ̂ = κ/c.
-        let mut x_mapped = vec![T::zero(); n];
-        let mut s_mapped = vec![T::zero(); m];
-        let mut z_mapped = vec![T::zero(); m];
         for i in 0..n {
-            x_mapped[i] = (ck.d[i] * ck.x[i]) * eq.dinv[i];
+            cand.x[i] = (ck.d[i] * ck.x[i]) * eq.dinv[i];
         }
         for i in 0..m_old {
-            s_mapped[i] = (ck.s[i] / ck.e[i]) * eq.e[i];
-            z_mapped[i] = ((ck.e[i] * ck.z[i]) / ck.c) * (eq.c * eq.einv[i]);
+            cand.s[i] = (ck.s[i] / ck.e[i]) * eq.e[i];
+            cand.z[i] = ((ck.e[i] * ck.z[i]) / ck.c) * (eq.c * eq.einv[i]);
         }
-        remap_automorphisms(&mut s_mapped, &mut z_mapped, m_old);
+        remap_automorphisms(&mut cand.s, &mut cand.z, m_old);
         let tau_mapped = ck.tau;
         let kappa_mapped = (ck.kappa / ck.c) * eq.c;
         if !(tau_mapped.is_finite()
             && kappa_mapped.is_finite()
             && tau_mapped > T::zero()
             && kappa_mapped > T::zero()
-            && x_mapped.is_finite()
-            && s_mapped[..m_old].is_finite()
-            && z_mapped[..m_old].is_finite())
+            && cand.x.is_finite()
+            && cand.s[..m_old].is_finite()
+            && cand.z[..m_old].is_finite())
         {
             return Err(bad(
                 "mapped checkpoint iterate overflowed or became nonpositive",
@@ -426,38 +536,54 @@ where
         // (x, s, z, τ, κ) is positive-scale invariant in HSD IPM, and τ = 1
         // ensures interior pullback and new-cone initialization are properly scaled.
         let tau_inv = T::recip(tau_mapped);
-        self.x.copy_from_slice(&x_mapped);
-        self.x.scale(tau_inv);
-        self.s.copy_from_slice(&s_mapped);
-        self.s[..m_old].scale(tau_inv);
-        self.z.copy_from_slice(&z_mapped);
-        self.z[..m_old].scale(tau_inv);
-        self.τ = T::one();
-        self.κ = kappa_mapped * tau_inv;
-        self.fixed_tau = skip_pullback && ck.fixed_tau;
-        if !(self.κ.is_finite()
-            && self.κ > T::zero()
-            && self.x.is_finite()
-            && self.s[..m_old].is_finite()
-            && self.z[..m_old].is_finite())
+        cand.x.scale(tau_inv);
+        cand.s[..m_old].scale(tau_inv);
+        cand.z[..m_old].scale(tau_inv);
+        cand.τ = T::one();
+        cand.κ = kappa_mapped * tau_inv;
+        cand.fixed_tau = skip_pullback && ck.fixed_tau && cand.κ <= cand.τ;
+        if !(cand.κ.is_finite()
+            && cand.κ > T::zero()
+            && cand.x.is_finite()
+            && cand.s[..m_old].is_finite()
+            && cand.z[..m_old].is_finite())
         {
             return Err(bad(
                 "normalized checkpoint iterate overflowed or became nonpositive",
             ));
         }
 
-        // Evaluate residuals at the mapped warm iterate (with s_new = z_new = 0):
-        // rx = -A^T z_old - P x - τ q; rz[0..m_old] = (Ax + s_old - τ b)[0..m_old];
-        // rz[m_old..m] = (Ax - τ b)[m_old..m] = -slack_new.
-        let mut owned_res;
-        let res = match residuals {
-            Some(r) => r,
-            None => {
-                owned_res = DefaultResiduals::new(n, m);
-                &mut owned_res
-            }
+        // Degree and layout of old prefix cones (rows 0..m_old).
+        let (old_cone_end, merged_nn_tail, first_new_cone) = match cone_match {
+            checkpoint::ConeMatch::SameCones => (cones.rng_cones.len(), None, cones.rng_cones.len()),
+            checkpoint::ConeMatch::AppendPrefix {
+                merged_nn_tail,
+                first_new_cone,
+            } => (first_new_cone, merged_nn_tail, first_new_cone),
         };
-        res.update_with_pool(self, data, cones.thread_pool());
+
+        // ZeroCone slacks must be identically zero BEFORE residual evaluation
+        // so equality violations are never hidden in s.
+        {
+            let (cone_list, rng_cones) = cones.cones_and_ranges_mut();
+            for ci in 0..old_cone_end {
+                if matches!(cone_list[ci], SupportedCone::ZeroCone(_)) {
+                    let rng = rng_cones[ci].clone();
+                    if skip_pullback && cand.s[rng.clone()].iter().any(|&v| v != T::zero()) {
+                        return Err(bad("warm-start checkpoint has nonzero ZeroCone slack"));
+                    }
+                    cand.s[rng].fill(T::zero());
+                }
+            }
+        }
+
+        // Evaluate residuals on temporary candidate workspace (never mutating
+        // caller's `residuals` until commit).
+        let mut cand_res = DefaultResiduals::new(n, m);
+        cand_res.update_with_pool(&cand, data, cones.thread_pool());
+        if !(cand_res.rx.is_finite() && cand_res.rz.is_finite()) {
+            return Err(bad("warm-start residuals contain nonfinite values"));
+        }
 
         let (cone_list, rng_cones) = cones.cones_and_ranges_mut();
 
@@ -465,32 +591,28 @@ where
         // cone violation on newly appended rows (already-feasible cuts contribute 0).
         let q_scale = T::max(
             T::one(),
-            T::max(self.τ * data.q.norm_inf(), self.z[..m_old].norm_inf()),
+            T::max(cand.τ * data.q.norm_inf(), cand.z[..m_old].norm_inf()),
         );
         let b_old_scale = T::max(
             T::one(),
             T::max(
-                self.τ * data.b[..m_old].norm_inf(),
-                self.s[..m_old].norm_inf(),
+                cand.τ * data.b[..m_old].norm_inf(),
+                cand.s[..m_old].norm_inf(),
             ),
         );
-        let res_rx = res.rx.norm_inf() / q_scale;
+        let res_rx = cand_res.rx.norm_inf() / q_scale;
         let res_rz_old = if m_old > 0 {
-            res.rz[..m_old].norm_inf() / b_old_scale
+            cand_res.rz[..m_old].norm_inf() / b_old_scale
         } else {
             T::zero()
         };
         let mut res_new = T::zero();
-        // Cache per-cone margins for newly appended symmetric cones so we compute
-        // eigvals/norms at most once per appended cone.
-        let mut new_cone_margins: Vec<(usize, T)> = Vec::new();
         if m_old < m {
             let b_new_scale = T::max(
                 T::one(),
-                T::max(self.τ * data.b[m_old..m].norm_inf(), self.x.norm_inf()),
+                T::max(cand.τ * data.b[m_old..m].norm_inf(), cand.x.norm_inf()),
             );
             let mut max_viol = T::zero();
-            let mut slack_buf = Vec::new();
             match cone_match {
                 checkpoint::ConeMatch::AppendPrefix {
                     merged_nn_tail,
@@ -498,7 +620,7 @@ where
                 } => {
                     if let Some(ci) = merged_nn_tail {
                         let tail_end = rng_cones[ci].end;
-                        for &r in &res.rz[m_old..tail_end] {
+                        for &r in &cand_res.rz[m_old..tail_end] {
                             if r > max_viol {
                                 max_viol = r;
                             }
@@ -508,28 +630,44 @@ where
                         let rng = rng_cones[ci].clone();
                         match &mut cone_list[ci] {
                             SupportedCone::NonnegativeCone(_) => {
-                                for &r in &res.rz[rng] {
+                                for &r in &cand_res.rz[rng] {
                                     if r > max_viol {
                                         max_viol = r;
                                     }
                                 }
                             }
-                            SupportedCone::SecondOrderCone(_)
-                            | SupportedCone::PSDTriangleCone(_) => {
-                                slack_buf.clear();
-                                slack_buf.extend(res.rz[rng].iter().map(|&r| -r));
-                                let (alpha_min, _) = cone_list[ci]
-                                    .margins(&mut slack_buf, PrimalOrDualCone::PrimalCone);
-                                new_cone_margins.push((ci, alpha_min));
-                                if alpha_min < T::zero() {
-                                    let viol = -alpha_min;
-                                    if viol > max_viol {
-                                        max_viol = viol;
+                            SupportedCone::SecondOrderCone(_) => {
+                                let s0 = -cand_res.rz[rng.start];
+                                let tail_norm = cand_res.rz[rng.start + 1..rng.end].norm();
+                                let viol = tail_norm - s0;
+                                if viol > max_viol {
+                                    max_viol = viol;
+                                }
+                            }
+                            SupportedCone::PSDTriangleCone(_) => {
+                                // Only count violation if the affine slack `-rz` is not
+                                // already strictly positive definite (fallible Cholesky).
+                                let slack_tmp: Vec<T> =
+                                    cand_res.rz[rng.clone()].iter().map(|&r| -r).collect();
+                                let mut unit_tmp = vec![T::zero(); rng.len()];
+                                cone_list[ci].scaled_unit_shift(
+                                    &mut unit_tmp,
+                                    T::one(),
+                                    PrimalOrDualCone::DualCone,
+                                );
+                                if !cone_list[ci].update_scaling(
+                                    &slack_tmp,
+                                    &unit_tmp,
+                                    T::epsilon(),
+                                ) {
+                                    let v = cand_res.rz[rng].norm_inf();
+                                    if v > max_viol {
+                                        max_viol = v;
                                     }
                                 }
                             }
                             _ => {
-                                let v = res.rz[rng].norm_inf();
+                                let v = cand_res.rz[rng].norm_inf();
                                 if v > max_viol {
                                     max_viol = v;
                                 }
@@ -545,28 +683,30 @@ where
 
         // A centered iterate is already interior. A trace pullback here
         // can swamp its small complementarity after a nearby objective
-        // change. Check the mapped point, not the old scaling or objective.
+        // change. Check the mapped point with exact Lorentz interiority.
         if centered_disc
             && m_old == m
             && ck.structure == id.structure
             && data.has_wide_disc_boost()
             && perturbation.is_finite()
             && perturbation <= (1e-2).as_T()
-            && [&self.s, &self.z]
+            && [&cand.s, &cand.z]
                 .iter()
-                .all(|v| v.chunks_exact(3).all(|w| w[0] > w[1..].norm()))
+                .all(|v| v.chunks_exact(3).all(is_strictly_soc))
+            && cone_list
+                .iter_mut()
+                .zip(rng_cones.iter())
+                .all(|(cone, rng)| {
+                    cone.update_scaling(&cand.s[rng.clone()], &cand.z[rng.clone()], T::epsilon())
+                })
         {
+            if let Some(res_out) = residuals {
+                std::mem::swap(res_out, &mut cand_res);
+            }
+            std::mem::swap(self, &mut cand);
             return Ok(RestartKind::CenteredDisc);
         }
 
-        // Degree of the old prefix cones (rows 0..m_old).
-        let (old_cone_end, merged_nn_tail, first_new_cone) = match cone_match {
-            checkpoint::ConeMatch::SameCones => (cone_list.len(), None, cone_list.len()),
-            checkpoint::ConeMatch::AppendPrefix {
-                merged_nn_tail,
-                first_new_cone,
-            } => (first_new_cone, merged_nn_tail, first_new_cone),
-        };
         let mut deg_old = 0usize;
         for ci in 0..old_cone_end {
             if Some(ci) == merged_nn_tail {
@@ -576,45 +716,201 @@ where
             }
         }
         let sz_old = if m_old > 0 {
-            self.s[..m_old].dot(&self.z[..m_old])
+            cand.s[..m_old].dot(&cand.z[..m_old])
         } else {
             T::zero()
         };
-        let mu_old = (sz_old + self.τ * self.κ) / T::from_usize(deg_old + 1).unwrap();
+        let mu_old = (sz_old + cand.τ * cand.κ) / T::from_usize(deg_old + 1).unwrap();
+        let mu_probe = if mu_old.is_finite() && mu_old > T::zero() {
+            mu_old
+        } else {
+            T::epsilon()
+        };
+
+        // Enforce strict cone interior on all old non-Zero cones before any
+        // perturbation pullback using fallible checks (exact Lorentz check for
+        // SOC, fallible `update_scaling` / Cholesky for PSD and nonsymmetric
+        // cones — never panicking `margins()`).
+        let eps_sqrt = T::epsilon().sqrt();
+        let mut interior_repaired = false;
+        for ci in 0..old_cone_end {
+            let rng = rng_cones[ci].clone();
+            let is_nn_merged = Some(ci) == merged_nn_tail;
+            if is_nn_merged || matches!(cone_list[ci], SupportedCone::NonnegativeCone(_)) {
+                let end = if is_nn_merged { m_old } else { rng.end };
+                for i in rng.start..end {
+                    if !(cand.s[i] > T::zero()) || !(cand.z[i] > T::zero()) {
+                        if skip_pullback {
+                            return Err(bad(
+                                "warm-start iterate is outside NonnegativeCone interior",
+                            ));
+                        }
+                        if !(cand.s[i] > T::zero()) {
+                            cand.s[i] = eps_sqrt;
+                        }
+                        if !(cand.z[i] > T::zero()) {
+                            cand.z[i] = eps_sqrt;
+                        }
+                        interior_repaired = true;
+                    }
+                }
+                continue;
+            }
+            match &mut cone_list[ci] {
+                SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_) => continue,
+                SupportedCone::SecondOrderCone(_) => {
+                    let s_ok = is_strictly_soc(&cand.s[rng.clone()]);
+                    let z_ok = is_strictly_soc(&cand.z[rng.clone()]);
+                    let scale_ok = s_ok
+                        && z_ok
+                        && cone_list[ci].update_scaling(
+                            &cand.s[rng.clone()],
+                            &cand.z[rng.clone()],
+                            mu_probe,
+                        );
+                    if !scale_ok {
+                        if skip_pullback {
+                            return Err(bad(
+                                "warm-start iterate is outside SecondOrderCone interior",
+                            ));
+                        }
+                        if !s_ok || (s_ok && z_ok) {
+                            let tail = cand.s[rng.start + 1..rng.end].norm();
+                            let floor = T::max(eps_sqrt, cand.s[rng.clone()].norm_inf() * eps_sqrt);
+                            cand.s[rng.start] = tail + floor;
+                        }
+                        if !z_ok || (s_ok && z_ok) {
+                            let tail = cand.z[rng.start + 1..rng.end].norm();
+                            let floor = T::max(eps_sqrt, cand.z[rng.clone()].norm_inf() * eps_sqrt);
+                            cand.z[rng.start] = tail + floor;
+                        }
+                        if !is_strictly_soc(&cand.s[rng.clone()])
+                            || !is_strictly_soc(&cand.z[rng.clone()])
+                            || !cone_list[ci].update_scaling(
+                                &cand.s[rng.clone()],
+                                &cand.z[rng.clone()],
+                                mu_probe,
+                            )
+                        {
+                            return Err(bad("SOC interior repair failed"));
+                        }
+                        interior_repaired = true;
+                    }
+                }
+                SupportedCone::PSDTriangleCone(_) => {
+                    if !cone_list[ci].update_scaling(
+                        &cand.s[rng.clone()],
+                        &cand.z[rng.clone()],
+                        mu_probe,
+                    ) {
+                        if skip_pullback {
+                            return Err(bad("warm-start iterate is outside PSD interior"));
+                        }
+                        let s_shift = cand.s[rng.clone()].norm()
+                            + T::max(eps_sqrt, cand.s[rng.clone()].norm_inf() * eps_sqrt);
+                        let z_shift = cand.z[rng.clone()].norm()
+                            + T::max(eps_sqrt, cand.z[rng.clone()].norm_inf() * eps_sqrt);
+                        cone_list[ci].scaled_unit_shift(
+                            &mut cand.s[rng.clone()],
+                            s_shift,
+                            PrimalOrDualCone::PrimalCone,
+                        );
+                        cone_list[ci].scaled_unit_shift(
+                            &mut cand.z[rng.clone()],
+                            z_shift,
+                            PrimalOrDualCone::DualCone,
+                        );
+                        if !(cand.s[rng.clone()].is_finite()
+                            && cand.z[rng.clone()].is_finite()
+                            && cone_list[ci].update_scaling(
+                                &cand.s[rng.clone()],
+                                &cand.z[rng.clone()],
+                                mu_probe,
+                            ))
+                        {
+                            return Err(bad("PSD interior repair failed"));
+                        }
+                        interior_repaired = true;
+                    }
+                }
+                SupportedCone::OpRelEntropyCone(c) => {
+                    if !c.verify_primal_dual_interior(
+                        &cand.s[rng.clone()],
+                        &cand.z[rng.clone()],
+                        mu_probe,
+                    ) {
+                        return Err(bad("warm-start iterate is outside ORE cone interior"));
+                    }
+                }
+                SupportedCone::OpRelEntropyLimitCone(c) => {
+                    if !c.verify_primal_dual_interior(
+                        &cand.s[rng.clone()],
+                        &cand.z[rng.clone()],
+                        mu_probe,
+                    ) {
+                        return Err(bad(
+                            "warm-start iterate is outside ORE-limit cone interior",
+                        ));
+                    }
+                }
+            }
+        }
+        if interior_repaired {
+            cand.fixed_tau = false;
+        }
 
         // Adaptive trace-balanced interior pullback on old cones when warm-starting
         // a perturbed problem from a near-boundary (e.g., converged) iterate.
-        // For each cone c with unit element e_c (degree d_c) and traces
-        // t_s = <e_c, s_c>, t_z = <e_c, z_c>, adding (r_s e_c, r_z e_c) with
-        //   r_s = (Δμ d_c) / max(t_z, d_c sqrt(Δμ)),
-        //   r_z = (Δμ d_c) / max(t_s, d_c sqrt(Δμ))
-        // guarantees the added complementarity
-        //   r_s t_z + r_z t_s + r_s r_z d_c <= 3 Δμ d_c
-        // unconditionally, even under extreme Ruiz equilibration where ||s_c|| >> ||z_c||
-        // or complementary-slackness orthogonality where ||s_c||*||z_c|| >> <s_c, z_c>.
+        //
+        // - `NonnegativeCone` is a product of independent 1D cones: apply a
+        //   per-component complementarity floor `s_i z_i >= Δμ` (enforced after
+        //   floating-point rounding) so a single large Ruiz-scaled row cannot
+        //   starve boundary rows via a global sum, while already-interior rows
+        //   remain untouched.
+        // - Multi-dimensional cones (`SOC`, `PSD`, ...) with `⟨s_c, z_c⟩ < Δμ d_c`
+        //   receive the trace-balanced unit shift
+        //     r_s = (Δμ d_c) / max(t_z, d_c sqrt(Δμ)),
+        //     r_z = (Δμ d_c) / max(t_s, d_c sqrt(Δμ)),
+        //   which bounds added complementarity by `3 Δμ d_c` unconditionally.
+        // Dimensional scaling: primal/dual residuals scale linearly with
+        // `(s, z)`, whereas complementarity `μ = s·z` scales quadratically.
+        // Setting `Δμ = min(perturbation², 1e-4)` bounds the scalar shift
+        // coefficients `r_s, r_z` by `√Δμ ≤ perturbation` (with individual
+        // coordinate displacements scaled by each cone's unit-direction
+        // components), avoiding orders-of-magnitude `√perturbation` inflation
+        // on high-precision warm starts.
         if !skip_pullback && perturbation.is_finite() && perturbation > T::zero() {
-            let delta_mu = T::min(perturbation * (0.01).as_T(), (1e-3).as_T());
-            if delta_mu > T::max(mu_old, T::zero()) * (4.0).as_T() {
+            let delta_mu = T::min(perturbation * perturbation, (1e-4).as_T());
+            if delta_mu > T::zero() {
                 let sqrt_dmu = delta_mu.sqrt();
+                let round_bump = T::one() + T::epsilon() * (4.0).as_T();
+                let mut touched = false;
                 let mut su = Vec::new();
                 let mut zu = Vec::new();
                 for ci in 0..old_cone_end {
                     let rng = rng_cones[ci].clone();
-                    if Some(ci) == merged_nn_tail {
-                        let d_c = T::from_usize(m_old - rng.start).unwrap();
-                        let mut ts = T::zero();
-                        let mut tz = T::zero();
-                        for i in rng.start..m_old {
-                            ts += self.s[i];
-                            tz += self.z[i];
-                        }
-                        let floor = d_c * sqrt_dmu;
-                        let num = delta_mu * d_c;
-                        let rs = num / T::max(tz, floor);
-                        let rz = num / T::max(ts, floor);
-                        for i in rng.start..m_old {
-                            self.s[i] += rs;
-                            self.z[i] += rz;
+                    let is_nn_merged = Some(ci) == merged_nn_tail;
+                    if is_nn_merged || matches!(cone_list[ci], SupportedCone::NonnegativeCone(_)) {
+                        let end = if is_nn_merged { m_old } else { rng.end };
+                        for i in rng.start..end {
+                            let si = cand.s[i];
+                            let zi = cand.z[i];
+                            if !(si > T::zero() && zi > T::zero() && si * zi >= delta_mu) {
+                                let rs = delta_mu / T::max(zi, sqrt_dmu);
+                                let rz = delta_mu / T::max(si, sqrt_dmu);
+                                let mut s_new = T::max(si, T::zero()) + rs;
+                                let mut z_new = T::max(zi, T::zero()) + rz;
+                                if s_new * z_new < delta_mu {
+                                    if s_new >= z_new {
+                                        z_new = T::max(z_new, delta_mu / s_new) * round_bump;
+                                    } else {
+                                        s_new = T::max(s_new, delta_mu / z_new) * round_bump;
+                                    }
+                                }
+                                cand.s[i] = s_new;
+                                cand.z[i] = z_new;
+                                touched = true;
+                            }
                         }
                         continue;
                     }
@@ -625,6 +921,10 @@ where
                     if d_c <= T::zero() {
                         continue;
                     }
+                    let sz_c = cand.s[rng.clone()].dot(&cand.z[rng.clone()]);
+                    if sz_c.is_finite() && sz_c >= delta_mu * d_c {
+                        continue;
+                    }
                     let len = rng.len();
                     su.resize(len, T::zero());
                     zu.resize(len, T::zero());
@@ -632,26 +932,29 @@ where
                     let mut ts = T::zero();
                     let mut tz = T::zero();
                     for (k, i) in rng.clone().enumerate() {
-                        ts += self.s[i] * zu[k];
-                        tz += self.z[i] * su[k];
+                        ts += cand.s[i] * zu[k];
+                        tz += cand.z[i] * su[k];
                     }
                     let floor = d_c * sqrt_dmu;
                     let num = delta_mu * d_c;
                     let rs = num / T::max(tz, floor);
                     let rz = num / T::max(ts, floor);
                     for (k, i) in rng.enumerate() {
-                        self.s[i] += rs * su[k];
-                        self.z[i] += rz * zu[k];
+                        cand.s[i] += rs * su[k];
+                        cand.z[i] += rz * zu[k];
                     }
+                    touched = true;
                 }
-                let sz_after = if m_old > 0 {
-                    self.s[..m_old].dot(&self.z[..m_old])
-                } else {
-                    T::zero()
-                };
-                let mu_after = sz_after / T::from_usize(deg_old + 1).unwrap();
-                if mu_after.is_finite() && mu_after > T::zero() {
-                    self.κ = T::max(self.κ, mu_after);
+                if touched || delta_mu > T::max(mu_old, T::zero()) * (4.0).as_T() {
+                    let sz_after = if m_old > 0 {
+                        cand.s[..m_old].dot(&cand.z[..m_old])
+                    } else {
+                        T::zero()
+                    };
+                    let mu_after = sz_after / T::from_usize(deg_old + 1).unwrap();
+                    if mu_after.is_finite() && mu_after > T::zero() {
+                        cand.κ = T::max(cand.κ, mu_after);
+                    }
                 }
             }
         }
@@ -660,71 +963,88 @@ where
         // to the warm iterate's complementarity scale μ_warm.
         if m_old < m {
             let sz_warm = if m_old > 0 {
-                self.s[..m_old].dot(&self.z[..m_old])
+                cand.s[..m_old].dot(&cand.z[..m_old])
             } else {
                 T::zero()
             };
-            let mu_raw = if self.fixed_tau && deg_old > 0 {
+            let mu_raw = if cand.fixed_tau && deg_old > 0 {
                 sz_warm / T::from_usize(deg_old).unwrap()
             } else {
-                (sz_warm + self.τ * self.κ) / T::from_usize(deg_old + 1).unwrap()
+                (sz_warm + cand.τ * cand.κ) / T::from_usize(deg_old + 1).unwrap()
             };
-            let mu_warm = T::min(T::max(mu_raw, T::epsilon().sqrt()), (1e6).as_T());
+            let mu_warm = T::min(T::max(mu_raw, eps_sqrt), (1e6).as_T());
             let scale = mu_warm.sqrt();
+            let max_ratio_root = T::max_value().sqrt();
+            let init_nn_row = |slack: T| -> std::io::Result<(T, T)> {
+                if !slack.is_finite() {
+                    return Err(bad("appended orthant affine slack is nonfinite"));
+                }
+                if slack > scale {
+                    let z_exact = mu_warm / slack;
+                    if z_exact > T::zero()
+                        && z_exact.is_finite()
+                        && (slack / z_exact).is_finite()
+                        && (slack * z_exact).is_finite()
+                    {
+                        Ok((slack, z_exact))
+                    } else {
+                        let z_lo = T::max(slack / max_ratio_root, T::min_positive_value());
+                        let z_hi = T::max_value() / T::max(slack, T::one());
+                        if !(z_lo <= z_hi
+                            && z_lo > T::zero()
+                            && (slack / z_lo).is_finite()
+                            && (slack * z_lo).is_finite())
+                        {
+                            return Err(bad(
+                                "appended orthant slack exceeds representable scaling range",
+                            ));
+                        }
+                        Ok((slack, z_lo))
+                    }
+                } else {
+                    Ok((scale, scale))
+                }
+            };
 
             if let Some(ci) = merged_nn_tail {
                 let tail_end = rng_cones[ci].end;
                 for i in m_old..tail_end {
-                    let slack = -res.rz[i];
-                    if slack > scale {
-                        self.s[i] = slack;
-                        self.z[i] = mu_warm / slack;
-                    } else {
-                        self.s[i] = scale;
-                        self.z[i] = scale;
-                    }
+                    let (si, zi) = init_nn_row(-cand_res.rz[i])?;
+                    cand.s[i] = si;
+                    cand.z[i] = zi;
                 }
             }
-            let mut margin_idx = 0usize;
             for ci in first_new_cone..cone_list.len() {
                 let rng = rng_cones[ci].clone();
-                match &cone_list[ci] {
+                match &mut cone_list[ci] {
                     SupportedCone::NonnegativeCone(_) => {
                         for i in rng {
-                            let slack = -res.rz[i];
-                            if slack > scale {
-                                self.s[i] = slack;
-                                self.z[i] = mu_warm / slack;
-                            } else {
-                                self.s[i] = scale;
-                                self.z[i] = scale;
-                            }
+                            let (si, zi) = init_nn_row(-cand_res.rz[i])?;
+                            cand.s[i] = si;
+                            cand.z[i] = zi;
                         }
                     }
-                    SupportedCone::SecondOrderCone(_) | SupportedCone::PSDTriangleCone(_) => {
-                        let alpha_min = new_cone_margins[margin_idx].1;
-                        margin_idx += 1;
-                        // Start from exact primal slack s = τ b - A x, shifted into strict
-                        // cone interior by only what is needed to reach margin >= scale.
+                    SupportedCone::SecondOrderCone(_) => {
                         for i in rng.clone() {
-                            self.s[i] = -res.rz[i];
+                            cand.s[i] = -cand_res.rz[i];
                         }
-                        let shift = T::max(T::zero(), scale - alpha_min);
-                        if shift > T::zero() {
-                            cone_list[ci].scaled_unit_shift(
-                                &mut self.s[rng.clone()],
-                                shift,
-                                PrimalOrDualCone::PrimalCone,
-                            );
+                        let s_floor = T::max(scale, cand.s[rng.clone()].norm_inf() * eps_sqrt);
+                        let tail = cand.s[rng.start + 1..rng.end].norm();
+                        if !is_strictly_soc(&cand.s[rng.clone()])
+                            || cand.s[rng.start] - tail < s_floor
+                        {
+                            cand.s[rng.start] = tail + s_floor;
                         }
-                        // Set z = z_mult * e so z is strictly in K* and ⟨s, z⟩ = ν · μ_warm.
-                        self.z[rng.clone()].fill(T::zero());
+                        if !is_strictly_soc(&cand.s[rng.clone()]) {
+                            return Err(bad("appended SOC interior initialization failed"));
+                        }
+                        cand.z[rng.clone()].fill(T::zero());
                         cone_list[ci].scaled_unit_shift(
-                            &mut self.z[rng.clone()],
+                            &mut cand.z[rng.clone()],
                             T::one(),
                             PrimalOrDualCone::DualCone,
                         );
-                        let se = self.s[rng.clone()].dot(&self.z[rng.clone()]);
+                        let se = cand.s[rng.clone()].dot(&cand.z[rng.clone()]);
                         let deg = T::from_usize(cone_list[ci].degree().max(1)).unwrap();
                         let z_mult = if se > T::zero() && se.is_finite() {
                             let raw = (mu_warm * deg) / se;
@@ -732,20 +1052,84 @@ where
                         } else {
                             scale
                         };
-                        self.z[rng].scale(z_mult);
+                        cand.z[rng.clone()].scale(z_mult);
+                        if !is_strictly_soc(&cand.z[rng.clone()])
+                            || !cone_list[ci].update_scaling(
+                                &cand.s[rng.clone()],
+                                &cand.z[rng.clone()],
+                                mu_warm,
+                            )
+                        {
+                            return Err(bad("appended SOC dual initialization failed"));
+                        }
+                    }
+                    SupportedCone::PSDTriangleCone(_) => {
+                        for i in rng.clone() {
+                            cand.s[i] = -cand_res.rz[i];
+                        }
+                        let s_floor = T::max(scale, cand.s[rng.clone()].norm_inf() * eps_sqrt);
+                        cand.z[rng.clone()].fill(T::zero());
+                        cone_list[ci].scaled_unit_shift(
+                            &mut cand.z[rng.clone()],
+                            T::one(),
+                            PrimalOrDualCone::DualCone,
+                        );
+                        if !cone_list[ci].update_scaling(
+                            &cand.s[rng.clone()],
+                            &cand.z[rng.clone()],
+                            mu_warm,
+                        ) {
+                            let shift = cand.s[rng.clone()].norm() + s_floor;
+                            cone_list[ci].scaled_unit_shift(
+                                &mut cand.s[rng.clone()],
+                                shift,
+                                PrimalOrDualCone::PrimalCone,
+                            );
+                        } else {
+                            cone_list[ci].scaled_unit_shift(
+                                &mut cand.s[rng.clone()],
+                                s_floor,
+                                PrimalOrDualCone::PrimalCone,
+                            );
+                        }
+                        let se = cand.s[rng.clone()].dot(&cand.z[rng.clone()]);
+                        let deg = T::from_usize(cone_list[ci].degree().max(1)).unwrap();
+                        let z_mult = if se > T::zero() && se.is_finite() {
+                            let raw = (mu_warm * deg) / se;
+                            T::min(T::max(raw, scale * (1e-6).as_T()), scale * (1e6).as_T())
+                        } else {
+                            scale
+                        };
+                        cand.z[rng.clone()].scale(z_mult);
+                        if !cone_list[ci].update_scaling(
+                            &cand.s[rng.clone()],
+                            &cand.z[rng.clone()],
+                            mu_warm,
+                        ) {
+                            return Err(bad("appended PSD interior initialization failed"));
+                        }
                     }
                     _ => {
                         cone_list[ci].unit_initialization(
-                            &mut self.z[rng.clone()],
-                            &mut self.s[rng.clone()],
+                            &mut cand.z[rng.clone()],
+                            &mut cand.s[rng.clone()],
                         );
-                        self.s[rng.clone()].scale(scale);
-                        self.z[rng].scale(scale);
+                        cand.s[rng.clone()].scale(scale);
+                        cand.z[rng].scale(scale);
                     }
                 }
             }
         }
 
+        if !(cand.x.is_finite() && cand.s.is_finite() && cand.z.is_finite() && cand.κ.is_finite())
+        {
+            return Err(bad("warm-start iterate became nonfinite"));
+        }
+
+        if let Some(res_out) = residuals {
+            std::mem::swap(res_out, &mut cand_res);
+        }
+        std::mem::swap(self, &mut cand);
         Ok(RestartKind::Warm)
     }
 
@@ -1223,6 +1607,53 @@ impl<T: FloatT> DefaultVariables<T> {
 #[cfg(test)]
 #[path = "tests/affine_prepared.rs"]
 mod affine_prepared_tests;
+
+/// Exact strict Lorentz cone interior check `v[0] > ||v[1..]||_2` without
+/// floating-point rounding loss near the SOC boundary.
+pub(crate) fn is_strictly_soc<T: FloatT>(v: &[T]) -> bool {
+    if v.is_empty() || !(v[0].is_finite() && v[0] > T::zero()) {
+        return false;
+    }
+    if v[1..]
+        .iter()
+        .any(|&xi| !(xi.is_finite() && xi.abs() < v[0]))
+    {
+        return false;
+    }
+    if v.len() <= 2 {
+        return true;
+    }
+    if T::IS_MPFR {
+        let mut a = Vec::with_capacity(v.len());
+        let mut b = Vec::with_capacity(v.len());
+        a.push(v[0]);
+        b.push(v[0]);
+        for &xi in &v[1..] {
+            a.push(-xi);
+            b.push(xi);
+        }
+        let margin = T::dot_slices(&a, &b);
+        margin.is_finite() && margin > T::zero()
+    } else {
+        use num_traits::{FromPrimitive, Zero};
+        use sdpx_arithmetic::{Bits256, Scalar};
+        let to_b = |val: T| {
+            Bits256::from_f64(val.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(Bits256::nan)
+        };
+        let mut a = Vec::with_capacity(v.len());
+        let mut b = Vec::with_capacity(v.len());
+        let v0 = to_b(v[0]);
+        a.push(v0);
+        b.push(v0);
+        for &xi in &v[1..] {
+            let bx = to_b(xi);
+            a.push(-bx);
+            b.push(bx);
+        }
+        let margin = Bits256::dot_slices(&a, &b);
+        margin.is_finite() && margin > Bits256::zero()
+    }
+}
 
 /// Gondzio's target change for a trial complementarity product `v`: back
 /// to the band `[lo, hi]`, large products capped at `−hi` (Colombo &

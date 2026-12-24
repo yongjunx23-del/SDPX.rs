@@ -24,8 +24,17 @@ pub(crate) struct FixedTauSwitch<T> {
 
 impl<T: FloatT> FixedTauSwitch<T> {
     const WINDOW: usize = 10;
+    const WARM_WINDOW: usize = 3;
 
-    pub(crate) fn observe(&mut self, gap: T, tau: T, res: T, α: T) -> bool {
+    pub(crate) fn observe(
+        &mut self,
+        gap: T,
+        tau: T,
+        ktratio: T,
+        res: T,
+        α: T,
+        warm: bool,
+    ) -> bool {
         if !(gap.is_finite() && tau.is_finite() && tau > T::zero() && res.is_finite()) {
             self.recent.clear();
             return false;
@@ -34,22 +43,54 @@ impl<T: FloatT> FixedTauSwitch<T> {
         if self.recent.len() > Self::WINDOW + 1 {
             self.recent.pop_front();
         }
-        if self.recent.len() <= Self::WINDOW || gap > (1e-8).as_T() {
+        if gap > (1e-8).as_T()
+            || !ktratio.is_finite()
+            || ktratio < T::zero()
+            || ktratio > T::one()
+        {
             return false;
         }
-        let (lo, hi) = self
-            .recent
-            .iter()
-            .fold((T::infinity(), T::zero()), |(lo, hi), e| {
-                (T::min(lo, e.0), T::max(hi, e.0))
-            });
-        let fast = self
-            .recent
-            .iter()
-            .rev()
-            .take(3)
-            .all(|e| e.2 >= (0.8).as_T());
-        hi <= lo * (1.1).as_T() && fast && res <= self.recent[0].1 * (0.1).as_T()
+        let fast = self.recent.len() >= 3
+            && self
+                .recent
+                .iter()
+                .rev()
+                .take(3)
+                .all(|e| e.2 >= (0.8).as_T());
+        if !fast {
+            return false;
+        }
+        // Standard settled-τ test (cold or warm starts). Requires κ/τ <= 1
+        // (checked above) so fixed-τ can never freeze an unsolvable κ/τ > 1.
+        if self.recent.len() > Self::WINDOW {
+            let (lo, hi) = self
+                .recent
+                .iter()
+                .fold((T::infinity(), T::zero()), |(lo, hi), e| {
+                    (T::min(lo, e.0), T::max(hi, e.0))
+                });
+            if hi <= lo * (1.1).as_T() && res <= self.recent[0].1 * (0.1).as_T() {
+                return true;
+            }
+        }
+        // Accelerated warm-tail test: a warm/exact restart begins near the
+        // settled τ; once κ/τ <= 1e-6, τ stays within 10% across 3 fast steps,
+        // and feasibility residuals contract at least fourfold, enter fixed-τ
+        // without waiting 10 extra factorizations.
+        if warm && self.recent.len() > Self::WARM_WINDOW && ktratio <= (1e-6).as_T() {
+            let tail_start = self.recent.len() - 1 - Self::WARM_WINDOW;
+            let (lo, hi) = self
+                .recent
+                .iter()
+                .skip(tail_start)
+                .fold((T::infinity(), T::zero()), |(lo, hi), e| {
+                    (T::min(lo, e.0), T::max(hi, e.0))
+                });
+            if hi <= lo * (1.1).as_T() && res <= self.recent[tail_start].1 * (0.25).as_T() {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -442,11 +483,35 @@ mod fixed_tau_switch_tests {
 
     #[test]
     fn needs_settled_tau_fast_steps_and_small_gap() {
-        // Fast phase with τ settled: fires once 11 iterates exist.
+        // Fast phase with τ settled (cold start): fires once 11 iterates exist.
         let mut s = FixedTauSwitch::<f64>::default();
-        let fired = (0..30)
-            .position(|k| s.observe(1e-9 * 0.5f64.powi(k), 0.0096, 1e-3 * 0.5f64.powi(k), 0.9));
+        let fired = (0..30).position(|k| {
+            s.observe(
+                1e-9 * 0.5f64.powi(k),
+                0.0096,
+                1e-12,
+                1e-3 * 0.5f64.powi(k),
+                0.9,
+                false,
+            )
+        });
         assert_eq!(fired, Some(10));
+        // Warm restart accelerates entry to 4 iterates (3 transitions) once
+        // κ/τ <= 1e-6, τ stays within 10%, steps >= 0.8, and res contracts >= 4x.
+        let mut sw_warm = FixedTauSwitch::<f64>::default();
+        let mut sw_infeas = FixedTauSwitch::<f64>::default();
+        for k in 0..4 {
+            let res = 1e-10 * 0.5f64.powi(k);
+            assert!(!sw_infeas.observe(1e-12, 1.0, 1e-2, res, 0.95, true));
+            let fired = sw_warm.observe(1e-12, 1.0, 1e-12, res, 0.95, true);
+            assert_eq!(fired, k == 3);
+        }
+        // An unsolvable κ/τ > 1 must NEVER trigger either the warm 3-step
+        // branch or the standard 10-step branch, even with zero residuals.
+        let mut sw_high_kt = FixedTauSwitch::<f64>::default();
+        assert!((0..16).all(|_| !sw_high_kt.observe(0.0, 1.0, 8.0, 0.0, 0.9, true)));
+        let mut sw_high_kt_cold = FixedTauSwitch::<f64>::default();
+        assert!((0..16).all(|_| !sw_high_kt_cold.observe(0.0, 1.0, 8.0, 0.0, 0.9, false)));
         // Λ19-like false plateau: τ flat while steps are short (0.4–0.75),
         // then τ falls 20% per iterate with long steps; neither qualifies.
         let mut s = FixedTauSwitch::<f64>::default();
@@ -456,12 +521,12 @@ mod fixed_tau_switch_tests {
             } else {
                 (0.15 * 0.8f64.powi(k - 12), 0.9)
             };
-            !s.observe(1e-9, tau, 1e-3 * 0.5f64.powi(k), α)
+            !s.observe(1e-9, tau, 1e-12, 1e-3 * 0.5f64.powi(k), α, false)
         }));
         // Short steps or a large gap block it.
         let mut s = FixedTauSwitch::<f64>::default();
-        assert!((0..30).all(|k| !s.observe(1e-9, 0.01, 1e-3 * 0.5f64.powi(k), 0.5)));
+        assert!((0..30).all(|k| !s.observe(1e-9, 0.01, 1e-12, 1e-3 * 0.5f64.powi(k), 0.5, false)));
         let mut s = FixedTauSwitch::<f64>::default();
-        assert!((0..30).all(|k| !s.observe(1e-6, 0.01, 1e-3 * 0.5f64.powi(k), 0.9)));
+        assert!((0..30).all(|k| !s.observe(1e-6, 0.01, 1e-12, 1e-3 * 0.5f64.powi(k), 0.9, false)));
     }
 }

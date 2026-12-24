@@ -216,10 +216,38 @@ fn optimize<T: PrecompiledSolver + Serialize + DeserializeOwned>(
     match start {
         Some(Start::Snapshot(ck)) => {
             solver.set_restart_checkpoint(ck);
-            solver.check_restart()?;
+            if let Err(err) = solver.check_restart() {
+                solver.clear_restart();
+                out["warm_rejected"] = json!(err.to_string());
+                out["accepted"] = json!(false);
+                out["prep_s"] = json!(now.elapsed().as_secs_f64());
+                out["solve_s"] = json!(0.0);
+                out["audit_s"] = json!(0.0);
+                out["iterations"] = json!(0);
+                out["status"] = json!("WarmStartRejected");
+                return Ok(Step {
+                    solution: solver.solution,
+                    checkpoint: None,
+                    info: out,
+                });
+            }
         }
         Some(Start::Prediction(v)) => {
-            solver.set_initial_lp_point(&v.x, &v.z, v.mu)?;
+            if let Err(err) = solver.set_initial_lp_point(&v.x, &v.z, v.mu) {
+                solver.clear_restart();
+                out["warm_rejected"] = json!(err.to_string());
+                out["accepted"] = json!(false);
+                out["prep_s"] = json!(now.elapsed().as_secs_f64());
+                out["solve_s"] = json!(0.0);
+                out["audit_s"] = json!(0.0);
+                out["iterations"] = json!(0);
+                out["status"] = json!("WarmStartRejected");
+                return Ok(Step {
+                    solution: solver.solution,
+                    checkpoint: None,
+                    info: out,
+                });
+            }
             out["predictor"] = json!(true);
         }
         None => {}

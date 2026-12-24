@@ -361,6 +361,43 @@ class TestSdpxFfiAndCli(unittest.TestCase):
                     with self.assertRaises(TypeError):
                         sdpx.encode_wire(payload, bits)
 
+    def test_write_sdpxb_cuts_roundtrip(self):
+        from fractions import Fraction
+        exact_a = Fraction(1, 1) + Fraction(1, 1 << 80)
+        exact_b = Fraction(3, 2) - Fraction(1, 1 << 90)
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "cuts.sdpxb")
+            # Default wire_scalars=None automatically preserves 256-bit precision.
+            sdpx.write_sdpxb_cuts(
+                fp,
+                3,
+                (2, 3, [0, 1, 2, 2], [0, 1], [exact_a, Fraction(-9, 4)]),
+                [exact_b, Fraction(1, 2)],
+                [sdpx.NonnegativeCone(2)],
+                precision_bits=256,
+            )
+            parsed = sdpx.read_sdpxb(fp, as_fraction=True)
+            self.assertEqual(parsed["n"], 3)
+            self.assertEqual(parsed["m"], 2)
+            self.assertEqual(parsed["precision_bits"], 256)
+            self.assertTrue(parsed["wire_scalars"])
+            self.assertEqual(len(parsed["P"][4]), 0)
+            self.assertEqual(parsed["q"], [Fraction(0, 1)] * 3)
+            self.assertEqual(parsed["A"][4], [exact_a, Fraction(-9, 4)])
+            self.assertEqual(parsed["b"], [exact_b, Fraction(1, 2)])
+            self.assertEqual(len(parsed["cones"]), 1)
+            self.assertEqual(parsed["cones"][0].dim, 2)
+            # Reject invalid CSC row out of bounds without truncating existing file.
+            with self.assertRaises(ValueError):
+                sdpx.write_sdpxb_cuts(
+                    fp,
+                    3,
+                    (2, 3, [0, 1, 1, 1], [5], [1.0]),
+                    [1.0, 0.5],
+                    [sdpx.NonnegativeCone(2)],
+                )
+            self.assertEqual(sdpx.read_sdpxb(fp, as_fraction=True)["b"], [exact_b, Fraction(1, 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

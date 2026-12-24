@@ -311,8 +311,10 @@ impl<T: FloatT> DefaultSolver<T> {
             chase_sides: None,
             prescaled: None,
             restart_checkpoint: None,
+            validated_file_restart: std::sync::Mutex::new(None),
             last_iterate_meta: None,
             centered_warm_snapshot: None,
+            warm_checkpoint_gap: None,
             last_checkpoint_iter: None,
             step_lhs_cones_scaled: false,
             step_lhs_kkt_valid: false,
@@ -322,6 +324,50 @@ impl<T: FloatT> DefaultSolver<T> {
         output.timers.replace(timers);
         Ok(output)
     }
+}
+
+/// Checked total row count for a single cone descriptor (rejects invalid
+/// parameters and integer overflow/underflow).
+pub(crate) fn checked_cone_size(cone: &SupportedConeT) -> Result<usize, SolverError> {
+    let invalid = || SolverError::BadInputData("invalid cone dimensions or parameters");
+    match cone {
+        SupportedConeT::ZeroConeT(n)
+        | SupportedConeT::NonnegativeConeT(n)
+        | SupportedConeT::SecondOrderConeT(n) => Ok(*n),
+        SupportedConeT::PSDTriangleConeT(n) => n
+            .checked_add(1)
+            .and_then(|next| n.checked_mul(next))
+            .map(|twice| twice / 2)
+            .ok_or_else(invalid),
+        SupportedConeT::OpRelEntropyConeT(n) => n
+            .checked_add(1)
+            .and_then(|next| n.checked_mul(next))
+            .and_then(|twice| (twice / 2).checked_mul(3))
+            .filter(|_| *n > 0)
+            .ok_or_else(invalid),
+        SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
+            // 0 ≤ m < n; t(n) + mk + 2t(k), k = n − m
+            let t = |x: usize| {
+                x.checked_add(1)
+                    .and_then(|y| x.checked_mul(y))
+                    .map(|v| v / 2)
+            };
+            let k = n.checked_sub(*m).filter(|&k| k > 0).ok_or_else(invalid)?;
+            t(*n)
+                .zip(m.checked_mul(k))
+                .zip(t(k).and_then(|v| v.checked_mul(2)))
+                .and_then(|((a, b), c)| a.checked_add(b)?.checked_add(c))
+                .ok_or_else(invalid)
+        }
+    }
+}
+
+/// Checked total row count across a sequence of cone descriptors.
+pub(crate) fn checked_cone_rows(cone_types: &[SupportedConeT]) -> Result<usize, SolverError> {
+    let invalid = || SolverError::BadInputData("invalid cone dimensions or parameters");
+    cone_types.iter().try_fold(0usize, |acc, c| {
+        acc.checked_add(checked_cone_size(c)?).ok_or_else(invalid)
+    })
 }
 
 fn check_dimensions<T: FloatT>(
@@ -336,36 +382,7 @@ fn check_dimensions<T: FloatT>(
     let mut p = 0usize;
     for cone in cone_types {
         let invalid = || SolverError::BadInputData("invalid cone dimensions or parameters");
-        let size = match cone {
-            SupportedConeT::ZeroConeT(n)
-            | SupportedConeT::NonnegativeConeT(n)
-            | SupportedConeT::SecondOrderConeT(n) => *n,
-            SupportedConeT::PSDTriangleConeT(n) => n
-                .checked_add(1)
-                .and_then(|next| n.checked_mul(next))
-                .map(|twice| twice / 2)
-                .ok_or_else(invalid)?,
-            SupportedConeT::OpRelEntropyConeT(n) => n
-                .checked_add(1)
-                .and_then(|next| n.checked_mul(next))
-                .and_then(|twice| (twice / 2).checked_mul(3))
-                .filter(|_| *n > 0)
-                .ok_or_else(invalid)?,
-            SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
-                // 0 ≤ m < n; t(n) + mk + 2t(k), k = n − m
-                let t = |x: usize| {
-                    x.checked_add(1)
-                        .and_then(|y| x.checked_mul(y))
-                        .map(|v| v / 2)
-                };
-                let k = n.checked_sub(*m).filter(|&k| k > 0).ok_or_else(invalid)?;
-                t(*n)
-                    .zip(m.checked_mul(k))
-                    .zip(t(k).and_then(|v| v.checked_mul(2)))
-                    .and_then(|((a, b), c)| a.checked_add(b)?.checked_add(c))
-                    .ok_or_else(invalid)?
-            }
-        };
+        let size = checked_cone_size(cone)?;
         // +inf marks an absent orthant bound; other cones keep their RHS
         // uncapped, so it must be finite there.
         let orthant = matches!(cone, SupportedConeT::NonnegativeConeT(_));

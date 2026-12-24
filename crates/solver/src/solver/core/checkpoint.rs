@@ -73,6 +73,9 @@ pub struct Checkpoint<T> {
     pub(crate) iter: u32,
     pub(crate) presolved: bool,
     pub(crate) fixed_tau: bool,
+    /// True when produced by cross-precision conversion (`cast_precision`);
+    /// prevents cross-precision checkpoints from ever taking the `Exact` path.
+    pub(crate) cross_precision: bool,
     /// Internal cone descriptors recorded in this checkpoint.
     pub(crate) cones: Vec<SupportedConeT>,
     pub(crate) tau: T,
@@ -120,6 +123,12 @@ impl<T: FloatT> Checkpoint<T> {
             if !u.is_finite() {
                 return Err(bad("non-finite scalar during checkpoint precision cast"));
             }
+            // Reject silent underflow of nonzero coordinates during widening.
+            if U::PRECISION_BITS >= T::PRECISION_BITS && !limbs.is_empty() && u == U::zero() {
+                return Err(bad(
+                    "nonzero checkpoint scalar underflowed to zero during widening cast",
+                ));
+            }
             Ok(u)
         };
         let conv_pos = |v: &T| -> io::Result<U> {
@@ -140,12 +149,14 @@ impl<T: FloatT> Checkpoint<T> {
             return Err(bad("checkpoint homogenization or scaling reciprocal overflowed"));
         }
         Ok(Checkpoint {
-            // Force value-remap warm start rather than exact same-precision continuation.
+            // Explicit cross-precision provenance forces the warm remap path
+            // rather than relying on mutating the values fingerprint.
             structure: self.structure,
-            values: self.values.wrapping_add(1),
+            values: self.values,
             iter: self.iter,
             presolved: self.presolved,
             fixed_tau: self.fixed_tau,
+            cross_precision: true,
             cones: self.cones.clone(),
             tau,
             kappa,
@@ -190,6 +201,110 @@ impl<T: FloatT> Checkpoint<T> {
         // Preserve the source identity. The dimension change forces the
         // normal warm remap, never exact same-problem continuation.
         Ok(self)
+    }
+
+    /// Deterministic 256-bit digest of the entire canonical checkpoint payload
+    /// (for MPI rank agreement before starting numerical collectives).
+    #[cfg(feature = "serde")]
+    pub fn canonical_digest(&self) -> io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let bytes = encode_bytes(
+            Identity {
+                structure: self.structure,
+                values: self.values,
+            },
+            self.iter,
+            self.presolved,
+            self.fixed_tau,
+            &self.cones,
+            [self.tau, self.kappa, self.c],
+            [&self.x, &self.s, &self.z, &self.d, &self.e],
+            &self.soc3_boosts,
+            &self.lin_shifts,
+        )?;
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        h.update([u8::from(self.cross_precision)]);
+        Ok(h.finalize().into())
+    }
+
+    /// Complete canonical 256-bit MPI agreement signature covering checkpoint
+    /// presence, full payload (including cones, scales, automorphisms, and
+    /// cross-precision provenance), and restoration policy flags.
+    pub(crate) fn mpi_signature(
+        ck: Option<&Self>,
+        centered_disc: bool,
+        preserve_barrier: bool,
+    ) -> io::Result<[u8; 32]> {
+        let Some(ck) = ck else {
+            return Ok([0u8; 32]);
+        };
+        let policy_byte =
+            1u8 | (u8::from(centered_disc) << 1) | (u8::from(preserve_barrier) << 2);
+        #[cfg(feature = "serde")]
+        {
+            use sha2::{Digest, Sha256};
+            let base = ck.canonical_digest()?;
+            let mut h = Sha256::new();
+            h.update(base);
+            h.update([policy_byte]);
+            let mut sig: [u8; 32] = h.finalize().into();
+            if sig == [0u8; 32] {
+                sig[0] = 1;
+            }
+            Ok(sig)
+        }
+        #[cfg(not(feature = "serde"))]
+        {
+            let mut h0 = Fnv::new();
+            h0.word(u64::from(policy_byte));
+            h0.word(T::wire_tag());
+            h0.word(ck.structure);
+            h0.word(ck.values);
+            h0.word(u64::from(ck.iter));
+            h0.word(
+                u64::from(ck.presolved)
+                    | (u64::from(ck.fixed_tau) << 1)
+                    | (u64::from(ck.cross_precision) << 2),
+            );
+            h0.word(ck.cones.len() as u64);
+            for cone in &ck.cones {
+                let (kind, aux, dim) = cone.to_wire_record().map_err(bad)?;
+                h0.word(u64::from(kind));
+                h0.word(u64::from(aux));
+                h0.word(dim);
+            }
+            h0.word(ck.soc3_boosts.len() as u64);
+            for b in &ck.soc3_boosts {
+                h0.word(b.r0 as u64);
+                h0.word(u64::from(b.shift));
+                h0.word(u64::from(b.axis));
+                h0.word(u64::from(b.sign_pos));
+            }
+            h0.word(ck.lin_shifts.len() as u64);
+            for &(row, sh) in &ck.lin_shifts {
+                h0.word(row as u64);
+                h0.word(sh as u64);
+            }
+            h0.scalars(&[ck.tau, ck.kappa, ck.c]);
+            h0.scalars(&ck.x);
+            let mut h1 = Fnv::new();
+            h1.scalars(&ck.s);
+            let mut h2 = Fnv::new();
+            h2.scalars(&ck.z);
+            let mut h3 = Fnv::new();
+            h3.scalars(&ck.d);
+            h3.scalars(&ck.e);
+            let mut out = [0u8; 32];
+            out[0..8].copy_from_slice(&h0.finish().to_le_bytes());
+            out[8..16].copy_from_slice(&h1.finish().to_le_bytes());
+            out[16..24].copy_from_slice(&h2.finish().to_le_bytes());
+            out[24..32].copy_from_slice(&h3.finish().to_le_bytes());
+            if out == [0u8; 32] {
+                out[0] = 1;
+            }
+            Ok(out)
+        }
     }
 
     /// Atomically serialize this snapshot to disk (`SDPXCKP1`).
@@ -281,7 +396,7 @@ fn decode_cones(bytes: &[u8], cursor: &mut usize, m: usize) -> io::Result<Vec<Su
         ))
         .map_err(|_| bad("checkpoint cone dimension overflow"))?;
         *cursor += 16;
-        if dim > m || aux as usize > m || (kind == 8 && aux as usize > dim) {
+        if dim > m || aux as usize > m || (kind == 8 && (dim == 0 || aux as usize >= dim)) {
             return Err(bad("invalid checkpoint cone dimensions"));
         }
         let cone = SupportedConeT::from_wire_record(kind, aux, dim).map_err(bad)?;
@@ -322,10 +437,8 @@ pub(crate) fn match_cones<T: FloatT>(
         return Ok(ConeMatch::SameCones);
     }
     let old_cones = ck.cones.as_slice();
-    let old_rows: usize = old_cones
-        .iter()
-        .try_fold(0usize, |acc, c| acc.checked_add(c.nvars()))
-        .ok_or_else(|| bad("checkpoint cone row count overflow"))?;
+    let old_rows = crate::solver::default::checked_cone_rows(old_cones)
+        .map_err(|_| bad("checkpoint cone row count overflow or invalid cone"))?;
     if old_rows != m_old {
         return Err(bad("checkpoint cone dimensions do not match m"));
     }
@@ -483,8 +596,10 @@ fn decode_automorphisms(
     // letting a restart transform even one row of the iterate.
     let (mut si, mut li, mut start) = (0, 0, 0usize);
     for cone in cones {
+        let size = crate::solver::default::checked_cone_size(cone)
+            .map_err(|_| bad("invalid checkpoint cone dimensions"))?;
         let end = start
-            .checked_add(cone.nvars())
+            .checked_add(size)
             .ok_or_else(|| bad("checkpoint row overflow"))?;
         if soc.get(si).is_some_and(|b| b.r0 < end) {
             if soc[si].r0 != start || !matches!(cone, SupportedConeT::SecondOrderConeT(3)) {
@@ -506,11 +621,9 @@ fn decode_automorphisms(
     Ok((soc, lin))
 }
 
-/// Write atomically (temporary file, then rename) in canonical `SDPXCKP1` (v1.0)
-/// format. `vectors` are `[x, s, z, d, e]`; `scalars` are `[τ, κ, c]`.
+/// Encode canonical `SDPXCKP1` (v1.0) bytes in memory.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write<T: FloatT>(
-    path: &Path,
+fn encode_bytes<T: FloatT>(
     id: Identity,
     iter: u32,
     presolved: bool,
@@ -520,7 +633,7 @@ pub(crate) fn write<T: FloatT>(
     vectors: [&[T]; 5],
     soc3_boosts: &[crate::solver::default::Soc3Boost],
     lin_shifts: &[(usize, i64)],
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let size = wire_size::<T>()?;
     let (n, m) = (vectors[0].len(), vectors[1].len());
     let count = 3 + vectors.iter().map(|v| v.len()).sum::<usize>();
@@ -539,17 +652,44 @@ pub(crate) fn write<T: FloatT>(
     out.push(u8::from(presolved) | (u8::from(fixed_tau) << 1));
     encode_cones(&mut out, cones)?;
     encode_automorphisms(&mut out, soc3_boosts, lin_shifts);
+    Ok(out)
+}
+
+/// Write atomically (temporary file, then rename) in canonical `SDPXCKP1` (v1.0)
+/// format. `vectors` are `[x, s, z, d, e]`; `scalars` are `[τ, κ, c]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write<T: FloatT>(
+    path: &Path,
+    id: Identity,
+    iter: u32,
+    presolved: bool,
+    fixed_tau: bool,
+    cones: &[SupportedConeT],
+    scalars: [T; 3],
+    vectors: [&[T]; 5],
+    soc3_boosts: &[crate::solver::default::Soc3Boost],
+    lin_shifts: &[(usize, i64)],
+) -> io::Result<()> {
+    let out = encode_bytes(
+        id,
+        iter,
+        presolved,
+        fixed_tau,
+        cones,
+        scalars,
+        vectors,
+        soc3_boosts,
+        lin_shifts,
+    )?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".part");
     std::fs::write(&tmp, out)?;
     std::fs::rename(&tmp, path)
 }
 
-/// Read a canonical `SDPXCKP1` (v1.0) checkpoint file and validate precision,
-/// scalar finiteness, positivity, cone layout, and dimension bounds (`ck.n == n`, `ck.m <= m`).
-pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Checkpoint<T>> {
+/// Decode canonical `SDPXCKP1` bytes at exact scalar type `T`.
+fn read_bytes<T: FloatT>(bytes: &[u8], n: usize, m: usize) -> io::Result<Checkpoint<T>> {
     let size = wire_size::<T>()?;
-    let bytes = std::fs::read(path)?;
     if bytes.len() < HEADER || &bytes[..8] != MAGIC {
         return Err(bad("not an SDPX v1.0 checkpoint"));
     }
@@ -614,8 +754,8 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         return Err(bad("invalid flags byte in checkpoint trailer"));
     }
     cursor += 1;
-    let cones = decode_cones(&bytes, &mut cursor, ck_m)?;
-    let (soc3_boosts, lin_shifts) = decode_automorphisms(&bytes, &mut cursor, ck_m, &cones)?;
+    let cones = decode_cones(bytes, &mut cursor, ck_m)?;
+    let (soc3_boosts, lin_shifts) = decode_automorphisms(bytes, &mut cursor, ck_m, &cones)?;
     if cursor != bytes.len() {
         return Err(bad("checkpoint has trailing bytes"));
     }
@@ -625,6 +765,7 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         iter,
         presolved: (flags_byte & 1) != 0,
         fixed_tau: (flags_byte & 2) != 0,
+        cross_precision: false,
         cones,
         tau: head[0],
         kappa: head[1],
@@ -637,6 +778,53 @@ pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Che
         soc3_boosts,
         lin_shifts,
     })
+}
+
+macro_rules! cross_precision_reader {
+    ([] $(($bits:literal, $variant:ident, $scalar:ty),)*) => {
+        fn read_cast_bytes<T: FloatT>(
+            tag: u64,
+            bytes: &[u8],
+            n: usize,
+            m: usize,
+        ) -> io::Result<Checkpoint<T>> {
+            $(
+                if tag == <$scalar as sdpx_arithmetic::Scalar>::wire_tag() {
+                    if <$scalar as sdpx_arithmetic::Scalar>::PRECISION_BITS > T::PRECISION_BITS {
+                        return Err(bad(&format!(
+                            "checkpoint precision ({}-bit) exceeds solver precision ({}-bit); \
+                             only widening cross-precision restart is supported",
+                            <$scalar as sdpx_arithmetic::Scalar>::PRECISION_BITS,
+                            T::PRECISION_BITS
+                        )));
+                    }
+                    return read_bytes::<$scalar>(bytes, n, m)?.cast_precision::<T>();
+                }
+            )*
+            Err(bad(
+                "checkpoint precision is unsupported or differs from compiled precisions",
+            ))
+        }
+    };
+}
+sdpx_arithmetic::with_frontend_precisions!(cross_precision_reader);
+
+/// Read a canonical `SDPXCKP1` (v1.0) checkpoint file and validate precision,
+/// scalar finiteness, positivity, cone layout, and dimension bounds (`ck.n == n`, `ck.m <= m`).
+/// If the file was written at another compiled precision (e.g. a 256-bit cruise
+/// checkpoint restarting a 512-bit solve), it is automatically cast via
+/// [`Checkpoint::cast_precision`].
+pub(crate) fn read<T: FloatT>(path: &Path, n: usize, m: usize) -> io::Result<Checkpoint<T>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < HEADER || &bytes[..8] != MAGIC {
+        return Err(bad("not an SDPX v1.0 checkpoint"));
+    }
+    let tag = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if tag == T::wire_tag() {
+        read_bytes::<T>(&bytes, n, m)
+    } else {
+        read_cast_bytes::<T>(tag, &bytes, n, m)
+    }
 }
 
 #[test]
@@ -716,6 +904,7 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         iter: 5,
         presolved: false,
         fixed_tau: true,
+        cross_precision: false,
         cones: vec![SupportedConeT::NonnegativeConeT(1)],
         tau: 1.0,
         kappa: 0.5,
@@ -741,6 +930,7 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         iter: 5,
         presolved: false,
         fixed_tau: true,
+        cross_precision: false,
         cones: vec![SupportedConeT::NonnegativeConeT(1)],
         tau: Bits128::one(),
         kappa: Bits128::one(),
@@ -764,6 +954,7 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         iter: 5,
         presolved: false,
         fixed_tau: false,
+        cross_precision: false,
         cones: vec![SupportedConeT::NonnegativeConeT(1)],
         tau: Bits256::one(),
         kappa: tiny,
