@@ -528,7 +528,10 @@ impl<T: FloatT> SampledOperator<T> {
             .map(|v| v.abs())
             .collect();
         b.column_start = 0;
-        SampledBlockWorkspace::forward_cached(&b, &values, T::one(), None, |i, term| out[i] = term);
+        let extreme = compute_extreme_basis_cols(&b);
+        SampledBlockWorkspace::forward_cached(&b, &extreme, &values, T::one(), None, |i, term| {
+            out[i] = term
+        });
         out
     }
 }
@@ -547,7 +550,13 @@ pub(super) fn adjoint_leaf<T: FloatT>(
     }
     let mut terms = std::mem::take(&mut w.adjoint);
     terms.resize(b.column_count(), T::zero());
-    if exact_adjoint_applies(b) {
+    let x_extreme = slice_has_extreme_operand(x);
+    if exact_adjoint_applies(b)
+        && w.constants.extreme_cols(b).is_empty()
+        && !block_has_extreme_weights(b)
+        && !x_extreme
+        && !scalar_is_extreme_weight(alpha)
+    {
         if chunks > 1 && b.dim > 1 {
             w.adjoint_terms_exact_parallel(b, x, alpha, &mut terms[..]);
         } else {
@@ -572,12 +581,13 @@ pub(super) fn adjoint_leaf<T: FloatT>(
             data: b.basis.as_slice(),
             phantom: std::marker::PhantomData,
         };
-        let wdiag = w.constants.wdiag.get_or_init(|| build_wdiag(b));
+        let (wdiag, extreme) = w.constants.wdiag_and_extreme(b);
         with_panels(h, kmax, |square, panel| {
             adjoint_split_chunks(
                 b,
                 &q,
                 wdiag,
+                extreme,
                 x,
                 alpha,
                 0..b.dim,
@@ -622,7 +632,7 @@ pub(super) struct SampledBlockWorkspace<T> {
 impl<T: FloatT> SampledBlockWorkspace<T> {
     fn new(b: &SampledBlock<T>, constants: Arc<SampledBlockConstants<T>>) -> Self {
         if !exact_adjoint_applies(b) {
-            constants.wdiag.get_or_init(|| build_wdiag(b));
+            let _ = constants.wdiag_and_extreme(b);
         }
         SampledBlockWorkspace {
             forward: Vec::new(),
@@ -644,11 +654,13 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
         alpha: T,
         store: impl FnMut(usize, T),
     ) {
-        Self::forward_cached(b, x, alpha, self.q_fwd_cache.as_mut(), store);
+        let extreme = self.constants.extreme_cols(b);
+        Self::forward_cached(b, extreme, x, alpha, self.q_fwd_cache.as_mut(), store);
     }
 
     fn forward_cached(
         b: &SampledBlock<T>,
+        extreme: &[bool],
         x: &[T],
         alpha: T,
         mut cache: Option<&mut ResidueCache>,
@@ -676,6 +688,7 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                     forward_pair(
                         b,
                         &q,
+                        extreme,
                         x,
                         alpha,
                         s,
@@ -749,9 +762,9 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
             self.q_adj_cache.as_mut(),
             |k, v| out[k] = v,
         ) {
-            let wdiag = self.constants.wdiag.get_or_init(|| build_wdiag(b));
+            let (wdiag, extreme) = self.constants.wdiag_and_extreme(b);
             for k in 0..kmax {
-                out[k] = alpha * b.weights[k] * diag_pair_dot(x, wdiag, h, 0, k);
+                out[k] = diag_adjoint_term(b, wdiag, extreme, x, alpha, 0, 0, k);
             }
         }
         let pairs: Vec<(usize, usize)> = (1..b.dim)
@@ -778,12 +791,12 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                     ) {
                         let p = (triangular_number(s) + r) * kmax;
                         if r == s {
-                            let wdiag = constants.wdiag.get_or_init(|| build_wdiag(b));
+                            let (wdiag, extreme) = constants.wdiag_and_extreme(b);
                             for k in 0..kmax {
-                                slice[k] =
-                                    alpha * b.weights[p + k] * diag_pair_dot(x, wdiag, h, s, k);
+                                slice[k] = diag_adjoint_term(b, wdiag, extreme, x, alpha, s, p, k);
                             }
                         } else {
+                            let extreme = constants.extreme_cols(b);
                             let q = BorrowedMatrix {
                                 size: (h, kmax),
                                 data: b.basis.as_slice(),
@@ -794,15 +807,19 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                                 kmax,
                                 |square: &mut Matrix<T>, panel: &mut Matrix<T>| {
                                     offdiag_pair_dots(
+                                        b,
                                         &q,
+                                        extreme,
                                         x,
+                                        alpha,
                                         h,
                                         s,
                                         r,
+                                        p,
                                         inv_sqrt2,
                                         square,
                                         panel,
-                                        |k, v| slice[k] = alpha * b.weights[p + k] * v,
+                                        |k, v| slice[k] = v,
                                     );
                                 },
                             );
@@ -829,7 +846,13 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
         } else {
             T::zero()
         };
-        if exact_adjoint_applies(b) {
+        let x_extreme = slice_has_extreme_operand(x);
+        if exact_adjoint_applies(b)
+            && self.constants.extreme_cols(b).is_empty()
+            && !block_has_extreme_weights(b)
+            && !x_extreme
+            && !scalar_is_extreme_weight(alpha)
+        {
             let mut missed_diag = Vec::new();
             let mut missed_offdiag = Vec::new();
             for s in 0..b.dim {
@@ -847,18 +870,19 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                 return;
             }
             if !missed_diag.is_empty() {
-                let wdiag = self.constants.wdiag.get_or_init(|| build_wdiag(b));
+                let (wdiag, extreme) = self.constants.wdiag_and_extreme(b);
                 for s in missed_diag {
                     let p = (triangular_number(s) + s) * kmax;
                     for k in 0..kmax {
                         store(
                             p + k,
-                            alpha * b.weights[p + k] * diag_pair_dot(x, wdiag, h, s, k),
+                            diag_adjoint_term(b, wdiag, extreme, x, alpha, s, p, k),
                         );
                     }
                 }
             }
             if !missed_offdiag.is_empty() {
+                let extreme = self.constants.extreme_cols(b);
                 let q = BorrowedMatrix {
                     size: (h, kmax),
                     data: b.basis.as_slice(),
@@ -867,9 +891,21 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                 with_panels(h, kmax, |square: &mut Matrix<T>, panel: &mut Matrix<T>| {
                     for (s, r) in missed_offdiag {
                         let p = (triangular_number(s) + r) * kmax;
-                        offdiag_pair_dots(&q, x, h, s, r, inv_sqrt2, square, panel, |k, v| {
-                            store(p + k, alpha * b.weights[p + k] * v)
-                        });
+                        offdiag_pair_dots(
+                            b,
+                            &q,
+                            extreme,
+                            x,
+                            alpha,
+                            h,
+                            s,
+                            r,
+                            p,
+                            inv_sqrt2,
+                            square,
+                            panel,
+                            |k, v| store(p + k, v),
+                        );
                     }
                 });
             }
@@ -880,11 +916,11 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
             data: b.basis.as_slice(),
             phantom: std::marker::PhantomData,
         };
-        let wdiag = self.constants.wdiag.get_or_init(|| build_wdiag(b));
+        let (wdiag, extreme) = self.constants.wdiag_and_extreme(b);
         if b.dim == 1 {
             // Scalar blocks have only the diagonal pair: no panel scratch.
             for k in 0..kmax {
-                store(k, alpha * b.weights[k] * diag_pair_dot(x, wdiag, h, 0, k));
+                store(k, diag_adjoint_term(b, wdiag, extreme, x, alpha, 0, 0, k));
             }
             return;
         }
@@ -894,6 +930,7 @@ impl<T: FloatT> SampledBlockWorkspace<T> {
                     b,
                     &q,
                     wdiag,
+                    extreme,
                     x,
                     alpha,
                     s,
@@ -1047,6 +1084,196 @@ pub(super) fn assign_block_ways<T>(
     for w in work.iter_mut() {
         w.ways[slot] = measured_ways(w.cost[slot], share);
     }
+}
+
+/// Identify basis columns containing any entry whose unweighted intermediate
+/// (`q_i * q_j * z`) risks overflow or underflow. Depends ONLY on the immutable
+/// `b.basis` (never on mutable `b.weights` or runtime vectors), so caching in
+/// `SampledBlockConstants::extreme_cols` can never go stale across scaling or
+/// weight-only sampled refreshes. Returns an empty `Vec` on normal blocks.
+pub(super) fn compute_extreme_basis_cols<T: FloatT>(b: &SampledBlock<T>) -> Vec<bool> {
+    let h = b.basis_rows;
+    let kmax = b.basis_cols;
+    let max_safe_q = T::max_value().cbrt().scale_pow2(-8);
+    let min_safe_q = T::min_positive_value().cbrt().scale_pow2(8);
+    let mut extreme: Vec<bool> = Vec::new();
+    for k in 0..kmax {
+        let basis_extreme = b.basis[k * h..(k + 1) * h].iter().any(|&v| {
+            let av = v.abs();
+            av.is_finite() && av > T::zero() && (av > max_safe_q || av < min_safe_q)
+        });
+        if basis_extreme {
+            if extreme.is_empty() {
+                extreme.resize(kmax, false);
+            }
+            extreme[k] = true;
+        }
+    }
+    extreme
+}
+
+/// True if a live weight or scalar multiplier `v` risks intermediate overflow
+/// or underflow when multiplied outside `mul_scaled_4`.
+#[inline]
+pub(super) fn scalar_is_extreme_weight<T: FloatT>(v: T) -> bool {
+    let av = v.abs();
+    if !av.is_finite() || av.is_zero() {
+        return false;
+    }
+    let max_safe_w = T::max_value().sqrt().scale_pow2(-8);
+    let min_safe_w = T::min_positive_value().sqrt().scale_pow2(8);
+    av > max_safe_w || av < min_safe_w
+}
+
+/// True if any weight in `b.weights` is outside the safe unweighted range.
+#[inline]
+pub(super) fn block_has_extreme_weights<T: FloatT>(b: &SampledBlock<T>) -> bool {
+    b.weights.iter().any(|&v| scalar_is_extreme_weight(v))
+}
+
+/// True if any runtime vector entry in `x` risks `q_i * q_j * x` overflow or
+/// underflow even when `q` itself is in the normal `cbrt` range.
+#[inline]
+pub(super) fn slice_has_extreme_operand<T: FloatT>(x: &[T]) -> bool {
+    let max_safe_x = T::max_value().cbrt().scale_pow2(-8);
+    let min_safe_x = T::min_positive_value().cbrt().scale_pow2(8);
+    x.iter().any(|&v| {
+        let av = v.abs();
+        av.is_finite() && av > T::zero() && (av > max_safe_x || av < min_safe_x)
+    })
+}
+
+/// True if forward evaluation of pair `p` cannot safely form `w * x` and
+/// `(w * x) * q_i * q_j` without risking intermediate overflow or underflow.
+#[inline]
+pub(super) fn forward_pair_needs_extreme<T: FloatT>(
+    b: &SampledBlock<T>,
+    extreme_basis: &[bool],
+    x: &[T],
+    alpha: T,
+    p: usize,
+) -> bool {
+    if !extreme_basis.is_empty() || scalar_is_extreme_weight(alpha) {
+        return true;
+    }
+    let kmax = b.basis_cols;
+    let max_safe_wx = T::max_value().cbrt().scale_pow2(-8);
+    let min_safe_wx = T::min_positive_value().cbrt().scale_pow2(8);
+    for k in 0..kmax {
+        let w = b.weights[p + k];
+        let xk = x[b.column_start + p + k];
+        if w.is_zero() || xk.is_zero() || !w.is_finite() || !xk.is_finite() {
+            continue;
+        }
+        let wx = w * xk;
+        let awx = wx.abs();
+        if !wx.is_finite() || awx > max_safe_wx || awx < min_safe_wx {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate `alpha * (coefs · xvals)` with exact dot accumulation:
+/// unconditionally uses exact shifted Kulisch accumulation on finite binary64
+/// (preventing cancellation sign loss) and exact `T::dot_slices_shifted_parts`
+/// + `mul_scaled_4_shifted` on MPFR.
+#[inline]
+pub(super) fn exact_scaled_dot<T: FloatT>(alpha: T, coefs: &[T], xvals: &[T]) -> T {
+    if alpha.is_zero() || coefs.is_empty() {
+        return T::zero();
+    }
+    if alpha.is_finite()
+        && coefs.iter().all(|v| v.is_finite())
+        && xvals.iter().all(|v| v.is_finite())
+    {
+        let (dv, sh) = T::dot_slices_shifted_parts(coefs, xvals);
+        return crate::solver::default::mul_scaled_4_shifted(alpha, dv, T::one(), T::one(), sh);
+    }
+    alpha * T::dot_slices(coefs, xvals)
+}
+
+#[cold]
+#[inline(never)]
+fn diag_extreme_term<T: FloatT>(b: &SampledBlock<T>, x: &[T], alpha: T, s: usize, w: T, k: usize) -> T {
+    if w.is_zero() || alpha.is_zero() {
+        return T::zero();
+    }
+    let h = b.basis_rows;
+    let sqrt2 = if h > 1 { T::SQRT_2() } else { T::one() };
+    let q_col = &b.basis[k * h..(k + 1) * h];
+    let trih = triangular_number(h);
+    let mut coefs = Vec::with_capacity(trih);
+    let mut xvals = Vec::with_capacity(trih);
+    for j in 0..h {
+        let qj = q_col[j];
+        if qj.is_zero() {
+            continue;
+        }
+        let col_x = triangular_number(s * h + j) + s * h;
+        for i in 0..=j {
+            let qi = q_col[i];
+            if qi.is_zero() {
+                continue;
+            }
+            let c = if i == j { T::one() } else { sqrt2 };
+            coefs.push(crate::solver::default::mul_scaled_4(w, qi, qj, c));
+            xvals.push(x[col_x + i]);
+        }
+    }
+    exact_scaled_dot(alpha, &coefs, &xvals)
+}
+
+/// Evaluate diagonal adjoint term `alpha * b.weights[p + k] * (q_kᵀ S_ss q_k)`.
+/// Normal columns with normal weights and operands use the precomputed `wdiag`
+/// flat dot; extreme basis columns, live extreme weights, extreme `alpha`, or
+/// extreme runtime `x` compute each weighted coefficient `mul_scaled_4(w, q_ik,
+/// q_jk, c_ij)` directly and accumulate via exact dot (`exact_scaled_dot`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diag_adjoint_term<T: FloatT>(
+    b: &SampledBlock<T>,
+    wdiag: &[T],
+    extreme: &[bool],
+    x: &[T],
+    alpha: T,
+    s: usize,
+    p: usize,
+    k: usize,
+) -> T {
+    let h = b.basis_rows;
+    let w = b.weights[p + k];
+    let use_extreme = extreme.get(k).copied().unwrap_or(false)
+        || scalar_is_extreme_weight(w)
+        || scalar_is_extreme_weight(alpha)
+        || diag_block_has_extreme_x(x, h, s);
+    if !use_extreme {
+        let dot = diag_pair_dot(x, wdiag, h, s, k);
+        let res = alpha * w * dot;
+        let min_normal = T::min_positive_value().scale_pow2(4);
+        if res.is_finite()
+            && (res.abs() >= min_normal || dot.is_zero() || w.is_zero() || alpha.is_zero())
+        {
+            return res;
+        }
+    }
+    diag_extreme_term(b, x, alpha, s, w, k)
+}
+
+#[inline]
+fn diag_block_has_extreme_x<T: FloatT>(x: &[T], h: usize, s: usize) -> bool {
+    let max_safe_x = T::max_value().cbrt().scale_pow2(-8);
+    let min_safe_x = T::min_positive_value().cbrt().scale_pow2(8);
+    for j in 0..h {
+        let col_x = triangular_number(s * h + j) + s * h;
+        for &v in &x[col_x..col_x + j + 1] {
+            let av = v.abs();
+            if av.is_finite() && av > T::zero() && (av > max_safe_x || av < min_safe_x) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn build_wdiag<T: FloatT>(b: &SampledBlock<T>) -> Vec<T> {

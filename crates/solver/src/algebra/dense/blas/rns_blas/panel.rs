@@ -25,6 +25,18 @@ pub(crate) struct PanelResidues {
     prod: Vec<i32>,
 }
 
+/// Choose parallel prime-level work splitting when running inside an active
+/// inner-parallel Rayon worker pool.
+fn panel_split(work: u128) -> Split<'static> {
+    if rayon::current_thread_index().is_some() {
+        let ways = sdpx_arithmetic::inner_parallel::tasks(work, usize::MAX);
+        if ways > 1 {
+            return Split::Ways(ways);
+        }
+    }
+    Split::Serial
+}
+
 impl PanelResidues {
     /// Pre-encode `a` (`rows × cols`, column-major, leading dimension `lda`)
     /// into RNS residues with headroom for input vectors whose exponent spread
@@ -40,6 +52,7 @@ impl PanelResidues {
         if rows == 0 || cols == 0 {
             return None;
         }
+        let split = panel_split((rows * cols) as u128 * (N as u128) * 16);
         let av_raw = View {
             data: a,
             rows,
@@ -47,8 +60,8 @@ impl PanelResidues {
             ld: lda,
         };
         let mut store_a = Vec::new();
-        let av = av_raw.compact(&mut store_a, &Split::Serial);
-        Self::encode(av, rows, cols, db_budget, false)
+        let av = av_raw.compact(&mut store_a, &split);
+        Self::encode(av, rows, cols, db_budget, false, &split)
     }
 
     /// Symmetric specialization of [`Self::new`] for an `m × m` symmetric
@@ -66,6 +79,7 @@ impl PanelResidues {
             return None;
         }
         debug_assert!(lda >= m);
+        let split = panel_split((m * m / 2) as u128 * (N as u128) * 16);
         let tri = m * (m + 1) / 2;
         let mut store_tri = Vec::with_capacity(tri);
         for j in 0..m {
@@ -77,7 +91,7 @@ impl PanelResidues {
             cols: 1,
             ld: tri,
         };
-        Self::encode(av_tri, m, m, db_budget, true)
+        Self::encode(av_tri, m, m, db_budget, true, &split)
     }
 
     fn encode<const N: usize>(
@@ -86,6 +100,7 @@ impl PanelResidues {
         cols: usize,
         db_budget: i64,
         symmetric: bool,
+        split: &Split<'_>,
     ) -> Option<Self> {
         let (lo_a, hi_a) = av.exponent_range()?;
         if lo_a == i64::MAX {
@@ -99,7 +114,7 @@ impl PanelResidues {
         let p_bits = F::<N>::PRECISION_BITS as f64;
         let needed = 2.0 * p_bits + (da + db_budget) as f64 + (k_max.max(1) as f64).log2() + 3.0;
         let plan = Plan::new(k_max, needed)?;
-        if plan.bits > CACHE_MAX_BITS {
+        if k_max > plan.k_chunk || plan.bits > CACHE_MAX_BITS {
             return None;
         }
         let count = plan.count();
@@ -116,7 +131,7 @@ impl PanelResidues {
             da,
             &plan,
             0..count,
-            &Split::Serial,
+            split,
             storage,
         );
         if symmetric {
@@ -204,29 +219,60 @@ impl PanelResidues {
         };
         let count = self.plan.count();
         let stride = self.prime_stride;
-        self.y_acc.resize(m_sub, 0.0);
+        let split = panel_split((count * m_sub * k_sub) as u128 * 2);
         self.prod.resize(count * m_sub, 0);
-        for q in 0..count {
-            let prime_base = q * stride;
-            let v_q = &self.v_res[q * k_sub..(q + 1) * k_sub];
-            gemv_n_prime(
-                &self.residues,
-                prime_base,
-                self.ld,
-                r0,
-                m_sub,
-                c0,
-                k_sub,
-                v_q,
-                &mut self.y_acc[..m_sub],
-            );
-            reduce_to_i32(
-                &mut self.prod[q * m_sub..(q + 1) * m_sub],
-                &self.y_acc[..m_sub],
-                self.plan.p[q],
-                self.plan.pinv[q],
-                true,
-            );
+        if matches!(split, Split::Ways(w) if w > 1) && count >= 4 && m_sub * k_sub >= 1024 {
+            use rayon::prelude::*;
+            let res = &self.residues;
+            let v_res = &self.v_res;
+            let plan = &self.plan;
+            let ld = self.ld;
+            self.prod[..count * m_sub]
+                .par_chunks_mut(m_sub)
+                .enumerate()
+                .for_each(|(q, pq)| {
+                    crate::algebra::scratch::with_scratch(|y_acc: &mut Vec<f64>| {
+                        y_acc.resize(m_sub, 0.0);
+                        let prime_base = q * stride;
+                        let v_q = &v_res[q * k_sub..(q + 1) * k_sub];
+                        gemv_n_prime(
+                            res,
+                            prime_base,
+                            ld,
+                            r0,
+                            m_sub,
+                            c0,
+                            k_sub,
+                            v_q,
+                            &mut y_acc[..m_sub],
+                        );
+                        reduce_to_i32(pq, &y_acc[..m_sub], plan.p[q], plan.pinv[q], true);
+                    });
+                });
+        } else {
+            self.y_acc.resize(m_sub, 0.0);
+            for q in 0..count {
+                let prime_base = q * stride;
+                let v_q = &self.v_res[q * k_sub..(q + 1) * k_sub];
+                gemv_n_prime(
+                    &self.residues,
+                    prime_base,
+                    self.ld,
+                    r0,
+                    m_sub,
+                    c0,
+                    k_sub,
+                    v_q,
+                    &mut self.y_acc[..m_sub],
+                );
+                reduce_to_i32(
+                    &mut self.prod[q * m_sub..(q + 1) * m_sub],
+                    &self.y_acc[..m_sub],
+                    self.plan.p[q],
+                    self.plan.pinv[q],
+                    true,
+                );
+            }
         }
         let optr = SendValues(out.as_mut_ptr());
         let write = |i: usize, val: F<N>| {
@@ -240,7 +286,7 @@ impl PanelResidues {
             &[],
             m_sub,
             self.lo_a + lo_v,
-            &Split::Serial,
+            &split,
             &write,
         )
     }
@@ -279,29 +325,60 @@ impl PanelResidues {
         };
         let count = self.plan.count();
         let stride = self.prime_stride;
-        self.y_acc.resize(n_sub, 0.0);
+        let split = panel_split((count * n_sub * k_sub) as u128 * 2);
         self.prod.resize(count * n_sub, 0);
-        for q in 0..count {
-            let prime_base = q * stride;
-            let v_q = &self.v_res[q * k_sub..(q + 1) * k_sub];
-            gemv_t_prime(
-                &self.residues,
-                prime_base,
-                self.ld,
-                r0,
-                k_sub,
-                c0,
-                n_sub,
-                v_q,
-                &mut self.y_acc[..n_sub],
-            );
-            reduce_to_i32(
-                &mut self.prod[q * n_sub..(q + 1) * n_sub],
-                &self.y_acc[..n_sub],
-                self.plan.p[q],
-                self.plan.pinv[q],
-                true,
-            );
+        if matches!(split, Split::Ways(w) if w > 1) && count >= 4 && n_sub * k_sub >= 1024 {
+            use rayon::prelude::*;
+            let res = &self.residues;
+            let v_res = &self.v_res;
+            let plan = &self.plan;
+            let ld = self.ld;
+            self.prod[..count * n_sub]
+                .par_chunks_mut(n_sub)
+                .enumerate()
+                .for_each(|(q, pq)| {
+                    crate::algebra::scratch::with_scratch(|y_acc: &mut Vec<f64>| {
+                        y_acc.resize(n_sub, 0.0);
+                        let prime_base = q * stride;
+                        let v_q = &v_res[q * k_sub..(q + 1) * k_sub];
+                        gemv_t_prime(
+                            res,
+                            prime_base,
+                            ld,
+                            r0,
+                            k_sub,
+                            c0,
+                            n_sub,
+                            v_q,
+                            &mut y_acc[..n_sub],
+                        );
+                        reduce_to_i32(pq, &y_acc[..n_sub], plan.p[q], plan.pinv[q], true);
+                    });
+                });
+        } else {
+            self.y_acc.resize(n_sub, 0.0);
+            for q in 0..count {
+                let prime_base = q * stride;
+                let v_q = &self.v_res[q * k_sub..(q + 1) * k_sub];
+                gemv_t_prime(
+                    &self.residues,
+                    prime_base,
+                    self.ld,
+                    r0,
+                    k_sub,
+                    c0,
+                    n_sub,
+                    v_q,
+                    &mut self.y_acc[..n_sub],
+                );
+                reduce_to_i32(
+                    &mut self.prod[q * n_sub..(q + 1) * n_sub],
+                    &self.y_acc[..n_sub],
+                    self.plan.p[q],
+                    self.plan.pinv[q],
+                    true,
+                );
+            }
         }
         let optr = SendValues(out.as_mut_ptr());
         let write = |i: usize, val: F<N>| {
@@ -315,7 +392,7 @@ impl PanelResidues {
             &[],
             n_sub,
             self.lo_a + lo_v,
-            &Split::Serial,
+            &split,
             &write,
         )
     }
@@ -841,13 +918,55 @@ unsafe fn gemv_t_prime_avx2(
         _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)))
     }
     let vp = v_q.as_ptr();
+    let k4 = k_sub & !3;
     let k8 = k_sub & !7;
     let base_col = prime_base + c0 * rows + r0;
     match res {
         CachedResidues::Narrow(lo, hi) => {
             let lop = lo.as_ptr();
             let hip = hi.as_ptr();
-            for j in 0..n_sub {
+            let mut j = 0usize;
+            while j + 4 <= n_sub {
+                let off0 = base_col + j * rows;
+                let off1 = off0 + rows;
+                let off2 = off1 + rows;
+                let off3 = off2 + rows;
+                let (lp0, hp0) = unsafe { (lop.add(off0), hip.add(off0)) };
+                let (lp1, hp1) = unsafe { (lop.add(off1), hip.add(off1)) };
+                let (lp2, hp2) = unsafe { (lop.add(off2), hip.add(off2)) };
+                let (lp3, hp3) = unsafe { (lop.add(off3), hip.add(off3)) };
+                let mut acc0 = _mm256_setzero_pd();
+                let mut acc1 = _mm256_setzero_pd();
+                let mut acc2 = _mm256_setzero_pd();
+                let mut acc3 = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i < k4 {
+                    let v0 = unsafe { _mm256_loadu_pd(vp.add(i)) };
+                    acc0 = _mm256_fmadd_pd(unsafe { load4_narrow(lp0.add(i), hp0.add(i)) }, v0, acc0);
+                    acc1 = _mm256_fmadd_pd(unsafe { load4_narrow(lp1.add(i), hp1.add(i)) }, v0, acc1);
+                    acc2 = _mm256_fmadd_pd(unsafe { load4_narrow(lp2.add(i), hp2.add(i)) }, v0, acc2);
+                    acc3 = _mm256_fmadd_pd(unsafe { load4_narrow(lp3.add(i), hp3.add(i)) }, v0, acc3);
+                    i += 4;
+                }
+                let mut s0 = unsafe { hsum256(acc0) };
+                let mut s1 = unsafe { hsum256(acc1) };
+                let mut s2 = unsafe { hsum256(acc2) };
+                let mut s3 = unsafe { hsum256(acc3) };
+                while i < k_sub {
+                    let vi = unsafe { *vp.add(i) };
+                    s0 = unsafe { ((*hp0.add(i) as i32) << 16 | *lp0.add(i) as i32) as f64 }.mul_add(vi, s0);
+                    s1 = unsafe { ((*hp1.add(i) as i32) << 16 | *lp1.add(i) as i32) as f64 }.mul_add(vi, s1);
+                    s2 = unsafe { ((*hp2.add(i) as i32) << 16 | *lp2.add(i) as i32) as f64 }.mul_add(vi, s2);
+                    s3 = unsafe { ((*hp3.add(i) as i32) << 16 | *lp3.add(i) as i32) as f64 }.mul_add(vi, s3);
+                    i += 1;
+                }
+                y[j] = s0;
+                y[j + 1] = s1;
+                y[j + 2] = s2;
+                y[j + 3] = s3;
+                j += 4;
+            }
+            while j < n_sub {
                 let off = base_col + j * rows;
                 let lp = unsafe { lop.add(off) };
                 let hp = unsafe { hip.add(off) };
@@ -868,11 +987,50 @@ unsafe fn gemv_t_prime_avx2(
                     i += 1;
                 }
                 y[j] = sum;
+                j += 1;
             }
         }
         CachedResidues::Wide(w) => {
             let wp = w.as_ptr();
-            for j in 0..n_sub {
+            let mut j = 0usize;
+            while j + 4 <= n_sub {
+                let off0 = base_col + j * rows;
+                let p0 = unsafe { wp.add(off0) };
+                let p1 = unsafe { wp.add(off0 + rows) };
+                let p2 = unsafe { wp.add(off0 + 2 * rows) };
+                let p3 = unsafe { wp.add(off0 + 3 * rows) };
+                let mut acc0 = _mm256_setzero_pd();
+                let mut acc1 = _mm256_setzero_pd();
+                let mut acc2 = _mm256_setzero_pd();
+                let mut acc3 = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i < k4 {
+                    let v0 = unsafe { _mm256_loadu_pd(vp.add(i)) };
+                    acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p0.add(i)) }), v0, acc0);
+                    acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p1.add(i)) }), v0, acc1);
+                    acc2 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p2.add(i)) }), v0, acc2);
+                    acc3 = _mm256_fmadd_pd(_mm256_cvtps_pd(unsafe { _mm_loadu_ps(p3.add(i)) }), v0, acc3);
+                    i += 4;
+                }
+                let mut s0 = unsafe { hsum256(acc0) };
+                let mut s1 = unsafe { hsum256(acc1) };
+                let mut s2 = unsafe { hsum256(acc2) };
+                let mut s3 = unsafe { hsum256(acc3) };
+                while i < k_sub {
+                    let vi = unsafe { *vp.add(i) };
+                    s0 = (unsafe { *p0.add(i) as f64 }).mul_add(vi, s0);
+                    s1 = (unsafe { *p1.add(i) as f64 }).mul_add(vi, s1);
+                    s2 = (unsafe { *p2.add(i) as f64 }).mul_add(vi, s2);
+                    s3 = (unsafe { *p3.add(i) as f64 }).mul_add(vi, s3);
+                    i += 1;
+                }
+                y[j] = s0;
+                y[j + 1] = s1;
+                y[j + 2] = s2;
+                y[j + 3] = s3;
+                j += 4;
+            }
+            while j < n_sub {
                 let p = unsafe { wp.add(base_col + j * rows) };
                 let mut acc0 = _mm256_setzero_pd();
                 let mut acc1 = _mm256_setzero_pd();
@@ -890,6 +1048,7 @@ unsafe fn gemv_t_prime_avx2(
                     i += 1;
                 }
                 y[j] = sum;
+                j += 1;
             }
         }
     }

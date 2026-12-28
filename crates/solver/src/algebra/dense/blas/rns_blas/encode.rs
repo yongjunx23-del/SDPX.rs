@@ -136,6 +136,43 @@ impl<'a, const N: usize> View<'a, N> {
             ld: self.rows,
         }
     }
+
+    /// Always copy into contiguous `ld == rows` storage whenever `self.ld != self.rows`
+    /// so streamed residue tiles never encode strided padding beyond their byte budget.
+    pub(super) fn compact_dense<'b>(self, store: &'b mut Vec<F<N>>, split: &Split<'_>) -> View<'b, N>
+    where
+        'a: 'b,
+    {
+        if self.ld == self.rows || self.cols <= 1 {
+            return View {
+                data: self.data,
+                rows: self.rows,
+                cols: self.cols,
+                ld: self.rows,
+            };
+        }
+        let stored = self.rows * self.cols;
+        store.clear();
+        store.reserve(stored);
+        let base = SendValues(store.spare_capacity_mut().as_mut_ptr().cast::<F<N>>());
+        let ways = split_ways(split).min(stored / COPY_PER_WAY).max(1);
+        run_ways(split, ways, |w| {
+            for c in w * self.cols / ways..(w + 1) * self.cols / ways {
+                for r in 0..self.rows {
+                    // SAFETY: column c of the copy is written by way w alone.
+                    unsafe { base.get().add(c * self.rows + r).write(self.data[c * self.ld + r]) };
+                }
+            }
+        });
+        // SAFETY: the ways wrote every entry 0..stored.
+        unsafe { store.set_len(stored) };
+        View {
+            data: store,
+            rows: self.rows,
+            cols: self.cols,
+            ld: self.rows,
+        }
+    }
 }
 
 /// Entries one way copies when compacting a view, at least.
@@ -152,6 +189,21 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// Zero-allocation check matching [`Plan::new`] admission.
+    pub(super) fn admits(k: usize, needed_bits: f64) -> bool {
+        let bits = prime_bits(k);
+        let table = primes(bits);
+        let (mut have, mut count) = (0.0f64, 0usize);
+        while have < needed_bits {
+            if count == table.len() {
+                return false;
+            }
+            have += (table[count] as f64).log2();
+            count += 1;
+        }
+        true
+    }
+
     pub(super) fn new(k: usize, needed_bits: f64) -> Option<Self> {
         let bits = prime_bits(k);
         Self::from_basis(bits, &primes(bits), needed_bits)
@@ -344,36 +396,68 @@ pub(super) fn fill_chunk<const N: usize>(value: &F<N>, row: &mut [f64], chunks: 
     if j >= j1 {
         return;
     }
-    // Pad with one zero limb so every chunk extraction is branchless (shrd).
-    let mut ext = [0u64; 33];
-    debug_assert!(N <= 32);
-    ext[..N].copy_from_slice(limbs);
+    // Read limbs directly without copying/zeroing a 264-byte stack buffer:
+    // split `j..j1` into a branchless main loop where `li + 1 < n_limbs` is
+    // statically guaranteed, plus the final 1–2 chunks near the top limb.
     let mask = (1u64 << width) - 1;
     let mut s = width as usize * j - delta as usize;
     let step = width as usize;
     assert!((j1 - 1) * PANEL < row.len());
     let row_ptr = row.as_mut_ptr();
+    let limbs_ptr = limbs.as_ptr();
+    let n_limbs = limbs.len();
+    let safe_bits = n_limbs.saturating_sub(1) * 64;
+    let j_fast = if s < safe_bits {
+        (j + (safe_bits - s).div_ceil(step)).min(j1)
+    } else {
+        j
+    };
     if negative {
-        for j in j..j1 {
+        for j in j..j_fast {
             let li = s >> 6;
             let off = (s & 63) as u32;
-            // SAFETY: s < P = 64*N <= 64*32, so li + 1 <= N < 33; j < j1 bounds row_ptr.
+            // SAFETY: `s < (n_limbs - 1) * 64` guarantees `li + 1 < n_limbs`.
             let x = unsafe {
-                let lo = *ext.get_unchecked(li) as u128;
-                let hi = *ext.get_unchecked(li + 1) as u128;
+                let lo = *limbs_ptr.add(li) as u128;
+                let hi = *limbs_ptr.add(li + 1) as u128;
                 (((lo | (hi << 64)) >> off) as u64) & mask
             };
             unsafe { *row_ptr.add(j * PANEL) = -(x as f64) };
             s += step;
         }
-    } else {
-        for j in j..j1 {
+        for j in j_fast..j1 {
             let li = s >> 6;
             let off = (s & 63) as u32;
+            let x = if li < n_limbs {
+                // SAFETY: `li < n_limbs`.
+                unsafe { (*limbs_ptr.add(li) >> off) & mask }
+            } else {
+                0
+            };
+            unsafe { *row_ptr.add(j * PANEL) = -(x as f64) };
+            s += step;
+        }
+    } else {
+        for j in j..j_fast {
+            let li = s >> 6;
+            let off = (s & 63) as u32;
+            // SAFETY: `s < (n_limbs - 1) * 64` guarantees `li + 1 < n_limbs`.
             let x = unsafe {
-                let lo = *ext.get_unchecked(li) as u128;
-                let hi = *ext.get_unchecked(li + 1) as u128;
+                let lo = *limbs_ptr.add(li) as u128;
+                let hi = *limbs_ptr.add(li + 1) as u128;
                 (((lo | (hi << 64)) >> off) as u64) & mask
+            };
+            unsafe { *row_ptr.add(j * PANEL) = x as f64 };
+            s += step;
+        }
+        for j in j_fast..j1 {
+            let li = s >> 6;
+            let off = (s & 63) as u32;
+            let x = if li < n_limbs {
+                // SAFETY: `li < n_limbs`.
+                unsafe { (*limbs_ptr.add(li) >> off) & mask }
+            } else {
+                0
             };
             unsafe { *row_ptr.add(j * PANEL) = x as f64 };
             s += step;
@@ -1031,14 +1115,22 @@ const CACHE_MAX_SLOTS: usize = 4;
 #[derive(Clone, Debug, Default)]
 pub struct ResidueCache {
     pub(super) entries: Arc<Mutex<Vec<Arc<CacheEntry>>>>,
-    /// Serializes concurrent cache-miss rebuilds so worker threads sharing a
-    /// cloned cache (`ginv_cache`) do not all re-encode the same matrix at once.
+    /// Single-flight build lock used for shared (cloned) caches. Callers
+    /// carrying `Split::Pool(p)` enter `p.install` BEFORE acquiring this lock
+    /// so the lock holder is always a worker inside the pool and runs
+    /// `CachedResidues::from_view` in full work-stealing parallel without
+    /// risking deadlock or serializing builds to 1 thread.
     pub(super) build_gate: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
 pub(super) struct CacheEntry {
-    pub(super) fingerprint: u64,
+    /// 256-bit cryptographic SHA-256 digest of `(rows, cols, N)` and every
+    /// stored entry's exact `(kind, exponent, limbs[0..N])` representation.
+    pub(super) fingerprint: [u8; 32],
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) n_limbs: usize,
     pub(super) bits: u32,
     pub(super) lo: i64,
     pub(super) spread: i64,
@@ -1744,33 +1836,108 @@ impl CachedResidues {
 pub(super) const CACHE_SPARE_PRIMES: usize = 24;
 pub(super) const CACHE_MAX_BITS: u32 = 25;
 
-/// 64-bit mix of every stored entry's exact representation.
-pub(super) fn fingerprint<const N: usize>(x: View<'_, N>) -> u64 {
-    let mut h0 = 0x9e37_79b9_7f4a_7c15u64 ^ (x.rows as u64) ^ ((x.cols as u64) << 32);
-    let mut h1 = 0x517c_c1b7_2722_0a95u64 ^ (x.len() as u64);
-    let mut mix_val = |v: &F<N>, lane: bool| {
-        let (kind, exponent, limbs) = v.exact_encode();
-        let h = if lane { &mut h1 } else { &mut h0 };
-        *h = (*h ^ (kind as u64)).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
-        *h = (*h ^ (exponent as u64)).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
-        for &l in limbs.iter() {
-            *h = (*h ^ l).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
-        }
-    };
-    if x.ld == x.rows {
-        for (idx, v) in x.data[..x.len()].iter().enumerate() {
-            mix_val(v, (idx & 1) != 0);
-        }
-    } else {
-        let mut idx = 0usize;
-        for c in 0..x.cols {
-            for v in &x.data[c * x.ld..c * x.ld + x.rows] {
-                mix_val(v, (idx & 1) != 0);
-                idx += 1;
+/// 256-bit cryptographic SHA-256 digest of every stored entry's exact
+/// representation `(kind, exponent, limbs[0..N])`. Uses fixed 4096-entry
+/// chunks (or per-column hashes when strided) so parallel and serial digests
+/// match identically while eliminating multi-GB `exact_key` copies and double
+/// hit scans.
+pub(super) fn fingerprint<const N: usize>(x: View<'_, N>, split: &Split<'_>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    const CHUNK: usize = 4096;
+
+    #[inline]
+    fn hash_slice<const N: usize>(slice: &[F<N>]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update((slice.len() as u64).to_le_bytes());
+        let mut buf = [0u8; 4096];
+        let mut pos = 0usize;
+        let rec_bytes = 12 + N * 8;
+        if rec_bytes <= buf.len() {
+            for v in slice {
+                if pos + rec_bytes > buf.len() {
+                    h.update(&buf[..pos]);
+                    pos = 0;
+                }
+                let (kind, exponent, limbs) = v.exact_encode();
+                buf[pos..pos + 4].copy_from_slice(&kind.to_le_bytes());
+                buf[pos + 4..pos + 12].copy_from_slice(&exponent.to_le_bytes());
+                pos += 12;
+                for &l in limbs.iter() {
+                    buf[pos..pos + 8].copy_from_slice(&l.to_le_bytes());
+                    pos += 8;
+                }
+            }
+            if pos > 0 {
+                h.update(&buf[..pos]);
+            }
+        } else {
+            for v in slice {
+                let (kind, exponent, limbs) = v.exact_encode();
+                h.update(kind.to_le_bytes());
+                h.update(exponent.to_le_bytes());
+                for &l in limbs.iter() {
+                    h.update(l.to_le_bytes());
+                }
             }
         }
+        h.finalize().into()
     }
-    (h0 ^ h1.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+
+    let mut top = Sha256::new();
+    top.update((x.rows as u64).to_le_bytes());
+    top.update((x.cols as u64).to_le_bytes());
+    top.update((N as u64).to_le_bytes());
+    top.update((x.len() as u64).to_le_bytes());
+
+    let granted = split_ways(split);
+    if x.ld == x.rows {
+        let slice = &x.data[..x.len()];
+        let nchunks = slice.len().div_ceil(CHUNK);
+        let ways = granted.min(nchunks);
+        if slice.len() >= 4 * CHUNK && ways > 1 {
+            let mut digests = vec![[0u8; 32]; nchunks];
+            let ptr = SendValues(digests.as_mut_ptr());
+            run_ways(split, ways, |w| {
+                let c0 = w * nchunks / ways;
+                let c1 = (w + 1) * nchunks / ways;
+                for ci in c0..c1 {
+                    let s0 = ci * CHUNK;
+                    let s1 = (s0 + CHUNK).min(slice.len());
+                    let d = hash_slice(&slice[s0..s1]);
+                    // SAFETY: each chunk index `ci` is written by exactly one way.
+                    unsafe { *ptr.get().add(ci) = d };
+                }
+            });
+            for d in &digests {
+                top.update(d);
+            }
+        } else {
+            for chunk in slice.chunks(CHUNK) {
+                top.update(hash_slice(chunk));
+            }
+        }
+    } else if x.cols >= 16 && x.rows * x.cols >= 4 * CHUNK && granted > 1 {
+        let ways = granted.min(x.cols);
+        let mut digests = vec![[0u8; 32]; x.cols];
+        let ptr = SendValues(digests.as_mut_ptr());
+        run_ways(split, ways, |w| {
+            let c0 = w * x.cols / ways;
+            let c1 = (w + 1) * x.cols / ways;
+            for c in c0..c1 {
+                let d = hash_slice(&x.data[c * x.ld..c * x.ld + x.rows]);
+                // SAFETY: each column index `c` is written by exactly one way.
+                unsafe { *ptr.get().add(c) = d };
+            }
+        });
+        for d in &digests {
+            top.update(d);
+        }
+    } else {
+        for c in 0..x.cols {
+            top.update(hash_slice(&x.data[c * x.ld..c * x.ld + x.rows]));
+        }
+    }
+    top.finalize().into()
 }
 
 /// Where one operand's per-group residues come from.
@@ -1924,10 +2091,14 @@ impl ResidueCache {
         let timer = crate::receipt::profile_requested()
             .then(crate::receipt::start)
             .flatten();
-        let fp = fingerprint(x);
-        let lookup = |entries: &mut Vec<Arc<CacheEntry>>| -> Option<Arc<CacheEntry>> {
+        let fp = fingerprint(x, split);
+        let lookup = |entries_mtx: &Mutex<Vec<Arc<CacheEntry>>>| -> Option<Arc<CacheEntry>> {
+            let mut entries = entries_mtx.lock().unwrap();
             let idx = entries.iter().rposition(|c| {
                 c.fingerprint == fp
+                    && c.rows == x.rows
+                    && c.cols == x.cols
+                    && c.n_limbs == N
                     && c.bits == plan.bits
                     && c.lo == lo
                     && c.spread == spread
@@ -1941,50 +2112,98 @@ impl ResidueCache {
             }
             Some(hit)
         };
-        if let Some(cached) = lookup(&mut self.entries.lock().unwrap()) {
+        if let Some(cached) = lookup(&self.entries) {
             crate::receipt::finish("rns.cache.hit", timer);
             return Operand::Cached(cached);
         }
-        // Single-flight rebuild: if another worker is encoding this same cache,
-        // wait on `build_gate` and re-check `entries` before doing any work.
-        let _gate = self.build_gate.lock().unwrap();
-        let stale = {
+        // Exclusive (`strong_count == 1`) caches cannot race and build directly
+        // with `split`. Shared (cloned) caches serialize misses under
+        // `build_gate`, entering `Split::Pool(p)` BEFORE locking so the holder
+        // is always a worker inside `p` and encodes in full work-stealing
+        // parallel (`Split::Ways`) without risking pool-entry deadlock.
+        let is_shared = Arc::strong_count(&self.entries) > 1;
+        if is_shared {
+            if let Split::Pool(p) = *split {
+                let ways = p.current_num_threads();
+                return p.install(|| {
+                    let inner = if ways > 1 { Split::Ways(ways) } else { Split::Serial };
+                    self.operand_build_miss(x, lo, spread, plan, &inner, fp, true, timer)
+                });
+            }
+        }
+        self.operand_build_miss(x, lo, spread, plan, split, fp, is_shared, timer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn operand_build_miss<const N: usize>(
+        &self,
+        x: View<'_, N>,
+        lo: i64,
+        spread: i64,
+        plan: &Plan,
+        build_split: &Split<'_>,
+        fp: [u8; 32],
+        is_shared: bool,
+        timer: Option<std::time::Instant>,
+    ) -> Operand {
+        let _build_guard = is_shared.then(|| self.build_gate.lock().unwrap());
+        if is_shared {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(cached) = lookup(&mut entries) {
+            if let Some(idx) = entries.iter().rposition(|c| {
+                c.fingerprint == fp
+                    && c.rows == x.rows
+                    && c.cols == x.cols
+                    && c.n_limbs == N
+                    && c.bits == plan.bits
+                    && c.lo == lo
+                    && c.spread == spread
+                    && c.len == x.len()
+                    && c.count >= plan.count()
+            }) {
+                let hit = entries[idx].clone();
+                if idx + 1 < entries.len() {
+                    let item = entries.remove(idx);
+                    entries.push(item);
+                }
                 drop(entries);
                 crate::receipt::finish("rns.cache.hit", timer);
-                return Operand::Cached(cached);
+                return Operand::Cached(hit);
             }
-            // Prefer extracting an extendable slot (same key, fewer primes);
-            // otherwise evict the LRU slot only when at capacity.
+        }
+        // Only consider genuinely narrower entries (`count < plan.count()`) for
+        // incremental prime extension so a smaller request can never displace a
+        // larger encoding.
+        let (stale, matched_ext) = {
+            let mut entries = self.entries.lock().unwrap();
             if let Some(ext_idx) = entries.iter().rposition(|c| {
                 c.fingerprint == fp
+                    && c.rows == x.rows
+                    && c.cols == x.cols
+                    && c.n_limbs == N
                     && c.bits == plan.bits
                     && c.lo == lo
                     && c.spread == spread
                     && c.len == x.len()
                     && c.count > 0
+                    && c.count < plan.count()
             }) {
-                Some(entries.remove(ext_idx))
+                (Some(entries.remove(ext_idx)), true)
             } else if entries.len() >= CACHE_MAX_SLOTS {
-                Some(entries.remove(0))
+                (Some(entries.remove(0)), false)
             } else {
-                None
+                (None, false)
             }
         };
         let count = (plan.count() + CACHE_SPARE_PRIMES).min(primes(plan.bits).len());
         let wide = Plan::with_count(plan.bits, count);
-        // Incremental prime extension: when only the prime count grew, preserve
-        // already-encoded primes `0..c.count` and encode only `c.count..count`.
-        let extendable = stale.as_ref().filter(|c| {
-            c.fingerprint == fp
-                && c.bits == plan.bits
-                && c.lo == lo
-                && c.spread == spread
-                && c.len == x.len()
-                && c.count < count
-                && c.count > 0
-        });
+        // Incremental prime extension: when only the prime count grew on the
+        // exact same operand, preserve already-encoded primes `0..c.count` and
+        // encode only `c.count..count`.
+        let extendable = if matched_ext {
+            stale.as_ref().filter(|c| c.count < count && c.count > 0)
+        } else {
+            None
+        };
         let res = if let Some(prev) = extendable {
             let extra = CachedResidues::from_view(
                 x,
@@ -1992,7 +2211,7 @@ impl ResidueCache {
                 spread,
                 &wide,
                 prev.count..count,
-                split,
+                build_split,
                 None,
             );
             CachedResidues::append(&prev.res, extra)
@@ -2007,35 +2226,70 @@ impl ResidueCache {
                     matches!(res, CachedResidues::Narrow(..)) == (plan.bits <= 24)
                         && res.len() == x.len() * count
                 });
-            CachedResidues::from_view(x, &lo.into(), spread, &wide, 0..count, split, reusable)
-        };
-        {
-            let entry = Arc::new(CacheEntry {
-                fingerprint: fp,
-                bits: plan.bits,
-                lo,
+            CachedResidues::from_view(
+                x,
+                &lo.into(),
                 spread,
-                len: x.len(),
-                count,
-                res,
-            });
+                &wide,
+                0..count,
+                build_split,
+                reusable,
+            )
+        };
+        let entry = Arc::new(CacheEntry {
+            fingerprint: fp,
+            rows: x.rows,
+            cols: x.cols,
+            n_limbs: N,
+            bits: plan.bits,
+            lo,
+            spread,
+            len: x.len(),
+            count,
+            res,
+        });
+        let mut dropped_entry: Option<Arc<CacheEntry>> = None;
+        let chosen = {
             let mut entries = self.entries.lock().unwrap();
-            if entries.len() >= CACHE_MAX_SLOTS {
-                entries.remove(0);
+            if let Some(idx) = entries.iter().rposition(|c| {
+                c.fingerprint == entry.fingerprint
+                    && c.bits == entry.bits
+                    && c.lo == entry.lo
+                    && c.spread == entry.spread
+                    && c.len == entry.len
+                    && c.rows == entry.rows
+                    && c.cols == entry.cols
+                    && c.n_limbs == entry.n_limbs
+            }) {
+                if entries[idx].count >= entry.count {
+                    let existing = entries.remove(idx);
+                    entries.push(existing.clone());
+                    dropped_entry = Some(entry);
+                    existing
+                } else {
+                    dropped_entry = Some(entries.remove(idx));
+                    entries.push(entry.clone());
+                    entry
+                }
+            } else {
+                if entries.len() >= CACHE_MAX_SLOTS {
+                    dropped_entry = Some(entries.remove(0));
+                }
+                entries.push(entry.clone());
+                entry
             }
-            entries.push(entry.clone());
-            drop(entries);
-            crate::receipt::finish("rns.cache.rebuild", timer);
-            if crate::receipt::profile_requested() {
-                eprintln!(
-                    "RNS_CACHE_REBUILD rows={} cols={} primes={count} ways={}",
-                    x.rows,
-                    x.cols,
-                    split_ways(split),
-                );
-            }
-            Operand::Cached(entry)
+        };
+        drop(dropped_entry);
+        crate::receipt::finish("rns.cache.rebuild", timer);
+        if crate::receipt::profile_requested() {
+            eprintln!(
+                "RNS_CACHE_REBUILD rows={} cols={} primes={count} ways={}",
+                x.rows,
+                x.cols,
+                split_ways(build_split),
+            );
         }
+        Operand::Cached(chosen)
     }
 }
 

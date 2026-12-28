@@ -212,13 +212,13 @@ enum Scaling<T> {
     },
     Zero,
     Soc {
-        w: Vec<T>,
+        w: Box<[T]>,
         eta: T,
     },
     /// An eliminated second-order cone: its rows enter the Schur complement
     /// as `W⁻¹A_k` (entries `(column, A position)` per row).
     SocElim {
-        w: Vec<T>,
+        w: Box<[T]>,
         eta: T,
         rows: BlockRows,
     },
@@ -718,13 +718,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         )
                     };
                     Scaling::SocElim {
-                        w: c.w.clone(),
+                        w: c.w().into(),
                         eta: c.η,
                         rows,
                     }
                 }
                 SupportedCone::SecondOrderCone(c) => Scaling::Soc {
-                    w: c.w.clone(),
+                    w: c.w().into(),
                     eta: c.η,
                 },
                 c if keep_values && ore_order(c).is_some() => {
@@ -916,7 +916,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     compact_nzval,
                 ))
             },
-            shared_graph: if keep_values { shared_graph } else { None },
+            shared_graph: if keep_values {
+                shared_graph.clone()
+            } else {
+                None
+            },
             blocks,
             eliminated: None,
             projected,
@@ -964,7 +968,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             sparse_products: (!only_sampled
                 && world.is_some()
                 && crate::algebra::sparse_parallel::worthwhile(A))
-                .then(|| crate::algebra::sparse_parallel::SparseParallel::new(A)),
+                .then(|| match &shared_graph {
+                    Some(g) => crate::algebra::sparse_parallel::SparseParallel::from_graph(
+                        Arc::clone(g),
+                    ),
+                    None => crate::algebra::sparse_parallel::SparseParallel::new(A),
+                }),
             counters: Default::default(),
         };
         if let Some(plan) = &mut solver.sparse_products {
@@ -1011,6 +1020,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // when buffering every contribution would cost even more.
         if !T::IS_MPFR && n >= 16_384 && count == triangular_number(n) {
             budget = budget.min(count.saturating_mul(2 * std::mem::size_of::<T>()));
+        }
+        // Under MPI, reserve one `BCAST_SLAB` receive buffer plus any
+        // transport-specific portable wire scratch inside the rank workspace
+        // allowance so ordered cone-by-cone broadcast publication never
+        // exceeds the assembly budget.
+        if let Some(w) = crate::mpi::World::get() {
+            let bcast_slab = 1usize << 18;
+            let pub_scratch = bcast_slab
+                .saturating_mul(std::mem::size_of::<T>())
+                .saturating_add(w.broadcast_scratch_bytes::<T>(bcast_slab));
+            budget = budget.saturating_sub(pub_scratch);
         }
         parallel_assembly_allowed(true, assembly_buffer_bytes(blocks), budget)
     }
@@ -1127,14 +1147,19 @@ impl<T: FloatT> CondensedKKTSolver<T> {
     }
 
     fn assemble_with_a(&mut self, a_mat: &CscMatrix<T>) -> bool {
+        let world = self.mpi_world();
+        let (rank, ranks) = world.map_or((0, 1), |w| (w.rank(), w.size()));
         // Each original block still contributes in cone order. Its Schur
         // triangle is reusable only while its current scaling also matches.
+        // Under MPI (`ranks > 1`), disable duplicate-block folding so the
+        // ownership partition depends solely on the global block list, never
+        // on rank-local thread count or buffer budget.
         let mut owner = Vec::new();
         let serial = self
             .pool
             .as_ref()
             .is_none_or(|p| p.current_num_threads() == 1);
-        if self.parallel_assembly || serial {
+        if ranks <= 1 && (self.parallel_assembly || serial) {
             let same = self
                 .matching_psd
                 .get_or_insert_with(|| matching_psd_blocks(&self.blocks, &a_mat.nzval));
@@ -1158,7 +1183,43 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
         }
         let source = |i: usize| owner.get(i).copied().unwrap_or(i);
-        let parallel_publication = self.scaling_workers > 1 && self.n > 1;
+        // MPI uses flat slabbed publication (`scatter_schur_flat`) and never
+        // needs per-block `schur_columns` publication indices.
+        let parallel_publication = world.is_none() && self.scaling_workers > 1 && self.n > 1;
+        // Under MPI, shard PSD blocks across ranks so each rank computes only
+        // its owned blocks, then publish every block in exact original cone
+        // order via bounded slabbed broadcasts (`P -> PSD_0..B -> elim -> ORE`)
+        // so MPI and single-rank produce bitwise identical Schur sums.
+        let mut psd_owner_rank: Vec<usize> = Vec::new();
+        if ranks > 1 {
+            psd_owner_rank.resize(self.blocks.len(), 0);
+            let mut rank_load = vec![0u128; ranks];
+            let mut psd_items: Vec<(usize, u128)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| match &b.scaling {
+                    Scaling::Psd(psd) if source(i) == i => {
+                        let work = (psd.columns.len() as u128).pow(2)
+                            * (psd.G.nrows().max(1) as u128);
+                        Some((i, work.max(1)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            psd_items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (i, w) in psd_items {
+                let r = rank_load
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &l)| l)
+                    .map(|(r, _)| r)
+                    .unwrap_or(0);
+                psd_owner_rank[i] = r;
+                rank_load[r] = rank_load[r].saturating_add(w);
+            }
+        }
+        let owns_psd = |i: usize| ranks <= 1 || psd_owner_rank[source(i)] == rank;
         let timer = crate::receipt::start();
         // Each PSD block owns its contribution buffer. After joining, each
         // destination column publishes the blocks in their original cone order.
@@ -1175,7 +1236,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 self.blocks
                     .iter()
                     .enumerate()
-                    .filter(|&(i, _)| source(i) == i)
+                    .filter(|&(i, _)| source(i) == i && owns_psd(i))
                     .map(|(_, b)| match &b.scaling {
                         Scaling::Psd(psd) if psd.kind.sampled().is_none() => {
                             psd.columns.iter().filter(|c| !c.sparse).count()
@@ -1190,7 +1251,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             let assembly_pool = self.pool.as_deref();
             self.pool.as_ref().unwrap().install(|| {
                 let compute = |(i, block): (usize, &mut Block<T>)| {
-                    if source(i) != i {
+                    if source(i) != i || !owns_psd(i) {
                         return;
                     }
                     if let Scaling::Psd(psd) = &mut block.scaling {
@@ -1273,6 +1334,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 position_in_column(colptr, rowval, i, j)
             }
         };
+        // Always initialize `schur` with `P` first so both single-rank and MPI
+        // follow the exact `P -> PSD_0..B -> elim -> ORE_0..O` addition order.
         for j in 0..self.n {
             for p in self.P.colptr[j]..self.P.colptr[j + 1] {
                 let i = self.P.rowval[p];
@@ -1282,7 +1345,147 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
             }
         }
-        if self.parallel_assembly {
+        const BCAST_SLAB: usize = 1 << 18; // ~20 MiB at Bits512
+        let slab_bytes = BCAST_SLAB.saturating_mul(std::mem::size_of::<T>());
+        let pub_scratch_bytes = world.map_or(0, |w| {
+            slab_bytes.saturating_add(w.broadcast_scratch_bytes::<T>(BCAST_SLAB))
+        });
+        let local_psd_live_bytes: usize = self
+            .blocks
+            .iter()
+            .map(|b| match &b.scaling {
+                Scaling::Psd(p) => p
+                    .schur_values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<T>())
+                    .saturating_add(
+                        p.schur_columns
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<u32>()),
+                    ),
+                _ => 0,
+            })
+            .fold(0usize, usize::saturating_add);
+        let in_place_bcast_slab = if let Some(w) = world {
+            let local_rem =
+                parallel_assembly_budget_bytes().saturating_sub(local_psd_live_bytes);
+            let min_neg = w.allreduce_max_f64(-(local_rem as f64));
+            let collective_rem = if min_neg.is_finite() && min_neg <= 0.0 {
+                ((-min_neg) as usize).min(local_rem)
+            } else {
+                0
+            };
+            w.broadcast_chunk_elems::<T>(collective_rem, BCAST_SLAB)
+        } else {
+            BCAST_SLAB
+        };
+        if let Some(w) = world {
+            // Ordered MPI PSD publication: collectively agree on packed vs
+            // in-place per block, reuse any retained `psd.schur_values` and
+            // shared `transform_workspace`, and broadcast in flat slices
+            // strictly bounded by `BCAST_SLAB` (including portable wire
+            // scratch) in exact cone order.
+            let local_budget = parallel_assembly_budget_bytes();
+            let mut slab: Vec<T> = Vec::new();
+            for (index, block) in self.blocks.iter_mut().enumerate() {
+                let Scaling::Psd(psd) = &mut block.scaling else {
+                    continue;
+                };
+                let d = psd.columns.len();
+                let total = triangular_number(d);
+                if total == 0 {
+                    continue;
+                }
+                let owner_r = psd_owner_rank[index];
+                let total_bytes = total.saturating_mul(std::mem::size_of::<T>());
+                let has_retained = psd.schur_values.len() == total;
+                let owner_can_pack = if owner_r == rank {
+                    if self.parallel_assembly || has_retained {
+                        local_psd_live_bytes.saturating_add(pub_scratch_bytes) <= local_budget
+                    } else {
+                        total_bytes
+                            .saturating_add(local_psd_live_bytes)
+                            .saturating_add(pub_scratch_bytes)
+                            <= local_budget
+                    }
+                } else {
+                    false
+                };
+                let recv_can_slab =
+                    local_psd_live_bytes.saturating_add(pub_scratch_bytes) <= local_budget;
+                let use_packed = w.bcast_bool(owner_r, owner_can_pack) && w.all_true(recv_can_slab);
+                if !use_packed {
+                    // Block exceeds the collective workspace allowance: execute
+                    // in place on rank 0 and broadcast `schur` in place in
+                    // budget-bounded slices so heterogeneous rank thread counts
+                    // never produce divergent binary64 sums and portable wire
+                    // buffers stay within the remaining allowance.
+                    if rank == 0 {
+                        psd.add_schur(
+                            &a_mat.nzval,
+                            schur,
+                            pool.as_deref(),
+                            &mut self.transform_workspace,
+                        );
+                    }
+                    for chunk in schur.chunks_mut(in_place_bcast_slab) {
+                        w.broadcast(0, chunk);
+                    }
+                    continue;
+                }
+                let mut temp_packed: Vec<T> = Vec::new();
+                let use_existing = self.parallel_assembly || has_retained;
+                if owner_r == rank && !self.parallel_assembly {
+                    if has_retained {
+                        let mut buf = std::mem::take(&mut psd.schur_values);
+                        psd.compute_schur_packed_with_workspace(
+                            &a_mat.nzval,
+                            &mut buf,
+                            pool.as_deref(),
+                            &mut self.transform_workspace,
+                        );
+                        psd.schur_values = buf;
+                    } else {
+                        temp_packed.resize(total, T::zero());
+                        psd.compute_schur_packed_with_workspace(
+                            &a_mat.nzval,
+                            &mut temp_packed,
+                            pool.as_deref(),
+                            &mut self.transform_workspace,
+                        );
+                    }
+                }
+                let (mut cur_b, mut cur_a) = (0usize, 0usize);
+                let mut off = 0usize;
+                while off < total {
+                    let len = BCAST_SLAB.min(total - off);
+                    let end = off + len;
+                    if owner_r == rank {
+                        if use_existing {
+                            w.broadcast(owner_r, &mut psd.schur_values[off..end]);
+                            psd.scatter_schur_flat(
+                                &mut cur_b,
+                                &mut cur_a,
+                                &psd.schur_values[off..end],
+                                schur,
+                            );
+                        } else {
+                            let owned_slice = &mut temp_packed[off..end];
+                            w.broadcast(owner_r, owned_slice);
+                            psd.scatter_schur_flat(&mut cur_b, &mut cur_a, owned_slice, schur);
+                        }
+                    } else {
+                        if len > slab.capacity() {
+                            slab.reserve_exact(len - slab.len());
+                        }
+                        slab.resize(len, T::zero());
+                        w.broadcast(owner_r, &mut slab[..len]);
+                        psd.scatter_schur_flat(&mut cur_b, &mut cur_a, &slab[..len], schur);
+                    }
+                    off = end;
+                }
+            }
+        } else if self.parallel_assembly {
             match pool.as_deref().filter(|_| parallel_publication) {
                 Some(pool) => {
                     // Split at whole CSC columns, balancing stored entries.
@@ -1359,7 +1562,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         // Publication, or the whole PSD Schur without contribution buffers.
         crate::receipt::finish("assemble.publish", timer);
         let timer = crate::receipt::start();
-        // Orthant and eliminated SOC rows form one Gram BᵀB.
+        // Orthant and eliminated SOC rows form one Gram BᵀB (always after PSD
+        // and before ORE on both single-rank and MPI).
         if let Some(p) = &mut self.projected {
             if !p.accumulate(schur, &self.blocks, &a_mat.nzval, pool.as_deref()) {
                 return false;
@@ -1372,7 +1576,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         crate::receipt::finish("assemble.elim", timer);
         let timer = crate::receipt::start();
-        let ore_blocks: Vec<&OreElimBlock<T>> = self
+        let all_ore_blocks: Vec<&OreElimBlock<T>> = self
             .blocks
             .iter()
             .filter_map(|b| match &b.scaling {
@@ -1380,74 +1584,253 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 _ => None,
             })
             .collect();
-        // Wide ORE blocks (order >= 16 or carrying >= 1/workers of total ORE
-        // work) already saturate the thread pool internally across columns and
-        // RNS-BLAS; give them the full pool and reuse `self.ore_workspace`.
-        // Only dispatch the remaining small blocks concurrently via `run_queue`.
         let workers = pool.as_ref().map_or(1, |p| p.current_num_threads());
-        let total_work: u128 = ore_blocks.iter().map(|o| o.work_estimate()).sum();
-        let (wide, narrow): (Vec<&OreElimBlock<T>>, Vec<&OreElimBlock<T>>) =
-            ore_blocks.into_iter().partition(|o| {
+        if let Some(w) = world.filter(|_| !all_ore_blocks.is_empty()) {
+            // Collectively agree on the minimum remaining ORE packing budget
+            // across all ranks (subtracting each rank's actual retained PSD
+            // buffer capacity + receive slab + portable wire scratch) so every
+            // rank constructs the exact same ordered batch schedule and roots.
+            let local_ore_budget = parallel_assembly_budget_bytes()
+                .saturating_sub(local_psd_live_bytes)
+                .saturating_sub(pub_scratch_bytes);
+            let min_neg = w.allreduce_max_f64(-(local_ore_budget as f64));
+            let packed_budget = if min_neg.is_finite() && min_neg <= 0.0 {
+                ((-min_neg) as usize).min(local_ore_budget)
+            } else {
+                0
+            };
+            let tri_bytes = |o: &OreElimBlock<T>| {
+                triangular_number(o.active_cols()).saturating_mul(std::mem::size_of::<T>())
+            };
+            let mut slab: Vec<T> = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < all_ore_blocks.len() {
+                if tri_bytes(all_ore_blocks[cursor]) > packed_budget {
+                    // Single ORE block exceeds the collective allowance: execute
+                    // in place on rank 0 and broadcast `schur` in place in
+                    // budget-bounded slices (bitwise identical, wire-bounded).
+                    if rank == 0 {
+                        all_ore_blocks[cursor].add_schur(
+                            &a_mat.nzval,
+                            schur,
+                            pool.as_deref(),
+                            &mut self.ore_workspace,
+                        );
+                    }
+                    for chunk in schur.chunks_mut(in_place_bcast_slab) {
+                        w.broadcast(0, chunk);
+                    }
+                    cursor += 1;
+                    continue;
+                }
+                // Greedily build the maximal contiguous batch `[cursor..batch_end)`
+                // where every rank's aggregate owned packed storage stays
+                // within `packed_budget`.
+                let mut batch_end = cursor;
+                let mut rank_bytes = vec![0usize; ranks];
+                let mut rank_load = vec![0u128; ranks];
+                let mut batch_owners: Vec<usize> = Vec::new();
+                while batch_end < all_ore_blocks.len() {
+                    let bytes = tri_bytes(all_ore_blocks[batch_end]);
+                    if bytes > packed_budget {
+                        break;
+                    }
+                    // Pick the least-loaded rank that still fits `bytes`.
+                    let candidate = (0..ranks)
+                        .filter(|&r| rank_bytes[r].saturating_add(bytes) <= packed_budget)
+                        .min_by_key(|&r| (rank_load[r], r));
+                    let Some(r) = candidate else {
+                        break;
+                    };
+                    rank_bytes[r] = rank_bytes[r].saturating_add(bytes);
+                    rank_load[r] = rank_load[r]
+                        .saturating_add(all_ore_blocks[batch_end].work_estimate().max(1));
+                    batch_owners.push(r);
+                    batch_end += 1;
+                }
+                let batch_len = batch_end - cursor;
+                let owned_local: Vec<usize> = (0..batch_len)
+                    .filter(|&li| batch_owners[li] == rank)
+                    .collect();
+                let total_work: u128 = owned_local
+                    .iter()
+                    .map(|&li| all_ore_blocks[cursor + li].work_estimate())
+                    .sum();
+                let (wide, narrow): (Vec<usize>, Vec<usize>) =
+                    owned_local.into_iter().partition(|&li| {
+                        let o = all_ore_blocks[cursor + li];
+                        workers <= 1
+                            || o.order() >= 16
+                            || o.work_estimate().saturating_mul(workers as u128) >= total_work
+                    });
+                let mut packed_by_local: Vec<Option<Vec<T>>> = vec![None; batch_len];
+                for li in wide {
+                    packed_by_local[li] = Some(all_ore_blocks[cursor + li].compute_schur_packed(
+                        &a_mat.nzval,
+                        pool.as_deref(),
+                        &mut self.ore_workspace,
+                    ));
+                }
+                if narrow.len() >= 2 && workers > 1 {
+                    let pool_ref = pool.as_deref().unwrap();
+                    let mut order: Vec<usize> = (0..narrow.len()).collect();
+                    order.sort_unstable_by(|&a, &b| {
+                        all_ore_blocks[cursor + narrow[b]]
+                            .work_estimate()
+                            .cmp(&all_ore_blocks[cursor + narrow[a]].work_estimate())
+                    });
+                    let per_block_ways = workers.div_ceil(narrow.len()).max(1);
+                    let res_slots: Vec<std::sync::Mutex<Vec<T>>> = (0..narrow.len())
+                        .map(|_| std::sync::Mutex::new(Vec::new()))
+                        .collect();
+                    let jobs: Vec<crate::algebra::Job<'_>> = order
+                        .iter()
+                        .map(|&pos| {
+                            let ore = all_ore_blocks[cursor + narrow[pos]];
+                            let slot = &res_slots[pos];
+                            let cost = ore.work_estimate() as f64;
+                            let size = ore.order();
+                            let work_fn: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                                let mut ws = ore::OreWorkspace::default();
+                                let packed = crate::algebra::with_split_hint(per_block_ways, || {
+                                    ore.compute_schur_packed(&a_mat.nzval, None, &mut ws)
+                                });
+                                *slot.lock().unwrap() = packed;
+                            });
+                            (cost, size, work_fn)
+                        })
+                        .collect();
+                    pool_ref.install(|| crate::algebra::run_queue(jobs, workers));
+                    for (&li, slot) in narrow.iter().zip(res_slots) {
+                        packed_by_local[li] = Some(slot.into_inner().unwrap());
+                    }
+                } else {
+                    for li in narrow {
+                        packed_by_local[li] = Some(all_ore_blocks[cursor + li].compute_schur_packed(
+                            &a_mat.nzval,
+                            pool.as_deref(),
+                            &mut self.ore_workspace,
+                        ));
+                    }
+                }
+                for li in 0..batch_len {
+                    let ore = all_ore_blocks[cursor + li];
+                    let total = triangular_number(ore.active_cols());
+                    if total == 0 {
+                        packed_by_local[li] = None;
+                        continue;
+                    }
+                    let owner_r = batch_owners[li];
+                    let (mut cur_b, mut cur_a) = (0usize, 0usize);
+                    let mut off = 0usize;
+                    while off < total {
+                        let len = BCAST_SLAB.min(total - off);
+                        let end = off + len;
+                        if owner_r == rank {
+                            let owned_slice = &mut packed_by_local[li].as_mut().unwrap()[off..end];
+                            w.broadcast(owner_r, owned_slice);
+                            ore.scatter_packed_flat(&mut cur_b, &mut cur_a, owned_slice, schur);
+                        } else {
+                            if len > slab.capacity() {
+                                slab.reserve_exact(len - slab.len());
+                            }
+                            slab.resize(len, T::zero());
+                            w.broadcast(owner_r, &mut slab[..len]);
+                            ore.scatter_packed_flat(&mut cur_b, &mut cur_a, &slab[..len], schur);
+                        }
+                        off = end;
+                    }
+                    packed_by_local[li] = None;
+                }
+                cursor = batch_end;
+            }
+        } else if !all_ore_blocks.is_empty() {
+            // Single-rank: preserve exact cone publication order `0..len` while
+            // running contiguous runs of narrow ORE blocks concurrently via
+            // `run_queue` within the remaining assembly budget.
+            let budget = parallel_assembly_budget_bytes().saturating_sub(local_psd_live_bytes);
+            let total_work: u128 = all_ore_blocks.iter().map(|o| o.work_estimate()).sum();
+            let is_wide = |o: &OreElimBlock<T>| {
                 workers <= 1
                     || o.order() >= 16
                     || o.work_estimate().saturating_mul(workers as u128) >= total_work
-            });
-        for ore in wide {
-            ore.add_schur(
-                &a_mat.nzval,
-                schur,
-                pool.as_deref(),
-                &mut self.ore_workspace,
-            );
-        }
-        if narrow.len() >= 2 && workers > 1 {
-            let pool_ref = pool.as_deref().unwrap();
-            let mut order: Vec<usize> = (0..narrow.len()).collect();
-            order.sort_unstable_by(|&a, &b| {
-                narrow[b].work_estimate().cmp(&narrow[a].work_estimate())
-            });
-            let per_block_ways = workers.div_ceil(narrow.len()).max(1);
-            let mut results: Vec<Vec<T>> = vec![Vec::new(); narrow.len()];
-            let res_slots: Vec<std::sync::Mutex<Vec<T>>> = (0..narrow.len())
-                .map(|_| std::sync::Mutex::new(Vec::new()))
-                .collect();
-            let jobs: Vec<crate::algebra::Job<'_>> = order
-                .iter()
-                .map(|&idx| {
-                    let ore = narrow[idx];
-                    let slot = &res_slots[idx];
-                    let cost = ore.work_estimate() as f64;
-                    let size = ore.order();
-                    let work_fn: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
-                        let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                        let mut ws = ore::OreWorkspace::default();
-                        let packed = crate::algebra::with_split_hint(per_block_ways, || {
-                            ore.compute_schur_packed(&a_mat.nzval, None, &mut ws)
-                        });
-                        *slot.lock().unwrap() = packed;
+            };
+            let tri_bytes = |o: &OreElimBlock<T>| {
+                triangular_number(o.active_cols()).saturating_mul(std::mem::size_of::<T>())
+            };
+            let mut cursor = 0usize;
+            while cursor < all_ore_blocks.len() {
+                if is_wide(all_ore_blocks[cursor]) || tri_bytes(all_ore_blocks[cursor]) > budget {
+                    all_ore_blocks[cursor].add_schur(
+                        &a_mat.nzval,
+                        schur,
+                        pool.as_deref(),
+                        &mut self.ore_workspace,
+                    );
+                    cursor += 1;
+                    continue;
+                }
+                let mut run_end = cursor;
+                let mut run_bytes = 0usize;
+                while run_end < all_ore_blocks.len() && !is_wide(all_ore_blocks[run_end]) {
+                    let b = tri_bytes(all_ore_blocks[run_end]);
+                    if run_bytes.saturating_add(b) > budget {
+                        break;
+                    }
+                    run_bytes = run_bytes.saturating_add(b);
+                    run_end += 1;
+                }
+                let narrow = &all_ore_blocks[cursor..run_end];
+                if narrow.len() >= 2 && workers > 1 {
+                    let pool_ref = pool.as_deref().unwrap();
+                    let mut order: Vec<usize> = (0..narrow.len()).collect();
+                    order.sort_unstable_by(|&a, &b| {
+                        narrow[b].work_estimate().cmp(&narrow[a].work_estimate())
                     });
-                    (cost, size, work_fn)
-                })
-                .collect();
-            pool_ref.install(|| crate::algebra::run_queue(jobs, workers));
-            for (slot, dst) in res_slots.into_iter().zip(&mut results) {
-                *dst = slot.into_inner().unwrap();
-            }
-            for (ore, packed) in narrow.iter().zip(&results) {
-                ore.scatter_packed(packed, schur);
-            }
-        } else {
-            for ore in narrow {
-                ore.add_schur(
-                    &a_mat.nzval,
-                    schur,
-                    pool.as_deref(),
-                    &mut self.ore_workspace,
-                );
+                    let per_block_ways = workers.div_ceil(narrow.len()).max(1);
+                    let res_slots: Vec<std::sync::Mutex<Vec<T>>> = (0..narrow.len())
+                        .map(|_| std::sync::Mutex::new(Vec::new()))
+                        .collect();
+                    let jobs: Vec<crate::algebra::Job<'_>> = order
+                        .iter()
+                        .map(|&idx| {
+                            let ore = narrow[idx];
+                            let slot = &res_slots[idx];
+                            let cost = ore.work_estimate() as f64;
+                            let size = ore.order();
+                            let work_fn: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                                let mut ws = ore::OreWorkspace::default();
+                                let packed = crate::algebra::with_split_hint(per_block_ways, || {
+                                    ore.compute_schur_packed(&a_mat.nzval, None, &mut ws)
+                                });
+                                *slot.lock().unwrap() = packed;
+                            });
+                            (cost, size, work_fn)
+                        })
+                        .collect();
+                    pool_ref.install(|| crate::algebra::run_queue(jobs, workers));
+                    for (ore, slot) in narrow.iter().zip(res_slots) {
+                        let packed = slot.into_inner().unwrap();
+                        ore.scatter_packed(&packed, schur);
+                    }
+                } else {
+                    for ore in narrow {
+                        ore.add_schur(
+                            &a_mat.nzval,
+                            schur,
+                            pool.as_deref(),
+                            &mut self.ore_workspace,
+                        );
+                    }
+                }
+                cursor = run_end;
             }
         }
         crate::receipt::finish("assemble.ore", timer);
-        schur.is_finite()
+        let finite = schur.is_finite();
+        world.map_or(finite, |w| w.all_true(finite))
     }
 
     pub(crate) fn fused_sampled(&self) -> bool {
@@ -1723,6 +2106,111 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         for (v, &row) in self.retained_rhs.iter_mut().zip(&self.retained_rows) {
             *v = bz[row];
         }
+        crate::receipt::finish("prepare_rhs", phase_timer);
+    }
+
+    /// Fused two-RHS `prepare_rhs` for non-sampled problems: reads `A` once
+    /// across both columns using `T::dot_fma_pair` (`Projected` or `SparseParallel`).
+    fn prepare_rhs_pair(
+        &mut self,
+        a_mat: &CscMatrix<T>,
+        rhs0: &[T],
+        rhs1: &[T],
+        dest0: &mut [T],
+        dest1: &mut [T],
+    ) {
+        let phase_timer = crate::receipt::start();
+        let (bx0, bz0) = rhs0.split_at(self.n);
+        let (bx1, bz1) = rhs1.split_at(self.n);
+        let block_timer = crate::receipt::start();
+        // Reuse `self.scaled_solutions[..self.m]` (already sized to `m` for
+        // `cols == 2` and unused until recovery) instead of allocating a fresh `m`-vector.
+        let mut workz0 = std::mem::take(&mut self.scaled_solutions);
+        debug_assert_eq!(workz0.len(), self.m);
+        apply_block_pool_with_world(
+            self.mpi_world(),
+            &self.pool,
+            &self.scaling_lanes,
+            self.scaling_tiles,
+            self.scaling_workers,
+            &mut self.blocks,
+            &mut workz0,
+            bz0,
+            ScalingAction::Apply(true),
+        );
+        apply_block_pool_with_world(
+            self.mpi_world(),
+            &self.pool,
+            &self.scaling_lanes,
+            self.scaling_tiles,
+            self.scaling_workers,
+            &mut self.blocks,
+            &mut self.workz,
+            bz1,
+            ScalingAction::Apply(true),
+        );
+        crate::receipt::finish("prepare_rhs.scaling", block_timer);
+        if let Some(p) = &self.projected {
+            p.prepare_rhs_fused_pair(
+                &mut dest0[..self.n],
+                &mut dest1[..self.n],
+                bx0,
+                bx1,
+                &mut workz0,
+                &mut self.workz,
+                &self.blocks,
+                a_mat,
+                self.pool.as_deref(),
+            );
+        } else {
+            dest0[..self.n].copy_from_slice(bx0);
+            dest1[..self.n].copy_from_slice(bx1);
+            let timer = crate::receipt::start();
+            if let (None, None, Some(plan)) = (
+                self.mpi_world(),
+                self.a_panel.as_ref(),
+                self.sparse_products.as_ref(),
+            ) {
+                plan.adjoint_pair_local(
+                    a_mat,
+                    &mut dest0[..self.n],
+                    &mut dest1[..self.n],
+                    &workz0,
+                    &self.workz,
+                    T::one(),
+                    T::one(),
+                );
+            } else {
+                Self::sparse_gemv(
+                    self.mpi_world(),
+                    self.sparse_products.as_ref(),
+                    a_mat,
+                    self.a_panel.as_ref(),
+                    true,
+                    &mut dest0[..self.n],
+                    &workz0,
+                    T::one(),
+                    T::one(),
+                );
+                Self::sparse_gemv(
+                    self.mpi_world(),
+                    self.sparse_products.as_ref(),
+                    a_mat,
+                    self.a_panel.as_ref(),
+                    true,
+                    &mut dest1[..self.n],
+                    &self.workz,
+                    T::one(),
+                    T::one(),
+                );
+            }
+            crate::receipt::finish("prepare_rhs.gemv", timer);
+        }
+        for (i, &row) in self.retained_rows.iter().enumerate() {
+            dest0[self.n + i] = bz0[row];
+            dest1[self.n + i] = bz1[row];
+        }
+        self.scaled_solutions = workz0;
         crate::receipt::finish("prepare_rhs", phase_timer);
     }
 

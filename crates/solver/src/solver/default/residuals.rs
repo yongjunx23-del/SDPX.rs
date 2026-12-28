@@ -85,7 +85,7 @@ where
                 || T::IS_MPFR)
             && sparse_parallel::worthwhile(&data.A)
         {
-            self.sparse_parallel = Some(match data.shared_sparse_graph() {
+            self.sparse_parallel = Some(match data.shared_sparse_graph_with_pool(pool.as_deref()) {
                 Some(graph) => sparse_parallel::SparseParallel::from_graph(graph),
                 None => sparse_parallel::SparseParallel::new(&data.A),
             });

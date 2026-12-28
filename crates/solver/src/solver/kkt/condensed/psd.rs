@@ -2019,7 +2019,6 @@ impl<T: FloatT> PsdBlock<T> {
         if T::residue_blas_applies(n, n, r)
             && (8 * plan.axpy_plans[b].len() >= r * r
                 || (r == n
-                    && ways == 1
                     && has_two_index_cover(&self.columns[b], &plan.axpy_plans[b], values)))
         {
             rows.resize((r, r));
@@ -2497,11 +2496,53 @@ impl<T: FloatT> PsdBlock<T> {
         crate::receipt::finish("schur.sparse", sparse_timer);
     }
 
+    /// Like [`Self::compute_schur_packed`], but borrows the shared
+    /// [`TransformWorkspace`] for batched explicit binary64 cones so serial
+    /// packed publication never retains per-block transformation slabs.
+    pub(super) fn compute_schur_packed_with_workspace(
+        &mut self,
+        values: &[T],
+        output: &mut [T],
+        pool: Option<&rayon::ThreadPool>,
+        work: &mut TransformWorkspace<T>,
+    ) {
+        self.prepare_coefficients(values);
+        let swap_work = self.use_batched_columns();
+        if swap_work {
+            let plan = self.kind.explicit_mut();
+            std::mem::swap(&mut plan.dense_vectors, &mut work.0);
+            std::mem::swap(&mut plan.transform_lanes, &mut work.1);
+        }
+        self.compute_schur_packed(values, false, output, pool, 0);
+        if swap_work {
+            let plan = self.kind.explicit_mut();
+            std::mem::swap(&mut plan.dense_vectors, &mut work.0);
+            std::mem::swap(&mut plan.transform_lanes, &mut work.1);
+        }
+    }
+
     pub(super) fn scatter_schur(&self, values: &mut [T]) {
-        for (b, column) in self.columns.iter().enumerate() {
-            for (a, left) in self.columns[..=b].iter().enumerate() {
-                values[column.schur_position(left, a)] +=
-                    self.schur_values[triangular_number(b) + a];
+        let (mut cur_b, mut cur_a) = (0usize, 0usize);
+        self.scatter_schur_flat(&mut cur_b, &mut cur_a, &self.schur_values, values);
+    }
+
+    /// Scatter a flat slice `slab` starting at packed upper-triangle element
+    /// `(cur_b, cur_a)` into `values`, advancing `(cur_b, cur_a)` in place.
+    pub(super) fn scatter_schur_flat(
+        &self,
+        cur_b: &mut usize,
+        cur_a: &mut usize,
+        slab: &[T],
+        values: &mut [T],
+    ) {
+        for &v in slab {
+            let column = &self.columns[*cur_b];
+            let left = &self.columns[*cur_a];
+            values[column.schur_position(left, *cur_a)] += v;
+            *cur_a += 1;
+            if *cur_a > *cur_b {
+                *cur_b += 1;
+                *cur_a = 0;
             }
         }
     }

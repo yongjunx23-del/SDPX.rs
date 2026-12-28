@@ -1462,64 +1462,128 @@ impl<T: FloatT> DenseLeaf<T> {
     pub(super) fn forward_blocked(&self, x: &mut [T], cols: usize, block: usize) {
         let n = self.n;
         // Binary64 large-leaf fast path: block=256 cuts Rayon barriers by 8–16×
-        // and runs contiguous SIMD FMA AXPY over 256-row chunks.
+        // and runs contiguous SIMD FMA AXPY over 256-row chunks (cols = 1 or 2).
         if !T::IS_MPFR
-            && cols == 1
+            && (cols == 1 || cols == 2)
             && n >= 512
             && std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
         {
             // SAFETY: checked `T == f64`.
             let l_f64 = unsafe { std::slice::from_raw_parts(self.l.as_ptr().cast::<f64>(), n * n) };
-            let x_f64 = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
+            let x_f64 =
+                unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n * cols) };
             const B: usize = 256;
-            let mut r0 = 0;
-            while r0 < n {
-                let r1 = (r0 + B).min(n);
-                for k in r0..r1 {
-                    let neg_xk = -x_f64[k];
-                    let l_col = &l_f64[k + 1 + k * n..r1 + k * n];
-                    for (v, &lk) in x_f64[k + 1..r1].iter_mut().zip(l_col) {
-                        *v = lk.mul_add(neg_xk, *v);
+            if cols == 1 {
+                let mut r0 = 0;
+                while r0 < n {
+                    let r1 = (r0 + B).min(n);
+                    for k in r0..r1 {
+                        let neg_xk = -x_f64[k];
+                        let l_col = &l_f64[k + 1 + k * n..r1 + k * n];
+                        for (v, &lk) in x_f64[k + 1..r1].iter_mut().zip(l_col) {
+                            *v = lk.mul_add(neg_xk, *v);
+                        }
                     }
-                }
-                if r1 < n {
-                    let (head, tail) = x_f64.split_at_mut(r1);
-                    let done = &head[r0..r1];
-                    tail.par_chunks_mut(B).enumerate().for_each(|(p, rows)| {
-                        let i_start = r1 + p * B;
-                        let nrows = rows.len();
-                        let mut off = 0;
-                        let len = done.len();
-                        while off + 4 <= len {
-                            let k = r0 + off;
-                            let (x0, x1, x2, x3) =
-                                (-done[off], -done[off + 1], -done[off + 2], -done[off + 3]);
-                            let l0 = &l_f64[i_start + k * n..i_start + nrows + k * n];
-                            let l1 = &l_f64[i_start + (k + 1) * n..i_start + nrows + (k + 1) * n];
-                            let l2 = &l_f64[i_start + (k + 2) * n..i_start + nrows + (k + 2) * n];
-                            let l3 = &l_f64[i_start + (k + 3) * n..i_start + nrows + (k + 3) * n];
-                            for i in 0..nrows {
-                                let mut v = rows[i];
-                                v = l0[i].mul_add(x0, v);
-                                v = l1[i].mul_add(x1, v);
-                                v = l2[i].mul_add(x2, v);
-                                v = l3[i].mul_add(x3, v);
-                                rows[i] = v;
+                    if r1 < n {
+                        let (head, tail) = x_f64.split_at_mut(r1);
+                        let done = &head[r0..r1];
+                        tail.par_chunks_mut(B).enumerate().for_each(|(p, rows)| {
+                            let i_start = r1 + p * B;
+                            let nrows = rows.len();
+                            let mut off = 0;
+                            let len = done.len();
+                            while off + 4 <= len {
+                                let k = r0 + off;
+                                let (x0, x1, x2, x3) =
+                                    (-done[off], -done[off + 1], -done[off + 2], -done[off + 3]);
+                                let l0 = &l_f64[i_start + k * n..i_start + nrows + k * n];
+                                let l1 =
+                                    &l_f64[i_start + (k + 1) * n..i_start + nrows + (k + 1) * n];
+                                let l2 =
+                                    &l_f64[i_start + (k + 2) * n..i_start + nrows + (k + 2) * n];
+                                let l3 =
+                                    &l_f64[i_start + (k + 3) * n..i_start + nrows + (k + 3) * n];
+                                for i in 0..nrows {
+                                    let mut v = rows[i];
+                                    v = l0[i].mul_add(x0, v);
+                                    v = l1[i].mul_add(x1, v);
+                                    v = l2[i].mul_add(x2, v);
+                                    v = l3[i].mul_add(x3, v);
+                                    rows[i] = v;
+                                }
+                                off += 4;
                             }
-                            off += 4;
-                        }
-                        while off < len {
-                            let neg_xk = -done[off];
-                            let k = r0 + off;
-                            let l_col = &l_f64[i_start + k * n..i_start + nrows + k * n];
-                            for (v, &lk) in rows.iter_mut().zip(l_col) {
-                                *v = lk.mul_add(neg_xk, *v);
+                            while off < len {
+                                let neg_xk = -done[off];
+                                let k = r0 + off;
+                                let l_col = &l_f64[i_start + k * n..i_start + nrows + k * n];
+                                for (v, &lk) in rows.iter_mut().zip(l_col) {
+                                    *v = lk.mul_add(neg_xk, *v);
+                                }
+                                off += 1;
                             }
-                            off += 1;
-                        }
-                    });
+                        });
+                    }
+                    r0 = r1;
                 }
-                r0 = r1;
+            } else {
+                let mut r0 = 0;
+                while r0 < n {
+                    let r1 = (r0 + B).min(n);
+                    for k in r0..r1 {
+                        let (x0, x1) = (x_f64[2 * k], x_f64[2 * k + 1]);
+                        let l_col = &l_f64[k + 1 + k * n..r1 + k * n];
+                        for (row, &lk) in x_f64[2 * (k + 1)..2 * r1].chunks_exact_mut(2).zip(l_col) {
+                            let nl = -lk;
+                            row[0] = crate::algebra::fast_fma(nl, x0, row[0]);
+                            row[1] = crate::algebra::fast_fma(nl, x1, row[1]);
+                        }
+                    }
+                    if r1 < n {
+                        let (head, tail) = x_f64.split_at_mut(2 * r1);
+                        let done = &head[2 * r0..2 * r1];
+                        tail.par_chunks_mut(2 * B).enumerate().for_each(|(p, rows)| {
+                            let i_start = r1 + p * B;
+                            let nrows = rows.len() / 2;
+                            let len = r1 - r0;
+                            let mut off = 0;
+                            while off + 2 <= len {
+                                let k = r0 + off;
+                                let (a0, a1) = (done[2 * off], done[2 * off + 1]);
+                                let (b0, b1) = (done[2 * off + 2], done[2 * off + 3]);
+                                let l0 = &l_f64[i_start + k * n..i_start + nrows + k * n];
+                                let l1 =
+                                    &l_f64[i_start + (k + 1) * n..i_start + nrows + (k + 1) * n];
+                                for i in 0..nrows {
+                                    let (nl0, nl1) = (-l0[i], -l1[i]);
+                                    rows[2 * i] = crate::algebra::fast_fma(
+                                        nl1,
+                                        b0,
+                                        crate::algebra::fast_fma(nl0, a0, rows[2 * i]),
+                                    );
+                                    rows[2 * i + 1] = crate::algebra::fast_fma(
+                                        nl1,
+                                        b1,
+                                        crate::algebra::fast_fma(nl0, a1, rows[2 * i + 1]),
+                                    );
+                                }
+                                off += 2;
+                            }
+                            if off < len {
+                                let k = r0 + off;
+                                let (a0, a1) = (done[2 * off], done[2 * off + 1]);
+                                let l0 = &l_f64[i_start + k * n..i_start + nrows + k * n];
+                                for i in 0..nrows {
+                                    let nl = -l0[i];
+                                    rows[2 * i] = crate::algebra::fast_fma(nl, a0, rows[2 * i]);
+                                    rows[2 * i + 1] =
+                                        crate::algebra::fast_fma(nl, a1, rows[2 * i + 1]);
+                                }
+                            }
+                        });
+                    }
+                    r0 = r1;
+                }
             }
             return;
         }
@@ -1698,57 +1762,111 @@ impl<T: FloatT> DenseLeaf<T> {
         let n = self.n;
         // Binary64 large-leaf fast path: block=256 cuts Rayon barriers by 16×
         // (1,316 -> 82 on n=21k) and computes 4-way unrolled SIMD FMA dot
-        // products over contiguous column-major slices of `self.l`.
+        // products over contiguous column-major slices of `self.l` (cols = 1 or 2).
         if !T::IS_MPFR
-            && cols == 1
+            && (cols == 1 || cols == 2)
             && n >= 512
             && std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
         {
             // SAFETY: checked `T == f64`.
             let l_f64 = unsafe { std::slice::from_raw_parts(self.l.as_ptr().cast::<f64>(), n * n) };
-            let x_f64 = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n) };
+            let x_f64 =
+                unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<f64>(), n * cols) };
             const B: usize = 256;
-            let mut r1 = n;
-            while r1 > 0 {
-                let r0 = r1.saturating_sub(B);
-                for i in (r0..r1).rev() {
-                    let mut sum = 0.0f64;
-                    let col = &l_f64[i + 1 + i * n..r1 + i * n];
-                    for (&lk, &xk) in col.iter().zip(&x_f64[i + 1..r1]) {
-                        sum = lk.mul_add(xk, sum);
-                    }
-                    x_f64[i] -= sum;
-                }
-                if r0 > 0 {
-                    let (head, tail) = x_f64.split_at_mut(r0);
-                    let done = &tail[..r1 - r0];
-                    head.par_chunks_mut(B).enumerate().for_each(|(p, rows)| {
-                        let i_base = p * B;
-                        let len = done.len();
-                        let chunks4 = len / 4;
-                        let rem = chunks4 * 4;
-                        for (j, v) in rows.iter_mut().enumerate() {
-                            let i = i_base + j;
-                            let col = &l_f64[r0 + i * n..r1 + i * n];
-                            let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                            let mut t = 0;
-                            while t < rem {
-                                s0 = col[t].mul_add(done[t], s0);
-                                s1 = col[t + 1].mul_add(done[t + 1], s1);
-                                s2 = col[t + 2].mul_add(done[t + 2], s2);
-                                s3 = col[t + 3].mul_add(done[t + 3], s3);
-                                t += 4;
-                            }
-                            let mut sum = (s0 + s1) + (s2 + s3);
-                            while t < len {
-                                sum = col[t].mul_add(done[t], sum);
-                                t += 1;
-                            }
-                            *v -= sum;
+            if cols == 1 {
+                let mut r1 = n;
+                while r1 > 0 {
+                    let r0 = r1.saturating_sub(B);
+                    for i in (r0..r1).rev() {
+                        let mut sum = 0.0f64;
+                        let col = &l_f64[i + 1 + i * n..r1 + i * n];
+                        for (&lk, &xk) in col.iter().zip(&x_f64[i + 1..r1]) {
+                            sum = lk.mul_add(xk, sum);
                         }
-                    });
+                        x_f64[i] -= sum;
+                    }
+                    if r0 > 0 {
+                        let (head, tail) = x_f64.split_at_mut(r0);
+                        let done = &tail[..r1 - r0];
+                        head.par_chunks_mut(B).enumerate().for_each(|(p, rows)| {
+                            let i_base = p * B;
+                            let len = done.len();
+                            let rem = (len / 4) * 4;
+                            for (j, v) in rows.iter_mut().enumerate() {
+                                let i = i_base + j;
+                                let col = &l_f64[r0 + i * n..r1 + i * n];
+                                let (mut s0, mut s1, mut s2, mut s3) =
+                                    (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                                let mut t = 0;
+                                while t < rem {
+                                    s0 = col[t].mul_add(done[t], s0);
+                                    s1 = col[t + 1].mul_add(done[t + 1], s1);
+                                    s2 = col[t + 2].mul_add(done[t + 2], s2);
+                                    s3 = col[t + 3].mul_add(done[t + 3], s3);
+                                    t += 4;
+                                }
+                                let mut sum = (s0 + s1) + (s2 + s3);
+                                while t < len {
+                                    sum = col[t].mul_add(done[t], sum);
+                                    t += 1;
+                                }
+                                *v -= sum;
+                            }
+                        });
+                    }
+                    r1 = r0;
                 }
-                r1 = r0;
+            } else {
+                // Preserve exact `self.back` block boundaries and `fast_fma`
+                // semantics so every row sums its terms identically to `backward_many`.
+                let block = self.back;
+                let rows_per = (block / 2).max(1);
+                let mut r1 = n;
+                while r1 > 0 {
+                    let r0 = r1.saturating_sub(block);
+                    for i in (r0..r1).rev() {
+                        let (mut sum0, mut sum1) = (x_f64[2 * i], x_f64[2 * i + 1]);
+                        let col = &l_f64[i + 1 + i * n..r1 + i * n];
+                        for (&lk, xk) in col.iter().zip(x_f64[2 * (i + 1)..2 * r1].chunks_exact(2)) {
+                            let nl = -lk;
+                            sum0 = crate::algebra::fast_fma(nl, xk[0], sum0);
+                            sum1 = crate::algebra::fast_fma(nl, xk[1], sum1);
+                        }
+                        x_f64[2 * i] = sum0;
+                        x_f64[2 * i + 1] = sum1;
+                    }
+                    if r0 > 0 {
+                        let (head, tail) = x_f64.split_at_mut(2 * r0);
+                        let done = &tail[..2 * (r1 - r0)];
+                        head.par_chunks_mut(2 * rows_per).enumerate().for_each(|(p, rows)| {
+                            let i_base = p * rows_per;
+                            let len = r1 - r0;
+                            let rem = (len / 2) * 2;
+                            for (j, row) in rows.chunks_exact_mut(2).enumerate() {
+                                let i = i_base + j;
+                                let col = &l_f64[r0 + i * n..r1 + i * n];
+                                let (mut s0, mut s1) = (row[0], row[1]);
+                                let mut t = 0;
+                                while t < rem {
+                                    let (nl0, nl1) = (-col[t], -col[t + 1]);
+                                    s0 = crate::algebra::fast_fma(nl0, done[2 * t], s0);
+                                    s1 = crate::algebra::fast_fma(nl0, done[2 * t + 1], s1);
+                                    s0 = crate::algebra::fast_fma(nl1, done[2 * t + 2], s0);
+                                    s1 = crate::algebra::fast_fma(nl1, done[2 * t + 3], s1);
+                                    t += 2;
+                                }
+                                if t < len {
+                                    let nl = -col[t];
+                                    s0 = crate::algebra::fast_fma(nl, done[2 * t], s0);
+                                    s1 = crate::algebra::fast_fma(nl, done[2 * t + 1], s1);
+                                }
+                                row[0] = s0;
+                                row[1] = s1;
+                            }
+                        });
+                    }
+                    r1 = r0;
+                }
             }
             return;
         }
@@ -1763,6 +1881,15 @@ impl<T: FloatT> DenseLeaf<T> {
                         let column = &self.l[i + 1 + i * n..r1 + i * n];
                         if cols == 1 {
                             x[i] -= T::dot_slices(column, &x[i + 1..r1]);
+                        } else if cols == 2 {
+                            let (d0, d1) = T::dot_fma_pair(
+                                column.iter().enumerate().map(|(off, lk)| {
+                                    let idx = (i + 1 + off) * 2;
+                                    (lk, &x[idx], &x[idx + 1])
+                                }),
+                            );
+                            x[2 * i] -= d0;
+                            x[2 * i + 1] -= d1;
                         } else {
                             for c in 0..cols {
                                 x[i * cols + c] -= T::dot_fma(
@@ -1791,28 +1918,46 @@ impl<T: FloatT> DenseLeaf<T> {
             let done = &tail[..blen * cols];
             let rows_per = (block / 2).max(1);
             if T::IS_MPFR {
-                // Pack `done` into `cols` contiguous slices so each row update
-                // uses exact Karatsuba/ADX `dot_slices` instead of scalar FMAs.
-                if cols > 1 {
-                    done_cols.resize(cols * blen, T::zero());
-                    for k in 0..blen {
-                        for c in 0..cols {
-                            done_cols[c * blen + k] = done[k * cols + c];
-                        }
-                    }
-                }
-                let done_ref = if cols == 1 { done } else { &done_cols[..cols * blen] };
-                head.par_chunks_mut(rows_per * cols)
-                    .enumerate()
-                    .for_each(|(p, rows)| {
-                        for (j, row) in rows.chunks_mut(cols).enumerate() {
-                            let i = p * rows_per + j;
-                            let column = &self.l[r0 + i * n..r1 + i * n];
-                            for (c, v) in row.iter_mut().enumerate() {
-                                *v -= T::dot_slices(column, &done_ref[c * blen..(c + 1) * blen]);
+                if cols == 2 {
+                    head.par_chunks_mut(rows_per * 2)
+                        .enumerate()
+                        .for_each(|(p, rows)| {
+                            for (j, row) in rows.chunks_exact_mut(2).enumerate() {
+                                let i = p * rows_per + j;
+                                let column = &self.l[r0 + i * n..r1 + i * n];
+                                let (d0, d1) = T::dot_fma_pair(
+                                    column.iter().zip(done.chunks_exact(2)).map(|(lk, xk)| {
+                                        (lk, &xk[0], &xk[1])
+                                    }),
+                                );
+                                row[0] -= d0;
+                                row[1] -= d1;
+                            }
+                        });
+                } else {
+                    // Pack `done` into `cols` contiguous slices so each row update
+                    // uses exact Karatsuba/ADX `dot_slices` instead of scalar FMAs.
+                    if cols > 1 {
+                        done_cols.resize(cols * blen, T::zero());
+                        for k in 0..blen {
+                            for c in 0..cols {
+                                done_cols[c * blen + k] = done[k * cols + c];
                             }
                         }
-                    });
+                    }
+                    let done_ref = if cols == 1 { done } else { &done_cols[..cols * blen] };
+                    head.par_chunks_mut(rows_per * cols)
+                        .enumerate()
+                        .for_each(|(p, rows)| {
+                            for (j, row) in rows.chunks_mut(cols).enumerate() {
+                                let i = p * rows_per + j;
+                                let column = &self.l[r0 + i * n..r1 + i * n];
+                                for (c, v) in row.iter_mut().enumerate() {
+                                    *v -= T::dot_slices(column, &done_ref[c * blen..(c + 1) * blen]);
+                                }
+                            }
+                        });
+                }
             } else {
                 head.par_chunks_mut(rows_per * cols)
                     .enumerate()

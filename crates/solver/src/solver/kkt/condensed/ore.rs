@@ -309,16 +309,62 @@ impl<T: FloatT> OreElimBlock<T> {
         if d == 0 || tn == 0 {
             return true;
         }
-        // Guard transient eigen-space buffers (y is slabbed to <= 256 MiB below).
+        // Guard peak simultaneously live eigen-space buffers across Stages A+B
+        // (`retained work capacities + diag_mat + x_all + gram + xy_acc +
+        // per-worker transform scratch`) and Stage C (`retained work capacities
+        // + x_all + xy_acc + packed_acc + packed_slab + x_slab + y_slab +
+        // per-job (xj, yj) scratch`, after `diag_mat` and `gram` are dropped).
         let (k_blocks, diag_rows) = match &self.cone {
             OreScaling::Full(_) => (n, 2 * tn),
             OreScaling::Limit(c) => (n - c.m, 2 * triangular_number(n - c.m)),
         };
         let kern_rows = k_blocks * n;
-        let need_elems = tn * d + (diag_rows + kern_rows) * d_xy + d * d;
-        if need_elems.saturating_mul(std::mem::size_of::<T>()) > (4usize << 30) {
+        let tri_xy = triangular_number(d_xy);
+        let elem_bytes = std::mem::size_of::<T>();
+        const EIGEN_PEAK_LIMIT_BYTES: usize = 4usize << 30;
+        const Y_SLAB_BYTES_GUARD: usize = 256 << 20;
+        let row_bytes_guard = (n.saturating_mul(d_xy).saturating_mul(elem_bytes)).max(1);
+        let max_slab_blocks_guard = (Y_SLAB_BYTES_GUARD / row_bytes_guard).clamp(1, k_blocks.max(1));
+        let slab_copies = if max_slab_blocks_guard < k_blocks { 2 } else { 1 };
+        let slab_elems = max_slab_blocks_guard
+            .saturating_mul(n)
+            .saturating_mul(d_xy)
+            .saturating_mul(slab_copies);
+        let retained_work_elems = work
+            .z_mat
+            .capacity()
+            .max(tn.saturating_mul(d))
+            .saturating_add(work.b_xy.capacity())
+            .saturating_add(work.gram.capacity());
+        let workers = pool.map_or(1, |p| p.current_num_threads());
+        let transform_scratch_elems = workers
+            .min(d)
+            .saturating_mul(dim.saturating_add(n.saturating_mul(n).saturating_mul(3)));
+        let aux_elems = n
+            .saturating_add(tn)
+            .saturating_add(d.saturating_mul(2 * std::mem::size_of::<usize>()).div_ceil(elem_bytes));
+        let stage_ab_elems = retained_work_elems
+            .saturating_add(aux_elems)
+            .saturating_add((diag_rows + kern_rows).saturating_mul(d_xy))
+            .saturating_add(d.saturating_mul(d))
+            .saturating_add(tri_xy)
+            .saturating_add(transform_scratch_elems);
+        let per_job_xy_elems = n.saturating_mul(d_xy).saturating_mul(2);
+        let stage_c_base_elems = retained_work_elems
+            .saturating_add(aux_elems)
+            .saturating_add(kern_rows.saturating_mul(d_xy))
+            .saturating_add(tri_xy.saturating_mul(3))
+            .saturating_add(slab_elems);
+        let max_limit_elems = EIGEN_PEAK_LIMIT_BYTES / elem_bytes;
+        let stage_c_min_elems = stage_c_base_elems.saturating_add(per_job_xy_elems);
+        if stage_ab_elems.max(stage_c_min_elems) > max_limit_elems {
             return false;
         }
+        let max_par_j_jobs = if per_job_xy_elems == 0 {
+            usize::MAX
+        } else {
+            (max_limit_elems.saturating_sub(stage_c_base_elems) / per_job_xy_elems).max(1)
+        };
 
         let (ptr, nz, a_pos, cone) = (&self.ptr, &self.nz, &self.a_pos, &self.cone);
         let (lzi, mu, lam, kernels, kernel_scale): (&[T], T, &[T], &[T], T) = match cone {
@@ -500,15 +546,44 @@ impl<T: FloatT> OreElimBlock<T> {
         // keeps its bounded slab contract across mixed factored/free blocks).
         let mut gram = vec![T::zero(); d * d];
         crate::algebra::syrk_upper_dispatch(b'T', d, tn, mu, f_mat, tn, &mut gram, pool, 32);
-        for b in 0..d {
-            let col = &gram[b * d..b * d + b + 1];
-            for (a, &v) in col.iter().enumerate() {
-                dst.add(self, b, a, v);
-            }
-        }
-
         if d_xy == 0 {
+            for b in 0..d {
+                let col = &gram[b * d..b * d + b + 1];
+                for (a, &v) in col.iter().enumerate() {
+                    dst.add(self, b, a, v);
+                }
+            }
             return true;
+        }
+        // Accumulate ONLY the overlapping `(xy_cols × xy_cols)` upper triangle
+        // (`tri(d_xy)` scalars, NOT `tri(d)`) across Stages A, B, and C before
+        // adding once into `dst`. Non-overlapping entries receive only Stage A
+        // and scatter immediately once, preserving exact `S + ((A + B) + C)`
+        // grouping across direct and packed paths without quadratic extra RAM.
+        let tri_xy = triangular_number(d_xy);
+        let mut xy_slot = vec![usize::MAX; d];
+        for (k, &c) in self.xy_cols.iter().enumerate() {
+            xy_slot[c] = k;
+        }
+        let mut xy_acc = vec![T::zero(); tri_xy];
+        for b in 0..d {
+            let kb = xy_slot[b];
+            let col = &gram[b * d..b * d + b + 1];
+            if kb == usize::MAX {
+                for (a, &v) in col.iter().enumerate() {
+                    dst.add(self, b, a, v);
+                }
+            } else {
+                let row0 = triangular_number(kb);
+                for (a, &v) in col.iter().enumerate() {
+                    let ka = xy_slot[a];
+                    if ka == usize::MAX {
+                        dst.add(self, b, a, v);
+                    } else {
+                        xy_acc[row0 + ka] = v;
+                    }
+                }
+            }
         }
 
         // Stage B: Diagonal logdet Gram `μ · Dᵀ D` on `xy_cols`.
@@ -523,16 +598,18 @@ impl<T: FloatT> OreElimBlock<T> {
             pool,
             32,
         );
-        for (kb, &cb) in self.xy_cols.iter().enumerate() {
+        for kb in 0..d_xy {
+            let row0 = triangular_number(kb);
             let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
             for (ka, &v) in col.iter().enumerate() {
-                dst.add(self, cb, self.xy_cols[ka], v);
+                xy_acc[row0 + ka] += v;
             }
         }
 
         // Stage C + D: Slabbed BLAS-3 kernel products `Y_j = K_j X_j` and
         // upper-triangle inner product `Σ_slab X_slabᵀ Y_slab` bounded to <= 256 MiB.
         drop(diag_mat);
+        drop(gram);
         const Y_SLAB_BYTES: usize = 256 << 20;
         let row_bytes = (n * d_xy * std::mem::size_of::<T>()).max(1);
         let max_slab_blocks = (Y_SLAB_BYTES / row_bytes).clamp(1, k_blocks.max(1));
@@ -561,9 +638,16 @@ impl<T: FloatT> OreElimBlock<T> {
                 &x_slab[..slab_rows * d_xy]
             };
             let y_ptr = y_slab.as_mut_ptr() as usize;
-            let per_j_ways = pool
-                .map(|p| p.current_num_threads().div_ceil(sb).max(1))
-                .unwrap_or(1);
+            let parallel_j = pool.is_some_and(|p| {
+                let t = p.current_num_threads();
+                t > 1 && sb > 1 && max_par_j_jobs >= t.min(sb)
+            });
+            let per_j_ways = if parallel_j {
+                pool.map(|p| p.current_num_threads().div_ceil(sb).max(1))
+                    .unwrap_or(1)
+            } else {
+                workers
+            };
             let apply_j = |jl: usize| {
                 let j = j0 + jl;
                 let kj = &kernels[j * n * n..(j + 1) * n * n];
@@ -605,9 +689,11 @@ impl<T: FloatT> OreElimBlock<T> {
                     }
                 });
             };
-            match pool.filter(|p| p.current_num_threads() > 1 && sb > 1) {
-                Some(pool) => pool.install(|| (0..sb).into_par_iter().for_each(apply_j)),
-                None => (0..sb).for_each(apply_j),
+            if parallel_j {
+                pool.unwrap()
+                    .install(|| (0..sb).into_par_iter().for_each(apply_j));
+            } else {
+                (0..sb).for_each(apply_j);
             }
 
             let exact = T::xgemm_upper_exact(
@@ -630,6 +716,13 @@ impl<T: FloatT> OreElimBlock<T> {
                 }
             } else {
                 let y_ref = &y_slab[..slab_rows * d_xy];
+                let mut cols: Vec<(usize, &mut [T])> = Vec::with_capacity(d_xy);
+                let mut rest = &mut packed_slab[..];
+                for kb in 0..d_xy {
+                    let (col, tail) = rest.split_at_mut(kb + 1);
+                    cols.push((kb, col));
+                    rest = tail;
+                }
                 let dot_col = |(kb, out): (usize, &mut [T])| {
                     let yb = &y_ref[kb * slab_rows..(kb + 1) * slab_rows];
                     for ka in 0..=kb {
@@ -638,30 +731,21 @@ impl<T: FloatT> OreElimBlock<T> {
                     }
                 };
                 match pool.filter(|p| p.current_num_threads() > 1 && d_xy >= 4) {
-                    Some(pool) => pool.install(|| {
-                        gram[..d_xy * d_xy]
-                            .par_chunks_exact_mut(d_xy)
-                            .enumerate()
-                            .for_each(dot_col)
-                    }),
-                    None => gram[..d_xy * d_xy]
-                        .chunks_exact_mut(d_xy)
-                        .enumerate()
-                        .for_each(dot_col),
+                    Some(pool) => pool.install(|| cols.into_par_iter().for_each(dot_col)),
+                    None => cols.into_iter().for_each(dot_col),
                 }
-                for kb in 0..d_xy {
-                    let row0 = triangular_number(kb);
-                    let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
-                    for (ka, &v) in col.iter().enumerate() {
-                        packed_acc[row0 + ka] += v;
-                    }
+                for (acc, &v) in packed_acc.iter_mut().zip(&packed_slab) {
+                    *acc += v;
                 }
             }
         }
         for (kb, &cb) in self.xy_cols.iter().enumerate() {
             let row0 = triangular_number(kb);
             for (ka, &ca) in self.xy_cols[..=kb].iter().enumerate() {
-                dst.add(self, cb, ca, kernel_scale * packed_acc[row0 + ka]);
+                let v = xy_acc[row0 + ka] + kernel_scale * packed_acc[row0 + ka];
+                if !v.is_zero() {
+                    dst.add(self, cb, ca, v);
+                }
             }
         }
         true
@@ -788,16 +872,33 @@ impl<T: FloatT> OreElimBlock<T> {
     }
 
     pub(super) fn scatter_packed(&self, packed: &[T], schur: &mut [T]) {
-        let d = self.columns.len();
-        for b in 0..d {
-            let row0 = triangular_number(b);
-            for a in 0..=b {
-                let v = packed[row0 + a];
-                if !v.is_zero() {
-                    schur[self.schur_pos(b, a)] += v;
-                }
+        let (mut cur_b, mut cur_a) = (0usize, 0usize);
+        self.scatter_packed_flat(&mut cur_b, &mut cur_a, packed, schur);
+    }
+
+    /// Scatter a flat slice `slab` starting at packed upper-triangle element
+    /// `(cur_b, cur_a)` into `schur`, advancing `(cur_b, cur_a)` in place.
+    pub(super) fn scatter_packed_flat(
+        &self,
+        cur_b: &mut usize,
+        cur_a: &mut usize,
+        slab: &[T],
+        schur: &mut [T],
+    ) {
+        for &v in slab {
+            if !v.is_zero() {
+                schur[self.schur_pos(*cur_b, *cur_a)] += v;
+            }
+            *cur_a += 1;
+            if *cur_a > *cur_b {
+                *cur_b += 1;
+                *cur_a = 0;
             }
         }
+    }
+
+    pub(super) fn active_cols(&self) -> usize {
+        self.columns.len()
     }
 
     pub(super) fn order(&self) -> usize {
@@ -947,13 +1048,34 @@ impl<T: FloatT> OreElimBlock<T> {
         let gram = workspace(&mut work.gram, d * d);
         let k_main = if d_xy == d { dim } else { m };
         crate::algebra::syrk_upper_dispatch(b'T', d, k_main, mu, z_mat, dim, gram, pool, 32);
-        for b in 0..d {
-            let col = &gram[b * d..b * d + b + 1];
-            for (a, &v) in col.iter().enumerate() {
-                dst.add(self, b, a, v);
-            }
-        }
         if d_xy < d && d_xy > 0 {
+            // Combine overlapping `(xy_cols × xy_cols)` T and XY terms locally
+            // before scattering once into `dst`, so direct and packed execution
+            // evaluate the exact same `S + (A + B)` grouping.
+            let mut xy_slot = vec![usize::MAX; d];
+            for (k, &c) in self.xy_cols.iter().enumerate() {
+                xy_slot[c] = k;
+            }
+            let mut xy_acc = vec![T::zero(); triangular_number(d_xy)];
+            for b in 0..d {
+                let kb = xy_slot[b];
+                let col = &gram[b * d..b * d + b + 1];
+                if kb == usize::MAX {
+                    for (a, &v) in col.iter().enumerate() {
+                        dst.add(self, b, a, v);
+                    }
+                } else {
+                    let row0 = triangular_number(kb);
+                    for (a, &v) in col.iter().enumerate() {
+                        let ka = xy_slot[a];
+                        if ka == usize::MAX {
+                            dst.add(self, b, a, v);
+                        } else {
+                            xy_acc[row0 + ka] = v;
+                        }
+                    }
+                }
+            }
             crate::algebra::syrk_upper_dispatch(
                 b'T',
                 d_xy,
@@ -966,10 +1088,18 @@ impl<T: FloatT> OreElimBlock<T> {
                 32,
             );
             for (kb, &cb) in self.xy_cols.iter().enumerate() {
+                let row0 = triangular_number(kb);
                 let col = &gram[kb * d_xy..kb * d_xy + kb + 1];
                 for (ka, &v) in col.iter().enumerate() {
                     let ca = self.xy_cols[ka];
-                    dst.add(self, cb, ca, v);
+                    dst.add(self, cb, ca, xy_acc[row0 + ka] + v);
+                }
+            }
+        } else {
+            for b in 0..d {
+                let col = &gram[b * d..b * d + b + 1];
+                for (a, &v) in col.iter().enumerate() {
+                    dst.add(self, b, a, v);
                 }
             }
         }

@@ -22,6 +22,10 @@ pub struct SampledSchurWorkspace<T> {
     /// Allocated on the first owner update; other MPI ranks only use the Gram.
     pub(super) v: Matrix<T>,
     pub(super) gram: Vec<T>,
+    /// Per-entry power-of-two scale `2^gram_shifts[tri(j)+i]` factored out of
+    /// upper-triangle Gram entry `(i, j)` (`i <= j`) on binary64 when exact
+    /// Kulisch fallback is triggered by extreme entries or Gram overflow/underflow.
+    gram_shifts: Vec<i64>,
     pub(super) pairs: Vec<(usize, usize)>,
     dim: usize,
     side: usize,
@@ -98,6 +102,7 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
                     rank * rank
                 }
             ],
+            gram_shifts: vec![0; triangular_number(rank)],
             pairs,
             dim: b.dim,
             side: b.side(),
@@ -113,33 +118,41 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
         }
     }
     /// The Gram contribution buffer for the rank-sharded exchange.
-    /// Length of the packed upper Gram triangle (the only part ever read).
+    /// Length of the packed upper Gram triangle plus per-entry `gram_shifts`.
     pub(crate) fn gram_len(&self) -> usize {
-        triangular_number(self.dim * self.count)
+        2 * triangular_number(self.dim * self.count)
     }
-    /// Store the upper Gram triangle, column by column.
+    /// Store the upper Gram triangle, column by column, followed by `gram_shifts`.
     pub(crate) fn pack_gram(&self, out: &mut [T]) {
-        if T::IS_MPFR {
-            out.copy_from_slice(&self.gram);
-            return;
-        }
         let n = self.dim * self.count;
-        for j in 0..n {
-            let lo = triangular_number(j);
-            out[lo..lo + j + 1].copy_from_slice(&self.gram[j * n..j * n + j + 1]);
+        let tri = triangular_number(n);
+        if T::IS_MPFR {
+            out[..tri].copy_from_slice(&self.gram);
+        } else {
+            for j in 0..n {
+                let lo = triangular_number(j);
+                out[lo..lo + j + 1].copy_from_slice(&self.gram[j * n..j * n + j + 1]);
+            }
+        }
+        for (dst, &sh) in out[tri..2 * tri].iter_mut().zip(&self.gram_shifts) {
+            *dst = T::from_i64(sh).unwrap_or_else(|| T::from_f64(sh as f64).unwrap());
         }
     }
     /// Republish a gathered upper triangle (`pack_gram` layout).
     pub(crate) fn set_gram(&mut self, data: &[T]) {
-        if T::IS_MPFR {
-            self.gram.copy_from_slice(data);
-            return;
-        }
         let n = self.dim * self.count;
-        let mut p = 0;
-        for j in 0..n {
-            self.gram[j * n..j * n + j + 1].copy_from_slice(&data[p..p + j + 1]);
-            p += j + 1;
+        let tri = triangular_number(n);
+        if T::IS_MPFR {
+            self.gram.copy_from_slice(&data[..tri]);
+        } else {
+            let mut p = 0;
+            for j in 0..n {
+                self.gram[j * n..j * n + j + 1].copy_from_slice(&data[p..p + j + 1]);
+                p += j + 1;
+            }
+        }
+        for (dst, &val) in self.gram_shifts.iter_mut().zip(&data[tri..2 * tri]) {
+            *dst = val.to_i64().unwrap_or_else(|| val.to_f64().unwrap_or(0.0) as i64);
         }
     }
     // Dimensions are fixed by construction; only the current pool width changes.
@@ -203,19 +216,38 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
             self.gemm_tile,
             &mut self.ub_cache,
         );
+        self.gram_shifts.fill(0);
+        let nrows = self.v.nrows();
+        let ncols = self.v.ncols();
+        let hi_safe = T::max_value().sqrt().scale_pow2(-16);
+        let lo_safe = T::min_positive_value().sqrt().scale_pow2(16);
+        let mut all_v_finite = true;
+        let mut any_extreme_v = false;
+        for &x in self.v.data() {
+            if !x.is_finite() {
+                all_v_finite = false;
+                break;
+            }
+            let ax = x.abs();
+            if ax > T::zero() && (ax > hi_safe || ax < lo_safe) {
+                any_extreme_v = true;
+            }
+        }
         if T::IS_MPFR
+            && all_v_finite
+            && !any_extreme_v
             && self.side >= 12
             && self.dim * self.count >= 16
             && T::xgemm_upper_exact(
                 b'T',
                 b'N',
-                self.v.ncols(),
-                self.v.ncols(),
-                self.v.nrows(),
+                ncols,
+                ncols,
+                nrows,
                 self.v.data(),
-                self.v.nrows(),
+                nrows,
                 self.v.data(),
-                self.v.nrows(),
+                nrows,
                 &mut self.gram,
                 pool,
                 Some(&mut self.adjoint_cache),
@@ -223,12 +255,58 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
         {
             return;
         }
-        sampled_gram(&mut self.gram, &self.v, pool, self.syrk_tile);
+        if all_v_finite && !any_extreme_v {
+            sampled_gram(&mut self.gram, &self.v, pool, self.syrk_tile);
+        }
+        let need_exact_gram = !all_v_finite
+            || any_extreme_v
+            || if T::IS_MPFR {
+                self.gram.iter().any(|v| !v.is_finite())
+            } else {
+                (0..ncols).any(|j| (0..=j).any(|i| !self.gram[j * ncols + i].is_finite()))
+            };
+        if need_exact_gram {
+            // Exact per-entry shifted dot product on extreme, nonfinite, or
+            // overflowed Gram blocks: overwrites every entry (never leaving
+            // stale Gram values), preserves finite column pairs even when
+            // another column is nonfinite, and factors out exact power-of-two
+            // shifts when a Gram entry exceeds the working exponent range.
+            let vdata = self.v.data();
+            for j in 0..ncols {
+                let col_j = &vdata[j * nrows..(j + 1) * nrows];
+                let tri_j = triangular_number(j);
+                for i in 0..=j {
+                    let col_i = &vdata[i * nrows..(i + 1) * nrows];
+                    let (val, shift) = T::dot_slices_shifted_parts(col_i, col_j);
+                    if T::IS_MPFR {
+                        self.gram[tri_j + i] = val;
+                    } else {
+                        self.gram[j * ncols + i] = val;
+                    }
+                    self.gram_shifts[tri_j + i] = shift;
+                }
+            }
+        }
     }
     /// A' H^-1 b from U = Rinv * mat(b) * Rinv'. The transformed
     /// columns V = Rinv * B are already current from the Schur update.
     pub(crate) fn inverse_adjoint(&mut self, b: &SampledBlock<T>, u: &Matrix<T>, out: &mut [T]) {
-        if self.side >= 12 && self.dim * self.count >= 16 && T::precision_bits() >= 256 {
+        let hi_tri = T::max_value().cbrt().scale_pow2(-8);
+        let lo_tri = T::min_positive_value().cbrt().scale_pow2(8);
+        let is_extreme = |x: T| {
+            let ax = x.abs();
+            ax.is_finite() && ax > T::zero() && (ax > hi_tri || ax < lo_tri)
+        };
+        let all_vu_finite = self.v.data().iter().all(|v| v.is_finite())
+            && u.data().iter().all(|v| v.is_finite());
+        let any_extreme_vu = all_vu_finite
+            && (self.v.data().iter().any(|&v| is_extreme(v))
+                || u.data().iter().any(|&v| is_extreme(v)));
+        if !any_extreme_vu
+            && self.side >= 12
+            && self.dim * self.count >= 16
+            && T::precision_bits() >= 256
+        {
             // Pack U without svec rounding. Scalar quadratics use scale 2
             // off the diagonal; bilinear forms expand the symmetric matrix.
             self.packed_rhs.clear();
@@ -292,13 +370,88 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
         // U is exactly symmetric (the congruence mirrors its triangle).
         // Reading Uᵀ gives contiguous dot operands at the same term order.
         let n = self.side;
+        if any_extreme_vu {
+            // Exact single-rounded bilinear accumulation `V_aᵀ U V_c` with zero
+            // intermediate rounding, overflow, or underflow across both f64 and MPFR.
+            for ((value, &(a, c)), &weight) in out.iter_mut().zip(&self.pairs).zip(&b.weights) {
+                if weight.is_zero() {
+                    *value = T::zero();
+                    continue;
+                }
+                let va = &self.v.data()[a * n..(a + 1) * n];
+                let vc = &self.v.data()[c * n..(c + 1) * n];
+                let (dv, sh) = T::exact_bilinear_shifted_parts(va, u.data(), vc);
+                *value = crate::solver::default::mul_scaled_4_shifted(
+                    weight,
+                    dv,
+                    T::one(),
+                    T::one(),
+                    sh,
+                );
+            }
+            return;
+        }
         with_product(self.v.size(), |product| {
             product.mul(&u.t(), &self.v, T::one(), T::zero());
+            // Precompute O(n² + n*rank) cancellation upper bounds so any
+            // severe intermediate rounding / sign reversal in `Uᵀ V` or
+            // `v_aᵀ (U v_c)` (as well as nonfinite / subnormal outputs)
+            // transparently retries with exact `exact_bilinear_shifted_parts`.
+            let rank = self.v.ncols();
+            let mut u_row_l1 = vec![T::zero(); n];
+            let udata = u.data();
+            for j in 0..n {
+                let u_col = &udata[j * n..(j + 1) * n];
+                for i in 0..n {
+                    u_row_l1[i] += u_col[i].abs();
+                }
+            }
+            let vdata = self.v.data();
+            let mut v_col_inf = vec![T::zero(); rank];
+            let mut va_u_bound = vec![T::zero(); rank];
+            for col in 0..rank {
+                let vc = &vdata[col * n..(col + 1) * n];
+                let mut mx = T::zero();
+                let mut bd = T::zero();
+                for i in 0..n {
+                    let av = vc[i].abs();
+                    if av > mx {
+                        mx = av;
+                    }
+                    bd += av * u_row_l1[i];
+                }
+                v_col_inf[col] = mx;
+                va_u_bound[col] = bd;
+            }
+            let n_bits = (usize::BITS - n.max(1).leading_zeros()) as i64;
+            let err_shift = (n_bits + 6 - (T::precision_bits() as i64 / 2)).min(-2);
+            let min_normal = T::min_positive_value().scale_pow2(4);
             for ((value, &(a, c)), &weight) in out.iter_mut().zip(&self.pairs).zip(&b.weights) {
-                *value = weight
-                    * T::dot_fma(
-                        (0..n).map(|i| (&self.v.data()[i + a * n], &product.data()[i + c * n])),
+                let va = &vdata[a * n..(a + 1) * n];
+                let pc = &product.data()[c * n..(c + 1) * n];
+                let dot = T::dot_slices(va, pc);
+                let mut res = weight * dot;
+                let m_bound = va_u_bound[a] * v_col_inf[c];
+                let cancelled = !m_bound.is_finite()
+                    || (m_bound > T::zero() && dot.abs() <= m_bound.scale_pow2(err_shift));
+                if all_vu_finite
+                    && weight.is_finite()
+                    && !weight.is_zero()
+                    && (!res.is_finite()
+                        || cancelled
+                        || (res.abs() < min_normal && !dot.is_zero()))
+                {
+                    let vc = &vdata[c * n..(c + 1) * n];
+                    let (dv, sh) = T::exact_bilinear_shifted_parts(va, udata, vc);
+                    res = crate::solver::default::mul_scaled_4_shifted(
+                        weight,
+                        dv,
+                        T::one(),
+                        T::one(),
+                        sh,
                     );
+                }
+                *value = res;
             }
         });
     }
@@ -308,7 +461,37 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
     pub(crate) fn inverse_forward(&mut self, b: &SampledBlock<T>, x: &[T], out: &mut Matrix<T>) {
         let n = self.side;
         let half = T::from_f64(0.5).unwrap();
+        let max_safe = T::max_value().cbrt().scale_pow2(-8);
+        let min_safe = T::min_positive_value().cbrt().scale_pow2(8);
         let (v, pairs, v_cache) = (&self.v, &self.pairs, &mut self.v_cache);
+        let all_inputs_finite = v.data().iter().all(|val| val.is_finite())
+            && b.weights.iter().all(|val| val.is_finite())
+            && x[b.column_start..b.column_start + pairs.len()]
+                .iter()
+                .all(|val| val.is_finite());
+        let any_v_extreme = all_inputs_finite
+            && v.data().iter().any(|&val| {
+                let av = val.abs();
+                av > T::zero() && (av > max_safe || av < min_safe)
+            });
+        let any_wx_unsafe = all_inputs_finite
+            && pairs.iter().enumerate().any(|(p, &(a, c))| {
+                let wp = b.weights[p];
+                let xp = x[b.column_start + p];
+                if wp.is_zero() || xp.is_zero() {
+                    return false;
+                }
+                let mut w = wp * xp;
+                if a != c {
+                    w *= half;
+                }
+                let aw = w.abs();
+                !w.is_finite() || aw > max_safe || aw < min_safe
+            });
+        if any_v_extreme || any_wx_unsafe {
+            inverse_forward_exact(v, pairs, b, x, out);
+            return;
+        }
         with_product(v.size(), |product| {
             if self.dim == 1 && pairs.len() == v.ncols() {
                 // Fast diagonal-only path: every column of `product` is overwritten
@@ -316,9 +499,9 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
                 let vdata = v.data();
                 let pdata = product.data_mut();
                 for (p, &(a, _)) in pairs.iter().enumerate() {
-                    let w = b.weights[p] * x[b.column_start + p];
                     let src = &vdata[a * n..(a + 1) * n];
                     let dst = &mut pdata[a * n..(a + 1) * n];
+                    let w = b.weights[p] * x[b.column_start + p];
                     for (d, &s) in dst.iter_mut().zip(src) {
                         *d = w * s;
                     }
@@ -394,26 +577,180 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
             }
             pooled_gemm_sym_cached(out, &*product, &v.t(), None, Some(v_cache));
         });
+        if all_inputs_finite && !out.data().iter().all(|val| val.is_finite()) {
+            inverse_forward_exact(v, pairs, b, x, out);
+        }
     }
 
     /// Schur entry for zero-based canonical primitive indices in this block.
     pub fn entry(&self, b: &SampledBlock<T>, p: usize, q: usize) -> T {
         let (a, c) = self.pairs[p];
         let (d, e) = self.pairs[q];
-        let k = |i: usize, j: usize| {
-            let col = j.max(i);
-            let offset = if T::IS_MPFR {
-                triangular_number(col)
+        let k_and_s = |i: usize, j: usize| -> (T, i64) {
+            let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
+            let tri = triangular_number(hi) + lo;
+            if T::IS_MPFR {
+                (self.gram[tri], self.gram_shifts[tri])
             } else {
-                col * self.dim * self.count
-            };
-            self.gram[offset + i.min(j)]
+                let n = self.dim * self.count;
+                (self.gram[hi * n + lo], self.gram_shifts[tri])
+            }
         };
+        let (wp, wq) = (b.weights[p], b.weights[q]);
+        let (kad, sad) = k_and_s(a, d);
+        let (kce, sce) = k_and_s(c, e);
         if a == c || d == e {
-            let v = k(a, d) * k(c, e);
-            return b.weights[p] * b.weights[q] * v;
+            return crate::solver::default::mul_scaled_4_shifted(
+                wp,
+                wq,
+                kad,
+                kce,
+                sad.saturating_add(sce),
+            );
         }
-        (b.weights[p] * b.weights[q] * (k(a, d) * k(c, e) + k(a, e) * k(c, d))).scale_pow2(-1)
+        let (kae, sae) = k_and_s(a, e);
+        let (kcd, scd) = k_and_s(c, d);
+        crate::solver::default::half_sum_mul4_shifted2(
+            wp,
+            wq,
+            kad,
+            kce,
+            sad.saturating_add(sce),
+            kae,
+            kcd,
+            sae.saturating_add(scd),
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn normalize_mant_exp<T: FloatT>(val: T) -> Option<(T, i64)> {
+    if val.is_zero() || !val.is_finite() {
+        return None;
+    }
+    let (_, e) = val.frexp_f64()?;
+    // Split `-e` in two halves so binary64 subnormals (`e <= -1022`) normalize
+    // cleanly without `2.0f64.powi(1024) = Inf`.
+    let neg_e = -e;
+    let h1 = neg_e / 2;
+    let h2 = neg_e - h1;
+    Some((val.scale_pow2(h1).scale_pow2(h2), e))
+}
+
+#[cold]
+#[inline(never)]
+fn sum_shifted_terms<T: FloatT>(terms: &mut Vec<(T, i64)>) -> T {
+    if terms.is_empty() {
+        return T::zero();
+    }
+    let half_max: i64 = if T::IS_MPFR { 1 << 28 } else { 500 };
+    let safe_lo: i64 = if T::IS_MPFR { -(1 << 28) } else { -500 };
+    let min_delta = safe_lo.saturating_mul(2);
+    let mut u = Vec::new();
+    let mut v = Vec::new();
+    let mut rest = Vec::new();
+    loop {
+        if terms.is_empty() {
+            return T::zero();
+        }
+        let max_e = terms.iter().map(|&(_, e)| e).max().unwrap();
+        let center = max_e.saturating_sub(half_max);
+        u.clear();
+        v.clear();
+        rest.clear();
+        for &(m, e) in terms.iter() {
+            let d = e.saturating_sub(center);
+            if d >= min_delta {
+                let d1 = d / 2;
+                let d2 = d - d1;
+                u.push(m.scale_pow2(d1));
+                v.push(T::one().scale_pow2(d2));
+            } else {
+                rest.push((m, e));
+            }
+        }
+        let (dv, sh) = T::dot_slices_shifted_parts(&u, &v);
+        if rest.is_empty() {
+            return crate::solver::default::mul_scaled_4_shifted(
+                dv,
+                T::one(),
+                T::one(),
+                T::one(),
+                center.saturating_add(sh),
+            );
+        }
+        if let Some((dm, de)) = normalize_mant_exp(dv) {
+            let top_e = center.saturating_add(sh).saturating_add(de);
+            let rest_max = rest.iter().map(|&(_, e)| e).max().unwrap();
+            if top_e.saturating_sub(rest_max) > (T::precision_bits() as i64) + 64 {
+                return crate::solver::default::mul_scaled_4_shifted(
+                    dv,
+                    T::one(),
+                    T::one(),
+                    T::one(),
+                    center.saturating_add(sh),
+                );
+            }
+            rest.push((dm, top_e));
+        }
+        std::mem::swap(terms, &mut rest);
+    }
+}
+
+/// Exponent-separated evaluation of `out = V * C(x) * Vᵀ` so extreme `(w, x, V)`
+/// scales never overflow or underflow intermediate `w * x * V` products before
+/// contracting with the second `V` factor.
+#[cold]
+#[inline(never)]
+fn inverse_forward_exact<T: FloatT>(
+    v: &Matrix<T>,
+    pairs: &[(usize, usize)],
+    b: &SampledBlock<T>,
+    x: &[T],
+    out: &mut Matrix<T>,
+) {
+    let n = v.nrows();
+    let vdata = v.data();
+    let v_parts: Vec<Option<(T, i64)>> = vdata.iter().map(|&val| normalize_mant_exp(val)).collect();
+    let wx_parts: Vec<Option<(usize, usize, T, T, i64)>> = pairs
+        .iter()
+        .enumerate()
+        .map(|(p, &(a, c))| {
+            let (mw, ew) = normalize_mant_exp(b.weights[p])?;
+            let (mx, ex) = normalize_mant_exp(x[b.column_start + p])?;
+            let e_sc = if a != c { -1 } else { 0 };
+            Some((a, c, mw, mx, ew.saturating_add(ex).saturating_add(e_sc)))
+        })
+        .collect();
+    let mut terms: Vec<(T, i64)> = Vec::with_capacity(pairs.len().saturating_mul(2));
+    for j in 0..n {
+        for i in 0..=j {
+            terms.clear();
+            for &(a, c, mw, mx, e_wx) in wx_parts.iter().flatten() {
+                if let (Some((mva, eva)), Some((mvc, evc))) =
+                    (v_parts[a * n + i], v_parts[c * n + j])
+                {
+                    let mant = crate::solver::default::mul_scaled_4(mw, mx, mva, mvc);
+                    let exp = e_wx.saturating_add(eva).saturating_add(evc);
+                    terms.push((mant, exp));
+                }
+                if a != c {
+                    if let (Some((mvc, evc)), Some((mva, eva))) =
+                        (v_parts[c * n + i], v_parts[a * n + j])
+                    {
+                        let mant = crate::solver::default::mul_scaled_4(mw, mx, mvc, mva);
+                        let exp = e_wx.saturating_add(evc).saturating_add(eva);
+                        terms.push((mant, exp));
+                    }
+                }
+            }
+            let val = sum_shifted_terms(&mut terms);
+            out[(i, j)] = val;
+            if i != j {
+                out[(j, i)] = val;
+            }
+        }
     }
 }
 

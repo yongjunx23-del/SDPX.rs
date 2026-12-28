@@ -238,17 +238,36 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             .chunks(width)
             .map(|b| crate::mpi::all_succeeded(b.is_finite()))
             .collect();
-        for c in 0..cols {
-            let dest = &mut b[c * reduced_width..(c + 1) * reduced_width];
-            if !valid[c] {
-                dest.fill(T::zero());
-                continue;
+        if cols == 2
+            && valid[0]
+            && valid[1]
+            && !self.fused_sampled()
+            && (self.projected.is_some()
+                || (self.mpi_world().is_none()
+                    && self.a_panel.is_none()
+                    && self.sparse_products.is_some()))
+        {
+            let (dest0, dest1) = b.split_at_mut(reduced_width);
+            self.prepare_rhs_pair(
+                a_mat,
+                &rhs[..width],
+                &rhs[width..2 * width],
+                dest0,
+                &mut dest1[..reduced_width],
+            );
+        } else {
+            for c in 0..cols {
+                let dest = &mut b[c * reduced_width..(c + 1) * reduced_width];
+                if !valid[c] {
+                    dest.fill(T::zero());
+                    continue;
+                }
+                self.prepare_rhs(a_mat, &rhs[c * width..(c + 1) * width]);
+                dest[..n].copy_from_slice(&self.workx);
+                dest[n..].copy_from_slice(&self.retained_rhs);
+                // Keep this column's condensed blocks until its recovery.
+                self.swap_rhs_mats(&mut saved[c * per_column..(c + 1) * per_column]);
             }
-            self.prepare_rhs(a_mat, &rhs[c * width..(c + 1) * width]);
-            dest[..n].copy_from_slice(&self.workx);
-            dest[n..].copy_from_slice(&self.retained_rhs);
-            // Keep this column's condensed blocks until its recovery.
-            self.swap_rhs_mats(&mut saved[c * per_column..(c + 1) * per_column]);
         }
         let mut flags = self
             .reduced
@@ -1137,7 +1156,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 (Scaling::Zero, SupportedCone::ZeroCone(_)) => {}
                 (Scaling::Soc { w, eta }, SupportedCone::SecondOrderCone(c))
                 | (Scaling::SocElim { w, eta, .. }, SupportedCone::SecondOrderCone(c)) => {
-                    w.copy_from_slice(&c.w);
+                    w.copy_from_slice(c.w());
                     *eta = c.η;
                 }
                 (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.copy_scaling_from(c),

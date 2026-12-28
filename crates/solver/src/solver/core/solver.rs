@@ -122,10 +122,10 @@ pub struct Solver<T: FloatT> {
     /// `(iter, identity)` of the pre-unscale internal iterate preserved in
     /// `self.step_lhs` at the end of the last `solve()`.
     pub(crate) last_iterate_meta: Option<(u32, Identity)>,
-    /// Well-centered mid-solve checkpoint captured
-    /// before the solver dives deep onto the cone boundary, used automatically
-    /// for nearby-parameter hot starts (`q` / `b` updates) to avoid boundary
-    /// sticking while keeping exact continuation on the final iterate.
+    /// Well-centered mid-solve checkpoint captured before the solver dives deep
+    /// onto the cone boundary, used automatically for nearby-parameter hot
+    /// starts (`q` / `b` updates) to avoid boundary sticking while keeping
+    /// exact continuation on the final iterate.
     pub(crate) centered_warm_snapshot: Option<Box<crate::solver::core::Checkpoint<T>>>,
     /// Optional target relative gap floor for capturing `centered_warm_snapshot`
     /// (`--warm-checkpoint` / `--warm-gap`). When `None`, adapts automatically
@@ -244,7 +244,10 @@ impl<T: FloatT> Solver<T> {
     }
 
     fn set_initial_guess(&mut self, v: DefaultVariables<T>) -> std::io::Result<()> {
-        let point = v.snapshot_checkpoint(&self.data, 0, self.data.checkpoint_identity())?;
+        let id = self
+            .data
+            .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
+        let point = v.snapshot_checkpoint(&self.data, 0, id)?;
         self.set_restart_checkpoint(point);
         Ok(())
     }
@@ -307,11 +310,18 @@ impl<T: FloatT> Solver<T> {
     /// for nearby parameter scans (`--warm-checkpoint` / Navigator workflows).
     /// Falls back to the final accepted iterate if no mid-solve snapshot was captured.
     pub fn write_warm_checkpoint(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(ref centered) = self.centered_warm_snapshot {
-            centered.write_file(path)
-        } else {
-            self.snapshot_checkpoint()?.write_file(path)
+        if let Some(ck) = &self.centered_warm_snapshot {
+            return ck.write_file(path);
         }
+        let Some((iter, id)) = self.last_iterate_meta else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "solver has no valid solved internal iterate to snapshot",
+            ));
+        };
+        self.step_lhs.validate_checkpoint_state(&self.data)?;
+        self.step_lhs
+            .write_checkpoint_with_id(&self.data, path, iter, id)
     }
 
     fn select_warm_checkpoint(
@@ -323,14 +333,13 @@ impl<T: FloatT> Solver<T> {
             .last_iterate_meta
             .is_some_and(|(_, id)| id.values == target_values);
         let deep_boundary = self.info.gap_rel.is_finite() && self.info.gap_rel < (1e-10).as_T();
-        if same_structure && !same_values && deep_boundary {
-            if let Some(ref centered) = self.centered_warm_snapshot {
-                return Ok(WarmStart {
-                    checkpoint: (**centered).clone(),
-                    centered_disc: self.data.has_wide_disc_boost(),
-                    preserve_barrier: false,
-                });
-            }
+        if same_structure && !same_values && deep_boundary && self.centered_warm_snapshot.is_some()
+        {
+            return Ok(WarmStart {
+                checkpoint: self.warm_checkpoint()?,
+                centered_disc: self.data.has_wide_disc_boost(),
+                preserve_barrier: false,
+            });
         }
         Ok(WarmStart {
             checkpoint: self.snapshot_checkpoint()?,
@@ -349,8 +358,10 @@ impl<T: FloatT> Solver<T> {
     /// so boundary overshoots do not stall the next parameter step.
     pub fn warm_start_from(&mut self, src: &Self) -> std::io::Result<()> {
         let same_structure = self.data.n == src.data.n && self.data.m == src.data.m;
-        let ckpt =
-            src.select_warm_checkpoint(self.data.checkpoint_identity().values, same_structure)?;
+        let target_id = self
+            .data
+            .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
+        let ckpt = src.select_warm_checkpoint(target_id.values, same_structure)?;
         DefaultVariables::validate_checkpoint(&self.data, &ckpt.checkpoint)?;
         self.set_warm_start(ckpt);
         Ok(())
@@ -359,7 +370,10 @@ impl<T: FloatT> Solver<T> {
     /// Configure this solver to warm-start in place from its own previous solve
     /// (typically after `update_q` / `update_b` on a persistent handle).
     pub fn warm_start_from_self(&mut self) -> std::io::Result<()> {
-        let ckpt = self.select_warm_checkpoint(self.data.checkpoint_identity().values, true)?;
+        let target_id = self
+            .data
+            .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
+        let ckpt = self.select_warm_checkpoint(target_id.values, true)?;
         DefaultVariables::validate_checkpoint(&self.data, &ckpt.checkpoint)?;
         self.set_warm_start(ckpt);
         Ok(())
@@ -391,7 +405,7 @@ impl<T: FloatT> Solver<T> {
         }
         let factor = T::from_usize(factor).unwrap();
         let s = &mut self.settings;
-        if self.data.sampled.is_some() && self.data.audit_input().is_none() {
+        if self.data.sampled.is_some() && !self.data.has_audit_input() {
             self.sampled_gap_limits
                 .get_or_insert((s.tol_gap_abs, s.tol_gap_rel));
         }
@@ -635,8 +649,14 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
                 && self.info.res_primal <= residual_limit
                 && self.info.res_dual <= residual_limit
             {
-                let id = *snapshot_id.get_or_insert_with(|| self.data.checkpoint_identity());
-                if let Ok(snap) = self.variables.snapshot_checkpoint(&self.data, state.iter, id) {
+                let id = *snapshot_id.get_or_insert_with(|| {
+                    self.data
+                        .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref())
+                });
+                if let Ok(snap) =
+                    self.variables
+                        .snapshot_checkpoint(&self.data, state.iter, id)
+                {
                     self.centered_warm_snapshot = Some(Box::new(snap));
                 }
             }
@@ -1052,7 +1072,7 @@ impl<T: FloatT> Solver<T> {
         // complementarity at the output. Continue in place using the
         // existing homogeneous dot while there is iteration and time budget.
         if self.info.status == SolverStatus::Solved
-            && (self.data.audit_input().is_some() || self.data.sampled.is_some())
+            && (self.data.has_audit_input() || self.data.sampled.is_some())
             && state.iter < self.settings.max_iter
             && self.info.solve_time <= self.settings.time_limit
         {
@@ -1088,7 +1108,10 @@ impl<T: FloatT> Solver<T> {
             iter > 0 && iter % self.callbacks.checkpoint.every.max(1) == 0
         };
         if due && crate::mpi::is_root() {
-            let id = *id.get_or_insert_with(|| self.data.checkpoint_identity());
+            let pool = self.cones.thread_pool();
+            let id = *id.get_or_insert_with(|| {
+                self.data.checkpoint_identity_with_pool(pool.as_deref())
+            });
             if let Err(e) = self
                 .variables
                 .write_checkpoint_with_id(&self.data, path, iter, id)
@@ -1767,9 +1790,12 @@ impl<T: FloatT> Solver<T> {
         {
             self.step_lhs.copy_from(&self.variables);
             self.step_lhs.fixed_tau = self.variables.fixed_tau;
-            let id = *snapshot_id.get_or_insert_with(|| self.data.checkpoint_identity());
-            self.last_iterate_meta = Some((self.info.iterations, id));
             self.write_checkpoint(self.info.iterations, &mut snapshot_id, true);
+            let id = *snapshot_id.get_or_insert_with(|| {
+                self.data
+                    .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref())
+            });
+            self.last_iterate_meta = Some((self.info.iterations, id));
         }
         self.solution
             .post_process(&self.data, &mut self.variables, &self.info);
@@ -1777,7 +1803,7 @@ impl<T: FloatT> Solver<T> {
             let ok = if !self.data.equilibration.soc3_boosts.is_empty() {
                 self.certify_boosted_solution(timers)
             } else {
-                self.data.audit_input().is_none() || self.check_unscaled_witness()
+                !self.data.has_audit_input() || self.check_unscaled_witness()
             };
             if !ok {
                 self.info.status = SolverStatus::NumericalError;
@@ -1897,14 +1923,19 @@ impl<T: FloatT> Solver<T> {
             )
         };
         let scaled_ok = passes(&self.info);
-        let Some(raw) = self.data.audit_input() else {
-            return false;
-        };
         let measured = if self.data.boost_input.is_some() {
-            raw.measure(&self.variables, &mut self.info)
-        } else {
+            self.data.measure_boost_input(
+                &self.variables.x,
+                &self.variables.s,
+                &self.variables.z,
+                self.cones.thread_pool(),
+                &mut self.info,
+            )
+        } else if let Some(raw) = self.data.audit_input() {
             let point = &self.solution;
             raw.measure_point(&point.x, &point.s, &point.z, &mut self.info)
+        } else {
+            return false;
         };
         self.solution.obj_val = self.info.cost_primal;
         self.solution.obj_val_dual = self.info.cost_dual;

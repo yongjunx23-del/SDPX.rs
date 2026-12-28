@@ -1329,10 +1329,11 @@ impl<T: FloatT> Projected<T> {
                 }
             }
         };
-        let ok = match pool.filter(|p| p.current_num_threads() > 1) {
+        let local_ok = match pool.filter(|p| p.current_num_threads() > 1) {
             Some(pool) => pool.install(|| self.single.par_iter_mut().all(project)),
             None => self.single.iter_mut().all(project),
         };
+        let ok = crate::mpi::World::get().map_or(local_ok, |w| w.all_true(local_ok));
         if !ok {
             return false;
         }
@@ -1745,6 +1746,118 @@ impl<T: FloatT> Projected<T> {
         };
         for (&col, v) in self.global.iter().zip(globals) {
             workx[col] = v;
+        }
+        crate::receipt::finish("prepare_rhs.gemv", timer);
+    }
+
+    /// Paired two-RHS version of [`Self::prepare_rhs_fused`]: reads the dense
+    /// global columns of `A` ONCE for both RHS columns simultaneously via
+    /// `T::dot_fma_pair`, halving DRAM bandwidth in `solve_many(cols = 2)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_rhs_fused_pair(
+        &self,
+        workx0: &mut [T],
+        workx1: &mut [T],
+        bx0: &[T],
+        bx1: &[T],
+        workz0: &mut [T],
+        workz1: &mut [T],
+        blocks: &[Block<T>],
+        a: &CscMatrix<T>,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        let timer = crate::receipt::start();
+        let wx0_ptr = Base(workx0.as_mut_ptr());
+        let wx1_ptr = Base(workx1.as_mut_ptr());
+        let wz0_ptr = Base(workz0.as_mut_ptr());
+        let wz1_ptr = Base(workz1.as_mut_ptr());
+        let step1 = |s: &Single<T>| {
+            let u = s.local;
+            let c0 = a.colptr[u];
+            let c1 = a.colptr[u + 1];
+            let mut val0 = bx0[u];
+            let mut val1 = bx1[u];
+            for p in c0..c1 {
+                let av = a.nzval[p];
+                let row = a.rowval[p];
+                // SAFETY: each `Single` owns disjoint private SOC3/orthant rows.
+                unsafe {
+                    val0 += av * *wz0_ptr.ptr(row);
+                    val1 += av * *wz1_ptr.ptr(row);
+                }
+            }
+            // SAFETY: each `Single` owns a unique `s.local` index.
+            unsafe {
+                wx0_ptr.put(u, val0);
+                wx1_ptr.put(u, val1);
+            }
+            if val0.is_zero() && val1.is_zero() {
+                return;
+            }
+            let r0 = blocks[s.block].rows.start;
+            // SAFETY: each `Single` owns a unique 3-row SOC3 block `r0..r0+3`.
+            unsafe {
+                match &s.mode {
+                    SingleMode::NullAxis { basis, cx, cz, .. } => {
+                        let r1 = r0 + (3 - basis.axis);
+                        if !val0.is_zero() {
+                            *wz0_ptr.ptr(r0) -= val0 * *cx;
+                            *wz0_ptr.ptr(r1) -= val0 * *cz;
+                        }
+                        if !val1.is_zero() {
+                            *wz1_ptr.ptr(r0) -= val1 * *cx;
+                            *wz1_ptr.ptr(r1) -= val1 * *cz;
+                        }
+                    }
+                    SingleMode::General { v_row, .. } => {
+                        for k in 0..3 {
+                            if !val0.is_zero() {
+                                *wz0_ptr.ptr(r0 + k) -= val0 * v_row[k];
+                            }
+                            if !val1.is_zero() {
+                                *wz1_ptr.ptr(r0 + k) -= val1 * v_row[k];
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.single.par_iter().for_each(step1)),
+            None => self.single.iter().for_each(step1),
+        }
+        let wz0_ro: &[T] = &*workz0;
+        let wz1_ro: &[T] = &*workz1;
+        let one = T::one();
+        let col_pair = |&col: &usize| -> (T, T) {
+            let c0 = a.colptr[col];
+            let c1 = a.colptr[col + 1];
+            if T::IS_MPFR && c1 - c0 >= 4 {
+                T::dot_fma_pair(
+                    std::iter::once((&one, &bx0[col], &bx1[col])).chain((c0..c1).map(|p| {
+                        let r = a.rowval[p];
+                        (&a.nzval[p], &wz0_ro[r], &wz1_ro[r])
+                    })),
+                )
+            } else {
+                let mut v0 = bx0[col];
+                let mut v1 = bx1[col];
+                for p in c0..c1 {
+                    let av = a.nzval[p];
+                    let r = a.rowval[p];
+                    v0 += av * wz0_ro[r];
+                    v1 += av * wz1_ro[r];
+                }
+                (v0, v1)
+            }
+        };
+        let globals: Vec<(T, T)> = match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(pool) => pool.install(|| self.global.par_iter().map(col_pair).collect()),
+            None => self.global.iter().map(col_pair).collect(),
+        };
+        for (&col, (v0, v1)) in self.global.iter().zip(globals) {
+            workx0[col] = v0;
+            workx1[col] = v1;
         }
         crate::receipt::finish("prepare_rhs.gemv", timer);
     }
@@ -2597,6 +2710,9 @@ impl<T: FloatT> EliminatedRows<T> {
         if let Some(fixed) = self.fixed.as_mut() {
             debug_assert!(T::IS_MPFR);
             fixed.filled = true;
+            if self.panel.nrows() == 0 && !self.cell_of.is_empty() {
+                self.cell_of = Vec::new();
+            }
             for (v, &(block, r)) in fixed.weights.iter_mut().zip(&fixed.w_index) {
                 let Scaling::Orthant { w, .. } = &blocks[block].scaling else {
                     unreachable!()

@@ -87,8 +87,8 @@ where
             return v;
         }
     }
-    let r0 = dot(triples.clone().map(|(a, b0, _)| (a, b0)), &chain);
-    let r1 = dot(triples.map(|(a, _, b1)| (a, b1)), &chain);
+    let r0 = dot_repeatable(triples.clone().map(|(a, b0, _)| (a, b0)), &chain);
+    let r1 = dot_repeatable(triples.map(|(a, _, b1)| (a, b1)), &chain);
     (r0, r1)
 }
 
@@ -107,8 +107,93 @@ fn window_first<const N: usize>() -> bool {
     N <= 8
 }
 
+/// Exact dot product for pure, zero-allocation-clone repeatable iterators
+/// (e.g. borrowed slice or CSC row scans): avoids collecting term pointers and
+/// uses O(1) stack memory even on wide exponent spreads.
+pub(crate) fn dot_repeatable<'a, const N: usize, I>(
+    pairs: I,
+    chain: impl Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
+) -> MpFloat<N>
+where
+    I: IntoIterator<Item = Pair<'a, N>>,
+    I::IntoIter: Clone,
+{
+    let pairs = pairs.into_iter();
+    if window_first::<N>() && N <= MAX_N {
+        if let Some(v) = window_dot(pairs.clone()) {
+            return v;
+        }
+    }
+    let mut visit = |emit: &mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool| {
+        for (a, b) in pairs.clone() {
+            if !emit(a, b) {
+                break;
+            }
+        }
+    };
+    if let Some(v) = dot_repeatable_slow_dyn::<N>(&mut visit) {
+        return v;
+    }
+    let mut iter = pairs;
+    chain(&mut iter)
+}
+
+#[cold]
+#[inline(never)]
+fn dot_repeatable_slow_dyn<const N: usize>(
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> Option<MpFloat<N>> {
+    let regular = |k: i32| k.abs() == mpfr::REGULAR_KIND;
+    let zero = |k: i32| k.abs() == mpfr::ZERO_KIND;
+    let (mut emin, mut emax, mut finite) = (i64::MAX, i64::MIN, true);
+    visit(&mut |a, b| {
+        if regular(a.kind) && regular(b.kind) {
+            let e = a.exponent as i64 + b.exponent as i64;
+            emin = emin.min(e);
+            emax = emax.max(e);
+        } else if !(zero(a.kind) && (zero(b.kind) || regular(b.kind))
+            || zero(b.kind) && regular(a.kind))
+        {
+            finite = false;
+            return false;
+        }
+        true
+    });
+    if !finite {
+        return None;
+    }
+    if emin == i64::MAX {
+        return Some(MpFloat::<N>::default());
+    }
+    if N > MAX_N {
+        return Some(dot_wide_dyn::<N>(emax, visit));
+    }
+    let scratch =
+        SCRATCH.try_with(|s| s.try_borrow_mut().ok().map(|mut s| std::mem::take(&mut *s)));
+    let Ok(Some(mut scratch)) = scratch else {
+        return Some(dot_wide_dyn::<N>(emax, visit));
+    };
+    let exact = accumulate_dyn::<N>(
+        &mut scratch.pos,
+        &mut scratch.neg,
+        emin,
+        emax,
+        N <= INLINE_N,
+        visit,
+    );
+    let _ = SCRATCH.try_with(|s| {
+        if let Ok(mut slot) = s.try_borrow_mut() {
+            *slot = scratch;
+        }
+    });
+    Some(exact.unwrap_or_else(|| dot_wide_dyn::<N>(emax, visit)))
+}
+
 /// `dot` with the per-term kernel chosen explicitly: the inlined product or
-/// GMP's `mpn` calls. Both accumulate the same exact integer.
+/// GMP's `mpn` calls. Consumes `pairs` once into `scratch.terms` so arbitrary
+/// user iterators (including stateful `from_fn` or owning `Vec::IntoIter`) are
+/// never replayed or cloned, then runs exact accumulation or O(1)-stack-memory
+/// `dot_wide_o1` over the borrowed term slice.
 fn dot_with<'a, const N: usize>(
     pairs: impl IntoIterator<Item = Pair<'a, N>>,
     chain: impl Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
@@ -116,12 +201,14 @@ fn dot_with<'a, const N: usize>(
 ) -> MpFloat<N> {
     let pairs = pairs.into_iter();
     if N > MAX_N {
-        return dot_mpfr(pairs, chain);
+        let collected: Vec<_> = pairs.collect();
+        return dot_mpfr(collected.iter().copied(), chain);
     }
     let scratch =
         SCRATCH.try_with(|s| s.try_borrow_mut().ok().map(|mut s| std::mem::take(&mut *s)));
     let Ok(Some(mut scratch)) = scratch else {
-        return dot_mpfr(pairs, chain);
+        let collected: Vec<_> = pairs.collect();
+        return dot_mpfr(collected.iter().copied(), chain);
     };
     scratch.terms.clear();
     let (mut emin, mut emax, mut finite) = (i64::MAX, i64::MIN, true);
@@ -135,8 +222,6 @@ fn dot_with<'a, const N: usize>(
         } else if (zero(a.kind) && (zero(b.kind) || regular(b.kind)))
             || (zero(b.kind) && regular(a.kind))
         {
-            // An exact zero product adds nothing (the sign of a zero result is
-            // not significant to the solver).
             continue;
         } else {
             finite = false;
@@ -145,19 +230,7 @@ fn dot_with<'a, const N: usize>(
             .terms
             .push((a as *const _ as usize, b as *const _ as usize));
     }
-    // SAFETY: the addresses were taken from references that outlive this call.
-    let view = |&(a, b): &(usize, usize)| -> Pair<'a, N> {
-        unsafe { (&*(a as *const MpFloat<N>), &*(b as *const MpFloat<N>)) }
-    };
-    let exact = if !finite {
-        None
-    } else if scratch.terms.is_empty() {
-        Some(MpFloat::<N>::default())
-    } else {
-        let Scratch { terms, pos, neg } = &mut scratch;
-        accumulate(pos, neg, emin, emax, inline, terms.iter().map(view))
-    };
-    let out = exact.unwrap_or_else(|| dot_mpfr(scratch.terms.iter().map(view), chain));
+    let out = dot_collected::<N>(&mut scratch, emin, emax, finite, inline, &chain);
     let _ = SCRATCH.try_with(|s| {
         if let Ok(mut slot) = s.try_borrow_mut() {
             *slot = scratch;
@@ -166,62 +239,1191 @@ fn dot_with<'a, const N: usize>(
     out
 }
 
-/// Slow exact path without storage proportional to the exponent spread.
-/// MPFR's `dot` first multiplies at 2P bits, but those products can overflow
-/// or underflow before cancellation. Build their normalized mantissas and
-/// exponents directly instead; `sum` rounds only the final value.
-fn dot_mpfr<'a, const N: usize>(
-    pairs: impl IntoIterator<Item = Pair<'a, N>>,
-    chain: impl Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
+#[inline(never)]
+fn dot_collected<'a, const N: usize>(
+    scratch: &mut Scratch,
+    emin: i64,
+    emax: i64,
+    finite: bool,
+    inline: bool,
+    chain: &dyn Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
 ) -> MpFloat<N> {
-    let pairs: Vec<_> = pairs.into_iter().collect();
-    let finite = |x: &MpFloat<N>| matches!(x.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND);
-    if pairs.iter().any(|(a, b)| !finite(a) || !finite(b)) {
-        return chain(&mut pairs.into_iter());
-    }
-    let products: Vec<_> = pairs
-        .into_iter()
-        .filter(|(a, b)| !zero_product(a, b))
-        .map(|(a, b)| {
-            let mut limbs = vec![0u64; 2 * N];
-            let mut exponent = a.exponent as mpfr::exp_t + b.exponent as mpfr::exp_t;
-            let kind = if (a.kind < 0) != (b.kind < 0) {
-                -mpfr::REGULAR_KIND
-            } else {
-                mpfr::REGULAR_KIND
-            };
-            // SAFETY: the product has 2N limbs; each input has N limbs.
-            // Normalized factors give either 2P or 2P-1 significant bits.
-            unsafe {
-                mpn_mul_n::<N>(limbs.as_mut_ptr(), a.limbs.as_ptr(), b.limbs.as_ptr());
-                if limbs[2 * N - 1] >> 63 == 0 {
-                    let ptr = limbs.as_mut_ptr();
-                    gmp::mpn_lshift(ptr, ptr, (2 * N) as _, 1);
-                    exponent -= 1;
+    // SAFETY: the addresses were taken from references that outlive this call.
+    let view = |&(a, b): &(usize, usize)| -> Pair<'a, N> {
+        unsafe { (&*(a as *const MpFloat<N>), &*(b as *const MpFloat<N>)) }
+    };
+    if !finite {
+        let mut iter = scratch.terms.iter().map(view);
+        chain(&mut iter)
+    } else if scratch.terms.is_empty() {
+        MpFloat::<N>::default()
+    } else {
+        let Scratch { terms, pos, neg } = scratch;
+        accumulate(pos, neg, emin, emax, inline, terms.iter().map(view)).unwrap_or_else(|| {
+            let mut visit = |emit: &mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool| {
+                for &(a, b) in terms.iter() {
+                    let (a, b) = unsafe { (&*(a as *const MpFloat<N>), &*(b as *const MpFloat<N>)) };
+                    if !emit(a, b) {
+                        break;
+                    }
                 }
-                let mut desc = MaybeUninit::uninit();
-                mpfr::custom_init_set(
-                    desc.as_mut_ptr(),
-                    kind,
-                    exponent,
-                    (2 * MpFloat::<N>::PRECISION_BITS) as _,
-                    limbs.as_mut_ptr().cast(),
-                );
-                (limbs, desc.assume_init())
-            }
+            };
+            dot_wide_dyn::<N>(emax, &mut visit)
         })
-        .collect();
-    let ptrs: Vec<_> = products
-        .iter()
-        .map(|(_, d)| (d as *const mpfr::mpfr_t).cast_mut())
-        .collect();
-    MpFloat::<N>::output(|r| unsafe {
-        // Product descriptors borrow their owned limb buffers. Their exponents
-        // may exceed the active range; only the sum is range-checked. MPFR's
-        // summation visits bounded blocks rather than filling exponent gaps.
-        let inexact = mpfr::sum(r, ptrs.as_ptr(), ptrs.len() as _, mpfr::rnd_t::RNDN);
-        mpfr::check_range(r, inexact, mpfr::rnd_t::RNDN);
-    })
+    }
+}
+
+/// Slow exact path without storage proportional to the exponent spread or term
+/// count. Works for ALL widths `N >= 1` via single-pass bounded sparse-block
+/// accumulation (<= 16 MiB, pruning cancelled blocks in place) with O(N)-memory
+/// top-down windowed fallback (`dot_wide_o1`).
+fn dot_mpfr<'a, const N: usize, I>(
+    pairs: I,
+    chain: impl Fn(&mut dyn Iterator<Item = Pair<'a, N>>) -> MpFloat<N>,
+) -> MpFloat<N>
+where
+    I: IntoIterator<Item = Pair<'a, N>>,
+    I::IntoIter: Clone,
+{
+    let pairs = pairs.into_iter();
+    let mut visit = |emit: &mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool| {
+        for (a, b) in pairs.clone() {
+            if !emit(a, b) {
+                break;
+            }
+        }
+    };
+    if let Some(v) = dot_mpfr_dyn::<N>(&mut visit) {
+        return v;
+    }
+    let mut iter = pairs;
+    chain(&mut iter)
+}
+
+#[cold]
+#[inline(never)]
+fn dot_mpfr_dyn<const N: usize>(
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> Option<MpFloat<N>> {
+    let finite = |x: &MpFloat<N>| matches!(x.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND);
+    let mut emax = i64::MIN;
+    let mut all_finite = true;
+    visit(&mut |a, b| {
+        if !finite(a) || !finite(b) {
+            all_finite = false;
+            return false;
+        }
+        if a.kind.abs() == mpfr::REGULAR_KIND && b.kind.abs() == mpfr::REGULAR_KIND {
+            emax = emax.max(a.exponent as i64 + b.exponent as i64);
+        }
+        true
+    });
+    if !all_finite {
+        return None;
+    }
+    if emax == i64::MIN {
+        return Some(MpFloat::<N>::default());
+    }
+    Some(dot_wide_dyn::<N>(emax, visit))
+}
+
+/// Two-stage exact wide-spread dot product for ANY precision `N >= 1`:
+/// 1. Single-pass sparse-block accumulator capped at `<= 16 MiB` (pruning
+///    zero/cancelled blocks in place so wide cancelling streams finish in
+///    `O(K log B)` instead of `O(K^2)`).
+/// 2. O(N)-memory top-down windowed exact accumulator (`dot_wide_o1`) if more
+///    than 16 MiB of distinct active blocks remain simultaneously live.
+#[cold]
+#[inline(never)]
+fn dot_wide_dyn<const N: usize>(
+    emax: i64,
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> MpFloat<N> {
+    if let Some((v, _)) = dot_wide_sparse_dyn::<N>(false, visit) {
+        return v;
+    }
+    dot_wide_o1_dyn::<N>(false, emax, visit).0
+}
+
+#[cold]
+#[inline(never)]
+fn from_scaled_shifted_parts<const N: usize>(
+    neg: bool,
+    mag: &[u64],
+    scale: i64,
+) -> (MpFloat<N>, i64) {
+    let Some(tw) = (0..mag.len()).rev().find(|&i| mag[i] != 0) else {
+        return (MpFloat::<N>::default(), 0);
+    };
+    let msb = tw * 64 + (63 - mag[tw].leading_zeros() as usize);
+    let exp2 = i128::from(scale) + msb as i128;
+    let emin = i128::from(unsafe { mpfr::get_emin() }) + 8;
+    let emax = i128::from(unsafe { mpfr::get_emax() }) - 8;
+    if exp2 >= emin && exp2 <= emax {
+        let v = MpFloat::<N>::from_scaled_integer(neg, &mag[..=tw], scale);
+        if matches!(v.kind.abs(), mpfr::REGULAR_KIND | mpfr::ZERO_KIND) {
+            return (v, 0);
+        }
+    }
+    let mut val = MpFloat::<N>::from_scaled_integer(neg, &mag[..=tw], -(msb as i64));
+    let mut final_exp = exp2;
+    if val.kind.abs() == mpfr::REGULAR_KIND && val.exponent != 1 {
+        let extra = i128::from(val.exponent) - 1;
+        val.exponent = 1;
+        final_exp += extra;
+    }
+    (val, final_exp as i64)
+}
+
+/// Exact shifted dot product `sum_k a[k] * b[k] = val * 2^shift` for finite
+/// `MpFloat<N>` slices, avoiding MPFR `emin`/`emax` overflow/underflow.
+#[cold]
+#[inline(never)]
+pub(crate) fn dot_slices_shifted_parts<const N: usize>(
+    a: &[MpFloat<N>],
+    b: &[MpFloat<N>],
+) -> (MpFloat<N>, i64) {
+    debug_assert_eq!(a.len(), b.len());
+    let finite = |x: &MpFloat<N>| matches!(x.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND);
+    if !a.iter().all(finite) || !b.iter().all(finite) {
+        let v = dot_slices(a, b, |terms| MpFloat::<N>::dot_fma_chain(terms));
+        return (v, 0);
+    }
+    let mut visit = |emit: &mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool| {
+        for (x, y) in a.iter().zip(b.iter()) {
+            if !emit(x, y) {
+                break;
+            }
+        }
+    };
+    if let Some(res) = dot_wide_sparse_dyn::<N>(true, &mut visit) {
+        return res;
+    }
+    let mut emax = i64::MIN;
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x.kind.abs() == mpfr::REGULAR_KIND && y.kind.abs() == mpfr::REGULAR_KIND {
+            emax = emax.max(x.exponent as i64 + y.exponent as i64);
+        }
+    }
+    if emax == i64::MIN {
+        return (MpFloat::<N>::default(), 0);
+    }
+    dot_wide_o1_dyn::<N>(true, emax, &mut visit)
+}
+
+/// Exact shifted bilinear form `sum_{i,j} va[i] * u[i + j*n] * vc[j] = val * 2^shift`
+/// for finite `MpFloat<N>` vectors and column-major `n × n` matrix `u`, rounded
+/// once with zero intermediate rounding or exponent overflow/underflow.
+#[cold]
+#[inline(never)]
+pub(crate) fn bilinear_shifted_parts<const N: usize>(
+    va: &[MpFloat<N>],
+    u: &[MpFloat<N>],
+    vc: &[MpFloat<N>],
+) -> (MpFloat<N>, i64) {
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    let n = va.len();
+    debug_assert_eq!(vc.len(), n);
+    debug_assert_eq!(u.len(), n * n);
+    let finite = |x: &MpFloat<N>| matches!(x.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND);
+    if !va.iter().all(finite) || !vc.iter().all(finite) || !u.iter().all(finite) {
+        return (MpFloat::<N>::output(|r| unsafe { mpfr::set_nan(r) }), 0);
+    }
+
+    const BLK: usize = 16;
+    let mut blocks: BTreeMap<i64, ([u128; BLK], [u128; BLK])> = BTreeMap::new();
+    let three_p = 3 * MpFloat::<N>::PRECISION_BITS as i64;
+    let mut ab = vec![0u64; 2 * N];
+    let mut abc = vec![0u64; 3 * N];
+
+    for j in 0..n {
+        let c = &vc[j];
+        if c.kind.abs() != mpfr::REGULAR_KIND {
+            continue;
+        }
+        let u_col = &u[j * n..(j + 1) * n];
+        for i in 0..n {
+            let a = &va[i];
+            let b = &u_col[i];
+            if a.kind.abs() != mpfr::REGULAR_KIND || b.kind.abs() != mpfr::REGULAR_KIND {
+                continue;
+            }
+            let e = a.exponent as i64 + b.exponent as i64 + c.exponent as i64;
+            let b_lo = e - three_p;
+            let t_w_lo = b_lo.div_euclid(64);
+            let sh = b_lo.rem_euclid(64) as u32;
+            unsafe {
+                gmp::mpn_mul(
+                    ab.as_mut_ptr(),
+                    a.limbs.as_ptr(),
+                    N as _,
+                    b.limbs.as_ptr(),
+                    N as _,
+                );
+                gmp::mpn_mul(
+                    abc.as_mut_ptr(),
+                    ab.as_ptr(),
+                    (2 * N) as _,
+                    c.limbs.as_ptr(),
+                    N as _,
+                );
+            }
+            let is_neg = ((a.kind < 0) ^ (b.kind < 0)) ^ (c.kind < 0);
+            let mut prev_hi = 0u64;
+            for k in 0..=3 * N {
+                let word = if k < 3 * N {
+                    let v = abc[k];
+                    if sh == 0 {
+                        v
+                    } else {
+                        let w = (v << sh) | prev_hi;
+                        prev_hi = v >> (64 - sh);
+                        w
+                    }
+                } else if sh == 0 {
+                    0
+                } else {
+                    prev_hi
+                };
+                if word == 0 {
+                    continue;
+                }
+                let w = t_w_lo + k as i64;
+                let blk = w.div_euclid(BLK as i64);
+                let slot = w.rem_euclid(BLK as i64) as usize;
+                let entry = blocks.entry(blk).or_insert(([0u128; BLK], [0u128; BLK]));
+                if is_neg {
+                    entry.1[slot] += word as u128;
+                } else {
+                    entry.0[slot] += word as u128;
+                }
+            }
+        }
+    }
+
+    let add_block_u128 = |map: &mut BTreeMap<i64, [u64; BLK]>, mut blk: i64, src: &[u128; BLK]| {
+        let mut carry = 0u128;
+        let dst = map.entry(blk).or_insert([0u64; BLK]);
+        for i in 0..BLK {
+            let s = (dst[i] as u128) + src[i] + carry;
+            dst[i] = s as u64;
+            carry = s >> 64;
+        }
+        while carry != 0 {
+            blk += 1;
+            let dst = map.entry(blk).or_insert([0u64; BLK]);
+            for slot in dst.iter_mut() {
+                let s = (*slot as u128) + (carry & (u64::MAX as u128));
+                *slot = s as u64;
+                carry = (carry >> 64) + (s >> 64);
+                if carry == 0 {
+                    break;
+                }
+            }
+        }
+    };
+    let mut pos_map: BTreeMap<i64, [u64; BLK]> = BTreeMap::new();
+    let mut neg_map: BTreeMap<i64, [u64; BLK]> = BTreeMap::new();
+    for (blk, (p, nv)) in blocks {
+        if p.iter().any(|&v| v != 0) {
+            add_block_u128(&mut pos_map, blk, &p);
+        }
+        if nv.iter().any(|&v| v != 0) {
+            add_block_u128(&mut neg_map, blk, &nv);
+        }
+    }
+    pos_map.retain(|_, arr| arr.iter().any(|&v| v != 0));
+    neg_map.retain(|_, arr| arr.iter().any(|&v| v != 0));
+
+    let compare_below = |a: &BTreeMap<i64, [u64; BLK]>,
+                         b: &BTreeMap<i64, [u64; BLK]>,
+                         limit_blk: i64|
+     -> (Option<i64>, Ordering) {
+        let mut ia = a.range(..limit_blk).rev().peekable();
+        let mut ib = b.range(..limit_blk).rev().peekable();
+        let zero = [0u64; BLK];
+        loop {
+            let ka = ia.peek().map(|(&k, _)| k);
+            let kb = ib.peek().map(|(&k, _)| k);
+            let (k, va, vb) = match (ka, kb) {
+                (None, None) => return (None, Ordering::Equal),
+                (Some(a_k), None) => (a_k, ia.next().unwrap().1, &zero),
+                (None, Some(b_k)) => (b_k, &zero, ib.next().unwrap().1),
+                (Some(a_k), Some(b_k)) => match a_k.cmp(&b_k) {
+                    Ordering::Greater => (a_k, ia.next().unwrap().1, &zero),
+                    Ordering::Less => (b_k, &zero, ib.next().unwrap().1),
+                    Ordering::Equal => (a_k, ia.next().unwrap().1, ib.next().unwrap().1),
+                },
+            };
+            for i in (0..BLK).rev() {
+                if va[i] != vb[i] {
+                    return (Some(k), va[i].cmp(&vb[i]));
+                }
+            }
+        }
+    };
+
+    let (Some(mut top_b), ord) = compare_below(&pos_map, &neg_map, i64::MAX) else {
+        return (MpFloat::<N>::default(), 0);
+    };
+    let r_neg = ord == Ordering::Less;
+    let (big, small) = if r_neg {
+        (&neg_map, &pos_map)
+    } else {
+        (&pos_map, &neg_map)
+    };
+    let min_b = big
+        .keys()
+        .next()
+        .copied()
+        .into_iter()
+        .chain(small.keys().next().copied())
+        .min()
+        .unwrap_or(top_b);
+    let win_blocks: i64 = (N.div_ceil(BLK) + 3) as i64;
+    let mut low_b = (top_b - win_blocks + 1).max(min_b);
+    let zero_blk = [0u64; BLK];
+    let mut carry_above = 0u64; // 0 or 1 carried into block `top_b + 1` across empty windows
+    loop {
+        let nb = (top_b - low_b + 1) as usize;
+        let nw = nb * BLK + 1;
+        let mut diff = vec![0u64; nw];
+        let tail_ord = compare_below(big, small, low_b).1;
+        let mut borrow = match tail_ord {
+            Ordering::Less => 1u128,
+            _ => 0u128,
+        };
+        let tail_nz = tail_ord != Ordering::Equal;
+        for bi in 0..nb {
+            let b_idx = low_b + bi as i64;
+            let ba = big.get(&b_idx).unwrap_or(&zero_blk);
+            let sa = small.get(&b_idx).unwrap_or(&zero_blk);
+            for slot in 0..BLK {
+                let a = ba[slot] as u128;
+                let s = (sa[slot] as u128) + borrow;
+                if a >= s {
+                    diff[bi * BLK + slot] = (a - s) as u64;
+                    borrow = 0;
+                } else {
+                    diff[bi * BLK + slot] = ((1u128 << 64) + a - s) as u64;
+                    borrow = 1;
+                }
+            }
+        }
+        diff[nb * BLK] = carry_above - (borrow as u64);
+        let top_w = (0..nw).rev().find(|&i| diff[i] != 0);
+        match top_w {
+            None => match tail_ord {
+                Ordering::Less => {
+                    // Window cancelled to exactly `1 * 2^(low_b * 1024)` before
+                    // the borrow from the negative tail: preserve `carry_above = 1`
+                    // across any empty block(s) below `low_b`.
+                    top_b = low_b - 1;
+                    low_b = (top_b - win_blocks + 1).max(min_b);
+                    carry_above = 1;
+                }
+                Ordering::Greater => {
+                    let (Some(next_b), _) = compare_below(big, small, low_b) else {
+                        return (MpFloat::<N>::default(), 0);
+                    };
+                    top_b = next_b;
+                    low_b = (top_b - win_blocks + 1).max(min_b);
+                    carry_above = 0;
+                }
+                Ordering::Equal => return (MpFloat::<N>::default(), 0),
+            },
+            Some(tw) if !tail_nz || tw >= N + 1 => {
+                let scale = low_b * (BLK as i64) * 64;
+                if !tail_nz {
+                    return from_scaled_shifted_parts(r_neg, &diff[..=tw], scale);
+                }
+                let mut shifted = vec![0u64; tw + 2];
+                let mut prev = 1u64;
+                for i in 0..=tw {
+                    shifted[i] = (diff[i] << 1) | prev;
+                    prev = diff[i] >> 63;
+                }
+                let out_len = if prev != 0 {
+                    shifted[tw + 1] = prev;
+                    tw + 2
+                } else {
+                    tw + 1
+                };
+                return from_scaled_shifted_parts(r_neg, &shifted[..out_len], scale - 1);
+            }
+            Some(_) => {
+                if low_b == min_b {
+                    let scale = low_b * (BLK as i64) * 64;
+                    return from_scaled_shifted_parts(r_neg, &diff, scale);
+                }
+                low_b = (low_b - win_blocks).max(min_b);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dot_wide_sparse_dyn<const N: usize>(
+    shifted_out: bool,
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> Option<(MpFloat<N>, i64)> {
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    const BLK: usize = 16; // 1024 bits per block (~520 B per BTreeMap entry)
+    // Cap at 4_096 active blocks so even if carry propagation temporarily
+    // inserts an adjacent carry block for every spaced block at worst-case
+    // 50%-filled BTreeMap density plus both carry vectors, peak auxiliary
+    // memory stays strictly below the 16 MiB cap (<= ~8.5 MiB).
+    const MAX_BLOCKS: usize = 4_096;
+    // Bypass sparse accumulation for extreme generic widths where even a single
+    // `2*N`-limb product buffer or block span would threaten the 16 MiB budget.
+    if N > 1024 {
+        return None;
+    }
+
+    let mut blocks: BTreeMap<i64, ([u128; BLK], [u128; BLK])> = BTreeMap::new();
+    let two_p = 2 * MpFloat::<N>::PRECISION_BITS as i64;
+    let mut prod = vec![0u64; 2 * N];
+
+    let prune_blocks = |blocks: &mut BTreeMap<i64, ([u128; BLK], [u128; BLK])>| {
+        // Resolve carries across slots and adjacent blocks first so cross-slot
+        // or cross-block cancellations (e.g. pos[1]=1 vs neg[0]=2^64) normalize
+        // to canonical [0, 2^64) limbs before cancelling and dropping empty blocks.
+        let mut pos_carries: Vec<(i64, u128)> = Vec::new();
+        let mut neg_carries: Vec<(i64, u128)> = Vec::new();
+        for (&blk, (p, n)) in blocks.iter_mut() {
+            let mut cp = 0u128;
+            let mut cn = 0u128;
+            for i in 0..BLK {
+                let sp = p[i] + cp;
+                p[i] = sp & (u64::MAX as u128);
+                cp = sp >> 64;
+                let sn = n[i] + cn;
+                n[i] = sn & (u64::MAX as u128);
+                cn = sn >> 64;
+            }
+            if cp != 0 {
+                pos_carries.push((blk + 1, cp));
+            }
+            if cn != 0 {
+                neg_carries.push((blk + 1, cn));
+            }
+        }
+        let mut apply_carries = |carries: Vec<(i64, u128)>, is_neg: bool| {
+            for (mut blk, mut carry) in carries {
+                while carry != 0 {
+                    let entry = blocks.entry(blk).or_insert(([0u128; BLK], [0u128; BLK]));
+                    let arr = if is_neg { &mut entry.1 } else { &mut entry.0 };
+                    for slot in arr.iter_mut() {
+                        let s = *slot + (carry & (u64::MAX as u128));
+                        *slot = s & (u64::MAX as u128);
+                        carry = (carry >> 64) + (s >> 64);
+                        if carry == 0 {
+                            break;
+                        }
+                    }
+                    blk += 1;
+                }
+            }
+        };
+        apply_carries(pos_carries, false);
+        apply_carries(neg_carries, true);
+        blocks.retain(|_, (p, n)| {
+            let mut nz = false;
+            for i in 0..BLK {
+                if p[i] == n[i] {
+                    p[i] = 0;
+                    n[i] = 0;
+                } else if p[i] > n[i] {
+                    p[i] -= n[i];
+                    n[i] = 0;
+                    nz = true;
+                } else {
+                    n[i] -= p[i];
+                    p[i] = 0;
+                    nz = true;
+                }
+            }
+            nz
+        });
+    };
+
+    let mut overflowed = false;
+    visit(&mut |a, b| {
+        if a.kind.abs() != mpfr::REGULAR_KIND || b.kind.abs() != mpfr::REGULAR_KIND {
+            return true;
+        }
+        let e = a.exponent as i64 + b.exponent as i64;
+        let b_lo = e - two_p;
+        let t_w_lo = b_lo.div_euclid(64);
+        let sh = b_lo.rem_euclid(64) as u32;
+        unsafe {
+            gmp::mpn_mul(
+                prod.as_mut_ptr(),
+                a.limbs.as_ptr(),
+                N as _,
+                b.limbs.as_ptr(),
+                N as _,
+            );
+        }
+        let is_neg = (a.kind < 0) != (b.kind < 0);
+        let mut prev_hi = 0u64;
+        for k in 0..=2 * N {
+            let word = if k < 2 * N {
+                let v = prod[k];
+                if sh == 0 {
+                    v
+                } else {
+                    let w = (v << sh) | prev_hi;
+                    prev_hi = v >> (64 - sh);
+                    w
+                }
+            } else if sh == 0 {
+                0
+            } else {
+                prev_hi
+            };
+            if word == 0 {
+                continue;
+            }
+            let w = t_w_lo + k as i64;
+            let blk = w.div_euclid(BLK as i64);
+            let slot = w.rem_euclid(BLK as i64) as usize;
+            if blocks.len() >= MAX_BLOCKS && !blocks.contains_key(&blk) {
+                prune_blocks(&mut blocks);
+                if blocks.len() >= MAX_BLOCKS {
+                    overflowed = true;
+                    return false;
+                }
+            }
+            let entry = blocks.entry(blk).or_insert(([0u128; BLK], [0u128; BLK]));
+            if is_neg {
+                entry.1[slot] += word as u128;
+            } else {
+                entry.0[slot] += word as u128;
+            }
+            if entry.0[slot] == entry.1[slot] {
+                entry.0[slot] = 0;
+                entry.1[slot] = 0;
+            }
+        }
+        true
+    });
+    if overflowed {
+        return None;
+    }
+
+    // Resolve carries separately into exact non-zero `[u64; BLK]` maps for pos and neg.
+    let add_block_u128 = |map: &mut BTreeMap<i64, [u64; BLK]>, mut blk: i64, src: &[u128; BLK]| {
+        let mut carry = 0u128;
+        let dst = map.entry(blk).or_insert([0u64; BLK]);
+        for i in 0..BLK {
+            let s = (dst[i] as u128) + src[i] + carry;
+            dst[i] = s as u64;
+            carry = s >> 64;
+        }
+        while carry != 0 {
+            blk += 1;
+            let dst = map.entry(blk).or_insert([0u64; BLK]);
+            for i in 0..BLK {
+                let s = (dst[i] as u128) + (carry & (u64::MAX as u128));
+                dst[i] = s as u64;
+                carry = (carry >> 64) + (s >> 64);
+                if carry == 0 {
+                    break;
+                }
+            }
+        }
+    };
+    let mut pos_map: BTreeMap<i64, [u64; BLK]> = BTreeMap::new();
+    let mut neg_map: BTreeMap<i64, [u64; BLK]> = BTreeMap::new();
+    for (blk, (p, n)) in blocks {
+        if p.iter().any(|&v| v != 0) {
+            add_block_u128(&mut pos_map, blk, &p);
+        }
+        if n.iter().any(|&v| v != 0) {
+            add_block_u128(&mut neg_map, blk, &n);
+        }
+    }
+    pos_map.retain(|_, arr| arr.iter().any(|&v| v != 0));
+    neg_map.retain(|_, arr| arr.iter().any(|&v| v != 0));
+
+    // Compare `a` vs `b` strictly below `limit_blk` (or all blocks if `limit_blk == i64::MAX`),
+    // returning `(highest_diff_blk, Ordering)` without touching empty gaps.
+    let compare_below = |a: &BTreeMap<i64, [u64; BLK]>,
+                         b: &BTreeMap<i64, [u64; BLK]>,
+                         limit_blk: i64|
+     -> (Option<i64>, Ordering) {
+        let mut ia = a.range(..limit_blk).rev().peekable();
+        let mut ib = b.range(..limit_blk).rev().peekable();
+        let zero = [0u64; BLK];
+        loop {
+            let ka = ia.peek().map(|(&k, _)| k);
+            let kb = ib.peek().map(|(&k, _)| k);
+            let (k, va, vb) = match (ka, kb) {
+                (None, None) => return (None, Ordering::Equal),
+                (Some(a_k), None) => (a_k, ia.next().unwrap().1, &zero),
+                (None, Some(b_k)) => (b_k, &zero, ib.next().unwrap().1),
+                (Some(a_k), Some(b_k)) => match a_k.cmp(&b_k) {
+                    Ordering::Greater => (a_k, ia.next().unwrap().1, &zero),
+                    Ordering::Less => (b_k, &zero, ib.next().unwrap().1),
+                    Ordering::Equal => (a_k, ia.next().unwrap().1, ib.next().unwrap().1),
+                },
+            };
+            for i in (0..BLK).rev() {
+                if va[i] != vb[i] {
+                    return (Some(k), va[i].cmp(&vb[i]));
+                }
+            }
+        }
+    };
+
+    let (Some(mut top_b), ord) = compare_below(&pos_map, &neg_map, i64::MAX) else {
+        return Some((MpFloat::<N>::default(), 0));
+    };
+    let r_neg = ord == Ordering::Less;
+    let (big, small) = if r_neg {
+        (&neg_map, &pos_map)
+    } else {
+        (&pos_map, &neg_map)
+    };
+
+    // Walk downward from `top_b` over present blocks until the net top window
+    // holds at least `N + 2` nonzero limbs above `bot_b`, then incorporate the
+    // exact sign of the remaining tail `< bot_b` without materializing gaps.
+    let zero_blk = [0u64; BLK];
+    let min_blks = (N / BLK) + 3;
+    let mut carry_above = 0u64; // 0 or 1 from block just above `top_b`
+    loop {
+        let bot_b = top_b - (min_blks as i64) + 1;
+        let total_w = min_blks * BLK + 1;
+        let mut diff = vec![0u64; total_w];
+        let mut borrow = 0u128;
+        for step in 0..min_blks {
+            let b_idx = bot_b + step as i64;
+            let bv = big.get(&b_idx).unwrap_or(&zero_blk);
+            let sv = small.get(&b_idx).unwrap_or(&zero_blk);
+            for i in 0..BLK {
+                let a = bv[i] as u128;
+                let s = (sv[i] as u128) + borrow;
+                if a >= s {
+                    diff[step * BLK + i] = (a - s) as u64;
+                    borrow = 0;
+                } else {
+                    diff[step * BLK + i] = ((1u128 << 64) + a - s) as u64;
+                    borrow = 1;
+                }
+            }
+        }
+        diff[min_blks * BLK] = carry_above - (borrow as u64);
+
+        let (_, tail_ord) = compare_below(big, small, bot_b);
+        let sticky_needed = match tail_ord {
+            Ordering::Equal => false,
+            Ordering::Greater => true,
+            Ordering::Less => {
+                // Borrow 1 from bit 0 of `diff`; remaining tail is strictly in (0, 2^(bot_b*1024)).
+                let mut b1 = 1u128;
+                for slot in &mut diff {
+                    let cur = *slot as u128;
+                    if cur >= b1 {
+                        *slot = (cur - b1) as u64;
+                        break;
+                    } else {
+                        *slot = ((1u128 << 64) + cur - b1) as u64;
+                        b1 = 1;
+                    }
+                }
+                true
+            }
+        };
+        let top_w = (0..total_w).rev().find(|&i| diff[i] != 0);
+        match top_w {
+            None => match tail_ord {
+                Ordering::Less => {
+                    // `diff` was `1` before the borrow from negative tail: propagate
+                    // `carry_above = 1` into `bot_b - 1`.
+                    top_b = bot_b - 1;
+                    carry_above = 1;
+                }
+                Ordering::Greater => {
+                    let (Some(next_b), _) = compare_below(big, small, bot_b) else {
+                        return Some((MpFloat::<N>::default(), 0));
+                    };
+                    top_b = next_b;
+                    carry_above = 0;
+                }
+                Ordering::Equal => return Some((MpFloat::<N>::default(), 0)),
+            },
+            Some(tw) if tw >= N + 2 || tail_ord == Ordering::Equal => {
+                let scale = bot_b * (BLK as i64) * 64;
+                if !sticky_needed {
+                    return Some(if shifted_out {
+                        from_scaled_shifted_parts(r_neg, &diff[..=tw], scale)
+                    } else {
+                        (MpFloat::<N>::from_scaled_integer(r_neg, &diff[..=tw], scale), 0)
+                    });
+                }
+                // Shift left by 1 bit and set bit 0 to represent exact positive sticky remainder.
+                let mut shifted = vec![0u64; tw + 2];
+                let mut prev = 1u64; // bit 0 sticky = 1
+                for i in 0..=tw {
+                    shifted[i] = (diff[i] << 1) | prev;
+                    prev = diff[i] >> 63;
+                }
+                let out_len = if prev != 0 {
+                    shifted[tw + 1] = prev;
+                    tw + 2
+                } else {
+                    tw + 1
+                };
+                return Some(if shifted_out {
+                    from_scaled_shifted_parts(r_neg, &shifted[..out_len], scale - 1)
+                } else {
+                    (
+                        MpFloat::<N>::from_scaled_integer(r_neg, &shifted[..out_len], scale - 1),
+                        0,
+                    )
+                });
+            }
+            Some(_) => {
+                // Rare deep borrow chain leaving `< N + 2` limbs above a nonzero tail:
+                // hand off to `dot_wide_o1`.
+                return None;
+            }
+        }
+    }
+}
+
+/// Exact single-rounded dot product over arbitrary finite exponent spreads in
+/// O(N) memory for ANY precision `N >= 1`. Scans top-down in fixed windows of
+/// `WIN = (8 * N).max(256)` words and certifies exact `RNDN` termination via
+/// monotonicity of `[R - B, R + B]`, resolving exact-midpoint ties with an
+/// O(N)-memory tail-sign pass.
+#[cold]
+#[inline(never)]
+fn dot_wide_o1_dyn<const N: usize>(
+    shifted_out: bool,
+    emax: i64,
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> (MpFloat<N>, i64) {
+    let win: usize = (8 * N).max(256);
+    const HEAD: usize = 4;
+    let slots: usize = win + HEAD;
+
+    #[inline]
+    fn mp_bits_eq<const N: usize>(a: &MpFloat<N>, b: &MpFloat<N>) -> bool {
+        a.kind == b.kind && a.exponent == b.exponent && a.limbs == b.limbs
+    }
+
+    fn resolve_pos_neg(pos: &[u128], neg: &[u128]) -> (bool, Vec<u64>, usize) {
+        let slots = pos.len();
+        let mut pu = vec![0u64; slots];
+        let mut nu = vec![0u64; slots];
+        let mut c_p = 0u128;
+        let mut c_n = 0u128;
+        for i in 0..slots {
+            let sp = pos[i] + c_p;
+            pu[i] = sp as u64;
+            c_p = sp >> 64;
+            let sn = neg[i] + c_n;
+            nu[i] = sn as u64;
+            c_n = sn >> 64;
+        }
+        let mut top = slots;
+        while top > 0 && pu[top - 1] == nu[top - 1] {
+            top -= 1;
+        }
+        if top == 0 {
+            return (false, vec![0u64; slots], 0);
+        }
+        let r_neg = nu[top - 1] > pu[top - 1];
+        let (hi, lo) = if r_neg { (&nu, &pu) } else { (&pu, &nu) };
+        let mut mag = vec![0u64; slots];
+        let mut borrow = 0u128;
+        for i in 0..top {
+            let a = hi[i] as u128;
+            let b = (lo[i] as u128) + borrow;
+            if a >= b {
+                mag[i] = (a - b) as u64;
+                borrow = 0;
+            } else {
+                mag[i] = ((1u128 << 64) + a - b) as u64;
+                borrow = 1;
+            }
+        }
+        let mut len = top;
+        while len > 0 && mag[len - 1] == 0 {
+            len -= 1;
+        }
+        (r_neg, mag, len)
+    }
+
+    fn mag_gt_u128(mag: &[u64], len: usize, rhs: u128) -> bool {
+        if len > 2 {
+            return true;
+        }
+        let v = match len {
+            0 => 0u128,
+            1 => mag[0] as u128,
+            _ => (mag[0] as u128) | ((mag[1] as u128) << 64),
+        };
+        v > rhs
+    }
+
+    fn add_sub_u128_signed(
+        r_neg: bool,
+        mag: &[u64],
+        len: usize,
+        delta: u128,
+        add: bool,
+    ) -> (bool, Vec<u64>, usize) {
+        let slots = mag.len();
+        let mut out = mag.to_vec();
+        let same_sign = (!r_neg && add) || (r_neg && !add);
+        if same_sign {
+            let mut carry = delta;
+            let mut i = 0;
+            while carry != 0 && i < slots {
+                let s = (out[i] as u128) + (carry & (u64::MAX as u128));
+                out[i] = s as u64;
+                carry = (carry >> 64) + (s >> 64);
+                i += 1;
+            }
+            let mut out_len = len.max(i);
+            while out_len > 0 && out[out_len - 1] == 0 {
+                out_len -= 1;
+            }
+            return (r_neg, out, out_len);
+        }
+        let ge = len > 2
+            || (len == 2 && (((mag[1] as u128) << 64) | (mag[0] as u128)) >= delta)
+            || (len == 1 && (mag[0] as u128) >= delta)
+            || (len == 0 && delta == 0);
+        if ge {
+            let mut borrow = delta;
+            let mut i = 0;
+            while borrow != 0 && i < len {
+                let lo_b = borrow & (u64::MAX as u128);
+                let hi_b = borrow >> 64;
+                let cur = out[i] as u128;
+                if cur >= lo_b {
+                    out[i] = (cur - lo_b) as u64;
+                    borrow = hi_b;
+                } else {
+                    out[i] = ((1u128 << 64) + cur - lo_b) as u64;
+                    borrow = hi_b + 1;
+                }
+                i += 1;
+            }
+            let mut out_len = len;
+            while out_len > 0 && out[out_len - 1] == 0 {
+                out_len -= 1;
+            }
+            (if out_len == 0 { false } else { r_neg }, out, out_len)
+        } else {
+            let cur = match len {
+                0 => 0u128,
+                1 => mag[0] as u128,
+                _ => (mag[0] as u128) | ((mag[1] as u128) << 64),
+            };
+            let diff = delta - cur;
+            out.fill(0);
+            out[0] = diff as u64;
+            out[1] = (diff >> 64) as u64;
+            let out_len = if out[1] != 0 {
+                2
+            } else if out[0] != 0 {
+                1
+            } else {
+                0
+            };
+            (!r_neg, out, out_len)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_window<const N: usize>(
+        visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+        slots: usize,
+        w_lo: i64,
+        prev_bound: i64,
+        init_neg: bool,
+        init_mag: &[u64],
+        init_w_lo: i64,
+        prod: &mut [u64],
+    ) -> (bool, Vec<u64>, usize, u128, i64) {
+        let mut pos = vec![0u128; slots];
+        let mut neg = vec![0u128; slots];
+        if !init_mag.is_empty() {
+            let off = (init_w_lo - w_lo) as usize;
+            let dst = if init_neg { &mut neg } else { &mut pos };
+            for (k, &w) in init_mag.iter().enumerate() {
+                dst[off + k] = w as u128;
+            }
+        }
+        let mut rem_count = 0u128;
+        let mut next_below_w = i64::MIN;
+        let two_p = 2 * MpFloat::<N>::PRECISION_BITS as i64;
+        visit(&mut |a, b| {
+            if a.kind.abs() != mpfr::REGULAR_KIND || b.kind.abs() != mpfr::REGULAR_KIND {
+                return true;
+            }
+            let e = a.exponent as i64 + b.exponent as i64;
+            let b_lo = e - two_p;
+            let b_hi = e - 1;
+            let t_w_lo = b_lo.div_euclid(64);
+            let t_w_hi = b_hi.div_euclid(64);
+            if t_w_lo >= prev_bound {
+                return true;
+            }
+            if t_w_hi < w_lo {
+                rem_count += 1;
+                next_below_w = next_below_w.max(t_w_hi);
+                return true;
+            }
+            unsafe {
+                gmp::mpn_mul(
+                    prod.as_mut_ptr(),
+                    a.limbs.as_ptr(),
+                    N as _,
+                    b.limbs.as_ptr(),
+                    N as _,
+                );
+            }
+            let sh = b_lo.rem_euclid(64) as u32;
+            let dst = if (a.kind < 0) != (b.kind < 0) {
+                &mut neg
+            } else {
+                &mut pos
+            };
+            let mut has_lower = false;
+            let mut prev_hi = 0u64;
+            for k in 0..=2 * N {
+                let word = if k < 2 * N {
+                    let v = prod[k];
+                    if sh == 0 {
+                        v
+                    } else {
+                        let w = (v << sh) | prev_hi;
+                        prev_hi = v >> (64 - sh);
+                        w
+                    }
+                } else if sh == 0 {
+                    0
+                } else {
+                    prev_hi
+                };
+                if word == 0 {
+                    continue;
+                }
+                let w = t_w_lo + k as i64;
+                if w >= prev_bound {
+                    continue;
+                }
+                if w >= w_lo {
+                    dst[(w - w_lo) as usize] += word as u128;
+                } else {
+                    has_lower = true;
+                }
+            }
+            if has_lower {
+                rem_count += 1;
+                next_below_w = next_below_w.max(w_lo - 1);
+            }
+            true
+        });
+        let (r_neg, r_mag, r_len) = resolve_pos_neg(&pos, &neg);
+        (r_neg, r_mag, r_len, rem_count, next_below_w)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_sign_below<const N: usize>(
+        visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+        win: usize,
+        slots: usize,
+        mut prev_bound: i64,
+        mut next_below_w: i64,
+        mut init_neg: bool,
+        mut init_mag: Vec<u64>,
+        mut init_len: usize,
+        mut init_w_lo: i64,
+        prod: &mut [u64],
+    ) -> i8 {
+        loop {
+            let w_lo = if init_len == 0 {
+                (next_below_w + 1) - win as i64
+            } else {
+                let step = (win - init_len - 2) as i64;
+                init_w_lo - step
+            };
+            let (r_neg, r_mag, r_len, rem_count, nbw) = eval_window(
+                visit,
+                slots,
+                w_lo,
+                prev_bound,
+                init_neg,
+                &init_mag[..init_len],
+                init_w_lo,
+                prod,
+            );
+            if rem_count == 0 {
+                return if r_len == 0 {
+                    0
+                } else if r_neg {
+                    -1
+                } else {
+                    1
+                };
+            }
+            if mag_gt_u128(&r_mag, r_len, rem_count) {
+                return if r_neg { -1 } else { 1 };
+            }
+            prev_bound = w_lo;
+            next_below_w = nbw;
+            init_neg = r_neg;
+            init_mag = r_mag;
+            init_len = r_len;
+            init_w_lo = w_lo;
+        }
+    }
+
+    let p_bits = MpFloat::<N>::PRECISION_BITS;
+    let mut prev_bound = i64::MAX;
+    let mut w_lo = ((emax - 1).div_euclid(64) + 1) - win as i64;
+    let mut init_neg = false;
+    let mut init_mag = vec![0u64; slots];
+    let mut init_len = 0usize;
+    let mut init_w_lo = w_lo;
+    let mut prod = vec![0u64; 2 * N];
+
+    let to_val = |neg: bool, mag: &[u64], len: usize, scale: i64| -> (MpFloat<N>, i64) {
+        if len == 0 {
+            (MpFloat::<N>::default(), 0)
+        } else if shifted_out {
+            from_scaled_shifted_parts(neg, &mag[..len], scale)
+        } else {
+            (MpFloat::<N>::from_scaled_integer(neg, &mag[..len], scale), 0)
+        }
+    };
+
+    loop {
+        let (r_neg, r_mag, r_len, rem_count, next_below_w) = eval_window(
+            visit,
+            slots,
+            w_lo,
+            prev_bound,
+            init_neg,
+            &init_mag[..init_len],
+            init_w_lo,
+            &mut prod,
+        );
+        if rem_count == 0 {
+            return to_val(r_neg, &r_mag, r_len, w_lo * 64);
+        }
+        let (lo_neg, lo_mag, lo_len) = add_sub_u128_signed(r_neg, &r_mag, r_len, rem_count, false);
+        let (hi_neg, hi_mag, hi_len) = add_sub_u128_signed(r_neg, &r_mag, r_len, rem_count, true);
+        let (f_lo, sh_lo) = to_val(lo_neg, &lo_mag, lo_len, w_lo * 64);
+        let (f_hi, sh_hi) = to_val(hi_neg, &hi_mag, hi_len, w_lo * 64);
+        if sh_lo == sh_hi && mp_bits_eq(&f_lo, &f_hi) {
+            return (f_lo, sh_lo);
+        }
+        if r_len == 0 {
+            prev_bound = w_lo;
+            w_lo = (next_below_w + 1) - win as i64;
+            init_len = 0;
+            init_w_lo = w_lo;
+            continue;
+        }
+        let r_msb_local = (r_len - 1) * 64 + (63 - r_mag[r_len - 1].leading_zeros() as usize);
+        if r_msb_local >= 128 + p_bits + 2 {
+            let mid_bit = r_msb_local - p_bits - 1;
+            let half_word = (mid_bit - 1) / 64;
+            let half_shift = (mid_bit - 1) % 64;
+            let round_up_mag = ((r_mag[half_word] >> half_shift) & 1) != 0;
+            let mw = mid_bit / 64;
+            let ms = mid_bit % 64;
+            let low_mask = if ms == 0 { 0u64 } else { (1u64 << ms) - 1 };
+
+            let mut m_mag = r_mag.clone();
+            for slot in &mut m_mag[..mw] {
+                *slot = 0;
+            }
+            m_mag[mw] &= !low_mask;
+
+            let mut delta_mag = vec![0u64; slots];
+            let delta_neg;
+            if !round_up_mag {
+                for i in 0..mw {
+                    delta_mag[i] = r_mag[i];
+                }
+                delta_mag[mw] = r_mag[mw] & low_mask;
+                delta_neg = r_neg;
+            } else {
+                let mut carry = 1u64 << ms;
+                let mut i = mw;
+                while carry != 0 && i < slots {
+                    let s = (m_mag[i] as u128) + (carry as u128);
+                    m_mag[i] = s as u64;
+                    carry = (s >> 64) as u64;
+                    i += 1;
+                }
+                let mut borrow = 0u128;
+                for i in 0..mw {
+                    let b = (r_mag[i] as u128) + borrow;
+                    if b == 0 {
+                        delta_mag[i] = 0;
+                        borrow = 0;
+                    } else {
+                        delta_mag[i] = ((1u128 << 64) - b) as u64;
+                        borrow = 1;
+                    }
+                }
+                let target_w = 1u128 << ms;
+                let sub_w = ((r_mag[mw] & low_mask) as u128) + borrow;
+                delta_mag[mw] = (target_w - sub_w) as u64;
+                delta_neg = !r_neg;
+            }
+            let mut m_len = slots;
+            while m_len > 0 && m_mag[m_len - 1] == 0 {
+                m_len -= 1;
+            }
+            let mut delta_len = mw + 1;
+            while delta_len > 0 && delta_mag[delta_len - 1] == 0 {
+                delta_len -= 1;
+            }
+            let s = exact_sign_below(
+                visit,
+                win,
+                slots,
+                w_lo,
+                next_below_w,
+                delta_neg,
+                delta_mag,
+                delta_len,
+                w_lo,
+                &mut prod,
+            );
+            return if s < 0 {
+                (f_lo, sh_lo)
+            } else if s > 0 {
+                (f_hi, sh_hi)
+            } else {
+                to_val(r_neg, &m_mag, m_len, w_lo * 64)
+            };
+        }
+        let step = (win - r_len - 2) as i64;
+        prev_bound = w_lo;
+        init_neg = r_neg;
+        init_mag = r_mag;
+        init_len = r_len;
+        init_w_lo = w_lo;
+        w_lo -= step;
+    }
 }
 
 /// Exact dot over two equal-length slices: one exponent scan, one
@@ -544,7 +1746,15 @@ fn window_dot<'a, const N: usize>(
                     if (x.exponent as i64).checked_add(y.exponent as i64).is_none() {
                         break None;
                     }
-                    break widen(pos, neg, base, term, pairs);
+                    let mut visit_rest =
+                        |emit: &mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool| {
+                            for (a, b) in pairs.clone() {
+                                if !emit(a, b) {
+                                    break;
+                                }
+                            }
+                        };
+                    break widen_dyn::<N>(pos, neg, base, term, &mut visit_rest);
                 }
             } else if kind * kind < FINITE {
                 break None;
@@ -569,24 +1779,36 @@ fn window_dot<'a, const N: usize>(
 /// once. `None` for a non-finite term or a span beyond the accumulator bound.
 #[cold]
 #[inline(never)]
-fn widen<'a, const N: usize>(
+fn widen_dyn<const N: usize>(
     pos: &[u64],
     neg: &[u64],
     base: i64,
-    first: Pair<'a, N>,
-    rest: impl Iterator<Item = Pair<'a, N>> + Clone,
+    first: Pair<'_, N>,
+    visit_rest: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
 ) -> Option<MpFloat<N>> {
-    let terms = std::iter::once(first).chain(rest);
     let (mut emin, mut emax) = (i64::MAX, i64::MIN);
-    for (x, y) in terms.clone() {
+    let mut ok_scan = true;
+    let mut scan_pair = |x: &MpFloat<N>, y: &MpFloat<N>| -> bool {
         let k = (x.kind * y.kind).pow(2);
         if k == BOTH {
-            let e = (x.exponent as i64).checked_add(y.exponent as i64)?;
+            let Some(e) = (x.exponent as i64).checked_add(y.exponent as i64) else {
+                ok_scan = false;
+                return false;
+            };
             emin = emin.min(e);
             emax = emax.max(e);
         } else if k < FINITE {
-            return None;
+            ok_scan = false;
+            return false;
         }
+        true
+    };
+    if !scan_pair(first.0, first.1) {
+        return None;
+    }
+    visit_rest(&mut scan_pair);
+    if !ok_scan {
+        return None;
     }
     // The window's sums fill `pos.len()` limbs from bit `base - lo`.
     let lo = emin.min(base);
@@ -606,16 +1828,25 @@ fn widen<'a, const N: usize>(
         add_shifted(scratch.pos.as_mut_ptr().add(limb), pos, shift);
         add_shifted(scratch.neg.as_mut_ptr().add(limb), neg, shift);
     }
-    let regular = terms.filter(|(x, y)| (x.kind * y.kind).pow(2) == BOTH);
-    add_terms(
+    let mut visit_all = |emit: &mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool| {
+        if emit(first.0, first.1) {
+            visit_rest(emit);
+        }
+    };
+    let ok = add_terms_dyn::<N>(
         &mut scratch.pos,
         &mut scratch.neg,
         lo,
+        hi,
         len,
         N <= INLINE_N,
-        regular,
+        &mut visit_all,
     );
-    let out = round_slots(&mut scratch.pos, &mut scratch.neg, lo);
+    let out = if ok {
+        round_slots(&mut scratch.pos, &mut scratch.neg, lo)
+    } else {
+        None
+    };
     let _ = SCRATCH.try_with(|s| {
         if let Ok(mut slot) = s.try_borrow_mut() {
             *slot = scratch;
@@ -2592,11 +3823,9 @@ pub(crate) fn dot_slices_chunked<'a, const N: usize>(
             .pop()
             .unwrap_or_else(|| (vec![0u128; len], vec![0u128; len]));
         let r = k * size..((k + 1) * size).min(a.len());
-        let terms = a[r.clone()]
-            .iter()
-            .zip(&b[r])
-            .filter(|(x, y)| regular(x.kind) && regular(y.kind));
-        add_terms(&mut pos, &mut neg, emin, len, N <= INLINE_N, terms);
+        let terms = a[r.clone()].iter().zip(&b[r]);
+        let ok = add_terms(&mut pos, &mut neg, emin, emax, len, N <= INLINE_N, terms);
+        debug_assert!(ok);
         pool.lock().unwrap().push((pos, neg));
         done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
@@ -2620,6 +3849,80 @@ fn acc_len<const N: usize>(emin: i64, emax: i64) -> Option<usize> {
     (len <= MAX_ACC_LIMBS).then_some(len)
 }
 
+#[inline(never)]
+fn accumulate_dyn<const N: usize>(
+    pos: &mut Vec<u128>,
+    neg: &mut Vec<u128>,
+    emin: i64,
+    emax: i64,
+    inline: bool,
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> Option<MpFloat<N>> {
+    let len = acc_len::<N>(emin, emax)?;
+    for acc in [&mut *pos, &mut *neg] {
+        acc.clear();
+        acc.resize(len, 0);
+    }
+    if !add_terms_dyn::<N>(pos, neg, emin, emax, len, inline, visit) {
+        return None;
+    }
+    round_slots(pos, neg, emin)
+}
+
+#[inline(never)]
+fn add_terms_dyn<const N: usize>(
+    pos: &mut [u128],
+    neg: &mut [u128],
+    emin: i64,
+    emax: i64,
+    len: usize,
+    inline: bool,
+    visit: &mut dyn FnMut(&mut dyn FnMut(&MpFloat<N>, &MpFloat<N>) -> bool),
+) -> bool {
+    if pos.len() < len || neg.len() < len {
+        return false;
+    }
+    let accs = [pos.as_mut_ptr(), neg.as_mut_ptr()];
+    let mut scratch = [0u64; 2 * MAX_N];
+    let mut ok = true;
+    visit(&mut |a, b| {
+        let ak = a.kind.abs();
+        let bk = b.kind.abs();
+        if ak == mpfr::REGULAR_KIND && bk == mpfr::REGULAR_KIND {
+            let Some(e) = (a.exponent as i64).checked_add(b.exponent as i64) else {
+                ok = false;
+                return false;
+            };
+            if e < emin || e > emax {
+                ok = false;
+                return false;
+            }
+            let Some(diff) = e.checked_sub(emin) else {
+                ok = false;
+                return false;
+            };
+            if diff < 0 {
+                ok = false;
+                return false;
+            }
+            let limb = (diff as usize) / 64;
+            if limb.checked_add(2 * N).is_none_or(|end| end >= len) {
+                ok = false;
+                return false;
+            }
+            unsafe { add_term::<N>(accs, emin, len, inline, (a, b), &mut scratch) };
+        } else if !((ak == mpfr::ZERO_KIND
+            && (bk == mpfr::ZERO_KIND || bk == mpfr::REGULAR_KIND))
+            || (bk == mpfr::ZERO_KIND && ak == mpfr::REGULAR_KIND))
+        {
+            ok = false;
+            return false;
+        }
+        true
+    });
+    ok
+}
+
 fn accumulate<'a, const N: usize>(
     pos: &mut Vec<u128>,
     neg: &mut Vec<u128>,
@@ -2633,27 +3936,64 @@ fn accumulate<'a, const N: usize>(
         acc.clear();
         acc.resize(len, 0);
     }
-    add_terms(pos, neg, emin, len, inline, terms);
+    if !add_terms(pos, neg, emin, emax, len, inline, terms) {
+        return None;
+    }
     round_slots(pos, neg, emin)
 }
 
 /// Add every term's exact product into the `len`-slot accumulators.
+///
+/// Enforces runtime bounds (`emin <= e <= emax` and `limb + 2*N < len`) and
+/// finiteness before unsafe pointer arithmetic so even a stateful `Clone`
+/// iterator whose second pass disagrees with the first pass can neither write
+/// out of bounds nor exhaust carry headroom in release builds.
 fn add_terms<'a, const N: usize>(
     pos: &mut [u128],
     neg: &mut [u128],
     emin: i64,
+    emax: i64,
     len: usize,
     inline: bool,
     terms: impl Iterator<Item = Pair<'a, N>> + Clone,
-) {
-    debug_assert!(pos.len() >= len && neg.len() >= len);
+) -> bool {
+    if pos.len() < len || neg.len() < len {
+        return false;
+    }
     let accs = [pos.as_mut_ptr(), neg.as_mut_ptr()];
     // One product buffer per dot; every term overwrites its limbs.
     let mut scratch = [0u64; 2 * MAX_N];
-    for term in terms {
-        // SAFETY: both accumulators hold `len` slots and are distinct.
-        unsafe { add_term::<N>(accs, emin, len, inline, term, &mut scratch) };
+    for (a, b) in terms {
+        let ak = a.kind.abs();
+        let bk = b.kind.abs();
+        if ak == mpfr::REGULAR_KIND && bk == mpfr::REGULAR_KIND {
+            let Some(e) = (a.exponent as i64).checked_add(b.exponent as i64) else {
+                return false;
+            };
+            if e < emin || e > emax {
+                return false;
+            }
+            let Some(diff) = e.checked_sub(emin) else {
+                return false;
+            };
+            if diff < 0 {
+                return false;
+            }
+            let limb = (diff as usize) / 64;
+            if limb.checked_add(2 * N).is_none_or(|end| end >= len) {
+                return false;
+            }
+            // SAFETY: both accumulators hold `len` distinct slots and
+            // `emin <= e <= emax` with `limb + 2 * N < len` was just verified.
+            unsafe { add_term::<N>(accs, emin, len, inline, (a, b), &mut scratch) };
+        } else if !((ak == mpfr::ZERO_KIND
+            && (bk == mpfr::ZERO_KIND || bk == mpfr::REGULAR_KIND))
+            || (bk == mpfr::ZERO_KIND && ak == mpfr::REGULAR_KIND))
+        {
+            return false;
+        }
     }
+    true
 }
 
 /// Add one regular term's exact product into `accs[0]` (positive) or
@@ -2839,8 +4179,11 @@ where
             *r = (r.0.min(s.0), r.1.max(s.1), r.2 && s.2);
         }
     }
-    let out = sum_outputs::<N, I, false>(&range, chunks, terms, par_for)
-        .expect("scanned exponent ranges hold every term");
+    let Some(out) = sum_outputs::<N, I, false>(&range, chunks, terms, par_for) else {
+        // Non-repeatable callback changed exponents or finiteness between the
+        // scan and accumulation pass: fall back to a single-pass safe path.
+        return mpfr_outputs(vec![None; outputs], chunks, terms);
+    };
     if out.iter().zip(&range).any(|(v, r)| v.is_none() && r.2) {
         mpfr_outputs(out, chunks, terms)
     } else {
@@ -2869,7 +4212,9 @@ where
     for (value, pairs) in out.iter_mut().zip(pending) {
         if let Some(pairs) = pairs {
             if pairs.iter().all(|(a, b)| finite(a) && finite(b)) {
-                *value = Some(dot_mpfr(pairs, |_| unreachable!("finite output")));
+                *value = Some(dot_mpfr(pairs.iter().copied(), |_| {
+                    unreachable!("finite output")
+                }));
             }
         }
     }
@@ -2950,21 +4295,34 @@ where
         for (k, x, y) in terms(c) {
             let (s, len, emin, emax) = slots[k];
             if !(regular(x.kind) && regular(y.kind)) {
-                miss |= GUARD && !zero_product(x, y);
+                if !zero_product(x, y) && (GUARD || len > 0) {
+                    miss = true;
+                }
                 continue;
             }
-            if GUARD {
-                let e = x.exponent as i64 + y.exponent as i64;
-                if e < emin || e > emax {
+            let Some(e) = (x.exponent as i64).checked_add(y.exponent as i64) else {
+                if GUARD || len > 0 {
                     miss = true;
-                    continue;
                 }
-            } else if len == 0 {
+                continue;
+            };
+            if !GUARD && len == 0 {
+                continue;
+            }
+            if e < emin || e > emax {
+                miss = true;
+                continue;
+            }
+            let Some(diff) = e.checked_sub(emin) else {
+                miss = true;
+                continue;
+            };
+            if diff < 0 || (diff as usize) / 64 + 2 * N >= len {
+                miss = true;
                 continue;
             }
             // SAFETY: output k owns `len` slots at `s` in both accumulators,
-            // sized by `acc_len` over a range holding this term's exponent
-            // sum (checked above, or scanned from these terms).
+            // and `0 <= diff` with `diff/64 + 2*N < len` was just verified at runtime.
             unsafe {
                 let accs = [pos.as_mut_ptr().add(s), neg.as_mut_ptr().add(s)];
                 add_term::<N>(accs, emin, len, N <= INLINE_N, (x, y), &mut scratch);

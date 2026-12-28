@@ -567,9 +567,9 @@ mod tests {
         let before = solver.data.b.clone();
         assert!(solver.update_b(&(vec![0, 4], vec![zero, one])).is_err());
         assert_eq!(solver.data.b, before);
-        assert_eq!(solver.data.boost_input.as_ref().unwrap().b, raw);
+        assert_eq!(solver.data.boost_input.as_ref().unwrap().b(), raw.as_slice());
         solver.update_q(&(vec![0], vec![-one - one])).unwrap();
-        assert_eq!(solver.data.boost_input.as_ref().unwrap().q, [-one - one]);
+        assert_eq!(solver.data.boost_input.as_ref().unwrap().q(), [-one - one]);
 
         // After a partial update L(1, 0, 0) rounds to an exact boundary
         // ray. Its inverse is feasible in Q3, but violates Ax + s = b.
@@ -581,12 +581,13 @@ mod tests {
         let eq = &solver.data.equilibration;
         eq.apply_row_boost(&mut v.s);
         eq.apply_row_unboost_cone(&mut v.s);
-        assert!(solver
-            .data
-            .boost_input
-            .as_ref()
-            .unwrap()
-            .measure(&v, &mut solver.info));
+        assert!(solver.data.measure_boost_input(
+            &v.x,
+            &v.s,
+            &v.z,
+            None,
+            &mut solver.info,
+        ));
         assert!(solver.info.res_primal > one.scale_pow2(-3));
         assert_eq!(solver.info.gap_abs, zero);
     }

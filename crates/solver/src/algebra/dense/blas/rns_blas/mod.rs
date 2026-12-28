@@ -237,7 +237,36 @@ fn reduce_slice(values: &mut [f64], p: f64, pinv: f64) {
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn wide(values: &mut [f64], p: f64, pinv: f64) {
-            body::<true>(values, p, pinv);
+            use std::arch::x86_64::{
+                _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+                _mm256_add_pd, _mm256_and_pd, _mm256_cmp_pd, _mm256_fnmadd_pd, _mm256_loadu_pd,
+                _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+            };
+            let vp = _mm256_set1_pd(p);
+            let vpinv = _mm256_set1_pd(pinv);
+            let vhalf = _mm256_set1_pd(0.5 * p);
+            let vnhalf = _mm256_set1_pd(-0.5 * p);
+            let mut ptr = values.as_mut_ptr();
+            let mut rem = values.len();
+            while rem >= 4 {
+                let v = unsafe { _mm256_loadu_pd(ptr) };
+                let q = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                    _mm256_mul_pd(v, vpinv),
+                );
+                let r = _mm256_fnmadd_pd(q, vp, v);
+                let gt = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(r, vhalf), vp);
+                let lt = _mm256_and_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(r, vnhalf), vp);
+                let r = _mm256_add_pd(_mm256_sub_pd(r, gt), lt);
+                unsafe { _mm256_storeu_pd(ptr, r) };
+                ptr = unsafe { ptr.add(4) };
+                rem -= 4;
+            }
+            for i in 0..rem {
+                unsafe {
+                    let v = ptr.add(i);
+                    *v = reduce_with_fma::<true>(*v, p, pinv);
+                }
+            }
         }
         // SAFETY: CPU supports AVX2 and FMA.
         return unsafe { wide(values, p, pinv) };
@@ -295,7 +324,36 @@ fn residue_product_slice(dst: &mut [f64], a: &[f64], b: &[f64], p: f64, pinv: f6
     if avx2_fma() {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn wide(dst: &mut [f64], a: &[f64], b: &[f64], p: f64, pinv: f64) {
-            body::<true>(dst, a, b, p, pinv);
+            use std::arch::x86_64::{
+                _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, _mm256_fnmadd_pd, _mm256_loadu_pd,
+                _mm256_mul_pd, _mm256_round_pd, _mm256_set1_pd, _mm256_storeu_pd,
+            };
+            let n = dst.len().min(a.len()).min(b.len());
+            let vp = _mm256_set1_pd(p);
+            let vpinv = _mm256_set1_pd(pinv);
+            let mut dp = dst.as_mut_ptr();
+            let mut ap = a.as_ptr();
+            let mut bp = b.as_ptr();
+            let mut rem = n;
+            while rem >= 4 {
+                let vx = unsafe { _mm256_loadu_pd(ap) };
+                let vy = unsafe { _mm256_loadu_pd(bp) };
+                let v = _mm256_mul_pd(vx, vy);
+                let q = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                    _mm256_mul_pd(v, vpinv),
+                );
+                let r = _mm256_fnmadd_pd(q, vp, v);
+                unsafe { _mm256_storeu_pd(dp, r) };
+                dp = unsafe { dp.add(4) };
+                ap = unsafe { ap.add(4) };
+                bp = unsafe { bp.add(4) };
+                rem -= 4;
+            }
+            for i in 0..rem {
+                unsafe {
+                    *dp.add(i) = residue_product_with_fma::<true>(*ap.add(i), *bp.add(i), p, pinv);
+                }
+            }
         }
         // SAFETY: CPU supports AVX2 and FMA.
         return unsafe { wide(dst, a, b, p, pinv) };
@@ -1051,8 +1109,8 @@ mod panel;
 pub use encode::ResidueCache;
 pub(super) use congruence::{congruence, diag_congruence, svec_quadratic, symmetric_bilinear};
 pub(super) use gemm::{
-    gemm, gemm_blocks_upper, syr2k_upper, syrk_panels, syrk_rows_upper,
-    syrk_rows_upper_packed_columns,
+    gemm, gemm_blocks_upper, syr2k_upper, syrk_admissible, syrk_panels, syrk_rows_upper,
+    syrk_rows_upper_packed_columns, SyrkAdmission,
 };
 pub(super) use panel::PanelResidues;
 

@@ -370,11 +370,55 @@ fn reduce_bidiagonal_panel<const N: usize>(
         }
         let cols_rem = bn - j - 1;
         let parts = tasks((2 * cols_rem * v_len) as u128 * w::<N>(), cols_rem);
-        if parts > 1 {
+        let c_slice = &c_pair[..2 * j];
+        let used_rns = cols_rem >= 16
+            && v_len >= 16
+            && panel_rns.as_mut().is_some_and(|pr| {
+                pr.matvec_t_sub(
+                    j,
+                    bm,
+                    j + 1,
+                    bn,
+                    v_buf,
+                    &mut y_mat[j + 1 + y_col_off..bn + y_col_off],
+                )
+            });
+        if used_rns {
+            if parts > 1 && !c_slice.is_empty() {
+                let yu_ro: &[F<N>] = yu_row;
+                let (_, y_cur_all) = y_mat.split_at_mut(y_col_off);
+                let y_cur = &mut y_cur_all[j + 1..bn];
+                y_cur
+                    .par_iter_mut()
+                    .with_min_len(cols_rem.div_ceil(parts))
+                    .enumerate()
+                    .for_each(|(idx, dst)| {
+                        let c = j + 1 + idx;
+                        let row_off = c * row_stride;
+                        *dst = (*dst
+                            + F::dot_slices(&yu_ro[row_off..row_off + c_slice.len()], c_slice))
+                            * tau_q;
+                    });
+                for c in j + 1..bn {
+                    yu_row[c * row_stride + 2 * j] = y_mat[c + y_col_off];
+                }
+            } else {
+                for c in j + 1..bn {
+                    let mut val = y_mat[c + y_col_off];
+                    if !c_slice.is_empty() {
+                        let row_off = c * row_stride;
+                        val += F::dot_slices(&yu_row[row_off..row_off + c_slice.len()], c_slice);
+                    }
+                    let y_val = val * tau_q;
+                    y_mat[c + y_col_off] = y_val;
+                    yu_row[c * row_stride + 2 * j] = y_val;
+                }
+            }
+        } else if parts > 1 {
             let a_ro: &[F<N>] = a;
             let v_ro: &[F<N>] = v_buf;
             let yu_ro: &[F<N>] = yu_row;
-            let c_ro: &[F<N>] = &c_pair[..2 * j];
+            let c_ro: &[F<N>] = c_slice;
             let (_, y_cur_all) = y_mat.split_at_mut(y_col_off);
             let y_cur = &mut y_cur_all[j + 1..bn];
             y_cur
@@ -395,42 +439,16 @@ fn reduce_bidiagonal_panel<const N: usize>(
                 yu_row[c * row_stride + 2 * j] = y_mat[c + y_col_off];
             }
         } else {
-            let c_slice = &c_pair[..2 * j];
-            let used_rns = cols_rem >= 16
-                && v_len >= 16
-                && panel_rns.as_mut().is_some_and(|pr| {
-                    pr.matvec_t_sub(
-                        j,
-                        bm,
-                        j + 1,
-                        bn,
-                        v_buf,
-                        &mut y_mat[j + 1 + y_col_off..bn + y_col_off],
-                    )
-                });
-            if used_rns {
-                for c in j + 1..bn {
-                    let mut val = y_mat[c + y_col_off];
-                    if !c_slice.is_empty() {
-                        let row_off = c * row_stride;
-                        val += F::dot_slices(&yu_row[row_off..row_off + c_slice.len()], c_slice);
-                    }
-                    let y_val = val * tau_q;
-                    y_mat[c + y_col_off] = y_val;
-                    yu_row[c * row_stride + 2 * j] = y_val;
+            for c in j + 1..bn {
+                let col_base = (i + c) * m;
+                let mut val = F::dot_slices(v_buf, &a[k + col_base..m + col_base]);
+                if !c_slice.is_empty() {
+                    let row_off = c * row_stride;
+                    val += F::dot_slices(&yu_row[row_off..row_off + c_slice.len()], c_slice);
                 }
-            } else {
-                for c in j + 1..bn {
-                    let col_base = (i + c) * m;
-                    let mut val = F::dot_slices(v_buf, &a[k + col_base..m + col_base]);
-                    if !c_slice.is_empty() {
-                        let row_off = c * row_stride;
-                        val += F::dot_slices(&yu_row[row_off..row_off + c_slice.len()], c_slice);
-                    }
-                    let y_val = val * tau_q;
-                    y_mat[c + y_col_off] = y_val;
-                    yu_row[c * row_stride + 2 * j] = y_val;
-                }
+                let y_val = val * tau_q;
+                y_mat[c + y_col_off] = y_val;
+                yu_row[c * row_stride + 2 * j] = y_val;
             }
         }
 
@@ -492,54 +510,43 @@ fn reduce_bidiagonal_panel<const N: usize>(
         let x_corr_len = 2 * j + 1;
         let rows_rem = bm - j - 1;
         let parts = tasks((2 * rows_rem * u_len) as u128 * w::<N>(), rows_rem);
-        if parts > 1 {
-            let a_ro: &[F<N>] = a;
-            let u_ro: &[F<N>] = u_buf;
-            let vx_ro: &[F<N>] = vx_row;
-            let c_ro: &[F<N>] = &c_pair[..x_corr_len];
-            let (_, x_cur_all) = x_mat.split_at_mut(x_col_off);
-            let x_cur = &mut x_cur_all[j + 1..bm];
-            let chunk = rows_rem.div_ceil(parts).max(8);
-            x_cur
-                .par_chunks_mut(chunk)
-                .enumerate()
-                .for_each(|(ci, dst_chunk)| {
-                    let r_off = ci * chunk;
-                    let mut local_tile = Vec::new();
-                    matvec_colmajor_exact(
-                        a_ro,
-                        m,
-                        i + j + 1 + r_off,
-                        dst_chunk.len(),
-                        k + 1,
-                        u_ro,
-                        dst_chunk,
-                        &mut local_tile,
-                    );
-                    for (idx, dst) in dst_chunk.iter_mut().enumerate() {
-                        let r = j + 1 + r_off + idx;
-                        let row_off = r * row_stride;
-                        let val = *dst + F::dot_slices(&vx_ro[row_off..row_off + x_corr_len], c_ro);
-                        *dst = val * tau_p;
-                    }
-                });
-            for r in j + 1..bm {
-                vx_row[r * row_stride + 2 * j + 1] = x_mat[r + x_col_off];
-            }
-        } else {
-            let used_rns = rows_rem >= 16
-                && u_len >= 16
-                && panel_rns.as_mut().is_some_and(|pr| {
-                    pr.matvec_sub(
-                        j + 1,
-                        bm,
-                        j + 1,
-                        bn,
-                        u_buf,
-                        &mut x_mat[j + 1 + x_col_off..bm + x_col_off],
-                    )
-                });
-            if !used_rns {
+        let used_rns = rows_rem >= 16
+            && u_len >= 16
+            && panel_rns.as_mut().is_some_and(|pr| {
+                pr.matvec_sub(
+                    j + 1,
+                    bm,
+                    j + 1,
+                    bn,
+                    u_buf,
+                    &mut x_mat[j + 1 + x_col_off..bm + x_col_off],
+                )
+            });
+        if !used_rns {
+            if parts > 1 {
+                let a_ro: &[F<N>] = a;
+                let u_ro: &[F<N>] = u_buf;
+                let (_, x_cur_all) = x_mat.split_at_mut(x_col_off);
+                let x_cur = &mut x_cur_all[j + 1..bm];
+                let chunk = rows_rem.div_ceil(parts).max(8);
+                x_cur
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(ci, dst_chunk)| {
+                        let r_off = ci * chunk;
+                        let mut local_tile = Vec::new();
+                        matvec_colmajor_exact(
+                            a_ro,
+                            m,
+                            i + j + 1 + r_off,
+                            dst_chunk.len(),
+                            k + 1,
+                            u_ro,
+                            dst_chunk,
+                            &mut local_tile,
+                        );
+                    });
+            } else {
                 matvec_colmajor_exact(
                     a,
                     m,
@@ -551,7 +558,30 @@ fn reduce_bidiagonal_panel<const N: usize>(
                     row_tile,
                 );
             }
-            let c_slice = &c_pair[..x_corr_len];
+        }
+        let c_slice = &c_pair[..x_corr_len];
+        let corr_parts = tasks((2 * rows_rem * x_corr_len) as u128 * w::<N>(), rows_rem);
+        if corr_parts > 1 {
+            let vx_ro: &[F<N>] = vx_row;
+            let (_, x_cur_all) = x_mat.split_at_mut(x_col_off);
+            let x_cur = &mut x_cur_all[j + 1..bm];
+            let chunk = rows_rem.div_ceil(corr_parts).max(16);
+            x_cur
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, dst_chunk)| {
+                    let r_off = ci * chunk;
+                    for (idx, dst) in dst_chunk.iter_mut().enumerate() {
+                        let r = j + 1 + r_off + idx;
+                        let row_off = r * row_stride;
+                        let val = *dst + F::dot_slices(&vx_ro[row_off..row_off + x_corr_len], c_slice);
+                        *dst = val * tau_p;
+                    }
+                });
+            for r in j + 1..bm {
+                vx_row[r * row_stride + 2 * j + 1] = x_mat[r + x_col_off];
+            }
+        } else {
             for r in j + 1..bm {
                 let row_off = r * row_stride;
                 let val = x_mat[r + x_col_off]

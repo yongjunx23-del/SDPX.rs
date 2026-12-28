@@ -244,8 +244,17 @@ fn dc_recurse<const N: usize>(
 
     let mut q1 = vec![F::zero(); m1 * m1];
     let mut q2 = vec![F::zero(); m2 * m2];
-    dc_recurse(&mut d1, &mut e1, &mut q1, m1)?;
-    dc_recurse(&mut d2, &mut e2, &mut q2, m2)?;
+    if m >= 48 && inner_tasks::<N>(m * m * m, 2) > 1 {
+        let (r1, r2) = rayon::join(
+            || dc_recurse(&mut d1, &mut e1, &mut q1, m1),
+            || dc_recurse(&mut d2, &mut e2, &mut q2, m2),
+        );
+        r1?;
+        r2?;
+    } else {
+        dc_recurse(&mut d1, &mut e1, &mut q1, m1)?;
+        dc_recurse(&mut d2, &mut e2, &mut q2, m2)?;
+    }
 
     if rho_abs == F::zero() {
         // Disconnected blocks: merge-sort eigenvalues and place block-diagonal eigenvectors.

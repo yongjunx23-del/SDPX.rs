@@ -216,11 +216,11 @@ impl<T: FloatT> PreparedProblem<T> {
             ));
         }
         timeit! {"equilibration"; {
-            data.equilibrate(&cones,&settings);
+            data.equilibrate_with_sampled(&cones, &settings, sampled.as_ref().map(|(op, _)| op));
             if let Some((operator, omitted)) = sampled {
                 let skip_remat = DefaultKKTSystem::uses_condensed(&data, &cones, &settings)
                     && operator.covers_all_psd(&data.cones);
-                data.install_sampled(operator, cones.thread_pool().as_deref(), skip_remat, omitted);
+                data.install_sampled(operator, cones.thread_pool().as_deref(), skip_remat, omitted)?;
             }
         }}
         crate::receipt::memory_mark("equilibrated");

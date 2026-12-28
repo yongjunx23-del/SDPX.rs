@@ -2,6 +2,51 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyrkAdmission {
+    Rejected,
+    Zero,
+    Admitted,
+}
+
+/// Zero-allocation admission pre-check for SYRK `op(A)·op(A)ᵀ` so callers
+/// avoid allocating a packed temporary triangle when `A` is identically zero
+/// or when its exponent spread / non-finite entries will reject the residue plan.
+pub(crate) fn syrk_admissible<const N: usize>(
+    ta: u8,
+    n: usize,
+    k: usize,
+    a: &[F<N>],
+    lda: usize,
+    pool: Option<&rayon::ThreadPool>,
+) -> SyrkAdmission {
+    let ta_n = ta.to_ascii_uppercase() == b'N';
+    let av = View {
+        data: a,
+        rows: if ta_n { n } else { k },
+        cols: if ta_n { k } else { n },
+        ld: lda,
+    };
+    let scan = split_plan(pool, (n * n * k) as u128 * STREAM_GROUP as u128);
+    let Some((lo, hi)) = av.exponent_range_split(&scan) else {
+        return SyrkAdmission::Rejected;
+    };
+    if lo == i64::MAX {
+        return SyrkAdmission::Zero;
+    }
+    let da = hi - lo;
+    if da > MAX_SPREAD {
+        return SyrkAdmission::Rejected;
+    }
+    let p_bits = F::<N>::PRECISION_BITS as f64;
+    let needed = 2.0 * p_bits + (2 * da) as f64 + (k.max(1) as f64).log2() + 3.0;
+    if Plan::admits(k, needed) {
+        SyrkAdmission::Admitted
+    } else {
+        SyrkAdmission::Rejected
+    }
+}
+
 /// Correctly rounded `op(A)·op(B)` (`m × n`, inner `k`), written as
 /// `out[i + j·m]`. With `upper_only`, only `i <= j` is produced (the rest is
 /// left untouched); a square output of length n*(n+1)/2 is packed by column.
@@ -129,19 +174,18 @@ pub(crate) fn gemm<const N: usize>(
         .flatten();
     let count = plan.count();
     let optr = SendValues(out.as_mut_ptr());
-    let write = |i: usize, v: F<N>| {
+    let write_raw = |i: usize, negative: bool, mag: &[u64]| {
         let o = if selected.is_empty() { i } else { selected[i] };
-        let v = match &scales {
+        let entry_scale = match &scales {
             Some((rows, cols)) => {
                 let (r, c) = if packed_output { packed_entry(o) } else { (o % m, o / m) };
-                v.scale_pow2(rows[r] + cols[c])
+                rows[r] + cols[c]
             }
-            None => v,
+            None => lo_a + lo_b,
         };
         // SAFETY: every output index is written by exactly one tile.
-        unsafe { *optr.get().add(o) = v };
+        unsafe { *optr.get().add(o) = scaled_float::<N>(negative, mag, entry_scale) };
     };
-    let scale = if scales.is_some() { 0 } else { lo_a + lo_b };
     let offset = |j: usize| shape.column_offset(j, upper_only);
     // One column block whose stored residues would exceed PACK_GROUP_BYTES
     // encodes them a prime group at a time into the same storage; each
@@ -230,7 +274,15 @@ pub(crate) fn gemm<const N: usize>(
         drop((ra, rb));
         // SAFETY: every group's tasks wrote every entry of its primes.
         let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
-        let ok = crt_tiled_split(&plan, prod, outputs, &[], outputs, scale, &split, &write);
+        let ok = crt_tiled_split_raw(
+            &plan,
+            prod.as_prod_slice(),
+            outputs,
+            &[],
+            outputs,
+            &split,
+            &write_raw,
+        );
         crate::receipt::finish("rns.gemm.shared_crt", timer);
         return ok;
     }
@@ -260,8 +312,16 @@ pub(crate) fn gemm<const N: usize>(
             shape.stored_products(&plan, sa, sb, prod, outputs, b[0]..b[1], 0..count, upper_only, reach, &split);
             // SAFETY: the block's tasks wrote every entry.
             let prod = unsafe { &*(prod as *const [MaybeUninit<i32>] as *const [i32]) };
-            let write = |i: usize, v: F<N>| write(first + i, v);
-            crt_tiled_split(&plan, prod, outputs, &[], outputs, scale, &split, &write)
+            let emit = |i: usize, negative: bool, mag: &[u64]| write_raw(first + i, negative, mag);
+            crt_tiled_split_raw(
+                &plan,
+                prod.as_prod_slice(),
+                outputs,
+                &[],
+                outputs,
+                &split,
+                &emit,
+            )
         });
         crate::receipt::finish("rns.gemm.shared_crt", timer);
         return ok;
@@ -349,7 +409,15 @@ pub(crate) fn gemm<const N: usize>(
     }
     // SAFETY: every prime's `prime_columns_i32` wrote every entry of `prod`.
     let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
-    let ok = crt_tiled_split(&plan, prod, outputs, &[], outputs, scale, &split, &write);
+    let ok = crt_tiled_split_raw(
+        &plan,
+        prod.as_prod_slice(),
+        outputs,
+        &[],
+        outputs,
+        &split,
+        &write_raw,
+    );
     crate::receipt::finish("rns.gemm.shared_crt", timer);
     ok
 }

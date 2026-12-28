@@ -170,7 +170,7 @@ where
         let (use_condensed, border) = Self::form(data, cones, settings);
         let kktsolver = if use_condensed {
             let shared_graph = if data.sampled.is_none() {
-                data.shared_sparse_graph()
+                data.shared_sparse_graph_with_pool(cones.thread_pool().as_deref())
             } else {
                 None
             };
@@ -515,7 +515,7 @@ where
                 && crate::algebra::sparse_parallel::worthwhile(&data.A)
             {
                 let plan = self.linear_plan.get_or_insert_with(|| {
-                    let mut p = match data.shared_sparse_graph() {
+                    let mut p = match data.shared_sparse_graph_with_pool(pool.as_deref()) {
                         Some(g) => SparseParallel::from_graph(g),
                         None => SparseParallel::new(&data.A),
                     };
@@ -562,11 +562,11 @@ where
                     .filter(|(cone, _)| cone.is_ore())
                     .flat_map(|(_, rng)| rng.clone())
                     .collect();
-                let mut plan = match data.shared_sparse_graph() {
+                let pool = cones.thread_pool();
+                let mut plan = match data.shared_sparse_graph_with_pool(pool.as_deref()) {
                     Some(g) => SparseParallel::from_graph(g),
                     None => SparseParallel::new(&data.A),
                 };
-                let pool = cones.thread_pool();
                 plan.configure(&data.A, pool);
                 (rows, plan)
             });

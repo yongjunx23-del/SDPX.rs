@@ -136,6 +136,67 @@ pub trait Scalar:
             .into_iter()
             .fold(Self::zero(), |acc, (x, y)| x.mul_add(*y, acc))
     }
+    /// Exact single-rounded triple product `a * b * c` (used on boundary fallbacks).
+    fn exact_mul3(a: Self, b: Self, c: Self) -> Self {
+        (a * b) * c
+    }
+    /// Exact single-rounded four-factor product `a * b * c * d * 2^shift`.
+    fn exact_mul4_shifted(a: Self, b: Self, c: Self, d: Self, shift: i64) -> Self {
+        ((a * b) * (c * d)).scale_pow2(shift)
+    }
+    /// Exact single-rounded `0.5 * (wp * wq * (a1 * b1 + a2 * b2)) * 2^shift`.
+    fn exact_half_sum_mul4_shifted(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        a2: Self,
+        b2: Self,
+        shift: i64,
+    ) -> Self {
+        Self::exact_half_sum_mul4_shifted2(wp, wq, a1, b1, shift, a2, b2, shift)
+    }
+    /// Exact single-rounded `0.5 * (wp * wq * a1 * b1 * 2^s1 + wp * wq * a2 * b2 * 2^s2)`.
+    fn exact_half_sum_mul4_shifted2(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        s1: i64,
+        a2: Self,
+        b2: Self,
+        s2: i64,
+    ) -> Self {
+        let t1 = Self::exact_mul4_shifted(wp, wq, a1, b1, s1);
+        let t2 = Self::exact_mul4_shifted(wp, wq, a2, b2, s2);
+        (t1 + t2).scale_pow2(-1)
+    }
+    /// Exact shifted dot product `sum_k a[k] * b[k] = val * 2^shift`, avoiding
+    /// intermediate or final exponent overflow/underflow.
+    fn dot_slices_shifted_parts(a: &[Self], b: &[Self]) -> (Self, i64) {
+        (Self::dot_slices(a, b), 0)
+    }
+    /// Exact shifted bilinear form `sum_{i,j} va[i] * u[i + j*n] * vc[j] = val * 2^shift`,
+    /// rounded once with zero intermediate rounding or exponent overflow/underflow.
+    fn exact_bilinear_shifted_parts(va: &[Self], u: &[Self], vc: &[Self]) -> (Self, i64) {
+        let n = va.len();
+        let mut acc = Self::zero();
+        for j in 0..n {
+            for i in 0..n {
+                acc = va[i].mul_add(u[i + j * n] * vc[j], acc);
+            }
+        }
+        (acc, 0)
+    }
+    /// (e.g. borrowed slice/range scans). Exactly accumulated types stream
+    /// directly in O(1) auxiliary memory even across wide exponent spreads.
+    fn dot_fma_repeatable<'a, I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a Self, &'a Self)>,
+        I::IntoIter: Clone,
+    {
+        Self::dot_fma(pairs)
+    }
     /// Accumulate two dot products sharing the left factor `a`:
     /// `(Σ a_i * b0_i, Σ a_i * b1_i)`. Bitwise identical to calling `dot_fma`
     /// twice, while reading each `a_i` once.
@@ -270,7 +331,591 @@ fn with_dyadic_mpfr<R>(
     }
 }
 
+/// Round an exact unsigned multi-limb integer `(-1)^neg * limbs * 2^exp_sum`
+/// once to IEEE-754 binary64 (round-to-nearest-even).
+fn round_limbs_to_f64_i128(neg: bool, limbs: &[u64], exp_sum: i128) -> f64 {
+    let Some(top_w) = (0..limbs.len()).rev().find(|&w| limbs[w] != 0) else {
+        return if neg { -0.0 } else { 0.0 };
+    };
+    let msb = top_w * 64 + (63 - limbs[top_w].leading_zeros() as usize);
+    let mut exp2 = exp_sum + msb as i128;
+    if exp2 > 1023 {
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if exp2 < -1075 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let lsb: i128 = if exp2 >= -1022 {
+        msb as i128 - 52
+    } else {
+        -1074 - exp_sum
+    };
+    let mut sig: u64 = if lsb <= 0 {
+        debug_assert!(msb < 53 && (-lsb) < 64);
+        limbs[0] << ((-lsb) as u32)
+    } else {
+        let bit_idx = lsb as usize;
+        let w = bit_idx / 64;
+        let sh = bit_idx % 64;
+        let lo = if w < limbs.len() { limbs[w] >> sh } else { 0 };
+        let hi = if sh > 0 && w + 1 < limbs.len() {
+            limbs[w + 1] << (64 - sh)
+        } else {
+            0
+        };
+        let mut s = (lo | hi) & ((1u64 << 53) - 1);
+        let g_idx = bit_idx - 1;
+        let gw = g_idx / 64;
+        let gsh = g_idx % 64;
+        let guard = gw < limbs.len() && ((limbs[gw] >> gsh) & 1) != 0;
+        let mut sticky = false;
+        for &word in &limbs[..gw.min(limbs.len())] {
+            if word != 0 {
+                sticky = true;
+                break;
+            }
+        }
+        if !sticky && gw < limbs.len() && gsh > 0 && (limbs[gw] & ((1u64 << gsh) - 1)) != 0 {
+            sticky = true;
+        }
+        if guard && (sticky || (s & 1) != 0) {
+            s += 1;
+        }
+        s
+    };
+    let bits = if exp2 >= -1022 {
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp2 += 1;
+            if exp2 > 1023 {
+                return if neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+            }
+        }
+        let raw_e = (exp2 + 1023) as u64;
+        ((neg as u64) << 63) | (raw_e << 52) | (sig & ((1u64 << 52) - 1))
+    } else {
+        ((neg as u64) << 63) | sig
+    };
+    f64::from_bits(bits)
+}
+
+/// Exact product of up to 4 finite nonzero `f64` factors as `(neg, [u64; 4], exp_sum)`.
+fn mul_f64_parts(factors: &[f64]) -> (bool, [u64; 4], i128) {
+    let mut neg = false;
+    let mut prod = [1u64, 0, 0, 0];
+    let mut exp_sum: i128 = 0;
+    for &v in factors {
+        if v.is_sign_negative() {
+            neg = !neg;
+        }
+        let bits = v.to_bits();
+        let raw_e = ((bits >> 52) & 0x7ff) as i128;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (m, e) = if raw_e == 0 {
+            (frac, -1074)
+        } else {
+            ((1u64 << 52) | frac, raw_e - 1075)
+        };
+        exp_sum += e;
+        let mut carry = 0u128;
+        for limb in &mut prod {
+            let p = (*limb as u128) * (m as u128) + carry;
+            *limb = p as u64;
+            carry = p >> 64;
+        }
+        debug_assert_eq!(carry, 0);
+    }
+    (neg, prod, exp_sum)
+}
+
+/// Correctly rounded (single IEEE-754 RNDN) product of up to 4 finite `f64`
+/// factors scaled by `2^extra_shift`.
+fn mul_f64_exact_shifted_i128(factors: &[f64], extra_shift: i128) -> f64 {
+    let mut neg = false;
+    let mut any_zero = false;
+    for &v in factors {
+        if !v.is_finite() {
+            return factors.iter().copied().product();
+        }
+        if v.is_sign_negative() {
+            neg = !neg;
+        }
+        if v == 0.0 {
+            any_zero = true;
+        }
+    }
+    if any_zero {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let (neg, prod, exp_sum) = mul_f64_parts(factors);
+    round_limbs_to_f64_i128(neg, &prod, exp_sum + extra_shift)
+}
+
+/// Correctly rounded (single IEEE-754 RNDN)
+/// `0.5 * (wp * wq * a1 * b1 * 2^s1 + wp * wq * a2 * b2 * 2^s2)`.
+#[allow(clippy::too_many_arguments)]
+fn half_sum_mul4_f64_exact_shifted2(
+    wp: f64,
+    wq: f64,
+    a1: f64,
+    b1: f64,
+    s1: i64,
+    a2: f64,
+    b2: f64,
+    s2: i64,
+) -> f64 {
+    if ![wp, wq, a1, b1, a2, b2].iter().all(|v| v.is_finite()) {
+        return ((wp * wq) * ((a1 * b1).scale_pow2(s1) + (a2 * b2).scale_pow2(s2))) * 0.5;
+    }
+    let z1 = wp == 0.0 || wq == 0.0 || a1 == 0.0 || b1 == 0.0;
+    let z2 = wp == 0.0 || wq == 0.0 || a2 == 0.0 || b2 == 0.0;
+    if z1 && z2 {
+        return 0.0;
+    }
+    if z1 {
+        return mul_f64_exact_shifted_i128(&[wp, wq, a2, b2], i128::from(s2) - 1);
+    }
+    if z2 {
+        return mul_f64_exact_shifted_i128(&[wp, wq, a1, b1], i128::from(s1) - 1);
+    }
+    let (n1, p1, raw_e1) = mul_f64_parts(&[wp, wq, a1, b1]);
+    let (n2, p2, raw_e2) = mul_f64_parts(&[wp, wq, a2, b2]);
+    let e1 = raw_e1 + i128::from(s1) - 1;
+    let e2 = raw_e2 + i128::from(s2) - 1;
+    let msb_of = |p: &[u64; 4]| -> i128 {
+        let tw = (0..4).rev().find(|&w| p[w] != 0).unwrap();
+        (tw * 64 + (63 - p[tw].leading_zeros() as usize)) as i128
+    };
+    let (m1, m2) = (e1 + msb_of(&p1), e2 + msb_of(&p2));
+    let ((hn, hp, he, hm), (ln, lp, le, lm)) = if m1 >= m2 {
+        ((n1, p1, e1, m1), (n2, p2, e2, m2))
+    } else {
+        ((n2, p2, e2, m2), (n1, p1, e1, m1))
+    };
+    let gap = hm - lm;
+    if gap >= 300 {
+        // Shift `hp` left so its MSB sits at >= bit 56 (strictly above the
+        // 53-bit binary64 significand + guard bit even for 1-bit subnormal
+        // products like `h^4`), then place the lower term's sticky bit at bit 0.
+        let hp_msb = msb_of(&hp) as usize;
+        let pad = 56usize.saturating_sub(hp_msb).max(2);
+        let mut wide = [0u64; 5];
+        let mut prev = 0u64;
+        for i in 0..4 {
+            wide[i] = (hp[i] << pad) | prev;
+            prev = hp[i] >> (64 - pad);
+        }
+        wide[4] = prev;
+        if hn == ln {
+            wide[0] |= 1;
+        } else {
+            let mut borrow = 1u128;
+            for slot in &mut wide {
+                let cur = *slot as u128;
+                if cur >= borrow {
+                    *slot = (cur - borrow) as u64;
+                    break;
+                } else {
+                    *slot = ((1u128 << 64) + cur - borrow) as u64;
+                    borrow = 1;
+                }
+            }
+        }
+        return round_limbs_to_f64_i128(hn, &wide, he - pad as i128);
+    }
+    let base_e = he.min(le);
+    let place = |p: &[u64; 4], sh_bits: usize| -> [u64; 13] {
+        let mut out = [0u64; 13];
+        let w = sh_bits / 64;
+        let s = sh_bits % 64;
+        let mut prev = 0u64;
+        for i in 0..4 {
+            if s == 0 {
+                out[w + i] = p[i];
+            } else {
+                out[w + i] = (p[i] << s) | prev;
+                prev = p[i] >> (64 - s);
+            }
+        }
+        if s != 0 && prev != 0 {
+            out[w + 4] = prev;
+        }
+        out
+    };
+    let a = place(&hp, (he - base_e) as usize);
+    let b = place(&lp, (le - base_e) as usize);
+    let mut res = [0u64; 13];
+    let res_neg = if hn == ln {
+        let mut carry = 0u128;
+        for i in 0..13 {
+            let s = (a[i] as u128) + (b[i] as u128) + carry;
+            res[i] = s as u64;
+            carry = s >> 64;
+        }
+        hn
+    } else {
+        let mut cmp = std::cmp::Ordering::Equal;
+        for i in (0..13).rev() {
+            if a[i] != b[i] {
+                cmp = a[i].cmp(&b[i]);
+                break;
+            }
+        }
+        if cmp == std::cmp::Ordering::Equal {
+            return 0.0;
+        }
+        let (big, small, neg) = if cmp == std::cmp::Ordering::Greater {
+            (&a, &b, hn)
+        } else {
+            (&b, &a, ln)
+        };
+        let mut borrow = 0u128;
+        for i in 0..13 {
+            let bv = (small[i] as u128) + borrow;
+            let av = big[i] as u128;
+            if av >= bv {
+                res[i] = (av - bv) as u64;
+                borrow = 0;
+            } else {
+                res[i] = ((1u128 << 64) + av - bv) as u64;
+                borrow = 1;
+            }
+        }
+        neg
+    };
+    round_limbs_to_f64_i128(res_neg, &res, base_e)
+}
+
+/// Exact Kulisch dot product `sum_k a_k * b_k` over an iterator of finite
+/// binary64 pairs, returned as `(val, shift)` when `allow_shift` is `true`
+/// (returning `(exact_f64, 0)` when representable as a finite normal binary64,
+/// or `(±1.0..±2.0, shift)` when overflowing or falling into subnormal range),
+/// or single-rounded directly to binary64 when `allow_shift` is `false`.
+fn exact_dot_f64_core<'a, I>(pairs: I, allow_shift: bool) -> (f64, i64)
+where
+    I: Iterator<Item = (&'a f64, &'a f64)> + Clone,
+{
+    const OFFSET_BITS: i32 = 2176; // 34 * 64, strictly above 2 * 1074 = 2148
+    const WORDS: usize = 70; // 4480 bits covers [-2176, 2303] with headroom
+    let mut pos = [0u128; WORDS];
+    let mut neg = [0u128; WORDS];
+    for (&x, &y) in pairs.clone() {
+        if !x.is_finite() || !y.is_finite() {
+            let fallback = pairs.fold(0.0f64, |acc, (&u, &v)| u.mul_add(v, acc));
+            return (fallback, 0);
+        }
+        if x == 0.0 || y == 0.0 {
+            continue;
+        }
+        let xb = x.to_bits();
+        let yb = y.to_bits();
+        let xe = ((xb >> 52) & 0x7ff) as i32;
+        let ye = ((yb >> 52) & 0x7ff) as i32;
+        let xf = xb & ((1u64 << 52) - 1);
+        let yf = yb & ((1u64 << 52) - 1);
+        let (xm, xexp) = if xe == 0 {
+            (xf, -1074)
+        } else {
+            ((1u64 << 52) | xf, xe - 1075)
+        };
+        let (ym, yexp) = if ye == 0 {
+            (yf, -1074)
+        } else {
+            ((1u64 << 52) | yf, ye - 1075)
+        };
+        let prod = (xm as u128) * (ym as u128);
+        let bit_idx = (xexp + yexp + OFFSET_BITS) as usize;
+        let w = bit_idx / 64;
+        let sh = (bit_idx % 64) as u32;
+        let dst = if x.is_sign_negative() != y.is_sign_negative() {
+            &mut neg
+        } else {
+            &mut pos
+        };
+        if sh == 0 {
+            dst[w] += prod & (u64::MAX as u128);
+            dst[w + 1] += prod >> 64;
+        } else {
+            let lo = prod << sh;
+            let hi = prod >> (128 - sh);
+            dst[w] += lo & (u64::MAX as u128);
+            dst[w + 1] += lo >> 64;
+            dst[w + 2] += hi;
+        }
+    }
+    let mut p = [0u64; WORDS];
+    let mut n = [0u64; WORDS];
+    let mut cp = 0u128;
+    let mut cn = 0u128;
+    for i in 0..WORDS {
+        let sp = pos[i] + cp;
+        p[i] = sp as u64;
+        cp = sp >> 64;
+        let sn = neg[i] + cn;
+        n[i] = sn as u64;
+        cn = sn >> 64;
+    }
+    let mut cmp = std::cmp::Ordering::Equal;
+    for i in (0..WORDS).rev() {
+        if p[i] != n[i] {
+            cmp = p[i].cmp(&n[i]);
+            break;
+        }
+    }
+    if cmp == std::cmp::Ordering::Equal {
+        return (0.0, 0);
+    }
+    let (big, small, is_neg) = if cmp == std::cmp::Ordering::Greater {
+        (&p, &n, false)
+    } else {
+        (&n, &p, true)
+    };
+    let mut mag = [0u64; WORDS];
+    let mut borrow = 0u128;
+    for i in 0..WORDS {
+        let bv = (small[i] as u128) + borrow;
+        let av = big[i] as u128;
+        if av >= bv {
+            mag[i] = (av - bv) as u64;
+            borrow = 0;
+        } else {
+            mag[i] = ((1u128 << 64) + av - bv) as u64;
+            borrow = 1;
+        }
+    }
+    let Some(top_w) = (0..WORDS).rev().find(|&w| mag[w] != 0) else {
+        return (0.0, 0);
+    };
+    if !allow_shift {
+        return (
+            round_limbs_to_f64_i128(is_neg, &mag[..=top_w], -(OFFSET_BITS as i128)),
+            0,
+        );
+    }
+    let msb = top_w * 64 + (63 - mag[top_w].leading_zeros() as usize);
+    let exp2 = (msb as i64) - (OFFSET_BITS as i64);
+    if (-1022..=1023).contains(&exp2) {
+        let val = round_limbs_to_f64_i128(is_neg, &mag[..=top_w], -(OFFSET_BITS as i128));
+        if val.is_finite() {
+            (val, 0)
+        } else {
+            // Rounded up from `2^1024 - eps` to `2^1024`: return exact shifted value.
+            (if is_neg { -1.0 } else { 1.0 }, 1024)
+        }
+    } else {
+        (
+            round_limbs_to_f64_i128(
+                is_neg,
+                &mag[..=top_w],
+                -(OFFSET_BITS as i128) - i128::from(exp2),
+            ),
+            exp2,
+        )
+    }
+}
+
+/// Exact Kulisch dot product `sum_k a[k] * b[k]` for finite binary64 vectors,
+/// returned as `(val, shift)` representing `val * 2^shift` with zero
+/// intermediate overflow, underflow, or cancellation loss.
+///
+/// When the rounded sum is a finite normal binary64 (`[-1022, 1023]`), returns
+/// `(exact_f64, 0)`. When it overflows (including rounding up to `2^1024`) or
+/// falls into subnormal/underflow range, returns `(mantissa ∈ [±1.0, ±2.0], shift)`
+/// preserving full 53-bit precision.
+pub fn exact_dot_f64_shifted_parts(a: &[f64], b: &[f64]) -> (f64, i64) {
+    debug_assert_eq!(a.len(), b.len());
+    exact_dot_f64_core(a.iter().zip(b.iter()), true)
+}
+
+/// Exact Kulisch bilinear form `sum_{i,j} va[i] * u[i + j*n] * vc[j]` for
+/// finite binary64 vectors and column-major `n × n` matrix `u`, returned as
+/// `(val, shift)` with zero intermediate rounding, overflow, or underflow.
+pub fn exact_bilinear_f64_shifted_parts(va: &[f64], u: &[f64], vc: &[f64]) -> (f64, i64) {
+    let n = va.len();
+    debug_assert_eq!(vc.len(), n);
+    debug_assert_eq!(u.len(), n * n);
+    // Every finite triple product `va[i] * u[i,j] * vc[j]` is an exact 159-bit
+    // integer at binary exponent in `[-3222, +2913]`, with top bit in `[-3222, +3101]`.
+    const OFFSET_BITS: i64 = 3264; // 51 * 64 > 3222
+    const WORDS: usize = 108; // 6912 bits covers [-3264, +3647]
+    let mut pos = [0u128; WORDS];
+    let mut neg = [0u128; WORDS];
+    let decode = |v: f64| -> (u64, i64) {
+        let b = v.to_bits();
+        let e = ((b >> 52) & 0x7ff) as i64;
+        let f = b & ((1u64 << 52) - 1);
+        if e == 0 {
+            (f, -1074)
+        } else {
+            ((1u64 << 52) | f, e - 1075)
+        }
+    };
+    for j in 0..n {
+        let c = vc[j];
+        if !c.is_finite() {
+            return (f64::NAN, 0);
+        }
+        if c == 0.0 {
+            continue;
+        }
+        let (cm, ce) = decode(c);
+        let c_neg = c.is_sign_negative();
+        let u_col = &u[j * n..(j + 1) * n];
+        for i in 0..n {
+            let a = va[i];
+            let b = u_col[i];
+            if !a.is_finite() || !b.is_finite() {
+                return (f64::NAN, 0);
+            }
+            if a == 0.0 || b == 0.0 {
+                continue;
+            }
+            let (am, ae) = decode(a);
+            let (bm, be) = decode(b);
+            let ab = (am as u128) * (bm as u128);
+            let ab_lo = ab & (u64::MAX as u128);
+            let ab_hi = ab >> 64;
+            let p0 = ab_lo * (cm as u128);
+            let p1 = ab_hi * (cm as u128) + (p0 >> 64);
+            let w0 = p0 as u64;
+            let w1 = p1 as u64;
+            let w2 = (p1 >> 64) as u64;
+            let bit_u = (ae + be + ce + OFFSET_BITS) as usize;
+            let w = bit_u / 64;
+            let sh = (bit_u % 64) as u32;
+            let dst = if (a.is_sign_negative() ^ b.is_sign_negative()) ^ c_neg {
+                &mut neg
+            } else {
+                &mut pos
+            };
+            if sh == 0 {
+                dst[w] += w0 as u128;
+                dst[w + 1] += w1 as u128;
+                dst[w + 2] += w2 as u128;
+            } else {
+                let inv = 64 - sh;
+                dst[w] += (w0 << sh) as u128;
+                dst[w + 1] += ((w1 << sh) | (w0 >> inv)) as u128;
+                dst[w + 2] += ((w2 << sh) | (w1 >> inv)) as u128;
+                dst[w + 3] += (w2 >> inv) as u128;
+            }
+        }
+    }
+    let mut p = [0u64; WORDS];
+    let mut nv = [0u64; WORDS];
+    let mut cp = 0u128;
+    let mut cn = 0u128;
+    for i in 0..WORDS {
+        let sp = pos[i] + cp;
+        p[i] = sp as u64;
+        cp = sp >> 64;
+        let sn = neg[i] + cn;
+        nv[i] = sn as u64;
+        cn = sn >> 64;
+    }
+    let mut cmp = std::cmp::Ordering::Equal;
+    for i in (0..WORDS).rev() {
+        if p[i] != nv[i] {
+            cmp = p[i].cmp(&nv[i]);
+            break;
+        }
+    }
+    if cmp == std::cmp::Ordering::Equal {
+        return (0.0, 0);
+    }
+    let (big, small, is_neg) = if cmp == std::cmp::Ordering::Greater {
+        (&p, &nv, false)
+    } else {
+        (&nv, &p, true)
+    };
+    let mut mag = [0u64; WORDS];
+    let mut borrow = 0u128;
+    for i in 0..WORDS {
+        let bv = (small[i] as u128) + borrow;
+        let av = big[i] as u128;
+        if av >= bv {
+            mag[i] = (av - bv) as u64;
+            borrow = 0;
+        } else {
+            mag[i] = ((1u128 << 64) + av - bv) as u64;
+            borrow = 1;
+        }
+    }
+    let Some(top_w) = (0..WORDS).rev().find(|&w| mag[w] != 0) else {
+        return (0.0, 0);
+    };
+    let msb = top_w * 64 + (63 - mag[top_w].leading_zeros() as usize);
+    let exp2 = (msb as i64) - OFFSET_BITS;
+    if (-1022..=1023).contains(&exp2) {
+        let val = round_limbs_to_f64_i128(is_neg, &mag[..=top_w], -(OFFSET_BITS as i128));
+        if val.is_finite() {
+            (val, 0)
+        } else {
+            (if is_neg { -1.0 } else { 1.0 }, 1024)
+        }
+    } else {
+        (
+            round_limbs_to_f64_i128(
+                is_neg,
+                &mag[..=top_w],
+                -(OFFSET_BITS as i128) - i128::from(exp2),
+            ),
+            exp2,
+        )
+    }
+}
+
 impl Scalar for f64 {
+    fn dot_slices_shifted_parts(a: &[Self], b: &[Self]) -> (Self, i64) {
+        exact_dot_f64_shifted_parts(a, b)
+    }
+    fn exact_bilinear_shifted_parts(va: &[Self], u: &[Self], vc: &[Self]) -> (Self, i64) {
+        exact_bilinear_f64_shifted_parts(va, u, vc)
+    }
+    fn dot_fma_repeatable<'a, I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a Self, &'a Self)>,
+        I::IntoIter: Clone,
+    {
+        exact_dot_f64_core(pairs.into_iter(), false).0
+    }
+    fn exact_mul3(a: Self, b: Self, c: Self) -> Self {
+        mul_f64_exact_shifted_i128(&[a, b, c], 0)
+    }
+    fn exact_mul4_shifted(a: Self, b: Self, c: Self, d: Self, shift: i64) -> Self {
+        mul_f64_exact_shifted_i128(&[a, b, c, d], i128::from(shift))
+    }
+    fn exact_half_sum_mul4_shifted(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        a2: Self,
+        b2: Self,
+        shift: i64,
+    ) -> Self {
+        half_sum_mul4_f64_exact_shifted2(wp, wq, a1, b1, shift, a2, b2, shift)
+    }
+    fn exact_half_sum_mul4_shifted2(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        s1: i64,
+        a2: Self,
+        b2: Self,
+        s2: i64,
+    ) -> Self {
+        half_sum_mul4_f64_exact_shifted2(wp, wq, a1, b1, s1, a2, b2, s2)
+    }
     fn exact(&self) -> Option<Exact> {
         self.is_finite().then(|| Exact::from_f64(*self))
     }
@@ -1685,6 +2330,281 @@ impl<const N: usize> MpFloat<N> {
         I::IntoIter: Clone,
     {
         exactdot::dot(pairs, |terms| Self::dot_fma_chain(terms))
+    }
+
+    /// Exact single-rounded triple product `a * b * c` for finite `MpFloat<N>`.
+    pub fn exact_mul3(a: Self, b: Self, c: Self) -> Self {
+        if ![a, b, c]
+            .iter()
+            .all(|v| matches!(v.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND))
+        {
+            return (a * b) * c;
+        }
+        if [a, b, c].iter().any(|v| v.kind.abs() == mpfr::ZERO_KIND) {
+            return Self::default();
+        }
+        let neg = ((a.kind < 0) ^ (b.kind < 0)) ^ (c.kind < 0);
+        let mut ab = vec![0u64; 2 * N];
+        let mut abc = vec![0u64; 3 * N];
+        unsafe {
+            gmp::mpn_mul(
+                ab.as_mut_ptr(),
+                a.limbs.as_ptr(),
+                N as _,
+                b.limbs.as_ptr(),
+                N as _,
+            );
+            gmp::mpn_mul(
+                abc.as_mut_ptr(),
+                ab.as_ptr(),
+                (2 * N) as _,
+                c.limbs.as_ptr(),
+                N as _,
+            );
+        }
+        let scale = i128::from(a.exponent)
+            + i128::from(b.exponent)
+            + i128::from(c.exponent)
+            - 3 * (Self::PRECISION_BITS as i128);
+        Self::from_scaled_i128(neg, &abc, scale)
+    }
+
+    fn from_scaled_i128(neg: bool, mag: &[u64], scale: i128) -> Self {
+        let Some(top) = (0..mag.len()).rev().find(|&i| mag[i] != 0) else {
+            return Self::default();
+        };
+        if scale > (i64::MAX / 2) as i128 {
+            return Self::output(|r| unsafe {
+                mpfr::set_inf(r, if neg { -1 } else { 1 });
+            });
+        }
+        if scale < (i64::MIN / 2) as i128 {
+            return Self::output(|r| unsafe {
+                mpfr::set_zero(r, if neg { -1 } else { 1 });
+            });
+        }
+        Self::from_scaled_integer(neg, &mag[..=top], scale as i64)
+    }
+
+    fn mul4_parts(a: Self, b: Self, c: Self, d: Self) -> (bool, Vec<u64>, i128) {
+        let neg = ((a.kind < 0) ^ (b.kind < 0)) ^ ((c.kind < 0) ^ (d.kind < 0));
+        let mut ab = vec![0u64; 2 * N];
+        let mut cd = vec![0u64; 2 * N];
+        let mut abcd = vec![0u64; 4 * N];
+        unsafe {
+            gmp::mpn_mul(
+                ab.as_mut_ptr(),
+                a.limbs.as_ptr(),
+                N as _,
+                b.limbs.as_ptr(),
+                N as _,
+            );
+            gmp::mpn_mul(
+                cd.as_mut_ptr(),
+                c.limbs.as_ptr(),
+                N as _,
+                d.limbs.as_ptr(),
+                N as _,
+            );
+            gmp::mpn_mul(
+                abcd.as_mut_ptr(),
+                ab.as_ptr(),
+                (2 * N) as _,
+                cd.as_ptr(),
+                (2 * N) as _,
+            );
+        }
+        let scale = i128::from(a.exponent)
+            + i128::from(b.exponent)
+            + i128::from(c.exponent)
+            + i128::from(d.exponent)
+            - 4 * (Self::PRECISION_BITS as i128);
+        (neg, abcd, scale)
+    }
+
+    fn exact_mul4_shifted_i128(a: Self, b: Self, c: Self, d: Self, shift: i128) -> Self {
+        if ![a, b, c, d]
+            .iter()
+            .all(|v| matches!(v.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND))
+        {
+            let sh = shift.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            return ((a * b) * (c * d)).scale_pow2(sh);
+        }
+        if [a, b, c, d].iter().any(|v| v.kind.abs() == mpfr::ZERO_KIND) {
+            return Self::default();
+        }
+        let (neg, abcd, scale) = Self::mul4_parts(a, b, c, d);
+        Self::from_scaled_i128(neg, &abcd, scale + shift)
+    }
+
+    /// Exact single-rounded four-factor product `a * b * c * d * 2^shift`.
+    pub fn exact_mul4_shifted(a: Self, b: Self, c: Self, d: Self, shift: i64) -> Self {
+        Self::exact_mul4_shifted_i128(a, b, c, d, i128::from(shift))
+    }
+
+    /// Exact single-rounded `0.5 * (wp * wq * (a1 * b1 + a2 * b2)) * 2^shift`.
+    pub fn exact_half_sum_mul4_shifted(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        a2: Self,
+        b2: Self,
+        shift: i64,
+    ) -> Self {
+        Self::exact_half_sum_mul4_shifted2(wp, wq, a1, b1, shift, a2, b2, shift)
+    }
+
+    /// Exact single-rounded `0.5 * (wp * wq * a1 * b1 * 2^s1 + wp * wq * a2 * b2 * 2^s2)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_half_sum_mul4_shifted2(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        s1: i64,
+        a2: Self,
+        b2: Self,
+        s2: i64,
+    ) -> Self {
+        if ![wp, wq, a1, b1, a2, b2]
+            .iter()
+            .all(|v| matches!(v.kind.abs(), mpfr::ZERO_KIND | mpfr::REGULAR_KIND))
+        {
+            return ((wp * wq) * ((a1 * b1).scale_pow2(s1) + (a2 * b2).scale_pow2(s2)))
+                .scale_pow2(-1);
+        }
+        let is_zero = |v: Self| v.kind.abs() == mpfr::ZERO_KIND;
+        let z1 = is_zero(wp) || is_zero(wq) || is_zero(a1) || is_zero(b1);
+        let z2 = is_zero(wp) || is_zero(wq) || is_zero(a2) || is_zero(b2);
+        if z1 && z2 {
+            return Self::default();
+        }
+        if z1 {
+            return Self::exact_mul4_shifted_i128(wp, wq, a2, b2, i128::from(s2) - 1);
+        }
+        if z2 {
+            return Self::exact_mul4_shifted_i128(wp, wq, a1, b1, i128::from(s1) - 1);
+        }
+        let (n1, p1, raw_e1) = Self::mul4_parts(wp, wq, a1, b1);
+        let (n2, p2, raw_e2) = Self::mul4_parts(wp, wq, a2, b2);
+        let e1 = raw_e1 + i128::from(s1) - 1;
+        let e2 = raw_e2 + i128::from(s2) - 1;
+        let msb_of = |p: &[u64]| -> i128 {
+            let tw = (0..p.len()).rev().find(|&w| p[w] != 0).unwrap();
+            (tw * 64 + (63 - p[tw].leading_zeros() as usize)) as i128
+        };
+        let (m1, m2) = (e1 + msb_of(&p1), e2 + msb_of(&p2));
+        let ((hn, hp, he, hm), (ln, lp, le, lm)) = if m1 >= m2 {
+            ((n1, p1, e1, m1), (n2, p2, e2, m2))
+        } else {
+            ((n2, p2, e2, m2), (n1, p1, e1, m1))
+        };
+        let gap = hm - lm;
+        let sticky_cut = (4 * Self::PRECISION_BITS + 64) as i128;
+        if gap >= sticky_cut {
+            let mut wide = vec![0u64; 4 * N + 1];
+            let mut prev = 0u64;
+            for i in 0..4 * N {
+                wide[i] = (hp[i] << 2) | prev;
+                prev = hp[i] >> 62;
+            }
+            wide[4 * N] = prev;
+            if hn == ln {
+                wide[0] |= 1;
+            } else {
+                let mut borrow = 1u128;
+                for slot in &mut wide {
+                    let cur = *slot as u128;
+                    if cur >= borrow {
+                        *slot = (cur - borrow) as u64;
+                        break;
+                    } else {
+                        *slot = ((1u128 << 64) + cur - borrow) as u64;
+                        borrow = 1;
+                    }
+                }
+            }
+            return Self::from_scaled_i128(hn, &wide, he - 2);
+        }
+        let base_e = he.min(le);
+        let total_limbs = ((hm - base_e) as usize / 64) + 2;
+        let place = |p: &[u64], sh_bits: usize| -> Vec<u64> {
+            let mut out = vec![0u64; total_limbs];
+            let w = sh_bits / 64;
+            let s = sh_bits % 64;
+            let mut prev = 0u64;
+            for (idx, &val) in p.iter().enumerate() {
+                if s == 0 {
+                    if val != 0 {
+                        out[w + idx] = val;
+                    }
+                } else {
+                    let word = (val << s) | prev;
+                    prev = val >> (64 - s);
+                    if word != 0 {
+                        out[w + idx] = word;
+                    }
+                }
+            }
+            if s != 0 && prev != 0 {
+                out[w + p.len()] = prev;
+            }
+            out
+        };
+        let a = place(&hp, (he - base_e) as usize);
+        let b = place(&lp, (le - base_e) as usize);
+        let mut res = vec![0u64; total_limbs];
+        let res_neg = if hn == ln {
+            let mut carry = 0u128;
+            for i in 0..total_limbs {
+                let s = (a[i] as u128) + (b[i] as u128) + carry;
+                res[i] = s as u64;
+                carry = s >> 64;
+            }
+            hn
+        } else {
+            let mut cmp = std::cmp::Ordering::Equal;
+            for i in (0..total_limbs).rev() {
+                if a[i] != b[i] {
+                    cmp = a[i].cmp(&b[i]);
+                    break;
+                }
+            }
+            if cmp == std::cmp::Ordering::Equal {
+                return Self::default();
+            }
+            let (big, small, neg) = if cmp == std::cmp::Ordering::Greater {
+                (&a, &b, hn)
+            } else {
+                (&b, &a, ln)
+            };
+            let mut borrow = 0u128;
+            for i in 0..total_limbs {
+                let bv = (small[i] as u128) + borrow;
+                let av = big[i] as u128;
+                if av >= bv {
+                    res[i] = (av - bv) as u64;
+                    borrow = 0;
+                } else {
+                    res[i] = ((1u128 << 64) + av - bv) as u64;
+                    borrow = 1;
+                }
+            }
+            neg
+        };
+        Self::from_scaled_i128(res_neg, &res, base_e)
+    }
+
+    /// Exact dot product for pure, zero-allocation-clone repeatable iterators
+    /// (streams directly in O(1) auxiliary memory even across wide spreads).
+    #[inline]
+    pub fn dot_fma_repeatable<'a, I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a Self, &'a Self)>,
+        I::IntoIter: Clone,
+    {
+        exactdot::dot_repeatable(pairs, |terms| Self::dot_fma_chain(terms))
     }
 
     /// Two exact dot products sharing the left factor `a`, rounded once each.
@@ -4388,6 +5308,42 @@ impl<const N: usize> Scalar for MpFloat<N> {
     {
         MpFloat::dot_fma(pairs)
     }
+    fn exact_mul3(a: Self, b: Self, c: Self) -> Self {
+        MpFloat::exact_mul3(a, b, c)
+    }
+    fn exact_mul4_shifted(a: Self, b: Self, c: Self, d: Self, shift: i64) -> Self {
+        MpFloat::exact_mul4_shifted(a, b, c, d, shift)
+    }
+    fn exact_half_sum_mul4_shifted(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        a2: Self,
+        b2: Self,
+        shift: i64,
+    ) -> Self {
+        MpFloat::exact_half_sum_mul4_shifted(wp, wq, a1, b1, a2, b2, shift)
+    }
+    fn exact_half_sum_mul4_shifted2(
+        wp: Self,
+        wq: Self,
+        a1: Self,
+        b1: Self,
+        s1: i64,
+        a2: Self,
+        b2: Self,
+        s2: i64,
+    ) -> Self {
+        MpFloat::exact_half_sum_mul4_shifted2(wp, wq, a1, b1, s1, a2, b2, s2)
+    }
+    fn dot_fma_repeatable<'a, I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a Self, &'a Self)>,
+        I::IntoIter: Clone,
+    {
+        MpFloat::dot_fma_repeatable(pairs)
+    }
     fn dot_fma_pair<'a, I>(triples: I) -> (Self, Self)
     where
         I: IntoIterator<Item = (&'a Self, &'a Self, &'a Self)>,
@@ -4397,6 +5353,12 @@ impl<const N: usize> Scalar for MpFloat<N> {
     }
     fn dot_slices(a: &[Self], b: &[Self]) -> Self {
         exactdot::dot_slices(a, b, |terms| Self::dot_fma_chain(terms))
+    }
+    fn dot_slices_shifted_parts(a: &[Self], b: &[Self]) -> (Self, i64) {
+        exactdot::dot_slices_shifted_parts(a, b)
+    }
+    fn exact_bilinear_shifted_parts(va: &[Self], u: &[Self], vc: &[Self]) -> (Self, i64) {
+        exactdot::bilinear_shifted_parts(va, u, vc)
     }
     fn dot_slices_chunked(
         a: &[Self],

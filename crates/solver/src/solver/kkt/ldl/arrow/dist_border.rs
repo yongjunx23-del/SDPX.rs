@@ -1438,9 +1438,40 @@ impl<T: FloatT> DistBorder2D<T> {
                     self.grid.col_comm.broadcast(diag_r, &mut y_k);
                 }
                 // Update `rhs_acc[li] -= L_{I,k} y_k` for owned `I > k`.
+                // Transpose each tile row-major (or pack contiguous row slices)
+                // so `dot_slices` / `dot_fma_pair` avoid 18 KB strided loads.
                 let first_li = self.local_rows.partition_point(|&br| br <= k);
                 if first_li < nlr {
                     let y_ref = &y_k;
+                    let update_tile = |l_ik: &[T], m_i: usize, acc: &mut [T]| {
+                        let mut row_buf = vec![T::zero(); kb];
+                        for (i, row_out) in acc.chunks_exact_mut(cols).enumerate() {
+                            for j in 0..kb {
+                                row_buf[j] = l_ik[i + j * m_i];
+                            }
+                            if cols == 1 {
+                                row_out[0] -= T::dot_slices(&row_buf, y_ref);
+                            } else if cols == 2 {
+                                let (d0, d1) = T::dot_fma_pair(
+                                    row_buf.iter().zip(y_ref.chunks_exact(2)).map(|(lv, yv)| {
+                                        (lv, &yv[0], &yv[1])
+                                    }),
+                                );
+                                row_out[0] -= d0;
+                                row_out[1] -= d1;
+                            } else {
+                                for c in 0..cols {
+                                    let dot = T::dot_fma(
+                                        row_buf
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(j, lv)| (lv, &y_ref[j * cols + c])),
+                                    );
+                                    row_out[c] -= dot;
+                                }
+                            }
+                        }
+                    };
                     match pool.filter(|_| split) {
                         Some(p) => p.install(|| {
                             rhs_acc[first_li..]
@@ -1451,16 +1482,63 @@ impl<T: FloatT> DistBorder2D<T> {
                                     let br = self.local_rows[li];
                                     let m_i = self.block_len(br);
                                     let l_ik = self.tile(br, k);
-                                    acc.par_chunks_exact_mut(cols)
-                                        .enumerate()
-                                        .for_each(|(i, row_out)| {
+                                    let mut y_col = Vec::new();
+                                    if cols == 1 {
+                                        acc.par_chunks_exact_mut(1)
+                                            .enumerate()
+                                            .for_each_init(
+                                                || vec![T::zero(); kb],
+                                                |row_buf, (i, row_out)| {
+                                                    for j in 0..kb {
+                                                        row_buf[j] = l_ik[i + j * m_i];
+                                                    }
+                                                    row_out[0] -= T::dot_slices(row_buf, y_ref);
+                                                },
+                                            );
+                                    } else if cols == 2 {
+                                        acc.par_chunks_exact_mut(2)
+                                            .enumerate()
+                                            .for_each_init(
+                                                || vec![T::zero(); kb],
+                                                |row_buf, (i, row_out)| {
+                                                    for j in 0..kb {
+                                                        row_buf[j] = l_ik[i + j * m_i];
+                                                    }
+                                                    let (d0, d1) = T::dot_fma_pair(
+                                                        row_buf
+                                                            .iter()
+                                                            .zip(y_ref.chunks_exact(2))
+                                                            .map(|(lv, yv)| (lv, &yv[0], &yv[1])),
+                                                    );
+                                                    row_out[0] -= d0;
+                                                    row_out[1] -= d1;
+                                                },
+                                            );
+                                    } else {
+                                        y_col.resize(kb * cols, T::zero());
+                                        for j in 0..kb {
                                             for c in 0..cols {
-                                                let dot = T::dot_fma((0..kb).map(|j| {
-                                                    (&l_ik[i + j * m_i], &y_ref[j * cols + c])
-                                                }));
-                                                row_out[c] -= dot;
+                                                y_col[c * kb + j] = y_ref[j * cols + c];
                                             }
-                                        });
+                                        }
+                                        let y_col_ref = &y_col;
+                                        acc.par_chunks_exact_mut(cols)
+                                            .enumerate()
+                                            .for_each_init(
+                                                || vec![T::zero(); kb],
+                                                |row_buf, (i, row_out)| {
+                                                    for j in 0..kb {
+                                                        row_buf[j] = l_ik[i + j * m_i];
+                                                    }
+                                                    for c in 0..cols {
+                                                        row_out[c] -= T::dot_slices(
+                                                            row_buf,
+                                                            &y_col_ref[c * kb..(c + 1) * kb],
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                    }
                                 });
                         }),
                         None => {
@@ -1469,14 +1547,7 @@ impl<T: FloatT> DistBorder2D<T> {
                                 let br = self.local_rows[li];
                                 let m_i = self.block_len(br);
                                 let l_ik = self.tile(br, k);
-                                for (i, row_out) in acc.chunks_exact_mut(cols).enumerate() {
-                                    for c in 0..cols {
-                                        let dot = T::dot_fma((0..kb).map(|j| {
-                                            (&l_ik[i + j * m_i], &y_ref[j * cols + c])
-                                        }));
-                                        row_out[c] -= dot;
-                                    }
-                                }
+                                update_tile(l_ik, m_i, acc);
                             }
                         }
                     }
@@ -1549,15 +1620,21 @@ impl<T: FloatT> DistBorder2D<T> {
                                     acc.par_chunks_exact_mut(cols)
                                         .enumerate()
                                         .for_each(|(j, col_out)| {
+                                            let lcol = &l_kj[j * kb..(j + 1) * kb];
                                             if cols == 1 {
-                                                col_out[0] += T::dot_slices(
-                                                    &l_kj[j * kb..(j + 1) * kb],
-                                                    x_ref,
+                                                col_out[0] += T::dot_slices(lcol, x_ref);
+                                            } else if cols == 2 {
+                                                let (d0, d1) = T::dot_fma_pair(
+                                                    lcol.iter()
+                                                        .zip(x_ref.chunks_exact(2))
+                                                        .map(|(lv, xv)| (lv, &xv[0], &xv[1])),
                                                 );
+                                                col_out[0] += d0;
+                                                col_out[1] += d1;
                                             } else {
                                                 for c in 0..cols {
                                                     let dot = T::dot_fma((0..kb).map(|i| {
-                                                        (&l_kj[i + j * kb], &x_ref[i * cols + c])
+                                                        (&lcol[i], &x_ref[i * cols + c])
                                                     }));
                                                     col_out[c] += dot;
                                                 }
@@ -1570,13 +1647,21 @@ impl<T: FloatT> DistBorder2D<T> {
                                 let bc = self.local_cols[lj];
                                 let l_kj = self.tile(k, bc);
                                 for (j, col_out) in acc.chunks_exact_mut(cols).enumerate() {
+                                    let lcol = &l_kj[j * kb..(j + 1) * kb];
                                     if cols == 1 {
-                                        col_out[0] +=
-                                            T::dot_slices(&l_kj[j * kb..(j + 1) * kb], x_ref);
+                                        col_out[0] += T::dot_slices(lcol, x_ref);
+                                    } else if cols == 2 {
+                                        let (d0, d1) = T::dot_fma_pair(
+                                            lcol.iter()
+                                                .zip(x_ref.chunks_exact(2))
+                                                .map(|(lv, xv)| (lv, &xv[0], &xv[1])),
+                                        );
+                                        col_out[0] += d0;
+                                        col_out[1] += d1;
                                     } else {
                                         for c in 0..cols {
                                             let dot = T::dot_fma((0..kb).map(|i| {
-                                                (&l_kj[i + j * kb], &x_ref[i * cols + c])
+                                                (&lcol[i], &x_ref[i * cols + c])
                                             }));
                                             col_out[c] += dot;
                                         }

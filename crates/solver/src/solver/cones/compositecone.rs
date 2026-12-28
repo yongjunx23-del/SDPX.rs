@@ -1089,7 +1089,8 @@ where
     }
 
     /// Share the same worker budget with sequential KKT block phases.
-    pub(crate) fn thread_pool(&self) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    #[doc(hidden)]
+    pub fn thread_pool(&self) -> Option<std::sync::Arc<rayon::ThreadPool>> {
         self.threading.as_ref().map(|t| t.pool.clone())
     }
 
@@ -1100,7 +1101,7 @@ where
             matches!(
                 c,
                 SupportedCone::NonnegativeCone(_) | SupportedCone::SecondOrderCone(_)
-            ) || (matches!(c, SupportedCone::PSDTriangleCone(_)) && !T::IS_MPFR)
+            ) || (!T::IS_MPFR && matches!(c, SupportedCone::PSDTriangleCone(_)))
         })
     }
 
@@ -1334,6 +1335,38 @@ where
 
     #[allow(non_snake_case)]
     fn get_Hs(&self, Hsblock: &mut [T]) {
+        if let Some(threading) = self
+            .threading
+            .as_ref()
+            .filter(|t| t.cone_workers > 1 && self.cones.len() >= 1024)
+        {
+            let contiguous = self
+                .rng_blocks
+                .iter()
+                .scan(0usize, |end, rng| {
+                    let ok = rng.start == *end;
+                    *end = rng.end;
+                    Some(ok)
+                })
+                .all(|ok| ok);
+            if contiguous {
+                let mut parts: Vec<&mut [T]> = Vec::with_capacity(self.cones.len());
+                let mut rest = &mut *Hsblock;
+                for rng in &self.rng_blocks {
+                    let (part, tail) = std::mem::take(&mut rest).split_at_mut(rng.len());
+                    parts.push(part);
+                    rest = tail;
+                }
+                threading.pool.install(|| {
+                    self.cones
+                        .par_iter()
+                        .zip(parts.into_par_iter())
+                        .with_min_len(threading.cone_chunk.max(64))
+                        .for_each(|(cone, part)| cone.get_Hs(part));
+                });
+                return;
+            }
+        }
         for (cone, rng) in zip(&self.cones, &self.rng_blocks) {
             cone.get_Hs(&mut Hsblock[rng.clone()]);
         }
@@ -1360,6 +1393,40 @@ where
     }
 
     fn affine_ds(&self, ds: &mut [T], s: &[T]) {
+        if let Some(threading) = self
+            .threading
+            .as_ref()
+            .filter(|t| t.cone_workers > 1 && self.cones.len() >= 1024)
+        {
+            let contiguous = self
+                .rng_cones
+                .iter()
+                .scan(0usize, |end, rng| {
+                    let ok = rng.start == *end;
+                    *end = rng.end;
+                    Some(ok)
+                })
+                .all(|ok| ok);
+            if contiguous {
+                let mut parts: Vec<&mut [T]> = Vec::with_capacity(self.cones.len());
+                let mut rest = &mut *ds;
+                for rng in &self.rng_cones {
+                    let (part, tail) = std::mem::take(&mut rest).split_at_mut(rng.len());
+                    parts.push(part);
+                    rest = tail;
+                }
+                let rngs = &self.rng_cones;
+                threading.pool.install(|| {
+                    self.cones
+                        .par_iter()
+                        .zip(parts.into_par_iter())
+                        .zip(rngs.par_iter())
+                        .with_min_len(threading.cone_chunk.max(64))
+                        .for_each(|((cone, dsi), rng)| cone.affine_ds(dsi, &s[rng.clone()]));
+                });
+                return;
+            }
+        }
         for (cone, rng) in zip(&self.cones, &self.rng_cones) {
             let dsi = &mut ds[rng.clone()];
             let si = &s[rng.clone()];
@@ -1506,12 +1573,50 @@ fn correct_cone<T: FloatT>(
         }
         SupportedCone::SecondOrderCone(soc) => {
             let n = ds.len();
-            (ss.resize(n, T::zero()), zz.resize(n, T::zero()));
-            trial.clear();
-            trial.extend((0..n).map(|i| s[i] + α * step_s[i]));
+            if n == 3 {
+                // Zero-allocation stack path for SOC3: apply α before W/W^{-T}
+                // so large step directions cannot overflow prior to scaling.
+                let ts3 = [
+                    s[0] + α * step_s[0],
+                    s[1] + α * step_s[1],
+                    s[2] + α * step_s[2],
+                ];
+                let tz3 = [
+                    z[0] + α * step_z[0],
+                    z[1] + α * step_z[1],
+                    z[2] + α * step_z[2],
+                ];
+                let mut ss3 = [T::zero(); 3];
+                let mut zz3 = [T::zero(); 3];
+                soc.mul_Winv(MatrixShape::T, &mut ss3, &ts3, T::one(), T::zero());
+                soc.mul_W(MatrixShape::N, &mut zz3, &tz3, T::one(), T::zero());
+                let v0 = ss3.dot(&zz3);
+                let tail = [
+                    ss3[0] * zz3[1] + zz3[0] * ss3[1],
+                    ss3[0] * zz3[2] + zz3[0] * ss3[2],
+                ];
+                let norm = tail.norm();
+                let (tp, tm) = (
+                    band_correction(v0 + norm, lo, hi),
+                    band_correction(v0 - norm, lo, hi),
+                );
+                if tp.is_none() && tm.is_none() {
+                    return false;
+                }
+                let (tp, tm) = (tp.unwrap_or(T::zero()), tm.unwrap_or(T::zero()));
+                let half = T::from_f64(0.5).unwrap();
+                ds[0] -= half * (tp + tm);
+                if norm > T::zero() {
+                    let scale = half * (tp - tm) / norm;
+                    ds[1] -= scale * tail[0];
+                    ds[2] -= scale * tail[1];
+                }
+                return true;
+            }
+            (trial.resize(n, T::zero()), ss.resize(n, T::zero()), zz.resize(n, T::zero()));
+            trial.waxpby(T::one(), s, α, step_s);
             soc.mul_Winv(MatrixShape::T, ss, trial, T::one(), T::zero());
-            trial.clear();
-            trial.extend((0..n).map(|i| z[i] + α * step_z[i]));
+            trial.waxpby(T::one(), z, α, step_z);
             soc.mul_W(MatrixShape::N, zz, trial, T::one(), T::zero());
             // v = ss ∘ zz = (ss·zz, ss₀ z̄ + zz₀ s̄)
             let v0 = ss.dot(zz);

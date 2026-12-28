@@ -43,9 +43,11 @@ pub(super) fn balanced_level_split(start: usize, end: usize, left: usize, total:
     mid.clamp(start + 1, end - 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn forward_split_chunks<T: FloatT>(
     b: &SampledBlock<T>,
     q: &BorrowedMatrix<'_, T>,
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s_range: std::ops::Range<usize>,
@@ -57,7 +59,8 @@ pub(super) fn forward_split_chunks<T: FloatT>(
     panel: &mut Matrix<T>,
     mut cache_q: Option<&mut ResidueCache>,
 ) {
-    let kernel = T::residue_product_applies(b.basis_rows, b.basis_rows, b.basis_cols);
+    let kernel = extreme.is_empty()
+        && T::residue_product_applies(b.basis_rows, b.basis_rows, b.basis_cols);
     if s_range.len() == 1 && chunks > 1 && !kernel {
         // A lone `s` level owns a contiguous svec row band; split it into
         // `j` bands so a pool wider than the block count still fills. Each
@@ -67,6 +70,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
         forward_band_chunks(
             b,
             q,
+            extreme,
             x,
             alpha,
             s_range.start,
@@ -86,6 +90,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
                 forward_pair(
                     b,
                     q,
+                    extreme,
                     x,
                     alpha,
                     s,
@@ -112,6 +117,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
         forward_pair(
             b,
             q,
+            extreme,
             x,
             alpha,
             0,
@@ -133,6 +139,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
                     forward_pair(
                         b,
                         q,
+                        extreme,
                         x,
                         alpha,
                         s,
@@ -160,6 +167,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
             forward_split_chunks(
                 b,
                 q,
+                extreme,
                 x,
                 alpha,
                 s_range.start..mid,
@@ -177,6 +185,7 @@ pub(super) fn forward_split_chunks<T: FloatT>(
                 forward_split_chunks(
                     b,
                     q,
+                    extreme,
                     x,
                     alpha,
                     mid..s_range.end,
@@ -193,12 +202,48 @@ pub(super) fn forward_split_chunks<T: FloatT>(
     );
 }
 
+/// Forward entry `alpha * sum_k (w_{p+k} * q_{i,k} * q_{j,k} * scale) * x_{col+p+k}`
+/// for blocks with extreme basis columns: evaluates each weighted coefficient
+/// via `mul_scaled_4` so `w * x` never prematurely underflows or overflows.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn forward_extreme_entry<T: FloatT>(
+    b: &SampledBlock<T>,
+    x: &[T],
+    alpha: T,
+    p: usize,
+    i: usize,
+    j: usize,
+    scale: T,
+    coefs: &mut Vec<T>,
+    xvals: &mut Vec<T>,
+) -> T {
+    let h = b.basis_rows;
+    let kmax = b.basis_cols;
+    coefs.clear();
+    xvals.clear();
+    for k in 0..kmax {
+        let w = b.weights[p + k];
+        let xk = x[b.column_start + p + k];
+        let qi = b.basis[i + k * h];
+        let qj = b.basis[j + k * h];
+        if w.is_zero() || xk.is_zero() || qi.is_zero() || qj.is_zero() {
+            continue;
+        }
+        coefs.push(crate::solver::default::mul_scaled_4(w, qi, qj, scale));
+        xvals.push(xk);
+    }
+    exact_scaled_dot(alpha, coefs, xvals)
+}
+
 /// Forward pair `(s, r)`: `alpha·Σ_k w_k x_k q_k q_kᵀ` as one `panel·Qᵀ`
 /// product, passed to `store(svec index, value)` for the pair's svec entries.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_pair<T: FloatT>(
     b: &SampledBlock<T>,
     q: &BorrowedMatrix<'_, T>,
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s: usize,
@@ -213,6 +258,26 @@ pub(super) fn forward_pair<T: FloatT>(
     let h = b.basis_rows;
     let kmax = b.basis_cols;
     let p = (triangular_number(s) + r) * kmax;
+    if forward_pair_needs_extreme(b, extreme, x, alpha, p) {
+        let mut coefs = Vec::with_capacity(kmax);
+        let mut xvals = Vec::with_capacity(kmax);
+        for j in 0..h {
+            for i in 0..if r == s { j + 1 } else { h } {
+                let scale = if r != s {
+                    inv_sqrt2
+                } else if i != j {
+                    sqrt2
+                } else {
+                    T::one()
+                };
+                store(
+                    triangular_number(s * h + j) + r * h + i,
+                    forward_extreme_entry(b, x, alpha, p, i, j, scale, &mut coefs, &mut xvals),
+                );
+            }
+        }
+        return;
+    }
     for k in 0..kmax {
         let weight = b.weights[p + k] * x[b.column_start + p + k];
         let q_col = &q.data()[k * h..(k + 1) * h];
@@ -257,32 +322,98 @@ pub(super) fn diag_pair_dot<T: FloatT>(x: &[T], wdiag: &[T], h: usize, s: usize,
     }))
 }
 
-/// Off-diagonal pair `(s, r)`: `q_k'·S_rs·q_k` for every basis column `k`,
-/// through one `square·Q` panel product, passed to `store(k, value)`.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn offdiag_pair_dots<T: FloatT>(
-    q: &BorrowedMatrix<'_, T>,
+fn offdiag_extreme_term<T: FloatT>(
+    q_col: &[T],
     x: &[T],
+    alpha: T,
+    w: T,
     h: usize,
     s: usize,
     r: usize,
+    inv_sqrt2: T,
+) -> T {
+    if w.is_zero() || alpha.is_zero() {
+        return T::zero();
+    }
+    let mut coefs = Vec::with_capacity(h * h);
+    let mut xvals = Vec::with_capacity(h * h);
+    for j in 0..h {
+        let qj = q_col[j];
+        if qj.is_zero() {
+            continue;
+        }
+        for i in 0..h {
+            let qi = q_col[i];
+            if qi.is_zero() {
+                continue;
+            }
+            let (a, c) = (r * h + i, s * h + j);
+            let scale = if a == c { T::one() } else { inv_sqrt2 };
+            coefs.push(crate::solver::default::mul_scaled_4(w, qi, qj, scale));
+            xvals.push(x[triangular_number(c) + a]);
+        }
+    }
+    exact_scaled_dot(alpha, &coefs, &xvals)
+}
+
+/// Off-diagonal pair `(s, r)`: `alpha * w_{p+k} * (q_k'·S_rs·q_k)` for every
+/// basis column `k`, through one `square·Q` panel product on normal columns and
+/// direct weighted evaluation on extreme columns, passed to `store(k, value)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn offdiag_pair_dots<T: FloatT>(
+    b: &SampledBlock<T>,
+    q: &BorrowedMatrix<'_, T>,
+    extreme: &[bool],
+    x: &[T],
+    alpha: T,
+    h: usize,
+    s: usize,
+    r: usize,
+    p: usize,
     inv_sqrt2: T,
     square: &mut Matrix<T>,
     panel: &mut Matrix<T>,
     mut store: impl FnMut(usize, T),
 ) {
+    let mut sq_extreme = false;
+    let max_safe_x = T::max_value().cbrt().scale_pow2(-8);
+    let min_safe_x = T::min_positive_value().cbrt().scale_pow2(8);
     for j in 0..h {
         for i in 0..h {
             let (a, c) = (r * h + i, s * h + j);
             let scale = if a == c { T::one() } else { inv_sqrt2 };
-            square[(i, j)] = x[triangular_number(c) + a] * scale;
+            let xv = x[triangular_number(c) + a];
+            let ax = xv.abs();
+            if ax.is_finite() && ax > T::zero() && (ax > max_safe_x || ax < min_safe_x) {
+                sq_extreme = true;
+            }
+            square[(i, j)] = xv * scale;
         }
     }
-    panel.mul(&*square, q, T::one(), T::zero());
+    let alpha_extreme = scalar_is_extreme_weight(alpha);
+    let need_fast = !sq_extreme && !alpha_extreme;
+    if need_fast {
+        panel.mul(&*square, q, T::one(), T::zero());
+    }
+    let min_normal = T::min_positive_value().scale_pow2(4);
     for k in 0..q.ncols() {
+        let w = b.weights[p + k];
         let q_col = &q.data()[k * h..(k + 1) * h];
-        let p_col = &panel.data()[k * h..(k + 1) * h];
-        store(k, T::dot_fma(q_col.iter().zip(p_col.iter())));
+        if need_fast && !extreme.get(k).copied().unwrap_or(false) && !scalar_is_extreme_weight(w) {
+            let p_col = &panel.data()[k * h..(k + 1) * h];
+            let dot = T::dot_slices(q_col, p_col);
+            let res = alpha * w * dot;
+            if res.is_finite()
+                && (res.abs() >= min_normal || dot.is_zero() || w.is_zero() || alpha.is_zero())
+            {
+                store(k, res);
+                continue;
+            }
+        }
+        store(k, offdiag_extreme_term(q_col, x, alpha, w, h, s, r, inv_sqrt2));
     }
 }
 
@@ -293,6 +424,7 @@ pub(super) fn adjoint_pairs<T: FloatT>(
     b: &SampledBlock<T>,
     q: &BorrowedMatrix<'_, T>,
     wdiag: &[T],
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s: usize,
@@ -310,21 +442,35 @@ pub(super) fn adjoint_pairs<T: FloatT>(
             for k in 0..kmax {
                 store(
                     p + k,
-                    alpha * b.weights[p + k] * diag_pair_dot(x, wdiag, h, s, k),
+                    diag_adjoint_term(b, wdiag, extreme, x, alpha, s, p, k),
                 );
             }
         } else {
-            offdiag_pair_dots(q, x, h, s, r, inv_sqrt2, square, panel, |k, v| {
-                store(p + k, alpha * b.weights[p + k] * v)
-            });
+            offdiag_pair_dots(
+                b,
+                q,
+                extreme,
+                x,
+                alpha,
+                h,
+                s,
+                r,
+                p,
+                inv_sqrt2,
+                square,
+                panel,
+                |k, v| store(p + k, v),
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn adjoint_split_chunks<T: FloatT>(
     b: &SampledBlock<T>,
     q: &BorrowedMatrix<'_, T>,
     wdiag: &[T],
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s_range: std::ops::Range<usize>,
@@ -342,6 +488,7 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
             b,
             q,
             wdiag,
+            extreme,
             x,
             alpha,
             s_range.start,
@@ -361,6 +508,7 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
                 b,
                 q,
                 wdiag,
+                extreme,
                 x,
                 alpha,
                 s,
@@ -386,6 +534,7 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
                 b,
                 q,
                 wdiag,
+                extreme,
                 x,
                 alpha,
                 s_range.start..mid,
@@ -402,6 +551,7 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
                     b,
                     q,
                     wdiag,
+                    extreme,
                     x,
                     alpha,
                     mid..s_range.end,
@@ -419,9 +569,11 @@ pub(super) fn adjoint_split_chunks<T: FloatT>(
 /// Diagonal-pair dots are independent per basis column: each `out[k]` is one
 /// `wdiag` flat dot evaluated in the same order as the serial leaf, so a
 /// column-range split reproduces it bitwise.
+#[allow(clippy::too_many_arguments)]
 fn adjoint_diag_chunks<T: FloatT>(
     b: &SampledBlock<T>,
     wdiag: &[T],
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s: usize,
@@ -429,7 +581,6 @@ fn adjoint_diag_chunks<T: FloatT>(
     out: &mut [T],
     chunks: usize,
 ) {
-    let h = b.basis_rows;
     let kmax = b.basis_cols;
     if chunks > 1 && k_range.len() > 1 {
         let mid = k_range.start + k_range.len() / 2;
@@ -437,15 +588,39 @@ fn adjoint_diag_chunks<T: FloatT>(
         let left_chunks = chunks / 2;
         let right_chunks = chunks - left_chunks;
         rayon::join(
-            || adjoint_diag_chunks(b, wdiag, x, alpha, s, k_range.start..mid, left, left_chunks),
-            || adjoint_diag_chunks(b, wdiag, x, alpha, s, mid..k_range.end, right, right_chunks),
+            || {
+                adjoint_diag_chunks(
+                    b,
+                    wdiag,
+                    extreme,
+                    x,
+                    alpha,
+                    s,
+                    k_range.start..mid,
+                    left,
+                    left_chunks,
+                )
+            },
+            || {
+                adjoint_diag_chunks(
+                    b,
+                    wdiag,
+                    extreme,
+                    x,
+                    alpha,
+                    s,
+                    mid..k_range.end,
+                    right,
+                    right_chunks,
+                )
+            },
         );
         return;
     }
     let p = (triangular_number(s) + s) * kmax;
     let k0 = k_range.start;
     for k in k_range {
-        out[k - k0] = alpha * b.weights[p + k] * diag_pair_dot(x, wdiag, h, s, k);
+        out[k - k0] = diag_adjoint_term(b, wdiag, extreme, x, alpha, s, p, k);
     }
 }
 
@@ -453,10 +628,12 @@ fn adjoint_diag_chunks<T: FloatT>(
 /// (`kmax` entries each), so an `r` split keeps disjoint writes; a remaining
 /// lone pair falls back to a column split whose sub-tasks each evaluate the
 /// same per-`k` dots as the serial body.
+#[allow(clippy::too_many_arguments)]
 fn adjoint_level_chunks<T: FloatT>(
     b: &SampledBlock<T>,
     q: &BorrowedMatrix<'_, T>,
     wdiag: &[T],
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s: usize,
@@ -482,6 +659,7 @@ fn adjoint_level_chunks<T: FloatT>(
                     b,
                     q,
                     wdiag,
+                    extreme,
                     x,
                     alpha,
                     s,
@@ -499,6 +677,7 @@ fn adjoint_level_chunks<T: FloatT>(
                         b,
                         q,
                         wdiag,
+                        extreme,
                         x,
                         alpha,
                         s,
@@ -515,7 +694,7 @@ fn adjoint_level_chunks<T: FloatT>(
         return;
     }
     if chunks > 1 && r0 == s && kmax > 1 {
-        adjoint_diag_chunks(b, wdiag, x, alpha, s, 0..kmax, out, chunks);
+        adjoint_diag_chunks(b, wdiag, extreme, x, alpha, s, 0..kmax, out, chunks);
         return;
     }
     let base = (triangular_number(s) + r0) * kmax;
@@ -523,6 +702,7 @@ fn adjoint_level_chunks<T: FloatT>(
         b,
         q,
         wdiag,
+        extreme,
         x,
         alpha,
         s,
@@ -562,10 +742,12 @@ pub(super) fn forward_leaf<T: FloatT>(
         phantom: std::marker::PhantomData,
     };
     if chunks > 1 {
+        let extreme = w.constants.extreme_cols(b);
         with_panels(h, kmax, |square, panel| {
             forward_split_chunks(
                 b,
                 &q,
+                extreme,
                 x,
                 alpha,
                 0..b.dim,
@@ -637,9 +819,11 @@ pub(super) fn forward_disjoint<T: FloatT>(
 /// the serial path reads from its mirrored `square`, evaluated in the same
 /// operand order. Each task refills each pair's panel; that `h*kmax` redo is
 /// the only redundant work.
+#[allow(clippy::too_many_arguments)]
 fn forward_band_chunks<T: FloatT>(
     b: &SampledBlock<T>,
     q: &BorrowedMatrix<'_, T>,
+    extreme: &[bool],
     x: &[T],
     alpha: T,
     s: usize,
@@ -663,6 +847,7 @@ fn forward_band_chunks<T: FloatT>(
                 forward_band_chunks(
                     b,
                     q,
+                    extreme,
                     x,
                     alpha,
                     s,
@@ -679,6 +864,7 @@ fn forward_band_chunks<T: FloatT>(
                     forward_band_chunks(
                         b,
                         q,
+                        extreme,
                         x,
                         alpha,
                         s,
@@ -695,8 +881,39 @@ fn forward_band_chunks<T: FloatT>(
         return;
     }
     let base = triangular_number(s * h + j_range.start);
+    let mut coefs = Vec::new();
+    let mut xvals = Vec::new();
     for r in 0..=s {
         let p = (triangular_number(s) + r) * kmax;
+        if forward_pair_needs_extreme(b, extreme, x, alpha, p) {
+            if coefs.capacity() < kmax {
+                coefs.reserve(kmax - coefs.len());
+                xvals.reserve(kmax - xvals.len());
+            }
+            for j in j_range.clone() {
+                for i in 0..if r == s { j + 1 } else { h } {
+                    let scale = if r != s {
+                        inv_sqrt2
+                    } else if i != j {
+                        sqrt2
+                    } else {
+                        T::one()
+                    };
+                    out[triangular_number(s * h + j) - base + r * h + i] += forward_extreme_entry(
+                        b,
+                        x,
+                        alpha,
+                        p,
+                        i,
+                        j,
+                        scale,
+                        &mut coefs,
+                        &mut xvals,
+                    );
+                }
+            }
+            continue;
+        }
         for k in 0..kmax {
             let weight = b.weights[p + k] * x[b.column_start + p + k];
             let q_col = &q.data()[k * h..(k + 1) * h];

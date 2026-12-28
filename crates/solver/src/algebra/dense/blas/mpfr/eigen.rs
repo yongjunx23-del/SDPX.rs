@@ -86,8 +86,7 @@ pub(super) fn tridiagonalize<const N: usize>(
                     // y = B_raw[k+1..n, k+1..n] * v
                     let parts = inner_tasks::<N>(2 * len * len, len);
                     let p = &mut p_buf[..len];
-                    let used_rns = parts <= 1
-                        && len >= 32
+                    let used_rns = len >= 32
                         && panel_rns
                             .as_mut()
                             .is_some_and(|pr| pr.matvec_sub(j, m - 1, j, m - 1, v, p));

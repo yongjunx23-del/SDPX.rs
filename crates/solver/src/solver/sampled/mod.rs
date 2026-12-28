@@ -140,6 +140,11 @@ pub(crate) fn block_row_span<T>(blocks: &[SampledBlock<T>]) -> (usize, usize) {
 #[derive(Debug)]
 struct SampledBlockConstants<T> {
     wdiag: OnceLock<Vec<T>>,
+    /// Per-basis-column marker indicating whether any entry in column `k` risks
+    /// unweighted `q_i * q_j` overflow or underflow (so adjoint evaluation must
+    /// multiply by `b.weights` entrywise via `mul_scaled_4` instead of forming
+    /// unweighted `q_i * q_j` first). Empty on normal blocks (zero overhead).
+    extreme_cols: OnceLock<Vec<bool>>,
     basis_residues: [ResidueCache; 2],
 }
 
@@ -156,8 +161,26 @@ impl<T> SampledBlockConstants<T> {
         };
         Self {
             wdiag: OnceLock::new(),
+            extreme_cols: OnceLock::new(),
             basis_residues: [forward, adjoint],
         }
+    }
+
+    fn extreme_cols(&self, b: &SampledBlock<T>) -> &[bool]
+    where
+        T: FloatT,
+    {
+        self.extreme_cols
+            .get_or_init(|| compute_extreme_basis_cols(b))
+    }
+
+    fn wdiag_and_extreme(&self, b: &SampledBlock<T>) -> (&[T], &[bool])
+    where
+        T: FloatT,
+    {
+        let extreme = self.extreme_cols(b);
+        let wdiag = self.wdiag.get_or_init(|| build_wdiag(b));
+        (wdiag, extreme)
     }
 }
 
@@ -299,7 +322,9 @@ impl<T: FloatT> SampledOperator<T> {
 
     /// Apply E*A*D. The caller must provide uniform E on each sampled PSD block.
     pub fn scale(&mut self, d: &[T], e: &[T]) {
-        self.scale_with(d, e, |linear| linear.lrscale(e, d));
+        self.scale_with(d, e, |linear| {
+            let _ = crate::solver::default::lrscale_pooled(linear, e, Some(d), None);
+        });
     }
 
     /// [`Self::scale`] with the caller's `lrscale(e, d)` of the linear part
@@ -311,9 +336,206 @@ impl<T: FloatT> SampledOperator<T> {
         for block in &mut self.blocks {
             let row_scale = e[block.row_start];
             for (p, w) in block.weights.iter_mut().enumerate() {
-                *w = row_scale * d[block.column_start + p] * *w;
+                *w = crate::solver::default::mul_scaled_3(
+                    *w,
+                    row_scale,
+                    d[block.column_start + p],
+                );
             }
         }
+    }
+
+    /// Apply E*A*D via `lrscale`, rejecting nonzero linear or sampled-weight
+    /// underflow to zero or nonfinite entries, and validate every generated svec
+    /// coefficient. `lrscale` returns `true` if any nonzero linear entry became
+    /// zero or nonfinite.
+    pub(crate) fn scale_checked_with(
+        &mut self,
+        d: &[T],
+        e: &[T],
+        lrscale: impl FnOnce(&mut CscMatrix<T>) -> bool,
+    ) -> Result<T, &'static str> {
+        assert_eq!(d.len(), self.linear.n);
+        assert_eq!(e.len(), self.linear.m);
+        if lrscale(&mut self.linear) {
+            return Err("sampled linear entry overflow or underflow under equilibration");
+        }
+        let min_normal = T::min_positive_value().scale_pow2(4);
+        let one = T::one();
+        for block in &mut self.blocks {
+            let row_scale = e[block.row_start];
+            for (p, w) in block.weights.iter_mut().enumerate() {
+                let orig = *w;
+                let col_scale = d[block.column_start + p];
+                let next = crate::solver::default::mul_scaled_3(orig, row_scale, col_scale);
+                let scaled_non_identity = row_scale != one || col_scale != one;
+                if !orig.is_zero()
+                    && (next.is_zero()
+                        || !next.is_finite()
+                        || (scaled_non_identity && next.abs() < min_normal))
+                {
+                    return Err("sampled weight overflow or underflow under equilibration");
+                }
+                *w = next;
+            }
+        }
+        self.validated_max_entry()
+    }
+
+    /// Read-only check returning `true` if applying `(d, e)` (optionally after
+    /// presolve row/column index maps) would overflow or zero out any nonzero
+    /// linear entry, sampled weight, or generated `svec` coefficient.
+    pub(crate) fn would_lose_under_scaling(
+        &self,
+        d: &[T],
+        e: &[T],
+        keep_rows: Option<&[bool]>,
+        row_prefix: Option<&[usize]>,
+        keep_cols: Option<&[bool]>,
+        col_prefix: Option<&[usize]>,
+    ) -> bool {
+        let zero = T::zero();
+        for c in 0..self.linear.n {
+            if let Some(kc) = keep_cols {
+                if !kc[c] {
+                    continue;
+                }
+            }
+            let dc = d[col_prefix.map_or(c, |p| p[c])];
+            for idx in self.linear.colptr[c]..self.linear.colptr[c + 1] {
+                let r = self.linear.rowval[idx];
+                if let Some(kr) = keep_rows {
+                    if !kr[r] {
+                        continue;
+                    }
+                }
+                let v = self.linear.nzval[idx];
+                if v != zero && v.is_finite() {
+                    let er = e[row_prefix.map_or(r, |p| p[r])];
+                    let next = crate::solver::default::mul_scaled_3(v, er, dc);
+                    if next.is_zero() || !next.is_finite() {
+                        return true;
+                    }
+                }
+            }
+        }
+        let min_normal = T::min_positive_value().scale_pow2(4);
+        let one = T::one();
+        for b in &self.blocks {
+            let row_start = row_prefix.map_or(b.row_start, |p| p[b.row_start]);
+            let col_start = col_prefix.map_or(b.column_start, |p| p[b.column_start]);
+            let row_scale = e[row_start];
+            let h = b.basis_rows;
+            for k in 0..b.basis_cols {
+                let qcol = &b.basis[k * h..(k + 1) * h];
+                let mut hi = zero;
+                let mut min_nz: Option<T> = None;
+                for &x in qcol {
+                    if !x.is_finite() {
+                        return true;
+                    }
+                    let v = x.abs();
+                    if !v.is_zero() {
+                        min_nz = Some(match min_nz {
+                            Some(cur) if cur < v => cur,
+                            _ => v,
+                        });
+                    }
+                    if v > hi {
+                        hi = v;
+                    }
+                }
+                for (j, &w_orig) in b.weights[k..].iter().step_by(b.basis_cols).enumerate() {
+                    if !w_orig.is_finite() {
+                        return true;
+                    }
+                    if w_orig.is_zero() {
+                        continue;
+                    }
+                    let p = j * b.basis_cols + k;
+                    let col_scale = d[col_start + p];
+                    let w_raw = crate::solver::default::mul_scaled_3(w_orig, row_scale, col_scale);
+                    let scaled_non_identity = row_scale != one || col_scale != one;
+                    if w_raw.is_zero()
+                        || !w_raw.is_finite()
+                        || (scaled_non_identity && w_raw.abs() < min_normal)
+                    {
+                        return true;
+                    }
+                    let Some(mn) = min_nz else {
+                        continue;
+                    };
+                    let (s, r) = level_pair(j);
+                    let w = w_raw.abs();
+                    let mut prefix_max_wq = zero;
+                    let mut min_wq: Option<T> = None;
+                    let mut diag_ub = zero;
+                    let mut offdiag_ub = zero;
+                    for (col_j, &x) in qcol.iter().enumerate() {
+                        let qj = x.abs();
+                        if qj.is_zero() {
+                            continue;
+                        }
+                        let wqj = w * qj;
+                        min_wq = Some(match min_wq {
+                            Some(cur) if cur < wqj => cur,
+                            _ => wqj,
+                        });
+                        if r == s {
+                            diag_ub = diag_ub.max(wqj * qj);
+                            if col_j > 0 && !prefix_max_wq.is_zero() {
+                                offdiag_ub = offdiag_ub.max((prefix_max_wq * qj) * T::SQRT_2());
+                            }
+                        }
+                        if wqj > prefix_max_wq {
+                            prefix_max_wq = wqj;
+                        }
+                    }
+                    let v_max = if r == s {
+                        diag_ub.max(offdiag_ub)
+                    } else {
+                        (prefix_max_wq * hi) * T::FRAC_1_SQRT_2()
+                    };
+                    let scale_min = if r == s { T::one() } else { T::FRAC_1_SQRT_2() };
+                    let v_min = (min_wq.unwrap() * mn) * scale_min;
+                    let max_margin = T::max_value().scale_pow2(-2);
+                    let min_margin = T::min_positive_value().scale_pow2(4);
+                    if !(v_max.is_finite() && v_max <= max_margin && v_min >= min_margin) {
+                        for col_j in 0..h {
+                            let qj = qcol[col_j];
+                            if qj.is_zero() {
+                                continue;
+                            }
+                            let i_end = if r == s { col_j + 1 } else { h };
+                            for row_i in 0..i_end {
+                                let qi = qcol[row_i];
+                                if qi.is_zero() {
+                                    continue;
+                                }
+                                let scale = if r != s {
+                                    T::FRAC_1_SQRT_2()
+                                } else if row_i != col_j {
+                                    T::SQRT_2()
+                                } else {
+                                    T::one()
+                                };
+                                let value = w_raw * qi * qj * scale;
+                                let exact =
+                                    crate::solver::default::mul_scaled_4(w_raw, qi, qj, scale);
+                                if !value.is_finite()
+                                    || value.is_zero()
+                                    || !exact.is_finite()
+                                    || exact.is_zero()
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Validate every generated svec coefficient against overflow and
@@ -323,7 +545,6 @@ impl<T: FloatT> SampledOperator<T> {
     /// Uses an O(h) mathematically sufficient min/max bound per `(block, k, j)`
     /// and falls back to exact O(h²) pair verification only when the fast bound
     /// indicates potential overflow or underflow.
-    #[cfg(any(feature = "serde", test))]
     pub(crate) fn validated_max_entry(&self) -> Result<T, &'static str> {
         let mut peak = T::zero();
         for &v in &self.linear.nzval {
@@ -399,12 +620,15 @@ impl<T: FloatT> SampledOperator<T> {
                     };
                     let scale_min = if r == s { T::one() } else { T::FRAC_1_SQRT_2() };
                     let v_min = (min_wq.unwrap() * mn) * scale_min;
-                    if v_max.is_finite() && !v_min.is_zero() {
+                    let max_margin = T::max_value().scale_pow2(-2);
+                    let min_margin = T::min_positive_value().scale_pow2(4);
+                    if v_max.is_finite() && v_max <= max_margin && v_min >= min_margin {
                         peak = peak.max(v_max);
                     } else {
                         // Fast range bound cannot prove both finiteness and
-                        // non-underflow: verify every pair with exact
-                        // `fill_column::<true, true>` operand order.
+                        // non-underflow for both sequential and exact
+                        // single-rounded `mul_scaled_4` evaluation: verify
+                        // every pair under both semantics.
                         for col_j in 0..h {
                             let qj = qcol[col_j];
                             if qj.is_zero() {
@@ -424,10 +648,16 @@ impl<T: FloatT> SampledOperator<T> {
                                     T::one()
                                 };
                                 let value = w_raw * qi * qj * scale;
-                                if !value.is_finite() || value.is_zero() {
+                                let exact =
+                                    crate::solver::default::mul_scaled_4(w_raw, qi, qj, scale);
+                                if !value.is_finite()
+                                    || value.is_zero()
+                                    || !exact.is_finite()
+                                    || exact.is_zero()
+                                {
                                     return Err("sampled coefficient overflow or underflow");
                                 }
-                                peak = peak.max(value.abs());
+                                peak = peak.max(value.abs()).max(exact.abs());
                             }
                         }
                     }
@@ -491,7 +721,7 @@ impl<T: FloatT> SampledOperator<T> {
     pub(crate) fn prepare_constants(&self, pool: Option<&rayon::ThreadPool>) {
         let init = |(b, c): (&SampledBlock<T>, &Arc<SampledBlockConstants<T>>)| {
             if !exact_adjoint_applies(b) {
-                c.wdiag.get_or_init(|| build_wdiag(b));
+                let _ = c.wdiag_and_extreme(b);
             }
         };
         match pool.filter(|p| p.current_num_threads() > 1) {
@@ -621,14 +851,22 @@ impl<T: FloatT> SampledOperator<T> {
                         T::one()
                     };
                     let value = b.weights[p] * b.basis[i + k * h] * b.basis[j + k * h] * scale;
-                    if CHECK
-                        && (!value.is_finite()
-                            || (value.is_zero()
-                                && !b.weights[p].is_zero()
-                                && !b.basis[i + k * h].is_zero()
-                                && !b.basis[j + k * h].is_zero()))
-                    {
-                        return Err("sampled coefficient overflow or underflow".into());
+                    if CHECK {
+                        let nz_factors = !b.weights[p].is_zero()
+                            && !b.basis[i + k * h].is_zero()
+                            && !b.basis[j + k * h].is_zero();
+                        let exact = crate::solver::default::mul_scaled_4(
+                            b.weights[p],
+                            b.basis[i + k * h],
+                            b.basis[j + k * h],
+                            scale,
+                        );
+                        if !value.is_finite()
+                            || !exact.is_finite()
+                            || (nz_factors && (value.is_zero() || exact.is_zero()))
+                        {
+                            return Err("sampled coefficient overflow or underflow".into());
+                        }
                     }
                     if value != T::zero() {
                         if MAXIMA {

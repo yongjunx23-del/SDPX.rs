@@ -1107,11 +1107,11 @@ where
 }
 
 impl<T: FloatT> PSDTriangleCone<T> {
-    /// Gondzio correction (binary64 only): push the eigenvalues of the
-    /// NT-scaled trial product `V = W⁻ᵀ(s + αΔs) ∘ W(z + αΔz)` into
-    /// `[lo, hi]` and subtract `Q diag(t) Q'` from `ds`, as the
-    /// second-order cone does with its spectral values. Returns whether
-    /// `ds` changed; higher precisions and failed eigensolves keep it.
+    /// Gondzio centrality correction (binary64 only): push the eigenvalues of
+    /// the NT-scaled trial product `V = (λ + α W⁻ᵀΔs) ∘ (λ + α WΔz)` into
+    /// `[lo, hi]` and subtract `Q diag(t) Q'` from `ds`, as the second-order
+    /// cone does with its spectral values. Higher precisions skip heuristic
+    /// f64 spectral projection so no uncertified precision reduction enters MPFR.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn centrality_correction(
         &mut self,
@@ -1129,39 +1129,31 @@ impl<T: FloatT> PSDTriangleCone<T> {
             return false;
         }
         let (n, len) = (self.n, ds.len());
+        if n == 0 || !(lo >= T::zero() && hi >= lo && hi.is_finite()) {
+            return false;
+        }
         crate::algebra::scratch::with_scratch(
-            |(trial_s, trial_z, ss, zz, v): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
-                trial_s.resize(len, T::zero());
-                trial_z.resize(len, T::zero());
+            |(ss, zz, v): &mut (Vec<T>, Vec<T>, Vec<T>)| {
                 ss.resize(len, T::zero());
                 zz.resize(len, T::zero());
                 v.resize(len, T::zero());
-                for i in 0..len {
-                    trial_s[i] = s[i] + α * step_s[i];
-                    trial_z[i] = z[i] + α * step_z[i];
-                }
-                self.mul_Winv(
-                    MatrixShape::T,
-                    &mut ss[..len],
-                    &trial_s[..len],
-                    T::one(),
-                    T::zero(),
-                );
-                self.mul_W(
-                    MatrixShape::N,
-                    &mut zz[..len],
-                    &trial_z[..len],
-                    T::one(),
-                    T::zero(),
-                );
+                // Apply α to trial vectors BEFORE W/W^{-T} to avoid overflow
+                // on large step directions prior to scaling.
+                v[..len].waxpby(T::one(), s, α, step_s);
+                self.mul_Winv(MatrixShape::T, &mut ss[..len], &v[..len], T::one(), T::zero());
+                v[..len].waxpby(T::one(), z, α, step_z);
+                self.mul_W(MatrixShape::N, &mut zz[..len], &v[..len], T::one(), T::zero());
                 self.circ_op(&mut v[..len], &ss[..len], &zz[..len]);
                 let Some((a, w)) = svec_eigen_f64(&v[..len], n) else {
                     return false;
                 };
-                let (lo, hi) = (lo.to_f64().unwrap_or(0.), hi.to_f64().unwrap_or(0.));
+                let (lo_s, hi_s) = (lo.to_f64().unwrap_or(0.), hi.to_f64().unwrap_or(0.));
+                if !(lo_s.is_finite() && hi_s.is_finite() && lo_s >= 0.0 && hi_s >= lo_s) {
+                    return false;
+                }
                 let t: Vec<f64> = w
                     .iter()
-                    .map(|&l| band_correction(l, lo, hi).unwrap_or(0.))
+                    .map(|&l| band_correction(l, lo_s, hi_s).unwrap_or(0.))
                     .collect();
                 if t.iter().all(|&x| x == 0.) {
                     return false;
@@ -2157,52 +2149,100 @@ where
 /// most 1e-10 relative, as on the a priori path. `buf` is its scratch.
 fn eigval_min_f64<T: FloatT>(delta: &Matrix<T>, αmax: T, buf: &mut Vec<T>) -> Option<T> {
     let n = delta.nrows();
-    // Rescale `delta` by its max-abs entry in working precision before `f64`
-    // conversion so high-precision iterates with exponents outside `[1e-150, 1e150]`
-    // still use the fast `f64` path instead of bailing out to full MPFR `xsyev`.
+    // Scan only the upper triangle of symmetric `delta` to find `max_abs`.
+    let src_data = delta.data();
     let mut max_abs = T::zero();
-    for &src in delta.data() {
-        if !src.is_finite() {
-            return None;
-        }
-        let ab = src.abs();
-        if ab > max_abs {
-            max_abs = ab;
+    for j in 0..n {
+        let col = j * n;
+        for i in 0..=j {
+            let src = src_data[col + i];
+            if !src.is_finite() {
+                return None;
+            }
+            let ab = src.abs();
+            if ab > max_abs {
+                max_abs = ab;
+            }
         }
     }
     if max_abs == T::zero() {
         return Some(T::zero());
     }
-    let inv_scale = max_abs.recip();
-    let use_recip = inv_scale.is_finite() && !inv_scale.is_zero();
-    let mut a = Vec::with_capacity(n * n);
-    let mut sumsq = 0f64;
-    for &src in delta.data() {
-        let scaled = if use_recip {
-            src * inv_scale
-        } else {
-            src / max_abs
-        };
-        let v = scaled.to_f64()?;
-        if !v.is_finite() {
-            return None;
+    // For MPFR, rescale by exact zero-multiply power of two `2^(-max_exp)`;
+    // for binary64, divide by `max_abs` as before.
+    let (mpfr_exp, inv_scale, use_recip) = if T::IS_MPFR {
+        let (_, exp) = max_abs.frexp_f64()?;
+        (Some(exp), T::one(), false)
+    } else {
+        let inv = max_abs.recip();
+        (None, inv, inv.is_finite() && !inv.is_zero())
+    };
+    let (gamma_s, sumsq) = crate::algebra::scratch::with_scratch(|a: &mut Vec<f64>| -> Option<(f64, f64)> {
+        a.resize(n * n, 0.0);
+        let mut sumsq = 0f64;
+        for j in 0..n {
+            let col = j * n;
+            for i in 0..=j {
+                let src = src_data[col + i];
+                let scaled = if let Some(exp) = mpfr_exp {
+                    src.scale_pow2(-exp)
+                } else if use_recip {
+                    src * inv_scale
+                } else {
+                    src / max_abs
+                };
+                let v = scaled.to_f64()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                a[col + i] = v;
+                if i != j {
+                    a[i * n + j] = v;
+                    sumsq += 2.0 * v * v;
+                } else {
+                    sumsq += v * v;
+                }
+            }
         }
-        sumsq += v * v;
-        a.push(v);
-    }
-    let gamma_s = min_eigenvalue_f64(&mut a, n)?;
+        let g = min_eigenvalue_f64(a, n)?;
+        Some((g, sumsq))
+    })?;
     let bound_s = 2.0 * ((n + 1) as f64).powi(2) * f64::EPSILON * sumsq.sqrt();
     let floor_s = if αmax > T::zero() && αmax.is_finite() {
-        let denom = αmax * max_abs;
-        if denom > T::zero() && denom.is_finite() {
-            denom.recip().to_f64().unwrap_or(0.0)
+        if let Some(exp) = mpfr_exp {
+            let scaled = αmax.scale_pow2(exp);
+            if scaled > T::zero() && scaled.is_finite() {
+                scaled.recip().to_f64().unwrap_or(0.0)
+            } else if let Some((am, ae)) = αmax.frexp_f64() {
+                let total_exp = ae.saturating_add(exp);
+                if total_exp < 1000 && total_exp > -1000 && am > 0.0 {
+                    let p2 = f64::from_bits(((1023 - total_exp) as u64) << 52);
+                    p2 / am
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
         } else {
-            0.0
+            let denom = αmax * max_abs;
+            if denom > T::zero() && denom.is_finite() {
+                denom.recip().to_f64().unwrap_or(0.0)
+            } else {
+                0.0
+            }
         }
     } else {
         0.0
     };
-    let gamma = T::from_f64(gamma_s)? * max_abs;
+    let gamma = if let Some(exp) = mpfr_exp {
+        T::from_f64(gamma_s)?.scale_pow2(exp)
+    } else {
+        T::from_f64(gamma_s)? * max_abs
+    };
+    if !gamma.is_finite() {
+        return None;
+    }
     if bound_s <= 1e-10 * gamma_s.abs().max(floor_s) {
         return Some(gamma);
     }

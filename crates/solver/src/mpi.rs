@@ -1146,6 +1146,37 @@ impl World {
         }
     }
 
+    /// Peak temporary heap scratch (in bytes) allocated by `broadcast(root, slice)`
+    /// for a slice of `chunk_elems` elements of type `T`: zero for native MPI
+    /// transfers, or `2 * chunk_elems * wire_size` for the portable wire path
+    /// (`local_bytes` + `output_bytes`).
+    pub(crate) fn broadcast_scratch_bytes<T: Scalar>(&self, chunk_elems: usize) -> usize {
+        if self.direct_type::<T>().is_some() {
+            0
+        } else {
+            let width = T::wire_size().unwrap_or(std::mem::size_of::<T>());
+            chunk_elems.saturating_mul(width).saturating_mul(2)
+        }
+    }
+
+    /// Maximum chunk length (at most `max_elems`) whose `broadcast` temporary
+    /// scratch fits within `budget_bytes`. Always returns at least 1.
+    pub(crate) fn broadcast_chunk_elems<T: Scalar>(
+        &self,
+        budget_bytes: usize,
+        max_elems: usize,
+    ) -> usize {
+        if self.direct_type::<T>().is_some() {
+            max_elems.max(1)
+        } else {
+            let width2 = T::wire_size()
+                .unwrap_or(std::mem::size_of::<T>())
+                .saturating_mul(2)
+                .max(1);
+            (budget_bytes / width2).clamp(1, max_elems.max(1))
+        }
+    }
+
     /// Distribute a running sum without rounding a separate partial on each
     /// rank. Use the portable gather for non-native arithmetic layouts.
     pub(crate) fn broadcast<T: Scalar>(&self, root: usize, values: &mut [T]) {

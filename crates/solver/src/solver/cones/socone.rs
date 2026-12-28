@@ -29,10 +29,10 @@ where
 
 pub struct SecondOrderCone<T> {
     pub dim: usize,
-    //internal working variables for W and its products
-    pub w: Vec<T>,
-    //scaled version of (s,z)
-    pub λ: Vec<T>,
+    // Single contiguous allocation `[w (dim), λ (dim)]` avoiding two heap
+    // allocations per SOC while keeping `SupportedCone<T>` compact at wide
+    // precisions.
+    buf: Box<[T]>,
     pub η: T,
     pub sparse_data: Option<SecondOrderConeSparseData<T>>,
 }
@@ -46,8 +46,7 @@ where
 
         assert!(dim >= 2);
 
-        let w = vec![T::zero(); dim];
-        let λ = vec![T::zero(); dim];
+        let buf = vec![T::zero(); 2 * dim].into_boxed_slice();
         let η = T::zero();
 
         let sparse_data = {
@@ -60,11 +59,25 @@ where
 
         Self {
             dim,
-            w,
-            λ,
+            buf,
             η,
             sparse_data,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn w(&self) -> &[T] {
+        &self.buf[..self.dim]
+    }
+
+    #[inline(always)]
+    fn lambda(&self) -> &[T] {
+        &self.buf[self.dim..]
+    }
+
+    #[inline(always)]
+    fn w_and_lambda_mut(&mut self) -> (&mut [T], &mut [T]) {
+        self.buf.split_at_mut(self.dim)
     }
 }
 
@@ -114,8 +127,9 @@ where
     }
 
     fn set_identity_scaling(&mut self) {
-        self.w.fill(T::zero());
-        self.w[0] = T::one();
+        let dim = self.dim;
+        self.buf[..dim].fill(T::zero());
+        self.buf[0] = T::one();
         self.η = T::one();
 
         if let Some(sparse_data) = &mut self.sparse_data {
@@ -148,10 +162,18 @@ where
         // construct w and normalize in one fused pass
         let sinv = sscale.recip();
         let zinv = zscale.recip();
-        let w = &mut self.w;
-        w[0] = s[0] * sinv + z[0] * zinv;
-        for ((wi, &si), &zi) in w[1..].iter_mut().zip(&s[1..]).zip(&z[1..]) {
-            *wi = si * sinv - zi * zinv;
+        let s0_norm = s[0] * sinv;
+        let z0_norm = z[0] * zinv;
+        let dim = self.dim;
+        let (w, lam) = self.w_and_lambda_mut();
+        w[0] = s0_norm + z0_norm;
+        if dim == 3 {
+            w[1] = s[1] * sinv - z[1] * zinv;
+            w[2] = s[2] * sinv - z[2] * zinv;
+        } else {
+            for ((wi, &si), &zi) in w[1..].iter_mut().zip(&s[1..]).zip(&z[1..]) {
+                *wi = si * sinv - zi * zinv;
+            }
         }
 
         let wscale = _sqrt_soc_residual(w);
@@ -159,25 +181,32 @@ where
         if !(wscale.is_finite() && wscale > T::zero()) {
             return false;
         }
-        w.scale(wscale.recip());
+        let winv = wscale.recip();
+        w.scale(winv);
+        let w1sq = w[1..].sumsq();
 
         // try to force badly scaled w to come out normalized
-        let w1sq = w[1..].sumsq();
         w[0] = T::sqrt(T::one() + w1sq);
 
-        // Compute the scaling point λ = Wz = W^{-T}s in one fused pass
+        // Compute the scaling point λ = Wz = W^{-T}s in one fused pass.
         let γ = half * wscale;
         let sz_root = T::sqrt(sscale * zscale);
-        self.λ[0] = γ * sz_root;
-        let denom_inv = T::recip(s[0] * sinv + z[0] * zinv + two * γ) * sz_root;
-        let cs = (γ + z[0] * zinv) * sinv * denom_inv;
-        let cz = (γ + s[0] * sinv) * zinv * denom_inv;
-        for ((li, &si), &zi) in self.λ[1..].iter_mut().zip(&s[1..]).zip(&z[1..]) {
-            *li = cs * si + cz * zi;
+        lam[0] = γ * sz_root;
+        let denom_inv = T::recip(s0_norm + z0_norm + two * γ) * sz_root;
+        let cs = (γ + z0_norm) * sinv * denom_inv;
+        let cz = (γ + s0_norm) * zinv * denom_inv;
+        if dim == 3 {
+            lam[1] = cs * s[1] + cz * z[1];
+            lam[2] = cs * s[2] + cz * z[2];
+        } else {
+            for ((li, &si), &zi) in lam[1..].iter_mut().zip(&s[1..]).zip(&z[1..]) {
+                *li = cs * si + cz * zi;
+            }
         }
 
         // Populate sparse expansion terms if allocated
         if let Some(sparse_data) = &mut self.sparse_data {
+            let w = &self.buf[..dim];
             //various intermediate calcs for u,v,d,η
             let α = two * w[0];
 
@@ -195,9 +224,9 @@ where
             let v1 = T::sqrt(two * (two + wsqinv) / (two * wsq - wsqinv));
 
             sparse_data.u[0] = u0;
-            sparse_data.u[1..].axpby(u1, &self.w[1..], T::zero());
+            sparse_data.u[1..].axpby(u1, &w[1..], T::zero());
             sparse_data.v[0] = v0;
-            sparse_data.v[1..].axpby(v1, &self.w[1..], T::zero());
+            sparse_data.v[1..].axpby(v1, &w[1..], T::zero());
             if !(sparse_data.d.is_finite()
                 && sparse_data.u.is_finite()
                 && sparse_data.v.is_finite())
@@ -216,16 +245,17 @@ where
                 && sparse_data.u.iter().all(|&x| (neg_eta_sq * x).is_finite())
                 && sparse_data.v.iter().all(|&x| (neg_eta_sq * x).is_finite())
         } else {
+            let w0 = self.w()[0];
             let h00_factor =
-                (T::SQRT_2() * self.w[0] - T::one()) * (T::SQRT_2() * self.w[0] + T::one());
-            let h_diag_bound = (two * self.w[0] * self.w[0] + T::one()) * eta_sq;
+                (T::SQRT_2() * w0 - T::one()) * (T::SQRT_2() * w0 + T::one());
+            let h_diag_bound = (two * w0 * w0 + T::one()) * eta_sq;
             (h00_factor * eta_sq).is_finite() && h_diag_bound.is_finite()
         };
         self.η.is_finite()
             && eta_sq.is_finite()
             && metric_ok
-            && self.w.is_finite()
-            && self.λ.is_finite()
+            && self.w().is_finite()
+            && self.lambda().is_finite()
     }
 
     fn Hs_is_diagonal(&self) -> bool {
@@ -233,47 +263,68 @@ where
     }
 
     fn get_Hs(&self, Hsblock: &mut [T]) {
+        let eta2 = self.η * self.η;
         if let Some(sparse_data) = &self.sparse_data {
             // For sparse form, we are returning here the diagonal D block
             // from the sparse representation of W^TW, but not the
             // extra two entries at the bottom right of the block.
-            Hsblock.fill(self.η * self.η);
+            Hsblock.fill(eta2);
             Hsblock[0] *= sparse_data.d;
+        } else if self.dim == 3 {
+            let w = self.w();
+            let (w0, w1, w2) = (w[0], w[1], w[2]);
+            let two: T = (2.).as_T();
+            let one = T::one();
+            Hsblock[0] = ((T::SQRT_2() * w0 - one) * (T::SQRT_2() * w0 + one)) * eta2;
+            Hsblock[1] = (two * w0 * w1) * eta2;
+            Hsblock[2] = (two * w1 * w1 + one) * eta2;
+            Hsblock[3] = (two * w0 * w2) * eta2;
+            Hsblock[4] = (two * w1 * w2) * eta2;
+            Hsblock[5] = (two * w2 * w2 + one) * eta2;
         } else {
             // for dense form, we return H = \eta^2 (2*ww^T - J), where
             // J = diag(1,-I).  We are packing into dense triu form
+            let w = self.w();
 
             // 2 * w[0]^2 - 1., avoiding bad cancellations
             Hsblock[0] =
-                (T::SQRT_2() * self.w[0] - T::one()) * (T::SQRT_2() * self.w[0] + T::one());
+                (T::SQRT_2() * w[0] - T::one()) * (T::SQRT_2() * w[0] + T::one());
 
             let mut hidx = 1;
             let two: T = (2.).as_T();
 
             for col in 1..self.dim {
-                let wcol = self.w[col];
+                let wcol = w[col];
                 for row in 0..=col {
-                    Hsblock[hidx] = two * self.w[row] * wcol;
+                    Hsblock[hidx] = two * w[row] * wcol;
                     hidx += 1
                 }
                 //go back to add the offset term from J
                 Hsblock[hidx - 1] += T::one()
             }
-            Hsblock.scale(self.η * self.η);
+            Hsblock.scale(eta2);
         }
     }
 
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], _work: &mut [T]) {
         let eta2 = self.η * self.η;
-        let c = self.w.dot(x) * (2.).as_T() * eta2;
-        y[0] = c * self.w[0] - eta2 * x[0];
-        for ((yi, &xi), &wi) in y[1..].iter_mut().zip(&x[1..]).zip(&self.w[1..]) {
+        let w = self.w();
+        let c = w.dot(x) * (2.).as_T() * eta2;
+        if self.dim == 3 {
+            y[0] = c * w[0] - eta2 * x[0];
+            y[1] = eta2 * x[1] + c * w[1];
+            y[2] = eta2 * x[2] + c * w[2];
+            return;
+        }
+        y[0] = c * w[0] - eta2 * x[0];
+        for ((yi, &xi), &wi) in y[1..].iter_mut().zip(&x[1..]).zip(&w[1..]) {
             *yi = eta2 * xi + c * wi;
         }
     }
 
     fn affine_ds(&self, ds: &mut [T], _s: &[T]) {
-        _circ_op(ds, &self.λ, &self.λ);
+        let lam = self.lambda();
+        _circ_op(ds, lam, lam);
     }
 
     fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
@@ -285,18 +336,27 @@ where
         // but appears to be a little more stable
 
         let resz = _soc_residual(z);
+        let w = self.w();
+        let lam = self.lambda();
 
-        let λ1ds1 = self.λ[1..].dot(&ds[1..]);
-        let w1ds1 = self.w[1..].dot(&ds[1..]);
+        let λ1ds1 = lam[1..].dot(&ds[1..]);
+        let w1ds1 = w[1..].dot(&ds[1..]);
 
-        let linv = self.λ[0].recip();
-        let cz = (self.λ[0] * ds[0] - λ1ds1) / resz * linv;
+        let linv = lam[0].recip();
+        let cz = (lam[0] * ds[0] - λ1ds1) / resz * linv;
         let ceta = self.η * linv;
-        let cw = ceta * (w1ds1 / (T::one() + self.w[0]));
+        let cw = ceta * (w1ds1 / (T::one() + w[0]));
 
         out[0] = cz * z[0] + ceta * w1ds1;
-        for (outi, &zi, &dsi, &wi) in izip!(out[1..].iter_mut(), &z[1..], &ds[1..], &self.w[1..]) {
-            *outi = -cz * zi + ceta * dsi + cw * wi;
+        if self.dim == 3 {
+            out[1] = -cz * z[1] + ceta * ds[1] + cw * w[1];
+            out[2] = -cz * z[2] + ceta * ds[2] + cw * w[2];
+        } else {
+            for (outi, &zi, &dsi, &wi) in
+                izip!(out[1..].iter_mut(), &z[1..], &ds[1..], &w[1..])
+            {
+                *outi = -cz * zi + ceta * dsi + cw * wi;
+            }
         }
     }
 
@@ -325,16 +385,16 @@ where
     T: FloatT,
 {
     fn λ_inv_circ_op(&mut self, x: &mut [T], z: &[T]) {
-        _inv_circ_op(x, &self.λ, z);
+        _inv_circ_op(x, self.lambda(), z);
     }
 
     fn mul_W(&mut self, _is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
         // symmetric, so ignore transpose
-        _soc_mul_W_inner(y, x, α, β, &self.w, self.η);
+        _soc_mul_W_inner(y, x, α, β, self.w(), self.η);
     }
 
     fn mul_Winv(&mut self, _is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T) {
-        _soc_mul_Winv_inner(y, x, α, β, &self.w, self.η);
+        _soc_mul_Winv_inner(y, x, α, β, self.w(), self.η);
     }
 }
 
@@ -494,8 +554,31 @@ fn _soc_mul_W_inner<T>(y: &mut [T], x: &[T], α: T, β: T, w: &[T], η: T)
 where
     T: FloatT,
 {
-    // use the fast product method from ECOS ECC paper
     let ζ = w[1..].dot(&x[1..]);
+    if x.len() == 3 {
+        let (w0, w1, w2) = (w[0], w[1], w[2]);
+        let c = x[0] + ζ / (T::one() + w0);
+        let aη = α * η;
+        let aηc = aη * c;
+        let r0 = aη * (w0 * x[0] + ζ);
+        let r1 = aηc * w1 + aη * x[1];
+        let r2 = aηc * w2 + aη * x[2];
+        if β == T::zero() {
+            y[0] = r0;
+            y[1] = r1;
+            y[2] = r2;
+        } else if β == T::one() {
+            y[0] += r0;
+            y[1] += r1;
+            y[2] += r2;
+        } else {
+            y[0] = r0 + β * y[0];
+            y[1] = r1 + β * y[1];
+            y[2] = r2 + β * y[2];
+        }
+        return;
+    }
+    // use the fast product method from ECOS ECC paper
     let c = x[0] + ζ / (T::one() + w[0]);
     let aη = α * η;
     let aηc = aη * c;
@@ -522,8 +605,31 @@ fn _soc_mul_Winv_inner<T>(y: &mut [T], x: &[T], α: T, β: T, w: &[T], η: T)
 where
     T: FloatT,
 {
-    // use the fast inverse product method from ECOS ECC paper
     let ζ = w[1..].dot(&x[1..]);
+    if x.len() == 3 {
+        let (w0, w1, w2) = (w[0], w[1], w[2]);
+        let c = -x[0] + ζ / (T::one() + w0);
+        let a_η = α / η;
+        let a_ηc = a_η * c;
+        let r0 = a_η * (w0 * x[0] - ζ);
+        let r1 = a_ηc * w1 + a_η * x[1];
+        let r2 = a_ηc * w2 + a_η * x[2];
+        if β == T::zero() {
+            y[0] = r0;
+            y[1] = r1;
+            y[2] = r2;
+        } else if β == T::one() {
+            y[0] += r0;
+            y[1] += r1;
+            y[2] += r2;
+        } else {
+            y[0] = r0 + β * y[0];
+            y[1] = r1 + β * y[1];
+            y[2] = r2 + β * y[2];
+        }
+        return;
+    }
+    // use the fast inverse product method from ECOS ECC paper
     let c = -x[0] + ζ / (T::one() + w[0]);
     let a_η = α / η;
     let a_ηc = a_η * c;

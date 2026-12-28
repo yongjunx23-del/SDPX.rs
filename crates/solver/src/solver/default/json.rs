@@ -240,6 +240,44 @@ fn feed_chunked<V: Sync>(
 }
 
 fn feed_scalars<T: FloatT>(hash: &mut sha2::Sha256, values: &[T]) {
+    use rayon::prelude::*;
+    use sha2::{Digest, Sha256};
+    const CHUNK: usize = 1 << 16;
+    feed_u64(hash, values.len() as u64);
+    feed_u64(hash, T::precision_bits() as u64);
+    feed_u64(hash, T::wire_tag());
+    if let Some(size) = T::wire_size() {
+        feed_u64(hash, size as u64);
+        let digest = |chunk: &[T]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            let mut buf = vec![0u8; chunk.len().min(4096) * size];
+            for sub in chunk.chunks(4096) {
+                let bytes = &mut buf[..sub.len() * size];
+                let mut ok = true;
+                for (&v, dst) in sub.iter().zip(bytes.chunks_exact_mut(size)) {
+                    if !T::write_wire(v, dst) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    h.update(bytes);
+                } else {
+                    for &v in sub {
+                        feed_scalar(&mut h, v);
+                    }
+                }
+            }
+            h.finalize().into()
+        };
+        let digests: Vec<[u8; 32]> = if rayon::current_thread_index().is_some() {
+            values.par_chunks(CHUNK).map(digest).collect()
+        } else {
+            values.chunks(CHUNK).map(digest).collect()
+        };
+        digests.iter().for_each(|d| hash.update(d));
+        return;
+    }
     feed_chunked(hash, values, |hash, &value| feed_scalar(hash, value));
 }
 

@@ -167,60 +167,80 @@ unsafe fn product_narrow(
     out: &mut [f64],
     tmp: &mut Vec<i32>,
 ) {
-    const NR: usize = 6;
+    // NR = 4 keeps 8 accumulator YMMs + 2 A + 2 B = 12 YMMs <= 16 registers
+    // (eliminating register spills on AVX2 / Zen 2), while pre-packing the
+    // right micro-panel interleaves (lo, hi) sequentially in L1D.
+    const NR: usize = 4;
     let h = k / 2;
     let stride = buf.len() / 2;
     let (a, b) = (&buf[i0 * h..], &buf[j0 * h..]);
     let factor = _mm256_set1_pd(pair.a);
     let other = _mm256_set1_pd(pair.b);
-    tmp.resize(8 * k, 0);
+    let a_pack_len = 8 * k;
+    let b_pack_len = 2 * NR * h;
+    tmp.resize(a_pack_len + b_pack_len, 0);
     let tmp_ptr = tmp.as_mut_ptr();
+    let b_pack_ptr = unsafe { tmp_ptr.add(a_pack_len) };
     unsafe {
-        for row in (0..m).step_by(8) {
-            let used = 8.min(m - row);
-            // Pack one strip of the left panel at a time. Only the last
-            // strip can have dummy lanes, never read beyond a column.
-            for z in 0..2 {
-                let origin = a.as_ptr().add(z * stride);
-                for j in (0..h).step_by(4) {
-                    for half in 0..2 {
-                        let get = |v: usize| {
-                            let i = row + (4 * half + v).min(used - 1);
-                            _mm_loadu_si128(origin.add(i * h + j).cast())
-                        };
-                        let (x, y, w, t) = (get(0), get(1), get(2), get(3));
-                        let c0 = _mm_unpacklo_epi32(x, y);
-                        let c1 = _mm_unpackhi_epi32(x, y);
-                        let c2 = _mm_unpacklo_epi32(w, t);
-                        let c3 = _mm_unpackhi_epi32(w, t);
-                        let store = |d: usize, v| {
-                            _mm_storeu_si128(tmp_ptr.add((j + d) * 16 + 8 * z + 4 * half).cast(), v)
-                        };
-                        store(0, _mm_unpacklo_epi64(c0, c2));
-                        store(1, _mm_unpackhi_epi64(c0, c2));
-                        store(2, _mm_unpacklo_epi64(c1, c3));
-                        store(3, _mm_unpackhi_epi64(c1, c3));
-                    }
+        for col in (0..n).step_by(NR) {
+            let nc = (n - col).min(NR);
+            // Pre-pack NR columns of B with interleaved (lo[c], hi[c]) per p in 0..h
+            // once per column strip, reused across every 8-row strip of A.
+            let b_base = b.as_ptr().add(col * h);
+            let b_hi_base = b_base.add(stride);
+            for p in 0..h {
+                let dst = b_pack_ptr.add(p * (2 * NR));
+                for c in 0..NR {
+                    let off = c.min(nc - 1) * h + p;
+                    *dst.add(c) = *b_base.add(off);
+                    *dst.add(NR + c) = *b_hi_base.add(off);
                 }
             }
-            for col in (0..n).step_by(NR) {
-                let nc = (n - col).min(NR);
+            for row in (0..m).step_by(8) {
+                let used = 8.min(m - row);
+                // Pack one strip of the left panel at a time. Only the last
+                // strip can have dummy lanes, never read beyond a column.
+                for z in 0..2 {
+                    let origin = a.as_ptr().add(z * stride);
+                    for j in (0..h).step_by(4) {
+                        for half in 0..2 {
+                            let get = |v: usize| {
+                                let i = row + (4 * half + v).min(used - 1);
+                                _mm_loadu_si128(origin.add(i * h + j).cast())
+                            };
+                            let (x, y, w, t) = (get(0), get(1), get(2), get(3));
+                            let c0 = _mm_unpacklo_epi32(x, y);
+                            let c1 = _mm_unpackhi_epi32(x, y);
+                            let c2 = _mm_unpacklo_epi32(w, t);
+                            let c3 = _mm_unpackhi_epi32(w, t);
+                            let store = |d: usize, v| {
+                                _mm_storeu_si128(
+                                    tmp_ptr.add((j + d) * 16 + 8 * z + 4 * half).cast(),
+                                    v,
+                                )
+                            };
+                            store(0, _mm_unpacklo_epi64(c0, c2));
+                            store(1, _mm_unpackhi_epi64(c0, c2));
+                            store(2, _mm_unpacklo_epi64(c1, c3));
+                            store(3, _mm_unpackhi_epi64(c1, c3));
+                        }
+                    }
+                }
                 let mut low = [_mm256_setzero_si256(); NR];
-                let mut high = low;
+                let mut high = [_mm256_setzero_si256(); NR];
                 let mut pa = tmp_ptr;
-                let mut pb = b.as_ptr().add(col * h);
+                let mut pb = b_pack_ptr;
                 for _ in 0..h {
                     let x = _mm256_loadu_si256(pa.cast());
                     let y = _mm256_loadu_si256(pa.add(8).cast());
                     for c in 0..NR {
-                        let t = pb.add(c.min(nc - 1) * h);
-                        let l = _mm256_set1_epi32(*t);
-                        let r = _mm256_set1_epi32(*t.add(stride));
+                        let l = _mm256_set1_epi32(*pb.add(c));
+                        let r = _mm256_set1_epi32(*pb.add(NR + c));
                         low[c] = _mm256_add_epi32(low[c], _mm256_madd_epi16(x, l));
                         high[c] = _mm256_add_epi32(high[c], _mm256_madd_epi16(y, r));
                     }
                     pa = pa.add(16);
-                    pb = pb.add(1);
+                    pb = pb.add(2 * NR);
                 }
                 for c in 0..nc {
                     let write = out.as_mut_ptr().add((col + c) * m + row);

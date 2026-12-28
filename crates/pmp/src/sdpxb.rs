@@ -70,11 +70,40 @@ fn write_wire_slice<T: Scalar>(
     if scratch.len() < cap {
         scratch.resize(cap, 0);
     }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
     for chunk in values.chunks(CHUNK_ELEMS) {
         let out = &mut scratch[..chunk.len() * wire_size];
-        for (&v, dst) in chunk.iter().zip(out.chunks_exact_mut(wire_size)) {
-            if !v.write_wire(dst) {
+        if threads > 1 && chunk.len() >= 4096 {
+            let per = chunk.len().div_ceil(threads);
+            let ok = std::sync::atomic::AtomicBool::new(true);
+            let spawn_res: Result<()> = std::thread::scope(|scope| {
+                for (sub_v, sub_out) in chunk.chunks(per).zip(out.chunks_mut(per * wire_size)) {
+                    let ok_ref = &ok;
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            for (&v, dst) in sub_v.iter().zip(sub_out.chunks_exact_mut(wire_size)) {
+                                if !v.write_wire(dst) {
+                                    ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        })
+                        .map_err(|e| format!("failed to spawn .sdpxb encoder thread: {e}"))?;
+                }
+                Ok(())
+            });
+            spawn_res?;
+            if !ok.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("scalar has no canonical binary wire encoding".into());
+            }
+        } else {
+            for (&v, dst) in chunk.iter().zip(out.chunks_exact_mut(wire_size)) {
+                if !v.write_wire(dst) {
+                    return Err("scalar has no canonical binary wire encoding".into());
+                }
             }
         }
         w.write_all(out)?;
@@ -233,10 +262,26 @@ pub fn write_sdpxb<T: Scalar>(
     )?;
     flags |= FLAG_HAS_SAMPLED_META;
 
+    struct RemoveOnDrop<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
+    let mut cleanup = RemoveOnDrop {
+        path: destination,
+        armed: true,
+    };
     let write_res = (|| -> Result<()> {
         let mut w = BufWriter::with_capacity(8 << 20, file);
         let mut hdr = [0u8; HEADER_BYTES];
@@ -352,8 +397,8 @@ pub fn write_sdpxb<T: Scalar>(
         w.flush()?;
         Ok(())
     })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(destination);
+    if write_res.is_ok() {
+        cleanup.armed = false;
     }
     write_res
 }

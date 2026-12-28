@@ -29,13 +29,16 @@ pub(crate) struct Identity {
     pub values: u64,
 }
 
-/// FNV-1a over integers and scalar wire encodings.
+/// FNV-1a over integers and canonical scalar wire encodings.
+/// Keeps exact bytewise FNV-1a compatibility with `SDPXCKP1` checkpoint files
+/// while using a stack wire buffer to avoid per-scalar heap allocations.
 #[derive(Clone, Copy)]
 pub(crate) struct Fnv(u64);
 impl Fnv {
     pub fn new() -> Self {
         Self(0xcbf29ce484222325)
     }
+    #[inline]
     pub fn word(&mut self, w: u64) {
         for byte in w.to_le_bytes() {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
@@ -47,12 +50,29 @@ impl Fnv {
             self.word(w as u64);
         }
     }
-    pub fn scalars<T: FloatT>(&mut self, vs: &[T]) {
+    pub fn words_parallel(&mut self, ws: &[usize], _pool: Option<&rayon::ThreadPool>) {
+        self.words(ws);
+    }
+    pub fn scalars_parallel<T: FloatT>(&mut self, vs: &[T], _pool: Option<&rayon::ThreadPool>) {
         self.word(vs.len() as u64);
-        let mut buffer = vec![0u8; T::wire_size().unwrap_or(0)];
+        let wire_len = T::wire_size().unwrap_or(0);
+        if wire_len == 0 {
+            return;
+        }
+        let mut stack_buf = [0u8; 288];
+        let mut heap_buf = if wire_len > stack_buf.len() {
+            vec![0u8; wire_len]
+        } else {
+            Vec::new()
+        };
+        let buf: &mut [u8] = if wire_len <= stack_buf.len() {
+            &mut stack_buf[..wire_len]
+        } else {
+            &mut heap_buf[..wire_len]
+        };
         for &v in vs {
-            if v.write_wire(&mut buffer) {
-                for &byte in &buffer {
+            if v.write_wire(buf) {
+                for &byte in buf.iter() {
                     self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
                 }
             }
@@ -286,15 +306,15 @@ impl<T: FloatT> Checkpoint<T> {
                 h0.word(row as u64);
                 h0.word(sh as u64);
             }
-            h0.scalars(&[ck.tau, ck.kappa, ck.c]);
-            h0.scalars(&ck.x);
+            h0.scalars_parallel(&[ck.tau, ck.kappa, ck.c], None);
+            h0.scalars_parallel(&ck.x, None);
             let mut h1 = Fnv::new();
-            h1.scalars(&ck.s);
+            h1.scalars_parallel(&ck.s, None);
             let mut h2 = Fnv::new();
-            h2.scalars(&ck.z);
+            h2.scalars_parallel(&ck.z, None);
             let mut h3 = Fnv::new();
-            h3.scalars(&ck.d);
-            h3.scalars(&ck.e);
+            h3.scalars_parallel(&ck.d, None);
+            h3.scalars_parallel(&ck.e, None);
             let mut out = [0u8; 32];
             out[0..8].copy_from_slice(&h0.finish().to_le_bytes());
             out[8..16].copy_from_slice(&h1.finish().to_le_bytes());

@@ -30,8 +30,12 @@ pub struct DefaultProblemData<T> {
     pub data_scaled_residuals: bool,
     /// The vector b in the constraints
     pub b: Vec<T>,
-    /// Retain the pre-boost problem only when a Q3 transformation was used.
-    pub(crate) boost_input: Option<Box<UnscaledInput<T>>>,
+    /// Retain the pre-boost original problem data when a Q3 transformation was
+    /// used. Stores exact `(A, P, q, b)` for normal matrices (`<= 512 MiB` or
+    /// `< 256`-bit precision), and falls back to `(P, q, b)` plus rigorous
+    /// backward-rounding error bounds on multi-GB high-precision matrices to
+    /// avoid a second multi-GB copy of `A` in RAM without weakening certification.
+    pub(crate) boost_input: Option<Box<BoostUnscaledInput<T>>>,
     /// Vector of cones in the problem
     pub cones: Vec<SupportedConeT>,
     /// Number of variables
@@ -46,6 +50,15 @@ pub struct DefaultProblemData<T> {
     // then recalculated during solve if needed
     pub(crate) normq: Option<T>,
     pub(crate) normb: Option<T>,
+    /// Unscaled copies of `q` and `b` retained when in-place data updates are
+    /// allowed (`!is_presolved() && !is_dropped_zeros()`), so `get_normq()` and
+    /// `get_normb()` never reconstruct original norms from rounded scaled data.
+    pub(crate) unscaled_q: Option<Vec<T>>,
+    pub(crate) unscaled_b: Option<Vec<T>>,
+    /// Original uncollapsed input cone layout retained when in-place data
+    /// updates are allowed, so `update_b` enforces the exact constructor RHS
+    /// policy (rejecting `+inf` on originally singleton SOC/PSD rows).
+    pub(crate) orig_cones: Vec<SupportedConeT>,
 
     pub(crate) presolver: Option<Presolver<T>>,
     pub(crate) dropped_zeros: usize, // number of eliminated structural zeros
@@ -60,11 +73,51 @@ pub struct DefaultProblemData<T> {
     /// products, condensed KKT SpMVs, and cone-block row scans).
     pub(crate) sparse_graph:
         std::sync::OnceLock<std::sync::Arc<crate::algebra::sparse_parallel::SparseGraph>>,
-    /// Cached matrix-only FNV-1a prefix (`(structure_hash, values_after_A_P)`).
-    /// `q`, `b`, and `sampled` are hashed on demand on top of this prefix so
-    /// direct mutations of `pub q`/`pub b` are always reflected while avoiding
-    /// repeated multi-GB scans of `A` and `P`.
-    cached_matrix_identity: std::sync::OnceLock<(u64, crate::solver::core::checkpoint::Fnv)>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BoostUnscaledInput<T> {
+    /// Exact pre-boost original data (`<= 512 MiB` or `< 256`-bit precision).
+    Exact(UnscaledInput<T>),
+    /// Memory-saving representation for multi-GB `>= 256`-bit boosted matrices:
+    /// `A_orig` is reconstructed from `self.A` and `(dinv, einv, soc3_boosts,
+    /// lin_shifts)` with rigorous entrywise backward-rounding error bounds.
+    Reconstructed {
+        P: CscMatrix<T>,
+        q: Vec<T>,
+        b: Vec<T>,
+        lossy_entry: bool,
+    },
+}
+
+impl<T> BoostUnscaledInput<T> {
+    pub(crate) fn q(&self) -> &[T] {
+        match self {
+            Self::Exact(raw) => &raw.q,
+            Self::Reconstructed { q, .. } => q,
+        }
+    }
+
+    pub(crate) fn q_mut(&mut self) -> &mut Vec<T> {
+        match self {
+            Self::Exact(raw) => &mut raw.q,
+            Self::Reconstructed { q, .. } => q,
+        }
+    }
+
+    pub(crate) fn b(&self) -> &[T] {
+        match self {
+            Self::Exact(raw) => &raw.b,
+            Self::Reconstructed { b, .. } => b,
+        }
+    }
+
+    pub(crate) fn b_mut(&mut self) -> &mut Vec<T> {
+        match self {
+            Self::Exact(raw) => &mut raw.b,
+            Self::Reconstructed { b, .. } => b,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -76,12 +129,9 @@ pub(crate) struct UnscaledInput<T> {
 }
 
 impl<T: FloatT> UnscaledInput<T> {
-    /// Use the unscaled iterate before undoing presolve for a Q3 boost.
-    pub(crate) fn measure(&self, v: &DefaultVariables<T>, info: &mut DefaultInfo<T>) -> bool {
-        self.measure_point(&v.x, &v.s, &v.z, info)
-    }
-
-    /// Verify the point in the coordinates of the retained problem data.
+    /// Verify the point in the coordinates of the retained problem data using
+    /// exact dot products (`T::dot_slices` superaccumulation for MPFR, Shewchuk
+    /// expansions for binary64) and intermediate rounding bounds for `P * x`.
     pub(crate) fn measure_point(
         &self,
         x: &[T],
@@ -90,6 +140,8 @@ impl<T: FloatT> UnscaledInput<T> {
         info: &mut DefaultInfo<T>,
     ) -> bool {
         let (zero, one) = (T::zero(), T::one());
+        let h = T::min_positive_value();
+        let eps = T::epsilon();
         // Keep the same data units used to terminate boosted solves.
         // In particular, recovered z can be many orders larger than q.
         let sp = self.b.norm_inf();
@@ -97,28 +149,78 @@ impl<T: FloatT> UnscaledInput<T> {
         if !sp.is_finite() || !sd.is_finite() {
             return false;
         }
-        crate::algebra::scratch::with_scratch(|r: &mut Vec<T>| {
+        crate::algebra::scratch::with_scratch(|(r, px): &mut (Vec<T>, Vec<T>)| {
             r.clear();
-            r.extend_from_slice(s);
-            self.A.gemv(r, x, one, one);
-            r.axpby(-one, &self.b, one);
+            r.resize(self.b.len(), zero);
+            if !gemv_exact_primal(&self.A, x, s, &self.b, r) {
+                return false;
+            }
             info.res_primal = r.norm() / T::max(one, sp);
 
-            r.resize(x.len(), zero);
-            let quad = if self.P.nnz() == 0 {
-                r.fill(zero);
+            px.clear();
+            px.resize(x.len(), zero);
+            let quad_err = if self.P.nnz() == 0 {
                 zero
             } else {
-                self.P.sym_up().symv(r, x, one, zero);
-                x.dot(r) / (one + one)
+                if !symv_exact(&self.P, x, px) {
+                    return false;
+                }
+                // Intermediate rounding of `px = RN(P * x)` introduces at most
+                // `eps * |px_j| + h` error per component, bounding the error in
+                // `x' (P x)` by `sum_j |x_j| * (eps * |px_j| + h)`.
+                let mut qerr = zero;
+                for (&xj, &pxj) in x.iter().zip(px.iter()) {
+                    qerr += xj.abs() * (eps * pxj.abs() + h);
+                }
+                if !qerr.is_finite() {
+                    return false;
+                }
+                qerr
             };
-            r.axpby(one, &self.q, one);
-            self.A.t().gemv(r, z, one, one);
+
+            r.clear();
+            r.resize(x.len(), zero);
+            if !gemv_exact_dual(
+                &self.A,
+                z,
+                &self.q,
+                if self.P.nnz() == 0 { None } else { Some(px) },
+                r,
+            ) {
+                return false;
+            }
+            if self.P.nnz() > 0 {
+                for (rj, &pxj) in r.iter_mut().zip(px.iter()) {
+                    let perr = eps * pxj.abs() + h;
+                    if !perr.is_finite() {
+                        return false;
+                    }
+                    *rj = rj.abs() + perr;
+                }
+            }
             info.res_dual = r.norm() / T::max(one, sd);
-            info.cost_primal = self.q.dot(x) + quad + info.objective_offset;
-            info.cost_dual = -self.b.dot(z) - quad + info.objective_offset;
-            info.update_gaps();
-            info.cost_primal.is_finite() && info.cost_dual.is_finite()
+            // Evaluate primal objective, dual objective, and objective gap each
+            // as a single exact dot accumulation (including `objective_offset`
+            // and `x' Px`) so cancellation between `q'x`, `b'z`, `0.5 x'Px`, and
+            // `objective_offset` cannot hide a nonzero duality gap.
+            let px_opt = (self.P.nnz() > 0).then_some(px.as_slice());
+            if !exact_objectives_and_gap(
+                &self.q,
+                &self.b,
+                x,
+                z,
+                px_opt,
+                quad_err,
+                info,
+            ) {
+                return false;
+            }
+            info.res_primal.is_finite()
+                && info.res_dual.is_finite()
+                && info.cost_primal.is_finite()
+                && info.cost_dual.is_finite()
+                && info.gap_abs.is_finite()
+                && info.gap_rel.is_finite()
         })
     }
 }
@@ -127,27 +229,350 @@ impl<T> DefaultProblemData<T>
 where
     T: FloatT,
 {
-    /// Boosted rows are checked before lifting. Projected equalities are
-    /// checked after lifting, in the full original matrix.
+    /// Projected equalities retain the full unprojected `UnscaledInput`.
     pub(crate) fn audit_input(&self) -> Option<&UnscaledInput<T>> {
-        self.boost_input.as_deref().or_else(|| {
-            let (_, input) = self.presolver.as_ref()?.projection.as_ref()?;
-            Some(input.as_ref())
-        })
+        let (_, input) = self.presolver.as_ref()?.projection.as_ref()?;
+        Some(input.as_ref())
+    }
+
+    /// Whether final original-coordinate witness verification is required
+    /// (either via Q3 boost reconstruction or projected-equality `UnscaledInput`).
+    pub(crate) fn has_audit_input(&self) -> bool {
+        self.boost_input.is_some() || self.audit_input().is_some()
+    }
+
+    /// Verify a point in pre-boost original coordinates.
+    ///
+    /// - For `BoostUnscaledInput::Exact`, evaluates against the exact retained
+    ///   original `(A, P, q, b)`.
+    /// - For `BoostUnscaledInput::Reconstructed` (multi-GB `>= 256`-bit matrices),
+    ///   reconstructs `A_orig` from `self.A` and adds rigorous entrywise
+    ///   backward-rounding error bounds `err_factor * |row_inv[i]| * (|A| |x_scaled|)_i`
+    ///   and `err_factor * |dinv[j]| * (|A|^T |z_eff|)_j`, guaranteeing that a
+    ///   rounded scaled system can never falsely certify an infeasible point.
+    pub(crate) fn measure_boost_input(
+        &self,
+        x: &[T],
+        s: &[T],
+        z: &[T],
+        pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+        info: &mut DefaultInfo<T>,
+    ) -> bool {
+        let Some(input) = self.boost_input.as_deref() else {
+            return false;
+        };
+        let (P, q, b, lossy_entry) = match input {
+            BoostUnscaledInput::Exact(raw) => return raw.measure_point(x, s, z, info),
+            BoostUnscaledInput::Reconstructed {
+                P,
+                q,
+                b,
+                lossy_entry,
+            } => (P, q, b, *lossy_entry),
+        };
+        // Reconstructed mode is strictly reserved for linear-objective (`P == 0`)
+        // multi-GB boosted problems; quadratic problems retain exact `UnscaledInput`.
+        if lossy_entry || P.nnz() != 0 {
+            return false;
+        }
+        let (zero, one) = (T::zero(), T::one());
+        let h = T::min_positive_value();
+        // Strict normal-range floor well above MPFR's minimum positive value
+        // so round-to-nearest cannot underflow any nonzero factor/product to
+        // `min_positive_value` with >u relative error.
+        let min_normal = h.scale_pow2(8);
+        let sp = b.norm_inf();
+        let sd = q.norm_inf();
+        if !sp.is_finite() || !sd.is_finite() {
+            return false;
+        }
+        let eq = &self.equilibration;
+        if eq.d.iter().any(|&v| !(v.is_finite() && v >= min_normal))
+            || eq.dinv.iter().any(|&v| !(v.is_finite() && v >= min_normal))
+            || eq.e.iter().any(|&v| !(v.is_finite() && v >= min_normal))
+            || eq.einv.iter().any(|&v| !(v.is_finite() && v >= min_normal))
+        {
+            return false;
+        }
+        let half = T::from_f64(0.5).unwrap();
+        let mut row_inv = eq.einv.clone();
+        let mut is_apex = vec![false; self.m];
+        for boost in &eq.soc3_boosts {
+            let p = boost.shift as i64;
+            let ck = one.scale_pow2(2 * p - 1) + half;
+            if !(ck.is_finite() && ck >= min_normal) {
+                return false;
+            }
+            let rk = boost.r0 + boost.axis as usize;
+            let rj = boost.r0 + (3 - boost.axis) as usize;
+            // Synthetic apex row: A_orig[r0, :] == 0 identically.
+            row_inv[boost.r0] = zero;
+            is_apex[boost.r0] = true;
+            row_inv[rk] = eq.einv[rk] / ck;
+            row_inv[rj] = eq.einv[rj].scale_pow2(-p);
+        }
+        for &(r, sh) in &eq.lin_shifts {
+            row_inv[r] = eq.einv[r].scale_pow2(-sh);
+        }
+        for (i, &ri) in row_inv.iter().enumerate() {
+            if !ri.is_finite() || (!is_apex[i] && !(ri >= min_normal)) {
+                return false;
+            }
+        }
+
+        // Entrywise backward-rounding factor covering boost `ck`, Ruiz scaling
+        // `(e_i * d_j)`, inverse factors, `x * dinv` / `z * row_inv`, and SpMV
+        // accumulation rounding (plus rounding in the bound sum itself).
+        let err_factor = T::epsilon() * ((64usize.saturating_add(2 * self.n.max(self.m))) as f64).as_T();
+        let active_pool = pool
+            .as_deref()
+            .filter(|p| p.current_num_threads() > 1 && self.A.nnz() >= (1 << 16));
+        let graph = if active_pool.is_some() {
+            self.shared_sparse_graph_with_pool(active_pool)
+        } else {
+            None
+        };
+
+        crate::algebra::scratch::with_scratch(
+            |(r, r_abs, x_scaled, z_eff): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>)| {
+                x_scaled.clear();
+                x_scaled.reserve(x.len());
+                for (&xi, &di) in x.iter().zip(&eq.dinv) {
+                    let xs = xi * di;
+                    if !xs.is_finite() || (xi != zero && xs.abs() < min_normal) {
+                        return false;
+                    }
+                    x_scaled.push(xs);
+                }
+
+                r.clear();
+                r.resize(self.m, zero);
+                r_abs.clear();
+                r_abs.resize(self.m, zero);
+                let spmv_lossy = std::sync::atomic::AtomicBool::new(false);
+                if let (Some(p), Some(g)) = (active_pool, graph.as_deref()) {
+                    use rayon::prelude::*;
+                    let nzval = &self.A.nzval;
+                    p.install(|| {
+                        r.par_iter_mut()
+                            .zip(r_abs.par_iter_mut())
+                            .enumerate()
+                            .for_each(|(i, (ri, ra))| {
+                                let mut sum = zero;
+                                let mut sum_abs = zero;
+                                let mut local_lossy = false;
+                                for e in g.row_entries(i) {
+                                    let a = nzval[e.position as usize];
+                                    let xs = x_scaled[e.column as usize];
+                                    if a != zero && xs != zero {
+                                        let prod = a * xs;
+                                        if !prod.is_finite() || prod.abs() < min_normal {
+                                            local_lossy = true;
+                                        }
+                                        sum += prod;
+                                        sum_abs += prod.abs();
+                                    }
+                                }
+                                if local_lossy {
+                                    spmv_lossy.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                *ri = sum;
+                                *ra = sum_abs;
+                            });
+                    });
+                } else {
+                    let mut local_lossy = false;
+                    for j in 0..self.n {
+                        let xs = x_scaled[j];
+                        if xs == zero {
+                            continue;
+                        }
+                        for p in self.A.colptr[j]..self.A.colptr[j + 1] {
+                            let row = self.A.rowval[p];
+                            let a = self.A.nzval[p];
+                            if a != zero {
+                                let prod = a * xs;
+                                if !prod.is_finite() || prod.abs() < min_normal {
+                                    local_lossy = true;
+                                }
+                                r[row] += prod;
+                                r_abs[row] += prod.abs();
+                            }
+                        }
+                    }
+                    if local_lossy {
+                        spmv_lossy.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if spmv_lossy.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let neg_one = -one;
+                let nh = h * ((2 * self.n.max(1)) as f64).as_T();
+                for i in 0..self.m {
+                    if !r[i].is_finite() || !r_abs[i].is_finite() {
+                        return false;
+                    }
+                    // Compute both the relative bound `err_factor * |row_inv[i]| * r_abs[i]`
+                    // and the additive underflow bound `2*n*h * |row_inv[i]|` via
+                    // exponent-separated arithmetic so intermediate factors cannot
+                    // underflow before multiplying by a large compensating factor.
+                    let Some(rel_p) =
+                        safe_triple_upper(err_factor, row_inv[i].abs(), r_abs[i], min_normal)
+                    else {
+                        return false;
+                    };
+                    let Some(underflow_p) =
+                        safe_triple_upper(one, nh, row_inv[i].abs(), min_normal)
+                    else {
+                        return false;
+                    };
+                    let err_p = rel_p + underflow_p;
+                    if !err_p.is_finite()
+                        || (r_abs[i] > zero && row_inv[i] != zero && err_p < min_normal)
+                    {
+                        return false;
+                    }
+                    // Exact 3-term accumulation `s[i] + row_inv[i] * r[i] - b[i]`
+                    // prevents slack/RHS cancellation from hiding `row_inv[i] * r[i]`.
+                    let res_i =
+                        exact_dot_slice(&[one, row_inv[i], neg_one], &[s[i], r[i], b[i]]);
+                    if !res_i.is_finite() {
+                        return false;
+                    }
+                    r[i] = res_i.abs() + err_p;
+                }
+                info.res_primal = r.norm() / T::max(one, sp);
+
+                z_eff.clear();
+                z_eff.reserve(z.len());
+                for (&zi, &ri) in z.iter().zip(&row_inv) {
+                    let ze = zi * ri;
+                    if !ze.is_finite() || (zi != zero && ri != zero && ze.abs() < min_normal) {
+                        return false;
+                    }
+                    z_eff.push(ze);
+                }
+
+                r.resize(x.len(), zero);
+                r.fill(zero);
+                x_scaled.resize(x.len(), zero);
+                r_abs.resize(x.len(), zero);
+                if let Some(p) = active_pool {
+                    use rayon::prelude::*;
+                    let (colptr, rowval, nzval) = (&self.A.colptr, &self.A.rowval, &self.A.nzval);
+                    p.install(|| {
+                        x_scaled
+                            .par_iter_mut()
+                            .zip(r_abs.par_iter_mut())
+                            .enumerate()
+                            .for_each(|(j, (dst, dst_abs))| {
+                                let mut sum = zero;
+                                let mut sum_abs = zero;
+                                let mut local_lossy = false;
+                                for idx in colptr[j]..colptr[j + 1] {
+                                    let a = nzval[idx];
+                                    let ze = z_eff[rowval[idx]];
+                                    if a != zero && ze != zero {
+                                        let prod = a * ze;
+                                        if !prod.is_finite() || prod.abs() < min_normal {
+                                            local_lossy = true;
+                                        }
+                                        sum += prod;
+                                        sum_abs += prod.abs();
+                                    }
+                                }
+                                if local_lossy {
+                                    spmv_lossy.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                *dst = sum;
+                                *dst_abs = sum_abs;
+                            });
+                    });
+                } else {
+                    let mut local_lossy = false;
+                    for j in 0..x.len() {
+                        let mut sum = zero;
+                        let mut sum_abs = zero;
+                        for idx in self.A.colptr[j]..self.A.colptr[j + 1] {
+                            let a = self.A.nzval[idx];
+                            let ze = z_eff[self.A.rowval[idx]];
+                            if a != zero && ze != zero {
+                                let prod = a * ze;
+                                if !prod.is_finite() || prod.abs() < min_normal {
+                                    local_lossy = true;
+                                }
+                                sum += prod;
+                                sum_abs += prod.abs();
+                            }
+                        }
+                        x_scaled[j] = sum;
+                        r_abs[j] = sum_abs;
+                    }
+                    if local_lossy {
+                        spmv_lossy.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if spmv_lossy.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let mh = h * ((2 * self.m.max(1)) as f64).as_T();
+                for j in 0..x.len() {
+                    if !x_scaled[j].is_finite() || !r_abs[j].is_finite() {
+                        return false;
+                    }
+                    let Some(rel_d) =
+                        safe_triple_upper(err_factor, eq.dinv[j].abs(), r_abs[j], min_normal)
+                    else {
+                        return false;
+                    };
+                    let Some(underflow_d) =
+                        safe_triple_upper(one, mh, eq.dinv[j].abs(), min_normal)
+                    else {
+                        return false;
+                    };
+                    let err_d = rel_d + underflow_d;
+                    if !err_d.is_finite() || (r_abs[j] > zero && err_d < min_normal) {
+                        return false;
+                    }
+                    let res_j = exact_dot_slice(&[one, eq.dinv[j]], &[q[j], x_scaled[j]]);
+                    if !res_j.is_finite() {
+                        return false;
+                    }
+                    r[j] = res_j.abs() + err_d;
+                }
+                info.res_dual = r.norm() / T::max(one, sd);
+                if !exact_objectives_and_gap(q, b, x, z, None, zero, info) {
+                    return false;
+                }
+                info.res_primal.is_finite()
+                    && info.res_dual.is_finite()
+                    && info.cost_primal.is_finite()
+                    && info.cost_dual.is_finite()
+                    && info.gap_abs.is_finite()
+                    && info.gap_rel.is_finite()
+            },
+        )
     }
 
     /// Checkpoint identity of the internal (presolved, equilibrated) problem.
     pub(crate) fn checkpoint_identity(&self) -> crate::solver::core::checkpoint::Identity {
+        self.checkpoint_identity_with_pool(None)
+    }
+
+    /// Checkpoint identity using an optional thread pool.
+    pub(crate) fn checkpoint_identity_with_pool(
+        &self,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> crate::solver::core::checkpoint::Identity {
         use crate::solver::core::checkpoint::Identity;
-        let &(structure, mut values) = self
-            .cached_matrix_identity
-            .get_or_init(|| self.compute_matrix_identity_prefix());
-        values.scalars(&self.q);
-        values.scalars(&self.b);
+        let (structure, mut values) = self.compute_matrix_identity_prefix(pool);
+        values.scalars_parallel(&self.q, pool);
+        values.scalars_parallel(&self.b, pool);
         if let Some(op) = &self.sampled {
             for b in op.blocks() {
-                values.scalars(&b.basis);
-                values.scalars(&b.weights);
+                values.scalars_parallel(&b.basis, pool);
+                values.scalars_parallel(&b.weights, pool);
             }
         }
         Identity {
@@ -156,33 +581,33 @@ where
         }
     }
 
-    #[cfg(feature = "serde")]
-    pub(crate) fn clear_checkpoint_identity(&mut self) {
-        self.cached_matrix_identity = std::sync::OnceLock::new();
-    }
-
     /// Lazily build and share the CSR row graph of `A` when indices fit `u32`.
-    pub(crate) fn shared_sparse_graph(
+    /// Built serially inside `OnceLock::get_or_init` so at most one graph is
+    /// ever allocated and no Rayon pool work is ever invoked under the lock.
+    pub(crate) fn shared_sparse_graph_with_pool(
         &self,
+        _pool: Option<&rayon::ThreadPool>,
     ) -> Option<std::sync::Arc<crate::algebra::sparse_parallel::SparseGraph>> {
         use crate::algebra::sparse_parallel::SparseGraph;
         if !SparseGraph::fits_u32(&self.A) {
             return None;
         }
-        Some(std::sync::Arc::clone(
-            self.sparse_graph
-                .get_or_init(|| std::sync::Arc::new(SparseGraph::new(&self.A))),
-        ))
+        Some(std::sync::Arc::clone(self.sparse_graph.get_or_init(|| {
+            std::sync::Arc::new(SparseGraph::new_with_pool(&self.A, None))
+        })))
     }
 
-    fn compute_matrix_identity_prefix(&self) -> (u64, crate::solver::core::checkpoint::Fnv) {
+    fn compute_matrix_identity_prefix(
+        &self,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> (u64, crate::solver::core::checkpoint::Fnv) {
         use crate::solver::core::checkpoint::Fnv;
         let (mut shape, mut values) = (Fnv::new(), Fnv::new());
         shape.words(&[self.n, self.m]);
         for m in [&self.A, &self.P] {
-            shape.words(&m.colptr);
-            shape.words(&m.rowval);
-            values.scalars(&m.nzval);
+            shape.words_parallel(&m.colptr, pool);
+            shape.words_parallel(&m.rowval, pool);
+            values.scalars_parallel(&m.nzval, pool);
         }
         for cone in &self.cones {
             let tag = match cone {
@@ -329,6 +754,15 @@ where
 
         let normq = Some(q_new.norm_inf());
         let normb = Some(b_new.norm_inf());
+        let (unscaled_q, unscaled_b, orig_cones) = if presolver.is_none() && dropped_zeros == 0 {
+            (
+                Some(q_new.clone()),
+                Some(b_new.clone()),
+                input_cones.to_vec(),
+            )
+        } else {
+            (None, None, Vec::new())
+        };
 
         Self {
             P: P_new,
@@ -348,11 +782,13 @@ where
             equilibration,
             normq,
             normb,
+            unscaled_q,
+            unscaled_b,
+            orig_cones,
             dropped_zeros,
             presolver,
             jump,
             sparse_graph: std::sync::OnceLock::new(),
-            cached_matrix_identity: std::sync::OnceLock::new(),
         }
     }
 
@@ -380,7 +816,6 @@ where
         if let Some(operator) = &self.sampled {
             self.A = operator.linear().clone();
             self.sparse_graph = std::sync::OnceLock::new();
-            self.cached_matrix_identity = std::sync::OnceLock::new();
         }
     }
 
@@ -388,9 +823,23 @@ where
         if let Some(norm) = self.normq {
             norm
         } else {
-            let dinv = &self.equilibration.dinv;
-            let cinv = T::recip(self.equilibration.c);
-            let norm = self.q.norm_inf_scaled(dinv) * cinv;
+            let norm = self
+                .unscaled_q
+                .as_deref()
+                .or_else(|| self.boost_input.as_ref().map(|raw| raw.q()))
+                .map_or_else(
+                    || {
+                        let dinv = &self.equilibration.dinv;
+                        let cinv = T::recip(self.equilibration.c);
+                        self.q
+                            .iter()
+                            .zip(dinv.iter())
+                            .fold(T::zero(), |acc, (&qi, &di)| {
+                                T::max(acc, mul_scaled_3(qi, di, cinv).abs())
+                            })
+                    },
+                    |raw| raw.norm_inf(),
+                );
             self.normq = Some(norm);
             norm
         }
@@ -400,10 +849,14 @@ where
         if let Some(norm) = self.normb {
             norm
         } else {
-            let norm = self.boost_input.as_ref().map_or_else(
-                || self.equilibration.unscaled_primal_row_norm_inf(&self.b),
-                |raw| raw.b.norm_inf(),
-            );
+            let norm = self
+                .unscaled_b
+                .as_deref()
+                .or_else(|| self.boost_input.as_ref().map(|raw| raw.b()))
+                .map_or_else(
+                    || self.equilibration.unscaled_primal_row_norm_inf(&self.b),
+                    |raw| raw.norm_inf(),
+                );
             self.normb = Some(norm);
             norm
         }
@@ -423,10 +876,9 @@ where
         pool: Option<&rayon::ThreadPool>,
         skip_rematerialize: bool,
         mut omitted: usize,
-    ) {
+    ) -> Result<(), SolverError> {
         self.sampled_input = true;
         self.sparse_graph = std::sync::OnceLock::new();
-        self.cached_matrix_identity = std::sync::OnceLock::new();
         if let Some(presolver) = &self.presolver {
             let keep = &presolver.reduce_map.as_ref().unwrap().keep_logical;
             debug_assert!(operator.blocks().iter().all(|b| {
@@ -470,16 +922,23 @@ where
                 .iter()
                 .all(|&v| v == sigma)
         }));
-        operator.scale_with(d, e, |linear| lrscale_pooled(linear, e, Some(d), pool));
+        let peak = operator
+            .scale_checked_with(d, e, |linear| {
+                lrscale_pooled(linear, e, Some(d), pool).1
+            })
+            .map_err(|msg| SolverError::SampledInput(msg.to_string()))?;
         // The condensed sampled solver only needs PSD column incidence.
         // Other forms must see real coefficients, including after rescaling.
         if !skip_rematerialize {
             self.A = CscMatrix::zeros((0, 0));
             self.A = operator.materialize_pooled(pool);
             omitted = 0;
+            self.sampled_matrix_stats = Some((self.A.nzval.norm_inf(), self.A.nnz() + omitted));
+        } else {
+            self.sampled_matrix_stats = Some((peak, self.A.nnz() + omitted));
         }
-        self.sampled_matrix_stats = Some((self.A.nzval.norm_inf(), self.A.nnz() + omitted));
         self.sampled = Some(std::sync::Arc::new(operator));
+        Ok(())
     }
 
     // data updating not supported following presolve reduction
@@ -550,7 +1009,17 @@ where
         Some(T::one().scale_pow2((e - 1).max(-bits / 4)))
     }
 
+    #[cfg(test)]
     pub(crate) fn equilibrate(&mut self, cones: &CompositeCone<T>, settings: &DefaultSettings<T>) {
+        self.equilibrate_with_sampled(cones, settings, None);
+    }
+
+    pub(crate) fn equilibrate_with_sampled(
+        &mut self,
+        cones: &CompositeCone<T>,
+        settings: &DefaultSettings<T>,
+        sampled_op: Option<&crate::solver::SampledOperator<T>>,
+    ) {
         let data = self;
 
         // if equilibration is disabled, just return.  Note that
@@ -560,7 +1029,6 @@ where
             return;
         }
         data.sparse_graph = std::sync::OnceLock::new();
-        data.cached_matrix_identity = std::sync::OnceLock::new();
 
         let pool = cones.thread_pool();
         let _vpool = crate::algebra::VectorPoolGuard::install(pool.clone());
@@ -568,7 +1036,7 @@ where
         // Exact power-of-two SO^+(1,1) Lorentz boost for light-cone-aligned
         // unitarity Q_3 cones (e.g. partial-wave unitarity discs with tiny
         // high-spin cross sections). Applied before Ruiz so `E` and `L` commute.
-        data.apply_soc3_lorentz_boosts(cones, pool.as_deref());
+        let mut seed_norms = data.apply_soc3_lorentz_boosts(cones, pool.as_deref());
 
         let equil = &mut data.equilibration;
         // references to scaling matrices from workspace
@@ -584,10 +1052,31 @@ where
 
         let scale_min = settings.equilibrate_min_scaling;
         let scale_max = settings.equilibrate_max_scaling;
+        let early_lo = T::from_f64(0.99).unwrap();
+        let early_hi = T::from_f64(1.01).unwrap();
+        let early_exit_enabled = A.nnz() >= (1 << 16);
 
-        // perform scaling operations for a fixed number of steps
-        for _ in 0..settings.equilibrate_max_iter {
-            kkt_col_norms_pooled(P, A, dwork, ework, pool.as_deref());
+        // Virtual read-only Ruiz loop: keep `A` and `P` untouched while
+        // accumulating `(d, e, c)` across passes, then apply a single final
+        // scaling pass (eliminating 9/10 write passes over multi-GB `A`).
+        for iter in 0..settings.equilibrate_max_iter {
+            if let Some((sd, se)) = seed_norms.take() {
+                dwork.copy_from_slice(&sd);
+                ework.copy_from_slice(&se);
+            } else if iter == 0 {
+                kkt_col_norms_pooled(P, A, dwork, ework, pool.as_deref());
+            } else {
+                kkt_col_norms_pooled_scaled(
+                    P,
+                    A,
+                    d,
+                    e,
+                    equil.c,
+                    dwork,
+                    ework,
+                    pool.as_deref(),
+                );
+            }
 
             // Scalar-scaled cones (SOC, PSD, ORE) cannot
             // use elementwise row scaling: scaling rows independently and
@@ -642,47 +1131,116 @@ where
                 }
             }
 
-            // Scale the problem data and update the
-            // equilibration matrices
-            scale_data(P, A, q, b, Some(dwork), ework, pool.as_deref());
             d.hadamard(dwork);
             e.hadamard(ework);
 
-            // Reuse Dwork for the newly scaled P column norms when present.
+            // Capture column-scale convergence BEFORE `p_col_norms_sym_scaled`
+            // reuses `dwork` as scratch for the cost-scaling norms.
+            let d_converged = early_exit_enabled
+                && iter >= 1
+                && dwork.iter().all(|&v| v >= early_lo && v <= early_hi);
+
+            // Virtual cost scaling for (c * D * P * D, c * D * q).
+            let mut ctmp = T::one();
             let mean_col_norm_P = if P.nnz() == 0 {
                 T::zero()
             } else {
-                P.col_norms(dwork);
+                p_col_norms_sym_scaled(P, d, equil.c, dwork);
                 dwork.mean()
             };
-            let inf_norm_q = q.norm_inf();
+            if mean_col_norm_P != T::zero() {
+                let mut inf_norm_q = T::zero();
+                for (&qi, &di) in q.iter().zip(d.iter()) {
+                    let v = mul_scaled_3(qi, di, equil.c).abs();
+                    if v > inf_norm_q {
+                        inf_norm_q = v;
+                    }
+                }
+                if inf_norm_q != T::zero() {
+                    let scale_cost = T::max(inf_norm_q, mean_col_norm_P);
+                    let raw_c = T::recip(scale_cost);
+                    ctmp = T::clip(&raw_c, scale_min / equil.c, scale_max / equil.c);
+                    equil.c *= ctmp;
+                }
+            }
 
-            if mean_col_norm_P != T::zero() && inf_norm_q != T::zero() {
-                let scale_cost = T::max(inf_norm_q, mean_col_norm_P);
-                let ctmp = T::recip(scale_cost);
-                let ctmp = T::clip(&ctmp, scale_min / equil.c, scale_max / equil.c);
-
-                // scale the penalty terms and overall scaling
-                P.scale(ctmp);
-                q.scale(ctmp);
-                equil.c *= ctmp;
+            if d_converged
+                && ctmp >= early_lo
+                && ctmp <= early_hi
+                && ework.iter().all(|&v| v >= early_lo && v <= early_hi)
+            {
+                break;
             }
         } //end Ruiz scaling loop
 
-        // fix scalings in cones for which elementwise
-        // scaling can't be applied. Rectification should
-        //either do nothing or take a convex combination of
-        //scalings over a cone, so shouldn't need to check
-        //bounds on the scalings here
+        // Fix scalings in cones for which elementwise scaling can't be applied
+        // BEFORE the single final matrix scaling pass so `A` is written once.
         if cones.rectify_equilibration(ework, e) {
-            // only rescale again if some cones were rectified
-            scale_data(P, A, q, b, None, ework, pool.as_deref());
             e.hadamard(ework);
         }
+
+        // Before mutating `(P, A, q, b)` in place, guard against Ruiz scaling
+        // silently zeroing out or overflowing any finite nonzero coefficient
+        // (including MPFR `min_positive_value` entries and sampled operator
+        // coefficients when maxima-only setup hides smaller sampled entries).
+        // If destructive, keep unscaled matrices and reset scaling to identity.
+        let sampled_lossy = sampled_op.is_some_and(|op| {
+            let (keep_rows, row_prefix, keep_cols, col_prefix) =
+                if let Some(presolver) = &data.presolver {
+                    let kr = presolver.reduce_map.as_ref().map(|m| m.keep_logical.as_slice());
+                    let rp = kr.map(|keep| {
+                        let mut p = vec![0usize; keep.len() + 1];
+                        for (i, &ret) in keep.iter().enumerate() {
+                            p[i + 1] = p[i] + usize::from(ret);
+                        }
+                        p
+                    });
+                    let kc = presolver.keep_columns.as_deref();
+                    let cp = kc.map(|keep| {
+                        let mut p = vec![0usize; keep.len() + 1];
+                        for (i, &ret) in keep.iter().enumerate() {
+                            p[i + 1] = p[i] + usize::from(ret);
+                        }
+                        p
+                    });
+                    (kr, rp, kc, cp)
+                } else {
+                    (None, None, None, None)
+                };
+            op.would_lose_under_scaling(
+                d,
+                e,
+                keep_rows,
+                row_prefix.as_deref(),
+                keep_cols,
+                col_prefix.as_deref(),
+            )
+        });
+        if sampled_lossy || would_lose_nonzero(P, A, q, b, d, e, equil.c, pool.as_deref()) {
+            d.fill(T::one());
+            e.fill(T::one());
+            equil.dinv.fill(T::one());
+            equil.einv.fill(T::one());
+            equil.c = T::one();
+            return;
+        }
+
+        // Single final in-place scaling pass over `(P, A, q, b)` applying
+        // `(d, e, c)` together so finite `c * d_i * q_i` / `c * d_i * P_ij * d_j`
+        // cannot overflow on an intermediate unscaled `d_i * q_i`.
+        let ruiz_lossy = scale_data(P, A, q, b, Some(d), e, equil.c, pool.as_deref());
 
         // update the inverse scaling data
         equil.dinv.scalarop_from(T::recip, d);
         equil.einv.scalarop_from(T::recip, e);
+
+        if ruiz_lossy {
+            if let Some(BoostUnscaledInput::Reconstructed { lossy_entry, .. }) =
+                data.boost_input.as_deref_mut()
+            {
+                *lossy_entry = true;
+            }
+        }
     }
 
     /// Detect light-cone-aligned `Q_3` cones whose apex row is constant
@@ -691,23 +1249,34 @@ where
     /// power-of-two Lorentz boost `L` (`g = 2^(2p)`) to `(A, b)`.
     /// This balances `s_0 ± s_axis` at the working precision and keeps
     /// `A[r0, :]` proportional to `A[r0 + axis, :]` for automatic 2-row compression.
+    /// Returns `(dwork, row_max)` when `A` was scanned and no boosts were needed,
+    /// so `equilibrate()` can reuse pass-0 norms without rescanning `A`.
     fn apply_soc3_lorentz_boosts(
         &mut self,
         cones: &CompositeCone<T>,
         pool: Option<&rayon::ThreadPool>,
-    ) {
+    ) -> Option<(Vec<T>, Vec<T>)> {
         if !T::IS_MPFR
             || self.sampled_input
             || std::env::var("SDPX_SOC3_AUTO_BOOST").as_deref() == Ok("0")
         {
-            return;
+            return None;
         }
-        let has_soc3 = cones
-            .iter()
-            .zip(&cones.rng_cones)
-            .any(|(cone, rng)| matches!(cone, SupportedCone::SecondOrderCone(_)) && rng.len() == 3);
-        if !has_soc3 {
-            return;
+        // Pre-filter candidate `Q_3` cones by light-cone `b` before scanning `A`.
+        let has_candidate = cones.iter().zip(&cones.rng_cones).any(|(cone, rng)| {
+            if !matches!(cone, SupportedCone::SecondOrderCone(_)) || rng.len() != 3 {
+                return false;
+            }
+            let r0 = rng.start;
+            let b0 = self.b[r0];
+            if !(b0 > T::zero()) {
+                return false;
+            }
+            let (b1, b2) = (self.b[r0 + 1], self.b[r0 + 2]);
+            (b2.is_zero() && b1.abs() == b0) || (b1.is_zero() && b2.abs() == b0)
+        });
+        if !has_candidate {
+            return None;
         }
         // No artificial boost cap below working precision: for ultra-small discs
         // (`2p > prec_bits`, where `v < 2^(-prec_bits)`), `(g ± 1)/2` rounds to
@@ -776,7 +1345,7 @@ where
             });
         }
         if boosts.is_empty() {
-            return;
+            return Some((dwork, row_max));
         }
 
         // Companion exact power-of-two normalization for homogeneous (`b[r] == 0`)
@@ -801,6 +1370,22 @@ where
             }
         }
 
+        // Guard pre-Ruiz companion row shifts against zeroing out, overflowing,
+        // or rounding any finite nonzero entry of `A` (require an exact
+        // lossless power-of-two round trip `s.scale_pow2(-sh) == val`).
+        if !lin_shifts.is_empty() {
+            for (&r, &val) in self.A.rowval.iter().zip(self.A.nzval.iter()) {
+                let sh = row_lin_shift[r];
+                if sh != 0 && !val.is_zero() && val.is_finite() {
+                    let s = val.scale_pow2(sh);
+                    if s.is_zero() || !s.is_finite() || s.scale_pow2(-sh) != val {
+                        row_lin_shift[r] = 0;
+                    }
+                }
+            }
+            lin_shifts.retain(|&(r, _)| row_lin_shift[r] != 0);
+        }
+
         // Map spatial rows of boosted cones to `(boost_idx, is_axis)` and rebuild `A`
         // column-by-column in parallel while preserving strictly sorted row indices.
         const NONE: usize = usize::MAX;
@@ -810,6 +1395,54 @@ where
             row_to_boost[boost.r0 + 2] = idx;
         }
         let half = T::from_f64(0.5).unwrap();
+        let coeffs: Vec<(T, T, T)> = boosts
+            .iter()
+            .map(|boost| {
+                let g = T::one().scale_pow2(2 * i64::from(boost.shift));
+                let half_gp = (g + T::one()) * half;
+                let half_gm = (g - T::one()) * half;
+                let s = T::one().scale_pow2(i64::from(boost.shift));
+                let c0 = if boost.sign_pos { -half_gm } else { half_gm };
+                (c0, half_gp, s)
+            })
+            .collect();
+        // Verify no SOC3 boost overflows any finite nonzero coefficient of `A`.
+        let mut keep_boost = vec![true; boosts.len()];
+        for (&r, &val) in self.A.rowval.iter().zip(self.A.nzval.iter()) {
+            let idx = row_to_boost[r];
+            if idx != NONE && keep_boost[idx] && !val.is_zero() && val.is_finite() {
+                let boost = &boosts[idx];
+                let (c0, ck, cj) = coeffs[idx];
+                let bad = if r == boost.r0 + boost.axis as usize {
+                    !(c0 * val).is_finite()
+                        || (c0 * val).is_zero()
+                        || !(ck * val).is_finite()
+                        || (ck * val).is_zero()
+                } else {
+                    !(cj * val).is_finite() || (cj * val).is_zero()
+                };
+                if bad {
+                    keep_boost[idx] = false;
+                }
+            }
+        }
+        if keep_boost.iter().any(|&k| !k) {
+            let mut next_boosts = Vec::with_capacity(boosts.len());
+            for (b, keep) in boosts.into_iter().zip(keep_boost) {
+                if keep {
+                    next_boosts.push(b);
+                }
+            }
+            boosts = next_boosts;
+            if boosts.is_empty() {
+                return Some((dwork, row_max));
+            }
+            row_to_boost.fill(NONE);
+            for (idx, boost) in boosts.iter().enumerate() {
+                row_to_boost[boost.r0 + 1] = idx;
+                row_to_boost[boost.r0 + 2] = idx;
+            }
+        }
         let coeffs: Vec<(T, T, T)> = boosts
             .iter()
             .map(|boost| {
@@ -836,26 +1469,61 @@ where
             let stored = p - back > first && rowval[p - back - 1] == boost.r0;
             (back, stored)
         };
+        let col_counts: Vec<usize> = if let Some(p) =
+            pool.filter(|p| p.current_num_threads() > 1 && n >= 64 && self.A.nnz() >= (1 << 16))
+        {
+            use rayon::prelude::*;
+            p.install(|| {
+                (0..n)
+                    .into_par_iter()
+                    .map(|j| {
+                        let first = colptr[j];
+                        let mut c = colptr[j + 1] - first;
+                        for idx in first..colptr[j + 1] {
+                            let row = rowval[idx];
+                            if let Some(boost) = boosts.get(row_to_boost[row]) {
+                                if row == boost.r0 + boost.axis as usize
+                                    && !apex(idx, first, boost).1
+                                {
+                                    c += 1;
+                                }
+                            }
+                        }
+                        c
+                    })
+                    .collect()
+            })
+        } else {
+            (0..n)
+                .map(|j| {
+                    let first = colptr[j];
+                    let mut c = colptr[j + 1] - first;
+                    for idx in first..colptr[j + 1] {
+                        let row = rowval[idx];
+                        if let Some(boost) = boosts.get(row_to_boost[row]) {
+                            if row == boost.r0 + boost.axis as usize && !apex(idx, first, boost).1 {
+                                c += 1;
+                            }
+                        }
+                    }
+                    c
+                })
+                .collect()
+        };
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
         let mut nnz = 0;
-        for j in 0..n {
-            let first = colptr[j];
-            nnz += colptr[j + 1] - first;
-            for p in first..colptr[j + 1] {
-                let row = rowval[p];
-                if let Some(boost) = boosts.get(row_to_boost[row]) {
-                    if row == boost.r0 + boost.axis as usize && !apex(p, first, boost).1 {
-                        nnz += 1;
-                    }
-                }
-            }
+        for c in col_counts {
+            nnz += c;
             offsets.push(nnz);
         }
         let mut rows = vec![0; nnz];
         let mut values = vec![T::zero(); nnz];
+        let min_normal = T::min_positive_value().scale_pow2(8);
+        let boost_lossy = std::sync::atomic::AtomicBool::new(false);
         let fill = |(start, end, rows, values): (usize, usize, &mut [usize], &mut [T])| {
             let mut out = 0;
+            let mut local_lossy = false;
             for j in start..end {
                 let first = colptr[j];
                 for p in first..colptr[j + 1] {
@@ -874,15 +1542,21 @@ where
                         if row == boost.r0 + boost.axis as usize {
                             let (back, stored) = apex(p, first, boost);
                             let at = out - back;
+                            let apex_val = c0 * val;
+                            if val != T::zero()
+                                && (!apex_val.is_finite() || apex_val.abs() < min_normal)
+                            {
+                                local_lossy = true;
+                            }
                             if stored {
-                                values[at - 1] = c0 * val;
+                                values[at - 1] = apex_val;
                             } else {
                                 if back != 0 {
                                     rows[out] = rows[at];
                                     values[out] = values[at];
                                 }
                                 rows[at] = boost.r0;
-                                values[at] = c0 * val;
+                                values[at] = apex_val;
                                 out += 1;
                             }
                             ck * val
@@ -890,10 +1564,16 @@ where
                             cj * val
                         }
                     };
+                    if val != T::zero() && (!value.is_finite() || value.abs() < min_normal) {
+                        local_lossy = true;
+                    }
                     rows[out] = row;
                     values[out] = value;
                     out += 1;
                 }
+            }
+            if local_lossy {
+                boost_lossy.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             debug_assert_eq!(out, rows.len());
         };
@@ -916,17 +1596,35 @@ where
         } else {
             fill((0, n, &mut rows, &mut values));
         }
-        // L b = b on every selected block and b = 0 on shifted orthant
-        // rows. Move the old CSC directly into the final certificate.
+        // L b = b on every selected block and b = 0 on shifted orthant rows.
+        // Retain exact original `A` whenever it fits within 512 MiB or when
+        // precision is below 256 bits; for multi-GB `>= 256`-bit matrices, drop
+        // the old CSC immediately and use rigorous backward-rounding error
+        // bounds during final audit.
         let boosted = CscMatrix::new(m, n, offsets, rows, values);
-        self.boost_input = Some(Box::new(UnscaledInput {
-            A: std::mem::replace(&mut self.A, boosted),
-            P: self.P.clone(),
-            q: self.q.clone(),
-            b: self.b.clone(),
+        let retain_exact = self.P.nnz() > 0
+            || self.A.nnz().saturating_mul(std::mem::size_of::<T>()) <= (512usize << 20)
+            || T::precision_bits() < 256;
+        let orig_a = std::mem::replace(&mut self.A, boosted);
+        self.boost_input = Some(Box::new(if retain_exact {
+            BoostUnscaledInput::Exact(UnscaledInput {
+                A: orig_a,
+                P: self.P.clone(),
+                q: self.q.clone(),
+                b: self.b.clone(),
+            })
+        } else {
+            drop(orig_a);
+            BoostUnscaledInput::Reconstructed {
+                P: self.P.clone(),
+                q: self.q.clone(),
+                b: self.b.clone(),
+                lossy_entry: boost_lossy.load(std::sync::atomic::Ordering::Relaxed),
+            }
         }));
         self.equilibration.soc3_boosts = boosts;
         self.equilibration.lin_shifts = lin_shifts;
+        None
     }
 }
 
@@ -949,6 +1647,607 @@ fn kkt_col_norms<T: FloatT>(
 /// Λ27/1024, 544k rows and 61M entries: about 3.9 s per serial pass).
 const POOLED_RUIZ_MIN: usize = 1 << 14;
 const RUIZ_CHUNK: usize = 1 << 12;
+
+/// Compact exact-exponent magnitude (`mant * 2^exp`, `mant in [0.5, 1.0)`),
+/// used strictly as a mathematically sufficient upper-bound screen for MPFR
+/// Ruiz infinity norms. Any candidate within `1e-12` relative of the running
+/// maximum (or non-finite) is evaluated and compared in full working precision
+/// `T`, so the resulting norms are bit-for-bit identical to full-precision scans
+/// while skipping >99% of multi-limb multiplies.
+#[derive(Clone, Copy)]
+struct Mag {
+    exp: i64,
+    mant: f64,
+}
+
+impl Mag {
+    const ZERO: Self = Self {
+        exp: i64::MIN,
+        mant: 0.0,
+    };
+    const UNKNOWN: Self = Self {
+        exp: i64::MAX,
+        mant: f64::INFINITY,
+    };
+    #[inline]
+    fn from_scalar<T: FloatT>(v: T) -> Self {
+        if v == T::zero() {
+            return Self::ZERO;
+        }
+        if let Some((m, e)) = v.frexp_f64() {
+            let am = m.abs();
+            if am.is_finite() && am > 0.0 {
+                return Self { exp: e, mant: am };
+            }
+        }
+        Self::UNKNOWN
+    }
+    #[inline]
+    fn mul_bounded(self, rhs: Self, min_exp: i64, max_exp: i64) -> Self {
+        if self.mant == 0.0 || rhs.mant == 0.0 {
+            return Self::ZERO;
+        }
+        if !self.mant.is_finite() || !rhs.mant.is_finite() {
+            return Self::UNKNOWN;
+        }
+        let mut m = self.mant * rhs.mant;
+        let Some(mut e) = self.exp.checked_add(rhs.exp) else {
+            return Self::UNKNOWN;
+        };
+        if m < 0.5 {
+            m *= 2.0;
+            let Some(e2) = e.checked_sub(1) else {
+                return Self::UNKNOWN;
+            };
+            e = e2;
+        }
+        // If an intermediate product can approach `T`'s overflow/underflow
+        // boundary (e.g. `e[r] * dj` overflowing even if `a * e[r] * dj` would
+        // not), fall back to exact working-precision evaluation.
+        if e >= max_exp.saturating_sub(4) || e <= min_exp.saturating_add(4) {
+            return Self::UNKNOWN;
+        }
+        Self { exp: e, mant: m }
+    }
+    /// Returns `true` ONLY when `cand` is provably strictly smaller than `best`
+    /// even under worst-case `f64` mantissa rounding of three factors and two
+    /// products (`<= 6 * 2^-53 << 1e-12`).
+    #[inline]
+    fn definitely_less(cand: Self, best: Self) -> bool {
+        if cand.mant == 0.0 {
+            return true;
+        }
+        if !cand.mant.is_finite() || !best.mant.is_finite() || best.mant == 0.0 {
+            return false;
+        }
+        let diff = i128::from(cand.exp) - i128::from(best.exp);
+        if diff <= -2 {
+            return true;
+        }
+        if diff >= 2 {
+            return false;
+        }
+        let scale = match diff {
+            -1 => 0.5,
+            0 => 1.0,
+            _ => 2.0,
+        };
+        cand.mant * scale < best.mant * (1.0 - 1e-12)
+    }
+}
+
+/// Exponent-safe triple product `a * b * c`: avoids intermediate overflow AND
+/// intermediate subnormal underflow/double rounding while keeping a fast path
+/// for strictly normal ranges.
+#[inline]
+pub(crate) fn mul_scaled_3<T: FloatT>(a: T, b: T, c: T) -> T {
+    let zero = T::zero();
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return (a * b) * c;
+    }
+    if a == zero || b == zero || c == zero {
+        return zero;
+    }
+    let min_normal = T::min_positive_value().scale_pow2(4);
+    let max_safe = T::max_value().scale_pow2(-4);
+    let ab = a * b;
+    let ab_abs = ab.abs();
+    if ab.is_finite() && ab_abs >= min_normal && ab_abs <= max_safe {
+        let res = ab * c;
+        let res_abs = res.abs();
+        if res.is_finite() && res_abs >= min_normal && res_abs <= max_safe {
+            return res;
+        }
+    }
+    T::exact_mul3(a, b, c)
+}
+
+/// Exponent-safe four-factor product `a * b * c * d` (for quadratic Ruiz scaling
+/// `c * d_i * P_ij * d_j`), avoiding intermediate overflow and subnormal double
+/// rounding even when `c == 1` or `d_i * c` would underflow.
+#[inline]
+pub(crate) fn mul_scaled_4<T: FloatT>(a: T, b: T, c: T, d: T) -> T {
+    mul_scaled_4_shifted(a, b, c, d, 0)
+}
+
+/// Exponent-safe four-factor product `a * b * c * d * 2^extra_shift` avoiding
+/// intermediate overflow, `Inf * 0 = NaN`, and subnormal double rounding.
+#[inline]
+pub(crate) fn mul_scaled_4_shifted<T: FloatT>(a: T, b: T, c: T, d: T, extra_shift: i64) -> T {
+    let zero = T::zero();
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() {
+        return ((a * b) * c) * d;
+    }
+    if a == zero || b == zero || c == zero || d == zero {
+        return zero;
+    }
+    if extra_shift == 0 {
+        let min_normal = T::min_positive_value().scale_pow2(4);
+        let max_safe = T::max_value().scale_pow2(-4);
+        let ab = a * b;
+        let ab_abs = ab.abs();
+        if ab.is_finite() && ab_abs >= min_normal && ab_abs <= max_safe {
+            let abc = ab * c;
+            let abc_abs = abc.abs();
+            if abc.is_finite() && abc_abs >= min_normal && abc_abs <= max_safe {
+                let res = abc * d;
+                let res_abs = res.abs();
+                if res.is_finite() && res_abs >= min_normal && res_abs <= max_safe {
+                    return res;
+                }
+            }
+        }
+    }
+    T::exact_mul4_shifted(a, b, c, d, extra_shift)
+}
+
+/// Exponent-safe half-sum `0.5 * (wp * wq * a1 * b1 * 2^s1 + wp * wq * a2 * b2 * 2^s2)`
+/// avoiding intermediate overflow, `Inf * 0 = NaN`, and premature subnormal rounding.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn half_sum_mul4_shifted2<T: FloatT>(
+    wp: T,
+    wq: T,
+    a1: T,
+    b1: T,
+    s1: i64,
+    a2: T,
+    b2: T,
+    s2: i64,
+) -> T {
+    let zero = T::zero();
+    if !wp.is_finite()
+        || !wq.is_finite()
+        || !a1.is_finite()
+        || !b1.is_finite()
+        || !a2.is_finite()
+        || !b2.is_finite()
+    {
+        return ((wp * wq) * ((a1 * b1).scale_pow2(s1) + (a2 * b2).scale_pow2(s2))).scale_pow2(-1);
+    }
+    let z1 = wp == zero || wq == zero || a1 == zero || b1 == zero;
+    let z2 = wp == zero || wq == zero || a2 == zero || b2 == zero;
+    if z1 && z2 {
+        return zero;
+    }
+    if s1 == 0 && s2 == 0 && !z1 && !z2 {
+        let min_normal = T::min_positive_value().scale_pow2(4);
+        let max_safe = T::max_value().scale_pow2(-4);
+        let ww = wp * wq;
+        let k1 = a1 * b1;
+        let k2 = a2 * b2;
+        if ww.is_finite()
+            && ww.abs() >= min_normal
+            && ww.abs() <= max_safe
+            && k1.is_finite()
+            && k1.abs() >= min_normal
+            && k1.abs() <= max_safe
+            && k2.is_finite()
+            && k2.abs() >= min_normal
+            && k2.abs() <= max_safe
+            && ((k1 > zero) == (k2 > zero))
+        {
+            let ks = k1 + k2;
+            if ks.is_finite() && ks.abs() >= min_normal && ks.abs() <= max_safe {
+                let prod = ww * ks;
+                if prod.is_finite() && prod.abs() >= min_normal && prod.abs() <= max_safe {
+                    return prod.scale_pow2(-1);
+                }
+            }
+        }
+    }
+    T::exact_half_sum_mul4_shifted2(wp, wq, a1, b1, s1, a2, b2, s2)
+}
+
+/// Column infinity norms of `c * D * P * D` (symmetric upper `P`).
+fn p_col_norms_sym_scaled<T: FloatT>(
+    P: &CscMatrix<T>,
+    d: &[T],
+    c: T,
+    out: &mut [T],
+) {
+    out.fill(T::zero());
+    for j in 0..P.n {
+        let dj = d[j];
+        for p in P.colptr[j]..P.colptr[j + 1] {
+            let i = P.rowval[p];
+            let v = mul_scaled_4(P.nzval[p], d[i], dj, c).abs();
+            if v > out[j] {
+                out[j] = v;
+            }
+            if i != j && v > out[i] {
+                out[i] = v;
+            }
+        }
+    }
+}
+
+/// Virtual read-only column/row infinity norms of `(c * D * P * D, E * A * D)`.
+/// For MPFR, screens candidates with exact-exponent `Mag` and evaluates every
+/// potential maximum or tie in full working precision `T` (exact full-precision
+/// norms, matching `lrscale`'s `nzval[p] * (e[r] * d[j])` product order).
+fn kkt_col_norms_pooled_scaled<T: FloatT>(
+    P: &CscMatrix<T>,
+    A: &CscMatrix<T>,
+    d: &[T],
+    e: &[T],
+    c: T,
+    norm_LHS: &mut [T],
+    norm_RHS: &mut [T],
+    pool: Option<&rayon::ThreadPool>,
+) {
+    use rayon::prelude::*;
+    if P.nnz() == 0 {
+        norm_LHS.fill(T::zero());
+    } else {
+        p_col_norms_sym_scaled(P, d, c, norm_LHS);
+    }
+    norm_RHS.fill(T::zero());
+
+    let (colptr, rowval, nzval) = (&A.colptr, &A.rowval, &A.nzval);
+    let (m, n) = (A.m, A.n);
+    let nnz = A.nnz();
+    if nnz == 0 {
+        return;
+    }
+
+    if T::IS_MPFR {
+        let min_exp = T::min_positive_value()
+            .frexp_f64()
+            .map_or(i64::MIN / 2, |(_, e)| e);
+        let max_exp = T::max_value()
+            .frexp_f64()
+            .map_or(i64::MAX / 2, |(_, e)| e);
+        let dm: Vec<Mag> = d.iter().map(|&v| Mag::from_scalar(v)).collect();
+        let em: Vec<Mag> = e.iter().map(|&v| Mag::from_scalar(v)).collect();
+
+        let active_pool = pool.filter(|p| p.current_num_threads() > 1 && nnz >= (1 << 16));
+        if let Some(pool) = active_pool {
+            let workers = pool.current_num_threads();
+            let parts = workers.min(n.max(1));
+            if parts > 1 {
+                let target = nnz.div_ceil(parts).max(1);
+                let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(parts);
+                let mut col = 0usize;
+                while col < n {
+                    let first = colptr[col];
+                    let mut end = col + 1;
+                    while end < n && colptr[end] - first < target {
+                        end += 1;
+                    }
+                    ranges.push(col..end);
+                    col = end;
+                }
+                let active_parts = ranges.len();
+                let elem_bytes = std::mem::size_of::<T>() + std::mem::size_of::<Mag>();
+                let budget = if workers > 8 { 128usize << 20 } else { 64usize << 20 };
+                let full_bytes = active_parts.saturating_mul(m.max(1)).saturating_mul(elem_bytes);
+                let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> =
+                    Vec::with_capacity(active_parts);
+                let mut rest = &mut norm_LHS[..];
+                for r in &ranges {
+                    let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
+                    lhs_slices.push((r.clone(), head));
+                    rest = tail;
+                }
+                if full_bytes <= budget {
+                    let locals: Vec<Vec<T>> = pool.install(|| {
+                        lhs_slices
+                            .into_par_iter()
+                            .map(|(cols, lhs)| {
+                                let mut row_max = vec![T::zero(); m];
+                                let mut row_mag = vec![Mag::ZERO; m];
+                                for (local_j, j) in cols.enumerate() {
+                                    let dj = d[j];
+                                    let djm = dm[j];
+                                    let mut cmax = lhs[local_j];
+                                    let mut cmag = Mag::from_scalar(cmax);
+                                    for p in colptr[j]..colptr[j + 1] {
+                                        let r = rowval[p];
+                                        let ed = em[r].mul_bounded(djm, min_exp, max_exp);
+                                        let cand = Mag::from_scalar(nzval[p])
+                                            .mul_bounded(ed, min_exp, max_exp);
+                                        let need_col = !Mag::definitely_less(cand, cmag);
+                                        let need_row = !Mag::definitely_less(cand, row_mag[r]);
+                                        if need_col || need_row {
+                                            let a = mul_scaled_3(nzval[p], e[r], dj).abs();
+                                            if need_col && a > cmax {
+                                                cmax = a;
+                                                cmag = Mag::from_scalar(a);
+                                            }
+                                            if need_row && a > row_max[r] {
+                                                row_max[r] = a;
+                                                row_mag[r] = Mag::from_scalar(a);
+                                            }
+                                        }
+                                    }
+                                    lhs[local_j] = cmax;
+                                }
+                                row_max
+                            })
+                            .collect()
+                    });
+                    pool.install(|| {
+                        norm_RHS
+                            .par_chunks_mut(RUIZ_CHUNK)
+                            .enumerate()
+                            .for_each(|(k, out)| {
+                                let r0 = k * RUIZ_CHUNK;
+                                let len = out.len();
+                                out.copy_from_slice(&locals[0][r0..r0 + len]);
+                                for loc in &locals[1..] {
+                                    for (dst, &v) in out.iter_mut().zip(&loc[r0..r0 + len]) {
+                                        if v > *dst {
+                                            *dst = v;
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                } else {
+                    let stripe_rows =
+                        (budget / (active_parts * elem_bytes).max(1)).clamp(1, m.max(1));
+                    let n_stripes = m.div_ceil(stripe_rows).max(1);
+                    let mut cursors: Vec<Vec<usize>> = ranges
+                        .iter()
+                        .map(|cols| cols.clone().map(|j| colptr[j]).collect())
+                        .collect();
+                    let mut stripe_lists: Vec<(Vec<usize>, Vec<usize>)> = ranges
+                        .iter()
+                        .map(|cols| {
+                            let mut heads = vec![usize::MAX; n_stripes];
+                            let mut next = vec![usize::MAX; cols.len()];
+                            for (local_j, j) in cols.clone().enumerate() {
+                                let p = colptr[j];
+                                if p < colptr[j + 1] {
+                                    let s = (rowval[p] / stripe_rows).min(n_stripes - 1);
+                                    next[local_j] = heads[s];
+                                    heads[s] = local_j;
+                                }
+                            }
+                            (heads, next)
+                        })
+                        .collect();
+                    let mut col_mags: Vec<Vec<Mag>> = lhs_slices
+                        .iter()
+                        .map(|(_, lhs)| lhs.iter().map(|&v| Mag::from_scalar(v)).collect())
+                        .collect();
+                    let mut locals: Vec<(Vec<T>, Vec<Mag>)> = (0..active_parts)
+                        .map(|_| (vec![T::zero(); stripe_rows], vec![Mag::ZERO; stripe_rows]))
+                        .collect();
+                    for (stripe_idx, r0) in (0..m).step_by(stripe_rows).enumerate() {
+                        let r1 = (r0 + stripe_rows).min(m);
+                        let len = r1 - r0;
+                        pool.install(|| {
+                            lhs_slices
+                                .par_iter_mut()
+                                .zip(col_mags.par_iter_mut())
+                                .zip(cursors.par_iter_mut())
+                                .zip(stripe_lists.par_iter_mut())
+                                .zip(locals.par_iter_mut())
+                                .for_each(
+                                    |(
+                                        ((((cols, lhs), cmags), cur), (heads, next)),
+                                        (row_max, row_mag),
+                                    )| {
+                                        row_max[..len].fill(T::zero());
+                                        row_mag[..len].fill(Mag::ZERO);
+                                        let mut local_j = heads[stripe_idx];
+                                        while local_j != usize::MAX {
+                                            let next_j = next[local_j];
+                                            let j = cols.start + local_j;
+                                            let dj = d[j];
+                                            let djm = dm[j];
+                                            let end = colptr[j + 1];
+                                            let mut p = cur[local_j];
+                                            let mut cmax = lhs[local_j];
+                                            let mut cmag = cmags[local_j];
+                                            while p < end {
+                                                let r = rowval[p];
+                                                if r >= r1 {
+                                                    break;
+                                                }
+                                                let ed = em[r].mul_bounded(djm, min_exp, max_exp);
+                                                let cand = Mag::from_scalar(nzval[p])
+                                                    .mul_bounded(ed, min_exp, max_exp);
+                                                let need_col = !Mag::definitely_less(cand, cmag);
+                                                let in_stripe = r >= r0;
+                                                let need_row = in_stripe
+                                                    && !Mag::definitely_less(cand, row_mag[r - r0]);
+                                                if need_col || need_row {
+                                                    let a =
+                                                        mul_scaled_3(nzval[p], e[r], dj).abs();
+                                                    if need_col && a > cmax {
+                                                        cmax = a;
+                                                        cmag = Mag::from_scalar(a);
+                                                    }
+                                                    if need_row {
+                                                        let idx = r - r0;
+                                                        if a > row_max[idx] {
+                                                            row_max[idx] = a;
+                                                            row_mag[idx] = Mag::from_scalar(a);
+                                                        }
+                                                    }
+                                                }
+                                                p += 1;
+                                            }
+                                            cur[local_j] = p;
+                                            lhs[local_j] = cmax;
+                                            cmags[local_j] = cmag;
+                                            if p < end {
+                                                let next_s = (rowval[p] / stripe_rows)
+                                                    .max(stripe_idx + 1);
+                                                if next_s < n_stripes {
+                                                    next[local_j] = heads[next_s];
+                                                    heads[next_s] = local_j;
+                                                }
+                                            }
+                                            local_j = next_j;
+                                        }
+                                    },
+                                );
+                            norm_RHS[r0..r1]
+                                .par_chunks_mut(RUIZ_CHUNK)
+                                .enumerate()
+                                .for_each(|(k, out)| {
+                                    let s0 = k * RUIZ_CHUNK;
+                                    let slen = out.len();
+                                    out.copy_from_slice(&locals[0].0[s0..s0 + slen]);
+                                    for (loc, _) in &locals[1..] {
+                                        for (dst, &v) in out.iter_mut().zip(&loc[s0..s0 + slen]) {
+                                            if v > *dst {
+                                                *dst = v;
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                }
+                return;
+            }
+        }
+        let mut row_mag = vec![Mag::ZERO; m];
+        for j in 0..n {
+            let dj = d[j];
+            let djm = dm[j];
+            let mut cmax = norm_LHS[j];
+            let mut cmag = Mag::from_scalar(cmax);
+            for p in colptr[j]..colptr[j + 1] {
+                let r = rowval[p];
+                let ed = em[r].mul_bounded(djm, min_exp, max_exp);
+                let cand = Mag::from_scalar(nzval[p]).mul_bounded(ed, min_exp, max_exp);
+                let need_col = !Mag::definitely_less(cand, cmag);
+                let need_row = !Mag::definitely_less(cand, row_mag[r]);
+                if need_col || need_row {
+                    let a = mul_scaled_3(nzval[p], e[r], dj).abs();
+                    if need_col && a > cmax {
+                        cmax = a;
+                        cmag = Mag::from_scalar(a);
+                    }
+                    if need_row && a > norm_RHS[r] {
+                        norm_RHS[r] = a;
+                        row_mag[r] = Mag::from_scalar(a);
+                    }
+                }
+            }
+            norm_LHS[j] = cmax;
+        }
+        return;
+    }
+
+    // Native f64 virtual scaled norms.
+    let active_pool = pool.filter(|p| p.current_num_threads() > 1 && nnz >= (1 << 16));
+    if let Some(pool) = active_pool {
+        let workers = pool.current_num_threads();
+        let parts = workers.min(n.max(1));
+        if parts > 1 {
+            let target = nnz.div_ceil(parts).max(1);
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(parts);
+            let mut col = 0usize;
+            while col < n {
+                let first = colptr[col];
+                let mut end = col + 1;
+                while end < n && colptr[end] - first < target {
+                    end += 1;
+                }
+                ranges.push(col..end);
+                col = end;
+            }
+            let active_parts = ranges.len();
+            let elem_bytes = std::mem::size_of::<T>().max(1);
+            let budget = if workers > 8 { 128usize << 20 } else { 64usize << 20 };
+            let full_bytes = active_parts.saturating_mul(m.max(1)).saturating_mul(elem_bytes);
+            if full_bytes <= budget {
+                let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> =
+                    Vec::with_capacity(active_parts);
+                let mut rest = &mut norm_LHS[..];
+                for r in &ranges {
+                    let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
+                    lhs_slices.push((r.clone(), head));
+                    rest = tail;
+                }
+                let locals: Vec<Vec<T>> = pool.install(|| {
+                    lhs_slices
+                        .into_par_iter()
+                        .map(|(cols, lhs)| {
+                            let mut row_max = vec![T::zero(); m];
+                            for (local_j, j) in cols.enumerate() {
+                                let dj = d[j];
+                                let mut cmax = lhs[local_j];
+                                for p in colptr[j]..colptr[j + 1] {
+                                    let r = rowval[p];
+                                    let a = mul_scaled_3(nzval[p], e[r], dj).abs();
+                                    if a > cmax {
+                                        cmax = a;
+                                    }
+                                    if a > row_max[r] {
+                                        row_max[r] = a;
+                                    }
+                                }
+                                lhs[local_j] = cmax;
+                            }
+                            row_max
+                        })
+                        .collect()
+                });
+                pool.install(|| {
+                    norm_RHS
+                        .par_chunks_mut(RUIZ_CHUNK)
+                        .enumerate()
+                        .for_each(|(k, out)| {
+                            let r0 = k * RUIZ_CHUNK;
+                            let len = out.len();
+                            out.copy_from_slice(&locals[0][r0..r0 + len]);
+                            for loc in &locals[1..] {
+                                for (dst, &v) in out.iter_mut().zip(&loc[r0..r0 + len]) {
+                                    if v > *dst {
+                                        *dst = v;
+                                    }
+                                }
+                            }
+                        });
+                });
+                return;
+            }
+        }
+    }
+    for j in 0..n {
+        let dj = d[j];
+        let mut cmax = norm_LHS[j];
+        for p in colptr[j]..colptr[j + 1] {
+            let r = rowval[p];
+            let a = mul_scaled_3(nzval[p], e[r], dj).abs();
+            if a > cmax {
+                cmax = a;
+            }
+            if a > norm_RHS[r] {
+                norm_RHS[r] = a;
+            }
+        }
+        norm_LHS[j] = cmax;
+    }
+}
 
 /// [`kkt_col_norms`] on the pool for large `A`: single-pass O(nnz) fused
 /// column-partitioned scan (eliminating repeated binary searches over every
@@ -1043,13 +2342,30 @@ fn kkt_col_norms_pooled<T: FloatT>(
         });
         return;
     }
-    // Large m / wide scalars: tile rows into bounded stripes while keeping a
-    // per-column CSC cursor so every nonzero of A is still read exactly once,
-    // using all `workers` within <= 128 MiB transient scratch.
-    let stripe_rows = (budget / (active_parts * elem_bytes).max(1)).clamp(1024, m.max(1));
+    // Large m / wide scalars: tile rows into bounded stripes with per-partition
+    // intrusive stripe buckets so every column is visited only in stripes where
+    // it actually has nonzeros (strict O(nnz + m + n) work within <= 128 MiB).
+    let stripe_rows = (budget / (active_parts * elem_bytes).max(1)).clamp(1, m.max(1));
+    let n_stripes = m.div_ceil(stripe_rows).max(1);
     let mut cursors: Vec<Vec<usize>> = ranges
         .iter()
         .map(|cols| cols.clone().map(|j| colptr[j]).collect())
+        .collect();
+    let mut stripe_lists: Vec<(Vec<usize>, Vec<usize>)> = ranges
+        .iter()
+        .map(|cols| {
+            let mut heads = vec![usize::MAX; n_stripes];
+            let mut next = vec![usize::MAX; cols.len()];
+            for (local_j, j) in cols.clone().enumerate() {
+                let p = colptr[j];
+                if p < colptr[j + 1] {
+                    let s = (rowval[p] / stripe_rows).min(n_stripes - 1);
+                    next[local_j] = heads[s];
+                    heads[s] = local_j;
+                }
+            }
+            (heads, next)
+        })
         .collect();
     let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> = Vec::with_capacity(active_parts);
     let mut rest = &mut norm_LHS[..];
@@ -1061,17 +2377,21 @@ fn kkt_col_norms_pooled<T: FloatT>(
     let mut locals: Vec<Vec<T>> = (0..active_parts)
         .map(|_| vec![T::zero(); stripe_rows])
         .collect();
-    for r0 in (0..m).step_by(stripe_rows) {
+    for (stripe_idx, r0) in (0..m).step_by(stripe_rows).enumerate() {
         let r1 = (r0 + stripe_rows).min(m);
         let len = r1 - r0;
         pool.install(|| {
             lhs_slices
                 .par_iter_mut()
                 .zip(cursors.par_iter_mut())
+                .zip(stripe_lists.par_iter_mut())
                 .zip(locals.par_iter_mut())
-                .for_each(|(((cols, lhs), cur), row_max)| {
+                .for_each(|((((cols, lhs), cur), (heads, next)), row_max)| {
                     row_max[..len].fill(T::zero());
-                    for (local_j, j) in cols.clone().enumerate() {
+                    let mut local_j = heads[stripe_idx];
+                    while local_j != usize::MAX {
+                        let next_j = next[local_j];
+                        let j = cols.start + local_j;
                         let end = colptr[j + 1];
                         let mut p = cur[local_j];
                         let mut cmax = lhs[local_j];
@@ -1094,6 +2414,14 @@ fn kkt_col_norms_pooled<T: FloatT>(
                         }
                         cur[local_j] = p;
                         lhs[local_j] = cmax;
+                        if p < end {
+                            let next_s = (rowval[p] / stripe_rows).max(stripe_idx + 1);
+                            if next_s < n_stripes {
+                                next[local_j] = heads[next_s];
+                                heads[next_s] = local_j;
+                            }
+                        }
+                        local_j = next_j;
                     }
                 });
             norm_RHS[r0..r1]
@@ -1122,41 +2450,197 @@ fn scale_data<T: FloatT>(
     b: &mut [T],
     d: Option<&[T]>,
     e: &[T],
+    c: T,
     pool: Option<&rayon::ThreadPool>,
-) {
-    match d {
+) -> bool {
+    let lossy = match d {
         Some(d) => {
-            P.lrscale(d, d); // P[:,:] = Ds*P*Ds
-            lrscale_pooled(A, e, Some(d), pool);
-            q.hadamard(d);
+            for j in 0..P.n {
+                let dj = d[j];
+                for idx in P.colptr[j]..P.colptr[j + 1] {
+                    let i = P.rowval[idx];
+                    P.nzval[idx] = mul_scaled_4(P.nzval[idx], d[i], dj, c);
+                }
+            }
+            if c == T::one() {
+                q.hadamard(d);
+            } else {
+                for (qi, &di) in q.iter_mut().zip(d.iter()) {
+                    *qi = mul_scaled_3(*qi, di, c);
+                }
+            }
+            lrscale_pooled(A, e, Some(d), pool).0
         }
-        None => {
-            lrscale_pooled(A, e, None, pool); // A[:,:] = Es*A
+        None => lrscale_pooled(A, e, None, pool).0, // A[:,:] = Es*A
+    };
+    b.hadamard(e);
+    lossy
+}
+
+/// Returns `true` if applying Ruiz scaling `(d, e, c)` would turn any finite
+/// nonzero entry of `(P, A, q, b)` into zero or non-finite.
+///
+/// Uses an exponent-range fast guard so well-interior entries (away from
+/// `min_positive_value` and `max_value`) skip multi-precision products while
+/// boundary entries invoke exact `mul_scaled_3` / `mul_scaled_4`.
+fn would_lose_nonzero<T: FloatT>(
+    P: &CscMatrix<T>,
+    A: &CscMatrix<T>,
+    q: &[T],
+    b: &[T],
+    d: &[T],
+    e: &[T],
+    c: T,
+    pool: Option<&rayon::ThreadPool>,
+) -> bool {
+    let one = T::one();
+    if c == one && d.iter().all(|&v| v == one) && e.iter().all(|&v| v == one) {
+        return false;
+    }
+    let zero = T::zero();
+    let safe_lo = T::min_positive_value()
+        .frexp_f64()
+        .map_or(i128::MAX, |(_, ex)| i128::from(ex) + 8);
+    let safe_hi = T::max_value()
+        .frexp_f64()
+        .map_or(i128::MIN, |(_, ex)| i128::from(ex) - 8);
+    let c_exp = c.frexp_f64().map(|(_, ex)| i128::from(ex));
+    let d_exp: Vec<Option<i128>> = d
+        .iter()
+        .map(|&v| v.frexp_f64().map(|(_, ex)| i128::from(ex)))
+        .collect();
+    let e_exp: Vec<Option<i128>> = e
+        .iter()
+        .map(|&v| v.frexp_f64().map(|(_, ex)| i128::from(ex)))
+        .collect();
+
+    for (&qi, (&di, &de)) in q.iter().zip(d.iter().zip(d_exp.iter())) {
+        if qi != zero && qi.is_finite() {
+            let safe = match (qi.frexp_f64(), de, c_exp) {
+                (Some((_, qe)), Some(de), Some(ce)) => {
+                    let s = i128::from(qe) + de + ce;
+                    s >= safe_lo && s <= safe_hi
+                }
+                _ => false,
+            };
+            if !safe {
+                let s = mul_scaled_3(qi, di, c);
+                if s == zero || !s.is_finite() {
+                    return true;
+                }
+            }
         }
     }
-    b.hadamard(e);
+    for (&bi, (&ei, &ee)) in b.iter().zip(e.iter().zip(e_exp.iter())) {
+        if bi != zero && bi.is_finite() {
+            let safe = match (bi.frexp_f64(), ee) {
+                (Some((_, be)), Some(ee)) => {
+                    let s = i128::from(be) + ee;
+                    s >= safe_lo && s <= safe_hi
+                }
+                _ => false,
+            };
+            if !safe {
+                let s = bi * ei;
+                if s == zero || !s.is_finite() {
+                    return true;
+                }
+            }
+        }
+    }
+    for j in 0..P.n {
+        let dj = d[j];
+        let dje = d_exp[j];
+        for idx in P.colptr[j]..P.colptr[j + 1] {
+            let v = P.nzval[idx];
+            if v != zero && v.is_finite() {
+                let i = P.rowval[idx];
+                let safe = match (v.frexp_f64(), d_exp[i], dje, c_exp) {
+                    (Some((_, ve)), Some(die), Some(dje), Some(ce)) => {
+                        let s = i128::from(ve) + die + dje + ce;
+                        s >= safe_lo && s <= safe_hi
+                    }
+                    _ => false,
+                };
+                if !safe {
+                    let s = mul_scaled_4(v, d[i], dj, c);
+                    if s == zero || !s.is_finite() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let check_col = |j: usize| -> bool {
+        let dj = d[j];
+        let dje = d_exp[j];
+        for idx in A.colptr[j]..A.colptr[j + 1] {
+            let v = A.nzval[idx];
+            if v != zero && v.is_finite() {
+                let r = A.rowval[idx];
+                let safe = match (v.frexp_f64(), e_exp[r], dje) {
+                    (Some((_, ve)), Some(ee), Some(dje)) => {
+                        let s = i128::from(ve) + ee + dje;
+                        s >= safe_lo && s <= safe_hi
+                    }
+                    _ => false,
+                };
+                if !safe {
+                    let s = mul_scaled_3(v, e[r], dj);
+                    if s == zero || !s.is_finite() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && A.nnz() >= (1 << 16)) {
+        use rayon::prelude::*;
+        pool.install(|| (0..A.n).into_par_iter().any(check_col))
+    } else {
+        (0..A.n).any(check_col)
+    }
 }
 
 // Ruiz rescaling of a large high-precision A is O(nnz) independent entry
-// updates per pass. Column ranges of equal nnz run on the cone pool with the
-// same per-entry expression as `lrscale`/`lscale`, so results are bitwise
-// identical to the serial path.
-fn lrscale_pooled<T: FloatT>(
+// updates per pass. Uses exponent-safe `mul_scaled_3` so finite scaled entries
+// cannot overflow or underflow on intermediate `l[row] * r[c]`. Returns
+// `(subnormal_or_nonfinite, zero_or_nonfinite)` for nonzero input entries.
+pub(crate) fn lrscale_pooled<T: FloatT>(
     A: &mut CscMatrix<T>,
     l: &[T],
     r: Option<&[T]>,
     pool: Option<&rayon::ThreadPool>,
-) {
+) -> (bool, bool) {
     use rayon::prelude::*;
     let nnz = A.nzval.len();
+    let min_normal = T::min_positive_value().scale_pow2(8);
     let workers = pool.map_or(1, |p| p.current_num_threads());
     // Below this size the serial loop is cheaper than dispatch.
     if workers <= 1 || nnz < 1 << 16 {
-        match r {
-            Some(r) => A.lrscale(l, r),
-            None => A.lscale(l),
+        let mut lossy = false;
+        let mut zero_or_nonfinite = false;
+        for c in 0..A.n {
+            for idx in A.colptr[c]..A.colptr[c + 1] {
+                let row = A.rowval[idx];
+                let prev = A.nzval[idx];
+                let next = match r {
+                    Some(r) => mul_scaled_3(prev, l[row], r[c]),
+                    None => prev * l[row],
+                };
+                if prev != T::zero() {
+                    if !next.is_finite() || next.abs() < min_normal {
+                        lossy = true;
+                    }
+                    if !next.is_finite() || next == T::zero() {
+                        zero_or_nonfinite = true;
+                    }
+                }
+                A.nzval[idx] = next;
+            }
         }
-        return;
+        return (lossy, zero_or_nonfinite);
     }
     let target = nnz.div_ceil(4 * workers).max(1);
     let mut parts = Vec::with_capacity(4 * workers + 1);
@@ -1173,27 +2657,818 @@ fn lrscale_pooled<T: FloatT>(
         parts.push((col..end, chunk));
         col = end;
     }
+    let any_lossy = std::sync::atomic::AtomicBool::new(false);
+    let any_zero_or_nf = std::sync::atomic::AtomicBool::new(false);
     pool.unwrap().install(|| {
         parts.into_par_iter().for_each(|(cols, vals)| {
             let base = colptr[cols.start];
+            let mut local_lossy = false;
+            let mut local_zero_or_nf = false;
             for c in cols {
                 let range = colptr[c] - base..colptr[c + 1] - base;
                 let rows = &rowval[colptr[c]..colptr[c + 1]];
                 match r {
                     Some(r) => {
                         for (val, row) in vals[range].iter_mut().zip(rows) {
-                            *val *= l[*row] * r[c];
+                            let prev = *val;
+                            let next = mul_scaled_3(prev, l[*row], r[c]);
+                            if prev != T::zero() {
+                                if !next.is_finite() || next.abs() < min_normal {
+                                    local_lossy = true;
+                                }
+                                if !next.is_finite() || next == T::zero() {
+                                    local_zero_or_nf = true;
+                                }
+                            }
+                            *val = next;
                         }
                     }
                     None => {
                         for (val, row) in vals[range].iter_mut().zip(rows) {
-                            *val *= l[*row];
+                            let prev = *val;
+                            let next = prev * l[*row];
+                            if prev != T::zero() {
+                                if !next.is_finite() || next.abs() < min_normal {
+                                    local_lossy = true;
+                                }
+                                if !next.is_finite() || next == T::zero() {
+                                    local_zero_or_nf = true;
+                                }
+                            }
+                            *val = next;
                         }
                     }
                 }
             }
+            if local_lossy {
+                any_lossy.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if local_zero_or_nf {
+                any_zero_or_nf.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         });
     });
+    (
+        any_lossy.load(std::sync::atomic::Ordering::Relaxed),
+        any_zero_or_nf.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Exact primal linear residual `out[i] = s[i] + (A * x)[i] - b[i]` using
+/// `exact_dot_slice` per row in dynamically entry-budgeted stripes (`<= 16 MiB`
+/// transient scalar buffers even under skewed row density).
+fn gemv_exact_primal<T: FloatT>(
+    A: &CscMatrix<T>,
+    x: &[T],
+    s: &[T],
+    b: &[T],
+    out: &mut [T],
+) -> bool {
+    let m = b.len();
+    if m == 0 {
+        return true;
+    }
+    let (one, neg_one) = (T::one(), -T::one());
+    let mut row_nnz = vec![2usize; m];
+    for j in 0..A.n {
+        for idx in A.colptr[j]..A.colptr[j + 1] {
+            row_nnz[A.rowval[idx]] += 1;
+        }
+    }
+    let pair_bytes = (2 * std::mem::size_of::<T>()).max(1);
+    let max_entries = ((16usize << 20) / pair_bytes).max(1);
+    // Pre-partition rows into entry-budgeted stripes and bucket active columns
+    // via an intrusive singly-linked list (`stripe_head`, `col_next`) so total
+    // traversal work is strictly O(nnz + m + n), never O(stripes * n).
+    let mut stripes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut row_to_stripe = vec![0usize; m];
+    {
+        let mut r0 = 0usize;
+        while r0 < m {
+            let s_idx = stripes.len();
+            if row_nnz[r0] > max_entries {
+                row_to_stripe[r0] = s_idx;
+                stripes.push((r0, r0 + 1, row_nnz[r0]));
+                r0 += 1;
+            } else {
+                let mut r1 = r0 + 1;
+                let mut total = row_nnz[r0];
+                row_to_stripe[r0] = s_idx;
+                while r1 < m && (r1 - r0) < 4096 && total.saturating_add(row_nnz[r1]) <= max_entries
+                {
+                    row_to_stripe[r1] = s_idx;
+                    total += row_nnz[r1];
+                    r1 += 1;
+                }
+                stripes.push((r0, r1, total));
+                r0 = r1;
+            }
+        }
+    }
+    let mut stripe_head = vec![usize::MAX; stripes.len()];
+    let mut col_next = vec![usize::MAX; A.n];
+    let mut cursors: Vec<usize> = A.colptr[..A.n].to_vec();
+    for j in 0..A.n {
+        let p = cursors[j];
+        if p < A.colptr[j + 1] {
+            let s_idx = row_to_stripe[A.rowval[p]];
+            col_next[j] = stripe_head[s_idx];
+            stripe_head[s_idx] = j;
+        }
+    }
+    let mut rowptr: Vec<usize> = Vec::new();
+    let mut curs: Vec<usize> = Vec::new();
+    let mut vals: Vec<T> = Vec::new();
+    let mut xs: Vec<T> = Vec::new();
+
+    for (s_idx, &(r0, r1, total)) in stripes.iter().enumerate() {
+        let head = stripe_head[s_idx];
+        if total > max_entries {
+            // Stream oversized single row directly over only the columns active
+            // in this stripe (O(row_nnz[r0]) work, zero `(vals, xs)` allocation).
+            let row_pairs = LinkedCols {
+                cur: head,
+                next: &col_next,
+            }
+            .filter_map(|j| {
+                let p = cursors[j];
+                if p < A.colptr[j + 1] && A.rowval[p] == r0 {
+                    Some((&A.nzval[p], &x[j]))
+                } else {
+                    None
+                }
+            })
+            .chain([(&one, &s[r0]), (&neg_one, &b[r0])]);
+            let v = exact_dot_iter(row_pairs);
+            if !v.is_finite() {
+                return false;
+            }
+            out[r0] = v;
+            let mut j = head;
+            while j != usize::MAX {
+                let nxt = col_next[j];
+                let mut p = cursors[j];
+                if p < A.colptr[j + 1] && A.rowval[p] == r0 {
+                    p += 1;
+                }
+                cursors[j] = p;
+                if p < A.colptr[j + 1] {
+                    let ns = row_to_stripe[A.rowval[p]];
+                    col_next[j] = stripe_head[ns];
+                    stripe_head[ns] = j;
+                }
+                j = nxt;
+            }
+            continue;
+        }
+        let len = r1 - r0;
+        rowptr.clear();
+        rowptr.reserve(len + 1);
+        let mut acc = 0usize;
+        rowptr.push(0);
+        for &c in &row_nnz[r0..r1] {
+            acc += c;
+            rowptr.push(acc);
+        }
+        vals.clear();
+        if vals.capacity() < total {
+            vals.reserve_exact(total);
+        }
+        vals.resize(total, T::zero());
+        xs.clear();
+        if xs.capacity() < total {
+            xs.reserve_exact(total);
+        }
+        xs.resize(total, T::zero());
+        curs.clear();
+        curs.extend_from_slice(&rowptr[..len]);
+        let mut j = head;
+        while j != usize::MAX {
+            let nxt = col_next[j];
+            let xj = x[j];
+            let end = A.colptr[j + 1];
+            let mut p = cursors[j];
+            while p < end {
+                let r = A.rowval[p];
+                if r >= r1 {
+                    break;
+                }
+                if r >= r0 {
+                    let lr = r - r0;
+                    let dst = curs[lr];
+                    curs[lr] = dst + 1;
+                    vals[dst] = A.nzval[p];
+                    xs[dst] = xj;
+                }
+                p += 1;
+            }
+            cursors[j] = p;
+            if p < end {
+                let ns = row_to_stripe[A.rowval[p]];
+                col_next[j] = stripe_head[ns];
+                stripe_head[ns] = j;
+            }
+            j = nxt;
+        }
+        for lr in 0..len {
+            let i = r0 + lr;
+            let dst = curs[lr];
+            vals[dst] = one;
+            xs[dst] = s[i];
+            vals[dst + 1] = neg_one;
+            xs[dst + 1] = b[i];
+            let rng = rowptr[lr]..rowptr[lr + 1];
+            let v = exact_dot_slice(&vals[rng.clone()], &xs[rng]);
+            if !v.is_finite() {
+                return false;
+            }
+            out[i] = v;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct LinkedCols<'a> {
+    cur: usize,
+    next: &'a [usize],
+}
+
+impl Iterator for LinkedCols<'_> {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.cur == usize::MAX {
+            None
+        } else {
+            let c = self.cur;
+            self.cur = self.next[c];
+            Some(c)
+        }
+    }
+}
+
+/// Exact dual residual `out[j] = (A^T * z)[j] + q[j] (+ px[j])` streamed
+/// directly per column with O(1) transient memory.
+fn gemv_exact_dual<T: FloatT>(
+    A: &CscMatrix<T>,
+    z: &[T],
+    q: &[T],
+    px: Option<&[T]>,
+    out: &mut [T],
+) -> bool {
+    let one = T::one();
+    for j in 0..A.n {
+        let col_pairs = (A.colptr[j]..A.colptr[j + 1])
+            .map(|idx| (&A.nzval[idx], &z[A.rowval[idx]]))
+            .chain(std::iter::once((&one, &q[j])))
+            .chain(px.map(|p| (&one, &p[j])));
+        let v = exact_dot_iter(col_pairs);
+        if !v.is_finite() {
+            return false;
+        }
+        out[j] = v;
+    }
+    true
+}
+
+/// Exact symmetric matrix-vector product `out = P * x` (for upper-triangular
+/// stored CSC `P`) using dynamically entry-budgeted row stripes (`<= 16 MiB`
+/// transient scalar buffers even under skewed row density).
+fn symv_exact<T: FloatT>(P: &CscMatrix<T>, x: &[T], out: &mut [T]) -> bool {
+    let n = x.len();
+    out.fill(T::zero());
+    if P.nnz() == 0 || n == 0 {
+        return true;
+    }
+    let mut row_nnz = vec![0usize; n];
+    for j in 0..P.n {
+        for idx in P.colptr[j]..P.colptr[j + 1] {
+            let i = P.rowval[idx];
+            row_nnz[i] += 1;
+            if i != j {
+                row_nnz[j] += 1;
+            }
+        }
+    }
+    let pair_bytes = (2 * std::mem::size_of::<T>()).max(1);
+    let max_entries = ((16usize << 20) / pair_bytes).max(1);
+    let mut stripes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut row_to_stripe = vec![0usize; n];
+    {
+        let mut r0 = 0usize;
+        while r0 < n {
+            let s_idx = stripes.len();
+            if row_nnz[r0] > max_entries {
+                row_to_stripe[r0] = s_idx;
+                stripes.push((r0, r0 + 1, row_nnz[r0]));
+                r0 += 1;
+            } else {
+                let mut r1 = r0 + 1;
+                let mut total = row_nnz[r0];
+                row_to_stripe[r0] = s_idx;
+                while r1 < n && (r1 - r0) < 4096 && total.saturating_add(row_nnz[r1]) <= max_entries
+                {
+                    row_to_stripe[r1] = s_idx;
+                    total += row_nnz[r1];
+                    r1 += 1;
+                }
+                stripes.push((r0, r1, total));
+                r0 = r1;
+            }
+        }
+    }
+    let mut stripe_head = vec![usize::MAX; stripes.len()];
+    let mut col_next = vec![usize::MAX; P.n];
+    let mut cursors: Vec<usize> = P.colptr[..P.n].to_vec();
+    for j in 0..P.n {
+        let p = cursors[j];
+        if p < P.colptr[j + 1] {
+            let s_idx = row_to_stripe[P.rowval[p]];
+            col_next[j] = stripe_head[s_idx];
+            stripe_head[s_idx] = j;
+        }
+    }
+    let mut rowptr: Vec<usize> = Vec::new();
+    let mut curs: Vec<usize> = Vec::new();
+    let mut vals: Vec<T> = Vec::new();
+    let mut xs: Vec<T> = Vec::new();
+
+    for (s_idx, &(r0, r1, total)) in stripes.iter().enumerate() {
+        let head = stripe_head[s_idx];
+        if total > max_entries {
+            let upper_pairs = LinkedCols {
+                cur: head,
+                next: &col_next,
+            }
+            .filter_map(|j| {
+                let p = cursors[j];
+                if j >= r0 && p < P.colptr[j + 1] && P.rowval[p] == r0 {
+                    Some((&P.nzval[p], &x[j]))
+                } else {
+                    None
+                }
+            });
+            let lower_pairs = (P.colptr[r0]..P.colptr[r0 + 1]).filter_map(|idx| {
+                let j = P.rowval[idx];
+                if j < r0 {
+                    Some((&P.nzval[idx], &x[j]))
+                } else {
+                    None
+                }
+            });
+            let s = exact_dot_iter(upper_pairs.chain(lower_pairs));
+            if !s.is_finite() {
+                return false;
+            }
+            out[r0] = s;
+            let mut j = head;
+            while j != usize::MAX {
+                let nxt = col_next[j];
+                let mut p = cursors[j];
+                if p < P.colptr[j + 1] && P.rowval[p] == r0 {
+                    p += 1;
+                }
+                cursors[j] = p;
+                if p < P.colptr[j + 1] {
+                    let ns = row_to_stripe[P.rowval[p]];
+                    col_next[j] = stripe_head[ns];
+                    stripe_head[ns] = j;
+                }
+                j = nxt;
+            }
+            continue;
+        }
+        let len = r1 - r0;
+        rowptr.clear();
+        rowptr.reserve(len + 1);
+        let mut acc = 0usize;
+        rowptr.push(0);
+        for &c in &row_nnz[r0..r1] {
+            acc += c;
+            rowptr.push(acc);
+        }
+        vals.clear();
+        if vals.capacity() < total {
+            vals.reserve_exact(total);
+        }
+        vals.resize(total, T::zero());
+        xs.clear();
+        if xs.capacity() < total {
+            xs.reserve_exact(total);
+        }
+        xs.resize(total, T::zero());
+        curs.clear();
+        curs.extend_from_slice(&rowptr[..len]);
+
+        let mut j = head;
+        while j != usize::MAX {
+            let nxt = col_next[j];
+            let xj = x[j];
+            let end = P.colptr[j + 1];
+            let mut p = cursors[j];
+            while p < end {
+                let i = P.rowval[p];
+                if i >= r1 {
+                    break;
+                }
+                if i >= r0 && j >= i {
+                    let li = i - r0;
+                    let dst = curs[li];
+                    curs[li] = dst + 1;
+                    vals[dst] = P.nzval[p];
+                    xs[dst] = xj;
+                }
+                p += 1;
+            }
+            cursors[j] = p;
+            if p < end {
+                let ns = row_to_stripe[P.rowval[p]];
+                col_next[j] = stripe_head[ns];
+                stripe_head[ns] = j;
+            }
+            j = nxt;
+        }
+        for i in r0..r1 {
+            let li = i - r0;
+            for idx in P.colptr[i]..P.colptr[i + 1] {
+                let j = P.rowval[idx];
+                if j < i {
+                    let dst = curs[li];
+                    curs[li] = dst + 1;
+                    vals[dst] = P.nzval[idx];
+                    xs[dst] = x[j];
+                }
+            }
+        }
+        for li in 0..len {
+            let rng = rowptr[li]..rowptr[li + 1];
+            if rng.is_empty() {
+                continue;
+            }
+            let s = exact_dot_slice(&vals[rng.clone()], &xs[rng]);
+            if !s.is_finite() {
+                return false;
+            }
+            out[r0 + li] = s;
+        }
+    }
+    true
+}
+
+#[inline]
+fn exact_dot_slice<T: FloatT>(a: &[T], b: &[T]) -> T {
+    if T::IS_MPFR {
+        T::dot_slices(a, b)
+    } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: checked `T == f64`.
+        let af = unsafe { std::slice::from_raw_parts(a.as_ptr().cast::<f64>(), a.len()) };
+        let bf = unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<f64>(), b.len()) };
+        T::from_f64(exact_dot_f64(af, bf)).unwrap_or_else(T::nan)
+    } else {
+        a.dot(b)
+    }
+}
+
+#[inline]
+fn exact_dot_iter<'a, T: FloatT, I>(pairs: I) -> T
+where
+    I: IntoIterator<Item = (&'a T, &'a T)>,
+    I::IntoIter: Clone,
+{
+    if T::IS_MPFR {
+        T::dot_fma_repeatable(pairs)
+    } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        // SAFETY: checked `T == f64`.
+        let v = exact_dot_f64_iter(pairs.into_iter().map(|(a, b)| unsafe {
+            (
+                *((a as *const T).cast::<f64>()),
+                *((b as *const T).cast::<f64>()),
+            )
+        }));
+        T::from_f64(v).unwrap_or_else(T::nan)
+    } else {
+        T::dot_fma(pairs)
+    }
+}
+
+/// Compute a mathematically proven upper bound on `a * b * c` for finite
+/// nonnegative scalars without intermediate underflow or overflow (using exact
+/// `i64` exponent addition on `frexp_f64` mantissas). Returns `None` on
+/// overflow/non-finite inputs and conservatively floors tiny nonzero bounds at
+/// `min_normal`.
+fn safe_triple_upper<T: FloatT>(a: T, b: T, c: T, min_normal: T) -> Option<T> {
+    let zero = T::zero();
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return None;
+    }
+    if a == zero || b == zero || c == zero {
+        return Some(zero);
+    }
+    let (ma, ea) = a.frexp_f64()?;
+    let (mb, eb) = b.frexp_f64()?;
+    let (mc, ec) = c.frexp_f64()?;
+    // Strict upper-bound mantissa covering 53-bit truncation on all 3 factors.
+    let m = ma.abs() * mb.abs() * mc.abs() * (1.0 + 1e-11);
+    let e = ea.checked_add(eb)?.checked_add(ec)?;
+    let (_, min_e) = min_normal.frexp_f64()?;
+    if e < min_e.saturating_sub(4) {
+        return Some(min_normal);
+    }
+    let val = T::from_f64(m)?.scale_pow2(e);
+    if !val.is_finite() {
+        return None;
+    }
+    Some(if val < min_normal { min_normal } else { val })
+}
+
+/// Evaluate `cost_primal`, `cost_dual`, `gap_abs`, and `gap_rel` each via a
+/// single exact dot accumulation so large `objective_offset` or `q'x` / `b'z` /
+/// `x'Px` cancellations cannot hide a nonzero duality gap.
+fn exact_objectives_and_gap<T: FloatT>(
+    q: &[T],
+    b: &[T],
+    x: &[T],
+    z: &[T],
+    px: Option<&[T]>,
+    quad_err: T,
+    info: &mut DefaultInfo<T>,
+) -> bool {
+    let (zero, one) = (T::zero(), T::one());
+    let half = T::from_f64(0.5).unwrap();
+    let neg_half = -half;
+    let extra = px.map_or(0, |p| p.len());
+
+    let mut lhs = Vec::with_capacity(q.len() + b.len() + extra + 1);
+    let mut rhs = Vec::with_capacity(q.len() + b.len() + extra + 1);
+
+    // cost_primal = q'x + 0.5 * x'px + objective_offset
+    lhs.extend_from_slice(q);
+    rhs.extend_from_slice(x);
+    if let Some(px) = px {
+        for (&xj, &pxj) in x.iter().zip(px.iter()) {
+            let hx = half * xj;
+            if !hx.is_finite() || (hx + hx) != xj {
+                return false;
+            }
+            lhs.push(hx);
+            rhs.push(pxj);
+        }
+    }
+    lhs.push(one);
+    rhs.push(info.objective_offset);
+    info.cost_primal = exact_dot_slice(&lhs, &rhs);
+
+    // cost_dual = -b'z - 0.5 * x'px + objective_offset
+    lhs.clear();
+    rhs.clear();
+    for (&bi, &zi) in b.iter().zip(z.iter()) {
+        lhs.push(-bi);
+        rhs.push(zi);
+    }
+    if let Some(px) = px {
+        for (&xj, &pxj) in x.iter().zip(px.iter()) {
+            let nhx = neg_half * xj;
+            if !nhx.is_finite() || -(nhx + nhx) != xj {
+                return false;
+            }
+            lhs.push(nhx);
+            rhs.push(pxj);
+        }
+    }
+    lhs.push(one);
+    rhs.push(info.objective_offset);
+    info.cost_dual = exact_dot_slice(&lhs, &rhs);
+
+    // gap_abs = |q'x + b'z + x'px| + quad_err (independent of objective_offset)
+    lhs.clear();
+    rhs.clear();
+    lhs.extend_from_slice(q);
+    rhs.extend_from_slice(x);
+    lhs.extend_from_slice(b);
+    rhs.extend_from_slice(z);
+    if let Some(px) = px {
+        lhs.extend_from_slice(x);
+        rhs.extend_from_slice(px);
+    }
+    let raw_gap = exact_dot_slice(&lhs, &rhs);
+    if !raw_gap.is_finite() {
+        return false;
+    }
+    info.gap_abs = raw_gap.abs() + quad_err;
+    let denom = T::max(one, T::min(info.cost_primal.abs(), info.cost_dual.abs()));
+    info.gap_rel = info.gap_abs / denom;
+    info.cost_primal.is_finite()
+        && info.cost_dual.is_finite()
+        && info.gap_abs.is_finite()
+        && info.gap_rel.is_finite()
+        && quad_err >= zero
+}
+
+/// Exact Kulisch-style binary64 superaccumulator returning the **correctly
+/// rounded** (single IEEE-754 round-to-nearest-even) dot product of `a` and `b`,
+/// handling arbitrary cancellations, midpoints, and subnormal products without
+/// double rounding or intermediate underflow.
+fn exact_dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() {
+        return f64::NAN;
+    }
+    exact_dot_f64_iter(a.iter().copied().zip(b.iter().copied()))
+}
+
+fn exact_dot_f64_iter<I>(pairs: I) -> f64
+where
+    I: IntoIterator<Item = (f64, f64)>,
+{
+    const BIAS: i32 = 2148; // min finite f64 product exponent is 2 * (-1074) = -2148
+    const WORDS: usize = 68; // 4352 bits > 1942 + 106 + 2148 = 4196 bits, with 156 bits headroom
+
+    #[inline]
+    fn decode_f64(v: f64) -> (bool, u64, i32) {
+        let bits = v.to_bits();
+        let neg = (bits >> 63) != 0;
+        let raw_e = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        if raw_e == 0 {
+            (neg, frac, -1074)
+        } else {
+            (neg, (1u64 << 52) | frac, raw_e - 1075)
+        }
+    }
+
+    #[inline]
+    fn add_limbs(acc: &mut [u64; WORDS], w: usize, limbs: [u64; 3]) {
+        let mut carry = 0u128;
+        for (k, &limb) in limbs.iter().enumerate() {
+            let idx = w + k;
+            let sum = (acc[idx] as u128) + (limb as u128) + carry;
+            acc[idx] = sum as u64;
+            carry = sum >> 64;
+        }
+        let mut idx = w + 3;
+        while carry != 0 && idx < WORDS {
+            let sum = (acc[idx] as u128) + carry;
+            acc[idx] = sum as u64;
+            carry = sum >> 64;
+            idx += 1;
+        }
+    }
+
+    #[inline]
+    fn sub_limbs(acc: &mut [u64; WORDS], w: usize, limbs: [u64; 3]) {
+        let mut borrow = 0u128;
+        for (k, &limb) in limbs.iter().enumerate() {
+            let idx = w + k;
+            let cur = acc[idx] as u128;
+            let rhs = (limb as u128) + borrow;
+            if cur >= rhs {
+                acc[idx] = (cur - rhs) as u64;
+                borrow = 0;
+            } else {
+                acc[idx] = ((1u128 << 64) + cur - rhs) as u64;
+                borrow = 1;
+            }
+        }
+        let mut idx = w + 3;
+        while borrow != 0 && idx < WORDS {
+            let cur = acc[idx];
+            if cur >= 1 {
+                acc[idx] = cur - 1;
+                borrow = 0;
+            } else {
+                acc[idx] = u64::MAX;
+                borrow = 1;
+            }
+            idx += 1;
+        }
+    }
+
+    #[inline]
+    fn extract_u64(acc: &[u64; WORDS], bit_idx: usize) -> u64 {
+        let w = bit_idx / 64;
+        let sh = bit_idx % 64;
+        if w >= WORDS {
+            return 0;
+        }
+        let lo = acc[w] >> sh;
+        let hi = if sh > 0 && w + 1 < WORDS {
+            acc[w + 1] << (64 - sh)
+        } else {
+            0
+        };
+        lo | hi
+    }
+
+    #[inline]
+    fn get_bit(acc: &[u64; WORDS], bit_idx: usize) -> bool {
+        let w = bit_idx / 64;
+        let sh = bit_idx % 64;
+        w < WORDS && ((acc[w] >> sh) & 1) != 0
+    }
+
+    #[inline]
+    fn any_bit_below(acc: &[u64; WORDS], bit_idx: usize) -> bool {
+        let w = bit_idx / 64;
+        let sh = bit_idx % 64;
+        for &word in &acc[..w.min(WORDS)] {
+            if word != 0 {
+                return true;
+            }
+        }
+        if w < WORDS && sh > 0 {
+            let mask = (1u64 << sh) - 1;
+            return (acc[w] & mask) != 0;
+        }
+        false
+    }
+
+    let mut acc = [0u64; WORDS];
+    for (x, y) in pairs {
+        if !x.is_finite() || !y.is_finite() {
+            return f64::NAN;
+        }
+        if x == 0.0 || y == 0.0 {
+            continue;
+        }
+        let (xn, xm, xe) = decode_f64(x);
+        let (yn, ym, ye) = decode_f64(y);
+        let p_mant = (xm as u128) * (ym as u128);
+        let bit_pos = (xe + ye + BIAS) as usize;
+        let w = bit_pos / 64;
+        let sh = bit_pos % 64;
+        let limbs = if sh == 0 {
+            [p_mant as u64, (p_mant >> 64) as u64, 0]
+        } else {
+            [
+                (p_mant << sh) as u64,
+                (p_mant >> (64 - sh)) as u64,
+                (p_mant >> (128 - sh)) as u64,
+            ]
+        };
+        if xn ^ yn {
+            sub_limbs(&mut acc, w, limbs);
+        } else {
+            add_limbs(&mut acc, w, limbs);
+        }
+    }
+
+    let neg = (acc[WORDS - 1] >> 63) != 0;
+    if neg {
+        let mut carry = 1u128;
+        for word in &mut acc {
+            let sum = (!*word as u128) + carry;
+            *word = sum as u64;
+            carry = sum >> 64;
+        }
+    }
+
+    let Some(top_w) = (0..WORDS).rev().find(|&w| acc[w] != 0) else {
+        return 0.0;
+    };
+    let msb = top_w * 64 + (63 - acc[top_w].leading_zeros() as usize);
+    let mut exp2 = (msb as i32) - BIAS;
+    if exp2 > 1023 {
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+
+    let lsb_bit = if exp2 >= -1022 {
+        msb - 52
+    } else {
+        (BIAS - 1074) as usize
+    };
+    let mut sig = extract_u64(&acc, lsb_bit) & ((1u64 << 53) - 1);
+    if lsb_bit > 0 {
+        let guard = get_bit(&acc, lsb_bit - 1);
+        let sticky = any_bit_below(&acc, lsb_bit - 1);
+        if guard && (sticky || (sig & 1) != 0) {
+            sig += 1;
+        }
+    }
+
+    let bits = if exp2 >= -1022 {
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp2 += 1;
+            if exp2 > 1023 {
+                return if neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+            }
+        }
+        let raw_e = (exp2 + 1023) as u64;
+        ((neg as u64) << 63) | (raw_e << 52) | (sig & ((1u64 << 52) - 1))
+    } else {
+        // Subnormal (if `sig` rounded up to `1 << 52`, this cleanly yields
+        // `raw_e = 1, frac = 0` = smallest positive normal `2^-1022`).
+        ((neg as u64) << 63) | sig
+    };
+    f64::from_bits(bits)
 }
 
 fn try_presolver<T>(
@@ -1393,5 +3668,199 @@ mod start_tau_tests {
         // unit start moves out by the same factor.
         let tau = tau_for(1e-12);
         assert!(tau < 1e-3 && tau >= 1e-4, "tau {tau}");
+    }
+
+    #[test]
+    fn reconstructed_boost_audit_rejects_cancelling_rounding_counterexample() {
+        use num_traits::{FromPrimitive, One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+        use SupportedConeT::*;
+
+        let (zero, one) = (F::zero(), F::one());
+        let u = one.scale_pow2(-252);
+        let s16 = one.scale_pow2(4);
+        let a_orig = CscMatrix::from(&[
+            [zero, zero, zero],
+            [zero, zero, one.scale_pow2(-8)],
+            [zero, zero, zero],
+            [s16 - u, s16 - (u + u), zero],
+        ]);
+        let p = CscMatrix::zeros((3, 3));
+        let q = vec![zero; 3];
+        let b = vec![one, one, zero, zero];
+        let cones = [SecondOrderConeT(3), NonnegativeConeT(1)];
+        let settings = DefaultSettings {
+            presolve_enable: false,
+            equilibrate_max_iter: 1,
+            equilibrate_min_scaling: F::from_f64(0.75).unwrap(),
+            ..Default::default()
+        };
+        let mut data = DefaultProblemData::new(&p, &q, &a_orig, &b, &cones, &settings);
+        data.equilibrate(&CompositeCone::new(&cones), &settings);
+        // Force the multi-GB `Reconstructed` variant to verify its rigorous
+        // backward-rounding error bound rejects the cancelling point.
+        data.boost_input = Some(Box::new(BoostUnscaledInput::Reconstructed {
+            P: p,
+            q,
+            b: b.clone(),
+            lossy_entry: false,
+        }));
+        let x = vec![one / u, -(one / u), zero];
+        let s = b;
+        let z = vec![zero; 4];
+        let mut info = DefaultInfo::new();
+        assert!(data.measure_boost_input(&x, &s, &z, None, &mut info));
+        assert!(
+            info.res_primal > one,
+            "reconstructed bound must reject cancelling residual, got {}",
+            info.res_primal
+        );
+    }
+
+    #[test]
+    fn mpfr_ruiz_norms_preserve_full_precision_beyond_f64() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+
+        let (zero, one) = (F::zero(), F::one());
+        let delta = one.scale_pow2(-80);
+        let v1 = one;
+        let v2 = one + delta;
+        let a = CscMatrix::from(&[[v1, v2], [v2, v1]]);
+        let p = CscMatrix::zeros((2, 2));
+        let d = [one, one];
+        let e = [one, one];
+        let mut lhs = vec![zero; 2];
+        let mut rhs = vec![zero; 2];
+        kkt_col_norms_pooled_scaled(&p, &a, &d, &e, one, &mut lhs, &mut rhs, None);
+        assert_eq!(lhs, vec![v2, v2]);
+        assert_eq!(rhs, vec![v2, v2]);
+    }
+
+    #[test]
+    fn symv_exact_prevents_quadratic_cancellation_in_audit() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+
+        let (zero, one) = (F::zero(), F::one());
+        let big = one.scale_pow2(260);
+        let p = CscMatrix::from(&[
+            [one, one, one],
+            [zero, one, one],
+            [zero, zero, one],
+        ]);
+        let raw = UnscaledInput {
+            A: CscMatrix::zeros((0, 3)),
+            P: p,
+            q: vec![zero; 3],
+            b: vec![],
+        };
+        let x = [big, one, -big];
+        let mut info = DefaultInfo::new();
+        assert!(raw.measure_point(&x, &[], &[], &mut info));
+        assert!(
+            info.res_dual > one,
+            "exact symv must preserve Px=(1,1,1) residual, got {}",
+            info.res_dual
+        );
+        assert_eq!(info.cost_primal, one.scale_pow2(-1));
+    }
+
+    #[test]
+    fn reconstructed_boost_audit_rejects_nonzero_underflow_to_min_positive() {
+        use num_traits::{FromPrimitive, One, Zero};
+        use sdpx_arithmetic::{Bits256 as F, Scalar};
+        use SupportedConeT::*;
+
+        let (zero, one) = (F::zero(), F::one());
+        let h = F::min_positive_value();
+        let (_, e_min) = h.frexp_f64().unwrap();
+        // e_min is negative (~ -2^30); a_0 = 2^(-e_min - 3), a_1 = 3/16
+        let a0 = one.scale_pow2((-e_min) - 3);
+        let a1 = F::from_f64(0.1875).unwrap();
+        let a_orig = CscMatrix::from(&[
+            [zero, zero, zero],
+            [zero, zero, one.scale_pow2(-8)],
+            [zero, zero, zero],
+            [a0, a1, zero],
+        ]);
+        let p = CscMatrix::zeros((3, 3));
+        let q = vec![zero; 3];
+        let b = vec![one, one, zero, zero];
+        let cones = [SecondOrderConeT(3), NonnegativeConeT(1)];
+        let settings = DefaultSettings {
+            presolve_enable: false,
+            equilibrate_max_iter: 0,
+            ..Default::default()
+        };
+        let mut data = DefaultProblemData::new(&p, &q, &a_orig, &b, &cones, &settings);
+        data.equilibrate(&CompositeCone::new(&cones), &settings);
+        // Simulate Reconstructed mode checking `lossy_entry` from boost/lin_shifts.
+        // In apply_soc3_lorentz_boosts, row 3 shifts `3/16` down to `h` -> below
+        // `min_normal`, so forcing Reconstructed must reject.
+        let min_normal = F::min_positive_value().scale_pow2(8);
+        let row3_shifted_tiny = data
+            .A
+            .nzval
+            .iter()
+            .any(|v| *v != zero && v.abs() < min_normal);
+        assert!(row3_shifted_tiny, "expected row 3 entry to hit near-min_positive");
+        data.boost_input = Some(Box::new(BoostUnscaledInput::Reconstructed {
+            P: p,
+            q,
+            b: b.clone(),
+            lossy_entry: row3_shifted_tiny,
+        }));
+        let x = [h + h, -one, zero];
+        let mut info = DefaultInfo::new();
+        assert!(!data.measure_boost_input(&x, &b, &[zero; 4], None, &mut info));
+    }
+
+    #[test]
+    fn exact_dot_f64_is_correctly_rounded_on_midpoints_and_subnormals() {
+        let a = [1.0, 2.0f64.powi(-53), 2.0f64.powi(-107)];
+        let b = [1.0, 1.0, 1.0];
+        assert_eq!(exact_dot_f64(&a, &b), 1.0 + 2.0f64.powi(-52));
+
+        let min_sub = f64::from_bits(1);
+        assert_eq!(exact_dot_f64(&[min_sub, min_sub], &[0.5, 0.5]), min_sub);
+
+        // Exact single-rounded f64 scaling products at overflow and subnormal boundaries.
+        let t = 9.0 * 2.0f64.powi(-30);
+        let a = (1.0 + t) * 2.0f64.powi(1023);
+        let d = 3.0 * (1.0 - t);
+        let c = 2.0 / 3.0;
+        assert_eq!(mul_scaled_3(a, d, c), f64::MAX);
+        assert_eq!(mul_scaled_4(a, d, 1.0, c), f64::MAX);
+        assert_eq!(mul_scaled_3(5.0 * min_sub, 0.1, 1.0), min_sub);
+        assert_eq!(mul_scaled_4(5.0 * min_sub, 0.1, 1.0, 1.0), min_sub);
+    }
+
+    #[test]
+    fn exact_objectives_and_gap_resist_offset_cancellation() {
+        use num_traits::{One, Zero};
+        use sdpx_arithmetic::Bits256 as F;
+
+        let (zero, one) = (F::zero(), F::one());
+        let big = one.scale_pow2(260);
+        let q = [big, one];
+        let b = [one];
+        let x = [one, one];
+        let z = [-big];
+        let px = [zero, one + one];
+        let mut info = DefaultInfo::new();
+        info.objective_offset = -big;
+        assert!(exact_objectives_and_gap(
+            &q,
+            &b,
+            &x,
+            &z,
+            Some(&px),
+            zero,
+            &mut info,
+        ));
+        assert_eq!(info.cost_primal, one + one);
+        assert_eq!(info.cost_dual, -one);
+        assert_eq!(info.gap_abs, one + one + one);
     }
 }

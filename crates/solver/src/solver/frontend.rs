@@ -40,6 +40,12 @@ pub trait PrecompiledSolver: FloatT {
         b: &[Self],
     ) -> Result<(), DataUpdateError>;
 
+    fn precompiled_update_q_and_b(
+        solver: &mut DefaultSolver<Self>,
+        q: &[Self],
+        b: &[Self],
+    ) -> Result<(), DataUpdateError>;
+
     fn precompiled_binary_into_solver(
         problem: BinaryProblem<Self>,
         settings: DefaultSettings<Self>,
@@ -97,6 +103,15 @@ macro_rules! impl_precompiled_solver {
                         b: &[Self],
                     ) -> Result<(), DataUpdateError> {
                         solver.update_b(b)
+                    }
+
+                    #[inline(never)]
+                    fn precompiled_update_q_and_b(
+                        solver: &mut DefaultSolver<Self>,
+                        q: &[Self],
+                        b: &[Self],
+                    ) -> Result<(), DataUpdateError> {
+                        solver.update_q_and_b(q, b)
                     }
 
                     #[inline(never)]

@@ -1,6 +1,6 @@
 //! Native entry point; all numerical work stays in the shared solver.
 use sdpx_arithmetic::{with_frontend_precisions, FRONTEND_PRECISION_HELP};
-use sdpx_solver::{io::ConfigurablePrintTarget, solver::*, MpiContext};
+use sdpx_solver::{algebra::FloatT, io::ConfigurablePrintTarget, solver::*, MpiContext};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,6 +87,121 @@ struct ResultRecord<'a, T: Serialize> {
     output_rank: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     warm_checkpoint_centered: Option<bool>,
+}
+
+/// Write a JSON array of high-precision scalars in parallel chunks using
+/// `Scalar::write_decimal` (zero per-scalar heap `String` allocation), falling
+/// back to `serde_json::to_writer` for binary64 or small arrays.
+fn write_scalar_array_json<T: FloatT + Serialize>(
+    out: &mut dyn Write,
+    values: &[T],
+    pool: Option<&rayon::ThreadPool>,
+) -> io::Result<()> {
+    if !T::IS_MPFR || values.len() < 4096 {
+        return serde_json::to_writer(out, values)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e));
+    }
+    const CHUNK: usize = 4096;
+    let format_chunk = |chunk: &[T]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(chunk.len() * 80);
+        for (i, v) in chunk.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            buf.push(b'"');
+            let _ = v.write_decimal(&mut buf);
+            buf.push(b'"');
+        }
+        buf
+    };
+    out.write_all(b"[")?;
+    if let Some(p) = pool.filter(|p| p.current_num_threads() > 1) {
+        use rayon::prelude::*;
+        // Format bounded batches of chunks in parallel so memory stays O(threads * CHUNK).
+        let batch_chunks = (p.current_num_threads() * 2).max(4);
+        let batch_elems = batch_chunks * CHUNK;
+        let mut first_elem = true;
+        for batch in values.chunks(batch_elems) {
+            let formatted: Vec<Vec<u8>> =
+                p.install(|| batch.par_chunks(CHUNK).map(format_chunk).collect());
+            for bytes in formatted {
+                if !bytes.is_empty() {
+                    if !first_elem {
+                        out.write_all(b",")?;
+                    }
+                    out.write_all(&bytes)?;
+                    first_elem = false;
+                }
+            }
+        }
+    } else {
+        for (ci, chunk) in values.chunks(CHUNK).enumerate() {
+            if ci > 0 {
+                out.write_all(b",")?;
+            }
+            let bytes = format_chunk(chunk);
+            out.write_all(&bytes)?;
+        }
+    }
+    out.write_all(b"]")
+}
+
+/// Serialize `ResultRecord` identically to `serde_json::to_writer`, accelerating
+/// large MPFR `x`/`s`/`z` arrays with parallel chunked `write_decimal`.
+fn write_result_record_json<T: FloatT + Serialize>(
+    out: &mut dyn Write,
+    r: &ResultRecord<'_, T>,
+    pool: Option<&rayon::ThreadPool>,
+) -> CliResult<()> {
+    if !T::IS_MPFR || (r.x.len() + r.s.len() + r.z.len() < 4096) {
+        serde_json::to_writer(out, r)?;
+        return Ok(());
+    }
+    macro_rules! field {
+        ($sep:expr, $name:literal, $val:expr) => {{
+            if $sep {
+                out.write_all(b",")?;
+            }
+            out.write_all(concat!("\"", $name, "\":").as_bytes())?;
+            serde_json::to_writer(&mut *out, $val)?;
+        }};
+    }
+    out.write_all(b"{")?;
+    field!(false, "version", &r.version);
+    field!(true, "precision_bits", &r.precision_bits);
+    field!(true, "status", &r.status);
+    field!(true, "iterations", &r.iterations);
+    field!(true, "objective", &r.objective);
+    field!(true, "dual_objective", &r.dual_objective);
+    field!(true, "primal_residual", &r.primal_residual);
+    field!(true, "dual_residual", &r.dual_residual);
+    out.write_all(b",\"x\":")?;
+    write_scalar_array_json(out, r.x, pool)?;
+    out.write_all(b",\"s\":")?;
+    write_scalar_array_json(out, r.s, pool)?;
+    out.write_all(b",\"z\":")?;
+    write_scalar_array_json(out, r.z, pool)?;
+    field!(true, "native_seconds", &r.native_seconds);
+    field!(true, "api_seconds", &r.api_seconds);
+    field!(true, "load_seconds", &r.load_seconds);
+    field!(true, "threads_requested", &r.threads_requested);
+    field!(true, "cone_threads", &r.cone_threads);
+    field!(true, "partitions", &r.partitions);
+    field!(true, "linear_solver", &r.linear_solver);
+    field!(true, "linear_solver_threads", &r.linear_solver_threads);
+    field!(true, "kkt_form", &r.kkt_form);
+    field!(true, "settings", &r.settings);
+    field!(true, "original_objective", &r.original_objective);
+    field!(true, "original_dual_objective", &r.original_dual_objective);
+    field!(true, "sampled_y", &r.sampled_y);
+    field!(true, "sampled", &r.sampled);
+    field!(true, "mpi_world_size", &r.mpi_world_size);
+    field!(true, "output_rank", &r.output_rank);
+    if let Some(centered) = r.warm_checkpoint_centered {
+        field!(true, "warm_checkpoint_centered", &centered);
+    }
+    out.write_all(b"}")?;
+    Ok(())
 }
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -484,7 +599,7 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                 Some(path) => Box::new(BufWriter::with_capacity(1 << 20, File::create(path)?)),
                 None => Box::new(BufWriter::with_capacity(1 << 20, io::stdout().lock())),
             };
-            serde_json::to_writer(&mut output, &result)?;
+            write_result_record_json(&mut *output, &result, solver.cones.thread_pool().as_deref())?;
             writeln!(output)?;
             output.flush()?;
             Ok(())

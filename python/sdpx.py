@@ -32,6 +32,8 @@ Quick start (zero-disk FFI + warm-start):
             s2.solve()
 """
 
+import collections
+import collections.abc
 import ctypes
 import re
 import decimal
@@ -164,11 +166,11 @@ class SampledBlock(object):
     __slots__ = ("row_start", "column_start", "dim", "basis_rows", "basis_cols", "basis", "weights")
 
     def __init__(self, row_start, column_start, dim, basis_rows, basis_cols, basis, weights):
-        self.row_start = int(row_start)
-        self.column_start = int(column_start)
-        self.dim = int(dim)
-        self.basis_rows = int(basis_rows)
-        self.basis_cols = int(basis_cols)
+        self.row_start = _exact_int(row_start, "sampled row_start")
+        self.column_start = _exact_int(column_start, "sampled column_start")
+        self.dim = _exact_int(dim, "sampled dim")
+        self.basis_rows = _exact_int(basis_rows, "sampled basis_rows")
+        self.basis_cols = _exact_int(basis_cols, "sampled basis_cols")
         self.basis = basis
         self.weights = weights
 
@@ -358,7 +360,9 @@ def _reject_extended_numpy_float(value):
         if value.dtype == object:
             for x in value.flat:
                 _reject_extended_numpy_float(x)
-    elif isinstance(value, (list, tuple)):
+    elif isinstance(value, (collections.abc.Sequence, set, frozenset)) and not isinstance(
+        value, (str, bytes, bytearray)
+    ):
         for x in value:
             _reject_extended_numpy_float(x)
     elif isinstance(value, _np.floating) and value.dtype.itemsize > 8:
@@ -430,6 +434,21 @@ def _validate_sampled_meta(sampled_meta, m, precision_bits=53, wire_scalars=Fals
     return meta_bytes
 
 
+def _normalize_array_input(values, what="array", require_1d=False):
+    """Reject masked NumPy arrays and unwrap ndarray subclasses to exact ndarray."""
+    if _np is not None:
+        if isinstance(values, _np.ma.MaskedArray):
+            raise ValueError("masked arrays are not supported for {}".format(what))
+        if isinstance(values, _np.ndarray):
+            if type(values) is not _np.ndarray:
+                values = _np.asarray(values)
+            if require_1d and values.ndim != 1:
+                raise ValueError(
+                    "{} must be 1-dimensional, got shape {}".format(what, values.shape)
+                )
+    return values
+
+
 def encode_wire(values, precision_bits):
     """Encode an iterable of numeric scalars into SDPX canonical LE wire bytes.
 
@@ -438,17 +457,27 @@ def encode_wire(values, precision_bits):
     `Decimal`, `mpmath.mpf`, or decimal `str`.
     """
     precision_bits = int(precision_bits)
+    values = _normalize_array_input(values, "scalars", require_1d=True)
+    values = _materialize_reusable(values)
+    _reject_extended_numpy_float(values)
+    if _np is not None and isinstance(values, _np.ndarray) and values.dtype == object:
+        _reject_nested_elements(values, "scalars")
     if precision_bits == 53:
-        _reject_extended_numpy_float(values)
         if _np is not None:
             if isinstance(values, _np.ndarray):
                 arr = _np.ascontiguousarray(values, dtype="<f8")
                 return arr.tobytes()
             vals = list(values)
             _reject_extended_numpy_in_sequence(vals)
+            _reject_nested_elements(vals, "scalars")
             arr = _np.ascontiguousarray(vals, dtype="<f8")
+            if arr.ndim != 1 or arr.size != len(vals):
+                raise ValueError(
+                    "scalars must be a 1-dimensional sequence, got shape {}".format(arr.shape)
+                )
             return arr.tobytes()
         vals = list(values)
+        _reject_nested_elements(vals, "scalars")
         return struct.pack("<{}d".format(len(vals)), *vals)
 
     if precision_bits < 64 or precision_bits % 64 != 0:
@@ -458,6 +487,11 @@ def encode_wire(values, precision_bits):
     mask64 = (1 << 64) - 1
     out = bytearray()
     for v in values:
+        if (_np is not None and isinstance(v, _np.ndarray)) or (
+            isinstance(v, (collections.abc.Sequence, set, frozenset, dict))
+            and not isinstance(v, (str, bytes, bytearray))
+        ):
+            raise ValueError("scalars must be a 1-dimensional sequence")
         kind, exp, man = _value_to_mp_parts(v, precision_bits)
         limbs = [(man >> (64 * k)) & mask64 for k in range(n_limbs)]
         out.extend(rec_fmt.pack(kind, exp, *limbs))
@@ -550,13 +584,112 @@ def _exact_int(x, what):
         raise TypeError("{} must be an exact integer, got {!r}".format(what, x)) from exc
 
 
-def _validate_csc(m, n, colptr, rowval, nzval, name):
+def _reject_nested_elements(seq, what="scalars"):
+    for elem in seq:
+        if (_np is not None and isinstance(elem, _np.ndarray)) or (
+            isinstance(elem, (collections.abc.Sequence, set, frozenset, dict))
+            and not isinstance(elem, (str, bytes, bytearray))
+        ):
+            raise ValueError("{} must be a 1-dimensional sequence".format(what))
+
+
+def _materialize_reusable(values):
+    """Ensure single-pass or custom sequence iterables are materialized once before reuse."""
+    if type(values) in (list, tuple, bytes, bytearray, range):
+        return values
+    if type(values) is memoryview and values.ndim == 1:
+        return values
+    if type(values) is collections.UserList and type(values.data) in (
+        list,
+        tuple,
+        bytes,
+        bytearray,
+        range,
+    ):
+        return values.data
+    if _np is not None and type(values) is _np.ndarray:
+        return values
+    return list(values)
+
+
+_PRIM_MEMVIEW_FORMATS = frozenset(("B", "b", "H", "h", "I", "i", "L", "l", "Q", "q", "f", "d"))
+
+
+def _is_primitive_1d_sequence(val):
+    t = type(val)
+    if t in (bytes, bytearray, range):
+        return True
+    if t is memoryview and val.ndim == 1:
+        if val.format in ("g", "G"):
+            raise TypeError(
+                "extended-precision memoryview format {!r} would silently narrow to float64".format(
+                    val.format
+                )
+            )
+        return val.format in _PRIM_MEMVIEW_FORMATS
+    return False
+
+
+def _validate_csc(m, n, colptr, rowval, nzval, name, expected_nnz=None):
     if m < 0 or n < 0:
         raise ValueError("{} dimensions must be non-negative".format(name))
+    colptr = _normalize_array_input(colptr, "{} colptr".format(name), require_1d=True)
+    rowval = _normalize_array_input(rowval, "{} rowval".format(name), require_1d=True)
+    if expected_nnz is None:
+        nzval = _normalize_array_input(nzval, "{} nzval".format(name), require_1d=True)
+        # Preserve extended-precision float TypeError priority before rejecting
+        # nested elements in sequences or object-dtype arrays.
+        if not _is_primitive_1d_sequence(nzval):
+            _reject_extended_numpy_float(nzval)
+            if _np is None or not isinstance(nzval, _np.ndarray):
+                _reject_extended_numpy_in_sequence(nzval)
+                _reject_nested_elements(nzval, "{} nzval".format(name))
+            elif nzval.dtype == object:
+                _reject_nested_elements(nzval, "{} nzval".format(name))
+        nz_len = len(nzval)
+    else:
+        nz_len = expected_nnz
+    # Fast vectorized C-speed validation when NumPy integer arrays are passed
+    # (avoids Python-level loops over tens/hundreds of millions of nonzeros).
+    if (
+        _np is not None
+        and type(colptr) is _np.ndarray
+        and type(rowval) is _np.ndarray
+        and colptr.dtype.kind in ("i", "u")
+        and rowval.dtype.kind in ("i", "u")
+        and colptr.ndim == 1
+        and rowval.ndim == 1
+    ):
+        nnz = int(rowval.size)
+        if colptr.size != n + 1 or nnz != nz_len:
+            raise ValueError("inconsistent {} CSC array lengths".format(name))
+        cp0 = int(colptr[0])
+        cp_end = int(colptr[-1])
+        if cp0 != 0 or cp_end != nnz:
+            raise ValueError("{} CSC colptr bounds do not match nnz".format(name))
+        if n > 0:
+            if not bool(_np.all(colptr[:-1] <= colptr[1:])):
+                raise ValueError("{} CSC colptr is not monotonic in [0, nnz]".format(name))
+        if nnz > 0:
+            rmin = int(rowval.min())
+            rmax = int(rowval.max())
+            if rmin < 0 or rmax >= m:
+                raise ValueError("{} CSC row index out of range [0, {})".format(name, m))
+            if nnz > 1:
+                non_inc = _np.flatnonzero(rowval[1:] <= rowval[:-1]) + 1
+                if non_inc.size > 0:
+                    # Every non-increasing index `pos` must be the start of a new column.
+                    starts = colptr[1:-1] if n > 1 else _np.empty(0, dtype=colptr.dtype)
+                    if starts.size == 0:
+                        raise ValueError("{} CSC row indices must be strictly increasing".format(name))
+                    idx = _np.searchsorted(starts, non_inc)
+                    if bool(_np.any(idx >= starts.size)) or bool(_np.any(starts[idx] != non_inc)):
+                        raise ValueError("{} CSC row indices must be strictly increasing".format(name))
+        return colptr, rowval
     cp = [_exact_int(x, "{} colptr".format(name)) for x in colptr]
     ri = [_exact_int(x, "{} rowval".format(name)) for x in rowval]
     nnz = len(ri)
-    if len(cp) != n + 1 or nnz != len(nzval):
+    if len(cp) != n + 1 or nnz != nz_len:
         raise ValueError("inconsistent {} CSC array lengths".format(name))
     if cp[0] != 0 or cp[-1] != nnz:
         raise ValueError("{} CSC colptr bounds do not match nnz".format(name))
@@ -598,6 +731,14 @@ def _cone_rows(cone):
 
 def _pack_indices(arr, use_u32):
     limit = 0xFFFFFFFF if use_u32 else 0xFFFFFFFFFFFFFFFF
+    if _np is not None and type(arr) is _np.ndarray and arr.dtype.kind in ("i", "u"):
+        if arr.size > 0:
+            if arr.dtype.kind == "i" and int(arr.min()) < 0:
+                raise ValueError("negative CSC index")
+            if int(arr.max()) > limit:
+                raise ValueError("index out of range for {}".format("u32" if use_u32 else "u64"))
+        dtype = "<u4" if use_u32 else "<u8"
+        return _np.ascontiguousarray(arr, dtype=dtype).tobytes()
     vals = [_exact_int(x, "CSC index") for x in arr]
     for v in vals:
         if v < 0 or v > limit:
@@ -609,10 +750,116 @@ def _pack_indices(arr, use_u32):
     return struct.pack(fmt, *vals)
 
 
-def _pack_scalars(arr, precision_bits, wire_scalars):
-    if wire_scalars:
-        return encode_wire(arr, precision_bits)
-    return encode_wire(arr, 53)
+def _validate_sampled_block_meta(blk):
+    rs = _exact_int(blk.row_start, "sampled row_start")
+    cs = _exact_int(blk.column_start, "sampled column_start")
+    dim = _exact_int(blk.dim, "sampled dim")
+    br = _exact_int(blk.basis_rows, "sampled basis_rows")
+    bc = _exact_int(blk.basis_cols, "sampled basis_cols")
+    if rs < 0 or cs < 0 or bc < 0 or dim <= 0 or br <= 0:
+        raise ValueError("invalid sampled block dimensions or offsets")
+    u64_max = 0xFFFFFFFFFFFFFFFF
+    if max(rs, cs, dim, br, bc) > u64_max:
+        raise ValueError("sampled block field exceeds uint64 range")
+    # Match Rust `SampledBlock::expected_lengths` (`checked_triangle(dim)` halves
+    # the even factor before multiplying, then multiplies by `basis_cols`).
+    if dim + 1 > u64_max:
+        raise ValueError("sampled block dim overflows triangle size")
+    tri = (dim // 2) * (dim + 1) if (dim % 2 == 0) else dim * ((dim + 1) // 2)
+    if tri > u64_max:
+        raise ValueError("sampled block dim overflows triangle size")
+    exp_basis = br * bc
+    exp_weights = tri * bc
+    if exp_basis > u64_max or exp_weights > u64_max:
+        raise ValueError("sampled block length exceeds uint64 range")
+    return rs, cs, dim, br, bc, exp_basis, exp_weights
+
+
+def _write_checked_scalars(f, arr, expected_count, s_bytes, precision_bits, wire_scalars, label):
+    """Stream scalar encoding directly to `f` in bounded chunks and verify length."""
+    arr_norm = _materialize_reusable(_normalize_array_input(arr, label, require_1d=True))
+    is_bytes_like = type(arr_norm) in (bytes, bytearray)
+    if type(arr_norm) is memoryview and arr_norm.ndim != 1:
+        raise ValueError("{} must be 1-dimensional, got {}D memoryview".format(label, arr_norm.ndim))
+    is_prim_1d = _is_primitive_1d_sequence(arr_norm)
+    if not is_prim_1d:
+        _reject_extended_numpy_float(arr_norm)
+
+    is_ndarray = _np is not None and type(arr_norm) is _np.ndarray
+    if is_ndarray:
+        if arr_norm.dtype == object:
+            _reject_nested_elements(arr_norm, label)
+        total = int(arr_norm.size)
+    else:
+        if not is_prim_1d:
+            _reject_nested_elements(arr_norm, label)
+        total = len(arr_norm)
+
+    if total != expected_count:
+        raise ValueError("encoded {} length does not match header count".format(label))
+    if total == 0:
+        return
+
+    chunk_n = 65536
+    if not wire_scalars or precision_bits == 53:
+        if is_ndarray:
+            if arr_norm.dtype == _np.dtype("<f8") and arr_norm.flags.c_contiguous:
+                with memoryview(arr_norm).cast("B") as mv:
+                    for off in range(0, total, chunk_n):
+                        end = min(off + chunk_n, total)
+                        f.write(mv[off * 8 : end * 8])
+                return
+            for off in range(0, total, chunk_n):
+                end = min(off + chunk_n, total)
+                chunk = _np.ascontiguousarray(arr_norm[off:end], dtype="<f8")
+                if chunk.ndim != 1 or int(chunk.size) != (end - off):
+                    raise ValueError("encoded {} length does not match header count".format(label))
+                with memoryview(chunk).cast("B") as mv:
+                    f.write(mv)
+            return
+        if is_bytes_like:
+            with memoryview(arr_norm) as raw_mv:
+                for off in range(0, total, chunk_n):
+                    end = min(off + chunk_n, total)
+                    sub = raw_mv[off:end]
+                    if _np is not None:
+                        chunk = _np.frombuffer(sub, dtype=_np.uint8).astype("<f8", copy=False)
+                        with memoryview(chunk).cast("B") as mv:
+                            f.write(mv)
+                    else:
+                        f.write(struct.pack("<{}d".format(end - off), *sub))
+            return
+        for off in range(0, total, chunk_n):
+            end = min(off + chunk_n, total)
+            sub = arr_norm[off:end]
+            if _np is not None:
+                chunk = _np.ascontiguousarray(sub, dtype="<f8")
+                if chunk.ndim != 1 or int(chunk.size) != (end - off):
+                    raise ValueError("encoded {} length does not match header count".format(label))
+                with memoryview(chunk).cast("B") as mv:
+                    f.write(mv)
+            else:
+                f.write(struct.pack("<{}d".format(end - off), *sub))
+        return
+
+    precision_bits = int(precision_bits)
+    if precision_bits < 64 or precision_bits % 64 != 0:
+        raise ValueError("precision_bits must be 53 or a positive multiple of 64")
+    n_limbs = precision_bits // 64
+    rec_fmt = struct.Struct("<iq" + "Q" * n_limbs)
+    mask64 = (1 << 64) - 1
+    buf = bytearray(min(total, chunk_n) * s_bytes)
+    with memoryview(buf) as mv:
+        for off in range(0, total, chunk_n):
+            end = min(off + chunk_n, total)
+            sub = arr_norm[off:end]
+            pos = 0
+            for v in sub:
+                kind, exp, man = _value_to_mp_parts(v, precision_bits)
+                limbs = [(man >> (64 * k)) & mask64 for k in range(n_limbs)]
+                rec_fmt.pack_into(buf, pos, kind, exp, *limbs)
+                pos += s_bytes
+            f.write(mv[:pos])
 
 
 def write_sdpxb(
@@ -659,6 +906,10 @@ def write_sdpxb(
     """
     pm, pn, p_cp, p_ri, p_nz = _extract_csc(P)
     am, an, a_cp, a_ri, a_nz = _extract_csc(A)
+    p_nz = _materialize_reusable(_normalize_array_input(p_nz, "P nzval", require_1d=True))
+    a_nz = _materialize_reusable(_normalize_array_input(a_nz, "A nzval", require_1d=True))
+    q = _materialize_reusable(_normalize_array_input(q, "q", require_1d=True))
+    b = _materialize_reusable(_normalize_array_input(b, "b", require_1d=True))
     n = len(q)
     m = len(b)
     if pm != n or pn != n or am != m or an != n:
@@ -667,6 +918,7 @@ def write_sdpxb(
     a_cp, a_ri = _validate_csc(am, an, a_cp, a_ri, a_nz, "A")
     nnz_p = len(p_nz)
     nnz_a = len(a_nz)
+    cones = list(cones)
     if sum(_cone_rows(c) for c in cones) != m:
         raise ValueError("cone row dimensions do not sum to m={}".format(m))
 
@@ -715,46 +967,54 @@ def write_sdpxb(
         len(settings_bytes),
     )
 
-    # Encode and validate all payloads BEFORE opening/truncating the destination file.
-    chunks = [header]
-    for c in cones:
-        chunks.append(struct.pack("<IIQ", c.kind, c.aux, c.dim))
-    chunks.append(_pack_indices(p_cp, use_u32))
-    chunks.append(_pack_indices(p_ri, use_u32))
-    chunks.append(_pack_scalars(p_nz, precision_bits, wire_scalars))
-    chunks.append(_pack_scalars(q, precision_bits, wire_scalars))
-    chunks.append(_pack_indices(a_cp, use_u32))
-    chunks.append(_pack_indices(a_ri, use_u32))
-    chunks.append(_pack_scalars(a_nz, precision_bits, wire_scalars))
-    chunks.append(_pack_scalars(b, precision_bits, wire_scalars))
-    for blk in sampled:
-        chunks.append(
-            struct.pack(
-                "<QQQQQ",
-                blk.row_start,
-                blk.column_start,
-                blk.dim,
-                blk.basis_rows,
-                blk.basis_cols,
-            )
-        )
-        chunks.append(_pack_scalars(blk.basis, precision_bits, wire_scalars))
-        chunks.append(_pack_scalars(blk.weights, precision_bits, wire_scalars))
-    if settings_bytes:
-        chunks.append(settings_bytes)
-    if meta_bytes is not None:
-        chunks.append(struct.pack("<Q", len(meta_bytes)))
-        chunks.append(meta_bytes)
-
+    # Stream directly to an atomic sibling temp file so multi-GB problems never
+    # buffer the entire `.sdpxb` payload in Python RAM; remove temp file on error.
     dest = str(path)
     parent = os.path.dirname(os.path.abspath(dest)) or "."
     fd, tmp_path = tempfile.mkstemp(prefix=".sdpxb.", suffix=".part", dir=parent)
     try:
         with os.fdopen(fd, "wb") as f:
-            for chunk in chunks:
-                f.write(chunk)
+            f.write(header)
+            for c in cones:
+                f.write(struct.pack("<IIQ", c.kind, c.aux, c.dim))
+            f.write(_pack_indices(p_cp, use_u32))
+            f.write(_pack_indices(p_ri, use_u32))
+            _write_checked_scalars(
+                f, p_nz, nnz_p, s_bytes, precision_bits, wire_scalars, "P nzval"
+            )
+            _write_checked_scalars(
+                f, q, n, s_bytes, precision_bits, wire_scalars, "q"
+            )
+            f.write(_pack_indices(a_cp, use_u32))
+            f.write(_pack_indices(a_ri, use_u32))
+            _write_checked_scalars(
+                f, a_nz, nnz_a, s_bytes, precision_bits, wire_scalars, "A nzval"
+            )
+            _write_checked_scalars(
+                f, b, m, s_bytes, precision_bits, wire_scalars, "b"
+            )
+            for blk in sampled:
+                rs, cs, dim, br, bc, exp_basis, exp_weights = _validate_sampled_block_meta(blk)
+                f.write(struct.pack("<QQQQQ", rs, cs, dim, br, bc))
+                _write_checked_scalars(
+                    f, blk.basis, exp_basis, s_bytes, precision_bits, wire_scalars, "sampled basis"
+                )
+                _write_checked_scalars(
+                    f,
+                    blk.weights,
+                    exp_weights,
+                    s_bytes,
+                    precision_bits,
+                    wire_scalars,
+                    "sampled weights",
+                )
+            if settings_bytes:
+                f.write(settings_bytes)
+            if meta_bytes is not None:
+                f.write(struct.pack("<Q", len(meta_bytes)))
+                f.write(meta_bytes)
         os.replace(tmp_path, dest)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -1199,20 +1459,59 @@ def _make_scalars(values, precision_bits, keepalive):
     sc = _SdpxScalars()
     if isinstance(values, (bytes, bytearray)):
         wsize = wire_size(precision_bits)
-        if len(values) % wsize != 0:
-            raise ValueError("wire buffer length does not match precision width")
-        count = len(values) // wsize
-        buf = (ctypes.c_ubyte * len(values)).from_buffer_copy(values) if isinstance(values, bytes) else (ctypes.c_ubyte * len(values)).from_buffer(values)
-        keepalive.append(buf)
+        # Use exact built-in `bytes` for the zero-copy pointer path; for
+        # `bytes` subclasses (which could override `__len__`) or `bytearray`,
+        # measure the actual exported buffer length via `memoryview`.
+        if type(values) is bytes:
+            nbytes = len(values)
+            if nbytes % wsize != 0:
+                raise ValueError("wire buffer length does not match precision width")
+            count = nbytes // wsize
+            if count == 0:
+                sc.kind = 2
+                sc.reserved = wsize
+                sc.count = 0
+                sc.f64 = None
+                sc.wire = None
+                return sc
+            keepalive.append(values)
+            ptr = ctypes.cast(ctypes.c_char_p(values), ctypes.c_void_p)
+        else:
+            mv = memoryview(values)
+            nbytes = mv.nbytes
+            if nbytes % wsize != 0:
+                mv.release()
+                raise ValueError("wire buffer length does not match precision width")
+            count = nbytes // wsize
+            if count == 0:
+                mv.release()
+                sc.kind = 2
+                sc.reserved = wsize
+                sc.count = 0
+                sc.f64 = None
+                sc.wire = None
+                return sc
+            if isinstance(values, bytearray) and type(values) is bytearray:
+                mv.release()
+                buf = (ctypes.c_ubyte * nbytes).from_buffer(values)
+            else:
+                raw = mv.tobytes()
+                mv.release()
+                buf = (ctypes.c_ubyte * nbytes).from_buffer_copy(raw)
+            keepalive.append(buf)
+            ptr = ctypes.cast(buf, ctypes.c_void_p)
         sc.kind = 2
         sc.reserved = wsize
         sc.count = count
         sc.f64 = None
-        sc.wire = ctypes.cast(buf, ctypes.c_void_p)
+        sc.wire = ptr
         return sc
 
     if _np is not None and isinstance(values, _np.ndarray):
+        values = _normalize_array_input(values, "scalars", require_1d=True)
         _reject_extended_numpy_float(values)
+        if values.dtype == object:
+            _reject_nested_elements(values, "scalars")
         kind = values.dtype.kind
         # Keep the zero-copy binary64 path for actual <=64-bit floating-point arrays,
         # for 53-bit solves, and for <=32-bit integer arrays (exact in f64).
@@ -1243,6 +1542,7 @@ def _make_scalars(values, precision_bits, keepalive):
     # Reject extended-precision NumPy floats on ALL precisions (including 53-bit)
     # so callers never silently narrow longdouble/float128 values to float64.
     _reject_extended_numpy_in_sequence(seq)
+    _reject_nested_elements(seq, "scalars")
 
     # Classify the entire sequence so a leading int/float never downgrades
     # later Decimal/Fraction/str/mpf/wide-int entries to binary64.
@@ -1270,6 +1570,10 @@ def _make_scalars(values, precision_bits, keepalive):
 
     if _np is not None:
         arr = _np.ascontiguousarray(seq, dtype=ctypes.c_double)
+        if arr.ndim != 1 or arr.size != count:
+            raise ValueError(
+                "scalars must be a 1-dimensional sequence, got shape {}".format(arr.shape)
+            )
         keepalive.append(arr)
         sc.kind = 0
         sc.reserved = 0
@@ -1289,8 +1593,17 @@ def _make_scalars(values, precision_bits, keepalive):
 
 
 def _make_u64_ptr(arr, keepalive):
+    arr = _normalize_array_input(arr, "indices", require_1d=True)
     if _np is not None:
-        a = _np.ascontiguousarray(arr, dtype=_np.uint64)
+        if isinstance(arr, _np.ndarray):
+            a = _np.ascontiguousarray(arr, dtype=_np.uint64)
+        else:
+            seq = list(arr)
+            a = _np.ascontiguousarray(seq, dtype=_np.uint64)
+            if a.ndim != 1 or a.size != len(seq):
+                raise ValueError(
+                    "indices must be a 1-dimensional sequence, got shape {}".format(a.shape)
+                )
         keepalive.append(a)
         return a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if a.size else None
     seq = list(arr)
@@ -1301,13 +1614,17 @@ def _make_u64_ptr(arr, keepalive):
     return buf
 
 
-def _make_csc(mat, precision_bits, keepalive):
+def _make_csc(mat, precision_bits, keepalive, name="matrix"):
     m, n, colptr, rowval, nzval = _extract_csc(mat)
+    values = _make_scalars(nzval, precision_bits, keepalive)
+    colptr, rowval = _validate_csc(
+        m, n, colptr, rowval, nzval, name, expected_nnz=values.count
+    )
     csc = _SdpxCsc()
     csc.rows = m
     csc.cols = n
-    csc.values = _make_scalars(nzval, precision_bits, keepalive)
-    csc.nnz = csc.values.count
+    csc.values = values
+    csc.nnz = values.count
     csc.colptr = _make_u64_ptr(colptr, keepalive)
     csc.rowval = _make_u64_ptr(rowval, keepalive)
     return csc
@@ -1413,9 +1730,9 @@ class Solver(object):
             tol_infeas_rel=tol_infeas_rel,
             keepalive=keepalive,
         )
-        c_p = _make_csc(P, precision_bits, keepalive)
+        c_p = _make_csc(P, precision_bits, keepalive, name="P")
         c_q = _make_scalars(q, precision_bits, keepalive)
-        c_a = _make_csc(A, precision_bits, keepalive)
+        c_a = _make_csc(A, precision_bits, keepalive, name="A")
         c_b = _make_scalars(b, precision_bits, keepalive)
 
         cone_list = list(cones)
@@ -1429,13 +1746,28 @@ class Solver(object):
             blk_list = list(sampled)
             c_blks = (_SdpxSampledBlock * len(blk_list))()
             for idx, blk in enumerate(blk_list):
-                c_blks[idx].row_start = blk.row_start
-                c_blks[idx].column_start = blk.column_start
-                c_blks[idx].dim = blk.dim
-                c_blks[idx].basis_rows = blk.basis_rows
-                c_blks[idx].basis_cols = blk.basis_cols
-                c_blks[idx].basis = _make_scalars(blk.basis, precision_bits, keepalive)
-                c_blks[idx].weights = _make_scalars(blk.weights, precision_bits, keepalive)
+                rs, cs, dim, br, bc, exp_basis, exp_weights = _validate_sampled_block_meta(blk)
+                basis_sc = _make_scalars(blk.basis, precision_bits, keepalive)
+                weights_sc = _make_scalars(blk.weights, precision_bits, keepalive)
+                if basis_sc.count != exp_basis:
+                    raise ValueError(
+                        "sampled block basis length mismatch: expected {}, got {}".format(
+                            exp_basis, basis_sc.count
+                        )
+                    )
+                if weights_sc.count != exp_weights:
+                    raise ValueError(
+                        "sampled block weights length mismatch: expected {}, got {}".format(
+                            exp_weights, weights_sc.count
+                        )
+                    )
+                c_blks[idx].row_start = rs
+                c_blks[idx].column_start = cs
+                c_blks[idx].dim = dim
+                c_blks[idx].basis_rows = br
+                c_blks[idx].basis_cols = bc
+                c_blks[idx].basis = basis_sc
+                c_blks[idx].weights = weights_sc
             rc = self._lib.sdpx_prepare_sampled(
                 ctypes.byref(c_p),
                 ctypes.byref(c_q),

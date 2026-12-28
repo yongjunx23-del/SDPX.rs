@@ -428,7 +428,8 @@ impl<T: Scalar> Typed<T> {
         let settings = settings(s)?;
         let file = File::open(path).map_err(|e| invalid(format!("open {path}: {e}")))?;
         let reader = BufReader::with_capacity(4 << 20, file);
-        let bin = BinaryProblem::<T>::read(reader).map_err(|e| invalid(e.to_string()))?;
+        let bin = BinaryProblem::<T>::read_with_threads(reader, settings.max_threads)
+            .map_err(|e| invalid(e.to_string()))?;
         let solver =
             T::precompiled_binary_into_solver(bin, settings).map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
@@ -521,9 +522,9 @@ impl<T: Scalar> Typed<T> {
         }
         let q: Vec<T> = scalars(q)?;
         let b: Vec<T> = scalars(b)?;
-        T::precompiled_update_q(&mut self.solver, &q).map_err(|e| invalid(e.to_string()))?;
+        T::precompiled_update_q_and_b(&mut self.solver, &q, &b)
+            .map_err(|e| invalid(e.to_string()))?;
         self.solved = false;
-        T::precompiled_update_b(&mut self.solver, &b).map_err(|e| invalid(e.to_string()))?;
         Ok(())
     }
     fn info(&self) -> Info {

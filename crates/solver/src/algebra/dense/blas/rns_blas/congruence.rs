@@ -966,7 +966,8 @@ pub(crate) fn diag_congruence<const N: usize>(
     let split = split_plan(pool, work);
     let count = plan.count();
     let elem_res_bytes: u128 = if plan.bits <= 24 { 3 } else { 4 };
-    let full_cache_bytes = (k as u128) * (m as u128) * (count as u128) * elem_res_bytes;
+    let cached_count = (count + CACHE_SPARE_PRIMES).min(primes(plan.bits).len());
+    let full_cache_bytes = (k as u128) * (m as u128) * (cached_count as u128) * elem_res_bytes;
     let hit = cache_a.lookup_by_plan(plan.bits, count);
     // Avoid allocating multi-gigabyte persistent or ephemeral residue tables
     // (e.g. 512-bit FixedRows or ArrowLDLSolver scalar leaves on large SOCPs):
@@ -975,6 +976,10 @@ pub(crate) fn diag_congruence<const N: usize>(
     const DIAG_CACHE_MAX_BYTES: u128 = 512 << 20;
     const DIAG_TILE_RES_BYTES: u128 = 128 << 20;
     if hit.is_none() && full_cache_bytes > DIAG_CACHE_MAX_BYTES && plan.bits <= CACHE_MAX_BITS {
+        let row_res_bytes = ((m as u128) * (count as u128) * elem_res_bytes).max(1);
+        if row_res_bytes > DIAG_TILE_RES_BYTES {
+            return false;
+        }
         let mut dres = take_scratch(count * k);
         Operand::Chunks(chunk_matrix(dv, lo_d, dd, &plan, &split)).residues_split(
             &plan,
@@ -985,11 +990,13 @@ pub(crate) fn diag_congruence<const N: usize>(
         );
         let optr = SendValues(out.as_mut_ptr());
         let scale = 2 * lo_a + lo_d;
-        let k_tile_blocks = ((DIAG_TILE_RES_BYTES
-            / ((DIAG_BLOCK_ROWS as u128) * (m as u128) * (count as u128) * elem_res_bytes).max(1))
-            as usize)
-            .max(1);
-        let k_tile = (k_tile_blocks * DIAG_BLOCK_ROWS).min(k);
+        let raw_tile = (DIAG_TILE_RES_BYTES / row_res_bytes) as usize;
+        let k_tile = if raw_tile >= DIAG_BLOCK_ROWS {
+            (raw_tile / DIAG_BLOCK_ROWS) * DIAG_BLOCK_ROWS
+        } else {
+            raw_tile
+        }
+        .min(k);
         let result = diag_congruence_streamed(
             m,
             k,
@@ -1107,81 +1114,43 @@ fn diag_congruence_raw(
         .min(units)
         .min((work / way_work()).min(usize::MAX as u128) as usize)
         .max(1);
+    const DIAG_OUT_TILE: usize = 256;
     let mut tile_blocks = Vec::new();
-    if upper_only {
-        upper_blocks(0..m, &mut tile_blocks);
-    } else {
-        tile_blocks.push((0..m, 0..m));
+    for c0 in (0..m).step_by(DIAG_OUT_TILE) {
+        let c1 = (c0 + DIAG_OUT_TILE).min(m);
+        let r_limit = if upper_only { c1 } else { m };
+        for r0 in (0..r_limit).step_by(DIAG_OUT_TILE) {
+            let r1 = (r0 + DIAG_OUT_TILE).min(r_limit);
+            tile_blocks.push((r0..r1, c0..c1));
+        }
     }
     let largest = tile_blocks
         .iter()
         .map(|(r, c)| r.len() * c.len())
         .max()
         .unwrap_or(0);
-    let eval_unit = |b: usize,
-                     q: usize,
-                     ab: &mut Vec<f64>,
-                     cb: &mut Vec<f64>,
-                     u: &mut [f64],
-                     sum: &mut [f64],
-                     overwrite: bool| {
-        let (r0, rows) = (b * rows_per, rows_per.min(k - b * rows_per));
-        let (p, pinv) = (plan.p[q], plan.pinv[q]);
-        ab.clear();
-        for j in 0..m {
-            let at = q * len + j * k + r0;
-            entry.res.extend(at..at + rows, ab);
-        }
-        // Balanced residues below p/2 < 2^25: each product is exact.
-        let dq = &dres[q * k + r0..][..rows];
-        cb.resize(ab.len(), 0.0);
-        for (dst_col, src_col) in cb.chunks_exact_mut(rows).zip(ab.chunks_exact(rows)) {
-            residue_product_slice(dst_col, src_col, dq, p, pinv);
-        }
-        debug_assert!(rows <= plan.k_chunk);
-        for (r, c) in &tile_blocks {
-            let (height, cols) = (r.len(), c.len());
-            int_gemm(
-                b'T',
-                b'N',
-                height,
-                cols,
-                rows,
-                &ab[r.start * rows..],
-                rows,
-                &cb[c.start * rows..],
-                rows,
-                &mut u[..height * cols],
-                height,
-            );
-            reduce_slice(&mut u[..height * cols], p, pinv);
-            for (j, column) in c.clone().enumerate() {
-                let end = if upper_only {
-                    r.end.min(column + 1)
-                } else {
-                    r.end
-                };
-                let offset = if upper_only {
-                    column * (column + 1) / 2
-                } else {
-                    column * m
-                };
-                let len = end - r.start;
-                let src = &u[j * height..j * height + len];
-                let dst = &mut sum[offset + r.start..offset + end];
-                if overwrite {
-                    dst.copy_from_slice(src);
-                } else {
-                    for (x, &val) in dst.iter_mut().zip(src) {
-                        *x += val;
-                    }
+    let add_tile_i32 = |dst: &mut [i32], src: &[f64], p_i32: i32, half_p: i32, overwrite: bool| {
+        if overwrite {
+            for (d, &val) in dst.iter_mut().zip(src) {
+                *d = val as i32;
+            }
+        } else {
+            for (d, &val) in dst.iter_mut().zip(src) {
+                let mut s = *d + (val as i32);
+                if s > half_p {
+                    s -= p_i32;
+                } else if s < -half_p {
+                    s += p_i32;
                 }
+                *d = s;
             }
         }
     };
-    let total = if count >= ways {
-        // Each worker claims whole primes exclusively: zero mutexes and no zeroing pass.
-        let mut total = take_scratch(count * outputs);
+    let total_i32: Vec<i32> = if count >= ways {
+        // Each worker claims whole primes exclusively and accumulates balanced
+        // residues directly into `i32` (`4 * count * outputs` bytes total, zero
+        // per-worker `outputs`-sized `f64` buffers; per-worker tile `u <= 512 KiB`).
+        let mut total = vec![0i32; count * outputs];
         let base = SendValues(total.as_mut_ptr());
         let next_q = std::sync::atomic::AtomicUsize::new(0);
         run_ways(split, ways.min(count), |_| {
@@ -1192,15 +1161,67 @@ fn diag_congruence_raw(
                 if q >= count {
                     break;
                 }
-                // SAFETY: prime `q` is claimed by at most one worker.
-                let sum = unsafe {
+                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                let p_i32 = p as i32;
+                let half_p = p_i32 >> 1;
+                // SAFETY: prime `q` is claimed by at most one worker; `total` is initialized.
+                let dst_prime = unsafe {
                     std::slice::from_raw_parts_mut(base.get().add(q * outputs), outputs)
                 };
                 for b in 0..nblocks {
-                    eval_unit(b, q, &mut ab, &mut cb, &mut u, sum, b == 0);
-                }
-                if nblocks > 1 {
-                    reduce_slice(sum, plan.p[q], plan.pinv[q]);
+                    let (r0, rows) = (b * rows_per, rows_per.min(k - b * rows_per));
+                    ab.clear();
+                    for j in 0..m {
+                        let at = q * len + j * k + r0;
+                        entry.res.extend(at..at + rows, &mut ab);
+                    }
+                    let dq = &dres[q * k + r0..][..rows];
+                    cb.resize(ab.len(), 0.0);
+                    for (dst_col, src_col) in cb.chunks_exact_mut(rows).zip(ab.chunks_exact(rows)) {
+                        residue_product_slice(dst_col, src_col, dq, p, pinv);
+                    }
+                    debug_assert!(rows <= plan.k_chunk);
+                    for (r, c) in &tile_blocks {
+                        let (height, cols) = (r.len(), c.len());
+                        int_gemm(
+                            b'T',
+                            b'N',
+                            height,
+                            cols,
+                            rows,
+                            &ab[r.start * rows..],
+                            rows,
+                            &cb[c.start * rows..],
+                            rows,
+                            &mut u[..height * cols],
+                            height,
+                        );
+                        reduce_slice(&mut u[..height * cols], p, pinv);
+                        for (j, column) in c.clone().enumerate() {
+                            let end = if upper_only {
+                                r.end.min(column + 1)
+                            } else {
+                                r.end
+                            };
+                            if end <= r.start {
+                                continue;
+                            }
+                            let offset = if upper_only {
+                                column * (column + 1) / 2
+                            } else {
+                                column * m
+                            };
+                            let seg = end - r.start;
+                            let src = &u[j * height..j * height + seg];
+                            add_tile_i32(
+                                &mut dst_prime[offset + r.start..offset + end],
+                                src,
+                                p_i32,
+                                half_p,
+                                b == 0,
+                            );
+                        }
+                    }
                 }
             }
             for v in [ab, cb, u] {
@@ -1209,39 +1230,84 @@ fn diag_congruence_raw(
         });
         total
     } else {
-        // More workers than primes: claim (row block, prime) units, accumulate
-        // tiles locally, and lock `sums[q]` once per unit for pure addition
-        // (nblocks << 2^28, so deferred single reduce_slice is exact).
-        let mut total = take_buffer(count * outputs);
-        let sums: Vec<Mutex<&mut [f64]>> = total.chunks_mut(outputs).map(Mutex::new).collect();
+        // More workers than primes: accumulate directly into shared `i32` prime
+        // slices (`4 * count * outputs` bytes, zero per-worker `outputs` buffers).
+        let mut total_i32 = vec![0i32; count * outputs];
+        let sums: Vec<Mutex<&mut [i32]>> = total_i32.chunks_mut(outputs).map(Mutex::new).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         run_ways(split, ways, |_| {
             let (mut ab, mut cb) = (take_scratch(rows_per * m), take_scratch(rows_per * m));
             let mut u = take_scratch(largest);
-            let mut local = take_scratch(outputs);
             loop {
                 let unit = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if unit >= units {
                     break;
                 }
                 let (b, q) = (unit / count, unit % count);
-                eval_unit(b, q, &mut ab, &mut cb, &mut u, &mut local, true);
-                let mut sum = sums[q].lock().unwrap();
-                for (dst, &val) in sum.iter_mut().zip(&local[..outputs]) {
-                    *dst += val;
+                let (r0, rows) = (b * rows_per, rows_per.min(k - b * rows_per));
+                let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                let p_i32 = p as i32;
+                let half_p = p_i32 >> 1;
+                ab.clear();
+                for j in 0..m {
+                    let at = q * len + j * k + r0;
+                    entry.res.extend(at..at + rows, &mut ab);
+                }
+                let dq = &dres[q * k + r0..][..rows];
+                cb.resize(ab.len(), 0.0);
+                for (dst_col, src_col) in cb.chunks_exact_mut(rows).zip(ab.chunks_exact(rows)) {
+                    residue_product_slice(dst_col, src_col, dq, p, pinv);
+                }
+                debug_assert!(rows <= plan.k_chunk);
+                for (r, c) in &tile_blocks {
+                    let (height, cols) = (r.len(), c.len());
+                    int_gemm(
+                        b'T',
+                        b'N',
+                        height,
+                        cols,
+                        rows,
+                        &ab[r.start * rows..],
+                        rows,
+                        &cb[c.start * rows..],
+                        rows,
+                        &mut u[..height * cols],
+                        height,
+                    );
+                    reduce_slice(&mut u[..height * cols], p, pinv);
+                    let mut sum = sums[q].lock().unwrap();
+                    for (j, column) in c.clone().enumerate() {
+                        let end = if upper_only {
+                            r.end.min(column + 1)
+                        } else {
+                            r.end
+                        };
+                        if end <= r.start {
+                            continue;
+                        }
+                        let offset = if upper_only {
+                            column * (column + 1) / 2
+                        } else {
+                            column * m
+                        };
+                        let seg = end - r.start;
+                        let src = &u[j * height..j * height + seg];
+                        add_tile_i32(
+                            &mut sum[offset + r.start..offset + end],
+                            src,
+                            p_i32,
+                            half_p,
+                            false,
+                        );
+                    }
                 }
             }
-            for v in [ab, cb, u, local] {
+            for v in [ab, cb, u] {
                 release_buffer(v);
             }
         });
         drop(sums);
-        if nblocks > 1 {
-            ways_chunks(split, &mut total, outputs, |q, slice| {
-                reduce_slice(slice, plan.p[q], plan.pinv[q]);
-            });
-        }
-        total
+        total_i32
     };
     let selected = if upper_only {
         selection(m, m, true)
@@ -1250,7 +1316,7 @@ fn diag_congruence_raw(
     };
     let result = crt_tiled_split_raw(
         plan,
-        total.as_prod_slice(),
+        total_i32.as_prod_slice(),
         outputs,
         &[],
         outputs,
@@ -1260,7 +1326,7 @@ fn diag_congruence_raw(
             emit(o, negative, mag);
         },
     );
-    release_buffer(total);
+    drop(total_i32);
     result
 }
 
@@ -1284,22 +1350,25 @@ fn diag_congruence_streamed<const N: usize>(
 ) -> bool {
     let count = plan.count();
     let outputs = if upper_only { m * (m + 1) / 2 } else { m * m };
+    const DIAG_OUT_TILE: usize = 256;
     let mut tile_blocks = Vec::new();
-    if upper_only {
-        upper_blocks(0..m, &mut tile_blocks);
-    } else {
-        tile_blocks.push((0..m, 0..m));
+    for c0 in (0..m).step_by(DIAG_OUT_TILE) {
+        let c1 = (c0 + DIAG_OUT_TILE).min(m);
+        let r_limit = if upper_only { c1 } else { m };
+        for r0 in (0..r_limit).step_by(DIAG_OUT_TILE) {
+            let r1 = (r0 + DIAG_OUT_TILE).min(r_limit);
+            tile_blocks.push((r0..r1, c0..c1));
+        }
     }
     let largest = tile_blocks
         .iter()
         .map(|(r, c)| r.len() * c.len())
         .max()
         .unwrap_or(0);
-    let mut total = take_buffer(count * outputs);
+    let mut total_i32 = vec![0i32; count * outputs];
     let mut reusable_res: Option<CachedResidues> = None;
     let mut compacted: Vec<F<N>> = Vec::new();
     let lo_win: Windows = lo_a.into();
-    let total_blocks = k.div_ceil(DIAG_BLOCK_ROWS);
     let ways_max = split_ways(split)
         .min((work / way_work()).min(usize::MAX as u128) as usize)
         .max(1);
@@ -1313,16 +1382,17 @@ fn diag_congruence_streamed<const N: usize>(
             cols: m,
             ld: k,
         };
-        let av = tile_view.compact(&mut compacted, split);
-        let len = rows_tile * m;
+        let av = tile_view.compact_dense(&mut compacted, split);
+        let av_len = av.len();
+        let av_ld = av.ld;
         let reuse = reusable_res
             .take()
-            .filter(|r| r.len() == len * count);
+            .filter(|r| r.len() == av_len * count);
         let res = CachedResidues::from_view(av, &lo_win, da, plan, 0..count, split, reuse);
         let nblocks = rows_tile.div_ceil(DIAG_BLOCK_ROWS);
         let rows_per = rows_tile.div_ceil(nblocks);
         let first_tile = r_base == 0;
-        let base = SendValues(total.as_mut_ptr());
+        let base = SendValues(total_i32.as_mut_ptr());
         let next_q = std::sync::atomic::AtomicUsize::new(0);
         let ways = ways_max.min(count).max(1);
         run_ways(split, ways, |_| {
@@ -1333,16 +1403,18 @@ fn diag_congruence_streamed<const N: usize>(
                 if q >= count {
                     break;
                 }
-                // SAFETY: prime `q` is claimed by at most one worker.
+                // SAFETY: prime `q` is claimed by at most one worker; `total_i32` is initialized.
                 let sum = unsafe {
                     std::slice::from_raw_parts_mut(base.get().add(q * outputs), outputs)
                 };
                 let (p, pinv) = (plan.p[q], plan.pinv[q]);
+                let p_i32 = p as i32;
+                let half_p = p_i32 >> 1;
                 for b in 0..nblocks {
                     let (local_r0, rows) = (b * rows_per, rows_per.min(rows_tile - b * rows_per));
                     ab.clear();
                     for j in 0..m {
-                        let at = q * len + j * rows_tile + local_r0;
+                        let at = q * av_len + j * av_ld + local_r0;
                         res.extend(at..at + rows, &mut ab);
                     }
                     let dq = &dres[q * k + r_base + local_r0..][..rows];
@@ -1373,6 +1445,9 @@ fn diag_congruence_streamed<const N: usize>(
                             } else {
                                 r.end
                             };
+                            if end <= r.start {
+                                continue;
+                            }
                             let offset = if upper_only {
                                 column * (column + 1) / 2
                             } else {
@@ -1382,10 +1457,18 @@ fn diag_congruence_streamed<const N: usize>(
                             let src = &u[j * height..j * height + seg];
                             let dst = &mut sum[offset + r.start..offset + end];
                             if overwrite {
-                                dst.copy_from_slice(src);
+                                for (x, &val) in dst.iter_mut().zip(src) {
+                                    *x = val as i32;
+                                }
                             } else {
                                 for (x, &val) in dst.iter_mut().zip(src) {
-                                    *x += val;
+                                    let mut s = *x + (val as i32);
+                                    if s > half_p {
+                                        s -= p_i32;
+                                    } else if s < -half_p {
+                                        s += p_i32;
+                                    }
+                                    *x = s;
                                 }
                             }
                         }
@@ -1400,11 +1483,6 @@ fn diag_congruence_streamed<const N: usize>(
         r_base += rows_tile;
     }
     drop(reusable_res);
-    if total_blocks > 1 {
-        ways_chunks(split, &mut total, outputs, |q, slice| {
-            reduce_slice(slice, plan.p[q], plan.pinv[q]);
-        });
-    }
     let selected = if upper_only {
         selection(m, m, true)
     } else {
@@ -1412,7 +1490,7 @@ fn diag_congruence_streamed<const N: usize>(
     };
     let result = crt_tiled_split_raw(
         plan,
-        total.as_prod_slice(),
+        total_i32.as_prod_slice(),
         outputs,
         &[],
         outputs,
@@ -1422,7 +1500,7 @@ fn diag_congruence_streamed<const N: usize>(
             emit(o, negative, mag);
         },
     );
-    release_buffer(total);
+    drop(total_i32);
     result
 }
 

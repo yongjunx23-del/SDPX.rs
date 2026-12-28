@@ -125,33 +125,74 @@ enum ScalarFormat {
     Wire { size: usize },
 }
 
+/// Grow `out` lazily after a successful chunk read without exceeding `total`
+/// capacity (eliminating 2× geometric overcapacity on large payloads while
+/// still allocating zero elements if the stream hits EOF before chunk 0).
+fn reserve_bounded<T>(
+    out: &mut Vec<T>,
+    take: usize,
+    total: usize,
+    oom_msg: &'static str,
+) -> Result<(), SolverError> {
+    let needed = out.len().saturating_add(take);
+    if needed <= out.capacity() {
+        return Ok(());
+    }
+    let grown = out.capacity().saturating_add(out.capacity() / 4);
+    let target = needed.max(grown).min(total);
+    out.try_reserve_exact(target.saturating_sub(out.len()))
+        .map_err(|_| bad(oom_msg))
+}
+
 fn read_indices(
     reader: &mut impl Read,
     count: usize,
     index_u32: bool,
 ) -> Result<Vec<usize>, SolverError> {
     let elem_bytes = if index_u32 { 4 } else { 8 };
+    let in_pool = rayon::current_thread_index().is_some();
     let mut out = Vec::new();
-    out.try_reserve_exact(count)
-        .map_err(|_| bad("out of memory allocating .sdpxb index vector"))?;
     let mut scratch = vec![0u8; count.min(CHUNK_ELEMS) * elem_bytes];
-    let mut remaining = count;
-    while remaining > 0 {
-        let take = remaining.min(CHUNK_ELEMS);
+    let mut offset = 0usize;
+    while offset < count {
+        let take = (count - offset).min(CHUNK_ELEMS);
         let buf = &mut scratch[..take * elem_bytes];
         reader.read_exact(buf)?;
-        out.reserve(take);
+        reserve_bounded(
+            &mut out,
+            take,
+            count,
+            "out of memory allocating .sdpxb index vector",
+        )?;
+        out.resize(offset + take, 0usize);
+        let dst = &mut out[offset..offset + take];
         if index_u32 {
-            for chunk in buf.chunks_exact(4) {
-                out.push(u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
+            if in_pool && take >= PAR_THRESHOLD {
+                dst.par_iter_mut()
+                    .zip(buf.par_chunks_exact(4))
+                    .for_each(|(o, chunk)| {
+                        *o = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
+                    });
+            } else {
+                for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(4)) {
+                    *o = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
+                }
             }
+        } else if in_pool && take >= PAR_THRESHOLD {
+            dst.par_iter_mut()
+                .zip(buf.par_chunks_exact(8))
+                .try_for_each(|(o, chunk)| -> Result<(), SolverError> {
+                    let v = u64::from_le_bytes(chunk.try_into().unwrap());
+                    *o = to_usize(v, "CSC index")?;
+                    Ok(())
+                })?;
         } else {
-            for chunk in buf.chunks_exact(8) {
+            for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(8)) {
                 let v = u64::from_le_bytes(chunk.try_into().unwrap());
-                out.push(to_usize(v, "CSC index")?);
+                *o = to_usize(v, "CSC index")?;
             }
         }
-        remaining -= take;
+        offset += take;
     }
     Ok(out)
 }
@@ -168,10 +209,8 @@ fn read_scalars<T: FloatT>(
     };
     let in_pool = rayon::current_thread_index().is_some();
     let mut out = Vec::new();
-    out.try_reserve_exact(count)
-        .map_err(|_| bad("out of memory allocating .sdpxb scalar vector"))?;
     let mut scratch = vec![0u8; count.min(CHUNK_ELEMS) * elem_bytes];
-    let mut remaining = count;
+    let mut offset = 0usize;
 
     let check = |v: T| -> Result<T, &'static str> {
         if v.is_finite() || (allow_pos_inf && v == T::infinity()) {
@@ -181,11 +220,18 @@ fn read_scalars<T: FloatT>(
         }
     };
 
-    while remaining > 0 {
-        let take = remaining.min(CHUNK_ELEMS);
+    while offset < count {
+        let take = (count - offset).min(CHUNK_ELEMS);
         let buf = &mut scratch[..take * elem_bytes];
         reader.read_exact(buf)?;
-        out.reserve(take);
+        reserve_bounded(
+            &mut out,
+            take,
+            count,
+            "out of memory allocating .sdpxb scalar vector",
+        )?;
+        out.resize(offset + take, T::zero());
+        let dst = &mut out[offset..offset + take];
         match fmt {
             ScalarFormat::F64 => {
                 let decode = |chunk: &[u8]| -> Result<T, &'static str> {
@@ -197,12 +243,16 @@ fn read_scalars<T: FloatT>(
                     check(v)
                 };
                 if in_pool && take >= PAR_THRESHOLD && T::IS_MPFR {
-                    let chunk_vals: Result<Vec<T>, _> =
-                        buf.par_chunks_exact(8).map(decode).collect();
-                    out.extend(chunk_vals.map_err(bad)?);
+                    dst.par_iter_mut()
+                        .zip(buf.par_chunks_exact(8))
+                        .try_for_each(|(o, chunk)| -> Result<(), &'static str> {
+                            *o = decode(chunk)?;
+                            Ok(())
+                        })
+                        .map_err(bad)?;
                 } else {
-                    for chunk in buf.chunks_exact(8) {
-                        out.push(decode(chunk).map_err(bad)?);
+                    for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(8)) {
+                        *o = decode(chunk).map_err(bad)?;
                     }
                 }
             }
@@ -212,17 +262,21 @@ fn read_scalars<T: FloatT>(
                     check(v)
                 };
                 if in_pool && take >= PAR_THRESHOLD {
-                    let chunk_vals: Result<Vec<T>, _> =
-                        buf.par_chunks_exact(size).map(decode).collect();
-                    out.extend(chunk_vals.map_err(bad)?);
+                    dst.par_iter_mut()
+                        .zip(buf.par_chunks_exact(size))
+                        .try_for_each(|(o, chunk)| -> Result<(), &'static str> {
+                            *o = decode(chunk)?;
+                            Ok(())
+                        })
+                        .map_err(bad)?;
                 } else {
-                    for chunk in buf.chunks_exact(size) {
-                        out.push(decode(chunk).map_err(bad)?);
+                    for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(size)) {
+                        *o = decode(chunk).map_err(bad)?;
                     }
                 }
             }
         }
-        remaining -= take;
+        offset += take;
     }
     Ok(out)
 }
@@ -352,6 +406,12 @@ fn write_sampled<T: FloatT>(
 ) -> Result<(), SolverError> {
     let mut hdr = [0u8; 40];
     for block in blocks {
+        let (basis_len, weights_len) =
+            SampledBlock::<T>::expected_lengths(block.dim, block.basis_rows, block.basis_cols)
+                .map_err(bad)?;
+        if block.basis.len() != basis_len || block.weights.len() != weights_len {
+            return Err(bad("sampled block basis or weights length mismatch"));
+        }
         hdr[0..8].copy_from_slice(&(block.row_start as u64).to_le_bytes());
         hdr[8..16].copy_from_slice(&(block.column_start as u64).to_le_bytes());
         hdr[16..24].copy_from_slice(&(block.dim as u64).to_le_bytes());
@@ -365,6 +425,23 @@ fn write_sampled<T: FloatT>(
 }
 
 impl<T: FloatT> BinaryProblem<T> {
+    /// Read a `.sdpxb` binary conic problem stream using a dedicated Rayon
+    /// thread pool sized to `max_threads` (0 = all available CPUs). Callers
+    /// outside a Rayon pool (such as the C-ABI FFI) should prefer this helper
+    /// so large `.sdpxb` scalar/index blocks decode in parallel.
+    pub fn read_with_threads<R: Read + Send>(
+        reader: R,
+        max_threads: u32,
+    ) -> Result<Self, SolverError> {
+        let workers = crate::solver::core::worker_budget(max_threads as usize);
+        if workers > 1 && rayon::current_thread_index().is_none() {
+            if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+                return pool.install(|| Self::read(reader));
+            }
+        }
+        Self::read(reader)
+    }
+
     /// Read a `.sdpxb` binary conic problem stream into precision `T`.
     pub fn read(mut reader: impl Read) -> Result<Self, SolverError> {
         let mut hdr = [0u8; HEADER_BYTES];

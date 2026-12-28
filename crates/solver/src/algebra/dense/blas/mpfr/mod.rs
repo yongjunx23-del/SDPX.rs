@@ -285,11 +285,14 @@ fn gemm<const N: usize>(
         && (residue_product_profitable::<N>(m as usize, n as usize, k as usize)
             || (N >= 16 && m == n && n == k && m >= 12))
     {
+        // Real `MpFloat<N>`: conjugate transpose `'C'` is identical to `'T'`.
+        let rns_ta = if upper(ta) == b'N' { b'N' } else { b'T' };
+        let rns_tb = if upper(tb) == b'N' { b'N' } else { b'T' };
         let (mu, nu) = (m as usize, n as usize);
         let exact_product = |out: &mut [F<N>]| {
             super::rns_blas::gemm(
-                ta,
-                tb,
+                rns_ta,
+                rns_tb,
                 mu,
                 nu,
                 k as usize,
@@ -322,12 +325,13 @@ fn gemm<const N: usize>(
                 }
                 let product = &mut buf.0[..mu * nu];
                 if exact_product(product) {
-                    for j in 0..nu {
-                        for i in 0..mu {
-                            let dst = &mut c[i + j * ldc as usize];
-                            *dst = axpby(alpha, product[i + j * mu], beta, *dst);
+                    let prod_ro: &[F<N>] = &*product;
+                    output_columns(c, mu, nu, ldc as usize, 1, parallel, |j, col| {
+                        let src = &prod_ro[j * mu..(j + 1) * mu];
+                        for (dst, &p) in col.iter_mut().zip(src) {
+                            *dst = axpby(alpha, p, beta, *dst);
                         }
-                    }
+                    });
                     true
                 } else {
                     false
@@ -759,43 +763,126 @@ fn syrk<const N: usize>(
     if n == 0 {
         return;
     }
-    // The common Gram update writes a compact upper triangle. Reuse the
-    // exact residue-BLAS product, which shares this operand's encoding and
-    // rounds each dot once, just like the per-entry exact path below.
-    if upper(u) == b'U'
-        && ldc == n
-        && alpha != F::<N>::zero()
-        && beta == F::<N>::zero()
-        && residue_product_profitable::<N>(n as usize, n as usize, k as usize)
-        && super::rns_blas::gemm(
-            t,
-            if upper(t) == b'N' { b'T' } else { b'N' },
-            n as usize,
-            n as usize,
-            k as usize,
-            a,
-            lda as usize,
-            a,
-            lda as usize,
-            true,
-            parallel.map(|(pool, _)| pool),
-            c,
-            None,
-        )
+    // Route profitable SYRK calls (including beta != 0, 'L', and padded ldc)
+    // through exact residue-BLAS. Compact upper beta == 0 writes directly into
+    // `c`; general layouts reconstruct into a TLS packed triangle and apply
+    // parallel `axpby`, mirroring `xsyr2k`.
+    let is_upper = upper(u) == b'U';
+    let (nu, ku, lda_u, ldc_u) = (n as usize, k as usize, lda as usize, ldc as usize);
+    if alpha != F::<N>::zero()
+        && ku > 0
+        && residue_product_profitable::<N>(nu, nu, ku)
     {
-        // Scale after the correctly rounded dot, just as the scalar loop does.
-        if alpha != F::<N>::one() {
-            syrk_output_columns(c, n as usize, ldc as usize, true, 1, parallel, |j, col| {
-                for v in &mut col[..=j] {
-                    *v *= alpha;
+        // Real `MpFloat<N>`: conjugate transpose `'C'` is identical to `'T'`.
+        let ta = if upper(t) == b'N' { b'N' } else { b'T' };
+        let tb = if ta == b'N' { b'T' } else { b'N' };
+        if is_upper && ldc_u == nu && beta == F::<N>::zero() {
+            if super::rns_blas::gemm(
+                ta,
+                tb,
+                nu,
+                nu,
+                ku,
+                a,
+                lda_u,
+                a,
+                lda_u,
+                true,
+                parallel.map(|(pool, _)| pool),
+                c,
+                None,
+            ) {
+                // Scale after the correctly rounded dot, just as the scalar loop does.
+                if alpha != F::<N>::one() {
+                    syrk_output_columns(c, nu, ldc_u, true, 1, parallel, |j, col| {
+                        for v in &mut col[..=j] {
+                            *v *= alpha;
+                        }
+                    });
                 }
-            });
+                return;
+            }
+        } else {
+            match super::rns_blas::syrk_admissible(
+                ta,
+                nu,
+                ku,
+                a,
+                lda_u,
+                parallel.map(|(pool, _)| pool),
+            ) {
+                super::rns_blas::SyrkAdmission::Zero => {
+                    let zero = F::<N>::zero();
+                    syrk_output_columns(c, nu, ldc_u, is_upper, 1, parallel, |j, cj| {
+                        let range = if is_upper { 0..j + 1 } else { j..nu };
+                        for v in &mut cj[range] {
+                            *v = axpby(alpha, zero, beta, *v);
+                        }
+                    });
+                    return;
+                }
+                super::rns_blas::SyrkAdmission::Rejected => {}
+                super::rns_blas::SyrkAdmission::Admitted => {
+                    // Bound general-SYRK temporary packed triangle to <= 64 MiB
+                    // and allocate locally (never retained in TLS scratch) so
+                    // giant padded/nonzero-beta SYRKs fall back cleanly to the
+                    // zero-temporary scalar path.
+                    const SYRK_TEMP_BUDGET_BYTES: usize = 64 << 20;
+                    let tri_len = nu * (nu + 1) / 2;
+                    let tri_bytes = tri_len.saturating_mul(std::mem::size_of::<F<N>>());
+                    if tri_bytes <= SYRK_TEMP_BUDGET_BYTES {
+                        let mut tri = vec![F::<N>::zero(); tri_len];
+                        if super::rns_blas::gemm(
+                            ta,
+                            tb,
+                            nu,
+                            nu,
+                            ku,
+                            a,
+                            lda_u,
+                            a,
+                            lda_u,
+                            true,
+                            parallel.map(|(pool, _)| pool),
+                            &mut tri,
+                            None,
+                        ) {
+                            let tri_slice: &[F<N>] = &tri;
+                            syrk_output_columns(c, nu, ldc_u, is_upper, 1, parallel, |j, cj| {
+                                if is_upper {
+                                    let base = j * (j + 1) / 2;
+                                    for i in 0..=j {
+                                        cj[i] = axpby(alpha, tri_slice[base + i], beta, cj[i]);
+                                    }
+                                } else {
+                                    for i in j..nu {
+                                        cj[i] = axpby(
+                                            alpha,
+                                            tri_slice[i * (i + 1) / 2 + j],
+                                            beta,
+                                            cj[i],
+                                        );
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
         }
-        return;
     }
-    let (nu, ku, lda_u) = (n as usize, k as usize, lda as usize);
+    const SYRK_TEMP_BUDGET_BYTES: usize = 64 << 20;
     let t_n = upper(t) == b'N';
-    let a_t: Vec<F<N>> = if alpha != F::<N>::zero() && t_n && ku >= 8 && nu >= 4 {
+    let a_t_bytes = nu
+        .saturating_mul(ku)
+        .saturating_mul(std::mem::size_of::<F<N>>());
+    let a_t: Vec<F<N>> = if alpha != F::<N>::zero()
+        && t_n
+        && ku >= 8
+        && nu >= 4
+        && a_t_bytes <= SYRK_TEMP_BUDGET_BYTES
+    {
         let mut buf = vec![F::<N>::zero(); nu * ku];
         for p in 0..ku {
             let col = &a[p * lda_u..p * lda_u + nu];
@@ -819,7 +906,7 @@ fn syrk<const N: usize>(
                 } else if !a_t.is_empty() {
                     F::dot_slices(&a_t[i * ku..(i + 1) * ku], &a_t[j * ku..(j + 1) * ku])
                 } else {
-                    F::dot_fma((0..ku).map(|p| (&a[i + p * lda_u], &a[j + p * lda_u])))
+                    F::dot_fma_repeatable((0..ku).map(|p| (&a[i + p * lda_u], &a[j + p * lda_u])))
                 };
             }
             column[i] = axpby(alpha, v, beta, column[i]);
@@ -907,10 +994,11 @@ impl<const N: usize> Xsyr2kScalar for F<N> {
         // (half the CRT outputs and exact single-rounding per entry).
         let is_upper = upper(u) == b'U';
         if alpha != Self::zero() && k > 0 && residue_product_profitable::<N>(n, n, k) {
+            let rns_t = if upper(t) == b'N' { b'N' } else { b'T' };
             let tri_len = n * (n + 1) / 2;
             let ok = crate::algebra::scratch::with_scratch(|tri: &mut Vec<Self>| {
                 tri.resize(tri_len, Self::zero());
-                if !super::rns_blas::syr2k_upper(t, n, k, a, lda, b, ldb, None, &mut tri[..tri_len]) {
+                if !super::rns_blas::syr2k_upper(rns_t, n, k, a, lda, b, ldb, None, &mut tri[..tri_len]) {
                     return false;
                 }
                 let tri_slice: &[Self] = &tri[..tri_len];
@@ -1178,10 +1266,25 @@ fn potrf_lower_rec<const N: usize>(n: usize, a: &mut [F<N>], ld: usize, base: us
     let l21 = &left[n1..];
     let mut packed = vec![F::zero(); n2 * (n2 + 1) / 2];
     if F::xgemm_upper_exact(b'N', b'T', n2, n2, n1, l21, ld, l21, ld, &mut packed, None, None) {
-        for j in 0..n2 {
-            let col = &mut right[j * ld + n1..j * ld + n];
-            for i in j..n2 {
-                col[i] -= packed[i * (i + 1) / 2 + j];
+        let sub_tasks = inner_tasks::<N>(n2 * (n2 + 1) / 2, n2);
+        if sub_tasks > 1 && n2 >= 64 {
+            let packed_ro: &[F<N>] = &packed;
+            let used = (n2 - 1) * ld + n;
+            right[..used]
+                .par_chunks_mut(ld)
+                .enumerate()
+                .for_each(|(j, col_full)| {
+                    let col = &mut col_full[n1..n];
+                    for i in j..n2 {
+                        col[i] -= packed_ro[i * (i + 1) / 2 + j];
+                    }
+                });
+        } else {
+            for j in 0..n2 {
+                let col = &mut right[j * ld + n1..j * ld + n];
+                for i in j..n2 {
+                    col[i] -= packed[i * (i + 1) / 2 + j];
+                }
             }
         }
     } else {
@@ -1273,9 +1376,11 @@ impl<const N: usize> XpotrfScalar for F<N> {
         let base = potrf_rec_base::<N>();
         if upper(u) == b'L' {
             if n > base {
-                // Save lower triangle before recursive Level-3 attempt so any
-                // borderline pivot failure falls back cleanly to exact dots.
-                let mut backup = vec![Self::zero(); n * (n + 1) / 2];
+                // Save lower triangle locally before recursive Level-3 attempt
+                // so borderline pivot failures fall back cleanly without
+                // retaining full-sized O(n²) matrices in TLS scratch.
+                let tri = n * (n + 1) / 2;
+                let mut backup = vec![Self::zero(); tri];
                 let mut k = 0;
                 for j in 0..n {
                     let len = n - j;
@@ -1296,8 +1401,8 @@ impl<const N: usize> XpotrfScalar for F<N> {
             *info = potrf_lower_dots(n, a, ld);
         } else {
             if n > base {
-                // Transpose upper triangle into lower layout, factorize via
-                // recursive Level-3 `potrf_lower_rec`, then transpose back.
+                // Transpose upper triangle into local lower storage, factorize
+                // via recursive Level-3 `potrf_lower_rec`, then transpose back.
                 let mut lower = vec![Self::zero(); n * n];
                 for j in 0..n {
                     for i in 0..=j {

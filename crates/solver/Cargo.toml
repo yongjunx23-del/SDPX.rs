@@ -37,7 +37,7 @@ system-gmp = ["sdpx-arithmetic/system-gmp"]
 
 
 # enable reading / writing of problems from json / .sdpxb files
-serde = ["dep:serde", "dep:serde_json", "dep:sha2", "sdpx-arithmetic/serde"]
+serde = ["dep:serde", "dep:serde_json", "sdpx-arithmetic/serde"]
 
 # enable in-memory PMP numeric sampling helpers (`sampled_from_numeric`)
 pmp = ["serde", "dep:sdpx-pmp"]
@@ -133,7 +133,6 @@ features = ["float_roundtrip"]
 
 [dependencies.sha2]
 version = "=0.10.9"
-optional = true
 
 
 [lib]

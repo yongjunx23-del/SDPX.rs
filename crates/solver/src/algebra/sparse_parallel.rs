@@ -38,12 +38,16 @@ pub(crate) struct SparseGraph {
 
 impl SparseGraph {
     pub(crate) fn new<T>(a: &CscMatrix<T>) -> Self {
-        Self::build(a, false, 0)
+        Self::build(a, false, 0, None)
+    }
+
+    pub(crate) fn new_with_pool<T>(a: &CscMatrix<T>, pool: Option<&rayon::ThreadPool>) -> Self {
+        Self::build(a, false, 0, pool)
     }
 
     pub(crate) fn new_symmetric<T>(a: &CscMatrix<T>, packed: usize) -> Self {
         assert_eq!(a.n, a.m);
-        Self::build(a, true, packed)
+        Self::build(a, true, packed, None)
     }
 
     /// True when the CSC matrix fits in `u32` column/position indices.
@@ -56,57 +60,158 @@ impl SparseGraph {
         &self.entries[self.rowptr[row]..self.rowptr[row + 1]]
     }
 
-    fn build<T>(a: &CscMatrix<T>, symmetric: bool, packed: usize) -> Self {
+    fn build<T>(
+        a: &CscMatrix<T>,
+        symmetric: bool,
+        packed: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Self {
         let base = a.colptr[packed];
         assert!(
             a.rowval.len() - base <= u32::MAX as usize && a.n <= u32::MAX as usize,
             "sparse row plan exceeds u32 indices"
         );
-        let mut rowptr = vec![0; a.m + 1];
-        for &row in &a.rowval[base..] {
-            rowptr[row + 1] += 1;
-        }
-        if symmetric {
-            for col in packed..a.n {
-                for p in a.colptr[col]..a.colptr[col + 1] {
-                    if a.rowval[p] != col {
-                        rowptr[col + 1] += 1;
+        let colptr: &[usize] = &a.colptr;
+        let rowval: &[usize] = &a.rowval;
+        let m = a.m;
+        let n = a.n;
+        let mut rowptr = vec![0usize; m + 1];
+        let nnz_tail = rowval.len() - base;
+        // Gate parallelism strictly on the caller's explicit solver pool (never
+        // touching the global Rayon pool under `max_threads = 1`), and bound
+        // temporary row-count histogram RAM to <= 64 MiB and <= nnz bytes.
+        let max_hist_chunks = (64usize << 20)
+            .min(nnz_tail.saturating_mul(std::mem::size_of::<usize>()))
+            / (m.max(1).saturating_mul(std::mem::size_of::<usize>())).max(1);
+        let active_pool = if !symmetric && nnz_tail >= 262_144 && m > 0 && n > packed {
+            pool.filter(|p| p.current_num_threads().min(16).min(max_hist_chunks) > 1)
+        } else {
+            None
+        };
+        let mut entries = if let Some(pool) = active_pool {
+            use rayon::prelude::*;
+            let workers = pool.current_num_threads().min(16).min(max_hist_chunks);
+            let cols_total = n - packed;
+            let nchunks = workers.min(cols_total).max(1);
+            let mut col_bounds = Vec::with_capacity(nchunks + 1);
+            col_bounds.push(packed);
+            for t in 1..nchunks {
+                let target = base + (nnz_tail * t) / nchunks;
+                let c = colptr[packed..=n]
+                    .partition_point(|&p| p < target)
+                    .min(cols_total);
+                col_bounds.push((packed + c).max(*col_bounds.last().unwrap()));
+            }
+            col_bounds.push(n);
+            // Pass 1: count row frequencies per column chunk in parallel.
+            let mut chunk_counts: Vec<Vec<usize>> = pool.install(|| {
+                (0..nchunks)
+                    .into_par_iter()
+                    .map(|t| {
+                        let p0 = colptr[col_bounds[t]];
+                        let p1 = colptr[col_bounds[t + 1]];
+                        let mut local = vec![0usize; m];
+                        for &row in &rowval[p0..p1] {
+                            local[row] += 1;
+                        }
+                        local
+                    })
+                    .collect()
+            });
+            // Compute prefix sums across chunks for every row so each chunk
+            // owns a disjoint subrange of every row's entry list in exact
+            // ascending column order.
+            let mut total = 0usize;
+            for r in 0..m {
+                rowptr[r] = total;
+                for counts in &mut chunk_counts {
+                    let c = counts[r];
+                    counts[r] = total;
+                    total += c;
+                }
+            }
+            rowptr[m] = total;
+            let mut entries = vec![
+                Entry {
+                    column: 0,
+                    position: 0,
+                };
+                total
+            ];
+            let entries_ptr = entries.as_mut_ptr() as usize;
+            // Pass 2: scatter entries per chunk in parallel.
+            pool.install(|| {
+                chunk_counts
+                    .into_par_iter()
+                    .enumerate()
+                    .for_each(|(t, mut cursors)| {
+                        let base_ptr = entries_ptr as *mut Entry;
+                        for column in col_bounds[t]..col_bounds[t + 1] {
+                            for position in colptr[column]..colptr[column + 1] {
+                                let row = rowval[position];
+                                let idx = cursors[row];
+                                cursors[row] = idx + 1;
+                                // SAFETY: chunk `t` owns `[initial_cursors[r], next_chunk[r])`
+                                // for every row `r`, disjoint across chunks and in bounds.
+                                unsafe {
+                                    *base_ptr.add(idx) = Entry {
+                                        column: column as u32,
+                                        position: (position - base) as u32,
+                                    };
+                                }
+                            }
+                        }
+                    });
+            });
+            entries
+        } else {
+            for &row in &a.rowval[base..] {
+                rowptr[row + 1] += 1;
+            }
+            if symmetric {
+                for col in packed..a.n {
+                    for p in a.colptr[col]..a.colptr[col + 1] {
+                        if a.rowval[p] != col {
+                            rowptr[col + 1] += 1;
+                        }
                     }
                 }
             }
-        }
-        for i in 0..a.m {
-            rowptr[i + 1] += rowptr[i];
-        }
-        let mut entries = vec![
-            Entry {
-                column: 0,
-                position: 0,
-            };
-            rowptr[a.m]
-        ];
-        // Scanning CSC in exactly its original order preserves the order of
-        // every row's additions, including explicitly stored zeros.
-        for column in packed..a.n {
-            for position in a.colptr[column]..a.colptr[column + 1] {
-                let row = a.rowval[position];
-                entries[rowptr[row]] = Entry {
-                    column: column as u32,
-                    position: (position - base) as u32,
+            for i in 0..a.m {
+                rowptr[i + 1] += rowptr[i];
+            }
+            let mut entries = vec![
+                Entry {
+                    column: 0,
+                    position: 0,
                 };
-                rowptr[row] += 1;
-                if symmetric && row != column {
-                    entries[rowptr[column]] = Entry {
-                        column: row as u32,
+                rowptr[a.m]
+            ];
+            // Scanning CSC in exactly its original order preserves the order of
+            // every row's additions, including explicitly stored zeros.
+            for column in packed..a.n {
+                for position in a.colptr[column]..a.colptr[column + 1] {
+                    let row = a.rowval[position];
+                    entries[rowptr[row]] = Entry {
+                        column: column as u32,
                         position: (position - base) as u32,
                     };
-                    rowptr[column] += 1;
+                    rowptr[row] += 1;
+                    if symmetric && row != column {
+                        entries[rowptr[column]] = Entry {
+                            column: row as u32,
+                            position: (position - base) as u32,
+                        };
+                        rowptr[column] += 1;
+                    }
                 }
             }
-        }
-        // Filled cursors are row ends; shift them back into row starts.
-        rowptr.copy_within(..a.m, 1);
-        rowptr[0] = 0;
+            // Filled cursors are row ends; shift them back into row starts.
+            rowptr.copy_within(..a.m, 1);
+            rowptr[0] = 0;
+            entries
+        };
+        let _ = &mut entries;
         let mut active = Vec::new();
         let mut active_ptr = vec![0];
         if !symmetric {
@@ -566,6 +671,99 @@ impl SparseParallel {
         match &self.pool {
             Some(pool) => pool.install(|| self.apply_in_pool(a, transpose, y, x, alpha, beta)),
             None => self.apply_in_pool(a, transpose, y, x, alpha, beta),
+        }
+    }
+
+    /// Fused two-RHS `y_k = alpha * Aᵀ * x_k + beta * y_k` (`k = 0, 1`) reading
+    /// each entry of `A` once and using `T::dot_fma_pair` on wide columns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adjoint_pair_local<T: FloatT>(
+        &self,
+        a: &CscMatrix<T>,
+        y0: &mut [T],
+        y1: &mut [T],
+        x0: &[T],
+        x1: &[T],
+        alpha: T,
+        beta: T,
+    ) {
+        let one = T::one();
+        let wide = T::IS_MPFR;
+        let mut run = || {
+            let lanes = &self.column_lanes;
+            if lanes.len() <= 1 {
+                for col in 0..a.n {
+                    self.adjoint_output_pair(a, col, &mut y0[col], &mut y1[col], x0, x1, alpha, beta, one, wide);
+                }
+            } else {
+                split_output_pair(y0, y1, lanes, &|col, o0, o1| {
+                    self.adjoint_output_pair(a, col, o0, o1, x0, x1, alpha, beta, one, wide);
+                });
+            }
+        };
+        match &self.pool {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn adjoint_output_pair<T: FloatT>(
+        &self,
+        a: &CscMatrix<T>,
+        col: usize,
+        o0: &mut T,
+        o1: &mut T,
+        x0: &[T],
+        x1: &[T],
+        alpha: T,
+        beta: T,
+        one: T,
+        wide: bool,
+    ) {
+        scale_output(o0, beta);
+        scale_output(o1, beta);
+        if alpha == T::zero() {
+            return;
+        }
+        let (s, e) = (a.colptr[col], a.colptr[col + 1]);
+        if wide && e - s >= 4 && alpha == one {
+            let (v0, v1) = T::dot_fma_pair(
+                std::iter::once((&one, &*o0, &*o1))
+                    .chain((s..e).map(|p| {
+                        let r = a.rowval[p];
+                        (&a.nzval[p], &x0[r], &x1[r])
+                    })),
+            );
+            *o0 = v0;
+            *o1 = v1;
+        } else if wide && e - s >= 4 && alpha == -one {
+            let neg_o0 = -*o0;
+            let neg_o1 = -*o1;
+            let (v0, v1) = T::dot_fma_pair(
+                std::iter::once((&one, &neg_o0, &neg_o1))
+                    .chain((s..e).map(|p| {
+                        let r = a.rowval[p];
+                        (&a.nzval[p], &x0[r], &x1[r])
+                    })),
+            );
+            *o0 = -v0;
+            *o1 = -v1;
+        } else if wide && e - s >= 4 {
+            let (v0, v1) = T::dot_fma_pair((s..e).map(|p| {
+                let r = a.rowval[p];
+                (&a.nzval[p], &x0[r], &x1[r])
+            }));
+            *o0 += alpha * v0;
+            *o1 += alpha * v1;
+        } else {
+            for p in s..e {
+                let v = a.nzval[p];
+                let r = a.rowval[p];
+                accumulate(o0, v, x0[r], alpha);
+                accumulate(o1, v, x1[r], alpha);
+            }
         }
     }
 

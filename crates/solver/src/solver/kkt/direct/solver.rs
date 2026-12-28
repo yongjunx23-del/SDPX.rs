@@ -529,7 +529,25 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// factor is only a right preconditioner. All iterates and RHS stay in T.
     pub(super) fn apply_factor(&mut self, x: &mut [T], b: &mut [T], cols: usize) -> bool {
         if self.mixed_active {
-            return self.mixed_precond.as_mut().unwrap().solve_many(x, b, cols);
+            // Under MPI, rank 0 applies the binary64 preconditioner and
+            // broadcasts both the status flag and the resulting correction `x`.
+            // This guarantees identical control flow across every stationary/
+            // GMRES refinement step and bitwise-identical candidates for
+            // sharded residual gathers even if local BLAS rounding differs.
+            let ok = if self.residual_world.is_some_and(|w| w.rank() != 0) {
+                true
+            } else {
+                self.mixed_precond.as_mut().unwrap().solve_many(x, b, cols)
+            };
+            if let Some(world) = self.residual_world {
+                let ok = world.bcast_bool(0, ok);
+                if ok {
+                    let len = self.KKT.n * cols;
+                    world.broadcast(0, &mut x[..len]);
+                }
+                return ok;
+            }
+            return ok;
         }
         if cols == 1 {
             self.ldlsolver.solve(&self.KKT, x, b);
@@ -553,6 +571,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             let timer = crate::receipt::start();
             let applied = (!self.mixed_active || settings.iterative_refinement_enable)
                 && self.apply_factor(x, b, cols);
+            let applied = self.residual_world.map_or(applied, |w| w.all_true(applied));
             crate::receipt::finish("trsv", timer);
             let flags = if !applied {
                 vec![false; cols]
@@ -569,7 +588,9 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                     .map(|c| x[c * self.KKT.n..(c + 1) * self.KKT.n].is_finite())
                     .collect()
             };
-            if !self.mixed_active || flags.iter().all(|ok| *ok) {
+            let all_ok = flags.iter().all(|ok| *ok);
+            let all_ok = self.residual_world.map_or(all_ok, |w| w.all_true(all_ok));
+            if !self.mixed_active || all_ok {
                 return flags;
             }
             if !self.promote_if_mixed() {
@@ -864,14 +885,16 @@ where
         let try_mixed = T::precision_bits() >= 128
             && !self.ldlsolver.prefer_direct_factor()
             && settings.iterative_refinement_enable
-            && self.residual_world.is_none()
             && settings.direct_solve_method == "auto";
+        let try_mixed = self
+            .residual_world
+            .map_or(try_mixed, |w| w.all_true(try_mixed));
         let timer = crate::receipt::start();
         let use_mixed = try_mixed
             && self
                 .mixed_precond
                 .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
-                .try_factor(KKT, dsigns, self.residual_pool.as_ref());
+                .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world);
         if try_mixed {
             crate::receipt::finish(
                 if use_mixed {
@@ -1688,7 +1711,7 @@ mod parallel_residual_tests {
             .mixed_precond
             .as_mut()
             .unwrap()
-            .try_factor(&bad, &k.dsigns, None));
+            .try_factor(&bad, &k.dsigns, None, None));
         let before = k.counters.refinements;
         k.setrhs(&rhs, &[]);
         assert!(k.solve(Some(&mut x), None, &s));
@@ -2101,7 +2124,7 @@ mod parallel_residual_tests {
         }
         let k_inter = CscMatrix::new(dim, dim, colptr, rowval, nzval);
         let mut precond = super::mixed_precond::MixedF64Precond::new();
-        assert!(precond.try_factor(&k_inter, &dsigns, None));
+        assert!(precond.try_factor(&k_inter, &dsigns, None, None));
         let b_inter: Vec<Bits256> = (0..dim)
             .map(|i| Bits256::from_f64(((i % 9) as f64) - 4.0).unwrap())
             .collect();

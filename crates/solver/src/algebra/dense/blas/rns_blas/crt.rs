@@ -616,7 +616,7 @@ impl IntoProdSlice for [i32] {
 }
 
 #[inline(always)]
-fn scaled_float<const N: usize>(negative: bool, mag: &[u64], scale: i64) -> F<N> {
+pub(super) fn scaled_float<const N: usize>(negative: bool, mag: &[u64], scale: i64) -> F<N> {
     if mag.is_empty() {
         F::zero()
     } else {

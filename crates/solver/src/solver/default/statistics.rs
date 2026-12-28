@@ -81,8 +81,21 @@ impl<'a, T: FloatT> NormView<'a, T> {
         assert_eq!(self.values.len(), self.scales.len());
         if !matches!(self.auto, RowAuto::None) {
             return crate::algebra::scratch::with_scratch(|buf: &mut Vec<T>| {
-                buf.clear();
-                buf.extend(self.values.iter().zip(self.scales).map(|(&v, &d)| v * d));
+                let len = self.values.len();
+                if rayon::current_thread_index().is_some() && len >= POOLED_SCAN_MIN {
+                    buf.resize(len, T::zero());
+                    buf.par_chunks_mut(POOLED_SCAN_MIN / 4)
+                        .zip(self.values.par_chunks(POOLED_SCAN_MIN / 4))
+                        .zip(self.scales.par_chunks(POOLED_SCAN_MIN / 4))
+                        .for_each(|((out, v), d)| {
+                            for ((o, &v), &d) in out.iter_mut().zip(v).zip(d) {
+                                *o = v * d;
+                            }
+                        });
+                } else {
+                    buf.clear();
+                    buf.extend(self.values.iter().zip(self.scales).map(|(&v, &d)| v * d));
+                }
                 match self.auto {
                     RowAuto::None => {}
                     RowAuto::Forward(eq) => eq.apply_row_boost(buf),
@@ -105,24 +118,25 @@ impl<'a, T: FloatT> NormView<'a, T> {
             && rayon::current_thread_index().is_some()
             && self.values.len() >= POOLED_SCAN_MIN
         {
-            // Long scans split over the ambient pool: entrywise products,
-            // then one exact sum of squares from exactly added partial sums
-            // (the same value as the serial scan).
-            let mut scaled = vec![T::zero(); self.values.len()];
-            scaled
-                .par_chunks_mut(POOLED_SCAN_MIN / 4)
-                .zip(self.values.par_chunks(POOLED_SCAN_MIN / 4))
-                .zip(self.scales.par_chunks(POOLED_SCAN_MIN / 4))
-                .for_each(|((out, v), d)| {
-                    for ((o, &v), &d) in out.iter_mut().zip(v).zip(d) {
-                        *o = v * d;
-                    }
+            // Long scans split over the ambient pool using thread-local scratch
+            // (eliminating ~200 MB/iter heap alloc/free churn on large problems).
+            return crate::algebra::scratch::with_scratch(|scaled: &mut Vec<T>| {
+                scaled.resize(self.values.len(), T::zero());
+                scaled
+                    .par_chunks_mut(POOLED_SCAN_MIN / 4)
+                    .zip(self.values.par_chunks(POOLED_SCAN_MIN / 4))
+                    .zip(self.scales.par_chunks(POOLED_SCAN_MIN / 4))
+                    .for_each(|((out, v), d)| {
+                        for ((o, &v), &d) in out.iter_mut().zip(v).zip(d) {
+                            *o = v * d;
+                        }
+                    });
+                let chunks = scaled.len().div_ceil(POOLED_SCAN_MIN / 4);
+                let sumsq = T::dot_slices_chunked(scaled, scaled, chunks, &|n, f| {
+                    (0..n).into_par_iter().for_each(f)
                 });
-            let chunks = scaled.len().div_ceil(POOLED_SCAN_MIN / 4);
-            let sumsq = T::dot_slices_chunked(&scaled, &scaled, chunks, &|n, f| {
-                (0..n).into_par_iter().for_each(f)
+                ScaledNorm::from_exact_sumsq(sumsq)
             });
-            return ScaledNorm::from_exact_sumsq(sumsq);
         }
         if T::IS_MPFR {
             return crate::algebra::scratch::with_scratch(|buf: &mut Vec<T>| {

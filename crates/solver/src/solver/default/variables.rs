@@ -218,13 +218,12 @@ where
         Ok(v)
     }
 
-    /// Capture an in-memory checkpoint snapshot of this internal iterate.
-    pub(crate) fn snapshot_checkpoint(
+    /// Validate that iterate vectors and scaling factors are finite/positive
+    /// before capturing or writing a checkpoint.
+    pub(crate) fn validate_checkpoint_state(
         &self,
         data: &DefaultProblemData<T>,
-        iter: u32,
-        id: checkpoint::Identity,
-    ) -> std::io::Result<Checkpoint<T>> {
+    ) -> std::io::Result<()> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         let eq = &data.equilibration;
         if !(self.τ.is_finite()
@@ -246,6 +245,18 @@ where
                 "iterate or scaling contains nonfinite/nonpositive entries",
             ));
         }
+        Ok(())
+    }
+
+    /// Capture an in-memory checkpoint snapshot of this internal iterate.
+    pub(crate) fn snapshot_checkpoint(
+        &self,
+        data: &DefaultProblemData<T>,
+        iter: u32,
+        id: checkpoint::Identity,
+    ) -> std::io::Result<Checkpoint<T>> {
+        self.validate_checkpoint_state(data)?;
+        let eq = &data.equilibration;
         Ok(Checkpoint {
             structure: id.structure,
             values: id.values,
