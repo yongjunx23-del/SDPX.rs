@@ -12,6 +12,7 @@ serde_json = "1"
 quick-xml = "=0.37.5"
 
 [features]
+prec-768 = ["sdpx-arithmetic/prec-768"]
 # Opt in to every MPFR precision (128..2048 in steps of 64).
 all-precisions = ["sdpx-arithmetic/all-precisions"]
 system-gmp = ["sdpx-arithmetic/system-gmp"]

@@ -32,6 +32,12 @@ use rayon::prelude::*;
 /// recursive `factor_rec_mpi` has lower CRT overhead.
 pub(super) const DIST2D_MIN: usize = 2048;
 
+/// Maximum per-rank contiguous dense fallback border size (`4 GiB`).
+/// Above this threshold, `DistBorder2D` refuses to materialize a replicated
+/// `t x t` fallback in `self.tf` (avoiding 100+ GiB/rank OOM on huge borders)
+/// and enables distributed storage even on `1 x P` prime-rank grids.
+pub(super) const DIST2D_DENSE_FALLBACK_MAX_BYTES: usize = 4usize << 30;
+
 /// Returns `true` when `(t, p_size)` qualifies for 2D block-cyclic distributed
 /// storage: large border (`t >= DIST2D_MIN`) on a true 2D process grid
 /// (`pr >= 2 && pc >= 2`, avoiding degenerate 1D `1 x P` grids at `P = 2` or
@@ -42,6 +48,22 @@ pub(super) fn qualifies(t: usize, p_size: usize) -> bool {
     }
     let (pr, pc) = Grid2D::dims(p_size);
     pr >= 2 && pc >= 2
+}
+
+/// Type-aware admission for distributed border storage: accepts all 2D grids
+/// from [`qualifies`], plus ANY multi-rank grid (`p_size >= 2`, including prime
+/// `P` or `P = 2`) whenever a replicated `t x t` dense border would exceed
+/// [`DIST2D_DENSE_FALLBACK_MAX_BYTES`].
+pub(super) fn qualifies_for<T: FloatT>(t: usize, p_size: usize) -> bool {
+    if qualifies(t, p_size) {
+        return true;
+    }
+    if t < DIST2D_MIN || p_size < 2 {
+        return false;
+    }
+    t.saturating_mul(t)
+        .saturating_mul(std::mem::size_of::<T>())
+        > DIST2D_DENSE_FALLBACK_MAX_BYTES
 }
 
 /// Maximum per-rank send or receive byte budget for one assembly slab.
@@ -518,6 +540,11 @@ impl<T: FloatT> DistBorder2D<T> {
         }
         let mut temp_prods: Vec<Vec<T>> = vec![Vec::new(); leaves.len()];
         let mut temp_bytes = 0usize;
+        // Per-leaf temporary RNS residue cache for huge leaves (`tri(q) > 256 MiB`)
+        // spanning multiple 2D vertical slabs: avoids re-encoding `b_mat` across
+        // slabs and drops immediately once `last_slab_for_leaf[l_idx]` finishes.
+        let mut leaf_b_caches: Vec<Option<crate::algebra::ResidueCache>> =
+            (0..leaves.len()).map(|_| None).collect();
 
         // Precompute bounded pending residue `SYRK` products concurrently across
         // ALL MPI ranks BEFORE entering the collective slab loop, so ranks with
@@ -747,8 +774,14 @@ impl<T: FloatT> DistBorder2D<T> {
                             } else {
                                 Vec::new()
                             };
+                            let diag_same =
+                                homogeneous && ra_slab0 == cb_slab0 && ra_slab1 == cb_slab1;
                             let mut a_mat = alloc_zeros(g * q_b, pool);
-                            let mut b_mat = alloc_zeros(g * q_a, pool);
+                            let mut b_mat = if diag_same {
+                                Vec::new()
+                            } else {
+                                alloc_zeros(g * q_a, pool)
+                            };
                             if homogeneous {
                                 let scale_a = |(ib, dst): (usize, &mut [T])| {
                                     let src = &y[(cb_slab0 + ib) * g..(cb_slab0 + ib + 1) * g];
@@ -765,11 +798,21 @@ impl<T: FloatT> DistBorder2D<T> {
                                 match split_pool {
                                     Some(p) => p.install(|| {
                                         a_mat.par_chunks_exact_mut(g).enumerate().for_each(scale_a);
-                                        b_mat.par_chunks_exact_mut(g).enumerate().for_each(scale_b);
+                                        if !diag_same {
+                                            b_mat
+                                                .par_chunks_exact_mut(g)
+                                                .enumerate()
+                                                .for_each(scale_b);
+                                        }
                                     }),
                                     None => {
                                         a_mat.chunks_exact_mut(g).enumerate().for_each(scale_a);
-                                        b_mat.chunks_exact_mut(g).enumerate().for_each(scale_b);
+                                        if !diag_same {
+                                            b_mat
+                                                .chunks_exact_mut(g)
+                                                .enumerate()
+                                                .for_each(scale_b);
+                                        }
                                     }
                                 }
                             } else {
@@ -790,17 +833,36 @@ impl<T: FloatT> DistBorder2D<T> {
                                 }
                                 b_mat.copy_from_slice(&y[ra_slab0 * g..ra_slab1 * g]);
                             }
+                            let b_ref: &[T] = if diag_same { &a_mat } else { &b_mat };
                             let mut slab_prod = alloc_zeros(q_b * q_a, pool);
-                            run_on_pool(split_pool, || {
-                                exact_product(
-                                    (b'T', b'N'),
-                                    (q_b, q_a, g),
-                                    (&a_mat, g),
-                                    (&b_mat, g),
-                                    &mut slab_prod,
-                                    if split_pool.is_some() { ways } else { 1 },
-                                );
-                            });
+                            let cache_b = leaf_b_caches[l_idx]
+                                .get_or_insert_with(crate::algebra::ResidueCache::default);
+                            let used_rns = T::xgemm_exact(
+                                b'T',
+                                b'N',
+                                q_b,
+                                q_a,
+                                g,
+                                &a_mat,
+                                g,
+                                b_ref,
+                                g,
+                                &mut slab_prod,
+                                split_pool,
+                                Some(cache_b),
+                            );
+                            if !used_rns {
+                                run_on_pool(split_pool, || {
+                                    exact_product(
+                                        (b'T', b'N'),
+                                        (q_b, q_a, g),
+                                        (&a_mat, g),
+                                        (b_ref, g),
+                                        &mut slab_prod,
+                                        if split_pool.is_some() { ways } else { 1 },
+                                    );
+                                });
+                            }
                             drop(a_mat);
                             drop(b_mat);
 
@@ -842,11 +904,12 @@ impl<T: FloatT> DistBorder2D<T> {
                             );
                             drop(slab_prod);
                         }
-                        if last_slab_for_leaf[l_idx] == Some(slab_idx)
-                            && !temp_prods[l_idx].is_empty()
-                        {
-                            temp_prods[l_idx] = Vec::new();
-                            temp_bytes = temp_bytes.saturating_sub(prod_bytes);
+                        if last_slab_for_leaf[l_idx] == Some(slab_idx) {
+                            if !temp_prods[l_idx].is_empty() {
+                                temp_prods[l_idx] = Vec::new();
+                                temp_bytes = temp_bytes.saturating_sub(prod_bytes);
+                            }
+                            leaf_b_caches[l_idx] = None;
                         }
                     } else {
                         // Non-residue small leaf: preserve exact `Y_r^T · round(D^{-1} Y_{cc})`

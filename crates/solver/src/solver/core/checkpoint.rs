@@ -988,4 +988,21 @@ fn checkpoint_cast_precision_exact_binary_and_rejects_underflow() {
         lin_shifts: Vec::new(),
     };
     assert!(ck256.cast_precision::<f64>().is_err());
+
+    // File-based widening restart: 256-bit and 512-bit checkpoints lift bit-exact into 768-bit.
+    let tmp = tempfile::tempdir().unwrap();
+    let p256 = tmp.path().join("ck256.ckp");
+    ck256.write_file(&p256).unwrap();
+    let expected768 = ck256.cast_precision::<sdpx_arithmetic::Bits768>().unwrap();
+    let lifted768 = read::<sdpx_arithmetic::Bits768>(&p256, 1, 1).unwrap();
+    assert!(lifted768.cross_precision);
+    assert_eq!(lifted768.iter, 5);
+    assert_eq!(lifted768.kappa, expected768.kappa);
+
+    let ck512 = ck256.cast_precision::<sdpx_arithmetic::Bits512>().unwrap();
+    let p512 = tmp.path().join("ck512.ckp");
+    ck512.write_file(&p512).unwrap();
+    let lifted768_from_512 = read::<sdpx_arithmetic::Bits768>(&p512, 1, 1).unwrap();
+    assert!(lifted768_from_512.cross_precision);
+    assert_eq!(lifted768_from_512.kappa, expected768.kappa);
 }

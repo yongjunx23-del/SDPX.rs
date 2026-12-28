@@ -49,6 +49,8 @@ fn native_cli_status_settings_and_precision() {
     };
     let extra: &[&str] = if cfg!(feature = "all-precisions") {
         &["768", "2048"]
+    } else if cfg!(feature = "prec-768") {
+        &["768"]
     } else {
         &[]
     };

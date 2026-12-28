@@ -677,7 +677,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             },
             tf: if !local_cones
                 && T::IS_MPFR
-                && crate::mpi::World::get().is_some_and(|w| dist_border::qualifies(t, w.size()))
+                && crate::mpi::World::get().is_some_and(|w| dist_border::qualifies_for::<T>(t, w.size()))
             {
                 DenseLeaf::empty(t, FORWARD_BLOCK)
             } else {
@@ -1089,7 +1089,23 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             }
             // Rare cancellation pivot in right-looking 2D factor (collectively
             // agreed across all ranks via `bcast_bool`): fall through cleanly
-            // to unconditional exact-dot recovery (`factor_dots`) in `self.tf`.
+            // to unconditional exact-dot recovery (`factor_dots`) in `self.tf`
+            // ONLY when a replicated dense border fits safely within the 4 GiB
+            // fallback cap; for huge borders (e.g. N_comp >= 15k at 512/1024-bit),
+            // return `false` so the outer KKT solver escalates regularization
+            // in-place on `DistBorder2D` without OOM-allocating `t x t` per rank.
+            let dense_bytes = t.saturating_mul(t).saturating_mul(std::mem::size_of::<T>());
+            if dense_bytes > dist_border::DIST2D_DENSE_FALLBACK_MAX_BYTES {
+                self.dist_factor_active = false;
+                if crate::receipt::profile_requested()
+                    && self.border_world.is_some_and(|w| w.rank() == 0)
+                {
+                    eprintln!(
+                        "ARROW_DIST2D_SKIP_DENSE_FALLBACK t={t} dense_bytes={dense_bytes}"
+                    );
+                }
+                return false;
+            }
             dist_rejected = true;
             if crate::receipt::profile_requested() && self.border_world.is_some_and(|w| w.rank() == 0) {
                 eprintln!("ARROW_DIST2D_EXACT_RETRY t={t}");
@@ -1935,7 +1951,12 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
         let t = self.trunk.len();
         if let Some(dist) = self
             .border_world
-            .filter(|w| !self.local_cones && !scalar && T::IS_MPFR && dist_border::qualifies(t, w.size()))
+            .filter(|w| {
+                !self.local_cones
+                    && !scalar
+                    && T::IS_MPFR
+                    && dist_border::qualifies_for::<T>(t, w.size())
+            })
             .and_then(|w| dist_border::DistBorder2D::try_new(t, w, pool))
         {
             self.tf.l = Vec::new();

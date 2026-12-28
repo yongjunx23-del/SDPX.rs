@@ -26,7 +26,10 @@ thiserror      = "1.0"
 
 [features]
 # BLAS defaults come from build.rs.
-default = ["serde", "pmp"]
+default = ["serde", "pmp", "prec-768"]
+
+# Opt in to 768-bit frontend dispatch (enabled by default via sdpx-arithmetic).
+prec-768 = ["sdpx-arithmetic/prec-768"]
 
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
 # Native Rust `MpFloat<N>` types are unaffected.

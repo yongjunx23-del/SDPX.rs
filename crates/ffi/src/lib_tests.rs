@@ -27,7 +27,7 @@ fn ffi_preserves_core_ktratio_defaults() {
     check::<MpFloat<2>>(128);
     check::<MpFloat<4>>(256);
     check::<MpFloat<8>>(512);
-    #[cfg(feature = "all-precisions")]
+    #[cfg(any(feature = "all-precisions", feature = "prec-768"))]
     check::<MpFloat<12>>(768);
     check::<MpFloat<16>>(1024);
     #[cfg(feature = "all-precisions")]
@@ -273,7 +273,7 @@ fn preprocessing_flags_map_all_modes() {
     preprocessing_mapping::<MpFloat<2>>(128);
     preprocessing_mapping::<MpFloat<4>>(256);
     preprocessing_mapping::<MpFloat<8>>(512);
-    #[cfg(feature = "all-precisions")]
+    #[cfg(any(feature = "all-precisions", feature = "prec-768"))]
     preprocessing_mapping::<MpFloat<12>>(768);
     preprocessing_mapping::<MpFloat<16>>(1024);
     #[cfg(feature = "all-precisions")]

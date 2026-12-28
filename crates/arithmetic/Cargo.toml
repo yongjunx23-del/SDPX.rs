@@ -11,8 +11,10 @@ num-traits = "0.2"
 serde = { version = "1", optional = true }
 
 [features]
+default = ["prec-768"]
+# Include 768-bit (`MpFloat<12>`) in executable frontends alongside (53, 128, 256, 512, 1024).
+prec-768 = []
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
-# Without it the executable frontends dispatch five widths (53, 128, 256, 512, 1024).
 all-precisions = []
 # Link a system (host-tuned, non-fat) GMP/MPFR instead of the vendored fat
 # build, whose x86_64 thresholds are Zen 1's on every Zen part. Opt-in:

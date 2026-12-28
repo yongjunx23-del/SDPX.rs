@@ -10,7 +10,8 @@ crate-type = ["cdylib"]
 sdpx-solver = { path = "../solver", default-features = false }
 sdpx-arithmetic = { path = "../arithmetic" }
 [features]
-default = []
+default = ["prec-768"]
+prec-768 = ["sdpx-arithmetic/prec-768"]
 # Opt in to every MPFR frontend precision (128..2048 in steps of 64).
 all-precisions = ["sdpx-arithmetic/all-precisions"]
 sdp-openblas = ["sdpx-solver/sdp-openblas"]
