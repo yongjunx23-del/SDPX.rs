@@ -245,6 +245,7 @@ impl<T: FloatT> Leaf<T> {
         regularize_count: &mut usize,
         split: bool,
         split_factor: bool,
+        active_split: Option<&std::sync::atomic::AtomicUsize>,
         source: Option<&Source<'_, T>>,
     ) -> Result<(), &'static str> {
         let g = self.ids.len();
@@ -355,18 +356,28 @@ impl<T: FloatT> Leaf<T> {
             // alone. A column's bits depend on neither its panel nor the
             // workers, so the choice is by width alone: Y keeps its bits at
             // every thread count.
-            let ways = if split_factor {
-                rayon::current_num_threads()
-            } else {
-                1
+            let panel_ways = || {
+                if split_factor {
+                    let total = rayon::current_num_threads();
+                    let active = active_split
+                        .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(1)
+                        .max(1);
+                    total.div_ceil(active).clamp(1, total)
+                } else {
+                    1
+                }
             };
             // The largest recursive update overwrites this many entries.
             // Every row split and every RHS panel can reuse the same storage.
-            let mut product = zeros(width.div_ceil(2) * self.coupled.len().min(Y_PANEL), ways);
+            let mut product = zeros(
+                width.div_ceil(2) * self.coupled.len().min(Y_PANEL),
+                panel_ways(),
+            );
             for (panel, columns) in self.coupled.chunks(Y_PANEL).enumerate() {
                 let first = panel * Y_PANEL;
                 let y = &mut self.y[first * width..(first + columns.len()) * width];
-                factor.forward_panel_rows(y, start, 0..width, ways, &mut product);
+                factor.forward_panel_rows(y, start, 0..width, panel_ways(), &mut product);
             }
         } else if split && width > 0 && posted {
             // One posted item per column block, so idle workers of the leaf
@@ -697,6 +708,9 @@ pub(super) fn contribution_product<T: FloatT>(
                         *v = -*v;
                     }
                 }
+                if z.capacity().saturating_mul(std::mem::size_of::<T>()) > (16 << 20) {
+                    *z = Vec::new();
+                }
             });
         }
         None => {
@@ -738,6 +752,9 @@ pub(super) fn contribution_product<T: FloatT>(
                     for v in &mut product {
                         *v = -*v;
                     }
+                }
+                if z.capacity().saturating_mul(std::mem::size_of::<T>()) > (16 << 20) {
+                    *z = Vec::new();
                 }
             });
         }

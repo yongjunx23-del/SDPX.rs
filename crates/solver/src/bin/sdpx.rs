@@ -17,6 +17,7 @@ use std::{
 const USAGE: &str = "SDPX — native conic solver (v1.0)\n\
 Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
                      [--threads N] [--quiet] [--summary-only]\n\
+                     [--feasibility-jump] [--find-dual-feasible]\n\
                      [--append-cuts FILE]... [--checkpoint FILE [--checkpoint-every N]]\n\
                      [--warm-checkpoint FILE [--warm-gap GAP]] [--restart FILE]\n\
 BITS defaults to wire precision for wire-encoded .sdpxb, or 53 (Float64) otherwise.\n\
@@ -52,6 +53,8 @@ struct Options {
     restart: Option<PathBuf>,
     quiet: bool,
     summary_only: bool,
+    feasibility_jump: bool,
+    find_dual_feasible: bool,
 }
 
 // Borrow large solution vectors so writing a point doesn't allocate a second
@@ -233,9 +236,11 @@ impl Write for Identity {
 /// One thread runs on the caller: a pool's extra thread would switch receipts
 /// of the single-threaded solve to CPU clocks (`receipt::cpu_clocks`).
 fn within_threads<R: Send>(threads: Option<u32>, f: impl FnOnce() -> R + Send) -> CliResult<R> {
+    let stack_bytes = sdpx_solver::algebra::min_worker_stack_bytes();
     Ok(match threads.filter(|&t| t > 1) {
         Some(threads) => rayon::ThreadPoolBuilder::new()
             .num_threads(threads as usize)
+            .stack_size(stack_bytes)
             .build()?
             .install(f),
         None => f(),
@@ -279,6 +284,8 @@ where
             }
             "--quiet" | "-q" => out.quiet = true,
             "--summary-only" => out.summary_only = true,
+            "--feasibility-jump" => out.feasibility_jump = true,
+            "--find-dual-feasible" => out.find_dual_feasible = true,
             "--precision" | "--threads" | "--settings" | "--output" | "--checkpoint"
             | "--checkpoint-every" | "--warm-checkpoint" | "--warm-gap" | "--restart"
             | "--append-cuts" => {
@@ -478,6 +485,12 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
             if options.quiet {
                 problem.settings.verbose = false;
             }
+            if options.feasibility_jump {
+                problem.settings.feasibility_jump = true;
+            }
+            if options.find_dual_feasible {
+                problem.settings.find_dual_feasible = true;
+            }
             if mpi.rank() == 0
                 && mpi.size() > 1
                 && !options.quiet
@@ -608,11 +621,11 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     Ok(if complete { 0 } else { 2 })
 }
 
-/// Keep the exact kernels' multi-megabyte scratch buffers on the heap: with
-/// glibc's default threshold each is an `mmap`/`munmap` pair, and every unmap
-/// in a many-threaded process costs a TLB shootdown (about 5% of an MPFR SDP
-/// solve at 32 threads). Explicit threshold or padding environment settings
-/// leave allocator tuning to glibc.
+/// Keep medium scratch buffers on the heap to avoid repeated `mmap`/`munmap`
+/// TLB shootdowns while returning large (`> 16 MiB`) transient slabs promptly
+/// so 64–128 glibc thread arenas do not hoard tens of gigabytes of dead heap.
+/// Explicit threshold, padding, or `GLIBC_TUNABLES` environment settings leave
+/// allocator tuning to glibc.
 fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -620,16 +633,43 @@ fn tune_allocator() {
             "MALLOC_MMAP_THRESHOLD_",
             "MALLOC_TRIM_THRESHOLD_",
             "MALLOC_TOP_PAD_",
+            "GLIBC_TUNABLES",
         ]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
         if !configured {
             // SAFETY: mallopt only adjusts allocator parameters; it is called
             // once, before any worker threads exist.
+            // Use a fixed 2 MiB M_MMAP_THRESHOLD (disabling glibc's dynamic
+            // escalation up to 32 MiB) plus M_ARENA_MAX = 16:
+            // - Sub-2 MiB per-thread scratch and residual vectors stay on the
+            //   fast heap (avoiding Linux 3.10 mmap_sem / TLB-shootdown
+            //   contention across 128 threads),
+            // - >= 2 MiB transient RNS/KKT/MPI slabs mmap/munmap cleanly back
+            //   to the OS instead of fragmenting non-main glibc 2.17 arenas,
+            // - Capping arenas to 16 prevents 128-thread processes from
+            //   accumulating multi-GiB dead heap across 100+ arenas.
+            const M_ARENA_MAX: libc::c_int = -8;
             unsafe {
-                libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
-                libc::mallopt(libc::M_TRIM_THRESHOLD, 256 << 20);
-                libc::mallopt(libc::M_TOP_PAD, 64 << 20);
+                let _ = libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
+                let _ = libc::mallopt(libc::M_TRIM_THRESHOLD, 2 << 20);
+                let _ = libc::mallopt(libc::M_TOP_PAD, 512 << 10);
+                if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+                    let _ = libc::mallopt(M_ARENA_MAX, 16);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Optional opt-in (`SDPX_DISABLE_THP=1`) to disable Transparent Huge Pages
+        // on kernels with `transparent_hugepage/defrag=[always]`. Off by default
+        // because 2 MiB hugepages substantially accelerate 50-150 GiB persistent
+        // KKT / Arrow leaf matrices once transient RNS buffers are pooled.
+        if std::env::var_os("SDPX_DISABLE_THP").is_some() {
+            const PR_SET_THP_DISABLE: libc::c_int = 41;
+            unsafe {
+                let _ = libc::prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
             }
         }
     }

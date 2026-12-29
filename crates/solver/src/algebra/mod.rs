@@ -25,6 +25,7 @@ pub use math_traits::*;
 pub use matrix_traits::*;
 pub(crate) use matrix_types::*;
 pub(crate) use scalarmath::*;
+pub use utils::min_worker_stack_bytes;
 pub(crate) use utils::*;
 pub(crate) use vecmath::add_assign;
 pub(crate) use vecmath::{fast_fma, ScaledNorm, VectorPoolGuard};

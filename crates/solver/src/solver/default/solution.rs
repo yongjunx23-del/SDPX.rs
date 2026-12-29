@@ -123,34 +123,29 @@ where
         }
     }
 
-    pub(crate) fn dual_jump(
-        &mut self,
+    /// Attempt to construct a certified corrected dual witness without mutating
+    /// `self.z` or `self.jump_certified_z` until collective acceptance via
+    /// [`Self::commit_dual_jump`].
+    pub(crate) fn try_dual_jump(
+        &self,
         data: &DefaultProblemData<T>,
         variables: &DefaultVariables<T>,
         settings: &DefaultSettings<T>,
-    ) -> bool {
+    ) -> Option<Vec<T>> {
         if data.P.nnz() > 0 {
-            return false;
+            return None;
         }
-        let Some((q, orig_cones, operator)) = &data.jump else {
-            return false;
-        };
+        let (q, orig_cones, operator) = data.jump.as_ref()?;
         let mut scratch = variables.copy_of();
-        let status = self.status;
-        self.status = SolverStatus::Solved;
-        self.reconstruct(data, &mut scratch, false);
-        self.status = status;
-        match operator.dual_jump(q, &self.z, orig_cones, settings.tol_feas) {
-            Some(z_corr) => {
-                self.z = z_corr.clone();
-                self.jump_certified_z = Some(z_corr);
-                true
-            }
-            None => {
-                self.jump_certified_z = None;
-                false
-            }
-        }
+        let mut tmp = DefaultSolution::new(self.x.len(), self.z.len());
+        tmp.status = SolverStatus::Solved;
+        tmp.reconstruct(data, &mut scratch, false);
+        operator.dual_jump(q, &tmp.z, orig_cones, settings.tol_feas)
+    }
+
+    pub(crate) fn commit_dual_jump(&mut self, z_corr: Vec<T>) {
+        self.z = z_corr.clone();
+        self.jump_certified_z = Some(z_corr);
     }
 
     pub(crate) fn finalize(&mut self, info: &DefaultInfo<T>) {

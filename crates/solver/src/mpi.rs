@@ -21,10 +21,22 @@ use std::sync::{
 };
 use std::thread::ThreadId;
 
-type MpiComm = *mut c_void;
-type MpiDatatype = *mut c_void;
-type MpiOp = *mut c_void;
-type MpiInfo = *mut c_void;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MpiComm {
+    Ptr(*mut c_void),
+    Int(c_int),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MpiDatatype {
+    Byte,
+    Double,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MpiOp {
+    Max,
+}
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -51,12 +63,7 @@ pub(crate) fn all_succeeded(value: bool) -> bool {
 }
 
 pub(crate) fn agree_signature(signature: [u8; 32]) -> bool {
-    let Some(world) = World::get() else {
-        return true;
-    };
-    let mut all = vec![0u8; world.size() * 32];
-    world.allgather_bytes(&signature, &mut all);
-    all.chunks_exact(32).all(|part| part == signature)
+    World::get().is_none_or(|world| world.agree_signature(signature))
 }
 
 /// Whether any rank holds `value` (identity in serial runs).
@@ -75,56 +82,316 @@ pub(crate) fn is_root() -> bool {
 }
 
 #[derive(Clone, Copy)]
+struct HandleFns<H: Copy + PartialEq> {
+    abort: unsafe extern "C" fn(H, c_int) -> c_int,
+    comm_size: unsafe extern "C" fn(H, *mut c_int) -> c_int,
+    comm_rank: unsafe extern "C" fn(H, *mut c_int) -> c_int,
+    comm_dup: unsafe extern "C" fn(H, *mut H) -> c_int,
+    comm_split: unsafe extern "C" fn(H, c_int, c_int, *mut H) -> c_int,
+    comm_split_type: unsafe extern "C" fn(H, c_int, c_int, H, *mut H) -> c_int,
+    comm_free: unsafe extern "C" fn(*mut H) -> c_int,
+    bcast: unsafe extern "C" fn(*mut c_void, c_int, H, c_int, H) -> c_int,
+    allgatherv: unsafe extern "C" fn(
+        *const c_void,
+        c_int,
+        H,
+        *mut c_void,
+        *const c_int,
+        *const c_int,
+        H,
+        H,
+    ) -> c_int,
+    alltoallv: unsafe extern "C" fn(
+        *const c_void,
+        *const c_int,
+        *const c_int,
+        H,
+        *mut c_void,
+        *const c_int,
+        *const c_int,
+        H,
+        H,
+    ) -> c_int,
+    allreduce: unsafe extern "C" fn(*const c_void, *mut c_void, c_int, H, H, H) -> c_int,
+    comm_world: H,
+    comm_null: H,
+    byte: H,
+    double: H,
+    max: H,
+    info_null: H,
+    shared_type: c_int,
+    in_place: *const c_void,
+}
+
+impl<H: Copy + PartialEq> HandleFns<H> {
+    #[inline]
+    fn dt(&self, ty: MpiDatatype) -> H {
+        match ty {
+            MpiDatatype::Byte => self.byte,
+            MpiDatatype::Double => self.double,
+        }
+    }
+
+    #[inline]
+    fn op(&self, op: MpiOp) -> H {
+        match op {
+            MpiOp::Max => self.max,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AbiFns {
+    Ptr(HandleFns<*mut c_void>),
+    Int(HandleFns<c_int>),
+}
+
+#[derive(Clone, Copy)]
 struct Fns {
     init_thread: unsafe extern "C" fn(*mut c_int, *mut *mut *mut u8, c_int, *mut c_int) -> c_int,
     initialized: unsafe extern "C" fn(*mut c_int) -> c_int,
     query_thread: unsafe extern "C" fn(*mut c_int) -> c_int,
     finalized: unsafe extern "C" fn(*mut c_int) -> c_int,
     finalize: unsafe extern "C" fn() -> c_int,
-    abort: unsafe extern "C" fn(MpiComm, c_int) -> c_int,
-    comm_size: unsafe extern "C" fn(MpiComm, *mut c_int) -> c_int,
-    comm_rank: unsafe extern "C" fn(MpiComm, *mut c_int) -> c_int,
-    comm_dup: unsafe extern "C" fn(MpiComm, *mut MpiComm) -> c_int,
-    comm_split: unsafe extern "C" fn(MpiComm, c_int, c_int, *mut MpiComm) -> c_int,
-    comm_split_type: unsafe extern "C" fn(MpiComm, c_int, c_int, MpiInfo, *mut MpiComm) -> c_int,
-    comm_free: unsafe extern "C" fn(*mut MpiComm) -> c_int,
-    bcast: unsafe extern "C" fn(*mut c_void, c_int, MpiDatatype, c_int, MpiComm) -> c_int,
-    allgatherv: unsafe extern "C" fn(
-        *const c_void,
-        c_int,
-        MpiDatatype,
-        *mut c_void,
-        *const c_int,
-        *const c_int,
-        MpiDatatype,
-        MpiComm,
-    ) -> c_int,
-    alltoallv: unsafe extern "C" fn(
-        *const c_void,
-        *const c_int,
-        *const c_int,
-        MpiDatatype,
-        *mut c_void,
-        *const c_int,
-        *const c_int,
-        MpiDatatype,
-        MpiComm,
-    ) -> c_int,
-    allreduce: unsafe extern "C" fn(
-        *const c_void,
-        *mut c_void,
-        c_int,
-        MpiDatatype,
-        MpiOp,
-        MpiComm,
-    ) -> c_int,
-    comm_world: MpiComm,
-    byte: MpiDatatype,
-    double: MpiDatatype,
-    max: MpiOp,
-    info_null: MpiInfo,
-    shared_type: c_int,
-    in_place: *const c_void,
+    abi: AbiFns,
+}
+
+impl Fns {
+    fn abi_name(&self) -> &'static str {
+        match self.abi {
+            AbiFns::Ptr(_) => "openmpi-ptr",
+            AbiFns::Int(_) => "mpich-int",
+        }
+    }
+
+    fn comm_world(&self) -> MpiComm {
+        match self.abi {
+            AbiFns::Ptr(h) => MpiComm::Ptr(h.comm_world),
+            AbiFns::Int(h) => MpiComm::Int(h.comm_world),
+        }
+    }
+
+    fn comm_null(&self) -> MpiComm {
+        match self.abi {
+            AbiFns::Ptr(h) => MpiComm::Ptr(h.comm_null),
+            AbiFns::Int(h) => MpiComm::Int(h.comm_null),
+        }
+    }
+
+    fn is_comm_null(&self, comm: MpiComm) -> bool {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => c.is_null() || c == h.comm_null,
+            (AbiFns::Int(h), MpiComm::Int(c)) => c == h.comm_null,
+            _ => true,
+        }
+    }
+
+    fn in_place(&self) -> *const c_void {
+        match self.abi {
+            AbiFns::Ptr(h) => h.in_place,
+            AbiFns::Int(h) => h.in_place,
+        }
+    }
+
+    unsafe fn abort(&self, comm: MpiComm, code: c_int) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe { (h.abort)(c, code) },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe { (h.abort)(c, code) },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn comm_size(&self, comm: MpiComm, size: *mut c_int) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe { (h.comm_size)(c, size) },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe { (h.comm_size)(c, size) },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn comm_rank(&self, comm: MpiComm, rank: *mut c_int) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe { (h.comm_rank)(c, rank) },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe { (h.comm_rank)(c, rank) },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn comm_dup(&self, comm: MpiComm) -> (c_int, MpiComm) {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => {
+                let mut out = h.comm_null;
+                let rc = unsafe { (h.comm_dup)(c, &mut out) };
+                (rc, MpiComm::Ptr(out))
+            }
+            (AbiFns::Int(h), MpiComm::Int(c)) => {
+                let mut out = h.comm_null;
+                let rc = unsafe { (h.comm_dup)(c, &mut out) };
+                (rc, MpiComm::Int(out))
+            }
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn comm_split(&self, comm: MpiComm, color: c_int, key: c_int) -> (c_int, MpiComm) {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => {
+                let mut out = h.comm_null;
+                let rc = unsafe { (h.comm_split)(c, color, key, &mut out) };
+                (rc, MpiComm::Ptr(out))
+            }
+            (AbiFns::Int(h), MpiComm::Int(c)) => {
+                let mut out = h.comm_null;
+                let rc = unsafe { (h.comm_split)(c, color, key, &mut out) };
+                (rc, MpiComm::Int(out))
+            }
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn comm_split_shared(&self, comm: MpiComm, key: c_int) -> (c_int, MpiComm) {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => {
+                let mut out = h.comm_null;
+                let rc = unsafe { (h.comm_split_type)(c, h.shared_type, key, h.info_null, &mut out) };
+                (rc, MpiComm::Ptr(out))
+            }
+            (AbiFns::Int(h), MpiComm::Int(c)) => {
+                let mut out = h.comm_null;
+                let rc = unsafe { (h.comm_split_type)(c, h.shared_type, key, h.info_null, &mut out) };
+                (rc, MpiComm::Int(out))
+            }
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn comm_free(&self, comm: &mut MpiComm) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe { (h.comm_free)(c) },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe { (h.comm_free)(c) },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn bcast(
+        &self,
+        buf: *mut c_void,
+        count: c_int,
+        datatype: MpiDatatype,
+        root: c_int,
+        comm: MpiComm,
+    ) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe { (h.bcast)(buf, count, h.dt(datatype), root, c) },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe { (h.bcast)(buf, count, h.dt(datatype), root, c) },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn allgatherv(
+        &self,
+        sendbuf: *const c_void,
+        sendcount: c_int,
+        sendtype: MpiDatatype,
+        recvbuf: *mut c_void,
+        recvcounts: *const c_int,
+        displs: *const c_int,
+        recvtype: MpiDatatype,
+        comm: MpiComm,
+    ) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe {
+                (h.allgatherv)(
+                    sendbuf,
+                    sendcount,
+                    h.dt(sendtype),
+                    recvbuf,
+                    recvcounts,
+                    displs,
+                    h.dt(recvtype),
+                    c,
+                )
+            },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe {
+                (h.allgatherv)(
+                    sendbuf,
+                    sendcount,
+                    h.dt(sendtype),
+                    recvbuf,
+                    recvcounts,
+                    displs,
+                    h.dt(recvtype),
+                    c,
+                )
+            },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn alltoallv(
+        &self,
+        sendbuf: *const c_void,
+        sendcounts: *const c_int,
+        sdispls: *const c_int,
+        sendtype: MpiDatatype,
+        recvbuf: *mut c_void,
+        recvcounts: *const c_int,
+        rdispls: *const c_int,
+        recvtype: MpiDatatype,
+        comm: MpiComm,
+    ) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe {
+                (h.alltoallv)(
+                    sendbuf,
+                    sendcounts,
+                    sdispls,
+                    h.dt(sendtype),
+                    recvbuf,
+                    recvcounts,
+                    rdispls,
+                    h.dt(recvtype),
+                    c,
+                )
+            },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe {
+                (h.alltoallv)(
+                    sendbuf,
+                    sendcounts,
+                    sdispls,
+                    h.dt(sendtype),
+                    recvbuf,
+                    recvcounts,
+                    rdispls,
+                    h.dt(recvtype),
+                    c,
+                )
+            },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
+
+    unsafe fn allreduce(
+        &self,
+        sendbuf: *const c_void,
+        recvbuf: *mut c_void,
+        count: c_int,
+        datatype: MpiDatatype,
+        op: MpiOp,
+        comm: MpiComm,
+    ) -> c_int {
+        match (self.abi, comm) {
+            (AbiFns::Ptr(h), MpiComm::Ptr(c)) => unsafe {
+                (h.allreduce)(sendbuf, recvbuf, count, h.dt(datatype), h.op(op), c)
+            },
+            (AbiFns::Int(h), MpiComm::Int(c)) => unsafe {
+                (h.allreduce)(sendbuf, recvbuf, count, h.dt(datatype), h.op(op), c)
+            },
+            _ => unreachable!("MPI handle ABI mismatch"),
+        }
+    }
 }
 
 // OpenMPI handles are pointers to exported objects. Do not guess integer
@@ -136,25 +403,7 @@ unsafe fn resolve_handle(lib: *mut c_void, variable: &str) -> Option<*mut c_void
     (!symbol.is_null()).then_some(symbol)
 }
 
-/// `MPI_COMM_WORLD`, `MPI_BYTE`, `MPI_DOUBLE`, `MPI_MAX`, `MPI_INFO_NULL` and
-/// `MPI_COMM_TYPE_SHARED` for the library's
-/// handle ABI. OpenMPI exports handles as global objects. The MPICH ABI
-/// (MPICH, Intel MPI, MVAPICH) uses fixed integer handles, carried here in the
-/// pointer-sized slot: x86_64 and AArch64 pass `int` arguments in the low half
-/// of a register, and handle outputs land in zero-initialized slots.
-unsafe fn handle_abi(lib: *mut c_void) -> Option<([*mut c_void; 5], c_int)> {
-    let ompi = [
-        "ompi_mpi_comm_world",
-        "ompi_mpi_byte",
-        "ompi_mpi_double",
-        "ompi_mpi_op_max",
-        "ompi_mpi_info_null",
-    ]
-    .map(|name| unsafe { resolve_handle(lib, name) });
-    if let [Some(comm), Some(byte), Some(double), Some(max), Some(info)] = ompi {
-        return Some(([comm, byte, double, max, info], 0));
-    }
-    // MPI_Get_library_version may be called before MPI_Init.
+unsafe fn library_version_string(lib: *mut c_void) -> Option<String> {
     let version = unsafe { dlsym(lib, c"MPI_Get_library_version".as_ptr()) };
     if version.is_null() {
         return None;
@@ -166,23 +415,11 @@ unsafe fn handle_abi(lib: *mut c_void) -> Option<([*mut c_void; 5], c_int)> {
     if unsafe { version(text.as_mut_ptr(), &mut len) } != MPI_SUCCESS {
         return None;
     }
-    let text = unsafe { std::ffi::CStr::from_ptr(text.as_ptr()) }.to_string_lossy();
-    ["MPICH", "Intel(R) MPI", "MVAPICH"]
-        .iter()
-        .any(|family| text.contains(family))
-        .then(|| {
-            (
-                [
-                    0x4400_0000usize,
-                    0x4c00_010d,
-                    0x4c00_080b,
-                    0x5800_0001,
-                    0x1c00_0000,
-                ]
-                .map(|h| h as *mut c_void),
-                1,
-            )
-        })
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(text.as_ptr()) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 macro_rules! sym {
@@ -195,7 +432,80 @@ macro_rules! sym {
     }};
 }
 
-fn load() -> Option<Fns> {
+unsafe fn resolve_abi_fns(lib: *mut c_void) -> Option<(AbiFns, Option<String>)> {
+    let ver = unsafe { library_version_string(lib) };
+    let ompi = [
+        "ompi_mpi_comm_world",
+        "ompi_mpi_comm_null",
+        "ompi_mpi_byte",
+        "ompi_mpi_double",
+        "ompi_mpi_op_max",
+        "ompi_mpi_info_null",
+    ]
+    .map(|name| unsafe { resolve_handle(lib, name) });
+    if let [Some(comm_world), Some(comm_null), Some(byte), Some(double), Some(max), Some(info_null)] =
+        ompi
+    {
+        return Some((
+            AbiFns::Ptr(HandleFns {
+                abort: sym!(lib, "MPI_Abort"),
+                comm_size: sym!(lib, "MPI_Comm_size"),
+                comm_rank: sym!(lib, "MPI_Comm_rank"),
+                comm_dup: sym!(lib, "MPI_Comm_dup"),
+                comm_split: sym!(lib, "MPI_Comm_split"),
+                comm_split_type: sym!(lib, "MPI_Comm_split_type"),
+                comm_free: sym!(lib, "MPI_Comm_free"),
+                bcast: sym!(lib, "MPI_Bcast"),
+                allgatherv: sym!(lib, "MPI_Allgatherv"),
+                alltoallv: sym!(lib, "MPI_Alltoallv"),
+                allreduce: sym!(lib, "MPI_Allreduce"),
+                comm_world,
+                comm_null,
+                byte,
+                double,
+                max,
+                info_null,
+                shared_type: 0,
+                in_place: 1usize as *const c_void,
+            }),
+            ver,
+        ));
+    }
+    let is_mpich = ver.as_deref().is_some_and(|text| {
+        ["MPICH", "Intel(R) MPI", "MVAPICH"]
+            .iter()
+            .any(|family| text.contains(family))
+    });
+    if !is_mpich {
+        return None;
+    }
+    Some((
+        AbiFns::Int(HandleFns {
+            abort: sym!(lib, "MPI_Abort"),
+            comm_size: sym!(lib, "MPI_Comm_size"),
+            comm_rank: sym!(lib, "MPI_Comm_rank"),
+            comm_dup: sym!(lib, "MPI_Comm_dup"),
+            comm_split: sym!(lib, "MPI_Comm_split"),
+            comm_split_type: sym!(lib, "MPI_Comm_split_type"),
+            comm_free: sym!(lib, "MPI_Comm_free"),
+            bcast: sym!(lib, "MPI_Bcast"),
+            allgatherv: sym!(lib, "MPI_Allgatherv"),
+            alltoallv: sym!(lib, "MPI_Alltoallv"),
+            allreduce: sym!(lib, "MPI_Allreduce"),
+            comm_world: 0x4400_0000,
+            comm_null: 0x0400_0000,
+            byte: 0x4c00_010d,
+            double: 0x4c00_080b,
+            max: 0x5800_0001,
+            info_null: 0x1c00_0000,
+            shared_type: 1,
+            in_place: usize::MAX as *const c_void,
+        }),
+        ver,
+    ))
+}
+
+fn load() -> Option<(Fns, String, Option<String>)> {
     #[cfg(target_os = "linux")]
     const NAMES: &[&str] = &["libmpi.so.40", "libmpi.so.12", "libmpi.so"];
     #[cfg(target_os = "macos")]
@@ -203,29 +513,29 @@ fn load() -> Option<Fns> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     const NAMES: &[&str] = &[];
     let debug = std::env::var_os("SDPX_MPI_DEBUG").is_some();
-    // Ranks launched via orted may not inherit the submitter's
-    // LD_LIBRARY_PATH, so plain sonames can fail to resolve even when the
-    // library exists. MPI_LIB (or SDPX_MPI_LIBDIR) gives an absolute dir to
-    // fall back to.
     // Prefer the library family of the launcher when several are installed:
     // an OpenMPI library under Hydra (Intel MPI, MPICH) or vice versa aborts.
     let mut names = NAMES.to_vec();
     if std::env::var_os("OMPI_COMM_WORLD_SIZE").is_none() {
         names.sort_by_key(|n| !n.contains(".so.12"));
     }
-    // Search explicit SDPX_MPI_LIBDIR / MPI_LIB directories FIRST (one
-    // directory at a time, preloading OpenMPI deps only when that directory
-    // actually provides a libmpi candidate) so an older distro libmpi never
-    // shadows the configured stack and unrelated dirs never pollute globals.
+    // Strict explicit-directory mode: when `SDPX_MPI_LIBDIR` is explicitly set
+    // and non-empty, search ONLY that directory so a misconfigured path never
+    // silently loads an unrelated system MPI library.
     let mut dirs: Vec<Option<String>> = Vec::new();
-    for var in ["SDPX_MPI_LIBDIR", "MPI_LIB"] {
-        if let Ok(dir) = std::env::var(var) {
-            if !dir.is_empty() && !dirs.iter().any(|d| d.as_deref() == Some(dir.as_str())) {
+    if let Ok(dir) = std::env::var("SDPX_MPI_LIBDIR") {
+        if !dir.is_empty() {
+            dirs.push(Some(dir));
+        }
+    }
+    if dirs.is_empty() {
+        if let Ok(dir) = std::env::var("MPI_LIB") {
+            if !dir.is_empty() {
                 dirs.push(Some(dir));
             }
         }
+        dirs.push(None);
     }
-    dirs.push(None);
     let mut candidates: Vec<(Option<String>, CString)> = Vec::new();
     for dir in &dirs {
         match dir {
@@ -306,7 +616,7 @@ fn load() -> Option<Fns> {
                 let _ = dlclose(lib);
                 continue;
             }
-            let Some((handles, shared_type)) = handle_abi(lib) else {
+            let Some((abi, ver)) = resolve_abi_fns(lib) else {
                 if debug {
                     eprintln!("mpi: {} has an unknown handle ABI", name.to_string_lossy());
                 }
@@ -320,29 +630,11 @@ fn load() -> Option<Fns> {
                     query_thread: sym!(lib, "MPI_Query_thread"),
                     finalized: sym!(lib, "MPI_Finalized"),
                     finalize: sym!(lib, "MPI_Finalize"),
-                    abort: sym!(lib, "MPI_Abort"),
-                    comm_size: sym!(lib, "MPI_Comm_size"),
-                    comm_rank: sym!(lib, "MPI_Comm_rank"),
-                    comm_dup: sym!(lib, "MPI_Comm_dup"),
-                    comm_split: sym!(lib, "MPI_Comm_split"),
-                    comm_split_type: sym!(lib, "MPI_Comm_split_type"),
-                    comm_free: sym!(lib, "MPI_Comm_free"),
-                    bcast: sym!(lib, "MPI_Bcast"),
-                    allgatherv: sym!(lib, "MPI_Allgatherv"),
-                    alltoallv: sym!(lib, "MPI_Alltoallv"),
-                    allreduce: sym!(lib, "MPI_Allreduce"),
-                    comm_world: handles[0],
-                    byte: handles[1],
-                    double: handles[2],
-                    max: handles[3],
-                    info_null: handles[4],
-                    shared_type,
-                    // The two handle ABIs identified above use different MPI_IN_PLACE sentinels.
-                    in_place: if shared_type == 0 { 1usize } else { usize::MAX } as *const c_void,
+                    abi,
                 })
             })();
             if let Some(fns) = resolved {
-                return Some(fns);
+                return Some((fns, name.to_string_lossy().into_owned(), ver));
             }
             if debug {
                 eprintln!(
@@ -472,10 +764,7 @@ impl MpiContext {
     /// Compare a caller-computed SHA-256 identity across all ranks. The
     /// digest covers configuration or input, not the local filesystem path.
     pub fn agree_signature(self, signature: [u8; 32]) -> bool {
-        let Some(world) = self.0 else { return true };
-        let mut all = vec![0u8; world.size() * 32];
-        world.allgather_bytes(&signature, &mut all);
-        all.chunks_exact(32).all(|part| part == signature)
+        self.0.is_none_or(|world| world.agree_signature(signature))
     }
 
     /// Abort a distributed application after a failure that prevents stage
@@ -543,7 +832,7 @@ fn activation_failed_with_abort(
     );
     // MPI_Abort is collective at the job/runtime level and prevents peers
     // from entering a later collective after this rank rejects activation.
-    let rc = unsafe { (fns.abort)(comm, 1) };
+    let rc = unsafe { fns.abort(comm, 1) };
     if rc != MPI_SUCCESS {
         eprintln!("mpi: MPI_Abort returned error code {rc}");
     }
@@ -561,6 +850,12 @@ extern "C" fn finalize_owned_world() {
 }
 
 impl World {
+    pub(crate) fn agree_signature(&self, signature: [u8; 32]) -> bool {
+        let mut all = vec![0u8; self.size() * 32];
+        self.allgather_bytes(&signature, &mut all);
+        all.chunks_exact(32).all(|part| part == signature)
+    }
+
     pub(crate) fn all_true(&self, value: bool) -> bool {
         self.allreduce_max_f64(if value { 0.0 } else { 1.0 }) == 0.0
     }
@@ -584,8 +879,8 @@ impl World {
             }
             return None;
         }
-        let fns = match load() {
-            Some(f) => f,
+        let (fns, lib_path, lib_ver) = match load() {
+            Some(loaded) => loaded,
             None => {
                 if debug {
                     eprintln!("mpi: dlopen/symbol resolution failed");
@@ -593,22 +888,16 @@ impl World {
                 return activation_failed(
                     advertised,
                     requested,
-                    "MPI library or required OpenMPI symbols unavailable",
+                    "MPI library or required MPI symbols unavailable",
                 );
             }
         };
-        if debug {
-            eprintln!("mpi: library loaded");
-        }
         let mut flag = 0;
         if unsafe { (fns.initialized)(&mut flag) } != MPI_SUCCESS {
             return activation_failed(advertised, requested, "MPI_Initialized returned an error");
         }
         let mut owns_init = false;
         if flag == 0 {
-            // MPI_THREAD_MULTIPLE: sampled linear gathers may run inside
-            // `pool.install(...)` and panic hooks may invoke MPI_Abort from
-            // worker threads while another thread is in a collective.
             let mut provided = 0;
             let rc = unsafe {
                 (fns.init_thread)(
@@ -644,27 +933,25 @@ impl World {
                 "MPI thread level is below MPI_THREAD_MULTIPLE",
             );
         }
+        let comm_world = fns.comm_world();
         let (mut size, mut rank) = (0, 0);
         unsafe {
-            if (fns.comm_size)(fns.comm_world, &mut size) != MPI_SUCCESS
-                || (fns.comm_rank)(fns.comm_world, &mut rank) != MPI_SUCCESS
+            if fns.comm_size(comm_world, &mut size) != MPI_SUCCESS
+                || fns.comm_rank(comm_world, &mut rank) != MPI_SUCCESS
             {
                 return activation_failed_with_abort(
                     &fns,
-                    fns.comm_world,
+                    comm_world,
                     advertised,
                     requested,
                     "MPI_Comm_size/ MPI_Comm_rank returned an error",
                 );
             }
         }
-        if debug {
-            eprintln!("mpi: size={size} rank={rank}");
-        }
         if size < 1 || rank < 0 || rank >= size {
             return activation_failed_with_abort(
                 &fns,
-                fns.comm_world,
+                comm_world,
                 advertised,
                 requested,
                 "MPI returned an invalid rank/size",
@@ -689,53 +976,51 @@ impl World {
         }
         // A node's allocation is shared only by ranks on that node, not by
         // the complete world. Query MPI's shared-memory communicator once.
-        let mut local = std::ptr::null_mut();
-        if unsafe {
-            (fns.comm_split_type)(
-                fns.comm_world,
-                fns.shared_type,
-                rank,
-                fns.info_null,
-                &mut local,
-            )
-        } != MPI_SUCCESS
-        {
+        let (rc, mut local) = unsafe { fns.comm_split_shared(comm_world, rank) };
+        if rc != MPI_SUCCESS || fns.is_comm_null(local) {
             return activation_failed_with_abort(
                 &fns,
-                fns.comm_world,
+                comm_world,
                 advertised,
                 requested,
                 "MPI_Comm_split_type returned an error",
             );
         }
         let mut local_size = 0;
-        let rc = unsafe { (fns.comm_size)(local, &mut local_size) };
+        let rc = unsafe { fns.comm_size(local, &mut local_size) };
         if rc != MPI_SUCCESS || !(1..=size).contains(&local_size) {
             return activation_failed_with_abort(
                 &fns,
-                fns.comm_world,
+                comm_world,
                 advertised,
                 requested,
                 "MPI returned an invalid node-local size",
             );
         }
-        if unsafe { (fns.comm_free)(&mut local) } != MPI_SUCCESS {
+        if unsafe { fns.comm_free(&mut local) } != MPI_SUCCESS {
             return activation_failed_with_abort(
                 &fns,
-                fns.comm_world,
+                comm_world,
                 advertised,
                 requested,
                 "MPI_Comm_free returned an error",
             );
         }
-        if debug {
-            eprintln!("mpi: local_size={local_size}");
+        if debug && rank == 0 {
+            let ver_line = lib_ver
+                .as_deref()
+                .and_then(|s| s.lines().next())
+                .unwrap_or("unknown");
+            eprintln!(
+                "mpi: loaded={lib_path} abi={} thread_level={provided} size={size} local_size={local_size} version=\"{ver_line}\"",
+                fns.abi_name()
+            );
         }
-        let mut comm = std::ptr::null_mut();
-        if unsafe { (fns.comm_dup)(fns.comm_world, &mut comm) } != MPI_SUCCESS {
+        let (rc, comm) = unsafe { fns.comm_dup(comm_world) };
+        if rc != MPI_SUCCESS || fns.is_comm_null(comm) {
             return activation_failed_with_abort(
                 &fns,
-                fns.comm_world,
+                comm_world,
                 advertised,
                 requested,
                 "MPI_Comm_dup returned an error",
@@ -758,7 +1043,7 @@ impl World {
             // MPI remains responsible for finalization.
             let rc = unsafe { atexit(finalize_owned_world) };
             if rc != MPI_SUCCESS {
-                let abort_rc = unsafe { (world.fns.abort)(world.fns.comm_world, 1) };
+                let abort_rc = unsafe { world.fns.abort(world.fns.comm_world(), 1) };
                 if abort_rc != MPI_SUCCESS {
                     eprintln!("mpi: MPI_Abort returned error code {abort_rc}");
                 }
@@ -830,7 +1115,7 @@ impl World {
             return;
         }
         let mut owned = self.comm;
-        let rc = unsafe { (self.fns.comm_free)(&mut owned) };
+        let rc = unsafe { self.fns.comm_free(&mut owned) };
         if rc != MPI_SUCCESS {
             self.abort("MPI_Comm_free failed during owned shutdown");
         }
@@ -858,7 +1143,7 @@ impl World {
                     "mpi: cannot query MPI_Finalized while aborting (rc={finalized_rc}); attempting MPI_Abort"
                 );
             }
-            let rc = unsafe { (self.fns.abort)(self.fns.comm_world, 1) };
+            let rc = unsafe { self.fns.abort(self.fns.comm_world(), 1) };
             if rc != MPI_SUCCESS {
                 eprintln!("mpi: MPI_Abort returned error code {rc}");
             }
@@ -881,10 +1166,10 @@ impl World {
         let _guard = CollectiveGuard::enter(self);
         let mut byte = u8::from(value);
         let rc = unsafe {
-            (self.fns.bcast)(
+            self.fns.bcast(
                 (&mut byte as *mut u8).cast::<c_void>(),
                 1,
-                self.fns.byte,
+                MpiDatatype::Byte,
                 root as c_int,
                 self.comm,
             )
@@ -904,15 +1189,14 @@ impl World {
             c_int::try_from(color).unwrap_or_else(|_| self.abort("MPI_Comm_split color overflow"));
         let key_i =
             c_int::try_from(key).unwrap_or_else(|_| self.abort("MPI_Comm_split key overflow"));
-        let mut sub = std::ptr::null_mut();
-        let rc = unsafe { (self.fns.comm_split)(self.comm, color_i, key_i, &mut sub) };
-        if rc != MPI_SUCCESS || sub.is_null() {
+        let (rc, sub) = unsafe { self.fns.comm_split(self.comm, color_i, key_i) };
+        if rc != MPI_SUCCESS || self.fns.is_comm_null(sub) {
             self.abort("MPI_Comm_split failed");
         }
         let (mut sub_size, mut sub_rank) = (0, 0);
         unsafe {
-            if (self.fns.comm_size)(sub, &mut sub_size) != MPI_SUCCESS
-                || (self.fns.comm_rank)(sub, &mut sub_rank) != MPI_SUCCESS
+            if self.fns.comm_size(sub, &mut sub_size) != MPI_SUCCESS
+                || self.fns.comm_rank(sub, &mut sub_rank) != MPI_SUCCESS
             {
                 self.abort("MPI_Comm_size/rank failed on split communicator");
             }
@@ -971,14 +1255,14 @@ impl World {
         };
         let _guard = CollectiveGuard::enter(self);
         let rc = unsafe {
-            (self.fns.allgatherv)(
+            self.fns.allgatherv(
                 sptr,
                 n_i32,
-                self.fns.byte,
+                MpiDatatype::Byte,
                 rptr,
                 counts.as_ptr(),
                 displs.as_ptr(),
-                self.fns.byte,
+                MpiDatatype::Byte,
                 self.comm,
             )
         };
@@ -1002,7 +1286,7 @@ impl World {
     ) {
         let _guard = CollectiveGuard::enter(self);
         let timer = crate::receipt::start();
-        let rc = (self.fns.alltoallv)(
+        let rc = self.fns.alltoallv(
             send_ptr,
             sendcounts.as_ptr(),
             sdispls.as_ptr(),
@@ -1137,7 +1421,7 @@ impl World {
                 recv_ptr,
                 &rc_v,
                 &rd,
-                self.fns.byte,
+                MpiDatatype::Byte,
                 "MPI_Alltoallv (tiles wire) failed",
             );
         }
@@ -1193,7 +1477,7 @@ impl World {
             // SAFETY: same native types and integer bounds as gather_direct.
             // MPI completes before this slice can be accessed again.
             let rc = unsafe {
-                (self.fns.bcast)(
+                self.fns.bcast(
                     part.as_mut_ptr().cast(),
                     (part.len() * units) as c_int,
                     datatype,
@@ -1275,21 +1559,20 @@ impl World {
         local: std::ops::Range<usize>,
         ranges: &[(usize, usize)],
     ) {
+        let (dst, n) = ranges[self.rank()];
+        assert_eq!(local.len(), n);
+        if n != 0 && dst != local.start {
+            buf.copy_within(local, dst);
+        }
         if let Some(ty) = self.direct_type::<T>() {
-            let (dst, n) = ranges[self.rank()];
-            assert_eq!(local.len(), n);
-            if n != 0 && dst != local.start {
-                buf.copy_within(local, dst);
-            }
             self.gather_direct(None, ranges, buf, ty);
             return;
         }
-        let len = local.len();
         self.gather_with(
-            len,
+            n,
             true,
             |out, bytes, width| {
-                for (i, value) in out[local.clone()].iter().copied().enumerate() {
+                for (i, value) in out[dst..dst + n].iter().copied().enumerate() {
                     if !value.write_wire(&mut bytes[i * width..(i + 1) * width]) {
                         self.abort("wire encoding failed");
                     }
@@ -1304,9 +1587,9 @@ impl World {
     /// buffer. Only homogeneous jobs on the same ABI send native MP limbs.
     fn direct_type<T: Scalar>(&self) -> Option<(MpiDatatype, usize)> {
         if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-            Some((self.fns.double, 1))
+            Some((MpiDatatype::Double, 1))
         } else if self.native_limbs && native_mp::<T>() {
-            Some((self.fns.byte, std::mem::size_of::<T>()))
+            Some((MpiDatatype::Byte, std::mem::size_of::<T>()))
         } else {
             None
         }
@@ -1344,7 +1627,7 @@ impl World {
             }
             let empty = 0.0f64;
             let send = match segment {
-                None => self.fns.in_place,
+                None => self.fns.in_place(),
                 Some(_) if lens[rank] == 0 => (&empty as *const f64).cast(),
                 Some(src) => src[start.saturating_sub(mine)..].as_ptr().cast(),
             };
@@ -1360,7 +1643,7 @@ impl World {
             // slot. Each disjoint intersection is inside dst. Allgatherv
             // blocks until the original typed values have been delivered.
             let rc = unsafe {
-                (self.fns.allgatherv)(
+                self.fns.allgatherv(
                     send,
                     lens[rank],
                     datatype,
@@ -1474,14 +1757,14 @@ impl World {
                 };
                 let timer = crate::receipt::start();
                 let rc = unsafe {
-                    (self.fns.allgatherv)(
+                    self.fns.allgatherv(
                         send_buffer.cast(),
                         send_count,
-                        self.fns.byte,
+                        MpiDatatype::Byte,
                         recv_buffer.cast(),
                         scratch.lens.as_ptr(),
                         scratch.displs.as_ptr(),
-                        self.fns.byte,
+                        MpiDatatype::Byte,
                         self.comm,
                     )
                 };
@@ -1664,7 +1947,7 @@ impl World {
                     } else {
                         sc.recv_bytes.as_mut_ptr().cast::<c_void>()
                     };
-                    (send, recv, self.fns.byte)
+                    (send, recv, MpiDatatype::Byte)
                 };
                 unsafe {
                     self.alltoallv_raw(
@@ -1783,12 +2066,12 @@ impl World {
         let mut out = 0.0f64;
         let timer = crate::receipt::start();
         let rc = unsafe {
-            (self.fns.allreduce)(
+            self.fns.allreduce(
                 (&v as *const f64).cast::<c_void>(),
                 (&mut out as *mut f64).cast::<c_void>(),
                 1,
-                self.fns.double,
-                self.fns.max,
+                MpiDatatype::Double,
+                MpiOp::Max,
                 self.comm,
             )
         };
@@ -1942,10 +2225,10 @@ impl Drop for SubComm {
         }
         let mut finalized = 0;
         let rc = unsafe { (self.0.fns.finalized)(&mut finalized) };
-        if rc == MPI_SUCCESS && finalized == 0 && !self.0.comm.is_null() {
+        if rc == MPI_SUCCESS && finalized == 0 && !self.0.fns.is_comm_null(self.0.comm) {
             let mut comm = self.0.comm;
-            let _ = unsafe { (self.0.fns.comm_free)(&mut comm) };
-            self.0.comm = std::ptr::null_mut();
+            let _ = unsafe { self.0.fns.comm_free(&mut comm) };
+            self.0.comm = self.0.fns.comm_null();
         }
     }
 }

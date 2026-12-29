@@ -2556,6 +2556,18 @@ impl<T: FloatT> PsdBlock<T> {
         offset: usize,
         columns: Range<usize>,
     ) {
+        self.scatter_schur_columns_from(&self.schur_values, values, offset, columns);
+    }
+
+    /// Like [`Self::scatter_schur_columns`], reading the full packed upper
+    /// triangle of this block from `src`.
+    pub(super) fn scatter_schur_columns_from(
+        &self,
+        src: &[T],
+        values: &mut [T],
+        offset: usize,
+        columns: Range<usize>,
+    ) {
         let first = self
             .schur_columns
             .partition_point(|&c| self.columns[c as usize].index < columns.start);
@@ -2567,7 +2579,60 @@ impl<T: FloatT> PsdBlock<T> {
             for &m in &self.schur_columns[..=t] {
                 let (b, a) = (c.max(m as usize), c.min(m as usize));
                 let position = self.columns[b].schur_position(&self.columns[a], a);
-                values[position - offset] += self.schur_values[triangular_number(b) + a];
+                values[position - offset] += src[triangular_number(b) + a];
+            }
+        }
+    }
+
+    /// Publish entries from a contiguous sub-slice `slab` covering packed
+    /// upper-triangle indices `slab_off..slab_off + slab.len()` into one
+    /// disjoint range of destination CSC columns.
+    pub(super) fn scatter_schur_columns_range(
+        &self,
+        slab: &[T],
+        slab_off: usize,
+        values: &mut [T],
+        offset: usize,
+        columns: Range<usize>,
+    ) {
+        if slab.is_empty() {
+            return;
+        }
+        let slab_end = slab_off + slab.len();
+        // Exact packed-triangle row bounds `[b_lo, b_hi]` whose rows intersect
+        // `[slab_off, slab_end)`: any pair with `max(c, m) < b_lo` or `> b_hi`
+        // lies strictly outside this slab.
+        let tri_row = |idx: usize| -> usize {
+            let mut b = ((((idx as f64) * 2.0).sqrt()).floor() as usize).saturating_sub(1);
+            while triangular_number(b + 1) <= idx {
+                b += 1;
+            }
+            b
+        };
+        let b_lo = tri_row(slab_off);
+        let b_hi = tri_row(slab_end - 1);
+        let first = self
+            .schur_columns
+            .partition_point(|&c| self.columns[c as usize].index < columns.start);
+        let end = self
+            .schur_columns
+            .partition_point(|&c| self.columns[c as usize].index < columns.end);
+        for t in first..end {
+            let c = self.schur_columns[t] as usize;
+            if c > b_hi {
+                continue;
+            }
+            for &m in &self.schur_columns[..=t] {
+                let mu = m as usize;
+                let (b, a) = if c >= mu { (c, mu) } else { (mu, c) };
+                if b < b_lo || b > b_hi {
+                    continue;
+                }
+                let idx = triangular_number(b) + a;
+                if idx >= slab_off && idx < slab_end {
+                    let position = self.columns[b].schur_position(&self.columns[a], a);
+                    values[position - offset] += slab[idx - slab_off];
+                }
             }
         }
     }
@@ -2630,7 +2695,15 @@ impl<T: FloatT> PsdBlock<T> {
     }
 
     pub(super) fn set_factors(&mut self, r: &Matrix<T>, rinv: &Matrix<T>) {
-        self.Rinv.copy_from_slice(rinv.data());
+        // Release dynamic per-iteration residue caches only when the scaling
+        // factor actually changed (preserving cache hits on same-iteration
+        // regularization retries). Constant caches (`mpfr_a_cache`) stay intact.
+        if self.Rinv.data() != rinv.data() {
+            self.rinv_cache.clear();
+            self.g_cache.clear();
+            self.ginv_cache.clear();
+            self.Rinv.copy_from_slice(rinv.data());
+        }
         // A lower bound on cond₂(R). If squaring already loses all
         // significant digits, a rounded G = RRᵀ can be singular even
         // though R is invertible. Reuse the two-congruence action then.

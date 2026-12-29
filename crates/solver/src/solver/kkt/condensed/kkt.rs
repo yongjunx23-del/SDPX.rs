@@ -1069,13 +1069,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         let mut active_psd = false;
         self.parallel_assembly = self.pool.is_some()
-            && self.blocks.iter().all(|block| match &block.scaling {
-                Scaling::Psd(p) => {
-                    active_psd |= !p.columns.is_empty();
-                    p.schur_values.len() == triangular_number(p.columns.len())
-                }
-                _ => true,
-            })
+            && self
+                .blocks
+                .iter()
+                .enumerate()
+                .all(|(idx, block)| match &block.scaling {
+                    Scaling::Psd(p) => {
+                        active_psd |= !p.columns.is_empty();
+                        !self.owns_psd_block(idx)
+                            || p.schur_values.len() == triangular_number(p.columns.len())
+                    }
+                    _ => true,
+                })
             && active_psd;
         let inner_sampled = self.inner_sampled;
         let pool = &self.pool;

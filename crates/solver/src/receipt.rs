@@ -81,10 +81,14 @@ pub fn memory_mark(label: &str) {
 
 /// Return free arena pages to the system (glibc `malloc_trim(0)`; Linux
 /// only) at an iteration start once RSS is 256 MiB above the last trim, or
-/// above zero at a solve's `first` iteration.
-pub fn trim_heap(first: bool) {
+/// above zero at a solve's `first` iteration. When RSS has risen by at least
+/// 512 MiB since the previous trim (not on `first`), `drop_caches` runs first
+/// to release idle thread-local scratch pools before trimming the heap.
+pub fn trim_heap_with_caches(first: bool, drop_caches: impl FnOnce()) {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    let _ = first;
+    {
+        let _ = (first, drop_caches);
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -98,6 +102,9 @@ pub fn trim_heap(first: bool) {
         let mark = if first { 0 } else { TRIMMED.load(Relaxed) };
         if rss < mark + (256 << 20) {
             return;
+        }
+        if !first && rss >= mark.saturating_add(512 << 20) {
+            drop_caches();
         }
         // SAFETY: malloc_trim only releases free memory.
         unsafe {

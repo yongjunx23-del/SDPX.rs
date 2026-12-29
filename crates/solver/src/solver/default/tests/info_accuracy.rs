@@ -1,6 +1,6 @@
 use super::*;
 use crate::solver::cones::{CompositeCone, SupportedConeT};
-use num_traits::FromPrimitive;
+use num_traits::{FromPrimitive, One, Zero};
 use sdpx_arithmetic::{Bits256, Scalar};
 
 fn settings<T: FloatT>() -> DefaultSettings<T> {
@@ -585,5 +585,212 @@ fn infeasibility_predicate_is_scale_invariant_and_rejects_bounded_restart_ray() 
                 "invalid dual ray must be rejected at scale 2^{exp}, equil={equil}"
             );
         }
+    }
+}
+
+#[test]
+fn feasibility_jump_certifies_rays_without_false_positives() {
+    use crate::solver::core::IPSolver;
+    use sdpx_arithmetic::Bits512;
+
+    // 1. High-precision (Bits512) ray check: standard check_convergence_full
+    // requires κ/τ > 1000 / tol_ktratio (~1e80), whereas feasibility_jump stops
+    // as soon as κ/τ > 1e4 and the Farkas ray meets `tol_feas` (1e-25).
+    {
+        let mut s = settings::<Bits512>();
+        s.tol_feas = Bits512::from_f64(1e-25).unwrap();
+        s.feasibility_jump = true;
+        let zero = Bits512::zero();
+        let one = Bits512::one();
+        let two = Bits512::from_f64(2.0).unwrap();
+        let p = CscMatrix::zeros((1, 1));
+        let q = [-one];
+        let a = CscMatrix::from(&[[-two]]);
+        let b = [zero];
+        let cones = [SupportedConeT::NonnegativeConeT(1)];
+        let mut data = DefaultProblemData::new(&p, &q, &a, &b, &cones, &s);
+        let vars = DefaultVariables {
+            x: vec![one],
+            s: vec![two],
+            z: vec![zero],
+            τ: Bits512::from_f64(1e-6).unwrap(),
+            κ: one, // κ/τ = 1e6 >> 1e4, far below 1e80
+            fixed_tau: false,
+        };
+        let mut res = DefaultResiduals::new(1, 1);
+        res.update(&vars, &data);
+        let mut inf = DefaultInfo::new();
+        inf.update(&mut data, &vars, &res, &Timers::default());
+        inf.check_convergence_full(&s);
+        assert_eq!(
+            inf.status,
+            SolverStatus::Unsolved,
+            "standard check_convergence_full should not stop yet at ktratio=1e6"
+        );
+        assert_eq!(
+            inf.check_feasibility_jump(&s, Bits512::from_f64(1e5).unwrap()),
+            Some(SolverStatus::DualInfeasible),
+            "feasibility_jump must accept exact dual ray when ktratio is diverging above 1e4"
+        );
+        // Must reject when ktratio is shrinking (defeats Counterexamples A & B!).
+        assert_eq!(
+            inf.check_feasibility_jump(&s, Bits512::from_f64(1e7).unwrap()),
+            None,
+            "feasibility_jump must reject non-increasing ktratio"
+        );
+
+        // Must reject when ktratio <= 1e4 even if ray is exact.
+        let mut vars_low_kt = vars.copy_of();
+        vars_low_kt.τ = Bits512::from_f64(1e-3).unwrap();
+        res.update(&vars_low_kt, &data);
+        let mut inf_low = DefaultInfo::new();
+        inf_low.update(&mut data, &vars_low_kt, &res, &Timers::default());
+        assert_eq!(inf_low.check_feasibility_jump(&s, Bits512::one()), None);
+
+        // Must reject when ray residual exceeds tol_feas.
+        let mut vars_bad = vars.copy_of();
+        vars_bad.s[0] = two + Bits512::from_f64(1e-20).unwrap();
+        res.update(&vars_bad, &data);
+        let mut inf_bad = DefaultInfo::new();
+        inf_bad.update(&mut data, &vars_bad, &res, &Timers::default());
+        assert_eq!(
+            inf_bad.check_feasibility_jump(&s, Bits512::from_f64(1e5).unwrap()),
+            None
+        );
+
+        // NaN masking regression: overflowing Ax + s with P = 0 must NOT yield finite zero!
+        let mut s_f64 = settings::<f64>();
+        s_f64.feasibility_jump = true;
+        let p0 = CscMatrix::zeros((1, 1));
+        let q0 = [-1.0];
+        let a0 = CscMatrix::from(&[[1e308], [1e308]]);
+        let b0 = [0.0, 0.0];
+        let c0 = [SupportedConeT::NonnegativeConeT(2)];
+        let mut d0 = DefaultProblemData::new(&p0, &q0, &a0, &b0, &c0, &s_f64);
+        let v_ovf = DefaultVariables {
+            x: vec![2.0],
+            s: vec![1.0, 1.0],
+            z: vec![0.0, 0.0],
+            τ: 1e-6,
+            κ: 1.0,
+            fixed_tau: false,
+        };
+        let mut r0 = DefaultResiduals::new(1, 2);
+        r0.update(&v_ovf, &d0);
+        let mut inf_ovf = DefaultInfo::new();
+        inf_ovf.update(&mut d0, &v_ovf, &r0, &Timers::default());
+        assert!(
+            !inf_ovf.dinf_cert_ratio.is_finite(),
+            "overflowing Ax+s must not mask NaN to 0"
+        );
+        assert_eq!(inf_ovf.check_feasibility_jump(&s_f64, 1e5), None);
+
+        // Codex short-row cancellation counterexample (H = 2^60):
+        // sequential `Ax + s` cancels `[1, H, -H]·[1,1,1] + 1` to 0, yet `z = [1, 1]`
+        // is an exact dual-feasible witness! `verify_feasibility_jump_exact` MUST reject it!
+        {
+            let h = 2.0f64.powi(60);
+            let p_c = CscMatrix::zeros((3, 3));
+            let q_c = [-1.0, 0.0, 0.0];
+            let a_c = CscMatrix::from(&[[1.0, h, -h], [0.0, -h, h]]);
+            let b_c = [0.0, 0.0];
+            let c_c = [SupportedConeT::NonnegativeConeT(2)];
+            let mut d_c = DefaultProblemData::new(&p_c, &q_c, &a_c, &b_c, &c_c, &s_f64);
+            let v_c = DefaultVariables {
+                x: vec![1.0, 1.0, 1.0],
+                s: vec![1.0, 1.0],
+                z: vec![2.0f64.powi(-20), 2.0f64.powi(-20)],
+                τ: 2.0f64.powi(-20),
+                κ: 1.0,
+                fixed_tau: false,
+            };
+            let mut r_c = DefaultResiduals::new(3, 2);
+            r_c.update(&v_c, &d_c);
+            let mut inf_c = DefaultInfo::new();
+            inf_c.update(&mut d_c, &v_c, &r_c, &Timers::default());
+            assert!(
+                !inf_c.verify_feasibility_jump_exact(
+                    &d_c,
+                    &v_c,
+                    &r_c,
+                    &s_f64,
+                    SolverStatus::DualInfeasible,
+                ),
+                "exact ray verifier must reject short-row sequential cancellation"
+            );
+        }
+
+        // Backward serialization compatibility: default feasibility_jump = false is omitted.
+        #[cfg(feature = "serde")]
+        {
+            let def_json = serde_json::to_value(&DefaultSettings::<f64>::default()).unwrap();
+            assert!(def_json.get("feasibility_jump").is_none());
+        }
+    }
+
+    // 2. End-to-end bounded LP with extreme initial_tau = 1e-12 (starting κ/τ = 1e24):
+    // feasibility_jump must NEVER falsely declare infeasibility on a solvable LP.
+    {
+        let mut s = settings::<Bits256>();
+        s.tol_feas = Bits256::from_f64(1e-20).unwrap();
+        s.tol_gap_abs = Bits256::from_f64(1e-20).unwrap();
+        s.tol_gap_rel = Bits256::from_f64(1e-20).unwrap();
+        s.initial_tau = Bits256::from_f64(1e-12).unwrap();
+        s.feasibility_jump = true;
+        let p = CscMatrix::zeros((2, 2));
+        let q = [Bits256::from_f64(1.0).unwrap(), Bits256::from_f64(2.0).unwrap()];
+        let a = CscMatrix::from(&[
+            [Bits256::from_f64(-1.0).unwrap(), Bits256::from_f64(0.0).unwrap()],
+            [Bits256::from_f64(0.0).unwrap(), Bits256::from_f64(-1.0).unwrap()],
+            [Bits256::from_f64(-1.0).unwrap(), Bits256::from_f64(-1.0).unwrap()],
+        ]);
+        let b = [
+            Bits256::from_f64(0.0).unwrap(),
+            Bits256::from_f64(0.0).unwrap(),
+            Bits256::from_f64(-3.0).unwrap(),
+        ];
+        let cones = [SupportedConeT::NonnegativeConeT(3)];
+        let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, s).unwrap();
+        solver.solve();
+        assert_eq!(solver.solution.status, SolverStatus::Solved);
+        let diff = (solver.solution.obj_val - Bits256::from_f64(3.0).unwrap()).abs();
+        assert!(diff < Bits256::from_f64(1e-18).unwrap());
+    }
+
+    // 3. End-to-end dual-infeasible LP at Bits256: feasibility_jump finishes
+    // with DualInfeasible in strictly fewer iterations than standard mode.
+    {
+        let p = CscMatrix::zeros((1, 1));
+        let q = [Bits256::from_f64(-1.0).unwrap()];
+        let a = CscMatrix::from(&[[Bits256::from_f64(-1.0).unwrap()]]);
+        let b = [Bits256::from_f64(0.0).unwrap()];
+        let cones = [SupportedConeT::NonnegativeConeT(1)];
+
+        let mut s_std = settings::<Bits256>();
+        s_std.tol_feas = Bits256::from_f64(1e-20).unwrap();
+        s_std.feasibility_jump = false;
+        let mut solver_std = DefaultSolver::new(&p, &q, &a, &b, &cones, s_std).unwrap();
+        solver_std.solve();
+        assert!(
+            matches!(
+                solver_std.solution.status,
+                SolverStatus::DualInfeasible | SolverStatus::AlmostDualInfeasible
+            ),
+            "unexpected std status {:?}",
+            solver_std.solution.status
+        );
+
+        let mut s_jump = settings::<Bits256>();
+        s_jump.tol_feas = Bits256::from_f64(1e-20).unwrap();
+        s_jump.feasibility_jump = true;
+        let mut solver_jump = DefaultSolver::new(&p, &q, &a, &b, &cones, s_jump).unwrap();
+        solver_jump.solve();
+        assert_eq!(solver_jump.solution.status, SolverStatus::DualInfeasible);
+        assert!(
+            solver_jump.solution.iterations < solver_std.solution.iterations,
+            "jump iters {} should be strictly < std iters {}",
+            solver_jump.solution.iterations,
+            solver_std.solution.iterations
+        );
     }
 }

@@ -494,9 +494,11 @@ impl ConeThreading {
                 Vec::new()
             }
         };
+        let stack_bytes = crate::algebra::min_worker_stack_bytes();
         let pool = std::sync::Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
+                .stack_size(stack_bytes)
                 .start_handler(pin_worker(budget, workers))
                 .build()?,
         );

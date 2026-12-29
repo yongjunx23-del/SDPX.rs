@@ -561,6 +561,8 @@ where
     }
 
     /// Checkpoint identity using an optional thread pool.
+    /// Always hashes the live matrices in parallel (never caching across
+    /// potentially mutated public `A`/`P`/`cones` fields).
     pub(crate) fn checkpoint_identity_with_pool(
         &self,
         pool: Option<&rayon::ThreadPool>,
@@ -597,6 +599,14 @@ where
         })))
     }
 
+    /// Authoritative linear constraint CSC matrix: returns `operator.linear()`
+    /// when a sampled operator is present (even after `compact_sampled_matrix`
+    /// drops the duplicate `self.A`), and `&self.A` otherwise.
+    #[inline]
+    pub(crate) fn linear_constraint_matrix(&self) -> &CscMatrix<T> {
+        self.sampled.as_ref().map_or(&self.A, |op| op.linear())
+    }
+
     fn compute_matrix_identity_prefix(
         &self,
         pool: Option<&rayon::ThreadPool>,
@@ -604,7 +614,7 @@ where
         use crate::solver::core::checkpoint::Fnv;
         let (mut shape, mut values) = (Fnv::new(), Fnv::new());
         shape.words(&[self.n, self.m]);
-        for m in [&self.A, &self.P] {
+        for m in [self.linear_constraint_matrix(), &self.P] {
             shape.words_parallel(&m.colptr, pool);
             shape.words_parallel(&m.rowval, pool);
             values.scalars_parallel(&m.nzval, pool);
@@ -812,9 +822,16 @@ where
             .map_or_else(|| self.A.nnz(), |s| s.1)
     }
 
-    pub(crate) fn compact_sampled_matrix(&mut self) {
+    pub(crate) fn compact_sampled_matrix(&mut self, drop_linear: bool) {
         if let Some(operator) = &self.sampled {
-            self.A = operator.linear().clone();
+            // Drop the old `setup_matrix` copy first so peak memory never overlaps
+            // two copies of `A_linear`. When the KKT backend is pure sampled
+            // condensed (`drop_linear`), `operator.linear()` already serves all
+            // residual/KKT/audit reads and `self.A` can stay empty.
+            self.A = CscMatrix::zeros((self.m, self.n));
+            if !drop_linear {
+                self.A = operator.linear().clone();
+            }
             self.sparse_graph = std::sync::OnceLock::new();
         }
     }
@@ -1056,13 +1073,117 @@ where
         let early_hi = T::from_f64(1.01).unwrap();
         let early_exit_enabled = A.nnz() >= (1 << 16);
 
+        // Collapse rows of scalar-scaled cones (PSD, SOC, ORE, ...) onto one
+        // shared slot per cone during Ruiz row-norm scans: each iteration
+        // replaces every such cone's `ework[rng]` with its block max, so
+        // per-slot tracking is bitwise identical while shrinking `m` from
+        // millions of rows to a few thousand L2-resident slots (avoiding
+        // hundreds of striped Rayon passes on wide MPFR problems).
+        let slot_plan: Option<(Vec<u32>, usize, Vec<(usize, std::ops::Range<usize>, bool)>)> =
+            if pool.as_deref().is_some_and(|p| p.current_num_threads() > 1)
+                && A.nnz() >= (1 << 16)
+                && A.m > 0
+            {
+                let mut next_slot = 0usize;
+                let mut slot_cones = Vec::with_capacity(cones.len());
+                for (cone, rng) in izip!(cones.iter(), &cones.rng_cones) {
+                    if matches!(
+                        cone,
+                        SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_)
+                    ) {
+                        slot_cones.push((next_slot, rng.clone(), false));
+                        next_slot += rng.len();
+                    } else if !rng.is_empty() {
+                        slot_cones.push((next_slot, rng.clone(), true));
+                        next_slot += 1;
+                    }
+                }
+                let workers = pool.as_deref().unwrap().current_num_threads().min(A.n.max(1));
+                let elem_bytes = std::mem::size_of::<T>() + std::mem::size_of::<Mag>();
+                let slot_budget = if workers > 8 { 256usize << 20 } else { 64usize << 20 };
+                let fits_single_pass = next_slot > 0
+                    && next_slot < A.m
+                    && next_slot <= u32::MAX as usize
+                    && workers
+                        .saturating_mul(next_slot)
+                        .saturating_mul(elem_bytes)
+                        <= slot_budget;
+                if fits_single_pass {
+                    let mut row_slots = vec![0u32; A.m];
+                    for &(s0, ref rng, uniform) in &slot_cones {
+                        if uniform {
+                            row_slots[rng.clone()].fill(s0 as u32);
+                        } else {
+                            for (off, r) in rng.clone().enumerate() {
+                                row_slots[r] = (s0 + off) as u32;
+                            }
+                        }
+                    }
+                    Some((row_slots, next_slot, slot_cones))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let mut slot_work = slot_plan
+            .as_ref()
+            .map(|&(_, n_slots, _)| vec![T::zero(); n_slots]);
+        let mut slot_e_buf = slot_plan
+            .as_ref()
+            .map(|&(_, n_slots, _)| vec![T::zero(); n_slots]);
+
         // Virtual read-only Ruiz loop: keep `A` and `P` untouched while
         // accumulating `(d, e, c)` across passes, then apply a single final
         // scaling pass (eliminating 9/10 write passes over multi-GB `A`).
         for iter in 0..settings.equilibrate_max_iter {
+            let mut slots_expanded = false;
             if let Some((sd, se)) = seed_norms.take() {
                 dwork.copy_from_slice(&sd);
                 ework.copy_from_slice(&se);
+            } else if let Some((row_slots, n_slots, slot_cones)) = slot_plan.as_ref() {
+                let swork = slot_work.as_mut().unwrap();
+                if iter == 0 {
+                    kkt_col_norms_pooled_slotted(
+                        P,
+                        A,
+                        row_slots,
+                        *n_slots,
+                        dwork,
+                        swork,
+                        pool.as_deref().unwrap(),
+                    );
+                } else {
+                    let se = slot_e_buf.as_mut().unwrap();
+                    for &(s0, ref rng, uniform) in slot_cones {
+                        if uniform {
+                            se[s0] = e[rng.start];
+                            debug_assert!(e[rng.clone()].iter().all(|&v| v == se[s0]));
+                        } else {
+                            se[s0..s0 + rng.len()].copy_from_slice(&e[rng.clone()]);
+                        }
+                    }
+                    kkt_col_norms_pooled_scaled_slotted(
+                        P,
+                        A,
+                        row_slots,
+                        *n_slots,
+                        d,
+                        se,
+                        equil.c,
+                        dwork,
+                        swork,
+                        pool.as_deref().unwrap(),
+                    );
+                }
+                for &(s0, ref rng, uniform) in slot_cones {
+                    if uniform {
+                        ework[rng.clone()].fill(swork[s0]);
+                    } else {
+                        ework[rng.clone()].copy_from_slice(&swork[s0..s0 + rng.len()]);
+                    }
+                }
+                slots_expanded = true;
             } else if iter == 0 {
                 kkt_col_norms_pooled(P, A, dwork, ework, pool.as_deref());
             } else {
@@ -1084,13 +1205,15 @@ where
             // same cone to O(scale_max). Using the cone block's infinity norm
             // inside Ruiz keeps all rows <= O(1) and equilibrates `d` against
             // the true cone scaling.
-            for (cone, rng) in izip!(cones.iter(), &cones.rng_cones) {
-                if !matches!(
-                    cone,
-                    SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_)
-                ) {
-                    let block_max = ework[rng.clone()].norm_inf();
-                    ework[rng.clone()].fill(block_max);
+            if !slots_expanded {
+                for (cone, rng) in izip!(cones.iter(), &cones.rng_cones) {
+                    if !matches!(
+                        cone,
+                        SupportedCone::ZeroCone(_) | SupportedCone::NonnegativeCone(_)
+                    ) {
+                        let block_max = ework[rng.clone()].norm_inf();
+                        ework[rng.clone()].fill(block_max);
+                    }
                 }
             }
 
@@ -1886,6 +2009,254 @@ fn p_col_norms_sym_scaled<T: FloatT>(
 /// For MPFR, screens candidates with exact-exponent `Mag` and evaluates every
 /// potential maximum or tie in full working precision `T` (exact full-precision
 /// norms, matching `lrscale`'s `nzval[p] * (e[r] * d[j])` product order).
+/// Single-pass parallel Ruiz column and cone-slot row infinity norms (`iter == 0`).
+/// Every row `r` maps to `row_slots[r] < n_slots`, collapsing scalar-scaled cones
+/// (PSD, SOC, ORE, ...) onto a single L2-resident slot per cone.
+fn kkt_col_norms_pooled_slotted<T: FloatT>(
+    P: &CscMatrix<T>,
+    A: &CscMatrix<T>,
+    row_slots: &[u32],
+    n_slots: usize,
+    norm_LHS: &mut [T],
+    norm_slots: &mut [T],
+    pool: &rayon::ThreadPool,
+) {
+    use rayon::prelude::*;
+    P.col_norms_sym(norm_LHS);
+    norm_slots.fill(T::zero());
+    let (colptr, rowval, nzval) = (&A.colptr, &A.rowval, &A.nzval);
+    let (n, nnz) = (A.n, A.nnz());
+    if nnz == 0 || n_slots == 0 {
+        return;
+    }
+    let workers = pool.current_num_threads();
+    let parts = workers.min(n.max(1));
+    let target = nnz.div_ceil(parts).max(1);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(parts);
+    let mut col = 0usize;
+    while col < n {
+        let first = colptr[col];
+        let mut end = col + 1;
+        while end < n && colptr[end] - first < target {
+            end += 1;
+        }
+        ranges.push(col..end);
+        col = end;
+    }
+    let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> = Vec::with_capacity(ranges.len());
+    let mut rest = &mut norm_LHS[..];
+    for r in &ranges {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
+        lhs_slices.push((r.clone(), head));
+        rest = tail;
+    }
+    let locals: Vec<Vec<T>> = pool.install(|| {
+        lhs_slices
+            .into_par_iter()
+            .map(|(cols, lhs)| {
+                let mut slot_max = vec![T::zero(); n_slots];
+                for (local_j, j) in cols.enumerate() {
+                    let mut cmax = lhs[local_j];
+                    for p in colptr[j]..colptr[j + 1] {
+                        let a = T::abs(nzval[p]);
+                        if a > cmax {
+                            cmax = a;
+                        }
+                        let s = row_slots[rowval[p]] as usize;
+                        if a > slot_max[s] {
+                            slot_max[s] = a;
+                        }
+                    }
+                    lhs[local_j] = cmax;
+                }
+                slot_max
+            })
+            .collect()
+    });
+    if let Some((first, rest_locs)) = locals.split_first() {
+        pool.install(|| {
+            norm_slots
+                .par_chunks_mut(RUIZ_CHUNK.min(n_slots).max(64))
+                .enumerate()
+                .for_each(|(k, out)| {
+                    let chunk_sz = RUIZ_CHUNK.min(n_slots).max(64);
+                    let s0 = k * chunk_sz;
+                    let len = out.len();
+                    out.copy_from_slice(&first[s0..s0 + len]);
+                    for loc in rest_locs {
+                        for (dst, &v) in out.iter_mut().zip(&loc[s0..s0 + len]) {
+                            if v > *dst {
+                                *dst = v;
+                            }
+                        }
+                    }
+                });
+        });
+    }
+}
+
+/// Single-pass parallel virtual scaled Ruiz column and cone-slot row infinity norms.
+/// Uses per-slot `slot_e[s]` (constant on every scalar-scaled cone) so both
+/// `slot_e` and `slot_max` stay L2/L3-cache resident with zero stripe barriers.
+#[allow(clippy::too_many_arguments)]
+fn kkt_col_norms_pooled_scaled_slotted<T: FloatT>(
+    P: &CscMatrix<T>,
+    A: &CscMatrix<T>,
+    row_slots: &[u32],
+    n_slots: usize,
+    d: &[T],
+    slot_e: &[T],
+    c: T,
+    norm_LHS: &mut [T],
+    norm_slots: &mut [T],
+    pool: &rayon::ThreadPool,
+) {
+    use rayon::prelude::*;
+    if P.nnz() == 0 {
+        norm_LHS.fill(T::zero());
+    } else {
+        p_col_norms_sym_scaled(P, d, c, norm_LHS);
+    }
+    norm_slots.fill(T::zero());
+    let (colptr, rowval, nzval) = (&A.colptr, &A.rowval, &A.nzval);
+    let (n, nnz) = (A.n, A.nnz());
+    if nnz == 0 || n_slots == 0 {
+        return;
+    }
+    let workers = pool.current_num_threads();
+    let parts = workers.min(n.max(1));
+    let target = nnz.div_ceil(parts).max(1);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(parts);
+    let mut col = 0usize;
+    while col < n {
+        let first = colptr[col];
+        let mut end = col + 1;
+        while end < n && colptr[end] - first < target {
+            end += 1;
+        }
+        ranges.push(col..end);
+        col = end;
+    }
+    let mut lhs_slices: Vec<(std::ops::Range<usize>, &mut [T])> = Vec::with_capacity(ranges.len());
+    let mut rest = &mut norm_LHS[..];
+    for r in &ranges {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(r.len());
+        lhs_slices.push((r.clone(), head));
+        rest = tail;
+    }
+    if T::IS_MPFR {
+        let min_exp = T::min_positive_value()
+            .frexp_f64()
+            .map_or(i64::MIN / 2, |(_, e)| e);
+        let max_exp = T::max_value()
+            .frexp_f64()
+            .map_or(i64::MAX / 2, |(_, e)| e);
+        let dm: Vec<Mag> = d.iter().map(|&v| Mag::from_scalar(v)).collect();
+        let sem: Vec<Mag> = slot_e.iter().map(|&v| Mag::from_scalar(v)).collect();
+        let locals: Vec<Vec<T>> = pool.install(|| {
+            lhs_slices
+                .into_par_iter()
+                .map(|(cols, lhs)| {
+                    let mut slot_max = vec![T::zero(); n_slots];
+                    let mut slot_mag = vec![Mag::ZERO; n_slots];
+                    for (local_j, j) in cols.enumerate() {
+                        let dj = d[j];
+                        let djm = dm[j];
+                        let mut cmax = lhs[local_j];
+                        let mut cmag = Mag::from_scalar(cmax);
+                        for p in colptr[j]..colptr[j + 1] {
+                            let s = row_slots[rowval[p]] as usize;
+                            let ed = sem[s].mul_bounded(djm, min_exp, max_exp);
+                            let cand =
+                                Mag::from_scalar(nzval[p]).mul_bounded(ed, min_exp, max_exp);
+                            let need_col = !Mag::definitely_less(cand, cmag);
+                            let need_slot = !Mag::definitely_less(cand, slot_mag[s]);
+                            if need_col || need_slot {
+                                let a = mul_scaled_3(nzval[p], slot_e[s], dj).abs();
+                                if need_col && a > cmax {
+                                    cmax = a;
+                                    cmag = Mag::from_scalar(a);
+                                }
+                                if need_slot && a > slot_max[s] {
+                                    slot_max[s] = a;
+                                    slot_mag[s] = Mag::from_scalar(a);
+                                }
+                            }
+                        }
+                        lhs[local_j] = cmax;
+                    }
+                    slot_max
+                })
+                .collect()
+        });
+        if let Some((first, rest_locs)) = locals.split_first() {
+            pool.install(|| {
+                let chunk_sz = RUIZ_CHUNK.min(n_slots).max(64);
+                norm_slots
+                    .par_chunks_mut(chunk_sz)
+                    .enumerate()
+                    .for_each(|(k, out)| {
+                        let s0 = k * chunk_sz;
+                        let len = out.len();
+                        out.copy_from_slice(&first[s0..s0 + len]);
+                        for loc in rest_locs {
+                            for (dst, &v) in out.iter_mut().zip(&loc[s0..s0 + len]) {
+                                if v > *dst {
+                                    *dst = v;
+                                }
+                            }
+                        }
+                    });
+            });
+        }
+    } else {
+        let locals: Vec<Vec<T>> = pool.install(|| {
+            lhs_slices
+                .into_par_iter()
+                .map(|(cols, lhs)| {
+                    let mut slot_max = vec![T::zero(); n_slots];
+                    for (local_j, j) in cols.enumerate() {
+                        let dj = d[j];
+                        let mut cmax = lhs[local_j];
+                        for p in colptr[j]..colptr[j + 1] {
+                            let s = row_slots[rowval[p]] as usize;
+                            let a = mul_scaled_3(nzval[p], slot_e[s], dj).abs();
+                            if a > cmax {
+                                cmax = a;
+                            }
+                            if a > slot_max[s] {
+                                slot_max[s] = a;
+                            }
+                        }
+                        lhs[local_j] = cmax;
+                    }
+                    slot_max
+                })
+                .collect()
+        });
+        if let Some((first, rest_locs)) = locals.split_first() {
+            pool.install(|| {
+                let chunk_sz = RUIZ_CHUNK.min(n_slots).max(64);
+                norm_slots
+                    .par_chunks_mut(chunk_sz)
+                    .enumerate()
+                    .for_each(|(k, out)| {
+                        let s0 = k * chunk_sz;
+                        let len = out.len();
+                        out.copy_from_slice(&first[s0..s0 + len]);
+                        for loc in rest_locs {
+                            for (dst, &v) in out.iter_mut().zip(&loc[s0..s0 + len]) {
+                                if v > *dst {
+                                    *dst = v;
+                                }
+                            }
+                        }
+                    });
+            });
+        }
+    }
+}
+
 fn kkt_col_norms_pooled_scaled<T: FloatT>(
     P: &CscMatrix<T>,
     A: &CscMatrix<T>,

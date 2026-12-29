@@ -573,10 +573,10 @@ thread_local! {
 const POOLED_BUFFERS: usize = 24;
 const POOLED_ENTRIES_MAX: usize = 4 << 20;
 const POOLED_ENTRIES_MIN: usize = 512 << 10;
-const POOLED_PROCESS_ENTRIES: usize = 128 << 20;
+const POOLED_PROCESS_ENTRIES: usize = 256 << 20;
 /// Buffers above this size are not pooled: the very tall operands of
 /// Schur-style products would otherwise pin hundreds of MiB per thread.
-const POOLED_MAX_ENTRIES: usize = 2 << 20;
+const POOLED_MAX_ENTRIES: usize = 4 << 20;
 
 #[inline]
 fn pooled_entries_cap() -> usize {
@@ -585,7 +585,236 @@ fn pooled_entries_cap() -> usize {
 }
 struct BufferPool(Vec<Vec<f64>>);
 
-/// Release all thread-local RNS buffers on the calling thread.
+pub(super) const LARGE_POOL_MIN_BYTES: usize = 256 << 10;
+pub(super) const LARGE_POOL_MAX_SINGLE_BYTES: usize = 1536 << 20;
+/// Combined byte budget across BOTH large `prod` and `CachedResidues` scratch pools.
+const LARGE_POOL_MAX_TOTAL_BYTES: usize = 3072 << 20;
+const LARGE_PROD_MAX_SLOTS: usize = 16;
+const LARGE_RESIDUE_MAX_SLOTS: usize = 32;
+
+#[derive(Default)]
+struct LargePools {
+    prods: Vec<Vec<MaybeUninit<i32>>>,
+    residues: Vec<CachedResidues>,
+    total_bytes: usize,
+}
+
+impl LargePools {
+    fn evict_smallest_any(&mut self) -> bool {
+        let min_prod = self
+            .prods
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.capacity().saturating_mul(std::mem::size_of::<i32>())))
+            .min_by_key(|&(_, b)| b);
+        let min_res = self
+            .residues
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.capacity_bytes()))
+            .min_by_key(|&(_, b)| b);
+        match (min_prod, min_res) {
+            (Some((pi, pb)), Some((ri, rb))) => {
+                if pb <= rb {
+                    self.prods.swap_remove(pi);
+                    self.total_bytes = self.total_bytes.saturating_sub(pb);
+                } else {
+                    self.residues.swap_remove(ri);
+                    self.total_bytes = self.total_bytes.saturating_sub(rb);
+                }
+                true
+            }
+            (Some((pi, pb)), None) => {
+                self.prods.swap_remove(pi);
+                self.total_bytes = self.total_bytes.saturating_sub(pb);
+                true
+            }
+            (None, Some((ri, rb))) => {
+                self.residues.swap_remove(ri);
+                self.total_bytes = self.total_bytes.saturating_sub(rb);
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    fn ensure_budget(&mut self, incoming_bytes: usize) -> bool {
+        while self.total_bytes.saturating_add(incoming_bytes) > LARGE_POOL_MAX_TOTAL_BYTES {
+            if !self.evict_smallest_any() {
+                break;
+            }
+        }
+        self.total_bytes.saturating_add(incoming_bytes) <= LARGE_POOL_MAX_TOTAL_BYTES
+    }
+}
+
+static LARGE_POOL_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LARGE_POOLS: Mutex<LargePools> = Mutex::new(LargePools {
+    prods: Vec::new(),
+    residues: Vec::new(),
+    total_bytes: 0,
+});
+
+/// RAII wrapper around a pooled `Vec<MaybeUninit<i32>>` product buffer.
+struct ProdGuard(Vec<MaybeUninit<i32>>);
+
+impl ProdGuard {
+    /// View initialized entries as `&[i32]` after every slot has been written.
+    #[inline]
+    fn as_i32_slice(&self) -> &[i32] {
+        // SAFETY: callers only invoke after writing all `self.0.len()` slots.
+        unsafe { &*(self.0.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) }
+    }
+}
+
+impl std::ops::Deref for ProdGuard {
+    type Target = [MaybeUninit<i32>];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ProdGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ProdGuard {
+    fn drop(&mut self) {
+        release_prod_i32(std::mem::take(&mut self.0));
+    }
+}
+
+/// Borrow or allocate an uninitialized `i32` product buffer of `len` entries,
+/// reusing large (`>= 256 KiB`) buffers across sequential `gemm` calls to
+/// eliminate hundreds of GiB/iter of `mmap`/page-fault/`munmap` churn.
+fn take_prod_i32(len: usize) -> ProdGuard {
+    let bytes = len.saturating_mul(std::mem::size_of::<i32>());
+    let mut v = if bytes >= LARGE_POOL_MIN_BYTES {
+        let mut pools = LARGE_POOLS.lock().unwrap();
+        let best = pools
+            .prods
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.capacity() >= len)
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(i, _)| i);
+        match best {
+            Some(i) => {
+                let buf = pools.prods.swap_remove(i);
+                let b = buf.capacity().saturating_mul(std::mem::size_of::<i32>());
+                pools.total_bytes = pools.total_bytes.saturating_sub(b);
+                LARGE_POOL_BYTES.store(pools.total_bytes, std::sync::atomic::Ordering::Relaxed);
+                buf
+            }
+            None => {
+                let cap = if bytes >= (32 << 20) && bytes <= LARGE_POOL_MAX_SINGLE_BYTES {
+                    let max_entries = LARGE_POOL_MAX_SINGLE_BYTES / std::mem::size_of::<i32>();
+                    len.saturating_add(len / 8).min(max_entries)
+                } else {
+                    len
+                };
+                Vec::with_capacity(cap)
+            }
+        }
+    } else {
+        Vec::with_capacity(len)
+    };
+    // SAFETY: `MaybeUninit<i32>` requires no initialization; capacity >= len.
+    unsafe { v.set_len(len) };
+    ProdGuard(v)
+}
+
+fn release_prod_i32(mut v: Vec<MaybeUninit<i32>>) {
+    v.clear();
+    let bytes = v.capacity().saturating_mul(std::mem::size_of::<i32>());
+    if bytes < LARGE_POOL_MIN_BYTES || bytes > LARGE_POOL_MAX_SINGLE_BYTES {
+        return;
+    }
+    let mut pools = LARGE_POOLS.lock().unwrap();
+    if pools.prods.len() >= LARGE_PROD_MAX_SLOTS {
+        if let Some((min_i, min_cap)) = pools
+            .prods
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.capacity()))
+            .min_by_key(|&(_, c)| c)
+        {
+            if v.capacity() <= min_cap {
+                return;
+            }
+            let evicted = pools.prods.swap_remove(min_i);
+            let eb = evicted.capacity().saturating_mul(std::mem::size_of::<i32>());
+            pools.total_bytes = pools.total_bytes.saturating_sub(eb);
+        }
+    }
+    if pools.ensure_budget(bytes) {
+        pools.prods.push(v);
+        pools.total_bytes = pools.total_bytes.saturating_add(bytes);
+    }
+    LARGE_POOL_BYTES.store(pools.total_bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Borrow a pooled [`CachedResidues`] buffer matching `bits <= 24` with at
+/// least `len` entries of capacity, or `None` if no large pooled buffer fits.
+fn take_cached_residues(bits: u32, len: usize) -> Option<CachedResidues> {
+    let unit = if bits <= 24 { 3usize } else { 4usize };
+    if len.saturating_mul(unit) < LARGE_POOL_MIN_BYTES {
+        return None;
+    }
+    let want_narrow = bits <= 24;
+    let mut pools = LARGE_POOLS.lock().unwrap();
+    let best = pools
+        .residues
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_narrow() == want_narrow && r.capacity_entries() >= len)
+        .min_by_key(|(_, r)| r.capacity_entries())
+        .map(|(i, _)| i)?;
+    let res = pools.residues.swap_remove(best);
+    let b = res.capacity_bytes();
+    pools.total_bytes = pools.total_bytes.saturating_sub(b);
+    LARGE_POOL_BYTES.store(pools.total_bytes, std::sync::atomic::Ordering::Relaxed);
+    Some(res)
+}
+
+/// Return a transient [`CachedResidues`] buffer to the combined large-buffer
+/// pool for reuse by subsequent RNS GEMM calls in the same iteration.
+fn release_cached_residues(mut res: CachedResidues) {
+    res.clear_for_reuse();
+    let bytes = res.capacity_bytes();
+    if bytes < LARGE_POOL_MIN_BYTES || bytes > LARGE_POOL_MAX_SINGLE_BYTES {
+        return;
+    }
+    let mut pools = LARGE_POOLS.lock().unwrap();
+    if pools.residues.len() >= LARGE_RESIDUE_MAX_SLOTS {
+        if let Some((min_i, min_b)) = pools
+            .residues
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.capacity_bytes()))
+            .min_by_key(|&(_, b)| b)
+        {
+            if bytes <= min_b {
+                return;
+            }
+            let evicted = pools.residues.swap_remove(min_i);
+            let eb = evicted.capacity_bytes();
+            pools.total_bytes = pools.total_bytes.saturating_sub(eb);
+        }
+    }
+    if pools.ensure_budget(bytes) {
+        pools.residues.push(res);
+        pools.total_bytes = pools.total_bytes.saturating_add(bytes);
+    }
+    LARGE_POOL_BYTES.store(pools.total_bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Release all thread-local RNS buffers on the calling thread, plus the
+/// combined large-GEMM scratch pool when non-empty.
 pub(crate) fn trim_buffers() {
     BUFFERS.with(|b| {
         if let Ok(mut pool) = b.try_borrow_mut() {
@@ -593,6 +822,14 @@ pub(crate) fn trim_buffers() {
             pool.0.shrink_to_fit();
         }
     });
+    microgemm::trim_pack_buf();
+    if LARGE_POOL_BYTES.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        let mut pools = LARGE_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        pools.prods.clear();
+        pools.residues.clear();
+        pools.total_bytes = 0;
+        LARGE_POOL_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Ensure `v` has length `len`, pulling a pooled buffer on growth instead of
@@ -1109,7 +1346,7 @@ mod panel;
 pub use encode::ResidueCache;
 pub(super) use congruence::{congruence, diag_congruence, svec_quadratic, symmetric_bilinear};
 pub(super) use gemm::{
-    gemm, gemm_blocks_upper, syr2k_upper, syrk_admissible, syrk_panels, syrk_rows_upper,
+    gemm, gemm_accum, gemm_blocks_upper, syr2k_upper, syrk_admissible, syrk_panels, syrk_rows_upper,
     syrk_rows_upper_packed_columns, SyrkAdmission,
 };
 pub(super) use panel::PanelResidues;

@@ -170,6 +170,53 @@ where
         &self.data.R
     }
 
+    /// Verify strict primal-dual interior membership (`s ≻ 0` and `z ≻ 0`) via
+    /// Cholesky factorization alone, avoiding the full Golub-Kahan SVD and NT
+    /// scaling construction needed only during IPM steps.
+    pub(crate) fn verify_primal_dual_interior(&self, s: &[T], z: &[T]) -> bool {
+        let n = self.n;
+        if n == 0 {
+            return true;
+        }
+        if n == 1 {
+            return s[0].is_finite() && s[0] > T::zero() && z[0].is_finite() && z[0] > T::zero();
+        }
+        if !s.iter().all(|v| v.is_finite()) || !z.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        with_work(n, |w: &mut PsdWork<T>| {
+            let (S, Z) = (&mut w.mat1, &mut w.mat2);
+            if n <= 3 {
+                svec_to_mat(S, s);
+                svec_to_mat(Z, z);
+                w.chol1.factor(S).is_ok() && w.chol2.factor(Z).is_ok()
+            } else {
+                let scale = T::FRAC_1_SQRT_2();
+                let fill_lower = |dst: &mut Matrix<T>, src: &[T]| {
+                    let mut idx = 0usize;
+                    for j in 0..n {
+                        dst.col_slice_mut(j)[..j].fill(T::zero());
+                        for i in 0..=j {
+                            dst[(j, i)] = if i == j { src[idx] } else { src[idx] * scale };
+                            idx += 1;
+                        }
+                    }
+                };
+                fill_lower(S, s);
+                let ni: i32 = n.try_into().unwrap();
+                let mut info = 0i32;
+                T::xpotrf(b'L', ni, S.data_mut(), ni, &mut info);
+                if info != 0 {
+                    return false;
+                }
+                fill_lower(Z, z);
+                info = 0;
+                T::xpotrf(b'L', ni, Z.data_mut(), ni, &mut info);
+                info == 0
+            }
+        })
+    }
+
     pub(super) fn use_offset(&mut self, on: bool) {
         self.data.use_offset = on && !self.data.offset.is_empty();
     }

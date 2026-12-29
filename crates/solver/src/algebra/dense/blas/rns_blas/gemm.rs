@@ -69,6 +69,48 @@ pub(crate) fn gemm<const N: usize>(
     out: &mut [F<N>],
     cache_b: Option<&mut ResidueCache>,
 ) -> bool {
+    gemm_impl(ta, tb, m, n, k, a, lda, b, ldb, upper_only, false, pool, out, cache_b)
+}
+
+/// Like [`gemm`], but adds `op(A)·op(B)` directly into `out` (`out += op(A)·op(B)`)
+/// inside the CRT writeback, avoiding a separate full-output staging buffer and
+/// scatter pass when accumulating multiple batches into one output slab.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_accum<const N: usize>(
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[F<N>],
+    lda: usize,
+    b: &[F<N>],
+    ldb: usize,
+    upper_only: bool,
+    pool: Option<&rayon::ThreadPool>,
+    out: &mut [F<N>],
+    cache_b: Option<&mut ResidueCache>,
+) -> bool {
+    gemm_impl(ta, tb, m, n, k, a, lda, b, ldb, upper_only, true, pool, out, cache_b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_impl<const N: usize>(
+    ta: u8,
+    tb: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[F<N>],
+    lda: usize,
+    b: &[F<N>],
+    ldb: usize,
+    upper_only: bool,
+    accumulate: bool,
+    pool: Option<&rayon::ThreadPool>,
+    out: &mut [F<N>],
+    cache_b: Option<&mut ResidueCache>,
+) -> bool {
     let packed_output = upper_only && m == n && out.len() == n * (n + 1) / 2;
     let ta_n = ta.to_ascii_uppercase() == b'N';
     let tb_n = tb.to_ascii_uppercase() == b'N';
@@ -95,11 +137,41 @@ pub(crate) fn gemm<const N: usize>(
     } else {
         bv.compact(&mut store_b, &scan)
     };
-    let range_a = av.exponent_range_split(&scan);
-    let range_b = if same_operand {
-        range_a
+    let gram = !same_operand || ta_n != tb_n;
+    let may_balance = cache_b.is_none() && gram && m.min(n).min(k) >= BALANCE_MIN;
+    let mut cached_exps_a = None;
+    let mut cached_exps_b = None;
+    let (range_a, range_b) = if may_balance {
+        let ea = extract_exponents(&av, &scan);
+        let ra = match ea {
+            ExtractedExps::NonFinite => None,
+            ExtractedExps::Fallback(r) => Some(r),
+            ExtractedExps::Compact { lo, hi, exps, row_bounds, col_bounds } => {
+                cached_exps_a = Some((exps, row_bounds, col_bounds));
+                Some((lo, hi))
+            }
+        };
+        let rb = if same_operand {
+            ra
+        } else {
+            match extract_exponents(&bv, &scan) {
+                ExtractedExps::NonFinite => None,
+                ExtractedExps::Fallback(r) => Some(r),
+                ExtractedExps::Compact { lo, hi, exps, row_bounds, col_bounds } => {
+                    cached_exps_b = Some((exps, row_bounds, col_bounds));
+                    Some((lo, hi))
+                }
+            }
+        };
+        (ra, rb)
     } else {
-        bv.exponent_range_split(&scan)
+        let ra = av.exponent_range_split(&scan);
+        let rb = if same_operand {
+            ra
+        } else {
+            bv.exponent_range_split(&scan)
+        };
+        (ra, rb)
     };
     let (Some((lo_a, hi_a)), Some((lo_b, hi_b))) = (range_a, range_b) else {
         return false;
@@ -113,34 +185,87 @@ pub(crate) fn gemm<const N: usize>(
                 j * m
             };
             for i in 0..if upper_only { (j + 1).min(m) } else { m } {
-                out[start + i] = F::zero();
+                if accumulate {
+                    // Add +0 so `-0.0 + 0.0 == +0.0`, matching CRT writeback.
+                    out[start + i] += F::zero();
+                } else {
+                    out[start + i] = F::zero();
+                }
             }
         }
         return true;
     }
-    let (da, db) = (hi_a - lo_a, hi_b - lo_b);
-    if da > MAX_SPREAD || db > MAX_SPREAD {
-        return false;
-    }
+    let (da, db) = (hi_a.saturating_sub(lo_a), hi_b.saturating_sub(lo_b));
     // |S| <= k·2^(P+da)·2^(P+db); a CRT modulus above 4|S| keeps the signed
     // lift's fractional estimate inside (-1/4, 1/4).
     let p_bits = F::<N>::PRECISION_BITS as f64;
     let needed = |da: i64, db: i64| 2.0 * p_bits + (da + db) as f64 + (k.max(1) as f64).log2() + 3.0;
-    let Some(mut plan) = Plan::new(k, needed(da, db)) else {
-        return false;
+    let raw_plan = if da <= MAX_SPREAD && db <= MAX_SPREAD {
+        Plan::new(k, needed(da, db))
+    } else {
+        None
     };
+    if raw_plan.is_none() && !may_balance {
+        return false;
+    }
     // Widely spread large operands: per-output windows may take fewer primes
-    // (BFSS L13 t5 trunk products: 25 instead of 28).
+    // (BFSS L13 t5 trunk products: 25 instead of 28) AND rescue matrices whose
+    // raw global spread exceeds `MAX_SPREAD` due to row/column scale disparity.
     let mut balanced = None;
     let fewest = Plan::new(k, needed(0, 0)).map_or(0, |p| p.count());
-    // The same operand must take equal windows: only AᵀA or AAᵀ.
-    let gram = !same_operand || ta_n != tb_n;
-    if cache_b.is_none() && gram && m.min(n).min(k) >= BALANCE_MIN && plan.count() >= fewest + 2 {
-        let b = balance(&av, ta_n, &bv, tb_n, &scan);
-        if let Some(p) = Plan::new(k, needed(b.spread.0, b.spread.1)).filter(|p| p.count() < plan.count()) {
-            (plan, balanced) = (p, Some(b));
+    let mut plan = raw_plan;
+    if may_balance && plan.as_ref().map_or(true, |p| p.count() >= fewest + 2) {
+        let b = match (&cached_exps_a, &cached_exps_b) {
+            (Some((ea, ra_b, ca_b)), Some((eb, rb_b, cb_b))) => balance_from_exps(
+                ea.as_i32_slice(),
+                &av,
+                ta_n,
+                ra_b,
+                ca_b,
+                eb.as_i32_slice(),
+                &bv,
+                tb_n,
+                rb_b,
+                cb_b,
+                &scan,
+            ),
+            (Some((ea, ra_b, ca_b)), None) if same_operand => balance_from_exps(
+                ea.as_i32_slice(),
+                &av,
+                ta_n,
+                ra_b,
+                ca_b,
+                ea.as_i32_slice(),
+                &bv,
+                tb_n,
+                ra_b,
+                ca_b,
+                &scan,
+            ),
+            _ => balance(&av, ta_n, &bv, tb_n, &scan),
+        };
+        if b.spread.0 <= MAX_SPREAD && b.spread.1 <= MAX_SPREAD {
+            if let Some(p) = Plan::new(k, needed(b.spread.0, b.spread.1))
+                .filter(|p| plan.as_ref().map_or(true, |rp| p.count() < rp.count()))
+            {
+                (plan, balanced) = (Some(p), Some(b));
+            }
         }
     }
+    let Some(plan) = plan else {
+        return false;
+    };
+    let reach = match (&cached_exps_b, &cached_exps_a) {
+        (Some((eb, _, _)), _) => inner_reach_from_exps(eb.as_i32_slice(), bv.rows, tb_n, k, n),
+        (None, Some((ea, _, _))) if same_operand => {
+            inner_reach_from_exps(ea.as_i32_slice(), av.rows, tb_n, k, n)
+        }
+        _ => inner_reach(&bv, tb_n, k, n),
+    };
+    // Release compact i32 exponent buffers back into `LARGE_POOLS` BEFORE
+    // allocating `prod` so they add zero peak RSS.
+    drop(cached_exps_a);
+    drop(cached_exps_b);
     let (len_a, len_b) = (av.len(), bv.len());
     let selected = if upper_only && !packed_output {
         selection(m, n, upper_only)
@@ -164,7 +289,6 @@ pub(crate) fn gemm<const N: usize>(
         ldb: bv.ld,
     };
     let split = split_plan(pool, (m * n * k) as u128 * plan.count() as u128);
-    let reach = inner_reach(&bv, tb_n, k, n);
     let (wa, wb, spread, scales) = match balanced {
         Some(b) => (b.a, b.b, b.spread, Some((b.rows, b.cols))),
         None => (lo_a.into(), lo_b.into(), (da, db), None),
@@ -183,8 +307,16 @@ pub(crate) fn gemm<const N: usize>(
             }
             None => lo_a + lo_b,
         };
+        let val = scaled_float::<N>(negative, mag, entry_scale);
         // SAFETY: every output index is written by exactly one tile.
-        unsafe { *optr.get().add(o) = scaled_float::<N>(negative, mag, entry_scale) };
+        unsafe {
+            let slot = optr.get().add(o);
+            if accumulate {
+                *slot += val;
+            } else {
+                *slot = val;
+            }
+        }
     };
     let offset = |j: usize| shape.column_offset(j, upper_only);
     // One column block whose stored residues would exceed PACK_GROUP_BYTES
@@ -199,7 +331,8 @@ pub(crate) fn gemm<const N: usize>(
     // exceeds `PACK_GROUP_BYTES` would otherwise split into dozens of tiny
     // prime groups and re-read/re-chunk `A` on every group. Stream bounded
     // row tiles into `syrk_panels` instead so every entry of `A` is read once.
-    if cache_b.is_none()
+    if !accumulate
+        && cache_b.is_none()
         && scales.is_none()
         && same_operand
         && !ta_n
@@ -256,11 +389,13 @@ pub(crate) fn gemm<const N: usize>(
     {
         let group = count.div_ceil(residue_bytes.div_ceil(PACK_GROUP_BYTES as u128) as usize);
         let outputs = offset(n);
-        let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(count * outputs);
-        // SAFETY: uninitialized entries are valid `MaybeUninit`s; exact length matches
-        // the `count * outputs` entries written by `stored_products`.
-        unsafe { prod.set_len(count * outputs) };
-        let (mut ra, mut rb) = (None, None);
+        let mut prod = take_prod_i32(count * outputs);
+        let (mut ra, mut rb) = (
+            take_cached_residues(plan.bits, len_a.saturating_mul(group)),
+            (!same_operand)
+                .then(|| take_cached_residues(plan.bits, len_b.saturating_mul(group)))
+                .flatten(),
+        );
         for q0 in (0..count).step_by(group) {
             let primes = q0..(q0 + group).min(count);
             let a = CachedResidues::from_view(av, &wa, spread.0, &plan, primes.clone(), &split, ra.take());
@@ -271,12 +406,17 @@ pub(crate) fn gemm<const N: usize>(
             shape.stored_products(&plan, (&a, len_a), sb, &mut prod, outputs, 0..n, primes, upper_only, reach, &split);
             (ra, rb) = (Some(a), b);
         }
-        drop((ra, rb));
+        if let Some(a) = ra {
+            release_cached_residues(a);
+        }
+        if let Some(b) = rb {
+            release_cached_residues(b);
+        }
         // SAFETY: every group's tasks wrote every entry of its primes.
-        let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
+        let prod_ref = unsafe { &*(&*prod as *const [MaybeUninit<i32>] as *const [i32]) };
         let ok = crt_tiled_split_raw(
             &plan,
-            prod.as_prod_slice(),
+            prod_ref.as_prod_slice(),
             outputs,
             &[],
             outputs,
@@ -301,10 +441,7 @@ pub(crate) fn gemm<const N: usize>(
         // Reduced residues lie inside ±2^25 (primes below 2^26): i32 holds
         // them exactly at half the bytes of f64.
         let prod_len = count * largest.unwrap_or(0);
-        let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(prod_len);
-        // SAFETY: uninitialized entries are valid `MaybeUninit`s; `stored_products`
-        // writes the active prefix `..count * outputs <= prod_len`.
-        unsafe { prod.set_len(prod_len) };
+        let mut prod = take_prod_i32(prod_len);
         let ok = blocks.windows(2).all(|b| {
             let (first, outputs) = (offset(b[0]), offset(b[1]) - offset(b[0]));
             let prod = &mut prod[..count * outputs];
@@ -329,9 +466,7 @@ pub(crate) fn gemm<const N: usize>(
     // Every prime's products, then one output-tiled reconstruction.
     // Reduced residues lie inside ±2^25 (primes below 2^26): i32 holds them
     // at half the bytes of f64 with zero upfront memset.
-    let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(count * outputs);
-    // SAFETY: `prime_columns_i32` writes every output of every prime.
-    unsafe { prod.set_len(count * outputs) };
+    let mut prod = take_prod_i32(count * outputs);
     {
         // A chunk-matrix operand computes each group's residues once for all
         // its column panels.
@@ -408,10 +543,10 @@ pub(crate) fn gemm<const N: usize>(
         }
     }
     // SAFETY: every prime's `prime_columns_i32` wrote every entry of `prod`.
-    let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
+    let prod_ref = unsafe { &*(&*prod as *const [MaybeUninit<i32>] as *const [i32]) };
     let ok = crt_tiled_split_raw(
         &plan,
-        prod.as_prod_slice(),
+        prod_ref.as_prod_slice(),
         outputs,
         &[],
         outputs,
@@ -500,9 +635,7 @@ pub(crate) fn syr2k_upper<const N: usize>(
     let (len_a, len_b) = (av.len(), bv.len());
     // Reduced residues lie inside ±2^25 (primes below 2^26): i32 holds them
     // at half the bytes of f64 with zero upfront memset.
-    let mut prod: Vec<MaybeUninit<i32>> = Vec::with_capacity(count * tri_len);
-    // SAFETY: `prime_products` overwrites every entry of `0..count * tri_len`.
-    unsafe { prod.set_len(count * tri_len) };
+    let mut prod = take_prod_i32(count * tri_len);
     {
         let mut s = Scratch::default();
         for q0 in (0..count).step_by(STREAM_GROUP) {
@@ -527,13 +660,13 @@ pub(crate) fn syr2k_upper<const N: usize>(
         }
     }
     // SAFETY: every prime's `fold_sym_upper_to_i32` wrote every entry of `prod`.
-    let prod = unsafe { &*(prod.as_slice() as *const [MaybeUninit<i32>] as *const [i32]) };
+    let prod_ref = unsafe { &*(&*prod as *const [MaybeUninit<i32>] as *const [i32]) };
     let optr = SendValues(out.as_mut_ptr());
     let write = |i: usize, v: F<N>| {
         // SAFETY: every packed upper-triangle index is written by exactly one tile.
         unsafe { *optr.get().add(i) = v };
     };
-    crt_tiled_split(&plan, prod, tri_len, &[], tri_len, lo_a + lo_b, &split, &write)
+    crt_tiled_split(&plan, prod_ref, tri_len, &[], tri_len, lo_a + lo_b, &split, &write)
 }
 
 /// Fused symmetric fold `(P[i,j] + P[j,i]) mod p` directly into packed upper-triangle
@@ -839,6 +972,250 @@ pub(super) struct Balanced {
     pub(super) spread: (i64, i64),
     pub(super) rows: Vec<i64>,
     pub(super) cols: Vec<i64>,
+}
+
+enum ExtractedExps {
+    NonFinite,
+    Fallback((i64, i64)),
+    Compact {
+        lo: i64,
+        hi: i64,
+        exps: ProdGuard,
+        row_bounds: Vec<(i64, i64)>,
+        col_bounds: Vec<(i64, i64)>,
+    },
+}
+
+/// Single-pass extraction of global `(lo, hi)`, per-row and per-column bounds,
+/// and a compact L3-resident `i32` exponent table (`i32::MIN` = zero sentinel)
+/// for a dense operand `x`. Eliminates 3 redundant full-DRAM passes over
+/// 112-byte `Bits768` operands during `exponent_range_split` + `balance`.
+fn extract_exponents<const N: usize>(x: &View<'_, N>, split: &Split<'_>) -> ExtractedExps {
+    const NONE: (i64, i64) = (i64::MAX, i64::MIN);
+    let total = x.rows.saturating_mul(x.cols);
+    if total == 0 {
+        return ExtractedExps::Fallback(NONE);
+    }
+    let mut exps = take_prod_i32(total);
+    let rows_m = Mutex::new(vec![NONE; x.rows]);
+    let mut cols_b = vec![NONE; x.cols];
+    let non_finite = std::sync::atomic::AtomicBool::new(false);
+    let overflow = std::sync::atomic::AtomicBool::new(false);
+    let ways = split_ways(split).min(total / SCAN_PER_WAY).max(1);
+    let per = x.cols.div_ceil(ways).max(1);
+    let base = SendValues(exps.as_mut_ptr());
+    let scan = |w: usize, cols: &mut [(i64, i64)]| {
+        let mut local = vec![NONE; x.rows];
+        for (c, bound) in (w * per..).zip(cols.iter_mut()) {
+            let column = &x.data[c * x.ld..c * x.ld + x.rows];
+            // SAFETY: way `w` owns columns `w * per .. w * per + cols.len()`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(base.get().add(c * x.rows), x.rows)
+            };
+            for (r, ((row, value), out)) in
+                local.iter_mut().zip(column).zip(dst.iter_mut()).enumerate()
+            {
+                let _ = r;
+                let view = value.dyadic_view();
+                match view.kind {
+                    DyadicKind::Zero => {
+                        out.write(i32::MIN);
+                    }
+                    DyadicKind::Finite { .. } => {
+                        let e = view.exponent as i64 - F::<N>::PRECISION_BITS as i64;
+                        if e <= i32::MIN as i64 || e > i32::MAX as i64 {
+                            overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+                            out.write(i32::MIN);
+                        } else {
+                            out.write(e as i32);
+                        }
+                        *row = (row.0.min(e), row.1.max(e));
+                        *bound = (bound.0.min(e), bound.1.max(e));
+                    }
+                    _ => {
+                        non_finite.store(true, std::sync::atomic::Ordering::Relaxed);
+                        out.write(i32::MIN);
+                    }
+                }
+            }
+        }
+        let mut rows = rows_m.lock().unwrap();
+        for (a, b) in rows.iter_mut().zip(&local) {
+            *a = (a.0.min(b.0), a.1.max(b.1));
+        }
+    };
+    if ways <= 1 {
+        scan(0, &mut cols_b);
+    } else {
+        ways_chunks(split, &mut cols_b, per, scan);
+    }
+    if non_finite.load(std::sync::atomic::Ordering::Relaxed) {
+        return ExtractedExps::NonFinite;
+    }
+    let (mut lo, mut hi) = NONE;
+    for &(clo, chi) in &cols_b {
+        lo = lo.min(clo);
+        hi = hi.max(chi);
+    }
+    if overflow.load(std::sync::atomic::Ordering::Relaxed) {
+        return ExtractedExps::Fallback((lo, hi));
+    }
+    ExtractedExps::Compact {
+        lo,
+        hi,
+        exps,
+        row_bounds: rows_m.into_inner().unwrap(),
+        col_bounds: cols_b,
+    }
+}
+
+/// Fast L3-resident equivalent of [`exponent_bounds`] operating on a compact
+/// `i32` exponent table (`i32::MIN` = zero).
+fn exponent_bounds_i32(
+    exps: &[i32],
+    rows_n: usize,
+    cols_n: usize,
+    row_off: &[i64],
+    col_off: &[i64],
+    split: &Split<'_>,
+) -> [Vec<(i64, i64)>; 2] {
+    const NONE: (i64, i64) = (i64::MAX, i64::MIN);
+    let rows = Mutex::new(vec![NONE; rows_n]);
+    let mut cols = vec![NONE; cols_n];
+    let ways = split_ways(split).min(rows_n * cols_n / SCAN_PER_WAY).max(1);
+    let per = cols_n.div_ceil(ways).max(1);
+    let scan = |w: usize, cols: &mut [(i64, i64)]| {
+        let mut local = vec![NONE; rows_n];
+        for (c, bound) in (w * per..).zip(cols.iter_mut()) {
+            let shift = col_off.get(c).copied().unwrap_or(0);
+            let col = &exps[c * rows_n..(c + 1) * rows_n];
+            if row_off.is_empty() {
+                for (row, &raw) in local.iter_mut().zip(col) {
+                    if raw != i32::MIN {
+                        let e = raw as i64 - shift;
+                        *row = (row.0.min(e), row.1.max(e));
+                        *bound = (bound.0.min(e), bound.1.max(e));
+                    }
+                }
+            } else {
+                for ((row, &raw), &roff) in local.iter_mut().zip(col).zip(row_off) {
+                    if raw != i32::MIN {
+                        let e = raw as i64 - shift - roff;
+                        *row = (row.0.min(e), row.1.max(e));
+                        *bound = (bound.0.min(e), bound.1.max(e));
+                    }
+                }
+            }
+        }
+        let mut rows = rows.lock().unwrap();
+        for (a, b) in rows.iter_mut().zip(&local) {
+            *a = (a.0.min(b.0), a.1.max(b.1));
+        }
+    };
+    if ways <= 1 {
+        scan(0, &mut cols);
+    } else {
+        ways_chunks(split, &mut cols, per, scan);
+    }
+    [rows.into_inner().unwrap(), cols]
+}
+
+/// Bit-exact equivalent of [`balance`] reusing the compact `i32` exponent tables
+/// extracted during the initial range scan (zero extra `Bits768` DRAM reads).
+#[allow(clippy::too_many_arguments)]
+fn balance_from_exps<const N: usize>(
+    exps_a: &[i32],
+    a: &View<'_, N>,
+    ta_n: bool,
+    row_bounds_a: &[(i64, i64)],
+    col_bounds_a: &[(i64, i64)],
+    exps_b: &[i32],
+    b: &View<'_, N>,
+    tb_n: bool,
+    row_bounds_b: &[(i64, i64)],
+    col_bounds_b: &[(i64, i64)],
+    split: &Split<'_>,
+) -> Balanced {
+    let bounds = |exps: &[i32], x: &View<'_, N>, outer_rows: bool, outer: &[i64], inner: &[i64]| {
+        if outer_rows {
+            let [rows, cols] = exponent_bounds_i32(exps, x.rows, x.cols, outer, inner, split);
+            (rows, cols)
+        } else {
+            let [rows, cols] = exponent_bounds_i32(exps, x.rows, x.cols, inner, outer, split);
+            (cols, rows)
+        }
+    };
+    let (ra, rb) = (ta_n, !tb_n);
+    let top = |v: &[(i64, i64)]| -> Vec<i64> {
+        v.iter().map(|b| if b.1 == i64::MIN { 0 } else { b.1 }).collect()
+    };
+    let outer_a = if ra { row_bounds_a } else { col_bounds_a };
+    let outer_b = if rb { row_bounds_b } else { col_bounds_b };
+    let (_, inner_a) = bounds(exps_a, a, ra, &top(outer_a), &[]);
+    let (_, inner_b) = bounds(exps_b, b, rb, &top(outer_b), &[]);
+    let shift: Vec<i64> = std::iter::zip(&inner_a, &inner_b)
+        .map(|(x, y)| {
+            if x.1 == i64::MIN || y.1 == i64::MIN {
+                0
+            } else {
+                (x.1 - y.1).div_euclid(2)
+            }
+        })
+        .collect();
+    let negated: Vec<i64> = shift.iter().map(|s| -s).collect();
+    let (window_a, _) = bounds(exps_a, a, ra, &[], &shift);
+    let (window_b, _) = bounds(exps_b, b, rb, &[], &negated);
+    let least = |v: &[(i64, i64)]| -> Vec<i64> {
+        v.iter().map(|b| if b.0 == i64::MAX { 0 } else { b.0 }).collect()
+    };
+    let widest = |v: &[(i64, i64)]| {
+        let spreads = v.iter().filter(|b| b.0 != i64::MAX).map(|b| b.1 - b.0);
+        spreads.max().unwrap_or(0)
+    };
+    let (rows, cols) = (least(&window_a), least(&window_b));
+    let windows = |x: &View<'_, N>, outer_rows: bool, outer: &[i64], inner: Vec<i64>| {
+        let (row, col) = if outer_rows {
+            (outer.to_vec(), inner)
+        } else {
+            (inner, outer.to_vec())
+        };
+        Windows {
+            lo: 0,
+            row,
+            col,
+            ld: x.ld,
+        }
+    };
+    Balanced {
+        a: windows(a, ra, &rows, shift),
+        b: windows(b, rb, &cols, negated),
+        spread: (widest(&window_a), widest(&window_b)),
+        rows,
+        cols,
+    }
+}
+
+/// Fast L3-resident equivalent of [`inner_reach`] using the extracted `i32`
+/// exponent table (`i32::MIN` = zero).
+fn inner_reach_from_exps(
+    exps: &[i32],
+    rows: usize,
+    tb_n: bool,
+    k: usize,
+    n: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let zero = |i: usize, j: usize| {
+        let e = if tb_n { i + j * rows } else { j + i * rows };
+        exps[e] == i32::MIN
+    };
+    let reach: Vec<(usize, usize)> = (0..n)
+        .map(|j| {
+            let lo = (0..k).find(|&i| !zero(i, j)).unwrap_or(k);
+            let hi = (lo..k).rev().find(|&i| !zero(i, j)).map_or(lo, |i| i + 1);
+            (lo, hi)
+        })
+        .collect();
+    reach.iter().any(|&(lo, hi)| hi - lo < k).then_some(reach)
 }
 
 pub(super) fn balance<const N: usize>(

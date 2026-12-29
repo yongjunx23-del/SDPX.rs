@@ -4,6 +4,11 @@ use crate::{algebra::*, solver::core::SettingsError};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 #[cfg(feature = "serde")]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[cfg(feature = "serde")]
 mod time_limit_serde {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -187,8 +192,22 @@ define_default_settings! {
     /// equalities exactly, and the corrected matrices must be positive
     /// definite (Cholesky at working precision). This certifies c - B y as a
     /// sum of squares, i.e. an excluded point in a feasibility scan. The test
-    /// runs once both residuals are below sqrt(tol_feas).
+    /// runs once both residuals are below sqrt(tol_feas) (or, with
+    /// `feasibility_jump`, once `res_dual` is small with throttled retries).
     pub find_dual_feasible: bool = false,
+
+    /// Opt-in approximate infeasibility ray early-exit for conic feasibility
+    /// problems (`P = 0`): once `κ/τ > 1e4` and strictly increasing (after at
+    /// least 2 accepted IPM steps in the current attempt with valid cone
+    /// scaling) and an exact-accumulated audit confirms the homogeneous Farkas
+    /// ray (`DualInfeasible` or `PrimalInfeasible`) meets `tol_infeas_abs`
+    /// margin and `cert_ratio < min(tol_feas, 1e-8)` (certifying no feasible
+    /// point of norm `<= 1 / ray_tol` exists), stop immediately instead of
+    /// extrapolating `κ/τ` to `1000 / tol_ktratio`. When combined with
+    /// `find_dual_feasible`, also permits `dual_jump` once `res_dual` is small
+    /// (with throttled retries) without waiting for `res_primal`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub feasibility_jump: bool = false,
 
     ///absolute infeasibility tolerance (primal and dual)
     pub tol_infeas_abs: T = accuracy_default::<T>(1e-8),

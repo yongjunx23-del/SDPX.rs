@@ -175,26 +175,44 @@ where
         let qx_orig = summary.products.qx * cinv;
 
         // primal and dual infeasibility residuals (original coordinates).
-        self.res_primal_inf = rx_inf_orig / T::max(T::one(), normz);
-        self.res_dual_inf = T::max(
-            px_orig / T::max(T::one(), normx),
-            rz_inf_orig / T::max(T::one(), normx + norms),
-        );
+        // Guard against NaN masking by `T::max(0, NaN) == 0` when P = 0 and rz_inf overflows.
+        self.res_primal_inf = if rx_inf_orig.is_finite() {
+            rx_inf_orig / T::max(T::one(), normz)
+        } else {
+            T::nan()
+        };
+        let dual_inf_num = if px_orig.is_finite() && rz_inf_orig.is_finite() {
+            T::max(px_orig, rz_inf_orig)
+        } else {
+            T::nan()
+        };
+        self.res_dual_inf = if px_orig.is_finite() && rz_inf_orig.is_finite() {
+            T::max(
+                px_orig / T::max(T::one(), normx),
+                rz_inf_orig / T::max(T::one(), normx + norms),
+            )
+        } else {
+            T::nan()
+        };
 
         // Scale-invariant infeasibility certificate ratios and margins in
         // original coordinates (invariant to positive rescaling of the ray
         // and to Ruiz/objective equilibration).
         self.pinf_margin = -bz_orig;
         self.pinf_margin_scale = normz * normb;
-        self.pinf_cert_ratio = if self.pinf_margin > T::zero() {
+        self.pinf_cert_ratio = if !rx_inf_orig.is_finite() {
+            T::nan()
+        } else if self.pinf_margin > T::zero() {
             rx_inf_orig / self.pinf_margin
         } else {
             T::infinity()
         };
         self.dinf_margin = -qx_orig;
         self.dinf_margin_scale = normx * normq;
-        self.dinf_cert_ratio = if self.dinf_margin > T::zero() {
-            T::max(px_orig, rz_inf_orig) / self.dinf_margin
+        self.dinf_cert_ratio = if !dual_inf_num.is_finite() {
+            T::nan()
+        } else if self.dinf_margin > T::zero() {
+            dual_inf_num / self.dinf_margin
         } else {
             T::infinity()
         };
@@ -497,6 +515,257 @@ where
             && self.dinf_margin > tol_infeas_abs * self.dinf_margin_scale
             && self.dinf_cert_ratio.is_finite()
             && self.dinf_cert_ratio < tol_infeas_rel
+    }
+
+    /// Opt-in approximate infeasibility-ray early exit for `P = 0` conic
+    /// feasibility problems when `settings.feasibility_jump` is enabled.
+    ///
+    /// By weak conic duality with `P = 0` and an interior iterate `s ∈ K`, `z ∈ K*`:
+    /// - Any dual-feasible `z_0 ∈ K*` (`A^T z_0 + q = 0`) must satisfy
+    ///   `||z_0|| >= (-q^T x) / ||A x + s|| = 1 / dinf_cert_ratio`;
+    /// - Any primal-feasible `(x_0, s_0)` (`A x_0 + s_0 = b`, `s_0 ∈ K`) must satisfy
+    ///   `||x_0|| >= (-b^T z) / ||A^T z|| = 1 / pinf_cert_ratio`.
+    /// Requiring strictly diverging `κ/τ > max(1e4, prev_ktratio)` (eliminating
+    /// shrinking-`κ` extreme-`initial_tau` / bad-restart trajectories) together
+    /// with the scale-invariant `is_*_infeasible(tol_infeas_abs, ray_tol)` check
+    /// identifies a candidate ray certifying no feasible point of norm `<= 1 / ray_tol`
+    /// exists; callers MUST pass the candidate through [`Self::verify_feasibility_jump_exact`]
+    /// to eliminate short-row/short-column sequential cancellation before terminating.
+    pub(in crate::solver) fn check_feasibility_jump(
+        &self,
+        settings: &DefaultSettings<T>,
+        prev_ktratio: T,
+    ) -> Option<SolverStatus> {
+        if !self.ktratio.is_finite()
+            || !prev_ktratio.is_finite()
+            || self.ktratio <= (1e4).as_T()
+            || self.ktratio <= prev_ktratio
+        {
+            return None;
+        }
+        let ray_tol = settings.tol_feas.min((1e-8).as_T());
+        let margin_tol = settings.tol_infeas_abs;
+        if self.is_primal_infeasible(margin_tol, ray_tol) {
+            return Some(SolverStatus::PrimalInfeasible);
+        }
+        if self.is_dual_infeasible(margin_tol, ray_tol) {
+            return Some(SolverStatus::DualInfeasible);
+        }
+        None
+    }
+
+    /// Independent exact-accumulated verification of a candidate infeasibility ray
+    /// (`PrimalInfeasible` or `DualInfeasible`) before accepting `feasibility_jump`.
+    /// Eliminates false certificates caused by sequential floating-point cancellation
+    /// on short sparse rows or columns (both `f64` via `Bits256` and MPFR via `dot_slices`).
+    pub(in crate::solver) fn verify_feasibility_jump_exact(
+        &self,
+        data: &DefaultProblemData<T>,
+        variables: &DefaultVariables<T>,
+        residuals: &DefaultResiduals<T>,
+        settings: &DefaultSettings<T>,
+        candidate: SolverStatus,
+    ) -> bool {
+        if data.P.nnz() > 0 || data.equilibration.has_row_automorphisms() {
+            return false;
+        }
+        let ray_tol = settings.tol_feas.min((1e-8).as_T());
+        let margin_tol = settings.tol_infeas_abs;
+        let eq = &data.equilibration;
+        let cinv = T::recip(eq.c);
+        if !cinv.is_finite() {
+            return false;
+        }
+
+        let exact_dot = |a: &[T], b: &[T]| -> T {
+            if T::IS_MPFR {
+                T::dot_slices(a, b)
+            } else {
+                use num_traits::{FromPrimitive, ToPrimitive, Zero};
+                use sdpx_arithmetic::{Bits256, Scalar};
+                let mut wa = Vec::with_capacity(a.len());
+                let mut wb = Vec::with_capacity(b.len());
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    let Some(fx) = x.to_f64().and_then(Bits256::from_f64) else {
+                        return T::nan();
+                    };
+                    let Some(fy) = y.to_f64().and_then(Bits256::from_f64) else {
+                        return T::nan();
+                    };
+                    wa.push(fx);
+                    wb.push(fy);
+                }
+                let s = Bits256::dot_slices(&wa, &wb);
+                if !s.is_finite() {
+                    return T::nan();
+                }
+                let narrowed = s
+                    .to_f64()
+                    .and_then(T::from_f64)
+                    .unwrap_or_else(T::nan);
+                // Reject representational underflow where exact nonzero sum narrows to 0.
+                if !narrowed.is_finite() || (s != Bits256::zero() && narrowed == T::zero()) {
+                    return T::nan();
+                }
+                narrowed
+            }
+        };
+        let eps_bound_linear = T::epsilon().scale_pow2(3); // 8 * eps conservative Ruiz + dot error bound
+        let safe_unscale = |raw: T, scale: T| -> Option<T> {
+            let scaled = raw * scale;
+            if !scaled.is_finite() || (raw != T::zero() && scaled == T::zero()) {
+                None
+            } else {
+                Some(scaled)
+            }
+        };
+
+        match candidate {
+            SolverStatus::PrimalInfeasible => {
+                if !variables.z.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let margin = -exact_dot(&data.b, &variables.z) * cinv;
+                if !margin.is_finite()
+                    || margin <= T::zero()
+                    || !self.pinf_margin_scale.is_finite()
+                    || margin <= margin_tol * self.pinf_margin_scale
+                {
+                    return false;
+                }
+                // If sampled blocks are present, defer primal-infeasibility early exit to
+                // the full convergence path (CFT bootstrap feasibility uses DualInfeasible).
+                if data.sampled.is_some() {
+                    return false;
+                }
+                let mut a_buf = Vec::new();
+                let mut z_buf = Vec::new();
+                let mut unscaled = Vec::with_capacity(data.n);
+                for j in 0..data.n {
+                    let range = data.A.colptr[j]..data.A.colptr[j + 1];
+                    a_buf.clear();
+                    z_buf.clear();
+                    a_buf.reserve(range.len());
+                    z_buf.reserve(range.len());
+                    let mut abs_sum = T::zero();
+                    for idx in range {
+                        let av = data.A.nzval[idx];
+                        let zv = variables.z[data.A.rowval[idx]];
+                        a_buf.push(av);
+                        z_buf.push(zv);
+                        abs_sum += (av * zv).abs();
+                    }
+                    let scale = eq.dinv[j] * cinv;
+                    let raw = exact_dot(&a_buf, &z_buf).abs() + eps_bound_linear * abs_sum;
+                    let Some(col_val) = safe_unscale(raw, scale) else {
+                        return false;
+                    };
+                    unscaled.push(col_val);
+                }
+                let rx_norm = unscaled.norm();
+                rx_norm.is_finite() && rx_norm / margin < ray_tol
+            }
+            SolverStatus::DualInfeasible => {
+                if !variables.x.iter().all(|v| v.is_finite())
+                    || !variables.s.iter().all(|v| v.is_finite())
+                {
+                    return false;
+                }
+                let margin = -exact_dot(&data.q, &variables.x) * cinv;
+                if !margin.is_finite()
+                    || margin <= T::zero()
+                    || !self.dinf_margin_scale.is_finite()
+                    || margin <= margin_tol * self.dinf_margin_scale
+                {
+                    return false;
+                }
+                // Build compact CSR index over linear rows (using `operator.linear()`
+                // for sampled problems where `data.A` may be compacted after KKT setup)
+                // so every row of `A x + s` is verified with exact accumulation + error bound.
+                let lin = data.sampled.as_ref().map_or(&data.A, |op| op.linear());
+                let m = data.m;
+                let mut row_counts = vec![0usize; m];
+                for &r in &lin.rowval {
+                    row_counts[r] += 1;
+                }
+                let mut row_ptr = vec![0usize; m + 1];
+                for i in 0..m {
+                    row_ptr[i + 1] = row_ptr[i] + row_counts[i];
+                }
+                let nnz = row_ptr[m];
+                let mut write_pos = row_ptr[..m].to_vec();
+                let mut csr_col = vec![0usize; nnz];
+                let mut csr_nz = vec![0usize; nnz];
+                for j in 0..data.n {
+                    for idx in lin.colptr[j]..lin.colptr[j + 1] {
+                        let r = lin.rowval[idx];
+                        let p = write_pos[r];
+                        csr_col[p] = j;
+                        csr_nz[p] = idx;
+                        write_pos[r] = p + 1;
+                    }
+                }
+                // For sampled problems, PSD rows have `row_counts[r] == 0` in `lin` and
+                // we add a length-dependent `2 * (basis_cols + 16) * eps * (block_forward_abs + |s|)`
+                // bound so arbitrary-length BLAS/MPFR forward accumulation errors are covered.
+                let mut sampled_abs: Vec<Option<(T, T)>> = vec![None; m];
+                if let Some(op) = &data.sampled {
+                    for (bi, b) in op.blocks().iter().enumerate() {
+                        let abs_fwd = op.block_forward_abs(bi, &variables.x);
+                        let side = b.dim * b.basis_rows;
+                        let len = side * (side + 1) / 2;
+                        if abs_fwd.len() != len {
+                            return false;
+                        }
+                        let blk_eps = T::epsilon()
+                            * T::from_usize(2 * b.basis_cols.saturating_add(16))
+                                .unwrap_or_else(|| (1e6).as_T());
+                        for (k, &av) in abs_fwd.iter().enumerate() {
+                            sampled_abs[b.row_start + k] = Some((av, blk_eps));
+                        }
+                    }
+                }
+                let mut a_buf = Vec::new();
+                let mut x_buf = Vec::new();
+                let one = T::one();
+                let mut unscaled = Vec::with_capacity(m);
+                for i in 0..m {
+                    let raw = if let Some((abs_bx, blk_eps)) = sampled_abs[i] {
+                        if row_ptr[i] != row_ptr[i + 1] {
+                            // Overlapping linear + sampled row: decline early jump.
+                            return false;
+                        }
+                        let abs_sum = abs_bx + variables.s[i].abs();
+                        residuals.rz_inf[i].abs() + blk_eps * abs_sum
+                    } else {
+                        let start = row_ptr[i];
+                        let end = row_ptr[i + 1];
+                        a_buf.clear();
+                        x_buf.clear();
+                        a_buf.reserve(end - start + 1);
+                        x_buf.reserve(end - start + 1);
+                        let mut abs_sum = variables.s[i].abs();
+                        for p in start..end {
+                            let av = lin.nzval[csr_nz[p]];
+                            let xv = variables.x[csr_col[p]];
+                            a_buf.push(av);
+                            x_buf.push(xv);
+                            abs_sum += (av * xv).abs();
+                        }
+                        a_buf.push(variables.s[i]);
+                        x_buf.push(one);
+                        exact_dot(&a_buf, &x_buf).abs() + eps_bound_linear * abs_sum
+                    };
+                    let Some(row_val) = safe_unscale(raw, eq.einv[i]) else {
+                        return false;
+                    };
+                    unscaled.push(row_val);
+                }
+                let rz_norm = unscaled.norm();
+                rz_norm.is_finite() && rz_norm / margin < ray_tol
+            }
+            _ => false,
+        }
     }
 }
 

@@ -67,6 +67,16 @@ thread_local! {
     static PACK: RefCell<PackBuf> = RefCell::new(PackBuf::new());
 }
 
+/// Release this thread's idle microgemm packing buffers.
+pub(super) fn trim_pack_buf() {
+    PACK.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.a = Vec::new();
+            buf.b = Vec::new();
+        }
+    });
+}
+
 #[inline]
 fn with_pack_buf(a_need: usize, b_need: usize, mut run: impl FnMut(&mut [f64], &mut [f64])) {
     let ran = PACK.try_with(|cell| {

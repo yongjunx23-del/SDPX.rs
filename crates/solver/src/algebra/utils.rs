@@ -14,6 +14,17 @@ use std::iter::zip;
 // p must be a valid permutation vector
 // in both cases for safety
 
+/// Minimum worker thread stack size for solver Rayon pools (`>= 16 MiB`),
+/// respecting any larger `RUST_MIN_STACK` setting. Deep recursive high-precision
+/// LDL / SVD kernels overflow default 2 MiB stacks on CentOS/Linux.
+pub fn min_worker_stack_bytes() -> usize {
+    std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .max(16 << 20)
+}
+
 /// Cached runtime check for AVX2 on x86_64 (always `false` on other targets).
 #[inline(always)]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]

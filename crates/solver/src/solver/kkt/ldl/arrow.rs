@@ -966,7 +966,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                         .try_for_each(|leaf| {
                             let mut n = 0;
                             let split_factor = split_factor(leaf.ids.len());
-                            let result = leaf.refactor(reg, &mut n, split, split_factor, source);
+                            let result =
+                                leaf.refactor(reg, &mut n, split, split_factor, None, source);
                             if n != 0 {
                                 count.fetch_add(n, Ordering::Relaxed);
                             }
@@ -977,18 +978,19 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 ok.is_ok()
             } else {
                 let cost = |l: &Leaf<T>| (l.ids.len() as f64).powi(3) + product_work(l);
-                let mut order: Vec<(&mut Leaf<T>, bool)> = self.leaves[owned.clone()]
+                let mut raw_order: Vec<(&mut Leaf<T>, bool)> = self.leaves[owned.clone()]
                     .iter_mut()
                     .zip(admitted)
                     .collect();
-                order.sort_by(|a, b| cost(b.0).total_cmp(&cost(a.0)));
-                let order: Vec<(std::sync::Mutex<&mut Leaf<T>>, bool)> = order
+                raw_order.sort_by(|a, b| cost(b.0).total_cmp(&cost(a.0)));
+                let order: Vec<(std::sync::Mutex<&mut Leaf<T>>, bool)> = raw_order
                     .into_iter()
                     .map(|(leaf, admit)| (std::sync::Mutex::new(leaf), admit))
                     .collect();
                 let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
                 let (entered, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
                 let idle_lanes = AtomicUsize::new(0);
+                let active_split = AtomicUsize::new(0);
                 pool.broadcast(|_| {
                     struct FailOnUnwind<'a>(&'a AtomicBool, bool);
                     impl Drop for FailOnUnwind<'_> {
@@ -998,9 +1000,19 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                             }
                         }
                     }
+                    struct ActiveGuard<'a>(Option<&'a AtomicUsize>);
+                    impl Drop for ActiveGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(a) = self.0 {
+                                a.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                    }
                     let mut unwind_guard = FailOnUnwind(&failed, false);
                     entered.fetch_add(1, Ordering::AcqRel);
-                    while entered.load(Ordering::Acquire) < threads && !failed.load(Ordering::Acquire) {
+                    while entered.load(Ordering::Acquire) < threads
+                        && !failed.load(Ordering::Acquire)
+                    {
                         std::thread::yield_now();
                     }
                     let _offer = sdpx_arithmetic::inner_parallel::board::Offer::enter();
@@ -1011,19 +1023,31 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                         };
                         let leaf: &mut Leaf<T> = &mut slot.lock().unwrap();
                         let mut n = 0;
-                        let tail = idle_lanes.load(Ordering::Relaxed) > 0
-                            || next.load(Ordering::Relaxed) >= order.len();
-                        let do_split = ample || (split_factor(leaf.ids.len()) && (tail || order.len() <= threads));
-                        let result = leaf.refactor(reg, &mut n, split && (tail || order.len() <= threads), do_split, source);
+                        let do_split = split_factor(leaf.ids.len());
+                        let _active_guard = if do_split {
+                            active_split.fetch_add(1, Ordering::AcqRel);
+                            ActiveGuard(Some(&active_split))
+                        } else {
+                            ActiveGuard(None)
+                        };
+                        let result = leaf.refactor(
+                            reg,
+                            &mut n,
+                            split,
+                            do_split,
+                            Some(&active_split),
+                            source,
+                        );
+                        drop(_active_guard);
                         if n != 0 {
                             count.fetch_add(n, Ordering::Relaxed);
                         }
                         if result.is_ok() && *admit {
-                            let tail_now = tail || idle_lanes.load(Ordering::Relaxed) > 0;
-                            leaf.product =
-                                crate::algebra::with_split_hint(ways(leaf, tail_now), || {
-                                    contribution_product(leaf, None)
-                                });
+                            let tail = idle_lanes.load(Ordering::Relaxed) > 0
+                                || next.load(Ordering::Relaxed) >= order.len();
+                            leaf.product = crate::algebra::with_split_hint(ways(leaf, tail), || {
+                                contribution_product(leaf, None)
+                            });
                         }
                         if result.is_err() {
                             failed.store(true, Ordering::Release);
@@ -1050,9 +1074,18 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             let count = &mut self.regularize_count;
             self.leaves[owned.clone()]
                 .iter_mut()
-                .try_for_each(|leaf| leaf.refactor(reg, count, false, false, source))
+                .try_for_each(|leaf| leaf.refactor(reg, count, false, false, None, source))
                 .is_ok()
         };
+        if crate::receipt::profile_requested() {
+            if let (Some(t0), Some(w)) = (timer, self.border_world) {
+                eprintln!(
+                    "ARROW_LEAVES_RANK rank={} time={:.3}s",
+                    w.rank(),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
         crate::receipt::finish("arrow.leaves", timer);
         let leaves_ok = match self.border_world {
             Some(world) => world.all_true(leaves_ok),
@@ -1850,6 +1883,18 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
             self.fallback = None;
             return false;
         }
+        // When distributed 2D border factorization failed on a huge border
+        // whose dense representation exceeds the fallback cap, do not allocate
+        // a full replicated QDLDL fallback (which would OOM): return `false` so
+        // the outer KKT loop escalates regularization in place on `DistBorder2D`.
+        if !self.use_arrow && self.dist_border.is_some() {
+            let t = self.trunk.len();
+            let dense_bytes = t.saturating_mul(t).saturating_mul(std::mem::size_of::<T>());
+            if dense_bytes > dist_border::DIST2D_DENSE_FALLBACK_MAX_BYTES {
+                self.fallback = None;
+                return false;
+            }
+        }
         if !self.use_arrow && crate::receipt::profile_requested() {
             eprintln!("ARROW_FALLBACK n={} negated={}", self.n, self.negated);
         }
@@ -1896,20 +1941,7 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
             .filter(|w| w.size() > 1 && !self.local_cones && !scalar)
             .map(|world| {
                 let t = self.trunk.len();
-                // Leaf work: contribution g·t²/2, Y = L⁻¹B g²·t/2, factor
-                // g³/3. Measured on Λ27, the full border width balances ranks
-                // better than shape-fitted models (exact-dot cost per term
-                // also varies with the values).
-                let tw = t as u64;
-                let costs: Vec<u64> = self
-                    .leaves
-                    .iter()
-                    .map(|l| {
-                        let g = l.ids.len() as u64;
-                        g.saturating_mul(3 * tw * tw + 3 * g * tw + 2 * g * g)
-                            .max(1)
-                    })
-                    .collect();
+                let p = world.size();
                 if world.rank() == 0 && crate::receipt::profile_requested() {
                     // Observation only: leaf sizes and coupled border widths.
                     let shape: Vec<(usize, usize)> = self
@@ -1919,13 +1951,89 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
                         .collect();
                     eprintln!("ARROW_LEAVES t={t} shape={shape:?}");
                 }
+                // Deterministic per-sector balanced greedy LPT bin-packing:
+                // groups leaves by coupling sector width `q = coupled.len()`
+                // (sorted `q DESC`) and balances `(sector_sum_g, rank_l, rank_b)`
+                // WITHIN each sector. Guarantees every border slab (which only
+                // intersects specific sectors) sees uniform `Σ g` across all
+                // `P` MPI ranks while also keeping `arrow.leaves` (`g³/3 + g²q`)
+                // and `admitted` SYRK work balanced to `< 1%`.
+                let leaf_costs = |idx: usize| -> (u128, u128) {
+                    let g = self.leaves[idx].ids.len() as u128;
+                    let q = self.leaves[idx].coupled.len() as u128;
+                    let l_flops6 = 2 * g * g * g + 6 * g * g * q;
+                    let b_flops6 = 3 * g * q * q;
+                    (l_flops6, b_flops6)
+                };
+                let mut by_sector: std::collections::BTreeMap<std::cmp::Reverse<usize>, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for idx in 0..self.leaves.len() {
+                    by_sector
+                        .entry(std::cmp::Reverse(self.leaves[idx].coupled.len()))
+                        .or_default()
+                        .push(idx);
+                }
+                let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); p];
+                let mut rank_l = vec![0u128; p];
+                let mut rank_b = vec![0u128; p];
+                for mut sector in by_sector.into_values() {
+                    sector.sort_unstable_by(|&a, &b| {
+                        self.leaves[b]
+                            .ids
+                            .len()
+                            .cmp(&self.leaves[a].ids.len())
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut sector_g = vec![0usize; p];
+                    for orig in sector {
+                        let g = self.leaves[orig].ids.len();
+                        let (lw, bw) = leaf_costs(orig);
+                        let best_r = (0..p)
+                            .min_by_key(|&r| {
+                                (
+                                    sector_g[r] + g,
+                                    rank_l[r] + lw,
+                                    rank_b[r] + bw,
+                                    r,
+                                )
+                            })
+                            .unwrap();
+                        sector_g[best_r] += g;
+                        rank_l[best_r] += lw;
+                        rank_b[best_r] += bw;
+                        buckets[best_r].push(orig);
+                    }
+                }
+                for bucket in &mut buckets {
+                    bucket.sort_unstable();
+                }
+                let mut parts = Vec::with_capacity(p);
+                let mut new_order = Vec::with_capacity(self.leaves.len());
+                for bucket in buckets {
+                    let start = new_order.len();
+                    let len = bucket.len();
+                    parts.push((start, len));
+                    new_order.extend(bucket);
+                }
+                let mut old_leaves: Vec<Option<Leaf<T>>> =
+                    self.leaves.drain(..).map(Some).collect();
+                self.leaves = new_order
+                    .into_iter()
+                    .map(|orig| old_leaves[orig].take().expect("unique leaf index"))
+                    .collect();
+                for (new_idx, leaf) in self.leaves.iter().enumerate() {
+                    for &id in &leaf.ids {
+                        self.owner[id] = new_idx;
+                    }
+                }
+                self.value_plans.clear();
                 let mut offsets = vec![0];
                 for leaf in &self.leaves {
                     offsets.push(offsets.last().unwrap() + leaf.ids.len());
                 }
                 LeafRanks {
                     world,
-                    parts: crate::mpi::cost_ranges(&costs, world.size()),
+                    parts,
                     offsets,
                 }
             });

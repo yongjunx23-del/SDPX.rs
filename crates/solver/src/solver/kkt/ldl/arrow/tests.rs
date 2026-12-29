@@ -51,7 +51,7 @@ fn sparse_orthant_order_and_short_schur_products() {
     let mut regularized = 0;
     for leaf in &mut solver.leaves {
         // A singleton keeps its raw coupling row in Y and has no B rows.
-        leaf.refactor(None, &mut regularized, false, false, None)
+        leaf.refactor(None, &mut regularized, false, false, None, None)
             .unwrap();
         assert!(leaf.b.is_empty());
         assert_eq!(leaf.y, [F::one(); 2]);

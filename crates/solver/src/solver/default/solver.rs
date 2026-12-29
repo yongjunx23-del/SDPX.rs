@@ -151,10 +151,12 @@ impl<T: FloatT> PreparedProblem<T> {
         // The solver's pool does not exist yet; expand the blocks on a
         // setup-only pool with the same budget as the runtime phases.
         let workers = crate::solver::core::worker_budget(settings.max_threads as usize);
+        let setup_stack = crate::algebra::min_worker_stack_bytes();
         let setup_pool = (workers > 1)
             .then(|| {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(workers)
+                    .stack_size(setup_stack)
                     .build()
                     .ok()
             })
@@ -278,7 +280,7 @@ impl<T: FloatT> DefaultSolver<T> {
             kktsystem = DefaultKKTSystem::<T>::new(&data,&cones,&settings);
         }}
         cones.release_idle_pool(kktsystem.linear_solver_info().threads);
-        data.compact_sampled_matrix();
+        data.compact_sampled_matrix(kktsystem.is_only_sampled());
         crate::receipt::memory_mark("kkt system");
         let variables = DefaultVariables::<T>::new(data.n, data.m);
         let mut residuals = DefaultResiduals::<T>::new(data.n, data.m);

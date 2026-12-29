@@ -53,10 +53,41 @@ impl Fnv {
     pub fn words_parallel(&mut self, ws: &[usize], _pool: Option<&rayon::ThreadPool>) {
         self.words(ws);
     }
-    pub fn scalars_parallel<T: FloatT>(&mut self, vs: &[T], _pool: Option<&rayon::ThreadPool>) {
+    pub fn scalars_parallel<T: FloatT>(&mut self, vs: &[T], pool: Option<&rayon::ThreadPool>) {
         self.word(vs.len() as u64);
         let wire_len = T::wire_size().unwrap_or(0);
         if wire_len == 0 {
+            return;
+        }
+        const PAR_MIN: usize = 16384;
+        const CHUNK: usize = 65536;
+        if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && vs.len() >= PAR_MIN) {
+            use rayon::prelude::*;
+            let mut bytes = vec![0u8; CHUNK * wire_len];
+            let mut ok = vec![0u8; CHUNK];
+            for chunk in vs.chunks(CHUNK) {
+                let len = chunk.len();
+                let b_slice = &mut bytes[..len * wire_len];
+                let ok_slice = &mut ok[..len];
+                pool.install(|| {
+                    b_slice
+                        .par_chunks_exact_mut(wire_len)
+                        .zip(ok_slice.par_iter_mut())
+                        .zip(chunk.par_iter())
+                        .for_each(|((dst, flag), &v)| {
+                            *flag = u8::from(v.write_wire(dst));
+                        });
+                });
+                let mut h = self.0;
+                for (dst, &flag) in b_slice.chunks_exact(wire_len).zip(ok_slice.iter()) {
+                    if flag != 0 {
+                        for &byte in dst {
+                            h = (h ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                self.0 = h;
+            }
             return;
         }
         let mut stack_buf = [0u8; 288];

@@ -453,66 +453,102 @@ where
                 return Err(bad("exact checkpoint complementarity is nonfinite"));
             }
             let mu_test = if mu > T::zero() { mu } else { T::epsilon() };
+            let pool = cones.thread_pool();
+            let mpi_world = crate::mpi::World::get().filter(|w| w.size() > 1);
+            let (rank, ranks) = mpi_world.map_or((0, 1), |w| (w.rank(), w.size()));
             let (cone_list, rng_cones) = cones.cones_and_ranges_mut();
-            for (cone, rng) in cone_list.iter_mut().zip(rng_cones.iter()) {
-                match cone {
-                    SupportedCone::ZeroCone(_) => {
-                        if cand.s[rng.clone()].iter().any(|&v| v != T::zero()) {
-                            return Err(bad("exact checkpoint has nonzero ZeroCone slack"));
-                        }
+            let cand_s = &cand.s;
+            let cand_z = &cand.z;
+            let verify_one =
+                |(idx, (cone, rng)): (usize, (&mut SupportedCone<T>, &std::ops::Range<usize>))| -> Result<(), &'static str> {
+                    if idx % ranks != rank {
+                        return Ok(());
                     }
-                    SupportedCone::NonnegativeCone(_) => {
-                        if cand.s[rng.clone()]
-                            .iter()
-                            .chain(&cand.z[rng.clone()])
-                            .any(|&v| !(v > T::zero()))
-                        {
-                            return Err(bad(
-                                "exact checkpoint is outside NonnegativeCone interior",
-                            ));
+                    match cone {
+                        SupportedCone::ZeroCone(_) => {
+                            if cand_s[rng.clone()].iter().any(|&v| v != T::zero()) {
+                                return Err("exact checkpoint has nonzero ZeroCone slack");
+                            }
                         }
-                    }
-                    SupportedCone::SecondOrderCone(_) => {
-                        if !is_strictly_soc(&cand.s[rng.clone()])
-                            || !is_strictly_soc(&cand.z[rng.clone()])
-                            || !cone.update_scaling(
-                                &cand.s[rng.clone()],
-                                &cand.z[rng.clone()],
+                        SupportedCone::NonnegativeCone(_) => {
+                            if cand_s[rng.clone()]
+                                .iter()
+                                .chain(&cand_z[rng.clone()])
+                                .any(|&v| !(v > T::zero()))
+                            {
+                                return Err(
+                                    "exact checkpoint is outside NonnegativeCone interior",
+                                );
+                            }
+                        }
+                        SupportedCone::SecondOrderCone(_) => {
+                            if !is_strictly_soc(&cand_s[rng.clone()])
+                                || !is_strictly_soc(&cand_z[rng.clone()])
+                                || !cone.update_scaling(
+                                    &cand_s[rng.clone()],
+                                    &cand_z[rng.clone()],
+                                    mu_test,
+                                )
+                            {
+                                return Err(
+                                    "exact checkpoint is outside SecondOrderCone interior",
+                                );
+                            }
+                        }
+                        SupportedCone::PSDTriangleCone(c) => {
+                            if !c.verify_primal_dual_interior(
+                                &cand_s[rng.clone()],
+                                &cand_z[rng.clone()],
+                            ) {
+                                return Err("exact checkpoint is outside PSD cone interior");
+                            }
+                        }
+                        SupportedCone::OpRelEntropyCone(c) => {
+                            if !c.verify_primal_dual_interior(
+                                &cand_s[rng.clone()],
+                                &cand_z[rng.clone()],
                                 mu_test,
-                            )
-                        {
-                            return Err(bad(
-                                "exact checkpoint is outside SecondOrderCone interior",
-                            ));
+                            ) {
+                                return Err("exact checkpoint is outside ORE cone interior");
+                            }
+                        }
+                        SupportedCone::OpRelEntropyLimitCone(c) => {
+                            if !c.verify_primal_dual_interior(
+                                &cand_s[rng.clone()],
+                                &cand_z[rng.clone()],
+                                mu_test,
+                            ) {
+                                return Err("exact checkpoint is outside ORE-limit cone interior");
+                            }
                         }
                     }
-                    SupportedCone::OpRelEntropyCone(c) => {
-                        if !c.verify_primal_dual_interior(
-                            &cand.s[rng.clone()],
-                            &cand.z[rng.clone()],
-                            mu_test,
-                        ) {
-                            return Err(bad("exact checkpoint is outside ORE cone interior"));
-                        }
-                    }
-                    SupportedCone::OpRelEntropyLimitCone(c) => {
-                        if !c.verify_primal_dual_interior(
-                            &cand.s[rng.clone()],
-                            &cand.z[rng.clone()],
-                            mu_test,
-                        ) {
-                            return Err(bad(
-                                "exact checkpoint is outside ORE-limit cone interior",
-                            ));
-                        }
-                    }
-                    _ => {
-                        if !cone.update_scaling(&cand.s[rng.clone()], &cand.z[rng.clone()], mu_test)
-                        {
-                            return Err(bad("exact checkpoint is outside cone interior"));
-                        }
-                    }
+                    Ok(())
+                };
+            let local_res: Result<(), &'static str> = match pool.as_deref().filter(|p| p.current_num_threads() > 1) {
+                Some(p) => {
+                    use rayon::prelude::*;
+                    p.install(|| {
+                        cone_list
+                            .par_iter_mut()
+                            .zip(rng_cones.par_iter())
+                            .enumerate()
+                            .try_for_each(verify_one)
+                    })
                 }
+                None => cone_list
+                    .iter_mut()
+                    .zip(rng_cones.iter())
+                    .enumerate()
+                    .try_for_each(verify_one),
+            };
+            let all_ok = match mpi_world {
+                Some(w) => w.all_true(local_res.is_ok()),
+                None => local_res.is_ok(),
+            };
+            if !all_ok {
+                return Err(bad(local_res
+                    .err()
+                    .unwrap_or("exact checkpoint is outside cone interior")));
             }
             std::mem::swap(self, &mut cand);
             return Ok(RestartKind::Exact);
@@ -596,6 +632,7 @@ where
             return Err(bad("warm-start residuals contain nonfinite values"));
         }
 
+        let hot_pool = cones.thread_pool();
         let (cone_list, rng_cones) = cones.cones_and_ranges_mut();
 
         // Compute normalized perturbation scale across rx, old rz, and actual
@@ -742,6 +779,59 @@ where
         // perturbation pullback using fallible checks (exact Lorentz check for
         // SOC, fallible `update_scaling` / Cholesky for PSD and nonsymmetric
         // cones — never panicking `margins()`).
+        // Pre-verify all old PSD cones in parallel (and sharded across MPI
+        // ranks) via Cholesky-only `verify_primal_dual_interior`, avoiding a
+        // serial 768-bit Golub-Kahan SVD sweep across hundreds of PSD blocks.
+        let psd_ok: Vec<bool> = {
+            let mpi_world = crate::mpi::World::get().filter(|w| w.size() > 1);
+            let (rank, ranks) = mpi_world.map_or((0, 1), |w| (w.rank(), w.size()));
+            let cand_s = &cand.s;
+            let cand_z = &cand.z;
+            let check_one =
+                |(ci, (cone, rng)): (usize, (&mut SupportedCone<T>, &std::ops::Range<usize>))| -> u8 {
+                    if ci % ranks != rank {
+                        return 1;
+                    }
+                    match cone {
+                        SupportedCone::PSDTriangleCone(c) => {
+                            u8::from(c.verify_primal_dual_interior(
+                                &cand_s[rng.clone()],
+                                &cand_z[rng.clone()],
+                            ))
+                        }
+                        _ => 1,
+                    }
+                };
+            let local_flags: Vec<u8> = match hot_pool.as_deref().filter(|p| p.current_num_threads() > 1) {
+                Some(p) => {
+                    use rayon::prelude::*;
+                    p.install(|| {
+                        cone_list[..old_cone_end]
+                            .par_iter_mut()
+                            .zip(rng_cones[..old_cone_end].par_iter())
+                            .enumerate()
+                            .map(check_one)
+                            .collect()
+                    })
+                }
+                None => cone_list[..old_cone_end]
+                    .iter_mut()
+                    .zip(rng_cones[..old_cone_end].iter())
+                    .enumerate()
+                    .map(check_one)
+                    .collect(),
+            };
+            if let Some(w) = mpi_world {
+                let mut all = vec![1u8; ranks * old_cone_end];
+                w.allgather_bytes(&local_flags, &mut all);
+                (0..old_cone_end)
+                    .map(|ci| all[(ci % ranks) * old_cone_end + ci] != 0)
+                    .collect()
+            } else {
+                local_flags.into_iter().map(|b| b != 0).collect()
+            }
+        };
+
         let eps_sqrt = T::epsilon().sqrt();
         let mut interior_repaired = false;
         for ci in 0..old_cone_end {
@@ -809,11 +899,7 @@ where
                     }
                 }
                 SupportedCone::PSDTriangleCone(_) => {
-                    if !cone_list[ci].update_scaling(
-                        &cand.s[rng.clone()],
-                        &cand.z[rng.clone()],
-                        mu_probe,
-                    ) {
+                    if !psd_ok[ci] {
                         if skip_pullback {
                             return Err(bad("warm-start iterate is outside PSD interior"));
                         }
@@ -831,14 +917,19 @@ where
                             z_shift,
                             PrimalOrDualCone::DualCone,
                         );
-                        if !(cand.s[rng.clone()].is_finite()
-                            && cand.z[rng.clone()].is_finite()
-                            && cone_list[ci].update_scaling(
-                                &cand.s[rng.clone()],
-                                &cand.z[rng.clone()],
-                                mu_probe,
-                            ))
+                        let repaired_ok = if let SupportedCone::PSDTriangleCone(c_rep) =
+                            &mut cone_list[ci]
                         {
+                            cand.s[rng.clone()].is_finite()
+                                && cand.z[rng.clone()].is_finite()
+                                && c_rep.verify_primal_dual_interior(
+                                    &cand.s[rng.clone()],
+                                    &cand.z[rng.clone()],
+                                )
+                        } else {
+                            false
+                        };
+                        if !repaired_ok {
                             return Err(bad("PSD interior repair failed"));
                         }
                         interior_repaired = true;

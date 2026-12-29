@@ -521,6 +521,23 @@ impl<const N: usize> XgemmScalar for F<N> {
         residue_product_profitable::<N>(m, n, k)
             && super::rns_blas::gemm(ta, tb, m, n, k, a, lda, b, ldb, false, pool, c, cache_b)
     }
+    fn xgemm_exact_add(
+        ta: u8,
+        tb: u8,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[Self],
+        lda: usize,
+        b: &[Self],
+        ldb: usize,
+        c: &mut [Self],
+        pool: Option<&rayon::ThreadPool>,
+        cache_b: Option<&mut super::ResidueCache>,
+    ) -> bool {
+        residue_product_profitable::<N>(m, n, k)
+            && super::rns_blas::gemm_accum(ta, tb, m, n, k, a, lda, b, ldb, false, pool, c, cache_b)
+    }
     fn xgemm_upper_exact(
         ta: u8,
         tb: u8,

@@ -235,6 +235,10 @@ where
         self.kktsolver.as_solver().scaled_solution(0).is_some()
     }
 
+    pub(crate) fn is_only_sampled(&self) -> bool {
+        matches!(&self.kktsolver, KktBackend::Condensed(c) if c.is_only_sampled())
+    }
+
     #[cfg(feature = "serde")]
     pub(super) fn refresh_sampled(
         &mut self,

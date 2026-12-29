@@ -420,6 +420,12 @@ impl<T: FloatT> Solver<T> {
         &self,
         path: &std::path::Path,
     ) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
+        // Warm cached problem matrix FNV-1a prefix in parallel on the cone pool
+        // so `validate_checkpoint` and `apply_checkpoint` never repeat multi-GB
+        // serial hashing of `A`.
+        let _ = self
+            .data
+            .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
         let ckpt = crate::solver::core::checkpoint::read::<T>(path, self.data.n, self.data.m)?;
         DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
         Ok(ckpt)
@@ -753,7 +759,10 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             }
             // Count each Newton step, including a feasibility repair using an existing factor.
             state.iter += 1;
-            crate::receipt::trim_heap(state.iter == 1);
+            let trim_pool = self.cones.thread_pool();
+            crate::receipt::trim_heap_with_caches(state.iter == 1, || {
+                crate::algebra::scratch::trim_all_caches(trim_pool.as_deref());
+            });
             if state.iter <= 3 && crate::receipt::profile_requested() {
                 crate::receipt::memory_mark(&format!("iteration {} start", state.iter));
             }
@@ -791,6 +800,8 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
             // Keep the previous iterate in case the next one is a dud
             // (the variables are kept by `advance_from` below).
             self.info.save_prev_scalars();
+            state.prev_ktratio = self.info.ktratio;
+            state.attempt_steps = state.attempt_steps.saturating_add(1);
             timeit! {"iterate update"; {
             self.variables.advance_from(
                 &mut self.prev_vars,
@@ -875,21 +886,46 @@ pub(crate) struct WarmStart<T: FloatT> {
 /// Scalars carried from one interior-point iteration to the next.
 struct IterationState<T> {
     iter: u32,
+    attempt_steps: u32,
     restart: Option<RestartKind>,
     μ: T,
     σ: T,
     α: T,
+    prev_ktratio: T,
+    last_dual_jump_iter: Option<u32>,
+    last_dual_jump_res: T,
 }
 
 impl<T: FloatT> IterationState<T> {
     fn new() -> Self {
         Self {
             iter: 0,
+            attempt_steps: 0,
             restart: None,
             μ: T::zero(),
             σ: T::one(),
             α: T::zero(),
+            prev_ktratio: T::infinity(),
+            last_dual_jump_iter: None,
+            last_dual_jump_res: T::infinity(),
         }
+    }
+
+    fn should_try_dual_jump(&self, iter: u32, res_dual: T) -> bool {
+        match self.last_dual_jump_iter {
+            None => true,
+            Some(prev_iter) => {
+                iter.saturating_sub(prev_iter) >= 4
+                    || (self.last_dual_jump_res > T::zero()
+                        && res_dual < self.last_dual_jump_res
+                        && res_dual * (4.0).as_T() <= self.last_dual_jump_res)
+            }
+        }
+    }
+
+    fn record_dual_jump_attempt(&mut self, iter: u32, res_dual: T) {
+        self.last_dual_jump_iter = Some(iter);
+        self.last_dual_jump_res = res_dual;
     }
 }
 
@@ -1056,16 +1092,77 @@ impl<T: FloatT> Solver<T> {
         }
         let is_done = self.info.check_termination(&self.settings, state.iter);
         if !is_done {
-            let jump = self.settings.find_dual_feasible
-                && T::max(self.info.res_primal, self.info.res_dual) < self.settings.tol_feas.sqrt()
-                && self
-                    .solution
-                    .dual_jump(&self.data, &self.variables, &self.settings);
-            if !jump {
-                return Flow::Proceed;
+            let want_feas_jump = if self.settings.feasibility_jump
+                && self.data.P.nnz() == 0
+                && state.attempt_steps >= 2
+                && self.prescaled != Some(false)
+                && self.variables.κ.is_finite()
+                && self.variables.κ > T::zero()
+                && self.variables.τ.is_finite()
+                && self.variables.τ >= T::zero()
+            {
+                self.info
+                    .check_feasibility_jump(&self.settings, state.prev_ktratio)
+                    .filter(|&cand| {
+                        self.info.verify_feasibility_jump_exact(
+                            &self.data,
+                            &self.variables,
+                            &self.residuals,
+                            &self.settings,
+                            cand,
+                        )
+                    })
+            } else {
+                None
+            };
+            // Skip all jump MPI agreements when both jump options are disabled
+            // (settings are globally agreed across ranks before solving).
+            if self.settings.feasibility_jump {
+                if crate::mpi::all_succeeded(want_feas_jump == Some(SolverStatus::PrimalInfeasible))
+                {
+                    self.info.status = SolverStatus::PrimalInfeasible;
+                    return Flow::Stop;
+                }
+                if crate::mpi::all_succeeded(want_feas_jump == Some(SolverStatus::DualInfeasible))
+                {
+                    self.info.status = SolverStatus::DualInfeasible;
+                    return Flow::Stop;
+                }
             }
-            self.info.status = SolverStatus::DualFeasible;
-            return Flow::Stop;
+            if self.settings.find_dual_feasible {
+                let can_dual_jump = self.data.P.nnz() == 0 && self.data.jump.is_some();
+                let local_try_dual_jump = if can_dual_jump {
+                    let tol_sqrt = self.settings.tol_feas.sqrt();
+                    let orig_gate = self.info.res_primal.is_finite()
+                        && self.info.res_dual.is_finite()
+                        && T::max(self.info.res_primal, self.info.res_dual) < tol_sqrt;
+                    let relaxed_gate = self.settings.feasibility_jump
+                        && self.variables.τ.is_finite()
+                        && self.variables.τ > T::zero()
+                        && self.info.ktratio.is_finite()
+                        && self.info.ktratio <= (1e4).as_T()
+                        && self.info.res_dual.is_finite()
+                        && self.info.res_dual < tol_sqrt.max((1e-6).as_T())
+                        && state.should_try_dual_jump(state.iter, self.info.res_dual);
+                    orig_gate || relaxed_gate
+                } else {
+                    false
+                };
+                if crate::mpi::all_succeeded(local_try_dual_jump) {
+                    state.record_dual_jump_attempt(state.iter, self.info.res_dual);
+                    let cert = self
+                        .solution
+                        .try_dual_jump(&self.data, &self.variables, &self.settings);
+                    if crate::mpi::all_succeeded(cert.is_some()) {
+                        if let Some(z_corr) = cert {
+                            self.solution.commit_dual_jump(z_corr);
+                        }
+                        self.info.status = SolverStatus::DualFeasible;
+                        return Flow::Stop;
+                    }
+                }
+            }
+            return Flow::Proceed;
         }
         // A nonzero affine residual can leave s'z above tolerance even
         // when the objective gap is small. Sampled problems also check

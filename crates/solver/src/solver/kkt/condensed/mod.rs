@@ -307,6 +307,33 @@ fn matching_psd_blocks<T: FloatT>(blocks: &[Block<T>], values: &[T]) -> Vec<(usi
 // of transform vectors and worker panels for the entire solve.
 type TransformWorkspace<T> = (Vec<T>, Vec<TransformPanels<T>>);
 
+/// Partition `schur` at whole CSC columns so every Rayon worker writes to
+/// disjoint destination column slices with roughly balanced stored entries.
+fn split_schur_columns<'a, T>(
+    colptr: &[usize],
+    schur: &'a mut [T],
+    n: usize,
+    schur_nnz: usize,
+    workers: usize,
+) -> Vec<(Range<usize>, usize, &'a mut [T])> {
+    let cells = schur_nnz.div_ceil(workers.min(n).max(1));
+    let mut values = schur;
+    let mut chunks = Vec::with_capacity(workers);
+    let mut start = 0;
+    while start < n {
+        let offset = colptr[start];
+        let end = colptr
+            .partition_point(|&p| p < offset + cells)
+            .max(start + 1)
+            .min(n);
+        let (chunk, rest) = values.split_at_mut(colptr[end] - offset);
+        chunks.push((start..end, offset, chunk));
+        values = rest;
+        start = end;
+    }
+    chunks
+}
+
 pub(crate) struct CondensedKKTSolver<T: FloatT> {
     transform_workspace: TransformWorkspace<T>,
     ore_workspace: ore::OreWorkspace<T>,
@@ -357,6 +384,10 @@ pub(crate) struct CondensedKKTSolver<T: FloatT> {
     retained_rhs: Vec<T>,
     pool: Option<Arc<rayon::ThreadPool>>,
     parallel_assembly: bool,
+    /// Deterministic LPT rank owner of each PSD block under MPI (empty in serial
+    /// runs), computed once at setup so each rank allocates `schur_values` only
+    /// for its owned blocks.
+    psd_owner_rank: Vec<usize>,
     plan_threads: usize,
     scaling_lanes: Vec<usize>,
     scaling_tiles: usize,
@@ -560,16 +591,42 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
             }
         }
+        // When every cone is either ZeroCone or a sampled PSD cone, all linear
+        // rows live in `operator.linear()` and `CondensedKKTSolver` never reads
+        // a compact copy of `A` (in either serial or MPI mode). Skipping it
+        // eliminates a full duplicate of `A_linear` (~22–43 GB at Λ=43 Bits768).
+        let only_sampled = !keep_values
+            && cones.iter().all(|c| {
+                matches!(
+                    c,
+                    SupportedCone::ZeroCone(_) | SupportedCone::PSDTriangleCone(_)
+                )
+            });
         // Pass 2: one scan of A fills every eliminated block's local indices.
         // Skip entirely when every block is covered by `shared_graph` and no
         // PSD/ORE/compact copy needs populating.
-        let need_pass2 = !keep_values
+        let build_compact = !keep_values && !only_sampled;
+        let need_pass2 = build_compact
             || !psd_starts.is_empty()
             || !ore_starts.is_empty()
             || !use_shared_rows;
-        let mut compact_colptr = vec![0];
-        let mut compact_rowval = Vec::new();
-        let mut compact_nzval = Vec::new();
+        let compact_nnz = if build_compact {
+            A.rowval
+                .iter()
+                .filter(|&&row| row_psd[row] == u32::MAX)
+                .count()
+        } else {
+            0
+        };
+        let mut compact_colptr = if build_compact {
+            let mut v = Vec::with_capacity(n + 1);
+            v.push(0);
+            v
+        } else {
+            Vec::new()
+        };
+        let mut compact_rowval = Vec::with_capacity(compact_nnz);
+        let mut compact_nzval = Vec::with_capacity(compact_nnz);
         let mut psd_last_column = vec![usize::MAX; psd_columns.len()];
         let mut ore_last_column = vec![usize::MAX; ore_columns.len()];
         if need_pass2 {
@@ -598,6 +655,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                                 .entries
                                 .push(Entry { position: p, i, j });
                         }
+                        continue;
+                    }
+                    if only_sampled {
                         continue;
                     }
                     let position = if keep_values {
@@ -639,7 +699,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         ore_apos[ore].push(position);
                     }
                 }
-                if !keep_values {
+                if build_compact {
                     compact_colptr.push(compact_rowval.len());
                 }
             }
@@ -743,9 +803,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 sync_cost: 0.0,
             });
         }
-        let mut colptr = vec![0];
-        let mut rowval = Vec::new();
-        let mut nzval = Vec::new();
+        // Pre-count exact retained nnz so `rowval`/`nzval` allocate once with
+        // no power-of-two `Vec::push` doubling spike on huge high-precision inputs.
+        let retained_nnz = A
+            .rowval
+            .iter()
+            .filter(|&&r| rowmap[r] != usize::MAX)
+            .count();
+        let mut colptr = Vec::with_capacity(n + 1);
+        colptr.push(0);
+        let mut rowval = Vec::with_capacity(retained_nnz);
+        let mut nzval = Vec::with_capacity(retained_nnz);
         for col in 0..n {
             for p in A.colptr[col]..A.colptr[col + 1] {
                 let row = rowmap[A.rowval[p]];
@@ -808,13 +876,21 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             .as_ref()
             .map_or_else(|| triangular_number(n), |(_, rows)| rows.len());
         let pool = cones.thread_pool();
+        let mpi_world = crate::mpi::World::get();
+        let mpi_ranks = mpi_world.map_or(1, |w| w.size());
+        let mpi_rank = mpi_world.map_or(0, |w| w.rank());
+        let psd_owner_rank = Self::mpi_psd_owner_ranks(&blocks, mpi_ranks);
         // Independent cones keep their publish order, with contribution
         // storage bounded by this process's share of the node allocation.
-        let parallel_assembly = pool.is_some() && Self::buffer_psd(&blocks, n, count);
+        // Under MPI each rank allocates `schur_values` only for its owned PSD
+        // blocks, saving `(P - 1) / P` of contribution memory (~10 GiB/rank on 4 nodes).
+        let parallel_assembly = pool.is_some()
+            && Self::buffer_psd(&blocks, &psd_owner_rank, mpi_rank, n, count);
         let mut position_of = vec![0u32; if pattern.is_none() { 0 } else { n }];
-        for block in &mut blocks {
+        for (idx, block) in blocks.iter_mut().enumerate() {
             if let Scaling::Psd(p) = &mut block.scaling {
-                if parallel_assembly {
+                let owns_block = psd_owner_rank.is_empty() || psd_owner_rank[idx] == mpi_rank;
+                if parallel_assembly && owns_block {
                     // The pool writes these buffers: spread their pages.
                     let len = triangular_number(p.columns.len());
                     p.schur_values = pool
@@ -878,6 +954,8 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             settings,
             pool.as_deref(),
         );
+        // Release `retained_A` immediately before allocating solver work vectors.
+        drop(retained_A);
         // The reduced system is replicated; a structured backend shares its
         // factorization work over the ranks.
         let world = crate::mpi::World::get();
@@ -886,10 +964,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         reduced.set_residual_pool(pool.clone());
         debug_assert_eq!(reduced.schur_mut().2.len(), count);
         crate::receipt::memory_mark("kkt reduced solver");
-        let only_sampled = !keep_values
-            && blocks
-                .iter()
-                .all(|b| matches!(&b.scaling, Scaling::Zero | Scaling::Psd(_)));
+        debug_assert_eq!(
+            only_sampled,
+            !keep_values
+                && blocks
+                    .iter()
+                    .all(|b| matches!(&b.scaling, Scaling::Zero | Scaling::Psd(_)))
+        );
         let mut solver = Self {
             transform_workspace: Default::default(),
             ore_workspace: Default::default(),
@@ -897,7 +978,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             n,
             m,
             P: P.clone(),
-            A: if only_sampled && world.is_none() {
+            A: if only_sampled {
                 Some(CscMatrix::zeros((A.m, A.n)))
             } else if keep_values {
                 if own_full_a {
@@ -954,6 +1035,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             retained_rhs: vec![T::zero(); nr],
             pool,
             parallel_assembly,
+            psd_owner_rank,
             plan_threads: 0,
             scaling_lanes: Vec::new(),
             scaling_tiles: 1,
@@ -1013,7 +1095,50 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
     }
 
-    fn buffer_psd(blocks: &[Block<T>], n: usize, count: usize) -> bool {
+    fn mpi_psd_owner_ranks(blocks: &[Block<T>], ranks: usize) -> Vec<usize> {
+        if ranks <= 1 {
+            return Vec::new();
+        }
+        let mut owner_rank = vec![0usize; blocks.len()];
+        let mut rank_load = vec![0u128; ranks];
+        let mut items: Vec<(usize, u128)> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match &b.scaling {
+                Scaling::Psd(psd) => {
+                    let work =
+                        (psd.columns.len() as u128).pow(2) * (psd.G.nrows().max(1) as u128);
+                    Some((i, work.max(1)))
+                }
+                _ => None,
+            })
+            .collect();
+        items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (i, w) in items {
+            let r = rank_load
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &l)| l)
+                .map(|(r, _)| r)
+                .unwrap_or(0);
+            owner_rank[i] = r;
+            rank_load[r] = rank_load[r].saturating_add(w);
+        }
+        owner_rank
+    }
+
+    pub(super) fn owns_psd_block(&self, idx: usize) -> bool {
+        self.psd_owner_rank.is_empty()
+            || self.psd_owner_rank[idx] == self.mpi_world().map_or(0, |w| w.rank())
+    }
+
+    fn buffer_psd(
+        blocks: &[Block<T>],
+        psd_owner_rank: &[usize],
+        my_rank: usize,
+        n: usize,
+        count: usize,
+    ) -> bool {
         let mut budget = parallel_assembly_budget_bytes();
         // For large packed matrices, two more triangles cost as much as
         // the operator and its factor together. Parallelize within cones
@@ -1023,26 +1148,52 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         // Under MPI, reserve one `BCAST_SLAB` receive buffer plus any
         // transport-specific portable wire scratch inside the rank workspace
-        // allowance so ordered cone-by-cone broadcast publication never
-        // exceeds the assembly budget.
-        if let Some(w) = crate::mpi::World::get() {
+        // allowance so ordered publication never exceeds the assembly budget.
+        let world = crate::mpi::World::get();
+        if let Some(w) = world {
             let bcast_slab = 1usize << 18;
             let pub_scratch = bcast_slab
                 .saturating_mul(std::mem::size_of::<T>())
                 .saturating_add(w.broadcast_scratch_bytes::<T>(bcast_slab));
             budget = budget.saturating_sub(pub_scratch);
         }
-        parallel_assembly_allowed(true, assembly_buffer_bytes(blocks), budget)
+        let owned_bytes: u128 = if psd_owner_rank.is_empty() {
+            assembly_buffer_bytes(blocks)
+        } else {
+            blocks
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| psd_owner_rank[i] == my_rank)
+                .map(|(_, block)| match &block.scaling {
+                    Scaling::Psd(p) => (triangular_number(p.columns.len()) as u128)
+                        .saturating_mul(std::mem::size_of::<T>() as u128),
+                    _ => 0u128,
+                })
+                .fold(0u128, u128::saturating_add)
+        };
+        let local_ok = parallel_assembly_allowed(true, owned_bytes, budget);
+        world.map_or(local_ok, |w| w.all_true(local_ok))
     }
 
     /// Setup-only reservation for later use of an external shared pool.
     /// Existing allocations survive pool removal.
     pub(crate) fn prepare_shared_pool(&mut self) {
-        if Self::buffer_psd(&self.blocks, self.n, self.schur_nnz) {
-            for block in &mut self.blocks {
-                if let Scaling::Psd(p) = &mut block.scaling {
-                    p.schur_values
-                        .resize(triangular_number(p.columns.len()), T::zero());
+        let my_rank = self.mpi_world().map_or(0, |w| w.rank());
+        if Self::buffer_psd(
+            &self.blocks,
+            &self.psd_owner_rank,
+            my_rank,
+            self.n,
+            self.schur_nnz,
+        ) {
+            for (idx, block) in self.blocks.iter_mut().enumerate() {
+                let owns_block =
+                    self.psd_owner_rank.is_empty() || self.psd_owner_rank[idx] == my_rank;
+                if owns_block {
+                    if let Scaling::Psd(p) = &mut block.scaling {
+                        p.schur_values
+                            .resize(triangular_number(p.columns.len()), T::zero());
+                    }
                 }
             }
         }
@@ -1183,42 +1334,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             }
         }
         let source = |i: usize| owner.get(i).copied().unwrap_or(i);
-        // MPI uses flat slabbed publication (`scatter_schur_flat`) and never
-        // needs per-block `schur_columns` publication indices.
+        // Single-rank parallel publication prepares `schur_columns` during the
+        // parallel PSD pass; MPI batched publication prepares it lazily before
+        // parallel column-chunk scattering.
         let parallel_publication = world.is_none() && self.scaling_workers > 1 && self.n > 1;
-        // Under MPI, shard PSD blocks across ranks so each rank computes only
-        // its owned blocks, then publish every block in exact original cone
-        // order via bounded slabbed broadcasts (`P -> PSD_0..B -> elim -> ORE`)
-        // so MPI and single-rank produce bitwise identical Schur sums.
-        let mut psd_owner_rank: Vec<usize> = Vec::new();
-        if ranks > 1 {
-            psd_owner_rank.resize(self.blocks.len(), 0);
-            let mut rank_load = vec![0u128; ranks];
-            let mut psd_items: Vec<(usize, u128)> = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| match &b.scaling {
-                    Scaling::Psd(psd) if source(i) == i => {
-                        let work = (psd.columns.len() as u128).pow(2)
-                            * (psd.G.nrows().max(1) as u128);
-                        Some((i, work.max(1)))
-                    }
-                    _ => None,
-                })
-                .collect();
-            psd_items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            for (i, w) in psd_items {
-                let r = rank_load
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &l)| l)
-                    .map(|(r, _)| r)
-                    .unwrap_or(0);
-                psd_owner_rank[i] = r;
-                rank_load[r] = rank_load[r].saturating_add(w);
-            }
-        }
+        // Under MPI, reuse the deterministic setup-time LPT PSD ownership map
+        // (matching each rank's allocated `schur_values` buffers), then publish
+        // every block in exact original cone order so MPI and single-rank produce
+        // bitwise identical Schur sums.
+        let psd_owner_rank = &self.psd_owner_rank;
         let owns_psd = |i: usize| ranks <= 1 || psd_owner_rank[source(i)] == rank;
         let timer = crate::receipt::start();
         // Each PSD block owns its contribution buffer. After joining, each
@@ -1380,109 +1504,311 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             BCAST_SLAB
         };
         if let Some(w) = world {
-            // Ordered MPI PSD publication: collectively agree on packed vs
-            // in-place per block, reuse any retained `psd.schur_values` and
-            // shared `transform_workspace`, and broadcast in flat slices
-            // strictly bounded by `BCAST_SLAB` (including portable wire
-            // scratch) in exact cone order.
+            // Ordered MPI PSD publication: when `parallel_assembly` has already
+            // computed all owned `psd.schur_values`, batch consecutive blocks
+            // into `<= 64 MiB` super-slabs exchanged via a single `gather_slice`
+            // and scatter in exact cone order `0..blocks.len()` (eliminating
+            // thousands of per-block `bcast_bool`/`all_true`/`broadcast` round-trips).
             let local_budget = parallel_assembly_budget_bytes();
-            let mut slab: Vec<T> = Vec::new();
-            for (index, block) in self.blocks.iter_mut().enumerate() {
-                let Scaling::Psd(psd) = &mut block.scaling else {
-                    continue;
-                };
-                let d = psd.columns.len();
-                let total = triangular_number(d);
-                if total == 0 {
-                    continue;
+            const GATHER_SLAB_BYTES: usize = 64 << 20;
+            let gather_slab_elems = (GATHER_SLAB_BYTES / std::mem::size_of::<T>().max(1)).max(1);
+            let gather_scratch_bytes = GATHER_SLAB_BYTES
+                .saturating_add(w.broadcast_scratch_bytes::<T>(gather_slab_elems));
+            let batch_publish = w.all_true(
+                self.parallel_assembly
+                    && local_psd_live_bytes.saturating_add(gather_scratch_bytes) <= local_budget,
+            );
+            if batch_publish {
+                let par_pub_pool = pool
+                    .as_deref()
+                    .filter(|p| p.current_num_threads() > 1 && self.scaling_workers > 1 && self.n > 1);
+                if let Some(p) = par_pub_pool {
+                    p.install(|| {
+                        self.blocks.par_iter_mut().for_each(|block| {
+                            if let Scaling::Psd(psd) = &mut block.scaling {
+                                if psd.schur_columns.is_empty() && !psd.columns.is_empty() {
+                                    psd.schur_columns.extend(0..psd.columns.len() as u32);
+                                    let columns = &psd.columns;
+                                    psd.schur_columns
+                                        .sort_unstable_by_key(|&c| columns[c as usize].index);
+                                }
+                            }
+                        });
+                    });
                 }
-                let owner_r = psd_owner_rank[index];
-                let total_bytes = total.saturating_mul(std::mem::size_of::<T>());
-                let has_retained = psd.schur_values.len() == total;
-                let owner_can_pack = if owner_r == rank {
-                    if self.parallel_assembly || has_retained {
-                        local_psd_live_bytes.saturating_add(pub_scratch_bytes) <= local_budget
-                    } else {
-                        total_bytes
-                            .saturating_add(local_psd_live_bytes)
-                            .saturating_add(pub_scratch_bytes)
-                            <= local_budget
-                    }
-                } else {
-                    false
-                };
-                let recv_can_slab =
-                    local_psd_live_bytes.saturating_add(pub_scratch_bytes) <= local_budget;
-                let use_packed = w.bcast_bool(owner_r, owner_can_pack) && w.all_true(recv_can_slab);
-                if !use_packed {
-                    // Block exceeds the collective workspace allowance: execute
-                    // in place on rank 0 and broadcast `schur` in place in
-                    // budget-bounded slices so heterogeneous rank thread counts
-                    // never produce divergent binary64 sums and portable wire
-                    // buffers stay within the remaining allowance.
-                    if rank == 0 {
-                        psd.add_schur(
-                            &a_mat.nzval,
+                let mut schur_dst: Result<Vec<(Range<usize>, usize, &mut [T])>, &mut [T]> =
+                    if par_pub_pool.is_some() {
+                        Ok(split_schur_columns(
+                            colptr,
                             schur,
-                            pool.as_deref(),
-                            &mut self.transform_workspace,
-                        );
-                    }
-                    for chunk in schur.chunks_mut(in_place_bcast_slab) {
-                        w.broadcast(0, chunk);
-                    }
-                    continue;
-                }
-                let mut temp_packed: Vec<T> = Vec::new();
-                let use_existing = self.parallel_assembly || has_retained;
-                if owner_r == rank && !self.parallel_assembly {
-                    if has_retained {
-                        let mut buf = std::mem::take(&mut psd.schur_values);
-                        psd.compute_schur_packed_with_workspace(
-                            &a_mat.nzval,
-                            &mut buf,
-                            pool.as_deref(),
-                            &mut self.transform_workspace,
-                        );
-                        psd.schur_values = buf;
+                            self.n,
+                            self.schur_nnz,
+                            self.scaling_workers,
+                        ))
                     } else {
-                        temp_packed.resize(total, T::zero());
-                        psd.compute_schur_packed_with_workspace(
-                            &a_mat.nzval,
-                            &mut temp_packed,
-                            pool.as_deref(),
-                            &mut self.transform_workspace,
-                        );
+                        Err(schur)
+                    };
+                // `(target_block_idx, source_block_idx, owner_rank, total_elems)`
+                let psd_meta: Vec<(usize, usize, usize, usize)> = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, block)| match &block.scaling {
+                        Scaling::Psd(psd) => {
+                            let total = triangular_number(psd.columns.len());
+                            let src_idx = source(idx);
+                            (total > 0).then_some((idx, src_idx, self.psd_owner_rank[src_idx], total))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                // Single bounded staging buffer (`<= gather_slab_elems`) reused
+                // for both oversized broadcasts and in-place super-slab gathers.
+                let mut staging: Vec<T> = Vec::new();
+                let mut pos = 0usize;
+                while pos < psd_meta.len() {
+                    let (first_idx, first_src, first_owner, first_total) = psd_meta[pos];
+                    if first_total > gather_slab_elems {
+                        // Oversized single block: stream in `gather_slab_elems` slices.
+                        let (mut cur_b, mut cur_a) = (0usize, 0usize);
+                        let mut off = 0usize;
+                        while off < first_total {
+                            let len = gather_slab_elems.min(first_total - off);
+                            let end = off + len;
+                            if first_owner == rank {
+                                let Scaling::Psd(src_psd) = &mut self.blocks[first_src].scaling else {
+                                    unreachable!()
+                                };
+                                w.broadcast(first_owner, &mut src_psd.schur_values[off..end]);
+                            } else {
+                                if len > staging.capacity() {
+                                    staging.reserve_exact(len - staging.len());
+                                }
+                                staging.resize(len, T::zero());
+                                w.broadcast(first_owner, &mut staging[..len]);
+                            }
+                            let slice: &[T] = if first_owner == rank {
+                                let Scaling::Psd(src_psd) = &self.blocks[first_src].scaling else {
+                                    unreachable!()
+                                };
+                                &src_psd.schur_values[off..end]
+                            } else {
+                                &staging[..len]
+                            };
+                            let Scaling::Psd(psd) = &self.blocks[first_idx].scaling else {
+                                unreachable!()
+                            };
+                            match (&mut schur_dst, par_pub_pool) {
+                                (Ok(chunks), Some(p)) => p.install(|| {
+                                    chunks.par_iter_mut().for_each(|(columns, offset, values)| {
+                                        psd.scatter_schur_columns_range(
+                                            slice,
+                                            off,
+                                            values,
+                                            *offset,
+                                            columns.clone(),
+                                        );
+                                    });
+                                }),
+                                (Err(dst), _) => {
+                                    psd.scatter_schur_flat(&mut cur_b, &mut cur_a, slice, dst);
+                                }
+                                _ => unreachable!(),
+                            }
+                            off = end;
+                        }
+                        pos += 1;
+                        continue;
                     }
+                    let mut end_pos = pos;
+                    let mut sum_elems = 0usize;
+                    let mut rank_counts = vec![0usize; ranks];
+                    while end_pos < psd_meta.len() {
+                        let (_, _, owner_r, total) = psd_meta[end_pos];
+                        if sum_elems + total > gather_slab_elems {
+                            break;
+                        }
+                        sum_elems += total;
+                        rank_counts[owner_r] += total;
+                        end_pos += 1;
+                    }
+                    let mut ranges = Vec::with_capacity(ranks);
+                    let mut off = 0usize;
+                    for &cnt in &rank_counts {
+                        ranges.push((off, cnt));
+                        off += cnt;
+                    }
+                    if staging.len() < sum_elems {
+                        staging.resize(sum_elems, T::zero());
+                    }
+                    let (my_start, my_len) = ranges[rank];
+                    let mut write_cur = my_start;
+                    for &(_, src_idx, owner_r, total) in &psd_meta[pos..end_pos] {
+                        if owner_r == rank {
+                            let Scaling::Psd(src_psd) = &self.blocks[src_idx].scaling else {
+                                unreachable!()
+                            };
+                            staging[write_cur..write_cur + total]
+                                .copy_from_slice(&src_psd.schur_values[..total]);
+                            write_cur += total;
+                        }
+                    }
+                    debug_assert_eq!(write_cur, my_start + my_len);
+                    w.gather_subslice(
+                        &mut staging[..sum_elems],
+                        my_start..my_start + my_len,
+                        &ranges,
+                    );
+                    let mut rank_cursor: Vec<usize> = ranges.iter().map(|&(o, _)| o).collect();
+                    match (&mut schur_dst, par_pub_pool) {
+                        (Ok(chunks), Some(p)) => {
+                            let mut slab_blocks: Vec<(usize, usize, usize)> =
+                                Vec::with_capacity(end_pos - pos);
+                            for &(b_idx, _, owner_r, total) in &psd_meta[pos..end_pos] {
+                                let start = rank_cursor[owner_r];
+                                rank_cursor[owner_r] = start + total;
+                                slab_blocks.push((b_idx, start, total));
+                            }
+                            let blocks = &self.blocks;
+                            let recv_slice: &[T] = &staging[..sum_elems];
+                            p.install(|| {
+                                chunks.par_iter_mut().for_each(|(columns, offset, values)| {
+                                    for &(b_idx, start, total) in &slab_blocks {
+                                        let Scaling::Psd(psd) = &blocks[b_idx].scaling else {
+                                            unreachable!()
+                                        };
+                                        psd.scatter_schur_columns_from(
+                                            &recv_slice[start..start + total],
+                                            values,
+                                            *offset,
+                                            columns.clone(),
+                                        );
+                                    }
+                                });
+                            });
+                        }
+                        (Err(dst), _) => {
+                            for &(b_idx, _, owner_r, total) in &psd_meta[pos..end_pos] {
+                                let Scaling::Psd(psd) = &self.blocks[b_idx].scaling else {
+                                    unreachable!()
+                                };
+                                let start = rank_cursor[owner_r];
+                                rank_cursor[owner_r] = start + total;
+                                let (mut cur_b, mut cur_a) = (0usize, 0usize);
+                                psd.scatter_schur_flat(
+                                    &mut cur_b,
+                                    &mut cur_a,
+                                    &staging[start..start + total],
+                                    dst,
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    pos = end_pos;
                 }
-                let (mut cur_b, mut cur_a) = (0usize, 0usize);
-                let mut off = 0usize;
-                while off < total {
-                    let len = BCAST_SLAB.min(total - off);
-                    let end = off + len;
-                    if owner_r == rank {
-                        if use_existing {
-                            w.broadcast(owner_r, &mut psd.schur_values[off..end]);
-                            psd.scatter_schur_flat(
-                                &mut cur_b,
-                                &mut cur_a,
-                                &psd.schur_values[off..end],
-                                schur,
-                            );
+            } else {
+                // Fallback: collectively agree on packed vs in-place per block,
+                // reusing retained `psd.schur_values` and `transform_workspace`.
+                let mut slab: Vec<T> = Vec::new();
+                for (index, block) in self.blocks.iter_mut().enumerate() {
+                    let Scaling::Psd(psd) = &mut block.scaling else {
+                        continue;
+                    };
+                    let d = psd.columns.len();
+                    let total = triangular_number(d);
+                    if total == 0 {
+                        continue;
+                    }
+                    let owner_r = psd_owner_rank[index];
+                    let total_bytes = total.saturating_mul(std::mem::size_of::<T>());
+                    let has_retained = psd.schur_values.len() == total;
+                    let owner_can_pack = if owner_r == rank {
+                        if self.parallel_assembly || has_retained {
+                            local_psd_live_bytes.saturating_add(pub_scratch_bytes) <= local_budget
                         } else {
-                            let owned_slice = &mut temp_packed[off..end];
-                            w.broadcast(owner_r, owned_slice);
-                            psd.scatter_schur_flat(&mut cur_b, &mut cur_a, owned_slice, schur);
+                            total_bytes
+                                .saturating_add(local_psd_live_bytes)
+                                .saturating_add(pub_scratch_bytes)
+                                <= local_budget
                         }
                     } else {
-                        if len > slab.capacity() {
-                            slab.reserve_exact(len - slab.len());
+                        false
+                    };
+                    let recv_can_slab =
+                        local_psd_live_bytes.saturating_add(pub_scratch_bytes) <= local_budget;
+                    let use_packed =
+                        w.bcast_bool(owner_r, owner_can_pack) && w.all_true(recv_can_slab);
+                    if !use_packed {
+                        // Block exceeds the collective workspace allowance: execute
+                        // in place on rank 0 and broadcast `schur` in place in
+                        // budget-bounded slices so heterogeneous rank thread counts
+                        // never produce divergent binary64 sums and portable wire
+                        // buffers stay within the remaining allowance.
+                        if rank == 0 {
+                            psd.add_schur(
+                                &a_mat.nzval,
+                                schur,
+                                pool.as_deref(),
+                                &mut self.transform_workspace,
+                            );
                         }
-                        slab.resize(len, T::zero());
-                        w.broadcast(owner_r, &mut slab[..len]);
-                        psd.scatter_schur_flat(&mut cur_b, &mut cur_a, &slab[..len], schur);
+                        for chunk in schur.chunks_mut(in_place_bcast_slab) {
+                            w.broadcast(0, chunk);
+                        }
+                        continue;
                     }
-                    off = end;
+                    let mut temp_packed: Vec<T> = Vec::new();
+                    let use_existing = self.parallel_assembly || has_retained;
+                    if owner_r == rank && !self.parallel_assembly {
+                        if has_retained {
+                            let mut buf = std::mem::take(&mut psd.schur_values);
+                            psd.compute_schur_packed_with_workspace(
+                                &a_mat.nzval,
+                                &mut buf,
+                                pool.as_deref(),
+                                &mut self.transform_workspace,
+                            );
+                            psd.schur_values = buf;
+                        } else {
+                            temp_packed.resize(total, T::zero());
+                            psd.compute_schur_packed_with_workspace(
+                                &a_mat.nzval,
+                                &mut temp_packed,
+                                pool.as_deref(),
+                                &mut self.transform_workspace,
+                            );
+                        }
+                    }
+                    let (mut cur_b, mut cur_a) = (0usize, 0usize);
+                    let mut off = 0usize;
+                    while off < total {
+                        let len = BCAST_SLAB.min(total - off);
+                        let end = off + len;
+                        if owner_r == rank {
+                            if use_existing {
+                                w.broadcast(owner_r, &mut psd.schur_values[off..end]);
+                                psd.scatter_schur_flat(
+                                    &mut cur_b,
+                                    &mut cur_a,
+                                    &psd.schur_values[off..end],
+                                    schur,
+                                );
+                            } else {
+                                let owned_slice = &mut temp_packed[off..end];
+                                w.broadcast(owner_r, owned_slice);
+                                psd.scatter_schur_flat(&mut cur_b, &mut cur_a, owned_slice, schur);
+                            }
+                        } else {
+                            if len > slab.capacity() {
+                                slab.reserve_exact(len - slab.len());
+                            }
+                            slab.resize(len, T::zero());
+                            w.broadcast(owner_r, &mut slab[..len]);
+                            psd.scatter_schur_flat(&mut cur_b, &mut cur_a, &slab[..len], schur);
+                        }
+                        off = end;
+                    }
                 }
             }
         } else if self.parallel_assembly {
@@ -1490,21 +1816,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 Some(pool) => {
                     // Split at whole CSC columns, balancing stored entries.
                     // Each slice has one writer; no per-pair map is duplicated.
-                    let cells = self.schur_nnz.div_ceil(self.scaling_workers.min(self.n));
-                    let mut values = &mut *schur;
-                    let mut chunks = Vec::with_capacity(self.scaling_workers);
-                    let mut start = 0;
-                    while start < self.n {
-                        let offset = colptr[start];
-                        let end = colptr
-                            .partition_point(|&p| p < offset + cells)
-                            .max(start + 1)
-                            .min(self.n);
-                        let (chunk, rest) = values.split_at_mut(colptr[end] - offset);
-                        chunks.push((start..end, offset, chunk));
-                        values = rest;
-                        start = end;
-                    }
+                    let chunks = split_schur_columns(
+                        colptr,
+                        schur,
+                        self.n,
+                        self.schur_nnz,
+                        self.scaling_workers,
+                    );
                     let blocks = &self.blocks;
                     pool.install(|| {
                         chunks
@@ -1835,6 +2153,15 @@ impl<T: FloatT> CondensedKKTSolver<T> {
 
     pub(crate) fn fused_sampled(&self) -> bool {
         self.sampled.is_some()
+    }
+
+    pub(crate) fn is_only_sampled(&self) -> bool {
+        self.sampled.is_some()
+            && self.blocks.iter().all(|b| match &b.scaling {
+                Scaling::Zero => true,
+                Scaling::Psd(p) => p.kind.sampled().is_some(),
+                _ => false,
+            })
     }
 
     /// Under MPI, align the sampled products' rank partition with the

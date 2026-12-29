@@ -46,6 +46,17 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
+/// Release this thread's idle exact-dot scratch vectors.
+pub(crate) fn trim_scratch() {
+    SCRATCH.with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            s.terms = Vec::new();
+            s.pos = Vec::new();
+            s.neg = Vec::new();
+        }
+    });
+}
+
 type Pair<'a, const N: usize> = (&'a MpFloat<N>, &'a MpFloat<N>);
 
 /// Exact dot product rounded once. `chain` preserves the caller's handling

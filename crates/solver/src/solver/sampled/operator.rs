@@ -1402,6 +1402,13 @@ impl<T: FloatT> SampledWorkspace<T> {
         pool: Option<&Arc<rayon::ThreadPool>>,
         site: &'static str,
     ) {
+        // When MPI sharding is active, `product_sharded` / `forward_sharded_active`
+        // install only their local compute into `linear_plan`'s Rayon pool and
+        // execute MPI collectives on the calling control thread.
+        if operator.mpi_world().is_some() {
+            self.linear_product(operator, transpose, y, x, alpha, beta, pool, site);
+            return;
+        }
         match pool {
             Some(pool) if pool.current_num_threads() > 1 => pool.install(|| {
                 self.linear_product(operator, transpose, y, x, alpha, beta, Some(pool), site)

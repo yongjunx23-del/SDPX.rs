@@ -25,6 +25,11 @@ mod dyadic;
 pub use dyadic::{DyadicKind, DyadicView};
 mod exact;
 mod exactdot;
+
+/// Release thread-local exact-dot scratch buffers on the calling thread.
+pub fn trim_exactdot_scratch() {
+    exactdot::trim_scratch();
+}
 /// Exact-integer reference conversions. Test-only oracle for the residue
 /// kernels (see the module docs): not part of the production arithmetic.
 #[cfg(test)]

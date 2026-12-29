@@ -176,8 +176,8 @@ where
             || p.b.len() != d.m
             || p.A.m != d.m
             || p.A.n != d.n
-            || p.A.colptr != d.A.colptr
-            || p.A.rowval != d.A.rowval
+            || p.A.colptr != old.linear().colptr
+            || p.A.rowval != old.linear().rowval
             || p.sampled.len() != old.blocks().len()
             || !p.cones.iter().all(|c| {
                 matches!(
@@ -224,7 +224,7 @@ where
             }
             new_basis |= a.basis != b.basis;
         }
-        if op.linear().rowval != d.A.rowval {
+        if op.linear().rowval != old.linear().rowval {
             return Ok(false);
         }
         // Validate unscaled coefficient range first (matching cold `new_sampled`),
@@ -263,7 +263,9 @@ where
             return Ok(false);
         }
         let d = &mut self.data;
-        d.A.nzval.copy_from_slice(&op.linear().nzval);
+        if d.A.nzval.len() == op.linear().nzval.len() {
+            d.A.nzval.copy_from_slice(&op.linear().nzval);
+        }
         d.sampled_matrix_stats.as_mut().unwrap().0 = peak;
         d.sampled = Some(op);
         if new_basis {

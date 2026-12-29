@@ -272,6 +272,13 @@ pub trait XgemmScalar: Sized {
         _b: &[Self], _ldb: usize, _c: &mut [Self], _pool: Option<&rayon::ThreadPool>,
         _cache_b: Option<&mut ResidueCache>
     ) -> bool { false }
+    // Like `xgemm_exact`, accumulating `c += op(a)·op(b)` directly during CRT
+    // writeback (avoids a separate full-output staging buffer + scatter pass).
+    fn xgemm_exact_add(
+        _transa: u8, _transb: u8, _m: usize, _n: usize, _k: usize, _a: &[Self], _lda: usize,
+        _b: &[Self], _ldb: usize, _c: &mut [Self], _pool: Option<&rayon::ThreadPool>,
+        _cache_b: Option<&mut ResidueCache>
+    ) -> bool { false }
     // Upper triangle (`i <= j`) of `op(a)·op(b)` into `c` when the exact
     // product is known to be symmetric. Square outputs of length n*(n+1)/2
     // are packed by column; other outputs use ldc = m. Only exact residue-BLAS

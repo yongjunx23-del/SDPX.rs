@@ -203,6 +203,13 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
         if self.v.ncols() == 0 {
             self.v.resize((self.side, self.dim * self.count));
         }
+        // `self.v` is about to be overwritten for a new IPM scaling; drop stale
+        // residue encodings immediately instead of retaining up to 4 old iterations.
+        // (`ub_cache` stays intact because the basis `ub` is constant across the solve.)
+        self.v_cache.clear();
+        if !self.adjoint_cache.ptr_eq(&self.v_cache) {
+            self.adjoint_cache.clear();
+        }
         let ub = self.ub.as_deref().unwrap_or(&b.basis);
         let (h, count) = (b.basis_rows, self.count);
         sampled_basis_product(

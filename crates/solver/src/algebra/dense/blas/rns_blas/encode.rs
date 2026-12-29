@@ -1362,11 +1362,78 @@ impl Store {
 }
 
 impl CachedResidues {
-    pub(super) fn with_capacity(bits: u32, len: usize) -> Self {
-        if bits <= 24 {
-            Self::Narrow(Vec::with_capacity(len), Vec::with_capacity(len))
+    #[inline]
+    fn alloc_cap(bits: u32, len: usize) -> usize {
+        let unit = if bits <= 24 { 3usize } else { 4usize };
+        let bytes = len.saturating_mul(unit);
+        if bytes >= (32 << 20) && bytes <= LARGE_POOL_MAX_SINGLE_BYTES {
+            let max_entries = LARGE_POOL_MAX_SINGLE_BYTES / unit;
+            len.saturating_add(len / 8).min(max_entries)
         } else {
-            Self::Wide(Vec::with_capacity(len))
+            len
+        }
+    }
+
+    pub(super) fn with_capacity(bits: u32, len: usize) -> Self {
+        let cap = Self::alloc_cap(bits, len);
+        if bits <= 24 {
+            Self::Narrow(Vec::with_capacity(cap), Vec::with_capacity(cap))
+        } else {
+            Self::Wide(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_narrow(&self) -> bool {
+        matches!(self, Self::Narrow(_, _))
+    }
+
+    #[inline]
+    pub(super) fn capacity_entries(&self) -> usize {
+        match self {
+            Self::Narrow(lo, hi) => lo.capacity().min(hi.capacity()),
+            Self::Wide(w) => w.capacity(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn capacity_bytes(&self) -> usize {
+        match self {
+            Self::Narrow(lo, hi) => lo.capacity().saturating_mul(2).saturating_add(hi.capacity()),
+            Self::Wide(w) => w.capacity().saturating_mul(4),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_for_reuse(&mut self) {
+        match self {
+            Self::Narrow(lo, hi) => {
+                lo.clear();
+                hi.clear();
+            }
+            Self::Wide(w) => w.clear(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn ensure_capacity(&mut self, len: usize) {
+        self.clear_for_reuse();
+        match self {
+            Self::Narrow(lo, hi) => {
+                let cap = Self::alloc_cap(24, len);
+                if lo.capacity() < len {
+                    *lo = Vec::with_capacity(cap);
+                }
+                if hi.capacity() < len {
+                    *hi = Vec::with_capacity(cap);
+                }
+            }
+            Self::Wide(w) => {
+                let cap = Self::alloc_cap(25, len);
+                if w.capacity() < len {
+                    *w = Vec::with_capacity(cap);
+                }
+            }
         }
     }
 
@@ -1374,7 +1441,13 @@ impl CachedResidues {
     /// written by `fill` through the raw store; `fill` writes every entry,
     /// so nothing is cleared first.
     pub(super) fn filled(bits: u32, len: usize, reusable: Option<Self>, fill: impl FnOnce(Store)) -> Self {
-        let mut stored = reusable.unwrap_or_else(|| Self::with_capacity(bits, len));
+        let mut stored = match reusable {
+            Some(mut s) if s.is_narrow() == (bits <= 24) => {
+                s.ensure_capacity(len);
+                s
+            }
+            _ => Self::with_capacity(bits, len),
+        };
         fill(match &mut stored {
             Self::Narrow(lo, hi) => Store::Narrow(lo.as_mut_ptr(), hi.as_mut_ptr()),
             Self::Wide(w) => Store::Wide(w.as_mut_ptr()),
@@ -1940,13 +2013,34 @@ pub(super) fn fingerprint<const N: usize>(x: View<'_, N>, split: &Split<'_>) -> 
     top.finalize().into()
 }
 
+/// RAII guard returning transient [`CachedResidues`] storage to the large-GEMM
+/// scratch pool on drop without requiring `Operand` itself to implement `Drop`.
+pub(super) struct PooledResidues(CachedResidues);
+
+impl std::ops::Deref for PooledResidues {
+    type Target = CachedResidues;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for PooledResidues {
+    fn drop(&mut self) {
+        release_cached_residues(std::mem::replace(
+            &mut self.0,
+            CachedResidues::Wide(Vec::new()),
+        ));
+    }
+}
+
 /// Where one operand's per-group residues come from.
 pub(super) enum Operand {
     Chunks(ChunkMatrix),
     /// Transient compressed residues (this call only): the per-way group
     /// refill copies scalars instead of re-running the chunk kernel, which
     /// keeps tall skinny operands cheap at small `stream_group_cap` widths.
-    Packed(CachedResidues, usize),
+    Packed(PooledResidues, usize),
     Cached(Arc<CacheEntry>),
 }
 
@@ -1971,7 +2065,19 @@ pub(super) fn packed_operand<const N: usize>(
     if plan.bits > CACHE_MAX_BITS || x.len().saturating_mul(plan.count()) < PACK_OPERAND_MIN {
         return Operand::Chunks(chunk_matrix(x, lo, spread, plan, split));
     }
-    Operand::Packed(CachedResidues::from_view(x, &lo, spread, plan, 0..plan.count(), split, None), x.len())
+    let reusable = take_cached_residues(plan.bits, x.len().saturating_mul(plan.count()));
+    Operand::Packed(
+        PooledResidues(CachedResidues::from_view(
+            x,
+            &lo,
+            spread,
+            plan,
+            0..plan.count(),
+            split,
+            reusable,
+        )),
+        x.len(),
+    )
 }
 
 impl Operand {
@@ -1980,7 +2086,7 @@ impl Operand {
     /// matrix, whose residues are computed per prime group.
     pub(super) fn stored(&self) -> Option<(&CachedResidues, usize)> {
         match self {
-            Operand::Packed(res, len) => Some((res, *len)),
+            Operand::Packed(res, len) => Some((&**res, *len)),
             Operand::Cached(c) => Some((&c.res, c.len)),
             Operand::Chunks(_) => None,
         }
@@ -1992,7 +2098,7 @@ impl Operand {
     /// never changes it).
     pub(super) fn residues_split(&self, plan: &Plan, q0: usize, q1: usize, out: &mut Vec<f64>, split: &Split<'_>) {
         let (res, len) = match self {
-            Operand::Packed(res, len) => (Some(res), *len),
+            Operand::Packed(res, len) => (Some(&**res), *len),
             Operand::Cached(c) => (Some(&c.res), c.len),
             Operand::Chunks(m) => (None, m.len),
         };
@@ -2047,6 +2153,19 @@ impl Operand {
 }
 
 impl ResidueCache {
+    /// Release all cached residue encodings outside the mutex so large payload
+    /// deallocations do not block the lock. Call only from exclusive workspace
+    /// update sites when a dynamic operand (`V`, `Rinv`, `G`, `Ginv`) changes.
+    pub(crate) fn clear(&self) {
+        let dropped = std::mem::take(&mut *self.entries.lock().unwrap());
+        drop(dropped);
+    }
+
+    /// True if `self` and `other` alias the same underlying cache storage.
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
+    }
+
     /// Products with these inner dimensions use the same prime sequence, so
     /// one operand cache can serve both without alternating prime widths.
     pub(crate) fn same_prime_width(first: usize, second: usize) -> bool {

@@ -49,6 +49,7 @@ pub(crate) fn trim_all_caches(pool: Option<&rayon::ThreadPool>) {
     let trim_one = || {
         trim_scratch();
         crate::algebra::trim_rns_buffers();
+        sdpx_arithmetic::trim_exactdot_scratch();
     };
     trim_one();
     if let Some(pool) = pool {

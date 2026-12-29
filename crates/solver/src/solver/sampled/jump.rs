@@ -121,20 +121,50 @@ fn exact_col_stationarity_within_tol<T: FloatT>(
     }
 }
 
-/// Exact-accumulated single-rounded evaluation of
-/// `q_p + sum(extra_terms) + sum_{i in col} lin.nzval[i] * z[lin.rowval[i]]`.
-fn exact_col_stationarity<T: FloatT>(
+/// Exact-accumulated target `-exact_col_sum(q_p, [], lin, col, z) / w` keeping
+/// widened `Bits256` precision through the division for `f64` and rejecting
+/// representational underflow (nonzero widened target narrowing to zero) or
+/// nonfinite values.
+fn exact_col_target<T: FloatT>(
     q_p: T,
-    extra_terms: &[T],
     lin: &CscMatrix<T>,
     col: usize,
     z: &[T],
-) -> T {
-    match exact_col_sum(q_p, extra_terms, lin, col, z) {
-        ExactSum::Native(exact) => exact,
+    w: T,
+) -> Option<T> {
+    if w == T::zero() || !w.is_finite() {
+        return None;
+    }
+    match exact_col_sum(q_p, &[], lin, col, z) {
+        ExactSum::Native(exact) => {
+            if !exact.is_finite() {
+                return None;
+            }
+            let t = -exact / w;
+            if !t.is_finite() || (exact != T::zero() && t == T::zero()) {
+                return None;
+            }
+            Some(t)
+        }
         ExactSum::Widened(exact) => {
-            use num_traits::ToPrimitive;
-            T::from_f64(exact.to_f64().unwrap_or(f64::NAN)).unwrap_or_else(T::nan)
+            use num_traits::{ToPrimitive, Zero};
+            use sdpx_arithmetic::{Bits256, Scalar};
+            if !exact.is_finite() {
+                return None;
+            }
+            let bw = f64_to_b256(w);
+            if !bw.is_finite() || bw == Bits256::zero() {
+                return None;
+            }
+            let bt = -exact / bw;
+            if !bt.is_finite() {
+                return None;
+            }
+            let narrowed = T::from_f64(bt.to_f64()?)?;
+            if !narrowed.is_finite() || (bt != Bits256::zero() && narrowed == T::zero()) {
+                return None;
+            }
+            Some(narrowed)
         }
     }
 }
@@ -223,8 +253,6 @@ impl<T: FloatT> SampledOperator<T> {
             col_abs_scale[p] = s;
         }
 
-        let lin_col = |p: usize| exact_col_stationarity(q[p], &[], lin, p, z);
-
         for (col_start, block_indices) in groups {
             if col_start < prev_col_end {
                 // Overlapping column ranges across distinct groups.
@@ -252,14 +280,7 @@ impl<T: FloatT> SampledOperator<T> {
 
             let mut targets = Vec::with_capacity(cols);
             for p in 0..cols {
-                let w = first.weights[p];
-                if w == T::zero() || !w.is_finite() {
-                    return None;
-                }
-                let t = -lin_col(col_start + p) / w;
-                if !t.is_finite() {
-                    return None;
-                }
+                let t = exact_col_target(q[col_start + p], lin, col_start + p, z, first.weights[p])?;
                 targets.push(t);
             }
 
@@ -478,6 +499,41 @@ mod tests {
         assert!(
             op_f64.dual_jump(&q_f64, &z_f64, &cones_f64, 1e-12).is_none(),
             "dual_jump must check uncovered linear residual before narrowing to f64"
+        );
+
+        // Codex f64 covered-column target underflow counterexample:
+        // a = 2^-600, w = 2^-1000, d = 2^-256 -> widened linear sum a^2 = 2^-1200
+        // underflows f64 to 0 if narrowed before dividing by w, whereas exact
+        // widened target -a^2 / w = -2^-200 violates PSD (|Y12| = 2^-200 > 2^-256).
+        let w = 2.0f64.powi(-1000);
+        let d = 2.0f64.powi(-256);
+        let a_lin_cov = CscMatrix::new(
+            5, // 2 ZeroCone rows (u, v) + 3 svec rows for 2x2 PSD Y
+            5, // cols 0..3 covered by 2x2 PSD block (Y11, Y12, Y22), cols 3..5 linear-only (u, v)
+            vec![0, 0, 2, 2, 3, 4],
+            vec![0, 1, 0, 1],
+            vec![1.0, a, 1.0, 1.0],
+        );
+        let q_cov = vec![-d, -1.0, -d, -1.0, -a];
+        let blocks_cov = vec![SampledBlock {
+            row_start: 2,
+            column_start: 0,
+            dim: 2,
+            basis_rows: 1,
+            basis_cols: 1,
+            basis: vec![1.0],
+            weights: vec![1.0, w, 1.0],
+        }];
+        let op_cov = SampledOperator::new(a_lin_cov, blocks_cov).unwrap();
+        let cones_cov = vec![
+            SupportedConeT::ZeroConeT(2),
+            SupportedConeT::PSDTriangleConeT(2),
+        ];
+        // u = 1, v = a, Y = d * I (svec = [d, 0, d])
+        let z_cov = vec![1.0, a, d, 0.0, d];
+        assert!(
+            op_cov.dual_jump(&q_cov, &z_cov, &cones_cov, 1e-12).is_none(),
+            "dual_jump must keep widened f64 numerator through division by w"
         );
     }
 }

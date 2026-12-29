@@ -124,7 +124,7 @@ pub(super) fn run_on_pool<R: Send>(
 /// envelope. Blocks up to `REC_BASE` take [`ldl_dots`]. `ways`: spare workers
 /// granted to the products and base factors.
 #[allow(clippy::too_many_arguments)]
-fn ldl_rec<T: FloatT>(
+pub(super) fn ldl_rec<T: FloatT>(
     l: &mut [T],
     ld: usize,
     n: usize,
@@ -726,6 +726,29 @@ pub(super) fn exact_product<T: FloatT>(
     c: &mut [T],
     ways: usize,
 ) {
+    exact_product_beta((ta, tb), (m, n, k), (a, lda), (b, ldb), T::zero(), c, ways);
+}
+
+pub(super) fn exact_product_add<T: FloatT>(
+    (ta, tb): (u8, u8),
+    (m, n, k): (usize, usize, usize),
+    (a, lda): (&[T], usize),
+    (b, ldb): (&[T], usize),
+    c: &mut [T],
+    ways: usize,
+) {
+    exact_product_beta((ta, tb), (m, n, k), (a, lda), (b, ldb), T::one(), c, ways);
+}
+
+fn exact_product_beta<T: FloatT>(
+    (ta, tb): (u8, u8),
+    (m, n, k): (usize, usize, usize),
+    (a, lda): (&[T], usize),
+    (b, ldb): (&[T], usize),
+    beta: T,
+    c: &mut [T],
+    ways: usize,
+) {
     crate::algebra::with_split_hint(ways, || {
         let (mi, ni, ki) = (m as i32, n as i32, k as i32);
         T::xgemm(
@@ -739,7 +762,7 @@ pub(super) fn exact_product<T: FloatT>(
             lda as i32,
             b,
             ldb as i32,
-            T::zero(),
+            beta,
             c,
             mi,
         )
