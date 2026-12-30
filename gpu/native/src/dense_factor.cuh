@@ -480,6 +480,7 @@ struct GpuMixedKktSolver {
     W* d_dx = nullptr;
     W* d_tmp = nullptr;
     W* d_w_gmres = nullptr;
+    W* d_x_best = nullptr;
     double*  d_y64  = nullptr;
     Bits128* d_y128 = nullptr;
     Bits256* d_y256 = nullptr;
@@ -507,6 +508,7 @@ struct GpuMixedKktSolver {
         if (cudaMalloc(&d_dx,       (size_t)n_req * sizeof(W)) != cudaSuccess) return SDPXG_OOM;
         if (cudaMalloc(&d_tmp,      (size_t)n_req * sizeof(W)) != cudaSuccess) return SDPXG_OOM;
         if (cudaMalloc(&d_w_gmres,  (size_t)n_req * sizeof(W)) != cudaSuccess) return SDPXG_OOM;
+        if (cudaMalloc(&d_x_best,   (size_t)n_req * sizeof(W)) != cudaSuccess) return SDPXG_OOM;
         if (cudaMalloc(&d_y64,      (size_t)n_req * sizeof(double)) != cudaSuccess) return SDPXG_OOM;
         if constexpr (Num<W>::PREC_BITS >= 192) {
             if (cudaMalloc(&d_y128, (size_t)n_req * sizeof(Bits128)) != cudaSuccess) return SDPXG_OOM;
@@ -527,6 +529,7 @@ struct GpuMixedKktSolver {
         if (d_dx)       { cudaFree(d_dx);       d_dx = nullptr; }
         if (d_tmp)      { cudaFree(d_tmp);      d_tmp = nullptr; }
         if (d_w_gmres)  { cudaFree(d_w_gmres);  d_w_gmres = nullptr; }
+        if (d_x_best)   { cudaFree(d_x_best);   d_x_best = nullptr; }
         if (d_y64)      { cudaFree(d_y64);      d_y64 = nullptr; }
         if (d_y128)     { cudaFree(d_y128);     d_y128 = nullptr; }
         if (d_y256)     { cudaFree(d_y256);     d_y256 = nullptr; }
@@ -797,6 +800,8 @@ struct GpuMixedKktSolver {
         while (true) {
             apply_precond(d_b, d_x, stream);
             W prev_rn = Num<W>::scale_pow2(norm_b, 20);
+            W best_rn = prev_rn;
+            bool has_best = false;
             bool converged = false;
 
             for (int it = 0; it <= max_ir_iters; ++it) {
@@ -810,6 +815,11 @@ struct GpuMixedKktSolver {
                     rn = Num<W>::max_v(rn, Num<W>::abs(h_r[i]));
                 }
                 if (!ok_fin) break;
+                if (!has_best || rn < best_rn) {
+                    best_rn = rn;
+                    has_best = true;
+                    cudaMemcpyAsync(d_x_best, d_x, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                }
                 if (rn <= tol) { converged = true; break; }
                 if (it > 0 && !(rn < Num<W>::scale_pow2(prev_rn, -1))) break;
                 if (it == max_ir_iters) break;
@@ -819,19 +829,28 @@ struct GpuMixedKktSolver {
                 kernel_vec_axpy_t<W><<<(n + 255) / 256, 256, 0, stream>>>(n, Num<W>::one(), d_dx, d_x);
             }
 
-            // If stationary IR stalled, attempt up to 2 cycles of right-preconditioned GMRES-IR(8) before escalating!
+            // If stationary IR stalled, restore best finite iterate and attempt up to 2 cycles of GMRES-IR(8)
+            if (!converged && has_best) {
+                cudaMemcpyAsync(d_x, d_x_best, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                prev_rn = best_rn;
+            }
             if (!converged && n <= 2048) {
                 W gmres_rn = prev_rn;
                 for (int cyc = 0; cyc < 2 && !converged; ++cyc) {
                     if (gmres_refine_cycle(d_b, d_x, tol, 8, gmres_rn, stream)) {
                         converged = true;
-                    } else if (!(gmres_rn < Num<W>::scale_pow2(prev_rn, -1))) {
-                        break;
-                    } else {
+                        best_rn = gmres_rn;
+                        has_best = true;
+                    } else if (Num<W>::is_finite(gmres_rn) && (!has_best || gmres_rn < best_rn)) {
+                        best_rn = gmres_rn;
+                        has_best = true;
+                        cudaMemcpyAsync(d_x_best, d_x, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                        if (!(gmres_rn < Num<W>::scale_pow2(prev_rn, -1))) break;
                         prev_rn = gmres_rn;
+                    } else {
+                        break;
                     }
                 }
-                if (gmres_rn < prev_rn) prev_rn = gmres_rn;
             }
 
             if (converged) {
@@ -894,8 +913,13 @@ struct GpuMixedKktSolver {
             } else if (active_tier == 4) {
                 if (++streak_b512 >= 2) skip_b512 = 3;
             } else {
-                // Already at full precision: accept best iterate if residual is reasonably small (<= 1e-6 * norm_b)
-                return prev_rn <= Num<W>::from_f64(1e-6) * norm_b;
+                // Already at full working precision and certification tolerance `tol` was NOT met.
+                // Restore best finite iterate for diagnostics, but NEVER certify a stale or relaxed residual.
+                if (has_best) {
+                    cudaMemcpyAsync(d_x, d_x_best, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                    cudaStreamSynchronize(stream);
+                }
+                return false;
             }
 
             // Promote to Tier 5 (full working precision)

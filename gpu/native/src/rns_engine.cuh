@@ -52,12 +52,16 @@ struct RnsContext {
     int sm_minor = 5;
 
     // Reusable device scratch buffers (grown on demand, zero per-iteration cudaMalloc/cudaFree)
-    int*      d_ea = nullptr;   size_t cap_ea = 0;
-    int*      d_eb = nullptr;   size_t cap_eb = 0;
-    int8_t*   d_A32 = nullptr;  size_t cap_A32 = 0;
-    int8_t*   d_B4 = nullptr;   size_t cap_B4 = 0;
-    int32_t*  d_C32 = nullptr;  size_t cap_C32 = 0;
-    uint32_t* d_Cres = nullptr; size_t cap_Cres = 0; // canonical unsigned residues [total_mods][M*N]
+    int*      d_ea = nullptr;      size_t cap_ea = 0;
+    int*      d_eb = nullptr;      size_t cap_eb = 0;
+    uint32_t* d_lossy_a = nullptr; size_t cap_lossy_a = 0;
+    uint32_t* d_lossy_b = nullptr; size_t cap_lossy_b = 0;
+    uint8_t*  d_repair = nullptr;  size_t cap_repair = 0;
+    int*      d_repair_cnt = nullptr;
+    int8_t*   d_A32 = nullptr;     size_t cap_A32 = 0;
+    int8_t*   d_B4 = nullptr;      size_t cap_B4 = 0;
+    int32_t*  d_C32 = nullptr;     size_t cap_C32 = 0;
+    uint32_t* d_Cres = nullptr;    size_t cap_Cres = 0; // canonical unsigned residues [total_mods][M*N]
 
     // Cached multi-precision device plans keyed by (prec_bits << 24) | k_bucket
     std::unordered_map<uint64_t, DeviceMpPlan> mp_plans;

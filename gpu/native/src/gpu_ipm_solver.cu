@@ -514,6 +514,7 @@ __global__ void k_soc3_gondzio_offset(
 struct SolverBase {
     virtual ~SolverBase() = default;
     virtual uint32_t precision_bits() const = 0;
+    virtual void get_dims(uint32_t& out_n, uint32_t& out_m) const = 0;
     virtual int32_t solve(sdpxg_result* out_result) = 0;
     virtual int32_t update_q(const double* q_new, uint32_t len) = 0;
     virtual int32_t solve_batched_rays(uint32_t n_rays, const double* q_rays, sdpxg_result* out_results) = 0;
@@ -564,6 +565,10 @@ struct DualSMatrixSolver final : public SolverBase {
     T st_tau = Num<T>::one(), st_kappa = Num<T>::one();
 
     uint32_t precision_bits() const override { return Num<T>::PREC_BITS; }
+    void get_dims(uint32_t& out_n, uint32_t& out_m) const override {
+        out_n = (uint32_t)(n_shared + n_soc);
+        out_m = (uint32_t)(m_eq + 3 * n_soc + (has_nn ? n_soc : 0));
+    }
 
     void free_gpu() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -937,17 +942,23 @@ struct DualSMatrixSolver final : public SolverBase {
             dim3 grA((n_shared + 15) / 16, (n_shared + 15) / 16);
             k_add_lower_tri<T><<<grA, blk, 0, stream_comp>>>(n_shared, d_S_slab, d_K_mat, n_tot);
         } else {
-            // 3-stream double-buffered OOC slab pipeline: H2D(s+1) overlaps Compute(s)!
+            // 3-stream double-buffered OOC slab pipeline: H2D(s+1) overlaps Compute(s),
+            // with reverse consumption events so H2D(s+2) never overwrites a slot still read by Compute(s)!
             int n_slabs = (n_soc + slab_cones - 1) / slab_cones;
-            cudaEvent_t ev_h2d[2];
+            cudaEvent_t ev_h2d[2], ev_comp_done[2];
             cudaEventCreate(&ev_h2d[0]);
             cudaEventCreate(&ev_h2d[1]);
+            cudaEventCreate(&ev_comp_done[0]);
+            cudaEventCreate(&ev_comp_done[1]);
 
             auto launch_h2d = [&](int s_idx) {
                 int c0 = s_idx * slab_cones;
                 int cnt = std::min(slab_cones, n_soc - c0);
                 size_t elems = (size_t)3 * cnt * n_shared;
                 int slot = s_idx & 1;
+                if (s_idx >= 2) {
+                    cudaStreamWaitEvent(stream_h2d, ev_comp_done[slot], 0);
+                }
                 cudaMemcpyAsync(
                     d_a_shared[slot],
                     h_a_shared.data() + (size_t)3 * c0 * n_shared,
@@ -972,18 +983,25 @@ struct DualSMatrixSolver final : public SolverBase {
                 k_build_projected_panel<T><<<grd, blk, 0, stream_comp>>>(
                     n_shared, cnt, K_pad, c0, d_a_shared[slot],
                     d_w0, d_v1, d_v2, d_eta, d_vunit, d_gamma, d_P_mat);
+                cudaEventRecord(ev_comp_done[slot], stream_comp);
 
                 int rc = rns_syrk<T>(rns, n_shared, K_pad, d_P_mat, K_pad, d_S_slab, n_shared, cfg.use_col32_imma != 0, stream_comp);
                 if (rc != SDPXG_OK) {
+                    cudaStreamSynchronize(stream_h2d);
+                    cudaStreamSynchronize(stream_comp);
                     cudaEventDestroy(ev_h2d[0]); cudaEventDestroy(ev_h2d[1]);
+                    cudaEventDestroy(ev_comp_done[0]); cudaEventDestroy(ev_comp_done[1]);
                     return rc;
                 }
                 dim3 grA((n_shared + 15) / 16, (n_shared + 15) / 16);
                 k_add_lower_tri<T><<<grA, blk, 0, stream_comp>>>(n_shared, d_S_slab, d_K_mat, n_tot);
             }
+            cudaStreamSynchronize(stream_h2d);
             cudaStreamSynchronize(stream_comp);
             cudaEventDestroy(ev_h2d[0]);
             cudaEventDestroy(ev_h2d[1]);
+            cudaEventDestroy(ev_comp_done[0]);
+            cudaEventDestroy(ev_comp_done[1]);
         }
 
         // Fill equality border A_eq into lower-left block of K_mat if m_eq > 0
@@ -1133,6 +1151,7 @@ struct DualSMatrixSolver final : public SolverBase {
 
     int32_t solve(sdpxg_result* out_result) override {
         if (!out_result) return SDPXG_INVALID_ARG;
+        if (out_result->x_wire_out || out_result->z_wire_out) return SDPXG_UNSUPPORTED;
         auto t_start = std::chrono::steady_clock::now();
         double imma_ms = 0.0;
         uint32_t stage1_iters = 0;
@@ -1328,8 +1347,16 @@ struct DualSMatrixSolver final : public SolverBase {
             }
 
             // Adaptive IR tolerance tied to current complementarity mu (tightens automatically to eps_W!)
-            T ir_tol = Num<T>::min_v(Num<T>::from_f64(1e-8), Num<T>::scale_pow2(mu, -12));
-            T min_ir = Num<T>::scale_pow2(Num<T>::eps(), 10);
+            T ir_tol, min_ir;
+            if constexpr (Num<T>::IS_MP) {
+                ir_tol = Num<T>::min_v(Num<T>::from_f64(1e-8), Num<T>::scale_pow2(mu, -12));
+                min_ir = Num<T>::scale_pow2(Num<T>::eps(), 10);
+            } else {
+                // Native FP64: KKT condition number grows to O(1/mu) near optimality;
+                // request 1e-6 backward residual so solve_ir stays strictly certified.
+                ir_tol = Num<T>::from_f64(1e-6);
+                min_ir = Num<T>::from_f64(1e-6);
+            }
             if (ir_tol < min_ir) ir_tol = min_ir;
 
             // 4. Solve HSD constant column: K [x2; z2] = [-q; b]
@@ -1567,6 +1594,9 @@ struct DualSMatrixSolver final : public SolverBase {
         if (out_result->z_out) {
             for (int r = 0; r < m_eq; ++r)     out_result->z_out[r] = Num<T>::to_f64(z_eq[r] * inv_tau);
             for (int i = 0; i < 3 * n_soc; ++i) out_result->z_out[m_eq + i] = Num<T>::to_f64(z_soc[i] * inv_tau);
+            if (has_nn) {
+                for (int k = 0; k < n_soc; ++k) out_result->z_out[m_eq + 3 * n_soc + k] = Num<T>::to_f64(z_nn[k] * inv_tau);
+            }
         }
         return final_status;
     }
@@ -1614,7 +1644,11 @@ struct DualSMatrixSolver final : public SolverBase {
         if (!path || !has_warm_state) return SDPXG_INVALID_ARG;
         std::ofstream out(path, std::ios::binary);
         if (!out) return SDPXG_IO_ERROR;
-        uint32_t hdr[4] = {0x5347434Bu, Num<T>::PREC_BITS, (uint32_t)n_shared, (uint32_t)n_soc};
+        uint32_t hdr[6] = {
+            0x53474332u, Num<T>::PREC_BITS,
+            (uint32_t)n_shared, (uint32_t)n_soc,
+            (uint32_t)m_eq, has_nn ? 1u : 0u
+        };
         out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
         auto wr = [&](const std::vector<T>& v) {
             uint64_t sz = v.size();
@@ -1631,21 +1665,46 @@ struct DualSMatrixSolver final : public SolverBase {
         if (!path) return SDPXG_INVALID_ARG;
         std::ifstream in(path, std::ios::binary);
         if (!in) return SDPXG_IO_ERROR;
-        uint32_t hdr[4] = {0, 0, 0, 0};
+        uint32_t hdr[6] = {0, 0, 0, 0, 0, 0};
         in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-        if (hdr[0] != 0x5347434Bu || hdr[1] != Num<T>::PREC_BITS ||
-            (int)hdr[2] != n_shared || (int)hdr[3] != n_soc) return SDPXG_INVALID_ARG;
-        auto rd = [&](std::vector<T>& v) {
+        if (!in.good() || hdr[0] != 0x53474332u || hdr[1] != Num<T>::PREC_BITS ||
+            (int)hdr[2] != n_shared || (int)hdr[3] != n_soc ||
+            (int)hdr[4] != m_eq || hdr[5] != (has_nn ? 1u : 0u)) {
+            return SDPXG_INVALID_ARG;
+        }
+        auto rd_expect = [&](std::vector<T>& dst, size_t expected) -> bool {
             uint64_t sz = 0;
             in.read(reinterpret_cast<char*>(&sz), 8);
-            v.resize((size_t)sz);
-            if (sz > 0) in.read(reinterpret_cast<char*>(v.data()), (std::streamsize)(sz * sizeof(T)));
+            if (!in.good() || sz != (uint64_t)expected) return false;
+            dst.resize(expected);
+            if (expected > 0) {
+                in.read(reinterpret_cast<char*>(dst.data()), (std::streamsize)(expected * sizeof(T)));
+            }
+            return in.good();
         };
-        rd(st_xg); rd(st_u); rd(st_zeq); rd(st_ssoc); rd(st_zsoc); rd(st_snn); rd(st_znn);
-        in.read(reinterpret_cast<char*>(&st_tau), sizeof(T));
-        in.read(reinterpret_cast<char*>(&st_kappa), sizeof(T));
-        has_warm_state = in.good();
-        return has_warm_state ? SDPXG_OK : SDPXG_IO_ERROR;
+        std::vector<T> t_xg, t_u, t_zeq, t_ssoc, t_zsoc, t_snn, t_znn;
+        T t_tau = Num<T>::one(), t_kappa = Num<T>::one();
+        size_t nn_sz = has_nn ? (size_t)n_soc : 0u;
+        if (!rd_expect(t_xg, (size_t)n_shared) ||
+            !rd_expect(t_u, (size_t)n_soc) ||
+            !rd_expect(t_zeq, (size_t)m_eq) ||
+            !rd_expect(t_ssoc, (size_t)3 * n_soc) ||
+            !rd_expect(t_zsoc, (size_t)3 * n_soc) ||
+            !rd_expect(t_snn, nn_sz) ||
+            !rd_expect(t_znn, nn_sz)) {
+            return SDPXG_INVALID_ARG;
+        }
+        in.read(reinterpret_cast<char*>(&t_tau), sizeof(T));
+        in.read(reinterpret_cast<char*>(&t_kappa), sizeof(T));
+        if (!in.good()) return SDPXG_IO_ERROR;
+
+        // Commit atomically only after full validation succeeds
+        st_xg = std::move(t_xg); st_u = std::move(t_u); st_zeq = std::move(t_zeq);
+        st_ssoc = std::move(t_ssoc); st_zsoc = std::move(t_zsoc);
+        st_snn = std::move(t_snn); st_znn = std::move(t_znn);
+        st_tau = t_tau; st_kappa = t_kappa;
+        has_warm_state = true;
+        return SDPXG_OK;
     }
 };
 
@@ -1682,6 +1741,10 @@ struct GeneralConicSolver final : public SolverBase {
     std::vector<ConeSlice> slices;
 
     uint32_t precision_bits() const override { return Num<T>::PREC_BITS; }
+    void get_dims(uint32_t& out_n, uint32_t& out_m) const override {
+        out_n = (uint32_t)prob.n;
+        out_m = (uint32_t)prob.m;
+    }
 
     void free_gpu() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -1693,6 +1756,24 @@ struct GeneralConicSolver final : public SolverBase {
     ~GeneralConicSolver() override { free_gpu(); }
 
     int32_t init_from_problem(binary::HostProblem<T>&& p, const sdpxg_settings* settings) {
+        if (!settings) return SDPXG_INVALID_ARG;
+        if (settings->progressive_precision != 0) {
+            std::fprintf(stderr, "[sdpx-gpu] progressive_precision is not supported for general .sdpxb problems\n");
+            return SDPXG_UNSUPPORTED;
+        }
+        // Explicitly reject any cone kind without full primal/dual IPM implementation (e.g. CONE_ORE_LIMIT = 8)
+        for (const auto& c : p.cones) {
+            bool supported = (c.kind == binary::CONE_ZERO ||
+                              c.kind == binary::CONE_NN ||
+                              c.kind == binary::CONE_SOC ||
+                              c.kind == binary::CONE_PSD_TRIANGLE ||
+                              c.kind == binary::CONE_ORE ||
+                              c.kind == binary::CONE_HERMITIAN_ORE);
+            if (!supported) {
+                std::fprintf(stderr, "[sdpx-gpu] unsupported cone tag %u in .sdpxb\n", c.kind);
+                return SDPXG_UNSUPPORTED;
+            }
+        }
         prob = std::move(p);
         cfg = *settings;
         SDPXG_CHK(cudaSetDevice((int)cfg.device_id));
@@ -1815,6 +1896,7 @@ struct GeneralConicSolver final : public SolverBase {
 
     int32_t solve(sdpxg_result* out_result) override {
         if (!out_result) return SDPXG_INVALID_ARG;
+        if (out_result->x_wire_out || out_result->z_wire_out) return SDPXG_UNSUPPORTED;
         auto t0 = std::chrono::steady_clock::now();
         double imma_ms = 0.0;
         kkt.reset_backoff();
@@ -1841,14 +1923,15 @@ struct GeneralConicSolver final : public SolverBase {
             } else if (sl.kind == binary::CONE_ORE || sl.kind == binary::CONE_HERMITIAN_ORE) {
                 nu_total += 3.0 * sl.dim;
                 int mm = (sl.kind == binary::CONE_HERMITIAN_ORE) ? (sl.dim * sl.dim) : svec_dim(sl.dim);
-                // Strictly interior ORE point: (T0 = 2*I, X = I, Y = I) => Zhat = 2*I + log(I) = 2*I > 0!
+                // Exact dyadic central point on z = -grad F(s) at mu = 1:
+                // s = (2I, I, I) => Z = 2I, W = 0.5I, d1 = -1, C = 1 => -grad F(s) = (0.5I, 0.5I, 1.5I), <s,z> = 3d.
                 for (int i = 0; i < sl.dim; ++i) {
                     s[sl.row_start + svec_idx(i, i)] = Num<T>::from_f64(2.0);
                     s[sl.row_start + mm + svec_idx(i, i)] = Num<T>::one();
                     s[sl.row_start + 2 * mm + svec_idx(i, i)] = Num<T>::one();
                     z[sl.row_start + svec_idx(i, i)] = Num<T>::from_f64(0.5);
-                    z[sl.row_start + mm + svec_idx(i, i)] = Num<T>::one();
-                    z[sl.row_start + 2 * mm + svec_idx(i, i)] = Num<T>::one();
+                    z[sl.row_start + mm + svec_idx(i, i)] = Num<T>::from_f64(0.5);
+                    z[sl.row_start + 2 * mm + svec_idx(i, i)] = Num<T>::from_f64(1.5);
                 }
             }
         }
@@ -2074,20 +2157,20 @@ struct GeneralConicSolver final : public SolverBase {
                         for (int i = 0; i < sl.rows; ++i) panel_cols[c].push_back(bvec[i]);
                     }
                 } else if (sl.kind == binary::CONE_ORE || sl.kind == binary::CONE_HERMITIAN_ORE) {
-                    // ORE Schur contribution: A_k^T (mu^{-1} H_f^{-1}) A_k (exact primal barrier metric!)
-                    T inv_mu = Num<T>::one() / mu;
+                    // Exact primal-barrier Newton metric: dz + (mu H_f(s)) ds = -z - sigma*mu*g(s)
+                    // => condensed metric D = mu * H_f(s), Schur contribution A_k^T (mu H_f(s)) A_k!
                     std::vector<std::vector<T>> cols_a(n), cols_ha(n);
                     for (int c = 0; c < n; ++c) {
                         col_slice_A(c, sl.row_start, sl.rows, cols_a[c]);
                         cols_ha[c].resize(sl.rows);
-                        if (sl.kind == binary::CONE_ORE) rore_states[si].apply_hess_inv(cols_a[c].data(), cols_ha[c].data());
-                        else                             hore_states[si].apply_hess_inv(cols_a[c].data(), cols_ha[c].data());
+                        if (sl.kind == binary::CONE_ORE) rore_states[si].apply_hess(cols_a[c].data(), cols_ha[c].data());
+                        else                             hore_states[si].apply_hess(cols_a[c].data(), cols_ha[c].data());
                     }
                     for (int i = 0; i < n; ++i) {
                         for (int j = 0; j <= i; ++j) {
                             T acc = Num<T>::zero();
                             for (int r = 0; r < sl.rows; ++r) acc = Num<T>::fma_v(cols_a[i][r], cols_ha[j][r], acc);
-                            K_host[(size_t)i * n_tot + j] = Num<T>::fma_v(inv_mu, acc, K_host[(size_t)i * n_tot + j]);
+                            K_host[(size_t)i * n_tot + j] = Num<T>::fma_v(mu, acc, K_host[(size_t)i * n_tot + j]);
                         }
                     }
                 }
@@ -2149,27 +2232,34 @@ struct GeneralConicSolver final : public SolverBase {
                         dense_congruence_t_real(sl.dim, st.Rinv.data(), T1.data(), T2.data());
                         smat_to_svec(sl.dim, T2.data(), &out[sl.row_start]);
                     } else if (sl.kind == binary::CONE_ORE) {
-                        rore_states[si].apply_hess_inv(&v[sl.row_start], &out[sl.row_start]);
-                        T inv_mu = Num<T>::one() / mu;
-                        for (int i = 0; i < sl.rows; ++i) out[sl.row_start + i] = out[sl.row_start + i] * inv_mu;
+                        rore_states[si].apply_hess(&v[sl.row_start], &out[sl.row_start]);
+                        for (int i = 0; i < sl.rows; ++i) out[sl.row_start + i] = out[sl.row_start + i] * mu;
                     } else if (sl.kind == binary::CONE_HERMITIAN_ORE) {
-                        hore_states[si].apply_hess_inv(&v[sl.row_start], &out[sl.row_start]);
-                        T inv_mu = Num<T>::one() / mu;
-                        for (int i = 0; i < sl.rows; ++i) out[sl.row_start + i] = out[sl.row_start + i] * inv_mu;
+                        hore_states[si].apply_hess(&v[sl.row_start], &out[sl.row_start]);
+                        for (int i = 0; i < sl.rows; ++i) out[sl.row_start + i] = out[sl.row_start + i] * mu;
                     }
                 }
             };
 
-            T ir_tol = Num<T>::min_v(Num<T>::from_f64(1e-8), Num<T>::scale_pow2(mu, -12));
-            T min_ir = Num<T>::scale_pow2(Num<T>::eps(), 10);
+            T ir_tol, min_ir;
+            if constexpr (Num<T>::IS_MP) {
+                ir_tol = Num<T>::min_v(Num<T>::from_f64(1e-8), Num<T>::scale_pow2(mu, -12));
+                min_ir = Num<T>::scale_pow2(Num<T>::eps(), 10);
+            } else {
+                ir_tol = Num<T>::from_f64(1e-6);
+                min_ir = Num<T>::from_f64(1e-6);
+            }
             if (ir_tol < min_ir) ir_tol = min_ir;
 
             auto solve_one_kkt = [&](
-                const std::vector<T>& f_rhs, const std::vector<T>& p_rhs, const std::vector<T>& h_rhs,
+                const std::vector<T>& f_rhs, const std::vector<T>& p_rhs, const std::vector<T>& dc_rhs,
                 std::vector<T>& dx_o, std::vector<T>& dz_o, std::vector<T>& ds_o
             ) -> bool {
-                std::vector<T> dh, atdh;
-                apply_D(h_rhs, dh);
+                // Directly assemble D*h = D*p + dc_rhs (avoids catastrophic H*(H^{-1}z) and H*s
+                // cancellation on ill-conditioned nonsymmetric ORE cones where ||H|| ~ O(1/mu^2)!).
+                std::vector<T> dp, dh(m), atdh;
+                apply_D(p_rhs, dp);
+                for (int i = 0; i < m; ++i) dh[i] = dp[i] + dc_rhs[i];
                 mul_AT(dh, atdh);
                 std::vector<T> rhs(n_tot);
                 for (int i = 0; i < n; ++i) rhs[i] = f_rhs[i] + atdh[i];
@@ -2182,10 +2272,12 @@ struct GeneralConicSolver final : public SolverBase {
                 cudaStreamSynchronize(stream);
 
                 dx_o.assign(sol.begin(), sol.begin() + n);
-                std::vector<T> adx, diff(m);
+                std::vector<T> adx, diff(m), ddiff;
                 mul_A(dx_o, adx);
-                for (int i = 0; i < m; ++i) diff[i] = adx[i] - h_rhs[i];
-                apply_D(diff, dz_o);
+                for (int i = 0; i < m; ++i) diff[i] = adx[i] - p_rhs[i];
+                apply_D(diff, ddiff);
+                dz_o.resize(m);
+                for (int i = 0; i < m; ++i) dz_o[i] = ddiff[i] - dc_rhs[i];
                 for (int er = 0; er < m_eq_total; ++er) dz_o[eq_row_indices[er]] = sol[n + er];
                 ds_o.resize(m);
                 for (int i = 0; i < m; ++i) ds_o[i] = p_rhs[i] - adx[i];
@@ -2193,11 +2285,11 @@ struct GeneralConicSolver final : public SolverBase {
                 return true;
             };
 
-            // Solve HSD constant column
-            std::vector<T> neg_q(n);
+            // Solve HSD constant column (c_off = 0 => dc_rhs = 0)
+            std::vector<T> neg_q(n), zeros_m(m, Num<T>::zero());
             for (int i = 0; i < n; ++i) neg_q[i] = -prob.q[i];
             std::vector<T> x2, z2, s2;
-            if (!solve_one_kkt(neg_q, prob.b, prob.b, x2, z2, s2)) { final_status = SDPXG_NUMERICAL_ERROR; break; }
+            if (!solve_one_kkt(neg_q, prob.b, zeros_m, x2, z2, s2)) { final_status = SDPXG_NUMERICAL_ERROR; break; }
 
             std::vector<T> px2;
             mul_P(x2, px2);
@@ -2215,14 +2307,14 @@ struct GeneralConicSolver final : public SolverBase {
             for (int i = 0; i < n; ++i) qf = Num<T>::fma_v(xi_m_x2[i], p_ximx2[i], qf);
             T denom_tau = (kappa / tau) - qtx2 - btz2 + qf - x2px2;
 
-            auto solve_hsd = [&](const T& h_sc, const T& d_kap, const std::vector<T>& c_off,
+            auto solve_hsd = [&](const T& h_sc, const T& d_kap, const std::vector<T>& dc_off,
                                  std::vector<T>& dx_o, std::vector<T>& dz_o, std::vector<T>& ds_o,
                                  T& dtau_o, T& dkap_o) -> bool {
-                std::vector<T> fg(n), p_rhs(m), h_rhs(m);
+                std::vector<T> fg(n), p_rhs(m);
                 for (int i = 0; i < n; ++i) fg[i] = h_sc * rx[i];
-                for (int i = 0; i < m; ++i) { p_rhs[i] = -h_sc * rz[i]; h_rhs[i] = p_rhs[i] + c_off[i]; }
+                for (int i = 0; i < m; ++i) p_rhs[i] = -h_sc * rz[i];
                 std::vector<T> x1, z1, s1;
-                if (!solve_one_kkt(fg, p_rhs, h_rhs, x1, z1, s1)) return false;
+                if (!solve_one_kkt(fg, p_rhs, dc_off, x1, z1, s1)) return false;
                 T qtx1 = Num<T>::zero(), btz1 = Num<T>::zero(), xipx1 = Num<T>::zero();
                 for (int i = 0; i < n; ++i) {
                     qtx1 = Num<T>::fma_v(prob.q[i], x1[i], qtx1);
@@ -2259,39 +2351,42 @@ struct GeneralConicSolver final : public SolverBase {
                         alpha = psd_step_to_boundary<T>(psd_states[si], &dss[sl.row_start], true, alpha);
                         alpha = psd_step_to_boundary<T>(psd_states[si], &dzs[sl.row_start], false, alpha);
                     } else if (sl.kind == binary::CONE_ORE || sl.kind == binary::CONE_HERMITIAN_ORE) {
-                        // Backtracking strict-interior feasibility check for ORE
-                        for (int bt = 0; bt < 40; ++bt) {
-                            std::vector<T> st_try(sl.rows);
-                            for (int i = 0; i < sl.rows; ++i) st_try[i] = s[sl.row_start + i] + alpha * dss[sl.row_start + i];
+                        // Strict primal + dual Dikin interior backtracking for ORE; reject if exhausted!
+                        bool found = false;
+                        for (int bt = 0; bt < 60; ++bt) {
+                            std::vector<T> st_try(sl.rows), zt_try(sl.rows);
+                            for (int i = 0; i < sl.rows; ++i) {
+                                st_try[i] = s[sl.row_start + i] + alpha * dss[sl.row_start + i];
+                                zt_try[i] = z[sl.row_start + i] + alpha * dzs[sl.row_start + i];
+                            }
                             bool ok_in = false;
                             if (sl.kind == binary::CONE_ORE) {
-                                OreBlockOracle<T, false> chk; chk.d = sl.dim; ok_in = chk.update(st_try.data());
+                                OreBlockOracle<T, false> chk; chk.d = sl.dim;
+                                ok_in = chk.update(st_try.data()) && chk.dual_ok(st_try.data(), zt_try.data());
                             } else {
-                                OreBlockOracle<T, true> chk; chk.d = sl.dim; ok_in = chk.update(st_try.data());
+                                OreBlockOracle<T, true> chk; chk.d = sl.dim;
+                                ok_in = chk.update(st_try.data()) && chk.dual_ok(st_try.data(), zt_try.data());
                             }
-                            if (ok_in) break;
+                            if (ok_in) { found = true; break; }
                             alpha = alpha * Num<T>::from_f64(0.5);
                         }
+                        if (!found) alpha = zero;
                     }
                 }
                 return (alpha < zero) ? zero : alpha;
             };
 
-            // Affine predictor offset: for symmetric cones c = s; for ORE c = H_s z = (mu H_f)^{-1} z? Wait:
-            // Primal barrier affine equation: H_s dz + ds = -c where H_s = (mu H_f)^{-1}? No!
-            // In primal barrier: D = (mu H_f)^{-1} => H_s = mu H_f, so c_aff = (mu H_f) z = -mu * z? Wait:
-            // Exact nonsymmetric affine RHS: ds + (mu H_f) dz = -s => c_aff = s (with H_s = mu H_f, D = (mu H_f)^{-1})!
-            // And combined RHS: c_comb = s + (sigma*mu)*H_f^{-1} g_f ... Wait: with grad_f = -z / mu at centrality,
-            // exact central path equation is z + sigma * mu * g(s) = 0 => (mu H_f) dz + ds = -(s + H_s (z + sigma*mu*g(s))) = -H_s (z + sigma*mu*g(s))?
-            // Let's use exact: ds + mu H_f dz = -mu H_f (z + sigma*mu * grad_f(s)) => c_ore = H_s z + sigma*mu*(H_s grad_f) = ... Wait:
-            // Since D = (mu H_f)^{-1}, D c_ore = z + sigma * mu * grad_f(s)!
-            // Wait: if we apply D directly to h = p + c, then `D c_ore = z + sigma*mu*grad_f(s)` means
-            // `c_ore = (mu H_f) * (z + sigma*mu*grad_f)` OR equivalently for ORE affine: `c_aff = s` works on symmetric cones,
-            // and for ORE we use `c_comb = s` with centralizing shift `-sigma * mu * H_f^{-1} grad_f`!
-            std::vector<T> c_aff = s;
+            // Exact affine predictor RHS: dz + D ds = -z => dc_aff = D c_aff = z for ALL non-Zero cones!
+            // (Avoids computing H * (H^{-1} z) on nonsymmetric ORE cones, completely eliminating cancellation.)
+            std::vector<T> dc_aff(m, Num<T>::zero());
+            for (size_t si = 0; si < slices.size(); ++si) {
+                const auto& sl = slices[si];
+                if (sl.kind == binary::CONE_ZERO) continue;
+                for (int i = 0; i < sl.rows; ++i) dc_aff[sl.row_start + i] = z[sl.row_start + i];
+            }
             std::vector<T> dx_a, dz_a, ds_a;
             T dtau_a, dkap_a;
-            if (!solve_hsd(Num<T>::one(), tau * kappa, c_aff, dx_a, dz_a, ds_a, dtau_a, dkap_a)) {
+            if (!solve_hsd(Num<T>::one(), tau * kappa, dc_aff, dx_a, dz_a, ds_a, dtau_a, dkap_a)) {
                 final_status = SDPXG_NUMERICAL_ERROR; break;
             }
             T alpha_aff = cone_step(ds_a, dz_a, dtau_a, dkap_a);
@@ -2301,14 +2396,16 @@ struct GeneralConicSolver final : public SolverBase {
             if (sigma > Num<T>::from_f64(0.999)) sigma = Num<T>::from_f64(0.999);
             T sigma_mu = sigma * mu;
 
-            // Combined Mehrotra offset across ALL cones
-            std::vector<T> c_comb(m, Num<T>::zero());
+            // Combined Mehrotra / primal-barrier offset:
+            // - Symmetric cones (NN, SOC, PSD): form c_comb then apply D -> dc_comb = D * c_comb.
+            // - Nonsymmetric ORE cones: dc_comb = z + sigma * mu * grad_f(s) DIRECTLY (zero cancellation!).
+            std::vector<T> c_sym(m, Num<T>::zero());
             for (size_t si = 0; si < slices.size(); ++si) {
                 const auto& sl = slices[si];
                 if (sl.kind == binary::CONE_NN) {
                     for (int i = 0; i < sl.rows; ++i) {
                         int idx = sl.row_start + i;
-                        c_comb[idx] = s[idx] + (ds_a[idx] * dz_a[idx] - sigma_mu) / z[idx];
+                        c_sym[idx] = s[idx] + (ds_a[idx] * dz_a[idx] - sigma_mu) / z[idx];
                     }
                 } else if (sl.kind == binary::CONE_SOC) {
                     const auto& st = soc_states[si];
@@ -2327,18 +2424,20 @@ struct GeneralConicSolver final : public SolverBase {
                     inv_p[0] = num / det;
                     for (int i = 1; i < sl.dim; ++i) inv_p[i] = (prod[i] - inv_p[0] * st.lam[i]) / st.lam[0];
                     soc_apply_boost<T>(sl.dim, st.w0, st.v_tail.data(), st.eta, false, inv_p.data(), wc.data());
-                    for (int i = 0; i < sl.dim; ++i) c_comb[sl.row_start + i] = s[sl.row_start + i] + wc[i];
+                    for (int i = 0; i < sl.dim; ++i) c_sym[sl.row_start + i] = s[sl.row_start + i] + wc[i];
                 } else if (sl.kind == binary::CONE_PSD_TRIANGLE) {
                     psd_combined_offset<T>(psd_states[si], &s[sl.row_start], &ds_a[sl.row_start], &dz_a[sl.row_start],
-                                           Num<T>::one(), sigma_mu, &c_comb[sl.row_start]);
-                } else if (sl.kind == binary::CONE_ORE || sl.kind == binary::CONE_HERMITIAN_ORE) {
-                    // Exact primal barrier centralizing offset: c = s + sigma * H_f^{-1} g(s)
+                                           Num<T>::one(), sigma_mu, &c_sym[sl.row_start]);
+                }
+            }
+            std::vector<T> dc_comb;
+            apply_D(c_sym, dc_comb);
+            for (size_t si = 0; si < slices.size(); ++si) {
+                const auto& sl = slices[si];
+                if (sl.kind == binary::CONE_ORE || sl.kind == binary::CONE_HERMITIAN_ORE) {
                     const auto& g = (sl.kind == binary::CONE_ORE) ? rore_states[si].grad_hvec : hore_states[si].grad_hvec;
-                    std::vector<T> hinv_g(sl.rows);
-                    if (sl.kind == binary::CONE_ORE) rore_states[si].apply_hess_inv(g.data(), hinv_g.data());
-                    else                             hore_states[si].apply_hess_inv(g.data(), hinv_g.data());
                     for (int i = 0; i < sl.rows; ++i) {
-                        c_comb[sl.row_start + i] = s[sl.row_start + i] + sigma * hinv_g[i];
+                        dc_comb[sl.row_start + i] = Num<T>::fma_v(sigma_mu, g[i], z[sl.row_start + i]);
                     }
                 }
             }
@@ -2346,10 +2445,13 @@ struct GeneralConicSolver final : public SolverBase {
             std::vector<T> dx, dz, ds;
             T dtau_v, dkap_v;
             T d_kap_comb = tau * kappa + dtau_a * dkap_a - sigma_mu;
-            if (!solve_hsd(Num<T>::one() - sigma, d_kap_comb, c_comb, dx, dz, ds, dtau_v, dkap_v)) {
+            if (!solve_hsd(Num<T>::one() - sigma, d_kap_comb, dc_comb, dx, dz, ds, dtau_v, dkap_v)) {
                 final_status = SDPXG_NUMERICAL_ERROR; break;
             }
             T alpha = cone_step(ds, dz, dtau_v, dkap_v);
+            if (!(alpha > Num<T>::zero())) {
+                final_status = SDPXG_NUMERICAL_ERROR; break;
+            }
             T step = Num<T>::from_f64(0.99) * alpha;
             for (int i = 0; i < n; ++i) x[i] = Num<T>::fma_v(step, dx[i], x[i]);
             for (int i = 0; i < m; ++i) {
@@ -2443,6 +2545,16 @@ static int32_t make_file_handle(
     return SDPXG_OK;
 }
 
+static sdpxg_settings resolve_settings_defaults(const sdpxg_settings* in, uint32_t prec) {
+    sdpxg_settings eff = *in;
+    eff.precision_bits = prec;
+    sdpxg_settings d = sdpxg_default_settings(prec);
+    if (eff.tol_feas <= 0.0) eff.tol_feas = d.tol_feas;
+    if (eff.tol_gap_abs <= 0.0) eff.tol_gap_abs = d.tol_gap_abs;
+    if (eff.tol_gap_rel <= 0.0) eff.tol_gap_rel = d.tol_gap_rel;
+    return eff;
+}
+
 extern "C" {
 
 int32_t sdpxg_prepare(
@@ -2453,17 +2565,18 @@ int32_t sdpxg_prepare(
     if (!desc || !settings || !out_handle) return SDPXG_INVALID_ARG;
     *out_handle = nullptr;
     uint32_t prec = (settings->precision_bits == 0) ? 53u : settings->precision_bits;
+    sdpxg_settings eff = resolve_settings_defaults(settings, prec);
     switch (prec) {
-        case 53:   return make_dual_smat_handle<double>(desc, settings, out_handle);
-        case 128:  return make_dual_smat_handle<sdpxg::Bits128>(desc, settings, out_handle);
-        case 192:  return make_dual_smat_handle<sdpxg::Bits192>(desc, settings, out_handle);
-        case 256:  return make_dual_smat_handle<sdpxg::Bits256>(desc, settings, out_handle);
-        case 384:  return make_dual_smat_handle<sdpxg::Bits384>(desc, settings, out_handle);
-        case 512:  return make_dual_smat_handle<sdpxg::Bits512>(desc, settings, out_handle);
-        case 768:  return make_dual_smat_handle<sdpxg::Bits768>(desc, settings, out_handle);
-        case 1024: return make_dual_smat_handle<sdpxg::Bits1024>(desc, settings, out_handle);
-        case 1536: return make_dual_smat_handle<sdpxg::Bits1536>(desc, settings, out_handle);
-        case 2048: return make_dual_smat_handle<sdpxg::Bits2048>(desc, settings, out_handle);
+        case 53:   return make_dual_smat_handle<double>(desc, &eff, out_handle);
+        case 128:  return make_dual_smat_handle<sdpxg::Bits128>(desc, &eff, out_handle);
+        case 192:  return make_dual_smat_handle<sdpxg::Bits192>(desc, &eff, out_handle);
+        case 256:  return make_dual_smat_handle<sdpxg::Bits256>(desc, &eff, out_handle);
+        case 384:  return make_dual_smat_handle<sdpxg::Bits384>(desc, &eff, out_handle);
+        case 512:  return make_dual_smat_handle<sdpxg::Bits512>(desc, &eff, out_handle);
+        case 768:  return make_dual_smat_handle<sdpxg::Bits768>(desc, &eff, out_handle);
+        case 1024: return make_dual_smat_handle<sdpxg::Bits1024>(desc, &eff, out_handle);
+        case 1536: return make_dual_smat_handle<sdpxg::Bits1536>(desc, &eff, out_handle);
+        case 2048: return make_dual_smat_handle<sdpxg::Bits2048>(desc, &eff, out_handle);
         default:   return SDPXG_UNSUPPORTED;
     }
 }
@@ -2483,19 +2596,26 @@ int32_t sdpxg_prepare_file(
     }
     uint32_t file_prec = hdr.detected_precision_bits();
     uint32_t prec = (settings->precision_bits == 0) ? file_prec : settings->precision_bits;
+    sdpxg_settings eff = resolve_settings_defaults(settings, prec);
     switch (prec) {
-        case 53:   return make_file_handle<double>(sdpxb_path, settings, out_handle);
-        case 128:  return make_file_handle<sdpxg::Bits128>(sdpxb_path, settings, out_handle);
-        case 192:  return make_file_handle<sdpxg::Bits192>(sdpxb_path, settings, out_handle);
-        case 256:  return make_file_handle<sdpxg::Bits256>(sdpxb_path, settings, out_handle);
-        case 384:  return make_file_handle<sdpxg::Bits384>(sdpxb_path, settings, out_handle);
-        case 512:  return make_file_handle<sdpxg::Bits512>(sdpxb_path, settings, out_handle);
-        case 768:  return make_file_handle<sdpxg::Bits768>(sdpxb_path, settings, out_handle);
-        case 1024: return make_file_handle<sdpxg::Bits1024>(sdpxb_path, settings, out_handle);
-        case 1536: return make_file_handle<sdpxg::Bits1536>(sdpxb_path, settings, out_handle);
-        case 2048: return make_file_handle<sdpxg::Bits2048>(sdpxb_path, settings, out_handle);
+        case 53:   return make_file_handle<double>(sdpxb_path, &eff, out_handle);
+        case 128:  return make_file_handle<sdpxg::Bits128>(sdpxb_path, &eff, out_handle);
+        case 192:  return make_file_handle<sdpxg::Bits192>(sdpxb_path, &eff, out_handle);
+        case 256:  return make_file_handle<sdpxg::Bits256>(sdpxb_path, &eff, out_handle);
+        case 384:  return make_file_handle<sdpxg::Bits384>(sdpxb_path, &eff, out_handle);
+        case 512:  return make_file_handle<sdpxg::Bits512>(sdpxb_path, &eff, out_handle);
+        case 768:  return make_file_handle<sdpxg::Bits768>(sdpxb_path, &eff, out_handle);
+        case 1024: return make_file_handle<sdpxg::Bits1024>(sdpxb_path, &eff, out_handle);
+        case 1536: return make_file_handle<sdpxg::Bits1536>(sdpxb_path, &eff, out_handle);
+        case 2048: return make_file_handle<sdpxg::Bits2048>(sdpxb_path, &eff, out_handle);
         default:   return SDPXG_UNSUPPORTED;
     }
+}
+
+int32_t sdpxg_get_dims(const sdpxg_handle* handle, uint32_t* out_n, uint32_t* out_m) {
+    if (!handle || !handle->impl || !out_n || !out_m) return SDPXG_INVALID_ARG;
+    handle->impl->get_dims(*out_n, *out_m);
+    return SDPXG_OK;
 }
 
 int32_t sdpxg_solve(sdpxg_handle* handle, sdpxg_result* out_result) {

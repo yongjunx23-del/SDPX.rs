@@ -88,6 +88,7 @@ int RnsContext::init() {
         }
         SDPXG_CHECK_LT(cublasLtCreate(&lt));
         SDPXG_CHECK_CUDA(cudaMalloc(&lt_workspace, lt_workspace_bytes));
+        SDPXG_CHECK_CUDA(cudaMalloc(&d_repair_cnt, sizeof(int)));
     }
     return SDPXG_OK;
 }
@@ -95,12 +96,16 @@ int RnsContext::init() {
 void RnsContext::destroy() {
     for (auto& kv : mp_plans) kv.second.free_all();
     mp_plans.clear();
-    if (d_ea)   { cudaFree(d_ea);   d_ea = nullptr;   cap_ea = 0; }
-    if (d_eb)   { cudaFree(d_eb);   d_eb = nullptr;   cap_eb = 0; }
-    if (d_A32)  { cudaFree(d_A32);  d_A32 = nullptr;  cap_A32 = 0; }
-    if (d_B4)   { cudaFree(d_B4);   d_B4 = nullptr;   cap_B4 = 0; }
-    if (d_C32)  { cudaFree(d_C32);  d_C32 = nullptr;  cap_C32 = 0; }
-    if (d_Cres) { cudaFree(d_Cres); d_Cres = nullptr; cap_Cres = 0; }
+    if (d_ea)         { cudaFree(d_ea);         d_ea = nullptr;         cap_ea = 0; }
+    if (d_eb)         { cudaFree(d_eb);         d_eb = nullptr;         cap_eb = 0; }
+    if (d_lossy_a)    { cudaFree(d_lossy_a);    d_lossy_a = nullptr;    cap_lossy_a = 0; }
+    if (d_lossy_b)    { cudaFree(d_lossy_b);    d_lossy_b = nullptr;    cap_lossy_b = 0; }
+    if (d_repair)     { cudaFree(d_repair);     d_repair = nullptr;     cap_repair = 0; }
+    if (d_repair_cnt) { cudaFree(d_repair_cnt); d_repair_cnt = nullptr; }
+    if (d_A32)        { cudaFree(d_A32);        d_A32 = nullptr;        cap_A32 = 0; }
+    if (d_B4)         { cudaFree(d_B4);         d_B4 = nullptr;         cap_B4 = 0; }
+    if (d_C32)        { cudaFree(d_C32);        d_C32 = nullptr;        cap_C32 = 0; }
+    if (d_Cres)       { cudaFree(d_Cres);       d_Cres = nullptr;       cap_Cres = 0; }
     if (lt_workspace) { cudaFree(lt_workspace); lt_workspace = nullptr; }
     if (lt) { cublasLtDestroy(lt); lt = nullptr; }
 }
@@ -205,6 +210,7 @@ __global__ void encode_fp64_fused_kernel(
     int M, int K, int M_pad, int K_pad, int k_offset,
     const double* __restrict__ A, int ldA,
     const int* __restrict__ e_row,
+    uint32_t* __restrict__ row_lossy,
     int8_t* __restrict__ out_packed,
     int layout_mode // 0=RowMajor(M_pad x K_pad), 1=COL32(M_pad x K_pad), 2=COL4_4R2_8C(M_pad x K_pad)
 ) {
@@ -216,10 +222,18 @@ __global__ void encode_fp64_fused_kernel(
     int64_t q = 0;
     if (i < M && k_glob < K) {
         int er = e_row[i];
-        if (er > -90000) {
-            double v = A[(size_t)i * ldA + k_glob];
-            if (v != 0.0) {
-                q = (int64_t)llrint(ldexp(v, 52 - er));
+        double v = A[(size_t)i * ldA + k_glob];
+        if (!isfinite(v)) {
+            atomicOr(&row_lossy[i], 3u);
+        } else if (v != 0.0 && er > -90000) {
+            double scaled = ldexp(v, 52 - er);
+            double qd = rint(scaled);
+            if (qd == 0.0) {
+                // Nonzero entry vanished completely under row max exponent (wide dynamic range)
+                atomicOr(&row_lossy[i], 3u);
+            } else {
+                if (scaled != qd) atomicOr(&row_lossy[i], 1u);
+                q = (int64_t)llrint(qd);
             }
         }
     }
@@ -280,11 +294,16 @@ __global__ void accum_fp64_panel_res_kernel(
 }
 
 // Pure-integer 192-bit GPU CRT from canonical residues C_res -> exact double C_out (supports C -= A*B^T & lower_only!)
+// Flags entries subject to wide-dynamic-range truncation or severe cancellation for exact 128-bit GPU repair.
 __global__ void crt_fp64_from_res_kernel(
     int M, int N,
     const uint32_t* __restrict__ C_res,
     const int* __restrict__ e_a,
     const int* __restrict__ e_b,
+    const uint32_t* __restrict__ lossy_a,
+    const uint32_t* __restrict__ lossy_b,
+    uint8_t* __restrict__ repair_flags,
+    int* __restrict__ repair_cnt,
     double* __restrict__ C_out, int ldC,
     bool accumulate_sub,
     bool lower_only
@@ -292,13 +311,23 @@ __global__ void crt_fp64_from_res_kernel(
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int i = blockIdx.y * blockDim.y + threadIdx.y;
     if (i >= M || j >= N) return;
-    if (lower_only && i < j) return;
+    size_t pos = (size_t)i * (size_t)N + (size_t)j;
+    if (lower_only && i < j) {
+        repair_flags[pos] = 0u;
+        return;
+    }
 
     int ea = e_a[i], eb = e_b[j];
+    uint32_t la = lossy_a[i], lb = lossy_b[j];
+    if ((la & 2u) || (lb & 2u)) {
+        repair_flags[pos] = 1u;
+        atomicAdd(repair_cnt, 1);
+        return;
+    }
+
     double res_val = 0.0;
     if (ea > -90000 && eb > -90000) {
         size_t res_stride = (size_t)M * (size_t)N;
-        size_t pos = (size_t)i * (size_t)N + (size_t)j;
         U192 acc = U192::zero();
         const U192 Mprod = c_fp64_crt.M_prod;
         #pragma unroll
@@ -322,8 +351,54 @@ __global__ void crt_fp64_from_res_kernel(
         double v = acc.to_double();
         if (neg) v = -v;
         res_val = ldexp(v, ea + eb - 104);
+
+        if ((la | lb) != 0u) {
+            bool need_repair = false;
+            if (res_val == 0.0 || !isfinite(res_val)) {
+                need_repair = true;
+            } else {
+                uint64_t bits = (uint64_t)__double_as_longlong(fabs(res_val));
+                int ec = (int)((bits >> 52) & 0x7FFULL) - 1023;
+                if (ec < ea + eb - 16) need_repair = true;
+            }
+            if (need_repair) {
+                repair_flags[pos] = 1u;
+                atomicAdd(repair_cnt, 1);
+                return;
+            }
+        }
     }
 
+    repair_flags[pos] = 0u;
+    size_t out_idx = (size_t)i * ldC + (size_t)j;
+    if (accumulate_sub) C_out[out_idx] -= res_val;
+    else                C_out[out_idx] = res_val;
+}
+
+// Certified exact 128-bit GPU dot-product repair for flagged wide-dynamic-range FP64 entries
+__global__ void repair_exact_dot_f64_kernel(
+    int M, int N, int K,
+    const double* __restrict__ A, int ldA,
+    const double* __restrict__ B, int ldB,
+    const uint8_t* __restrict__ repair_flags,
+    double* __restrict__ C_out, int ldC,
+    bool accumulate_sub
+) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= M || j >= N) return;
+    if (!repair_flags[(size_t)i * (size_t)N + (size_t)j]) return;
+
+    const double* rowA = A + (size_t)i * ldA;
+    const double* rowB = B + (size_t)j * ldB;
+    MpFloat<2> acc = MpFloat<2>::zero(false);
+    for (int k = 0; k < K; ++k) {
+        double a = rowA[k], b = rowB[k];
+        if (a != 0.0 && b != 0.0) {
+            acc = mp_add(acc, mp_mul(MpFloat<2>::from_double(a), MpFloat<2>::from_double(b)));
+        }
+    }
+    double res_val = acc.to_double();
     size_t out_idx = (size_t)i * ldC + (size_t)j;
     if (accumulate_sub) C_out[out_idx] -= res_val;
     else                C_out[out_idx] = res_val;
@@ -372,6 +447,7 @@ __global__ void encode_mp_fused_kernel(
     int M, int K, int M_pad, int K_pad, int k_offset,
     const MpFloat<L>* __restrict__ A, int ldA,
     const int* __restrict__ e_row,
+    uint32_t* __restrict__ row_lossy,
     int n_mod1, int n_groups,
     const SuperModGroup* __restrict__ groups,
     const uint32_t* __restrict__ all_mods,
@@ -391,12 +467,17 @@ __global__ void encode_mp_fused_kernel(
     if (i < M && k_glob < K) {
         int er = e_row[i];
         MpFloat<L> x = A[(size_t)i * ldA + k_glob];
-        if (er > (INT32_MIN + 2048) && x.is_reg()) {
+        if (!x.is_finite()) {
+            atomicOr(&row_lossy[i], 3u);
+        } else if (er > (INT32_MIN + 2048) && x.is_reg()) {
             int64_t shift = (int64_t)er - (int64_t)x.exp; // >= 0
             if (shift < 64 * L) {
                 UInt<L> raw;
                 for (int w = 0; w < L; ++w) raw.w[w] = x.limbs[w];
                 mag = shift_right_to<L, L>(raw, (int)shift);
+                if (shift > 0 && any_low_bits(raw, (int)shift)) {
+                    atomicOr(&row_lossy[i], 1u);
+                }
                 // Round-to-nearest on discarded tail bit if shift > 0
                 if (shift > 0 && test_bit(raw, (int)shift - 1)) {
                     bool st = any_low_bits(raw, (int)shift - 1);
@@ -404,6 +485,10 @@ __global__ void encode_mp_fused_kernel(
                 }
                 neg = x.is_neg();
                 nonzero = !mag.is_zero();
+                if (!nonzero) atomicOr(&row_lossy[i], 3u);
+            } else {
+                // Nonzero regular entry vanished completely under row max exponent!
+                atomicOr(&row_lossy[i], 3u);
             }
         }
     }
@@ -520,6 +605,10 @@ __global__ void crt_mp_from_res_kernel(
     const uint32_t* __restrict__ C_res,
     const int* __restrict__ e_a,
     const int* __restrict__ e_b,
+    const uint32_t* __restrict__ lossy_a,
+    const uint32_t* __restrict__ lossy_b,
+    uint8_t* __restrict__ repair_flags,
+    int* __restrict__ repair_cnt,
     MpFloat<L>* __restrict__ C_out, int ldC,
     bool accumulate_sub,
     bool lower_only
@@ -527,16 +616,26 @@ __global__ void crt_mp_from_res_kernel(
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int i = blockIdx.y * blockDim.y + threadIdx.y;
     if (i >= M || j >= N) return;
-    if (lower_only && i < j) return;
+    size_t pos = (size_t)i * (size_t)N + (size_t)j;
+    if (lower_only && i < j) {
+        repair_flags[pos] = 0u;
+        return;
+    }
 
     int ea = e_a[i], eb = e_b[j];
+    uint32_t la = lossy_a[i], lb = lossy_b[j];
+    if ((la & 2u) || (lb & 2u)) {
+        repair_flags[pos] = 1u;
+        atomicAdd(repair_cnt, 1);
+        return;
+    }
+
     MpFloat<L> val = MpFloat<L>::zero(false);
     if (ea > (INT32_MIN + 2048) && eb > (INT32_MIN + 2048)) {
         uint64_t acc[MAX_W];
         for (int w = 0; w < crt_words; ++w) acc[w] = 0ULL;
 
         size_t res_stride = (size_t)M * (size_t)N;
-        size_t pos = (size_t)i * (size_t)N + (size_t)j;
 
         for (int s = 0; s < total_mods; ++s) {
             uint32_t m = all_mods[s];
@@ -585,11 +684,50 @@ __global__ void crt_mp_from_res_kernel(
         for (int w = 0; w < crt_words; ++w) Z.w[w] = acc[w];
         int64_t exp2 = (int64_t)ea + (int64_t)eb - 2LL * (64LL * L);
         val = MpFloat<L>::template pack<MAX_W>(neg, Z, exp2, false);
+
+        if ((la | lb) != 0u) {
+            bool need_repair = !val.is_reg() || ((int64_t)val.exp < (int64_t)ea + (int64_t)eb - 20LL);
+            if (need_repair) {
+                repair_flags[pos] = 1u;
+                atomicAdd(repair_cnt, 1);
+                return;
+            }
+        }
     }
 
+    repair_flags[pos] = 0u;
     size_t out_idx = (size_t)i * ldC + (size_t)j;
     if (accumulate_sub) C_out[out_idx] = mp_sub(C_out[out_idx], val);
     else                C_out[out_idx] = val;
+}
+
+// Exact full-precision GPU dot-product repair for flagged wide-dynamic-range MpFloat<L> entries
+template <int L>
+__global__ void repair_exact_dot_mp_kernel(
+    int M, int N, int K,
+    const MpFloat<L>* __restrict__ A, int ldA,
+    const MpFloat<L>* __restrict__ B, int ldB,
+    const uint8_t* __restrict__ repair_flags,
+    MpFloat<L>* __restrict__ C_out, int ldC,
+    bool accumulate_sub
+) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= M || j >= N) return;
+    if (!repair_flags[(size_t)i * (size_t)N + (size_t)j]) return;
+
+    const MpFloat<L>* rowA = A + (size_t)i * ldA;
+    const MpFloat<L>* rowB = B + (size_t)j * ldB;
+    MpFloat<L> acc = MpFloat<L>::zero(false);
+    for (int k = 0; k < K; ++k) {
+        MpFloat<L> a = rowA[k], b = rowB[k];
+        if (!a.is_zero() && !b.is_zero()) {
+            acc = mp_add(acc, mp_mul(a, b));
+        }
+    }
+    size_t out_idx = (size_t)i * ldC + (size_t)j;
+    if (accumulate_sub) C_out[out_idx] = mp_sub(C_out[out_idx], acc);
+    else                C_out[out_idx] = acc;
 }
 
 // ============================================================================
@@ -705,11 +843,19 @@ static int rns_gemm_nt_f64_flat(
 
     rc = RnsContext::ensure_buf(ctx.d_ea, ctx.cap_ea, (size_t)M); if (rc != SDPXG_OK) return rc;
     rc = RnsContext::ensure_buf(ctx.d_eb, ctx.cap_eb, (size_t)N); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_lossy_a, ctx.cap_lossy_a, (size_t)M); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_lossy_b, ctx.cap_lossy_b, (size_t)N); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_repair, ctx.cap_repair, (size_t)M * (size_t)N); if (rc != SDPXG_OK) return rc;
     rc = RnsContext::ensure_buf(ctx.d_Cres, ctx.cap_Cres, (size_t)FP64_NMOD * (size_t)M * (size_t)N); if (rc != SDPXG_OK) return rc;
+
+    SDPXG_CHECK_CUDA(cudaMemsetAsync(ctx.d_lossy_a, 0, (size_t)M * sizeof(uint32_t), stream));
+    SDPXG_CHECK_CUDA(cudaMemsetAsync(ctx.d_lossy_b, 0, (size_t)N * sizeof(uint32_t), stream));
+    SDPXG_CHECK_CUDA(cudaMemsetAsync(ctx.d_repair_cnt, 0, sizeof(int), stream));
 
     // 1. Dynamic per-row max binary exponent
     row_max_exp_f64_kernel<<<M, 256, 0, stream>>>(M, K, d_A, ldA, ctx.d_ea);
-    if (d_B != d_A || N != M || ldB != ldA) {
+    bool same_ab = (d_B == d_A && N == M && ldB == ldA);
+    if (!same_ab) {
         row_max_exp_f64_kernel<<<N, 256, 0, stream>>>(N, K, d_B, ldB, ctx.d_eb);
     } else {
         cudaMemcpyAsync(ctx.d_eb, ctx.d_ea, (size_t)M * sizeof(int), cudaMemcpyDeviceToDevice, stream);
@@ -730,12 +876,12 @@ static int rns_gemm_nt_f64_flat(
         dim3 grA((k_pad + 31) / 32, (M_pad + 7) / 8);
         dim3 grB((k_pad + 31) / 32, (N_pad + 7) / 8);
         encode_fp64_fused_kernel<<<grA, blkE, 0, stream>>>(
-            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea, ctx.d_A32, do_col32 ? 1 : 0);
-        if (do_col32 || d_B != d_A || N != M || ldB != ldA) {
+            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea, ctx.d_lossy_a, ctx.d_A32, do_col32 ? 1 : 0);
+        if (do_col32 || !same_ab) {
             encode_fp64_fused_kernel<<<grB, blkE, 0, stream>>>(
-                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb, ctx.d_B4, do_col32 ? 2 : 0);
+                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb, ctx.d_lossy_b, ctx.d_B4, do_col32 ? 2 : 0);
         }
-        const int8_t* rhs_ptr = (do_col32 || d_B != d_A || N != M || ldB != ldA) ? ctx.d_B4 : ctx.d_A32;
+        const int8_t* rhs_ptr = (do_col32 || !same_ab) ? ctx.d_B4 : ctx.d_A32;
 
         rc = run_batched_imma_packed(ctx, FP64_NMOD, M_pad, N_pad, k_pad, ctx.d_A32, rhs_ptr, ctx.d_C32, do_col32, stream);
         if (rc != SDPXG_OK) return rc;
@@ -745,12 +891,22 @@ static int rns_gemm_nt_f64_flat(
         accum_fp64_panel_res_kernel<<<grU, blkU, 0, stream>>>(
             M, N, M_pad, N_pad, ctx.d_C32, do_col32, (k0 == 0), ctx.d_Cres);
     }
+    const uint32_t* lossy_b_ptr = (do_col32 || !same_ab) ? ctx.d_lossy_b : ctx.d_lossy_a;
 
-    // 3. Pure-integer 192-bit GPU CRT -> exact IEEE-754 double
+    // 3. Pure-integer 192-bit GPU CRT -> exact IEEE-754 double (+ exact repair on dynamic-range/cancellation loss)
     dim3 blkC(16, 16);
     dim3 grC((N + 15) / 16, (M + 15) / 16);
     crt_fp64_from_res_kernel<<<grC, blkC, 0, stream>>>(
-        M, N, ctx.d_Cres, ctx.d_ea, ctx.d_eb, d_C, ldC, accumulate_sub, lower_only);
+        M, N, ctx.d_Cres, ctx.d_ea, ctx.d_eb, ctx.d_lossy_a, lossy_b_ptr,
+        ctx.d_repair, ctx.d_repair_cnt, d_C, ldC, accumulate_sub, lower_only);
+
+    int h_repair_cnt = 0;
+    SDPXG_CHECK_CUDA(cudaMemcpyAsync(&h_repair_cnt, ctx.d_repair_cnt, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    SDPXG_CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (h_repair_cnt > 0) {
+        repair_exact_dot_f64_kernel<<<grC, blkC, 0, stream>>>(
+            M, N, K, d_A, ldA, d_B, ldB, ctx.d_repair, d_C, ldC, accumulate_sub);
+    }
 
     return (cudaPeekAtLastError() == cudaSuccess) ? SDPXG_OK : SDPXG_CUDA_ERROR;
 }
@@ -816,10 +972,18 @@ static int rns_gemm_nt_mp_flat(
 
     rc = RnsContext::ensure_buf(ctx.d_ea, ctx.cap_ea, (size_t)M); if (rc != SDPXG_OK) return rc;
     rc = RnsContext::ensure_buf(ctx.d_eb, ctx.cap_eb, (size_t)N); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_lossy_a, ctx.cap_lossy_a, (size_t)M); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_lossy_b, ctx.cap_lossy_b, (size_t)N); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_repair, ctx.cap_repair, (size_t)M * (size_t)N); if (rc != SDPXG_OK) return rc;
     rc = RnsContext::ensure_buf(ctx.d_Cres, ctx.cap_Cres, (size_t)plan->total_mods * (size_t)M * (size_t)N); if (rc != SDPXG_OK) return rc;
 
+    SDPXG_CHECK_CUDA(cudaMemsetAsync(ctx.d_lossy_a, 0, (size_t)M * sizeof(uint32_t), stream));
+    SDPXG_CHECK_CUDA(cudaMemsetAsync(ctx.d_lossy_b, 0, (size_t)N * sizeof(uint32_t), stream));
+    SDPXG_CHECK_CUDA(cudaMemsetAsync(ctx.d_repair_cnt, 0, sizeof(int), stream));
+
     row_max_exp_mp_kernel<L><<<M, 256, 0, stream>>>(M, K, d_A, ldA, ctx.d_ea);
-    if (d_B != d_A || N != M || ldB != ldA) {
+    bool same_ab = (d_B == d_A && N == M && ldB == ldA);
+    if (!same_ab) {
         row_max_exp_mp_kernel<L><<<N, 256, 0, stream>>>(N, K, d_B, ldB, ctx.d_eb);
     } else {
         cudaMemcpyAsync(ctx.d_eb, ctx.d_ea, (size_t)M * sizeof(int), cudaMemcpyDeviceToDevice, stream);
@@ -844,16 +1008,16 @@ static int rns_gemm_nt_mp_flat(
         dim3 grA((k_pad + 31) / 32, (M_pad + 7) / 8);
         dim3 grB((k_pad + 31) / 32, (N_pad + 7) / 8);
         encode_mp_fused_kernel<L><<<grA, blkE, 0, stream>>>(
-            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea,
+            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea, ctx.d_lossy_a,
             plan->n_mod1, plan->n_groups, plan->d_groups, plan->d_all_mods, plan->d_child_rho,
             ctx.d_A32, do_col32 ? 1 : 0);
-        if (do_col32 || d_B != d_A || N != M || ldB != ldA) {
+        if (do_col32 || !same_ab) {
             encode_mp_fused_kernel<L><<<grB, blkE, 0, stream>>>(
-                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb,
+                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb, ctx.d_lossy_b,
                 plan->n_mod1, plan->n_groups, plan->d_groups, plan->d_all_mods, plan->d_child_rho,
                 ctx.d_B4, do_col32 ? 2 : 0);
         }
-        const int8_t* rhs_ptr = (do_col32 || d_B != d_A || N != M || ldB != ldA) ? ctx.d_B4 : ctx.d_A32;
+        const int8_t* rhs_ptr = (do_col32 || !same_ab) ? ctx.d_B4 : ctx.d_A32;
 
         rc = run_batched_imma_packed(ctx, batch, M_pad, N_pad, k_pad, ctx.d_A32, rhs_ptr, ctx.d_C32, do_col32, stream);
         if (rc != SDPXG_OK) return rc;
@@ -864,8 +1028,9 @@ static int rns_gemm_nt_mp_flat(
             M, N, M_pad, N_pad, plan->n_mod1, plan->total_mods, plan->d_all_mods,
             ctx.d_C32, do_col32, (k0 == 0), ctx.d_Cres);
     }
+    const uint32_t* lossy_b_ptr = (do_col32 || !same_ab) ? ctx.d_lossy_b : ctx.d_lossy_a;
 
-    // Pure-integer multi-word GPU CRT -> exact normalized MpFloat<L>
+    // Pure-integer multi-word GPU CRT -> exact normalized MpFloat<L> (+ exact repair on dynamic-range loss)
     constexpr int MAX_W = 2 * L + 4;
     assert(plan->crt_words <= MAX_W);
     dim3 blkC(16, 16);
@@ -873,7 +1038,16 @@ static int rns_gemm_nt_mp_flat(
     crt_mp_from_res_kernel<L, MAX_W><<<grC, blkC, 0, stream>>>(
         M, N, plan->total_mods, plan->crt_words,
         plan->d_all_mods, plan->d_crt_inv, plan->d_M_prod, plan->d_M_half, plan->d_Mi_table,
-        ctx.d_Cres, ctx.d_ea, ctx.d_eb, d_C, ldC, accumulate_sub, lower_only);
+        ctx.d_Cres, ctx.d_ea, ctx.d_eb, ctx.d_lossy_a, lossy_b_ptr,
+        ctx.d_repair, ctx.d_repair_cnt, d_C, ldC, accumulate_sub, lower_only);
+
+    int h_repair_cnt = 0;
+    SDPXG_CHECK_CUDA(cudaMemcpyAsync(&h_repair_cnt, ctx.d_repair_cnt, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    SDPXG_CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (h_repair_cnt > 0) {
+        repair_exact_dot_mp_kernel<L><<<grC, blkC, 0, stream>>>(
+            M, N, K, d_A, ldA, d_B, ldB, ctx.d_repair, d_C, ldC, accumulate_sub);
+    }
 
     return (cudaPeekAtLastError() == cudaSuccess) ? SDPXG_OK : SDPXG_CUDA_ERROR;
 }
@@ -1007,7 +1181,7 @@ static int32_t bench_real_mp_syrk_t(
     SDPXG_CHECK_CUDA(cudaMemcpy(h_C.data(), d_C, h_C.size() * sizeof(T), cudaMemcpyDeviceToHost));
     int ok = 1;
     int chk = std::min(4, d_cols);
-    double tol = ldexp(1.0, -(std::min(64 * L - 16, 1000)));
+    int max_rel_exp = -(64 * L - 24);
     for (int i = 0; i < chk && ok; ++i) {
         for (int j = 0; j <= i && ok; ++j) {
             T ref = T::zero(false);
@@ -1015,18 +1189,22 @@ static int32_t bench_real_mp_syrk_t(
                 ref = mp_add(ref, mp_mul(h_A[(size_t)i * k_rows + k], h_A[(size_t)j * k_rows + k]));
             }
             T got = h_C[(size_t)i * d_cols + j];
+            if (!got.is_finite() || !ref.is_finite()) {
+                fprintf(stderr, "[mp-syrk Bits%d] non-finite at (%d,%d)\n", 64 * L, i, j);
+                ok = 0;
+                break;
+            }
             T diff = mp_sub(got, ref).abs();
             T denom = (ref.abs() > T::one()) ? ref.abs() : T::one();
             T rel = mp_div(diff, denom);
-            // Check relative error <= 2^{-(64*L - 20)} (full working precision!)
-            if (rel.is_reg() && rel.exp > -(64 * L - 24)) {
+            // Require finite relative error <= 2^{-(64*L - 24)} (full working precision!)
+            if (!rel.is_finite() || (rel.is_reg() && rel.exp > max_rel_exp)) {
                 fprintf(stderr, "[mp-syrk Bits%d] mismatch at (%d,%d): rel_exp=%d got=%.6e ref=%.6e\n",
                         64 * L, i, j, rel.exp, got.to_double(), ref.to_double());
                 ok = 0;
             }
         }
     }
-    (void)tol;
 
     if (elapsed_ms) *elapsed_ms = (double)ms;
     if (eff_gflops) *eff_gflops = (2.0 * (double)d_cols * d_cols * k_rows) / ((double)ms * 1e6);

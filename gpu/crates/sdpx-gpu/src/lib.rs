@@ -39,19 +39,14 @@ impl Default for SdpxgSettings {
 
 impl SdpxgSettings {
     pub fn for_precision(prec_bits: u32) -> Self {
-        let tol_gap = if prec_bits >= 512 {
-            1e-22
+        let (tol_gap, tol_feas) = if prec_bits == 0 {
+            (0.0, 0.0)
+        } else if prec_bits >= 512 {
+            (1e-22, 1e-44)
         } else if prec_bits >= 256 {
-            1e-16
+            (1e-16, 1e-24)
         } else {
-            1e-8
-        };
-        let tol_feas = if prec_bits >= 512 {
-            1e-44
-        } else if prec_bits >= 256 {
-            1e-24
-        } else {
-            1e-8
+            (1e-8, 1e-8)
         };
         Self {
             precision_bits: prec_bits,
@@ -118,6 +113,12 @@ extern "C" {
         out_handle: *mut *mut SdpxgHandle,
     ) -> i32;
 
+    pub fn sdpxg_get_dims(
+        handle: *const SdpxgHandle,
+        out_n: *mut u32,
+        out_m: *mut u32,
+    ) -> i32;
+
     pub fn sdpxg_solve(handle: *mut SdpxgHandle, out_result: *mut SdpxgResult) -> i32;
 
     pub fn sdpxg_update_q(handle: *mut SdpxgHandle, q_new: *const f64, len: u32) -> i32;
@@ -161,14 +162,51 @@ impl GpuSolver {
         a_priv_nn: Option<&[f64]>,
         settings: SdpxgSettings,
     ) -> Result<Self, i32> {
+        const INVALID_ARG: i32 = 4;
+        if n_shared == 0 || n_soc == 0 {
+            return Err(INVALID_ARG);
+        }
+        let n_shared_u32 = u32::try_from(n_shared).map_err(|_| INVALID_ARG)?;
+        let n_soc_u32 = u32::try_from(n_soc).map_err(|_| INVALID_ARG)?;
+        let m_eq_u32 = u32::try_from(m_eq).map_err(|_| INVALID_ARG)?;
+        let n_vars = n_shared.checked_add(n_soc).ok_or(INVALID_ARG)?;
+        let soc_rows = n_soc.checked_mul(3).ok_or(INVALID_ARG)?;
+        let a_shared_len = soc_rows.checked_mul(n_shared).ok_or(INVALID_ARG)?;
+        let a_eq_len = m_eq.checked_mul(n_shared).ok_or(INVALID_ARG)?;
+        let nn_rows = if a_priv_nn.is_some() { n_soc } else { 0 };
+        let m_rows = m_eq
+            .checked_add(soc_rows)
+            .and_then(|v| v.checked_add(nn_rows))
+            .ok_or(INVALID_ARG)?;
+
+        if q.len() != n_vars
+            || b_soc3.len() != soc_rows
+            || a_shared_soc3.len() != a_shared_len
+            || a_priv_soc3.len() != soc_rows
+        {
+            return Err(INVALID_ARG);
+        }
+        if m_eq > 0 {
+            let beq = b_eq.ok_or(INVALID_ARG)?;
+            let aeq = a_eq.ok_or(INVALID_ARG)?;
+            if beq.len() != m_eq || aeq.len() != a_eq_len {
+                return Err(INVALID_ARG);
+            }
+        }
+        if let Some(nn) = a_priv_nn {
+            if nn.len() != n_soc {
+                return Err(INVALID_ARG);
+            }
+        }
+
         let desc = SdpxgDualSMatrixDesc {
-            n_shared: n_shared as u32,
-            n_soc: n_soc as u32,
-            m_eq: m_eq as u32,
+            n_shared: n_shared_u32,
+            n_soc: n_soc_u32,
+            m_eq: m_eq_u32,
             q: q.as_ptr(),
-            b_eq: b_eq.map_or(ptr::null(), |s| s.as_ptr()),
+            b_eq: if m_eq > 0 { b_eq.unwrap().as_ptr() } else { ptr::null() },
             b_soc3: b_soc3.as_ptr(),
-            a_eq: a_eq.map_or(ptr::null(), |s| s.as_ptr()),
+            a_eq: if m_eq > 0 { a_eq.unwrap().as_ptr() } else { ptr::null() },
             a_shared_soc3: a_shared_soc3.as_ptr(),
             a_priv_soc3: a_priv_soc3.as_ptr(),
             a_priv_nn: a_priv_nn.map_or(ptr::null(), |s| s.as_ptr()),
@@ -180,8 +218,8 @@ impl GpuSolver {
         }
         Ok(Self {
             raw,
-            n_vars: n_shared + n_soc,
-            m_rows: m_eq + 3 * n_soc,
+            n_vars,
+            m_rows,
         })
     }
 
@@ -193,10 +231,16 @@ impl GpuSolver {
         if rc != 0 || raw.is_null() {
             return Err(rc);
         }
+        let (mut n_u32, mut m_u32) = (0u32, 0u32);
+        let drc = unsafe { sdpxg_get_dims(raw, &mut n_u32, &mut m_u32) };
+        if drc != 0 {
+            unsafe { sdpxg_destroy(raw) };
+            return Err(drc);
+        }
         Ok(Self {
             raw,
-            n_vars: 0,
-            m_rows: 0,
+            n_vars: n_u32 as usize,
+            m_rows: m_u32 as usize,
         })
     }
 

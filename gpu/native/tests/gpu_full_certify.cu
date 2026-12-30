@@ -131,12 +131,65 @@ static void run_test_2_3_rns_syrk() {
         }
     }
     int32_t rc2 = sdpxg_rns_gemm_f64(M, N, K, dA, dB, dC, 0, &ms_tn);
+    std::vector<double> hC_tn((size_t)M * N);
+    cudaMemcpy(hC_tn.data(), dC, hC_tn.size() * 8, cudaMemcpyDeviceToHost);
+    double max_rel_tn = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        for (int j = 0; j < 16; ++j) {
+            long double ref = 0.0L;
+            for (int k = 0; k < K; ++k) ref += (long double)hA[(size_t)i * K + k] * (long double)hB[(size_t)j * K + k];
+            double err = std::abs(hC_tn[(size_t)i * N + j] - (double)ref);
+            double rel = err / (std::abs((double)ref) + 1.0);
+            if (rel > max_rel_tn) max_rel_tn = rel;
+        }
+    }
     double tflops_col32 = (2.0 * M * N * K) / (ms_col32 * 1e9);
     double tflops_tn    = (2.0 * M * N * K) / (ms_tn * 1e9);
-    std::printf("    FP64 256x256x4096: COL32=%.2f ms (%.2f eff FP64 TF) | TN=%.2f ms (%.2f eff FP64 TF) | max_rel=%.2e\n",
-                ms_col32, tflops_col32, ms_tn, tflops_tn, max_rel);
-    CHECK(rc1 == SDPXG_OK && rc2 == SDPXG_OK && max_rel < 1e-13, "Exact FP64 Ozaki-II INT8-TC GEMM (COL32 & TN)");
+    std::printf("    FP64 256x256x4096: COL32=%.2f ms (%.2f TF, rel=%.2e) | TN=%.2f ms (%.2f TF, rel=%.2e)\n",
+                ms_col32, tflops_col32, max_rel, ms_tn, tflops_tn, max_rel_tn);
+    CHECK(rc1 == SDPXG_OK && rc2 == SDPXG_OK && max_rel < 1e-13 && max_rel_tn < 1e-13,
+          "Exact FP64 Ozaki-II INT8-TC GEMM (COL32 & TN both verified)");
     cudaFree(dA); cudaFree(dB); cudaFree(dC);
+
+    // P1.3 regression: wide dynamic-range FP64 A=(1, 2^-60), B=(0, 1) => exact 2^-60 (must NOT vanish!)
+    {
+        double hAd[2] = {1.0, std::ldexp(1.0, -60)};
+        double hBd[2] = {0.0, 1.0};
+        double hCd[1] = {-1.0};
+        double *dAd, *dBd, *dCd;
+        cudaMalloc(&dAd, 16); cudaMalloc(&dBd, 16); cudaMalloc(&dCd, 8);
+        cudaMemcpy(dAd, hAd, 16, cudaMemcpyHostToDevice);
+        cudaMemcpy(dBd, hBd, 16, cudaMemcpyHostToDevice);
+        int32_t rcd = sdpxg_rns_gemm_f64(1, 1, 2, dAd, dBd, dCd, 0, nullptr);
+        cudaMemcpy(hCd, dCd, 8, cudaMemcpyDeviceToHost);
+        double expected = std::ldexp(1.0, -60);
+        std::printf("    FP64 dynamic-range (1, 2^-60).(0, 1): got=%.6e expected=%.6e\n", hCd[0], expected);
+        CHECK(rcd == SDPXG_OK && hCd[0] == expected, "P1.3 FP64 RNS-GEMM wide dynamic range exact (2^-60)");
+        cudaFree(dAd); cudaFree(dBd); cudaFree(dCd);
+    }
+
+    // P1.3 regression: wide dynamic-range Bits256 A=(1, 2^-270), B=(0, 1) => exact 2^-270!
+    {
+        RnsContext rctx;
+        rctx.init();
+        Bits256 hAm[2] = {Bits256::one(), Num<Bits256>::scale_pow2(Bits256::one(), -270)};
+        Bits256 hBm[2] = {Bits256::zero(), Bits256::one()};
+        Bits256 hCm[1] = {Bits256::zero()};
+        Bits256 *dAm, *dBm, *dCm;
+        cudaMalloc(&dAm, 2 * sizeof(Bits256));
+        cudaMalloc(&dBm, 2 * sizeof(Bits256));
+        cudaMalloc(&dCm, sizeof(Bits256));
+        cudaMemcpy(dAm, hAm, 2 * sizeof(Bits256), cudaMemcpyHostToDevice);
+        cudaMemcpy(dBm, hBm, 2 * sizeof(Bits256), cudaMemcpyHostToDevice);
+        int rcm = rns_gemm_nt<Bits256>(rctx, 1, 1, 2, dAm, 2, dBm, 2, dCm, 1, false, false, false, 0);
+        cudaDeviceSynchronize();
+        cudaMemcpy(hCm, dCm, sizeof(Bits256), cudaMemcpyDeviceToHost);
+        Bits256 expected = Num<Bits256>::scale_pow2(Bits256::one(), -270);
+        Bits256 diff = mp_sub(hCm[0], expected).abs();
+        std::printf("    Bits256 dynamic-range (1, 2^-270).(0, 1): diff=%.2e\n", diff.to_double());
+        CHECK(rcm == SDPXG_OK && diff.is_zero(), "P1.3 Bits256 RNS-GEMM wide dynamic range exact (2^-270)");
+        cudaFree(dAm); cudaFree(dBm); cudaFree(dCm);
+    }
 
     std::printf("\n=== [3] Real Full-Precision Multi-Limb INT8-TC RNS-SYRK (128..2048 bits) ===\n");
     const int precs[] = {128, 192, 256, 384, 512, 768, 1024, 1536, 2048};
@@ -250,6 +303,26 @@ static void run_test_4_gpu_kkt() {
     ok &= test_gpu_kkt_saddle<Bits512>(80, 6, 40.0);
     ok &= test_gpu_kkt_saddle<Bits1024>(64, 4, 40.0);
     CHECK(ok, "GPU blocked signed factorization + 5-tier mixed GMRES-IR on equality saddle systems");
+
+    // P1.4 regression: strict IR certification must reject unachievable residual on inconsistent singular system
+    {
+        RnsContext rns; rns.init();
+        cudaStream_t stream; cudaStreamCreate(&stream);
+        int n = 2;
+        // Rank-1 K = [[1, 1], [1, 1]], b = [1, 0] => min_x ||K x - b||_inf = 0.5 >> 1e-12!
+        std::vector<double> K = {1.0, 1.0, 1.0, 1.0};
+        std::vector<double> b = {1.0, 0.0};
+        double *d_K, *d_b, *d_x;
+        cudaMalloc(&d_K, K.size() * 8); cudaMalloc(&d_b, 16); cudaMalloc(&d_x, 16);
+        cudaMemcpy(d_K, K.data(), K.size() * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_b, b.data(), 16, cudaMemcpyHostToDevice);
+        GpuMixedKktSolver<double> solver;
+        bool fac_ok = solver.factor(rns, n, n, d_K, false, stream);
+        bool ir_ok = fac_ok && solver.solve_ir(rns, d_b, d_x, 4, 1e-12, false, stream);
+        CHECK(!ir_ok, "P1.4 GPU solve_ir strictly rejects uncertified residual (no relaxed 1e-6 bypass)");
+        cudaFree(d_K); cudaFree(d_b); cudaFree(d_x);
+        cudaStreamDestroy(stream);
+    }
 }
 
 // ============================================================================
@@ -358,10 +431,27 @@ static void run_test_5_dual_smatrix_ipm() {
     CHECK(rooc.status == SDPXG_SOLVED && ooc_diff < 1e-7, "3-Stream Double-Buffered OOC matches In-Core exactly");
     sdpxg_destroy(hooc);
 
-    // 5c. Hot-Start update_q + Checkpoint + Batched Multi-Ray (4 rays)
+    // 5c. Hot-Start update_q + Checkpoint v2 (with m_eq/has_nn validation!) + Batched Multi-Ray (4 rays)
     const char* ckpt = "/tmp/sdpxg_test_ckpt.bin";
-    CHECK(sdpxg_save_checkpoint(h64, ckpt) == SDPXG_OK, "Save binary GPU checkpoint");
-    CHECK(sdpxg_load_checkpoint(h64, ckpt) == SDPXG_OK, "Load binary GPU checkpoint");
+    CHECK(sdpxg_save_checkpoint(h64, ckpt) == SDPXG_OK, "Save binary GPU checkpoint v2");
+    CHECK(sdpxg_load_checkpoint(h64, ckpt) == SDPXG_OK, "Load binary GPU checkpoint v2");
+    // P1.6 regression: loading a has_nn=1 checkpoint into a has_nn=0 solver MUST fail with SDPXG_INVALID_ARG!
+    {
+        auto d_nonn = prob.desc(false);
+        sdpxg_handle* h_nonn = nullptr;
+        sdpxg_prepare(&d_nonn, &cfg64, &h_nonn);
+        int32_t bad_rc = sdpxg_load_checkpoint(h_nonn, ckpt);
+        CHECK(bad_rc == SDPXG_INVALID_ARG, "P1.6 Checkpoint v2 rejects mismatched has_nn / m_eq dimensions");
+        // P2.9 regression: non-null wire output buffer returns SDPXG_UNSUPPORTED instead of silent no-op
+        uint8_t dummy_wire[16]{};
+        sdpxg_result rw{}; rw.x_wire_out = dummy_wire;
+        CHECK(sdpxg_solve(h_nonn, &rw) == SDPXG_UNSUPPORTED, "P2.9 Unimplemented wire_out buffer explicitly rejected");
+        uint32_t dn = 0, dm = 0;
+        CHECK(sdpxg_get_dims(h64, &dn, &dm) == SDPXG_OK && dn == prob.n_shared + prob.n_soc &&
+              dm == prob.m_eq + 3 * prob.n_soc + prob.n_soc,
+              "P2.9 sdpxg_get_dims reports complete n and m including NN rows");
+        sdpxg_destroy(h_nonn);
+    }
     std::vector<double> q_rays(4 * prob.q.size());
     for (int r = 0; r < 4; ++r) {
         for (size_t i = 0; i < prob.q.size(); ++i) q_rays[r * prob.q.size() + i] = prob.q[i] * (1.0 + 0.02 * (r + 1));
@@ -545,42 +635,120 @@ static void run_test_6_general_conic_sdpxb() {
         sdpxg_destroy(h);
     }
 
-    // 6c. Real ORE(d=2) & Hermitian ORE(d=2) Oracle Self-Consistency + HSD Solve!
+    // 6c. Real ORE(d=2) & Hermitian ORE(d=2) Oracle Self-Consistency + Forward/Inverse Hessian + End-to-End ORE Solve!
     {
         // Direct exact oracle check: RealORE(d=2) & HermitianORE(d=2) at interior point
         OreBlockOracle<Bits256, false> r_ore;
         r_ore.d = 2;
-        // s = (T0 = 2*I, X = diag(1,2), Y = diag(2,1)) -> Zhat = 2*I + log(diag(2, 0.5)) > 0!
         std::vector<Bits256> s_r(9, Bits256::zero());
         s_r[0] = Bits256::from_double(2.0); s_r[2] = Bits256::from_double(2.0);
         s_r[3] = Bits256::from_double(1.0); s_r[5] = Bits256::from_double(2.0);
         s_r[6] = Bits256::from_double(2.0); s_r[8] = Bits256::from_double(1.0);
         bool ok_r = r_ore.update(s_r.data());
-        std::vector<Bits256> y_r(9);
-        if (ok_r) r_ore.apply_hess_inv(r_ore.grad_hvec.data(), y_r.data());
-        // Self-concordance identity: <g, H^{-1} g> == nu = 3*d = 6!
-        Bits256 nu_r = Bits256::zero();
-        for (int i = 0; i < 9; ++i) nu_r = nu_r + r_ore.grad_hvec[i] * y_r[i];
+        std::vector<Bits256> y_r(9), round_r(9);
+        if (ok_r) {
+            r_ore.apply_hess_inv(r_ore.grad_hvec.data(), y_r.data());
+            r_ore.apply_hess(y_r.data(), round_r.data());
+        }
+        Bits256 nu_r = Bits256::zero(), h_err_r = Bits256::zero();
+        for (int i = 0; i < 9; ++i) {
+            nu_r = nu_r + r_ore.grad_hvec[i] * y_r[i];
+            h_err_r = Num<Bits256>::max_v(h_err_r, Num<Bits256>::abs(round_r[i] - r_ore.grad_hvec[i]));
+        }
         double err_r = std::abs(nu_r.to_double() - 6.0);
 
         OreBlockOracle<Bits256, true> h_ore;
         h_ore.d = 2;
-        // Complex Hermitian point with NONZERO imaginary off-diagonal!
         std::vector<Bits256> s_h(12, Bits256::zero());
         s_h[0] = Bits256::from_double(3.0); s_h[2] = Bits256::from_double(3.0);
-        s_h[4] = Bits256::from_double(2.0); s_h[6] = Bits256::from_double(2.0); s_h[7] = Bits256::from_double(0.3); // Im(X_01) != 0
-        s_h[8] = Bits256::from_double(2.0); s_h[10] = Bits256::from_double(3.0); s_h[11] = Bits256::from_double(-0.2); // Im(Y_01) != 0
+        s_h[4] = Bits256::from_double(2.0); s_h[6] = Bits256::from_double(2.0); s_h[7] = Bits256::from_double(0.3);
+        s_h[8] = Bits256::from_double(2.0); s_h[10] = Bits256::from_double(3.0); s_h[11] = Bits256::from_double(-0.2);
         bool ok_h = h_ore.update(s_h.data());
-        std::vector<Bits256> y_h(12);
-        if (ok_h) h_ore.apply_hess_inv(h_ore.grad_hvec.data(), y_h.data());
-        Bits256 nu_h = Bits256::zero();
-        for (int i = 0; i < 12; ++i) nu_h = nu_h + h_ore.grad_hvec[i] * y_h[i];
+        std::vector<Bits256> y_h(12), round_h(12);
+        if (ok_h) {
+            h_ore.apply_hess_inv(h_ore.grad_hvec.data(), y_h.data());
+            h_ore.apply_hess(y_h.data(), round_h.data());
+        }
+        Bits256 nu_h = Bits256::zero(), h_err_h = Bits256::zero();
+        for (int i = 0; i < 12; ++i) {
+            nu_h = nu_h + h_ore.grad_hvec[i] * y_h[i];
+            h_err_h = Num<Bits256>::max_v(h_err_h, Num<Bits256>::abs(round_h[i] - h_ore.grad_hvec[i]));
+        }
         double err_h = std::abs(nu_h.to_double() - 6.0);
 
-        std::printf("    RealORE(2) Bits256 <g, H^-1 g> = %.15f (exact=6.0, err=%.2e)\n", nu_r.to_double(), err_r);
-        std::printf("    HermORE(2) Bits256 <g, H^-1 g> = %.15f (exact=6.0, err=%.2e)\n", nu_h.to_double(), err_h);
-        CHECK(ok_r && err_r < 1e-12, "RealORE(2) Bits256 exact self-concordance <g, H^-1 g> == 3d");
-        CHECK(ok_h && err_h < 1e-12, "HermitianORE(2) Bits256 complex non-commutative <g, H^-1 g> == 3d");
+        std::printf("    RealORE(2) Bits256 <g,H^-1 g>=%.15f (err=%.2e) | H*H^-1 err=%.2e\n",
+                    nu_r.to_double(), err_r, h_err_r.to_double());
+        std::printf("    HermORE(2) Bits256 <g,H^-1 g>=%.15f (err=%.2e) | H*H^-1 err=%.2e\n",
+                    nu_h.to_double(), err_h, h_err_h.to_double());
+        CHECK(ok_r && err_r < 1e-12 && h_err_r.to_double() < 1e-60,
+              "RealORE(2) Bits256 self-concordance & exact H*H^-1 == I");
+        CHECK(ok_h && err_h < 1e-12 && h_err_h.to_double() < 1e-60,
+              "HermitianORE(2) Bits256 self-concordance & exact H*H^-1 == I");
+
+        // P1.5 regression: End-to-end RealORE(d=2) `.sdpxb` optimization solve with corrected D = mu*H metric!
+        // min t00 + t11 s.t. (diag(t00, t11), diag(1, 2), diag(2, 1)) in K_ORE(2)
+        // Exact analytical minimum: t00 >= -1*log(2), t11 >= -2*log(0.5) = 2*log(2) => min(t00 + t11) = log(2)!
+        std::string ore_path = "/tmp/test_real_ore2.sdpxb";
+        std::vector<binary::ConeRecord> cones = {{binary::CONE_ORE, 0, 2}};
+        std::vector<double> q = {1.0, 1.0};
+        // svec(T)=[t00, 0, t11], svec(X)=[1, 0, 2], svec(Y)=[2, 0, 1]; A*x + s = b => -e0*x0 - e2*x1 + s = b
+        std::vector<double> b = {0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 2.0, 0.0, 1.0};
+        std::vector<uint64_t> cp = {0, 1, 2};
+        std::vector<uint64_t> rv = {0, 2};
+        std::vector<double>   nz = {-1.0, -1.0};
+        write_sdpxb_v1_f64(ore_path, 2, 9, cones, q, b, cp, rv, nz);
+        double exact_ore = std::log(2.0);
+        for (uint32_t prec : {53u, 256u}) {
+            sdpxg_settings cfg = sdpxg_default_settings(prec);
+            cfg.tol_feas = (prec == 256) ? 1e-24 : 1e-8;
+            cfg.tol_gap_abs = cfg.tol_gap_rel = (prec == 256) ? 1e-18 : 1e-8;
+            sdpxg_handle* h = nullptr;
+            sdpxg_result res{};
+            CHECK(sdpxg_prepare_file(ore_path.c_str(), &cfg, &h) == SDPXG_OK,
+                  ("Load .sdpxb RealORE(2) at Bits" + std::to_string(prec)).c_str());
+            sdpxg_solve(h, &res);
+            double err = std::abs(res.obj_primal - exact_ore);
+            std::printf("    RealORE(2) .sdpxb Bits%-3u: status=%d iters=%u pobj=%.15f (exact=ln2=%.15f, err=%.2e)\n",
+                        prec, res.status, res.iterations, res.obj_primal, exact_ore, err);
+            CHECK(res.status == SDPXG_SOLVED && err < (prec == 256 ? 1e-13 : 1e-7),
+                  ("P1.5 End-to-end RealORE(2) .sdpxb solved to exact ln(2) at Bits" + std::to_string(prec)).c_str());
+            sdpxg_destroy(h);
+        }
+    }
+
+    // 6d. P0.1 + P2.5 + P2.6 + P2.9 regressions
+    {
+        // P0.1: Infeasible CONE_ORE_LIMIT(dim=2, r=aux=1 => k=1 => rows=3+1+2=6) with A_block = -1
+        // MUST pass header parsing and be rejected with SDPXG_UNSUPPORTED!
+        std::string orl_path = "/tmp/test_ore_limit_reject.sdpxb";
+        std::vector<binary::ConeRecord> cones = {{binary::CONE_ORE_LIMIT, 1, 2}};
+        std::vector<double> q = {0.0};
+        std::vector<double> b(6, 0.0);
+        b[0] = -1.0; // A_block = -1 (infeasible!)
+        std::vector<uint64_t> cp = {0, 0};
+        write_sdpxb_v1_f64(orl_path, 1, 6, cones, q, b, cp, {}, {});
+        sdpxg_settings cfg = sdpxg_default_settings(53);
+        sdpxg_handle* h = nullptr;
+        int32_t rc = sdpxg_prepare_file(orl_path.c_str(), &cfg, &h);
+        CHECK(rc == SDPXG_UNSUPPORTED && h == nullptr,
+              "P0.1 Unsupported CONE_ORE_LIMIT explicitly rejected with SDPXG_UNSUPPORTED");
+
+        // P2.5: progressive_precision=1 on general .sdpxb MUST be rejected with SDPXG_UNSUPPORTED!
+        sdpxg_settings cfg_prog = sdpxg_default_settings(256);
+        cfg_prog.progressive_precision = 1;
+        rc = sdpxg_prepare_file("/tmp/test_psd2.sdpxb", &cfg_prog, &h);
+        CHECK(rc == SDPXG_UNSUPPORTED && h == nullptr,
+              "P2.5 General .sdpxb rejects unsupported progressive_precision=1");
+
+        // P2.6 + P2.9: auto-precision (0) resolves default tolerances from file precision & sdpxg_get_dims works!
+        sdpxg_settings cfg_auto = sdpxg_default_settings(0);
+        CHECK(cfg_auto.tol_feas == 0.0 && cfg_auto.tol_gap_abs == 0.0,
+              "P2.6 sdpxg_default_settings(0) uses 0.0 sentinel for auto-precision tolerances");
+        rc = sdpxg_prepare_file("/tmp/test_psd2.sdpxb", &cfg_auto, &h);
+        uint32_t dn = 0, dm = 0;
+        CHECK(rc == SDPXG_OK && sdpxg_get_dims(h, &dn, &dm) == SDPXG_OK && dn == 2 && dm == 3,
+              "P2.9 sdpxg_get_dims returns exact (n=2, m=3) for .sdpxb handle");
+        if (h) sdpxg_destroy(h);
     }
 }
 

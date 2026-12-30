@@ -74,9 +74,17 @@ static inline sdpxg_settings sdpxg_default_settings(uint32_t prec_bits) {
     sdpxg_settings s;
     s.precision_bits        = prec_bits;
     s.max_iter              = 100;
-    s.tol_gap_abs           = (prec_bits >= 512) ? 1e-22 : ((prec_bits >= 256) ? 1e-16 : 1e-8);
-    s.tol_gap_rel           = s.tol_gap_abs;
-    s.tol_feas              = (prec_bits >= 512) ? 1e-44 : ((prec_bits >= 256) ? 1e-24 : 1e-8);
+    /* When prec_bits == 0 (SDPXG_PREC_AUTO), leave tolerances at 0.0 so
+     * sdpxg_prepare_file resolves them from the detected file precision. */
+    if (prec_bits == 0) {
+        s.tol_gap_abs       = 0.0;
+        s.tol_gap_rel       = 0.0;
+        s.tol_feas          = 0.0;
+    } else {
+        s.tol_gap_abs       = (prec_bits >= 512) ? 1e-22 : ((prec_bits >= 256) ? 1e-16 : 1e-8);
+        s.tol_gap_rel       = s.tol_gap_abs;
+        s.tol_feas          = (prec_bits >= 512) ? 1e-44 : ((prec_bits >= 256) ? 1e-24 : 1e-8);
+    }
     s.use_col32_imma        = 0; /* Native ColMajor TN IMMA: 8x faster on T4 & supported on SM 7.5/8.0/8.9/9.0! */
     s.out_of_core           = 0;
     s.verbose               = 0;
@@ -144,6 +152,13 @@ int32_t sdpxg_prepare_file(
     const char* sdpxb_path,
     const sdpxg_settings* settings,
     sdpxg_handle** out_handle
+);
+
+/* Query prepared problem dimensions `(n_vars, m_rows)` for output allocation */
+int32_t sdpxg_get_dims(
+    const sdpxg_handle* handle,
+    uint32_t* out_n,
+    uint32_t* out_m
 );
 
 /* Solve prepared problem on GPU (100% GPU-resident HSD IPM) */

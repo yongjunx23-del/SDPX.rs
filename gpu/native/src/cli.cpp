@@ -7,8 +7,8 @@
  *
  * Usage:
  *   sdpx-gpu-cli <input.sdpxb> [--precision 53|128|192|256|384|512|768|1024|1536|2048]
- *                [--max-iter N] [--tol-feas E] [--tol-gap E] [--ooc] [--no-col32]
- *                [--gondzio N] [--progressive] [--device ID] [--output sol.json] [-v]
+ *                [--max-iter N] [--tol-feas E] [--tol-gap E] [--no-col32]
+ *                [--device ID] [--output sol.json] [-v]
  */
 
 #include "sdpx_gpu.h"
@@ -40,12 +40,9 @@ static void print_usage(const char* prog) {
         "Usage: %s <input.sdpxb> [options]\n"
         "  --precision <bits>   0=auto(from file), 53, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048\n"
         "  --max-iter <N>       Maximum IPM iterations (default 100)\n"
-        "  --tol-feas <val>     Primal/dual feasibility tolerance\n"
-        "  --tol-gap <val>      Relative/absolute duality gap tolerance\n"
-        "  --ooc                Enable 3-stream double-buffered out-of-core streaming\n"
+        "  --tol-feas <val>     Primal/dual feasibility tolerance (default: auto from precision)\n"
+        "  --tol-gap <val>      Relative/absolute duality gap tolerance (default: auto from precision)\n"
         "  --no-col32           Use native ColMajor TN IMMA instead of fused COL32\n"
-        "  --gondzio <N>        Gondzio centrality correctors per step (0..4, default 2)\n"
-        "  --progressive        Enable progressive-precision IPM continuation\n"
         "  --device <ID>        CUDA device ordinal (default 0)\n"
         "  --output <file.json> Write JSON solve summary\n"
         "  -v, --verbose        Print per-iteration log\n",
@@ -77,14 +74,11 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--tol-gap") == 0 && i + 1 < argc) {
             cfg.tol_gap_abs = cfg.tol_gap_rel = std::strtod(argv[++i], nullptr);
             custom_tol_gap = true;
-        } else if (std::strcmp(argv[i], "--ooc") == 0) {
-            cfg.out_of_core = 1;
         } else if (std::strcmp(argv[i], "--no-col32") == 0) {
             cfg.use_col32_imma = 0;
-        } else if (std::strcmp(argv[i], "--gondzio") == 0 && i + 1 < argc) {
-            cfg.gondzio_max_corr = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
-        } else if (std::strcmp(argv[i], "--progressive") == 0) {
-            cfg.progressive_precision = 1;
+        } else if (std::strcmp(argv[i], "--progressive") == 0 || std::strcmp(argv[i], "--ooc") == 0) {
+            std::fprintf(stderr, "Option %s is only supported via the Dual S-Matrix C-ABI (`sdpxg_prepare`), not the general .sdpxb file CLI.\n", argv[i]);
+            return 2;
         } else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             cfg.device_id = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
@@ -106,6 +100,11 @@ int main(int argc, char** argv) {
         sdpxg_settings d = sdpxg_default_settings(cfg.precision_bits);
         if (!custom_tol_feas) cfg.tol_feas = d.tol_feas;
         if (!custom_tol_gap) { cfg.tol_gap_abs = d.tol_gap_abs; cfg.tol_gap_rel = d.tol_gap_rel; }
+    } else {
+        /* Auto-precision: keep sentinel 0.0 for unspecified tolerances so sdpxg_prepare_file
+         * fills them from the detected file precision (e.g. 1e-44 / 1e-22 for 512-bit). */
+        if (!custom_tol_feas) cfg.tol_feas = 0.0;
+        if (!custom_tol_gap) { cfg.tol_gap_abs = 0.0; cfg.tol_gap_rel = 0.0; }
     }
 
     sdpxg_handle* handle = nullptr;

@@ -1162,6 +1162,107 @@ struct OreBlockOracle {
         from_eig(H_e, y_triple + m_mat);
         from_eig(K_e, y_triple + 2 * m_mat);
     }
+
+    // Exact forward barrier Hessian action `y = H_f(s) u` (exact inverse of `apply_hess_inv`):
+    //   H_orig[u] = Q * H_eig[Q^* u Q] * Q^*
+    // where in the eigenframe:
+    //   U  = T_e - (C .* H_e + d1 .* K_e)
+    //   YT = W * U * W
+    //   [SH; SK] = S0 * [H_e; K_e]
+    //   YX = SH - C .* YT,   YY = SK - d1 .* YT
+    void apply_hess(const T* u_triple, T* y_triple) const {
+        auto to_eig_q = [&](const T* src, std::vector<ComplexT<T>>& dst_mat) {
+            std::vector<ComplexT<T>> M(d * d), t1(d * d, ComplexT<T>::zero());
+            if constexpr (Hermitian) hvec_to_hmat(d, src, M.data());
+            else {
+                std::vector<T> r(d * d);
+                svec_to_smat(d, src, r.data());
+                for (int i = 0; i < d * d; ++i) M[i] = ComplexT<T>::from_real(r[i]);
+            }
+            for (int i = 0; i < d; ++i)
+                for (int j = 0; j < d; ++j)
+                    for (int k = 0; k < d; ++k) t1[i * d + j] = t1[i * d + j] + Q[k * d + i].conj() * M[k * d + j];
+            dst_mat.assign(d * d, ComplexT<T>::zero());
+            for (int i = 0; i < d; ++i)
+                for (int j = 0; j < d; ++j)
+                    for (int k = 0; k < d; ++k) dst_mat[i * d + j] = dst_mat[i * d + j] + t1[i * d + k] * Q[k * d + j];
+        };
+        auto pack = [&](const std::vector<ComplexT<T>>& M, T* dst) {
+            if constexpr (Hermitian) hmat_to_hvec(d, M.data(), dst);
+            else {
+                std::vector<T> r(d * d);
+                for (int i = 0; i < d * d; ++i) r[i] = M[i].re;
+                smat_to_svec(d, r.data(), dst);
+            }
+        };
+        auto unpack_c = [&](const T* src, std::vector<ComplexT<T>>& dst) {
+            dst.resize(d * d);
+            if constexpr (Hermitian) hvec_to_hmat(d, src, dst.data());
+            else {
+                std::vector<T> r(d * d);
+                svec_to_smat(d, src, r.data());
+                for (int i = 0; i < d * d; ++i) dst[i] = ComplexT<T>::from_real(r[i]);
+            }
+        };
+        auto from_eig_q = [&](const std::vector<ComplexT<T>>& M, T* dst) {
+            std::vector<ComplexT<T>> t1(d * d, ComplexT<T>::zero()), G(d * d, ComplexT<T>::zero());
+            for (int i = 0; i < d; ++i)
+                for (int j = 0; j < d; ++j)
+                    for (int k = 0; k < d; ++k) t1[i * d + j] = t1[i * d + j] + Q[i * d + k] * M[k * d + j];
+            for (int i = 0; i < d; ++i)
+                for (int j = 0; j < d; ++j)
+                    for (int k = 0; k < d; ++k) G[i * d + j] = G[i * d + j] + t1[i * d + k] * Q[j * d + k].conj();
+            pack(G, dst);
+        };
+
+        std::vector<ComplexT<T>> Te, He, Ke;
+        to_eig_q(u_triple, Te);
+        to_eig_q(u_triple + m_mat, He);
+        to_eig_q(u_triple + 2 * m_mat, Ke);
+
+        std::vector<ComplexT<T>> U(d * d), tmp(d * d, ComplexT<T>::zero()), YT(d * d, ComplexT<T>::zero());
+        for (int i = 0; i < d * d; ++i) {
+            U[i] = Te[i] - (He[i] * C[i] + Ke[i] * d1[i]);
+        }
+        for (int i = 0; i < d; ++i)
+            for (int j = 0; j < d; ++j)
+                for (int k = 0; k < d; ++k) tmp[i * d + j] = tmp[i * d + j] + W[i * d + k] * U[k * d + j];
+        for (int i = 0; i < d; ++i)
+            for (int j = 0; j < d; ++j)
+                for (int k = 0; k < d; ++k) YT[i * d + j] = YT[i * d + j] + tmp[i * d + k] * W[k * d + j];
+
+        std::vector<T> hk_in(2 * m_mat), hk_out(2 * m_mat);
+        pack(He, hk_in.data());
+        pack(Ke, hk_in.data() + m_mat);
+        apply_s0_eigen(hk_in.data(), hk_out.data());
+
+        std::vector<ComplexT<T>> SH, SK, YX(d * d), YY(d * d);
+        unpack_c(hk_out.data(), SH);
+        unpack_c(hk_out.data() + m_mat, SK);
+        for (int i = 0; i < d * d; ++i) {
+            YX[i] = SH[i] - YT[i] * C[i];
+            YY[i] = SK[i] - YT[i] * d1[i];
+        }
+
+        from_eig_q(YT, y_triple);
+        from_eig_q(YX, y_triple + m_mat);
+        from_eig_q(YY, y_triple + 2 * m_mat);
+    }
+
+    // Certified dual Dikin feasibility test: z in int(K*) iff (nu - 1) <z, H(s)^{-1} z> < <s, z>^2
+    bool dual_ok(const T* s_triple, const T* z_triple) const {
+        int rows = 3 * m_mat;
+        T sz = Num<T>::zero();
+        for (int i = 0; i < rows; ++i) sz = Num<T>::fma_v(s_triple[i], z_triple[i], sz);
+        if (!Num<T>::is_finite(sz) || !(sz > Num<T>::zero())) return false;
+        std::vector<T> hz(rows);
+        apply_hess_inv(z_triple, hz.data());
+        T q = Num<T>::zero();
+        for (int i = 0; i < rows; ++i) q = Num<T>::fma_v(z_triple[i], hz[i], q);
+        if (!Num<T>::is_finite(q) || q < Num<T>::zero()) return false;
+        T nu1 = Num<T>::from_f64((double)(3 * d - 1));
+        return (nu1 * q) < (sz * sz);
+    }
 };
 
 } // namespace sdpxg
