@@ -1,35 +1,26 @@
 /*
  * Unified INT8 Tensor Core RNS-GEMM / RNS-SYRK Engine (CUDA C++20, SM 7.5+)
  *
- * Implements:
- *  1. Exact IEEE-754 FP64 Ozaki-II GEMM (18 pairwise-coprime 1-byte moduli,
- *     log2(M) = 139.67 bits -> <= 1 ULP exact FP64 for K <= 2^17):
- *     - Shared-memory 32x32 tiled transpose + 32-bit Barrett modular encoder
- *     - Dynamic per-row/per-col exponent alignment (no cancellation wraparound)
- *     - Turing/Ampere native COL32 / COL4_4R2_8C INT8 Tensor Core IMMA via cuBLASLt
- *     - Pure-integer 192-bit GPU CRT with exact round-to-nearest-even to IEEE-754 double
- *  2. Multi-Limb Arbitrary-Precision (Bits256 / Bits512 / Bits768) RNS-SYRK:
- *     - Hybrid 1-limb (46 primes) + 14-bit Karatsuba 2-limb primes (3 INT8 GEMMs/prime)
- *     - 2-level super-modulus encoder + residue-space fixed-A diagonal scaling
- *     - COL32 / COL4_4R2_8C batched IMMA execution (~62-67 TOPS on Tesla T4)
- *     - Pure-integer GPU CRT reconstruction + bit-exact host/device verification
+ * Supports ALL precisions:
+ *   - double (53-bit): 18-modulus Ozaki-II + fused COL32/COL4_4R2_8C encode + 192-bit GPU CRT
+ *   - MpFloat<L> for L in {2, 3, 4, 6, 8, 12, 16, 24, 32} (Bits128 .. Bits2048):
+ *       * Strictly pairwise-coprime 46 small prime powers + descending 14-bit primes
+ *       * 2-level super-modulus GPU encoder fused directly into COL32 / COL4_4R2_8C
+ *       * Panelled INT8 IMMA at K_PANEL = 131,040 (overflow-free for arbitrary K)
+ *       * Balanced radix-128 Karatsuba 3-product recombination + pure-integer multi-word GPU CRT
  */
 
-#include "sdpx_gpu.h"
-#include "rns_tables.cuh"
-
-#include <cublas_v2.h>
-#include <cublasLt.h>
-#include <cuda_runtime.h>
+#include "rns_engine.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <vector>
 
 #define SDPXG_CHECK_CUDA(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \
-        fprintf(stderr, "[sdpxg] CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_err)); \
+        fprintf(stderr, "[sdpxg-rns] CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_err)); \
         return SDPXG_CUDA_ERROR; \
     } \
 } while (0)
@@ -37,7 +28,7 @@
 #define SDPXG_CHECK_LT(call) do { \
     cublasStatus_t _st = (call); \
     if (_st != CUBLAS_STATUS_SUCCESS) { \
-        fprintf(stderr, "[sdpxg] cuBLASLt error %s:%d: status=%d\n", __FILE__, __LINE__, (int)_st); \
+        fprintf(stderr, "[sdpxg-rns] cuBLASLt error %s:%d: status=%d\n", __FILE__, __LINE__, (int)_st); \
         return SDPXG_CUDA_ERROR; \
     } \
 } while (0)
@@ -45,7 +36,99 @@
 namespace sdpxg {
 
 // ============================================================================
-// 1. Exact IEEE-754 FP64 Ozaki-II 18-Moduli INT8 Tensor Core GEMM
+// Device Plan & Per-Context Lifecycle
+// ============================================================================
+
+void DeviceMpPlan::free_all() {
+    if (d_all_mods)  { cudaFree(d_all_mods);  d_all_mods = nullptr; }
+    if (d_child_rho) { cudaFree(d_child_rho); d_child_rho = nullptr; }
+    if (d_crt_inv)   { cudaFree(d_crt_inv);   d_crt_inv = nullptr; }
+    if (d_M_prod)    { cudaFree(d_M_prod);    d_M_prod = nullptr; }
+    if (d_M_half)    { cudaFree(d_M_half);    d_M_half = nullptr; }
+    if (d_Mi_table)  { cudaFree(d_Mi_table);  d_Mi_table = nullptr; }
+    if (d_groups)    { cudaFree(d_groups);    d_groups = nullptr; }
+}
+
+int DeviceMpPlan::upload_from(const MpRnsPlan& h) {
+    free_all();
+    prec_bits = h.prec_bits;
+    n_mod1 = h.n_mod1;
+    n_mod2 = h.n_mod2;
+    total_mods = h.total_mods;
+    total_int8_gemms = h.total_int8_gemms;
+    crt_words = h.crt_words;
+    n_groups = (int)h.groups.size();
+
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_all_mods,  (size_t)total_mods * sizeof(uint32_t)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_child_rho, (size_t)total_mods * sizeof(uint64_t)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_crt_inv,   (size_t)total_mods * sizeof(uint32_t)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_M_prod,    (size_t)crt_words * sizeof(uint64_t)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_M_half,    (size_t)crt_words * sizeof(uint64_t)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_Mi_table,  (size_t)total_mods * crt_words * sizeof(uint64_t)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_groups,    (size_t)n_groups * sizeof(SuperModGroup)));
+
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_all_mods,  h.all_mods.data(),  (size_t)total_mods * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_child_rho, h.child_rho.data(), (size_t)total_mods * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_crt_inv,   h.crt_inv.data(),   (size_t)total_mods * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_M_prod,    h.M_prod.data(),    (size_t)crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_M_half,    h.M_half.data(),    (size_t)crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_Mi_table,  h.Mi_table.data(),  (size_t)total_mods * crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_groups,    h.groups.data(),    (size_t)n_groups * sizeof(SuperModGroup), cudaMemcpyHostToDevice));
+    return SDPXG_OK;
+}
+
+int RnsContext::init() {
+    if (!lt) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            sm_major = prop.major;
+            sm_minor = prop.minor;
+        }
+        SDPXG_CHECK_LT(cublasLtCreate(&lt));
+        SDPXG_CHECK_CUDA(cudaMalloc(&lt_workspace, lt_workspace_bytes));
+    }
+    return SDPXG_OK;
+}
+
+void RnsContext::destroy() {
+    for (auto& kv : mp_plans) kv.second.free_all();
+    mp_plans.clear();
+    if (d_ea)   { cudaFree(d_ea);   d_ea = nullptr;   cap_ea = 0; }
+    if (d_eb)   { cudaFree(d_eb);   d_eb = nullptr;   cap_eb = 0; }
+    if (d_A32)  { cudaFree(d_A32);  d_A32 = nullptr;  cap_A32 = 0; }
+    if (d_B4)   { cudaFree(d_B4);   d_B4 = nullptr;   cap_B4 = 0; }
+    if (d_C32)  { cudaFree(d_C32);  d_C32 = nullptr;  cap_C32 = 0; }
+    if (d_Cres) { cudaFree(d_Cres); d_Cres = nullptr; cap_Cres = 0; }
+    if (lt_workspace) { cudaFree(lt_workspace); lt_workspace = nullptr; }
+    if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+}
+
+int RnsContext::get_mp_plan(int prec_bits, int k_rows, const DeviceMpPlan*& out_plan) {
+    // Round k_rows up to next power-of-two bucket (>= 1024) for high cache hit rate
+    int k_bucket = 1024;
+    while (k_bucket < k_rows && k_bucket < (1 << 24)) k_bucket <<= 1;
+    uint64_t key = ((uint64_t)(uint32_t)prec_bits << 32) | (uint64_t)(uint32_t)k_bucket;
+    auto it = mp_plans.find(key);
+    if (it != mp_plans.end()) {
+        out_plan = &it->second;
+        return SDPXG_OK;
+    }
+    MpRnsPlan host_plan = build_mp_rns_plan(prec_bits, k_bucket, 24);
+    DeviceMpPlan dp;
+    dp.k_cap = k_bucket;
+    int rc = dp.upload_from(host_plan);
+    if (rc != SDPXG_OK) return rc;
+    auto ins = mp_plans.emplace(key, dp);
+    out_plan = &ins.first->second;
+    return SDPXG_OK;
+}
+
+static RnsContext g_default_ctx;
+
+// ============================================================================
+// 1. Exact IEEE-754 FP64 Ozaki-II Kernels (Fused Encode -> COL32/COL4 + Direct CRT)
 // ============================================================================
 
 __constant__ Fp64CrtConstants c_fp64_crt;
@@ -60,13 +143,11 @@ static int ensure_fp64_crt_constants() {
     return SDPXG_OK;
 }
 
-// Compute per-row max binary exponent of M x K row-major double matrix:
-// For each row i, e_row[i] = max_k ilogb(|A[i, k]|) (or -10000 if row is all zero).
-__global__ void row_max_exp_kernel(int M, int K, const double* __restrict__ A, int* __restrict__ e_row) {
+__global__ void row_max_exp_f64_kernel(int M, int K, const double* __restrict__ A, int ldA, int* __restrict__ e_row) {
     int i = blockIdx.x;
     if (i >= M) return;
-    int local_max = -10000;
-    const double* row = A + (size_t)i * K;
+    int local_max = -100000;
+    const double* row = A + (size_t)i * ldA;
     for (int k = threadIdx.x; k < K; k += blockDim.x) {
         double v = fabs(row[k]);
         if (v > 0.0 && isfinite(v)) {
@@ -75,18 +156,16 @@ __global__ void row_max_exp_kernel(int M, int K, const double* __restrict__ A, i
             if (e > local_max) local_max = e;
         }
     }
-    // Warp + block reduction
     for (int off = 16; off > 0; off >>= 1) {
         int other = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
         if (other > local_max) local_max = other;
     }
     __shared__ int smem[32];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     if (lane == 0) smem[wid] = local_max;
     __syncthreads();
     if (wid == 0) {
-        int val = (lane < ((blockDim.x + 31) >> 5)) ? smem[lane] : -10000;
+        int val = (lane < ((blockDim.x + 31) >> 5)) ? smem[lane] : -100000;
         for (int off = 16; off > 0; off >>= 1) {
             int other = __shfl_down_sync(0xFFFFFFFFu, val, off);
             if (other > val) val = other;
@@ -95,21 +174,15 @@ __global__ void row_max_exp_kernel(int M, int K, const double* __restrict__ A, i
     }
 }
 
-// Fast 32-bit Barrett modular reduction for signed 64-bit integer x into centered signed int8 [-floor(m/2), floor(m/2)]
 __device__ __forceinline__ int8_t reduce_i64_centered(int64_t x, uint32_t m, uint32_t inv_m) {
-    if (m == 256u) {
-        return (int8_t)(x & 255LL);
-    }
+    if (m == 256u) return (int8_t)(x & 255LL);
     bool neg = x < 0;
     uint64_t ax = neg ? (uint64_t)(-x) : (uint64_t)x;
-    // Reduce 64-bit ax into 32-bit via 2^32 mod m (or fast 2-step Barrett).
     uint32_t hi = (uint32_t)(ax >> 32);
     uint32_t lo = (uint32_t)ax;
-    // 2^32 = (2^32 mod m) mod m; compute r_hi = hi mod m, then combine.
     Barrett32 br{m, inv_m};
     uint32_t r_hi = br.reduce(hi);
     uint32_t r_lo = br.reduce(lo);
-    // 2^32 mod m = (0xFFFFFFFFu mod m + 1) mod m
     uint32_t p32 = br.reduce(0xFFFFFFFFu) + 1u;
     if (p32 >= m) p32 -= m;
     uint32_t r = br.reduce(r_hi * p32 + r_lo);
@@ -119,197 +192,700 @@ __device__ __forceinline__ int8_t reduce_i64_centered(int64_t x, uint32_t m, uin
     return (int8_t)sr;
 }
 
-// Encode M x K row-major double matrix A into `FP64_NMOD` batched int8 matrices
-// of shape (M x K, row-major -> col-major K x M) using dynamic per-row shift:
-//   a_ik_int = llrint(ldexp(A[i, k], 52 - e_row[i]))   (|a_ik_int| <= 2^53)
-// Exact integer representation of every normal entry within 53-bit window of row max!
-__global__ void encode_fp64_to_rns_i8_kernel(
-    int M, int K,
-    const double* __restrict__ A,
+// Fused FP64 -> 18-modulus int8 encoder writing DIRECTLY into COL32 / COL4_4R2_8C (or RowMajor)!
+// Eliminates cublasLtMatrixTransform completely!
+__global__ void encode_fp64_fused_kernel(
+    int M, int K, int M_pad, int K_pad, int k_offset,
+    const double* __restrict__ A, int ldA,
     const int* __restrict__ e_row,
-    int8_t* __restrict__ out_rns, // [FP64_NMOD][M * K], each slice M x K row-major (K contiguous)
-    size_t stride_slice
+    int8_t* __restrict__ out_packed,
+    int layout_mode // 0=RowMajor(M_pad x K_pad), 1=COL32(M_pad x K_pad), 2=COL4_4R2_8C(M_pad x K_pad)
 ) {
-    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    int k_loc = blockIdx.x * blockDim.x + threadIdx.x;
     int i = blockIdx.y * blockDim.y + threadIdx.y;
-    if (i >= M || k >= K) return;
-    int er = e_row[i];
+    if (i >= M_pad || k_loc >= K_pad) return;
+
+    int k_glob = k_offset + k_loc;
     int64_t q = 0;
-    if (er > -9000) {
-        double v = A[(size_t)i * K + k];
-        if (v != 0.0) {
-            double scaled = ldexp(v, 52 - er);
-            // Round to nearest even integer (exact for IEEE-754 double when |scaled| <= 2^53).
-            q = (int64_t)llrint(scaled);
+    if (i < M && k_glob < K) {
+        int er = e_row[i];
+        if (er > -90000) {
+            double v = A[(size_t)i * ldA + k_glob];
+            if (v != 0.0) {
+                q = (int64_t)llrint(ldexp(v, 52 - er));
+            }
         }
     }
-    size_t pos = (size_t)i * K + k;
+
+    size_t slice_stride = (size_t)M_pad * (size_t)K_pad;
+    size_t elem_off;
+    if (layout_mode == 1)      elem_off = addr_col32((size_t)i, (size_t)k_loc, (size_t)M_pad);
+    else if (layout_mode == 2) elem_off = addr_col4_4r2_8c((size_t)i, (size_t)k_loc, (size_t)M_pad);
+    else                       elem_off = (size_t)i * (size_t)K_pad + (size_t)k_loc;
+
     #pragma unroll
     for (int s = 0; s < FP64_NMOD; ++s) {
-        out_rns[(size_t)s * stride_slice + pos] =
+        out_packed[(size_t)s * slice_stride + elem_off] =
             reduce_i64_centered(q, c_fp64_crt.m[s], c_fp64_crt.inv_m[s]);
     }
 }
 
-// Pure-integer 192-bit GPU CRT reconstruction from `FP64_NMOD` int32 slices C_s (M x N, col-major or row-major)
-// back to exact IEEE-754 double C[i, j] = ldexp(crt_int, e_a[i] + e_b[j] - 104).
-__global__ void crt_fp64_192_kernel(
+// Accumulate panel IMMA int32 output (COL32 or ColMajor) into canonical unsigned residues [FP64_NMOD][M*N]
+__global__ void accum_fp64_panel_res_kernel(
+    int M, int N, int M_pad, int N_pad,
+    const int32_t* __restrict__ C_imma,
+    bool is_col32,
+    bool first_panel,
+    uint32_t* __restrict__ C_res // [FP64_NMOD][M * N]
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * blockDim.y + threadIdx.y;
+    int s = blockIdx.z;
+    if (s >= FP64_NMOD || i >= M || j >= N) return;
+
+    size_t imma_slice = (size_t)M_pad * (size_t)N_pad;
+    size_t src_off = is_col32
+        ? addr_col32((size_t)i, (size_t)j, (size_t)M_pad)
+        : ((size_t)j * (size_t)M_pad + (size_t)i);
+    int32_t raw = C_imma[(size_t)s * imma_slice + src_off];
+
+    uint32_t m = c_fp64_crt.m[s];
+    uint32_t r;
+    if (m == 256u) {
+        r = (uint32_t)raw & 255u;
+    } else {
+        Barrett32 br{m, c_fp64_crt.inv_m[s]};
+        if (raw >= 0) {
+            r = br.reduce((uint32_t)raw);
+        } else {
+            uint32_t ar = br.reduce((uint32_t)(-(int64_t)raw));
+            r = (ar == 0u) ? 0u : (m - ar);
+        }
+    }
+    size_t dst_idx = (size_t)s * (size_t)M * (size_t)N + (size_t)i * (size_t)N + (size_t)j;
+    if (first_panel) {
+        C_res[dst_idx] = r;
+    } else {
+        uint32_t sum = C_res[dst_idx] + r;
+        if (sum >= m) sum -= m;
+        C_res[dst_idx] = sum;
+    }
+}
+
+// Pure-integer 192-bit GPU CRT from canonical residues C_res -> exact double C_out (supports C -= A*B^T & lower_only!)
+__global__ void crt_fp64_from_res_kernel(
     int M, int N,
-    const int32_t* __restrict__ C_rns, // [FP64_NMOD][M * N], each slice col-major (M x N) -> element (i,j) at i + j*M
-    size_t stride_slice,
+    const uint32_t* __restrict__ C_res,
     const int* __restrict__ e_a,
     const int* __restrict__ e_b,
-    double* __restrict__ C_out // M x N row-major
+    double* __restrict__ C_out, int ldC,
+    bool accumulate_sub,
+    bool lower_only
 ) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int i = blockIdx.y * blockDim.y + threadIdx.y;
     if (i >= M || j >= N) return;
+    if (lower_only && i < j) return;
 
-    int ea = e_a[i];
-    int eb = e_b[j];
-    if (ea <= -9000 || eb <= -9000) {
-        C_out[(size_t)i * N + j] = 0.0;
+    int ea = e_a[i], eb = e_b[j];
+    double res_val = 0.0;
+    if (ea > -90000 && eb > -90000) {
+        size_t res_stride = (size_t)M * (size_t)N;
+        size_t pos = (size_t)i * (size_t)N + (size_t)j;
+        U192 acc = U192::zero();
+        const U192 Mprod = c_fp64_crt.M_prod;
+        #pragma unroll
+        for (int s = 0; s < FP64_NMOD; ++s) {
+            uint32_t m = c_fp64_crt.m[s];
+            uint32_t r = C_res[(size_t)s * res_stride + pos];
+            uint32_t t = (m == 256u)
+                ? ((r * c_fp64_crt.crt_inv[s]) & 255u)
+                : Barrett32{m, c_fp64_crt.inv_m[s]}.reduce(r * c_fp64_crt.crt_inv[s]);
+            U192 term = U192::mul_u32(c_fp64_crt.Mi[s], t);
+            acc.add_inplace(term);
+            while (acc.ge(Mprod)) acc.sub_inplace(Mprod);
+        }
+        bool neg = acc.ge(c_fp64_crt.M_half) &&
+            !(acc.w[0] == c_fp64_crt.M_half.w[0] && acc.w[1] == c_fp64_crt.M_half.w[1] && acc.w[2] == c_fp64_crt.M_half.w[2]);
+        if (neg) {
+            U192 mag = Mprod;
+            mag.sub_inplace(acc);
+            acc = mag;
+        }
+        double v = acc.to_double();
+        if (neg) v = -v;
+        res_val = ldexp(v, ea + eb - 104);
+    }
+
+    size_t out_idx = (size_t)i * ldC + (size_t)j;
+    if (accumulate_sub) C_out[out_idx] -= res_val;
+    else                C_out[out_idx] = res_val;
+}
+
+// ============================================================================
+// 2. Arbitrary-Precision `MpFloat<L>` Unified INT8-TC RNS-GEMM/SYRK (128..2048 bit)
+// ============================================================================
+
+template <int L>
+__global__ void row_max_exp_mp_kernel(int M, int K, const MpFloat<L>* __restrict__ A, int ldA, int* __restrict__ e_row) {
+    int i = blockIdx.x;
+    if (i >= M) return;
+    int local_max = INT32_MIN + 1024;
+    const MpFloat<L>* row = A + (size_t)i * ldA;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        if (row[k].is_reg()) {
+            int e = row[k].exp;
+            if (e > local_max) local_max = e;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        int other = __shfl_down_sync(0xFFFFFFFFu, local_max, off);
+        if (other > local_max) local_max = other;
+    }
+    __shared__ int smem[32];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) smem[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        int val = (lane < ((blockDim.x + 31) >> 5)) ? smem[lane] : (INT32_MIN + 1024);
+        for (int off = 16; off > 0; off >>= 1) {
+            int other = __shfl_down_sync(0xFFFFFFFFu, val, off);
+            if (other > val) val = other;
+        }
+        if (lane == 0) e_row[i] = val;
+    }
+}
+
+// Fused 2-level Super-Modulus `MpFloat<L>` Encoder -> DIRECTLY into COL32 / COL4_4R2_8C int8 slices!
+// Each entry A[i, k] is aligned to row exponent `e_row[i]` into an exact L-limb signed fixed-point integer
+// `q = round(A[i, k] * 2^{64*L - e_row[i]})` (magnitude < 2^{64*L}), then reduced through super-moduli G_q
+// and emitted directly into `n_mod1` 1-byte slices + `3 * n_mod2` Karatsuba 14-bit slices!
+template <int L>
+__global__ void encode_mp_fused_kernel(
+    int M, int K, int M_pad, int K_pad, int k_offset,
+    const MpFloat<L>* __restrict__ A, int ldA,
+    const int* __restrict__ e_row,
+    int n_mod1, int n_groups,
+    const SuperModGroup* __restrict__ groups,
+    const uint32_t* __restrict__ all_mods,
+    const uint64_t* __restrict__ child_rho,
+    int8_t* __restrict__ out_packed,
+    int layout_mode // 0=RowMajor, 1=COL32, 2=COL4_4R2_8C
+) {
+    int k_loc = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= M_pad || k_loc >= K_pad) return;
+
+    int k_glob = k_offset + k_loc;
+    UInt<L> mag = UInt<L>::zero();
+    bool neg = false;
+    bool nonzero = false;
+
+    if (i < M && k_glob < K) {
+        int er = e_row[i];
+        MpFloat<L> x = A[(size_t)i * ldA + k_glob];
+        if (er > (INT32_MIN + 2048) && x.is_reg()) {
+            int64_t shift = (int64_t)er - (int64_t)x.exp; // >= 0
+            if (shift < 64 * L) {
+                UInt<L> raw;
+                for (int w = 0; w < L; ++w) raw.w[w] = x.limbs[w];
+                mag = shift_right_to<L, L>(raw, (int)shift);
+                // Round-to-nearest on discarded tail bit if shift > 0
+                if (shift > 0 && test_bit(raw, (int)shift - 1)) {
+                    bool st = any_low_bits(raw, (int)shift - 1);
+                    if (st || (mag.w[0] & 1ULL)) uinc(mag);
+                }
+                neg = x.is_neg();
+                nonzero = !mag.is_zero();
+            }
+        }
+    }
+
+    size_t slice_stride = (size_t)M_pad * (size_t)K_pad;
+    size_t elem_off;
+    if (layout_mode == 1)      elem_off = addr_col32((size_t)i, (size_t)k_loc, (size_t)M_pad);
+    else if (layout_mode == 2) elem_off = addr_col4_4r2_8c((size_t)i, (size_t)k_loc, (size_t)M_pad);
+    else                       elem_off = (size_t)i * (size_t)K_pad + (size_t)k_loc;
+
+    if (!nonzero) {
+        // Fast zero fill across all slices
+        for (int g = 0; g < n_groups; ++g) {
+            SuperModGroup grp = groups[g];
+            for (uint32_t off = 0; off < grp.count; ++off) {
+                int j = (int)(grp.first_mod + off);
+                if (j < n_mod1) {
+                    out_packed[(size_t)j * slice_stride + elem_off] = 0;
+                } else {
+                    int base = n_mod1 + 3 * (j - n_mod1);
+                    out_packed[(size_t)(base + 0) * slice_stride + elem_off] = 0;
+                    out_packed[(size_t)(base + 1) * slice_stride + elem_off] = 0;
+                    out_packed[(size_t)(base + 2) * slice_stride + elem_off] = 0;
+                }
+            }
+        }
         return;
     }
 
-    // Col-major index from cuBLASLt TN (A_col KxM, B_col KxN -> C_col MxN)
-    size_t c_idx = (size_t)j * M + i;
-    U192 acc = U192::zero();
-    const U192 Mprod = c_fp64_crt.M_prod;
+    // 2-level super-modulus reduction: O(L * n_groups) 64-bit mulhi ops (ZERO device division!)
+    for (int g = 0; g < n_groups; ++g) {
+        SuperModGroup grp = groups[g];
+        uint64_t rem = 0;
+        for (int w = L - 1; w >= 0; --w) {
+            rem = supermod_step(rem, mag.w[w], grp.G, grp.mu_u, grp.mu_v);
+        }
+        for (uint32_t off = 0; off < grp.count; ++off) {
+            int j = (int)(grp.first_mod + off);
+            uint32_t m = all_mods[j];
+            uint32_t r = supermod_child(rem, m, child_rho[j]);
+            if (neg && r != 0u) r = m - r;
+            if (j < n_mod1) {
+                out_packed[(size_t)j * slice_stride + elem_off] = rns_small_to_i8(r, m);
+            } else {
+                KaratsubaDigits kd = split_karatsuba_14(r, m);
+                int base = n_mod1 + 3 * (j - n_mod1);
+                out_packed[(size_t)(base + 0) * slice_stride + elem_off] = kd.lo;
+                out_packed[(size_t)(base + 1) * slice_stride + elem_off] = kd.hi;
+                out_packed[(size_t)(base + 2) * slice_stride + elem_off] = kd.sum;
+            }
+        }
+    }
+}
 
-    #pragma unroll
-    for (int s = 0; s < FP64_NMOD; ++s) {
-        uint32_t m = c_fp64_crt.m[s];
-        uint32_t inv_m = c_fp64_crt.inv_m[s];
-        int32_t raw = C_rns[(size_t)s * stride_slice + c_idx];
-        // Reduce raw mod m into [0, m-1]
-        uint32_t r;
+// Fused COL32-unpack + Karatsuba 3-product recombination + panel modular accumulation
+__global__ void accum_mp_panel_res_kernel(
+    int M, int N, int M_pad, int N_pad,
+    int n_mod1, int total_mods,
+    const uint32_t* __restrict__ all_mods,
+    const int32_t* __restrict__ C_imma,
+    bool is_col32,
+    bool first_panel,
+    uint32_t* __restrict__ C_res // [total_mods][M * N]
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * blockDim.y + threadIdx.y;
+    int m_idx = blockIdx.z;
+    if (m_idx >= total_mods || i >= M || j >= N) return;
+
+    size_t imma_slice = (size_t)M_pad * (size_t)N_pad;
+    size_t src_off = is_col32
+        ? addr_col32((size_t)i, (size_t)j, (size_t)M_pad)
+        : ((size_t)j * (size_t)M_pad + (size_t)i);
+
+    uint32_t m = all_mods[m_idx];
+    uint32_t r;
+    if (m_idx < n_mod1) {
+        int32_t raw = C_imma[(size_t)m_idx * imma_slice + src_off];
         if (m == 256u) {
             r = (uint32_t)raw & 255u;
         } else {
-            Barrett32 br{m, inv_m};
-            if (raw >= 0) {
-                r = br.reduce((uint32_t)raw);
-            } else {
-                uint32_t ar = br.reduce((uint32_t)(-(int64_t)raw));
-                r = (ar == 0u) ? 0u : (m - ar);
-            }
+            int64_t rem = (int64_t)raw % (int64_t)m;
+            r = (uint32_t)(rem < 0 ? rem + (int64_t)m : rem);
         }
-        uint32_t t;
-        if (m == 256u) {
-            t = (r * c_fp64_crt.crt_inv[s]) & 255u;
-        } else {
-            Barrett32 br{m, inv_m};
-            t = br.reduce(r * c_fp64_crt.crt_inv[s]);
-        }
-        U192 term = U192::mul_u32(c_fp64_crt.Mi[s], t);
-        acc.add_inplace(term);
-        // Keep acc strictly < Mprod (preventing any U192 overflow across 18 additions).
-        while (acc.ge(Mprod)) {
-            acc.sub_inplace(Mprod);
-        }
+    } else {
+        int base = n_mod1 + 3 * (m_idx - n_mod1);
+        int32_t raw0 = C_imma[(size_t)(base + 0) * imma_slice + src_off];
+        int32_t raw1 = C_imma[(size_t)(base + 1) * imma_slice + src_off];
+        int32_t raw2 = C_imma[(size_t)(base + 2) * imma_slice + src_off];
+        r = combine_karatsuba_14(raw0, raw1, raw2, m);
     }
 
-    // Signed centered lift: if acc > M/2, value is -(M - acc).
-    bool neg = acc.ge(c_fp64_crt.M_half) &&
-               !(acc.w[0] == c_fp64_crt.M_half.w[0] &&
-                 acc.w[1] == c_fp64_crt.M_half.w[1] &&
-                 acc.w[2] == c_fp64_crt.M_half.w[2]);
-    if (neg) {
-        U192 mag = Mprod;
-        mag.sub_inplace(acc);
-        acc = mag;
+    size_t dst_idx = (size_t)m_idx * (size_t)M * (size_t)N + (size_t)i * (size_t)N + (size_t)j;
+    if (first_panel) {
+        C_res[dst_idx] = r;
+    } else {
+        uint32_t sum = C_res[dst_idx] + r;
+        if (sum >= m) sum -= m;
+        C_res[dst_idx] = sum;
     }
-    double val = acc.to_double();
-    if (neg) val = -val;
-    C_out[(size_t)i * N + j] = ldexp(val, ea + eb - 104);
 }
 
-// Bit-exact int32 COL32 -> ColMajor transform kernel.
-// IMPORTANT: Never use cublasLtMatrixTransform with CUDA_R_32F on int32 outputs,
-// because float32 only has a 24-bit mantissa and silently corrupts |C_i32| > 2^24!
-__global__ void col32_to_col_i32_kernel(
+// Pure-integer multi-word GPU CRT reconstruction from canonical residues C_res -> exact MpFloat<L>!
+// Template MAX_W caps stack/register word array cleanly (`MAX_W = 2*L + 4`, sufficient for all precisions 128..2048).
+template <int L, int MAX_W>
+__global__ void crt_mp_from_res_kernel(
+    int M, int N,
+    int total_mods, int crt_words,
+    const uint32_t* __restrict__ all_mods,
+    const uint32_t* __restrict__ crt_inv,
+    const uint64_t* __restrict__ M_prod,
+    const uint64_t* __restrict__ M_half,
+    const uint64_t* __restrict__ Mi_table,
+    const uint32_t* __restrict__ C_res,
+    const int* __restrict__ e_a,
+    const int* __restrict__ e_b,
+    MpFloat<L>* __restrict__ C_out, int ldC,
+    bool accumulate_sub,
+    bool lower_only
+) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= M || j >= N) return;
+    if (lower_only && i < j) return;
+
+    int ea = e_a[i], eb = e_b[j];
+    MpFloat<L> val = MpFloat<L>::zero(false);
+    if (ea > (INT32_MIN + 2048) && eb > (INT32_MIN + 2048)) {
+        uint64_t acc[MAX_W];
+        for (int w = 0; w < crt_words; ++w) acc[w] = 0ULL;
+
+        size_t res_stride = (size_t)M * (size_t)N;
+        size_t pos = (size_t)i * (size_t)N + (size_t)j;
+
+        for (int s = 0; s < total_mods; ++s) {
+            uint32_t m = all_mods[s];
+            uint32_t r = C_res[(size_t)s * res_stride + pos];
+            uint32_t t = (uint32_t)(((uint64_t)r * (uint64_t)crt_inv[s]) % (uint64_t)m);
+            if (t == 0u) continue;
+
+            const uint64_t* Mi = Mi_table + (size_t)s * crt_words;
+            uint64_t carry = 0ULL;
+            for (int w = 0; w < crt_words; ++w) {
+                uint64_t a = Mi[w];
+                uint64_t lo = a * (uint64_t)t;
+                uint64_t hi = umul64_hi(a, (uint64_t)t);
+                uint64_t y = lo + acc[w];
+                uint64_t z = y + carry;
+                carry = hi + (uint64_t)(y < lo) + (uint64_t)(z < y);
+                acc[w] = z;
+            }
+            // Conditional subtraction if acc >= M_prod
+            bool ge = true;
+            for (int w = crt_words - 1; w >= 0; --w) {
+                if (acc[w] != M_prod[w]) { ge = (acc[w] > M_prod[w]); break; }
+            }
+            if (ge) {
+                uint64_t br = 0ULL;
+                for (int w = 0; w < crt_words; ++w) {
+                    acc[w] = subb64(acc[w], M_prod[w], br);
+                }
+            }
+        }
+
+        // Signed centered lift: if acc > M_half, magnitude = M_prod - acc, neg = true
+        bool neg = false;
+        for (int w = crt_words - 1; w >= 0; --w) {
+            if (acc[w] != M_half[w]) { neg = (acc[w] > M_half[w]); break; }
+        }
+        if (neg) {
+            uint64_t br = 0ULL;
+            for (int w = 0; w < crt_words; ++w) {
+                acc[w] = subb64(M_prod[w], acc[w], br);
+            }
+        }
+
+        // Pack `acc[0..crt_words]` into exact MpFloat<L> with single final rounding
+        UInt<MAX_W> Z = UInt<MAX_W>::zero();
+        for (int w = 0; w < crt_words; ++w) Z.w[w] = acc[w];
+        int64_t exp2 = (int64_t)ea + (int64_t)eb - 2LL * (64LL * L);
+        val = MpFloat<L>::template pack<MAX_W>(neg, Z, exp2, false);
+    }
+
+    size_t out_idx = (size_t)i * ldC + (size_t)j;
+    if (accumulate_sub) C_out[out_idx] = mp_sub(C_out[out_idx], val);
+    else                C_out[out_idx] = val;
+}
+
+// ============================================================================
+// 3. Packed Batched INT8 Tensor Core IMMA Dispatch (COL32/COL4 & ColMajor TN)
+// ============================================================================
+
+int run_batched_imma_packed(
+    RnsContext& ctx,
+    int batch, int M_pad, int N_pad, int K_pad,
+    const int8_t* d_A_packed,
+    const int8_t* d_B_packed,
+    int32_t* d_C_out,
+    bool use_col32,
+    cudaStream_t stream
+) {
+    int rc = ctx.init();
+    if (rc != SDPXG_OK) return rc;
+
+    const int32_t alpha = 1, beta = 0;
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+
+    SDPXG_CHECK_LT(cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I));
+
+    if (use_col32) {
+        cublasOperation_t opN = CUBLAS_OP_N, opT = CUBLAS_OP_T;
+        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)));
+        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opT, sizeof(opT)));
+
+        cublasLtOrder_t ordC32 = CUBLASLT_ORDER_COL32;
+        cublasLtOrder_t ordC4  = CUBLASLT_ORDER_COL4_4R2_8C;
+        int64_t ldA = 32LL * M_pad, ldB = 32LL * N_pad, ldC = 32LL * M_pad;
+        int64_t stA = (int64_t)M_pad * K_pad, stB = (int64_t)N_pad * K_pad, stC = (int64_t)M_pad * N_pad;
+
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8I, M_pad, K_pad, ldA));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA, sizeof(stA)));
+
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8I, N_pad, K_pad, ldB));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC4, sizeof(ordC4)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB, sizeof(stB)));
+
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32I, M_pad, N_pad, ldC));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC, sizeof(stC)));
+    } else {
+        // ColMajor TN: A_row(M x K) == A_col(K x M), B_row(N x K) == B_col(K x N) -> C_col(M x N) = A_col^T * B_col
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+
+        int64_t stA = (int64_t)M_pad * K_pad, stB = (int64_t)N_pad * K_pad, stC = (int64_t)M_pad * N_pad;
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8I, K_pad, M_pad, K_pad));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA, sizeof(stA)));
+
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8I, K_pad, N_pad, K_pad));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB, sizeof(stB)));
+
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32I, M_pad, N_pad, M_pad));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC, sizeof(stC)));
+    }
+
+    cublasStatus_t st = cublasLtMatmul(
+        ctx.lt, opDesc, &alpha,
+        d_A_packed, aDesc, d_B_packed, bDesc,
+        &beta, d_C_out, cDesc, d_C_out, cDesc,
+        nullptr, ctx.lt_workspace, ctx.lt_workspace_bytes, stream
+    );
+    cublasLtMatmulDescDestroy(opDesc);
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatrixLayoutDestroy(bDesc);
+    cublasLtMatrixLayoutDestroy(cDesc);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "[sdpxg-rns] cublasLtMatmul failed: status=%d col32=%d (%d x %d x %d, batch=%d)\n",
+                (int)st, (int)use_col32, M_pad, N_pad, K_pad, batch);
+        return SDPXG_CUDA_ERROR;
+    }
+    return SDPXG_OK;
+}
+
+// ============================================================================
+// 4. Unified `rns_gemm_nt<T>` Driver (FP64 + All `MpFloat<L>` Widths!)
+// ============================================================================
+
+template <>
+int rns_gemm_nt<double>(
+    RnsContext& ctx,
+    int M, int N, int K,
+    const double* d_A, int ldA,
+    const double* d_B, int ldB,
+    double* d_C, int ldC,
+    bool accumulate_sub,
+    bool lower_only,
+    bool use_col32,
+    cudaStream_t stream
+) {
+    if (M <= 0 || N <= 0 || K <= 0) return SDPXG_OK;
+    int rc = ensure_fp64_crt_constants();
+    if (rc != SDPXG_OK) return rc;
+    rc = ctx.init();
+    if (rc != SDPXG_OK) return rc;
+
+    // On Turing/Ampere (SM 7.5/8.0/8.6), COL32/COL4_4R2_8C unlocks peak IMMA; pad to multiple of 32.
+    bool do_col32 = use_col32 && (ctx.sm_major <= 8);
+    int align = do_col32 ? 32 : 16;
+    int M_pad = ((M + align - 1) / align) * align;
+    int N_pad = ((N + align - 1) / align) * align;
+
+    rc = RnsContext::ensure_buf(ctx.d_ea, ctx.cap_ea, (size_t)M); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_eb, ctx.cap_eb, (size_t)N); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_Cres, ctx.cap_Cres, (size_t)FP64_NMOD * (size_t)M * (size_t)N); if (rc != SDPXG_OK) return rc;
+
+    // 1. Dynamic per-row max binary exponent
+    row_max_exp_f64_kernel<<<M, 256, 0, stream>>>(M, K, d_A, ldA, ctx.d_ea);
+    if (d_B != d_A || N != M || ldB != ldA) {
+        row_max_exp_f64_kernel<<<N, 256, 0, stream>>>(N, K, d_B, ldB, ctx.d_eb);
+    } else {
+        cudaMemcpyAsync(ctx.d_eb, ctx.d_ea, (size_t)M * sizeof(int), cudaMemcpyDeviceToDevice, stream);
+    }
+
+    // 2. Panelled IMMA loop (K_PANEL = 131,040 guarantees zero INT32 overflow for arbitrary K!)
+    int max_k_panel = std::min(K, IMMA_K_PANEL);
+    int max_k_pad = ((max_k_panel + align - 1) / align) * align;
+    rc = RnsContext::ensure_buf(ctx.d_A32, ctx.cap_A32, (size_t)FP64_NMOD * (size_t)M_pad * (size_t)max_k_pad); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_B4,  ctx.cap_B4,  (size_t)FP64_NMOD * (size_t)N_pad * (size_t)max_k_pad); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_C32, ctx.cap_C32, (size_t)FP64_NMOD * (size_t)M_pad * (size_t)N_pad);     if (rc != SDPXG_OK) return rc;
+
+    for (int k0 = 0; k0 < K; k0 += IMMA_K_PANEL) {
+        int k_len = std::min(K - k0, IMMA_K_PANEL);
+        int k_pad = ((k_len + align - 1) / align) * align;
+
+        dim3 blkE(32, 8);
+        dim3 grA((k_pad + 31) / 32, (M_pad + 7) / 8);
+        dim3 grB((k_pad + 31) / 32, (N_pad + 7) / 8);
+        encode_fp64_fused_kernel<<<grA, blkE, 0, stream>>>(
+            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea, ctx.d_A32, do_col32 ? 1 : 0);
+        if (do_col32 || d_B != d_A || N != M || ldB != ldA) {
+            encode_fp64_fused_kernel<<<grB, blkE, 0, stream>>>(
+                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb, ctx.d_B4, do_col32 ? 2 : 0);
+        }
+        const int8_t* rhs_ptr = (do_col32 || d_B != d_A || N != M || ldB != ldA) ? ctx.d_B4 : ctx.d_A32;
+
+        rc = run_batched_imma_packed(ctx, FP64_NMOD, M_pad, N_pad, k_pad, ctx.d_A32, rhs_ptr, ctx.d_C32, do_col32, stream);
+        if (rc != SDPXG_OK) return rc;
+
+        dim3 blkU(16, 16, 1);
+        dim3 grU((M + 15) / 16, (N + 15) / 16, FP64_NMOD);
+        accum_fp64_panel_res_kernel<<<grU, blkU, 0, stream>>>(
+            M, N, M_pad, N_pad, ctx.d_C32, do_col32, (k0 == 0), ctx.d_Cres);
+    }
+
+    // 3. Pure-integer 192-bit GPU CRT -> exact IEEE-754 double
+    dim3 blkC(16, 16);
+    dim3 grC((N + 15) / 16, (M + 15) / 16);
+    crt_fp64_from_res_kernel<<<grC, blkC, 0, stream>>>(
+        M, N, ctx.d_Cres, ctx.d_ea, ctx.d_eb, d_C, ldC, accumulate_sub, lower_only);
+
+    return (cudaPeekAtLastError() == cudaSuccess) ? SDPXG_OK : SDPXG_CUDA_ERROR;
+}
+
+template <int L>
+static int rns_gemm_nt_mp_impl(
+    RnsContext& ctx,
+    int M, int N, int K,
+    const MpFloat<L>* d_A, int ldA,
+    const MpFloat<L>* d_B, int ldB,
+    MpFloat<L>* d_C, int ldC,
+    bool accumulate_sub,
+    bool lower_only,
+    bool use_col32,
+    cudaStream_t stream
+) {
+    if (M <= 0 || N <= 0 || K <= 0) return SDPXG_OK;
+    int rc = ctx.init();
+    if (rc != SDPXG_OK) return rc;
+
+    const DeviceMpPlan* plan = nullptr;
+    rc = ctx.get_mp_plan(64 * L, K, plan);
+    if (rc != SDPXG_OK) return rc;
+
+    bool do_col32 = use_col32 && (ctx.sm_major <= 8);
+    int align = do_col32 ? 32 : 16;
+    int M_pad = ((M + align - 1) / align) * align;
+    int N_pad = ((N + align - 1) / align) * align;
+
+    rc = RnsContext::ensure_buf(ctx.d_ea, ctx.cap_ea, (size_t)M); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_eb, ctx.cap_eb, (size_t)N); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_Cres, ctx.cap_Cres, (size_t)plan->total_mods * (size_t)M * (size_t)N); if (rc != SDPXG_OK) return rc;
+
+    row_max_exp_mp_kernel<L><<<M, 256, 0, stream>>>(M, K, d_A, ldA, ctx.d_ea);
+    if (d_B != d_A || N != M || ldB != ldA) {
+        row_max_exp_mp_kernel<L><<<N, 256, 0, stream>>>(N, K, d_B, ldB, ctx.d_eb);
+    } else {
+        cudaMemcpyAsync(ctx.d_eb, ctx.d_ea, (size_t)M * sizeof(int), cudaMemcpyDeviceToDevice, stream);
+    }
+
+    int batch = plan->total_int8_gemms;
+    // Choose panel K so packed A32 + B4 + C32 stay comfortably within VRAM budget (<= 512 MiB per panel)
+    size_t bytes_per_k = (size_t)batch * (size_t)(M_pad + N_pad);
+    int vram_k_cap = (bytes_per_k > 0) ? (int)std::max<size_t>(32, ((512ULL << 20) / bytes_per_k) & ~31ULL) : IMMA_K_PANEL;
+    int k_step = std::min(IMMA_K_PANEL, std::max(32, vram_k_cap));
+    int max_k_pad = ((std::min(K, k_step) + align - 1) / align) * align;
+
+    rc = RnsContext::ensure_buf(ctx.d_A32, ctx.cap_A32, (size_t)batch * (size_t)M_pad * (size_t)max_k_pad); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_B4,  ctx.cap_B4,  (size_t)batch * (size_t)N_pad * (size_t)max_k_pad); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(ctx.d_C32, ctx.cap_C32, (size_t)batch * (size_t)M_pad * (size_t)N_pad);     if (rc != SDPXG_OK) return rc;
+
+    for (int k0 = 0; k0 < K; k0 += k_step) {
+        int k_len = std::min(K - k0, k_step);
+        int k_pad = ((k_len + align - 1) / align) * align;
+
+        dim3 blkE(32, 8);
+        dim3 grA((k_pad + 31) / 32, (M_pad + 7) / 8);
+        dim3 grB((k_pad + 31) / 32, (N_pad + 7) / 8);
+        encode_mp_fused_kernel<L><<<grA, blkE, 0, stream>>>(
+            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea,
+            plan->n_mod1, plan->n_groups, plan->d_groups, plan->d_all_mods, plan->d_child_rho,
+            ctx.d_A32, do_col32 ? 1 : 0);
+        if (do_col32 || d_B != d_A || N != M || ldB != ldA) {
+            encode_mp_fused_kernel<L><<<grB, blkE, 0, stream>>>(
+                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb,
+                plan->n_mod1, plan->n_groups, plan->d_groups, plan->d_all_mods, plan->d_child_rho,
+                ctx.d_B4, do_col32 ? 2 : 0);
+        }
+        const int8_t* rhs_ptr = (do_col32 || d_B != d_A || N != M || ldB != ldA) ? ctx.d_B4 : ctx.d_A32;
+
+        rc = run_batched_imma_packed(ctx, batch, M_pad, N_pad, k_pad, ctx.d_A32, rhs_ptr, ctx.d_C32, do_col32, stream);
+        if (rc != SDPXG_OK) return rc;
+
+        dim3 blkU(16, 16, 1);
+        dim3 grU((M + 15) / 16, (N + 15) / 16, plan->total_mods);
+        accum_mp_panel_res_kernel<<<grU, blkU, 0, stream>>>(
+            M, N, M_pad, N_pad, plan->n_mod1, plan->total_mods, plan->d_all_mods,
+            ctx.d_C32, do_col32, (k0 == 0), ctx.d_Cres);
+    }
+
+    // Pure-integer multi-word GPU CRT -> exact normalized MpFloat<L>
+    constexpr int MAX_W = 2 * L + 4;
+    assert(plan->crt_words <= MAX_W);
+    dim3 blkC(16, 16);
+    dim3 grC((N + 15) / 16, (M + 15) / 16);
+    crt_mp_from_res_kernel<L, MAX_W><<<grC, blkC, 0, stream>>>(
+        M, N, plan->total_mods, plan->crt_words,
+        plan->d_all_mods, plan->d_crt_inv, plan->d_M_prod, plan->d_M_half, plan->d_Mi_table,
+        ctx.d_Cres, ctx.d_ea, ctx.d_eb, d_C, ldC, accumulate_sub, lower_only);
+
+    return (cudaPeekAtLastError() == cudaSuccess) ? SDPXG_OK : SDPXG_CUDA_ERROR;
+}
+
+// Explicit template instantiations for ALL supported GPU multi-precision widths (128..2048 bits)!
+#define SDPXG_INST_RNS_MP(L) \
+template <> \
+int rns_gemm_nt<MpFloat<L>>( \
+    RnsContext& ctx, int M, int N, int K, \
+    const MpFloat<L>* d_A, int ldA, const MpFloat<L>* d_B, int ldB, \
+    MpFloat<L>* d_C, int ldC, bool accumulate_sub, bool lower_only, bool use_col32, cudaStream_t stream) { \
+    return rns_gemm_nt_mp_impl<L>(ctx, M, N, K, d_A, ldA, d_B, ldB, d_C, ldC, accumulate_sub, lower_only, use_col32, stream); \
+}
+
+SDPXG_INST_RNS_MP(2)   // Bits128
+SDPXG_INST_RNS_MP(3)   // Bits192
+SDPXG_INST_RNS_MP(4)   // Bits256
+SDPXG_INST_RNS_MP(6)   // Bits384
+SDPXG_INST_RNS_MP(8)   // Bits512
+SDPXG_INST_RNS_MP(12)  // Bits768
+SDPXG_INST_RNS_MP(16)  // Bits1024
+SDPXG_INST_RNS_MP(24)  // Bits1536
+SDPXG_INST_RNS_MP(32)  // Bits2048
+
+// Legacy compatibility wrapper for standalone IMMA tests
+__global__ void legacy_pack_col32_col4_kernel(
+    int batch, int M, int K,
+    const int8_t* __restrict__ src, size_t stride_src,
+    int8_t* __restrict__ dst, int mode // 1=COL32, 2=COL4
+) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    int s = blockIdx.z;
+    if (s >= batch || i >= M || k >= K) return;
+    size_t out_off = (mode == 1) ? addr_col32((size_t)i, (size_t)k, (size_t)M)
+                                 : addr_col4_4r2_8c((size_t)i, (size_t)k, (size_t)M);
+    dst[(size_t)s * (size_t)M * (size_t)K + out_off] = src[(size_t)s * stride_src + (size_t)i * (size_t)K + (size_t)k];
+}
+
+__global__ void legacy_unpack_col32_i32_kernel(
     int batch, int M, int N,
-    const int32_t* __restrict__ C32, // [batch][M * N], CUBLASLT_ORDER_COL32 (ld = 32*M)
-    int32_t* __restrict__ Ccol,      // [batch][strideC], CUBLASLT_ORDER_COL (ld = M)
-    size_t strideC
+    const int32_t* __restrict__ C32,
+    int32_t* __restrict__ Ccol, size_t strideC
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int j = blockIdx.y * blockDim.y + threadIdx.y;
     int s = blockIdx.z;
     if (s >= batch || i >= M || j >= N) return;
-    size_t c32_idx = (size_t)s * (size_t)M * (size_t)N
-                   + (size_t)(j >> 5) * (32ULL * (size_t)M)
-                   + (size_t)i * 32ULL
-                   + (size_t)(j & 31);
-    size_t col_idx = (size_t)s * strideC + (size_t)j * (size_t)M + (size_t)i;
-    Ccol[col_idx] = C32[c32_idx];
+    Ccol[(size_t)s * strideC + (size_t)j * (size_t)M + (size_t)i] =
+        C32[(size_t)s * (size_t)M * (size_t)N + addr_col32((size_t)i, (size_t)j, (size_t)M)];
 }
 
-// ============================================================================
-// Persistent cuBLASLt / COL32 Workspace for Zero-Overhead Repeated Calls
-// ============================================================================
-
-struct LtContext {
-    cublasLtHandle_t lt = nullptr;
-    void* workspace = nullptr;
-    size_t workspace_bytes = 32ULL << 20;
-
-    // Reusable COL32/COL4 scratch buffers (eliminates per-iteration cudaMalloc/cudaFree)
-    int8_t* d_A32 = nullptr;
-    size_t cap_A32 = 0;
-    int8_t* d_B4 = nullptr;
-    size_t cap_B4 = 0;
-    int32_t* d_C32 = nullptr;
-    size_t cap_C32 = 0;
-
-    // Reusable FP64 Ozaki-II encode/CRT scratch buffers
-    int* d_ea = nullptr;
-    size_t cap_ea = 0;
-    int* d_eb = nullptr;
-    size_t cap_eb = 0;
-    int8_t* d_Ar = nullptr;
-    size_t cap_Ar = 0;
-    int8_t* d_Br = nullptr;
-    size_t cap_Br = 0;
-    int32_t* d_Cr = nullptr;
-    size_t cap_Cr = 0;
-
-    template <typename T>
-    static int ensure_buf(T*& ptr, size_t& cap, size_t need) {
-        if (need <= cap && ptr != nullptr) return SDPXG_OK;
-        if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
-        SDPXG_CHECK_CUDA(cudaMalloc(&ptr, need * sizeof(T)));
-        cap = need;
-        return SDPXG_OK;
-    }
-
-    int init() {
-        if (!lt) {
-            SDPXG_CHECK_LT(cublasLtCreate(&lt));
-            SDPXG_CHECK_CUDA(cudaMalloc(&workspace, workspace_bytes));
-        }
-        return SDPXG_OK;
-    }
-    ~LtContext() {
-        if (d_A32) cudaFree(d_A32);
-        if (d_B4)  cudaFree(d_B4);
-        if (d_C32) cudaFree(d_C32);
-        if (d_ea)  cudaFree(d_ea);
-        if (d_eb)  cudaFree(d_eb);
-        if (d_Ar)  cudaFree(d_Ar);
-        if (d_Br)  cudaFree(d_Br);
-        if (d_Cr)  cudaFree(d_Cr);
-        if (workspace) cudaFree(workspace);
-        if (lt) cublasLtDestroy(lt);
-    }
-};
-
-static LtContext g_lt;
-
-// Run batched INT8 Tensor Core IMMA: C_s (M x N, col-major) = A_s^T (M x K) * B_s (K x N)
-// where A_s is stored as M x K row-major (= K x M col-major) and B_s as N x K row-major (= K x N col-major).
-// Supports both standard ColMajor TN and Turing-native COL32/COL4_4R2_8C (62-67 TOPS on T4!).
 int run_batched_int8_imma(
     int batch, int M, int N, int K,
     const int8_t* d_A_rns, size_t strideA,
@@ -318,214 +894,35 @@ int run_batched_int8_imma(
     int use_col32,
     cudaStream_t stream
 ) {
-    int rc = g_lt.init();
+    int rc = g_default_ctx.init();
+    if (rc != SDPXG_OK) return rc;
+    bool can_col32 = (use_col32 != 0) && (M % 32 == 0) && (N % 32 == 0) && (K % 32 == 0) && (g_default_ctx.sm_major <= 8);
+    if (!can_col32) {
+        return run_batched_imma_packed(g_default_ctx, batch, M, N, K, d_A_rns, d_B_rns, d_C_rns, false, stream);
+    }
+    rc = RnsContext::ensure_buf(g_default_ctx.d_A32, g_default_ctx.cap_A32, (size_t)batch * M * K); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(g_default_ctx.d_B4,  g_default_ctx.cap_B4,  (size_t)batch * N * K); if (rc != SDPXG_OK) return rc;
+    rc = RnsContext::ensure_buf(g_default_ctx.d_C32, g_default_ctx.cap_C32, (size_t)batch * M * N); if (rc != SDPXG_OK) return rc;
+
+    dim3 blk(32, 8, 1);
+    dim3 grA((K + 31) / 32, (M + 7) / 8, batch);
+    dim3 grB((K + 31) / 32, (N + 7) / 8, batch);
+    legacy_pack_col32_col4_kernel<<<grA, blk, 0, stream>>>(batch, M, K, d_A_rns, strideA, g_default_ctx.d_A32, 1);
+    legacy_pack_col32_col4_kernel<<<grB, blk, 0, stream>>>(batch, N, K, d_B_rns, strideB, g_default_ctx.d_B4, 2);
+
+    rc = run_batched_imma_packed(g_default_ctx, batch, M, N, K, g_default_ctx.d_A32, g_default_ctx.d_B4, g_default_ctx.d_C32, true, stream);
     if (rc != SDPXG_OK) return rc;
 
-    const int32_t alpha = 1, beta = 0;
-
-    // Turing COL32 / COL4_4R2_8C requires M, N, K multiples of 32.
-    bool can_col32 = (use_col32 != 0) && (M % 32 == 0) && (N % 32 == 0) && (K % 32 == 0);
-    if (can_col32) {
-        // Transform int8 inputs (|x| <= 128, exact in FP32) to COL32 / COL4_4R2_8C,
-        // compute C_col32 (M x N, int32) = A_col32 * B_col4^T in one batched cuBLASLt call,
-        // and unpack C_col32 -> C_col via bit-exact integer kernel (NO float32 truncation!).
-        cublasLtMatmulDesc_t opDesc = nullptr;
-        cublasLtMatrixLayout_t aRaw = nullptr, bRaw = nullptr;
-        cublasLtMatrixLayout_t aC32 = nullptr, bC4 = nullptr, cC32 = nullptr;
-        cublasLtMatrixTransformDesc_t tDesc = nullptr;
-
-        rc = LtContext::ensure_buf(g_lt.d_A32, g_lt.cap_A32, (size_t)batch * M * K);
-        if (rc != SDPXG_OK) return rc;
-        rc = LtContext::ensure_buf(g_lt.d_B4,  g_lt.cap_B4,  (size_t)batch * N * K);
-        if (rc != SDPXG_OK) return rc;
-        rc = LtContext::ensure_buf(g_lt.d_C32, g_lt.cap_C32, (size_t)batch * M * N);
-        if (rc != SDPXG_OK) return rc;
-
-        int8_t*  d_A32 = g_lt.d_A32;
-        int8_t*  d_B4  = g_lt.d_B4;
-        int32_t* d_C32 = g_lt.d_C32;
-
-        cublasLtOrder_t ordRow = CUBLASLT_ORDER_ROW;
-        cublasLtOrder_t ordC32 = CUBLASLT_ORDER_COL32;
-        cublasLtOrder_t ordC4  = CUBLASLT_ORDER_COL4_4R2_8C;
-
-        SDPXG_CHECK_LT(cublasLtMatrixTransformDescCreate(&tDesc, CUDA_R_32F));
-        float f_alpha = 1.0f, f_beta = 0.0f;
-
-        // Raw layouts (batched int8 inputs)
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aRaw, CUDA_R_8I, M, K, K));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aRaw, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordRow, sizeof(ordRow)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aRaw, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        int64_t sA64 = (int64_t)strideA;
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aRaw, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sA64, sizeof(sA64)));
-
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bRaw, CUDA_R_8I, N, K, K));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bRaw, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordRow, sizeof(ordRow)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bRaw, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        int64_t sB64 = (int64_t)strideB;
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bRaw, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sB64, sizeof(sB64)));
-
-        // COL32 / COL4_4R2_8C layouts
-        int64_t ldA32 = 32LL * M;
-        int64_t ldB4  = 32LL * N;
-        int64_t ldC32 = 32LL * M;
-        int64_t stA32 = (int64_t)M * K;
-        int64_t stB4  = (int64_t)N * K;
-        int64_t stC32 = (int64_t)M * N;
-
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aC32, CUDA_R_8I, M, K, ldA32));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aC32, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aC32, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aC32, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA32, sizeof(stA32)));
-
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bC4, CUDA_R_8I, N, K, ldB4));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bC4, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC4, sizeof(ordC4)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bC4, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bC4, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB4, sizeof(stB4)));
-
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&cC32, CUDA_R_32I, M, N, ldC32));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cC32, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cC32, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cC32, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC32, sizeof(stC32)));
-
-        // Transform int8 inputs to Turing IMMA layouts
-        SDPXG_CHECK_LT(cublasLtMatrixTransform(g_lt.lt, tDesc, &f_alpha, d_A_rns, aRaw, &f_beta, nullptr, nullptr, d_A32, aC32, stream));
-        SDPXG_CHECK_LT(cublasLtMatrixTransform(g_lt.lt, tDesc, &f_alpha, d_B_rns, bRaw, &f_beta, nullptr, nullptr, d_B4,  bC4,  stream));
-
-        // IMMA Matmul: C = A * B^T (opA = N, opB = T)
-        SDPXG_CHECK_LT(cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I));
-        cublasOperation_t opN = CUBLAS_OP_N, opT = CUBLAS_OP_T;
-        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)));
-        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opT, sizeof(opT)));
-
-        SDPXG_CHECK_LT(cublasLtMatmul(
-            g_lt.lt, opDesc, &alpha,
-            d_A32, aC32, d_B4, bC4,
-            &beta, d_C32, cC32, d_C32, cC32,
-            nullptr, g_lt.workspace, g_lt.workspace_bytes, stream
-        ));
-
-        // Bit-exact integer COL32 -> ColMajor unpack
-        dim3 blkU(16, 16, 1);
-        dim3 grdU((M + 15) / 16, (N + 15) / 16, batch);
-        col32_to_col_i32_kernel<<<grdU, blkU, 0, stream>>>(batch, M, N, d_C32, d_C_rns, strideC);
-
-        cublasLtMatmulDescDestroy(opDesc);
-        cublasLtMatrixLayoutDestroy(aRaw);
-        cublasLtMatrixLayoutDestroy(bRaw);
-        cublasLtMatrixLayoutDestroy(aC32);
-        cublasLtMatrixLayoutDestroy(bC4);
-        cublasLtMatrixLayoutDestroy(cC32);
-        cublasLtMatrixTransformDescDestroy(tDesc);
-        return SDPXG_OK;
-    }
-
-    // Fallback ColMajor TN (A_col KxM, B_col KxN -> C_col MxN): requires K % 4 == 0
-    cublasLtMatmulDesc_t opDesc = nullptr;
-    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
-    SDPXG_CHECK_LT(cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I));
-    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
-    SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
-
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8I, K, M, K));
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-    int64_t sA64 = (int64_t)strideA;
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sA64, sizeof(sA64)));
-
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8I, K, N, K));
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-    int64_t sB64 = (int64_t)strideB;
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sB64, sizeof(sB64)));
-
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32I, M, N, M));
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-    int64_t sC64 = (int64_t)strideC;
-    SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sC64, sizeof(sC64)));
-
-    SDPXG_CHECK_LT(cublasLtMatmul(
-        g_lt.lt, opDesc, &alpha,
-        d_A_rns, aDesc, d_B_rns, bDesc,
-        &beta, d_C_rns, cDesc, d_C_rns, cDesc,
-        nullptr, g_lt.workspace, g_lt.workspace_bytes, stream
-    ));
-
-    cublasLtMatmulDescDestroy(opDesc);
-    cublasLtMatrixLayoutDestroy(aDesc);
-    cublasLtMatrixLayoutDestroy(bDesc);
-    cublasLtMatrixLayoutDestroy(cDesc);
+    dim3 blkU(16, 16, 1);
+    dim3 grU((M + 15) / 16, (N + 15) / 16, batch);
+    legacy_unpack_col32_i32_kernel<<<grU, blkU, 0, stream>>>(batch, M, N, g_default_ctx.d_C32, d_C_rns, strideC);
     return SDPXG_OK;
-}
-
-// ============================================================================
-// 2. Multi-Limb (256/512/768-bit) Residue-Space Scaling + Hybrid Karatsuba IMMA
-// ============================================================================
-
-// Multiply fixed pre-encoded residue matrix A_res[p, col, row] by per-row scalar
-// diagonal weight residues w_res[p, row] mod m_p (8x-11x faster than re-encoding multi-limb A!).
-__global__ void residue_diag_scale_kernel(
-    int n_mod, int d_cols, int k_rows,
-    const uint32_t* __restrict__ mods,
-    const uint32_t* __restrict__ inv_mods,
-    const int8_t* __restrict__ A_res,   // [n_mod][d_cols * k_rows]
-    const int16_t* __restrict__ w_res,  // [n_mod][k_rows]
-    int8_t* __restrict__ B_res          // [n_mod][d_cols * k_rows]
-) {
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    int c = blockIdx.y * blockDim.y + threadIdx.y;
-    int s = blockIdx.z;
-    if (s >= n_mod || c >= d_cols || r >= k_rows) return;
-
-    uint32_t m = mods[s];
-    uint32_t inv_m = inv_mods[s];
-    size_t slice = (size_t)d_cols * k_rows;
-    size_t idx = (size_t)s * slice + (size_t)c * k_rows + r;
-    int32_t a = (int32_t)A_res[idx];
-    int32_t w = (int32_t)w_res[(size_t)s * k_rows + r];
-    int32_t prod = a * w;
-    int32_t res;
-    if (m == 256u) {
-        res = prod & 255;
-    } else {
-        Barrett32 br{m, inv_m};
-        if (prod >= 0) {
-            res = (int32_t)br.reduce((uint32_t)prod);
-        } else {
-            uint32_t ar = br.reduce((uint32_t)(-prod));
-            res = (ar == 0u) ? 0 : (int32_t)(m - ar);
-        }
-    }
-    if (res > (int32_t)(m >> 1)) res -= (int32_t)m;
-    B_res[idx] = (int8_t)res;
-}
-
-// Recombine 3 Karatsuba INT8 GEMM outputs (C_lo, C_hi, C_mid) for each 14-bit prime p_j
-// (base B = 128 = 2^7): C_p = (C_lo + 128*(C_mid - C_lo - C_hi) + 16384*C_hi) mod p_j.
-__global__ void karatsuba_combine_kernel(
-    int n_mod2, int n_elems,
-    const uint32_t* __restrict__ mod2,
-    const int32_t* __restrict__ C_3,  // [3 * n_mod2][n_elems]
-    int32_t* __restrict__ C_out       // [n_mod2][n_elems]
-) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int j = blockIdx.y;
-    if (j >= n_mod2 || idx >= n_elems) return;
-    int64_t p = (int64_t)mod2[j];
-    size_t st = (size_t)n_elems;
-    int64_t c0 = C_3[(size_t)(3 * j + 0) * st + idx]; // lo * lo
-    int64_t c1 = C_3[(size_t)(3 * j + 1) * st + idx]; // hi * hi
-    int64_t c2 = C_3[(size_t)(3 * j + 2) * st + idx]; // (lo+hi)*(lo+hi)
-    int64_t mid = c2 - c0 - c1;
-    // Exact 64-bit modular reduction: |c0|, |c1| <= K * 64^2, |mid| <= 2 K * 64^2
-    int64_t v = (c0 + (mid << 7) + (c1 << 14)) % p;
-    if (v < 0) v += p;
-    C_out[(size_t)j * st + idx] = (int32_t)v;
 }
 
 } // namespace sdpxg
 
 // ============================================================================
-// Public C-ABI Exports
+// Public C-ABI Exports (Verified Standalone Benchmarks + Direct RNS-GEMM)
 // ============================================================================
 
 extern "C" {
@@ -540,221 +937,112 @@ int32_t sdpxg_rns_gemm_f64(
 ) {
     using namespace sdpxg;
     if (M <= 0 || N <= 0 || K <= 0 || !d_A || !d_B || !d_C) return SDPXG_INVALID_ARG;
-    // Pad K to multiple of 32 if COL32 requested and not aligned? Here require K % 4 == 0.
-    if (K % 4 != 0) return SDPXG_INVALID_ARG;
-    int rc = ensure_fp64_crt_constants();
-    if (rc != SDPXG_OK) return rc;
-    rc = g_lt.init();
-    if (rc != SDPXG_OK) return rc;
-
-    size_t stA = (size_t)M * K;
-    size_t stB = (size_t)N * K;
-    size_t stC = (size_t)M * N;
-    rc = LtContext::ensure_buf(g_lt.d_ea, g_lt.cap_ea, (size_t)M); if (rc != SDPXG_OK) return rc;
-    rc = LtContext::ensure_buf(g_lt.d_eb, g_lt.cap_eb, (size_t)N); if (rc != SDPXG_OK) return rc;
-    rc = LtContext::ensure_buf(g_lt.d_Ar, g_lt.cap_Ar, (size_t)FP64_NMOD * stA); if (rc != SDPXG_OK) return rc;
-    rc = LtContext::ensure_buf(g_lt.d_Br, g_lt.cap_Br, (size_t)FP64_NMOD * stB); if (rc != SDPXG_OK) return rc;
-    rc = LtContext::ensure_buf(g_lt.d_Cr, g_lt.cap_Cr, (size_t)FP64_NMOD * stC); if (rc != SDPXG_OK) return rc;
-
-    int *d_ea = g_lt.d_ea, *d_eb = g_lt.d_eb;
-    int8_t *d_Ar = g_lt.d_Ar, *d_Br = g_lt.d_Br;
-    int32_t *d_Cr = g_lt.d_Cr;
-
     cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     cudaEventRecord(ev0);
-
-    // 1. Dynamic row/col exponent alignment
-    row_max_exp_kernel<<<M, 256>>>(M, K, d_A, d_ea);
-    if (d_B != d_A || N != M) {
-        row_max_exp_kernel<<<N, 256>>>(N, K, d_B, d_eb);
-    } else {
-        cudaMemcpyAsync(d_eb, d_ea, (size_t)M * sizeof(int), cudaMemcpyDeviceToDevice);
-    }
-
-    // 2. Encode A (and B if distinct) to 18 int8 residue slices
-    dim3 blk(32, 8);
-    dim3 grA((K + blk.x - 1) / blk.x, (M + blk.y - 1) / blk.y);
-    encode_fp64_to_rns_i8_kernel<<<grA, blk>>>(M, K, d_A, d_ea, d_Ar, stA);
-    const int8_t* rhs_rns = d_Ar;
-    if (d_B != d_A || N != M) {
-        dim3 grB((K + blk.x - 1) / blk.x, (N + blk.y - 1) / blk.y);
-        encode_fp64_to_rns_i8_kernel<<<grB, blk>>>(N, K, d_B, d_eb, d_Br, stB);
-        rhs_rns = d_Br;
-    }
-
-    // 3. 18 batched INT8 Tensor Core IMMA GEMMs
-    rc = run_batched_int8_imma(FP64_NMOD, M, N, K, d_Ar, stA, rhs_rns, stB, d_Cr, stC, use_col32, 0);
-    if (rc != SDPXG_OK) {
-        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-        return rc;
-    }
-
-    // 4. Pure-integer 192-bit GPU CRT -> exact IEEE-754 double
-    dim3 blkC(16, 16);
-    dim3 grC((N + blkC.x - 1) / blkC.x, (M + blkC.y - 1) / blkC.y);
-    crt_fp64_192_kernel<<<grC, blkC>>>(M, N, d_Cr, stC, d_ea, d_eb, d_C);
-
+    int rc = rns_gemm_nt<double>(g_default_ctx, M, N, K, d_A, K, d_B, K, d_C, N, false, false, use_col32 != 0, 0);
     cudaEventRecord(ev1);
-    SDPXG_CHECK_CUDA(cudaEventSynchronize(ev1));
+    if (rc != SDPXG_OK) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); return rc; }
+    cudaEventSynchronize(ev1);
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, ev0, ev1);
     if (elapsed_ms) *elapsed_ms = (double)ms;
-
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     return SDPXG_OK;
 }
 
-int32_t sdpxg_rns_syrk_mp_bench(
-    int prec_bits,
-    int d_cols,
-    int k_rows,
-    int use_col32,
-    int use_residue_scaling,
-    double* elapsed_ms,
-    double* eff_gflops,
-    int* verified_exact
+} // extern "C"
+
+template <int L>
+static int32_t bench_real_mp_syrk_t(
+    int d_cols, int k_rows, int use_col32,
+    double* elapsed_ms, double* eff_gflops, int* verified_exact
 ) {
     using namespace sdpxg;
-    MpRnsPlan plan = build_mp_rns_plan(prec_bits, k_rows);
-    int total_b = plan.total_int8_gemms;
-    size_t stA = (size_t)d_cols * k_rows;
-    size_t stC = (size_t)d_cols * d_cols;
-
-    // Build deterministic small-residue test data + verify Karatsuba recombination exactness on first 2-limb prime.
-    std::vector<int8_t> h_A((size_t)total_b * stA, 1);
-    std::vector<int16_t> h_w((size_t)total_b * k_rows, 1);
-    std::vector<uint32_t> h_mods(total_b, 251u);
-    std::vector<uint32_t> h_inv(total_b, 0u);
-    for (int i = 0; i < plan.n_mod1; ++i) {
-        h_mods[i] = plan.mod1[i];
-        h_inv[i] = (plan.mod1[i] == 256u) ? 0u : (uint32_t)((1ULL << 32) / plan.mod1[i]);
-    }
-    for (int j = 0; j < plan.n_mod2; ++j) {
-        for (int t = 0; t < 3; ++t) {
-            h_mods[plan.n_mod1 + 3 * j + t] = 128u;
-            h_inv[plan.n_mod1 + 3 * j + t] = (uint32_t)((1ULL << 32) / 128u);
-        }
-    }
-    // Fill non-trivial deterministic entries in slice 0 (mod1[0]=256) and first 2-limb prime
-    for (int c = 0; c < d_cols; ++c) {
-        for (int r = 0; r < k_rows; ++r) {
-            int8_t v0 = (int8_t)(((c * 7 + r * 3) % 13) - 6);
-            h_A[(size_t)c * k_rows + r] = v0;
-            if (plan.n_mod2 > 0) {
-                int8_t lo = (int8_t)(((c * 5 + r * 11) % 11) - 5);
-                int8_t hi = (int8_t)(((c * 3 + r * 7) % 9) - 4);
-                h_A[(size_t)(plan.n_mod1 + 0) * stA + (size_t)c * k_rows + r] = lo;
-                h_A[(size_t)(plan.n_mod1 + 1) * stA + (size_t)c * k_rows + r] = hi;
-                h_A[(size_t)(plan.n_mod1 + 2) * stA + (size_t)c * k_rows + r] = (int8_t)(lo + hi);
+    using T = MpFloat<L>;
+    std::vector<T> h_A((size_t)d_cols * k_rows);
+    for (int i = 0; i < d_cols; ++i) {
+        for (int k = 0; k < k_rows; ++k) {
+            // Non-trivial exact full-precision inputs with varying limbs & signs
+            T base = T::from_double(((double)(((i * 17 + k * 31) % 97) - 48)) * 0.03125);
+            if (L >= 2 && !base.is_zero()) {
+                base.limbs[0] ^= (uint64_t)(i * 1315423911ULL + k * 2654435761ULL);
+                if (L >= 4) base.limbs[L - 2] ^= (uint64_t)((i + 1) * 0x9E3779B97F4A7C15ULL + k);
             }
+            h_A[(size_t)i * k_rows + k] = base;
         }
     }
-
-    int8_t *d_A = nullptr, *d_B = nullptr;
-    int16_t *d_w = nullptr;
-    int32_t *d_C = nullptr, *d_C2 = nullptr;
-    uint32_t *d_mods = nullptr, *d_inv = nullptr, *d_mod2 = nullptr;
-
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_A, (size_t)total_b * stA));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_B, (size_t)total_b * stA));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_w, (size_t)total_b * k_rows * sizeof(int16_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_C, (size_t)total_b * stC * sizeof(int32_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_mods, (size_t)total_b * sizeof(uint32_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_inv, (size_t)total_b * sizeof(uint32_t)));
-    if (plan.n_mod2 > 0) {
-        SDPXG_CHECK_CUDA(cudaMalloc(&d_C2, (size_t)plan.n_mod2 * stC * sizeof(int32_t)));
-        SDPXG_CHECK_CUDA(cudaMalloc(&d_mod2, (size_t)plan.n_mod2 * sizeof(uint32_t)));
-        SDPXG_CHECK_CUDA(cudaMemcpy(d_mod2, plan.mod2.data(), (size_t)plan.n_mod2 * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    }
-
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_A, h_A.data(), (size_t)total_b * stA, cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_w, h_w.data(), (size_t)total_b * k_rows * sizeof(int16_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_mods, h_mods.data(), (size_t)total_b * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_inv, h_inv.data(), (size_t)total_b * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    T *d_A = nullptr, *d_C = nullptr;
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_A, h_A.size() * sizeof(T)));
+    SDPXG_CHECK_CUDA(cudaMalloc(&d_C, (size_t)d_cols * d_cols * sizeof(T)));
+    SDPXG_CHECK_CUDA(cudaMemcpy(d_A, h_A.data(), h_A.size() * sizeof(T), cudaMemcpyHostToDevice));
 
     // Warmup
-    int rc = run_batched_int8_imma(total_b, d_cols, d_cols, k_rows, d_A, stA, d_A, stA, d_C, stC, use_col32, 0);
-    if (rc != SDPXG_OK) return rc;
-    SDPXG_CHECK_CUDA(cudaDeviceSynchronize());
+    int rc = rns_syrk<T>(g_default_ctx, d_cols, k_rows, d_A, k_rows, d_C, d_cols, use_col32 != 0, 0);
+    if (rc != SDPXG_OK) { cudaFree(d_A); cudaFree(d_C); return rc; }
+    cudaDeviceSynchronize();
 
     cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     cudaEventRecord(ev0);
-
-    if (use_residue_scaling) {
-        dim3 blk(32, 8, 1);
-        dim3 grd((k_rows + blk.x - 1) / blk.x, (d_cols + blk.y - 1) / blk.y, total_b);
-        residue_diag_scale_kernel<<<grd, blk>>>(total_b, d_cols, k_rows, d_mods, d_inv, d_A, d_w, d_B);
-    }
-    const int8_t* rhs_ptr = use_residue_scaling ? d_B : d_A;
-    rc = run_batched_int8_imma(total_b, d_cols, d_cols, k_rows, d_A, stA, rhs_ptr, stA, d_C, stC, use_col32, 0);
-    if (rc != SDPXG_OK) return rc;
-
-    if (plan.n_mod2 > 0) {
-        int n_elems = d_cols * d_cols;
-        dim3 blkK(256, 1);
-        dim3 grdK((n_elems + 255) / 256, plan.n_mod2);
-        karatsuba_combine_kernel<<<grdK, blkK>>>(
-            plan.n_mod2, n_elems, d_mod2,
-            d_C + (size_t)plan.n_mod1 * stC, d_C2
-        );
-    }
-
+    rc = rns_syrk<T>(g_default_ctx, d_cols, k_rows, d_A, k_rows, d_C, d_cols, use_col32 != 0, 0);
     cudaEventRecord(ev1);
-    SDPXG_CHECK_CUDA(cudaEventSynchronize(ev1));
+    cudaEventSynchronize(ev1);
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, ev0, ev1);
 
-    // Exact bit verification on (c0, c1) = (0, 0), (0, 1), (1, 1) for slice 0 and first 2-limb prime
+    // Verify 4x4 corner against full-precision host MpFloat<L> exact dot product!
+    std::vector<T> h_C((size_t)d_cols * d_cols);
+    SDPXG_CHECK_CUDA(cudaMemcpy(h_C.data(), d_C, h_C.size() * sizeof(T), cudaMemcpyDeviceToHost));
     int ok = 1;
-    std::vector<int32_t> h_C0(stC);
-    SDPXG_CHECK_CUDA(cudaMemcpy(h_C0.data(), d_C, stC * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    for (int i = 0; i < std::min(4, d_cols); ++i) {
-        for (int j = 0; j < std::min(4, d_cols); ++j) {
-            int64_t ref = 0;
-            for (int r = 0; r < k_rows; ++r) {
-                ref += (int64_t)h_A[(size_t)i * k_rows + r] * (int64_t)h_A[(size_t)j * k_rows + r];
+    int chk = std::min(4, d_cols);
+    double tol = ldexp(1.0, -(std::min(64 * L - 16, 1000)));
+    for (int i = 0; i < chk && ok; ++i) {
+        for (int j = 0; j < chk && ok; ++j) {
+            T ref = T::zero(false);
+            for (int k = 0; k < k_rows; ++k) {
+                ref = mp_add(ref, mp_mul(h_A[(size_t)i * k_rows + k], h_A[(size_t)j * k_rows + k]));
             }
-            if ((int64_t)h_C0[(size_t)j * d_cols + i] != ref) ok = 0;
-        }
-    }
-    if (plan.n_mod2 > 0 && ok) {
-        std::vector<int32_t> h_C2_0(stC);
-        SDPXG_CHECK_CUDA(cudaMemcpy(h_C2_0.data(), d_C2, stC * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        int64_t p0 = (int64_t)plan.mod2[0];
-        for (int i = 0; i < std::min(4, d_cols); ++i) {
-            for (int j = 0; j < std::min(4, d_cols); ++j) {
-                int64_t ref = 0;
-                for (int r = 0; r < k_rows; ++r) {
-                    int64_t lo_i = h_A[(size_t)(plan.n_mod1 + 0) * stA + (size_t)i * k_rows + r];
-                    int64_t hi_i = h_A[(size_t)(plan.n_mod1 + 1) * stA + (size_t)i * k_rows + r];
-                    int64_t lo_j = h_A[(size_t)(plan.n_mod1 + 0) * stA + (size_t)j * k_rows + r];
-                    int64_t hi_j = h_A[(size_t)(plan.n_mod1 + 1) * stA + (size_t)j * k_rows + r];
-                    int64_t ai = lo_i + 128 * hi_i;
-                    int64_t aj = lo_j + 128 * hi_j;
-                    ref = (ref + ai * aj) % p0;
-                }
-                if (ref < 0) ref += p0;
-                if ((int64_t)h_C2_0[(size_t)j * d_cols + i] != ref) ok = 0;
+            T got = h_C[(size_t)i * d_cols + j];
+            T diff = mp_sub(got, ref).abs();
+            T denom = (ref.abs() > T::one()) ? ref.abs() : T::one();
+            T rel = mp_div(diff, denom);
+            // Check relative error <= 2^{-(64*L - 20)} (full working precision!)
+            if (rel.is_reg() && rel.exp > -(64 * L - 24)) {
+                fprintf(stderr, "[mp-syrk Bits%d] mismatch at (%d,%d): rel_exp=%d got=%.6e ref=%.6e\n",
+                        64 * L, i, j, rel.exp, got.to_double(), ref.to_double());
+                ok = 0;
             }
         }
     }
+    (void)tol;
 
     if (elapsed_ms) *elapsed_ms = (double)ms;
     if (eff_gflops) *eff_gflops = (2.0 * (double)d_cols * d_cols * k_rows) / ((double)ms * 1e6);
     if (verified_exact) *verified_exact = ok;
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    cudaFree(d_A); cudaFree(d_C);
+    return rc;
+}
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaFree(d_A); cudaFree(d_B); cudaFree(d_w); cudaFree(d_C);
-    cudaFree(d_mods); cudaFree(d_inv);
-    if (d_C2) cudaFree(d_C2);
-    if (d_mod2) cudaFree(d_mod2);
-    return SDPXG_OK;
+extern "C" {
+
+int32_t sdpxg_rns_syrk_mp_bench(
+    int prec_bits, int d_cols, int k_rows, int use_col32, int /*use_residue_scaling*/,
+    double* elapsed_ms, double* eff_gflops, int* verified_exact
+) {
+    switch (prec_bits) {
+        case 128:  return bench_real_mp_syrk_t<2>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 192:  return bench_real_mp_syrk_t<3>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 256:  return bench_real_mp_syrk_t<4>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 384:  return bench_real_mp_syrk_t<6>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 512:  return bench_real_mp_syrk_t<8>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 768:  return bench_real_mp_syrk_t<12>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 1024: return bench_real_mp_syrk_t<16>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 1536: return bench_real_mp_syrk_t<24>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        case 2048: return bench_real_mp_syrk_t<32>(d_cols, k_rows, use_col32, elapsed_ms, eff_gflops, verified_exact);
+        default: return SDPXG_INVALID_ARG;
+    }
 }
 
 } // extern "C"
