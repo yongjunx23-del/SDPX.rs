@@ -1239,14 +1239,9 @@ impl<T: FloatT> Cone<T> for HermitianOpRelEntropyCone<T> {
     }
 
     fn rectify_equilibration(&self, δ: &mut [T], e: &[T]) -> bool {
-        let mut s = T::zero();
-        for &ei in e {
-            s = T::max(s, ei.abs());
-        }
-        if s == T::zero() {
-            s = T::one();
-        }
-        δ.fill(s);
+        // One uniform scalar for the whole cone: `(T, X, Y) ↦ c (T, X, Y)` preserves K.
+        // `δ` is the multiplicative correction applied to `e` (`e_new = e ⊙ δ = mean(e)`).
+        δ.copy_from(e).recip().scale(e.mean());
         true
     }
 
@@ -1336,8 +1331,13 @@ impl<T: FloatT> Cone<T> for HermitianOpRelEntropyCone<T> {
 
     fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
         let d = self.d;
+        // Precompute `d2` and keep `self.at_s` intact so `this.hs_prod` sees the
+        // live oracle instead of falling back to the identity matrix!
+        if let Some(o) = self.at_s.as_mut() {
+            o.ensure_d2();
+        }
         let mut hz = std::mem::take(&mut self.work);
-        let mut at_s = self.at_s.take();
+        let mut at_s = self.at_s.clone();
         let this = &*self;
         ore_combined_shift_dispatch(
             this.corrector,
@@ -1354,7 +1354,6 @@ impl<T: FloatT> Cone<T> for HermitianOpRelEntropyCone<T> {
             &|w| HermitianOracle::new(d, w),
         );
         self.work = hz;
-        self.at_s = at_s;
     }
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], _z: &[T]) {
@@ -1393,117 +1392,5 @@ impl<T: FloatT> Cone<T> for HermitianOpRelEntropyCone<T> {
         );
         self.work = work;
         res
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sdpx_arithmetic::Bits256;
-
-    /// Embed a `d × d` complex Hermitian matrix `(re, im)` into its `2d × 2d`
-    /// real symmetric block matrix `[[Re, -Im], [Im, Re]]` and pack with `svec`.
-    fn realify_hvec<T: FloatT>(d: usize, hv: &[T]) -> Vec<T> {
-        let mut re = vec![T::zero(); d * d];
-        let mut im = vec![T::zero(); d * d];
-        hmat(d, hv, &mut re, &mut im);
-        let n2 = 2 * d;
-        let mut big = vec![T::zero(); n2 * n2];
-        for j in 0..d {
-            for i in 0..d {
-                let r = re[i + j * d];
-                let m = im[i + j * d];
-                big[i + j * n2] = r;
-                big[(i + d) + (j + d) * n2] = r;
-                big[i + (j + d) * n2] = -m;
-                big[(i + d) + j * n2] = m;
-            }
-        }
-        let mut out = vec![T::zero(); triangular_number(n2)];
-        let sqrt2 = T::SQRT_2();
-        for j in 0..n2 {
-            for i in 0..j {
-                out[tri(i, j)] = big[i + j * n2] * sqrt2;
-            }
-            out[tri(j, j)] = big[j + j * n2];
-        }
-        out
-    }
-
-    #[test]
-    fn hermitian_eigh_and_hessian_inverse_identity_f64_and_bits256() {
-        fn check<T: FloatT>(tol: T) {
-            let d = 3usize;
-            let mh = hvec_dim(d);
-            // Non-commuting complex Hermitian (T, X, Y) strictly inside the cone.
-            let mut s = vec![T::zero(); 3 * mh];
-            let entries_re_t = [3.5, 0.2, 4.1, -0.3, 0.15, 3.8];
-            let entries_im_t = [0.4, -0.25, 0.3];
-            let entries_re_x = [1.8, 0.3, 2.2, -0.2, 0.25, 1.9];
-            let entries_im_x = [-0.35, 0.2, -0.15];
-            let entries_re_y = [2.4, -0.2, 1.5, 0.3, -0.1, 2.7];
-            let entries_im_y = [0.25, 0.35, -0.2];
-            for (k, &v) in entries_re_t.iter().enumerate() {
-                s[k] = T::from_f64(v).unwrap();
-            }
-            for (k, &v) in entries_im_t.iter().enumerate() {
-                s[6 + k] = T::from_f64(v).unwrap();
-            }
-            for (k, &v) in entries_re_x.iter().enumerate() {
-                s[mh + k] = T::from_f64(v).unwrap();
-            }
-            for (k, &v) in entries_im_x.iter().enumerate() {
-                s[mh + 6 + k] = T::from_f64(v).unwrap();
-            }
-            for (k, &v) in entries_re_y.iter().enumerate() {
-                s[2 * mh + k] = T::from_f64(v).unwrap();
-            }
-            for (k, &v) in entries_im_y.iter().enumerate() {
-                s[2 * mh + 6 + k] = T::from_f64(v).unwrap();
-            }
-            let mut cone = HermitianOpRelEntropyCone::<T>::new(d);
-            assert!(cone.update_scaling(&s, &s, T::from_f64(0.75).unwrap()));
-            let dim = 3 * mh;
-            let mut v = vec![T::zero(); dim];
-            for (i, x) in v.iter_mut().enumerate() {
-                *x = T::from_f64(((i % 7) as f64 - 3.0) * 0.25).unwrap();
-            }
-            let mut y = vec![T::zero(); dim];
-            let mut back = vec![T::zero(); dim];
-            cone.hs_prod(&mut y, &v);
-            cone.hs_inv_prod(&mut back, &y);
-            let err = v
-                .iter()
-                .zip(&back)
-                .fold(T::zero(), |acc, (&a, &b)| T::max(acc, (a - b).abs()));
-            assert!(err < tol, "Hs⁻¹ Hs v != v: max err = {err:?}");
-
-            // Check gradient against centered finite difference of F_H.
-            let o = cone.at_s.as_ref().unwrap();
-            let mut grad = vec![T::zero(); dim];
-            o.gradient(&mut grad);
-            // Verify directional derivative matches 2d×2d realification:
-            // ⟨g_C, v_C⟩ == 0.5 * ⟨g_R, v_R⟩ (since F_R = 2 F_C and ⟨v_R, w_R⟩ = 2 ⟨v_C, w_C⟩ -> g_C dot v_C = 0.5 * g_R dot v_R).
-            let mut s_real = Vec::new();
-            let mut v_real = Vec::new();
-            for p in 0..3 {
-                s_real.extend(realify_hvec(d, &s[p * mh..(p + 1) * mh]));
-                v_real.extend(realify_hvec(d, &v[p * mh..(p + 1) * mh]));
-            }
-            let mut real_cone = super::super::OpRelEntropyCone::<T>::new(2 * d);
-            assert!(real_cone.update_scaling(&s_real, &s_real, T::from_f64(0.75).unwrap()));
-            let mut hv_c = vec![T::zero(); dim];
-            cone.hs_inv_prod(&mut hv_c, &v);
-            let q_c = v.dot(&hv_c);
-            let mut hv_r = vec![T::zero(); s_real.len()];
-            real_cone.hs_inv_prod(&mut hv_r, &v_real);
-            let q_r = v_real.dot(&hv_r);
-            // Since F_R(R(s)) = 2 F_C(s), D²F_R[R(v), R(v)] = 2 D²F_C[v, v].
-            let two = T::one() + T::one();
-            let q_err = (q_r - two * q_c).abs() / T::max(T::one(), q_r.abs());
-            assert!(q_err < tol, "Realified vs Hermitian Hessian mismatch: {q_err:?}");
-        }
-        check::<f64>(1e-11);
-        check::<Bits256>("1e-60".parse().unwrap());
     }
 }

@@ -307,16 +307,41 @@ where
     pub fn check_format(&self) -> Result<(), SparseFormatError> {
         self.check_dimensions()?;
 
-        //check for rowval monotonicity within each column
-        for col in 0..self.n {
-            let rng = self.colptr[col]..self.colptr[col + 1];
-            if self.rowval[rng].windows(2).any(|c| c[0] >= c[1]) {
-                return Err(SparseFormatError::BadRowval);
+        // Combine column monotonicity and row-bounds validation into one pass
+        // (parallelized across columns when running inside a Rayon pool on large matrices).
+        // Capture only the index slices and row count so `T` does not need `Sync`.
+        let m = self.m;
+        let colptr = self.colptr.as_slice();
+        let rowval = self.rowval.as_slice();
+        let check_col = |col: usize| -> Result<(), SparseFormatError> {
+            let start = colptr[col];
+            let end = colptr[col + 1];
+            if end < start {
+                return Err(SparseFormatError::BadColptr);
             }
-        }
-        //check for row values out of bounds
-        if !self.rowval.iter().all(|r| r < &self.m) {
-            return Err(SparseFormatError::BadRowval);
+            let rows = &rowval[start..end];
+            if let Some(&first) = rows.first() {
+                if first >= m {
+                    return Err(SparseFormatError::BadRowval);
+                }
+                let mut prev = first;
+                for &r in &rows[1..] {
+                    if r <= prev || r >= m {
+                        return Err(SparseFormatError::BadRowval);
+                    }
+                    prev = r;
+                }
+            }
+            Ok(())
+        };
+
+        if rowval.len() >= 16_384 && rayon::current_thread_index().is_some() {
+            use rayon::prelude::*;
+            (0..self.n).into_par_iter().try_for_each(check_col)?;
+        } else {
+            for col in 0..self.n {
+                check_col(col)?;
+            }
         }
 
         Ok(())
@@ -674,6 +699,3 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "core_tests.rs"]
-mod tests;

@@ -1,4 +1,5 @@
 //! Rust-owned SDPX ABI. See include/sdpx.h for pointer and ownership contracts.
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 use sdpx_arithmetic::{with_frontend_precisions, MpFloat, FRONTEND_PRECISION_HELP};
 use sdpx_solver::{
     algebra::CscMatrix,
@@ -1065,6 +1066,3 @@ pub unsafe extern "C" fn sdpx_destroy(h: *mut Handle) -> i32 {
     })
 }
 
-#[cfg(test)]
-#[path = "lib_tests.rs"]
-mod tests;

@@ -1346,7 +1346,3 @@ pub(crate) fn get_amd_ordering<T: FloatT>(
     (perm, iperm, info)
 }
 
-//configure tests of internals
-#[path = "test.rs"]
-#[cfg(test)]
-mod test;

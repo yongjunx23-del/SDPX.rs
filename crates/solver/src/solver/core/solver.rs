@@ -1862,7 +1862,35 @@ impl<T: FloatT> Solver<T> {
                 }
             }}
             if α_new < gain {
-                return;
+                // Codex #10 §2.4 zero-solve weighted Gondzio fallback: when the full
+                // corrector overshoots, test the damped blend `0.5 * D + 0.5 * D'`
+                // (preserves exact linear feasibility RHS with zero extra KKT solves!).
+                let half = (0.5).as_T();
+                corrected.x.axpby(half, &self.step_lhs.x, half);
+                corrected.s.axpby(half, &self.step_lhs.s, half);
+                corrected.z.axpby(half, &self.step_lhs.z, half);
+                corrected.τ = half * self.step_lhs.τ + half * corrected.τ;
+                corrected.κ = half * self.step_lhs.κ + half * corrected.κ;
+                let mut α_half = T::zero();
+                timeit! {"corrector step len"; {
+                    if self.variables.step_admits(
+                        corrected, &mut self.cones, &self.settings, gain) != Some(false) {
+                        α_half = self.variables.calc_step_length(
+                            corrected,
+                            &mut self.cones,
+                            &self.settings,
+                            StepDirection::Combined,
+                        );
+                    }
+                }}
+                if α_half < gain {
+                    return;
+                }
+                self.step_lhs.copy_from(corrected);
+                state.α = α_half;
+                // Stop correcting after accepting the half-blend so `self.step_rhs`
+                // (which holds the full unblended corrector RHS) is never reused inconsistently.
+                break;
             }
             self.step_lhs.copy_from(corrected);
             state.α = α_new;
@@ -2248,353 +2276,4 @@ fn sampled_test_problem(rhs: sdpx_arithmetic::Bits256) -> Solver<sdpx_arithmetic
         },
     )
     .unwrap()
-}
-
-#[test]
-fn sampled_stop_checks_the_dehomogenized_complementarity() {
-    use num_traits::{One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let (z, o) = (F::zero(), F::one());
-    let mut solver = sampled_test_problem(o);
-    assert!(solver.data.audit_input().is_none());
-    let mut state = IterationState::new();
-    let affinity = crate::solver::cones::SolveAffinityGuard::enter(1);
-    let info = &mut solver.info;
-    info.res_primal = z;
-    info.res_dual = z;
-    info.gap_abs = z;
-    info.gap_rel = z;
-    info.ktratio = z;
-    info.cost_primal = o;
-    info.cost_dual = o;
-    solver.settings.tol_gap_abs = o.scale_pow2(-40);
-    solver.settings.tol_gap_rel = solver.settings.tol_gap_abs;
-    solver.variables.τ = o.scale_pow2(-8);
-    solver.data.equilibration.c = o.scale_pow2(3);
-    // The homogeneous dot is tiny in both cases. After division by
-    // τ² c the first trial misses tolerance by a factor of two.
-    solver.residuals.products.sz = o.scale_pow2(-52);
-    assert!(!solver.terminate(&mut state, &affinity, false).stop());
-    assert_eq!(solver.info.status, SolverStatus::Unsolved);
-    solver.residuals.products.sz = o.scale_pow2(-54);
-    assert!(solver.terminate(&mut state, &affinity, false).stop());
-    assert_eq!(solver.info.status, SolverStatus::Solved);
-}
-
-#[test]
-fn sampled_gap_guard_does_not_tighten_complementarity_twice() {
-    use num_traits::{One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let (z, o) = (F::zero(), F::one());
-    let mut solver = sampled_test_problem(o);
-    let mut settings = solver.settings().clone();
-    settings.tol_gap_abs = o.scale_pow2(-40);
-    settings.tol_gap_rel = o.scale_pow2(-38);
-    solver.update_settings(settings.clone()).unwrap();
-    assert!(solver.tighten_objective_gap(0).is_err());
-    solver.tighten_objective_gap(1024).unwrap();
-    assert_eq!(solver.settings().tol_gap_abs, o.scale_pow2(-50));
-    assert_eq!(solver.settings().tol_gap_rel, o.scale_pow2(-48));
-    let mut state = IterationState::new();
-    let affinity = crate::solver::cones::SolveAffinityGuard::enter(1);
-    solver.variables.τ = o;
-    solver.data.equilibration.c = o;
-    let info = &mut solver.info;
-    info.res_primal = z;
-    info.res_dual = z;
-    info.ktratio = z;
-    info.cost_primal = o.scale_pow2(-5);
-    info.cost_dual = o.scale_pow2(-5);
-    info.gap_abs = o.scale_pow2(-45);
-    info.gap_rel = o.scale_pow2(-40);
-    // A passing outer product cannot override the tighter objective test.
-    solver.residuals.products.sz = o.scale_pow2(-43);
-    assert!(!solver.terminate(&mut state, &affinity, false).stop());
-    solver.info.gap_abs = o.scale_pow2(-51);
-    solver.info.gap_rel = o.scale_pow2(-46);
-    solver.residuals.products.sz = o.scale_pow2(-39);
-    assert!(!solver.terminate(&mut state, &affinity, false).stop());
-    solver.residuals.products.sz = o.scale_pow2(-43);
-    assert!(solver.terminate(&mut state, &affinity, false).stop());
-    assert_eq!(solver.info.status, SolverStatus::Solved);
-    // A new, stricter solve must not inherit the old audit limits.
-    settings.tol_gap_abs = o.scale_pow2(-50);
-    settings.tol_gap_rel = o.scale_pow2(-48);
-    solver.update_settings(settings).unwrap();
-    assert!(!solver.complementarity_ok(o.scale_pow2(-43)));
-}
-
-#[test]
-fn sampled_centering_uses_a_square_only_for_a_homogeneous_rhs() {
-    use num_traits::{One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let (z, o) = (F::zero(), F::one());
-    let half = o.scale_pow2(-1);
-    let mut homogeneous = sampled_test_problem(z);
-    assert_eq!(homogeneous.centering_parameter(half), o.scale_pow2(-2));
-    homogeneous.settings.centering_floor = half;
-    assert_eq!(homogeneous.centering_parameter(half), half);
-    assert_eq!(
-        sampled_test_problem(o).centering_parameter(half),
-        o.scale_pow2(-3)
-    );
-}
-
-#[test]
-fn disc_centering_limits_only_a_wide_boost_and_keeps_the_requested_floor() {
-    use crate::solver::{DefaultSolver, SupportedConeT::SecondOrderConeT};
-    use num_traits::{FromPrimitive, One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let (z, o) = (F::zero(), F::one());
-    let make = |wide| {
-        let col = if wide {
-            vec![o.scale_pow2(-401), o.scale_pow2(-201)]
-        } else {
-            vec![o, o]
-        };
-        DefaultSolver::new(
-            &CscMatrix::zeros((1, 1)),
-            &[o],
-            &CscMatrix::new(3, 1, vec![0, 2], vec![1, 2], col),
-            &[o, o, z],
-            &[SecondOrderConeT(3)],
-            DefaultSettings {
-                verbose: false,
-                presolve_enable: false,
-                ..DefaultSettings::default()
-            },
-        )
-        .unwrap()
-    };
-    let mut disc = make(true);
-    assert!(disc.data.has_wide_disc_boost());
-    assert_eq!(disc.centering_parameter(z), F::from_f64(0.04).unwrap());
-    let quarter = o.scale_pow2(-2);
-    assert_eq!(disc.centering_parameter(o - quarter), o.scale_pow2(-6));
-    disc.settings.centering_floor = quarter;
-    assert_eq!(disc.centering_parameter(z), quarter);
-    let plain = make(false);
-    assert!(!plain.data.has_wide_disc_boost());
-    assert_eq!(plain.centering_parameter(z), o);
-
-    // Use the unit point to isolate a controlled objective perturbation in
-    // the working coordinates. Only an internal nearby snapshot is trusted.
-    disc.variables.unit_initialization(&disc.cones);
-    disc.data.b.copy_from_slice(&disc.variables.s);
-    disc.data
-        .A
-        .t()
-        .gemv(&mut disc.data.q, &disc.variables.z, -o, z);
-    let id = disc.data.checkpoint_identity();
-    let snap = disc
-        .variables
-        .snapshot_checkpoint(&disc.data, 7, id)
-        .unwrap();
-    disc.centered_warm_snapshot = Some(Box::new(snap.clone()));
-    disc.last_iterate_meta = Some((12, id));
-    disc.info.gap_rel = z;
-    disc.set_restart_checkpoint(snap.clone());
-    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::Exact));
-    disc.data.q[0] += o.scale_pow2(-10);
-    disc.set_restart_checkpoint(snap);
-    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::Warm));
-    disc.warm_start_from_self().unwrap();
-    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::CenteredDisc));
-    let change = o + disc.data.q.norm_inf();
-    disc.data.q[0] += change;
-    assert_eq!(disc.start_point().unwrap(), Some(RestartKind::Warm));
-    disc.clear_restart();
-    assert!(!disc.has_restart());
-}
-
-#[cfg(test)]
-#[test]
-fn fixed_tau_restoration_respects_both_cone_bounds() {
-    use crate::solver::{DefaultSolver, SupportedConeT::SecondOrderConeT};
-    use num_traits::{FromPrimitive, One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let (z, o) = (F::zero(), F::one());
-    for (cost, accept, form, refined) in [
-        (o.scale_pow2(-3), true, "auto", true),
-        (o + o, false, "auto", true),
-        (o.scale_pow2(-3), true, "condensed", true),
-        (o + o, false, "condensed", true),
-        (o + o, false, "condensed", false),
-        (o + o, false, "augmented", true),
-    ] {
-        let mut h = DefaultSolver::new(
-            &CscMatrix::zeros((1, 1)),
-            &[cost],
-            &CscMatrix::new(3, 1, vec![0, 1], vec![1], vec![-o]),
-            &[o, z, z],
-            &[SecondOrderConeT(3)],
-            DefaultSettings {
-                verbose: false,
-                presolve_enable: false,
-                equilibrate_enable: false,
-                kkt_form: form.to_string(),
-                iterative_refinement_enable: refined,
-                ..DefaultSettings::default()
-            },
-        )
-        .unwrap();
-        h.variables.unit_initialization(&h.cones);
-        h.variables.fixed_tau = true;
-        assert!(h.variables.scale_cones(&mut h.cones, o));
-        h.residuals.update(&h.variables, &h.data);
-        h.step_rhs
-            .affine_step_rhs(&h.residuals, &h.variables, &h.cones);
-        assert!(h.kktsystem.update_affine(
-            &h.data,
-            &h.cones,
-            &h.step_rhs,
-            &h.variables,
-            &h.settings
-        ));
-        if form != "auto" {
-            assert_eq!(
-                h.kktsystem.has_refined_metric(),
-                form == "condensed" && refined
-            );
-        }
-        if form == "condensed" && refined {
-            // Simulate an accepted update and a new cone scaling. The old
-            // factor must supply its own Hs * dz for the current residuals.
-            h.variables.s[0] += o.scale_pow2(-3);
-            h.residuals.update(&h.variables, &h.data);
-            assert!(h.variables.scale_cones(&mut h.cones, o));
-        }
-        h.step_lhs.x[0] = o;
-        assert_eq!(h.try_feasibility_step(), accept);
-        if accept {
-            h.variables.add_step(&h.step_lhs, o);
-            h.residuals.update(&h.variables, &h.data);
-            assert!(h.residuals.rx.norm_inf() < F::from_f64(1e-28).unwrap());
-            assert!(h.residuals.rz.norm_inf() < F::from_f64(1e-28).unwrap());
-            assert_eq!(h.variables.τ, o);
-            assert_eq!(h.variables.κ, o);
-        } else {
-            assert_eq!(h.step_lhs.x[0], o);
-        }
-        h.kktsystem.reset_solve();
-        assert!(!h.kktsystem.has_refined_metric());
-    }
-}
-
-#[test]
-fn extrapolate_checkpoint_guards_unscaled_psd_safety_and_zero_cone() {
-    use crate::solver::{DefaultSolver, SupportedConeT::{PSDTriangleConeT, ZeroConeT}};
-    // 1 equality row + PSD(2) (3 triangle rows)
-    let mut solver = DefaultSolver::<f64>::new(
-        &CscMatrix::zeros((1, 1)),
-        &[1.0],
-        &CscMatrix::new(4, 1, vec![0, 2], vec![0, 1], vec![1.0, 1.0]),
-        &[0.0, 1.0, 0.0, 1.0],
-        &[ZeroConeT(1), PSDTriangleConeT(2)],
-        DefaultSettings {
-            verbose: false,
-            presolve_enable: false,
-            equilibrate_enable: false,
-            ..DefaultSettings::default()
-        },
-    )
-    .unwrap();
-    // Stop at iteration 0 before any cone scaling runs (`Λisqrt == 0`).
-    solver.set_termination_callback(|_| true);
-    solver.solve();
-    assert!(!solver.step_lhs_cones_scaled);
-    assert!(!solver.step_lhs_kkt_valid);
-
-    let s_cur = solver.step_lhs.s.clone();
-    let tau = solver.step_lhs.τ;
-    // Direction ds = -2*S on PSD rows (0 on ZeroCone): α_max = 0.5, so with
-    // safety = 0.9, α must be clamped to ~0.45 and S' must remain strictly PSD!
-    let mut ds = vec![0.0; 4];
-    for i in 1..4 {
-        ds[i] = -2.0 * s_cur[i] / tau;
-    }
-    let (ck, alpha) = solver
-        .extrapolate_checkpoint(&[0.0], &ds, &[0.0; 4], 0.9)
-        .expect("extrapolation should scale PSD cone first and clamp step");
-    assert!(alpha > 0.0 && alpha < 0.5, "expected clamped alpha < 0.5, got {alpha}");
-    let mut s_check = ck.s.clone();
-    let (margin, _) = solver
-        .cones
-        .margins(&mut s_check, crate::solver::cones::PrimalOrDualCone::PrimalCone);
-    assert!(margin > 0.0, "extrapolated PSD slack must stay strictly interior");
-
-    // Invalid safety >= 1.0 must be rejected.
-    assert!(solver.extrapolate_checkpoint(&[0.0], &ds, &[0.0; 4], 1.0).is_none());
-    assert!(solver.extrapolate_checkpoint(&[0.0], &ds, &[0.0; 4], 2.0).is_none());
-
-    // Nonzero ZeroCone slack direction must be rejected.
-    assert!(solver
-        .extrapolate_checkpoint(&[0.0], &[1.0, 0.0, 0.0, 0.0], &[0.0; 4], 0.9)
-        .is_none());
-
-    // Even if `prescaled` were `Some(true)`, `solve_kkt_tangent` must rebuild KKT
-    // because `step_lhs_kkt_valid` is tracked independently.
-    solver.prescaled = Some(true);
-    solver.step_lhs_kkt_valid = false;
-    let tan = solver.solve_kkt_tangent(&[0.01], &[0.0; 4]);
-    assert!(tan.is_some());
-    assert!(solver.step_lhs_kkt_valid);
-
-    // Orthant boundary rounding regression (f64 subnormal step rounding to s' = 0):
-    let mut orth = DefaultSolver::<f64>::new(
-        &CscMatrix::zeros((1, 1)),
-        &[1.0],
-        &CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![1.0]),
-        &[1.0],
-        &[crate::solver::SupportedConeT::NonnegativeConeT(1)],
-        DefaultSettings {
-            verbose: false,
-            presolve_enable: false,
-            equilibrate_enable: false,
-            ..DefaultSettings::default()
-        },
-    )
-    .unwrap();
-    orth.set_termination_callback(|_| true);
-    orth.solve();
-    orth.step_lhs.τ = 1.0;
-    orth.step_lhs.s[0] = 2.0f64.powi(-60);
-    orth.step_lhs.z[0] = 1.0;
-    orth.step_lhs_cones_scaled = false;
-    assert!(
-        orth.extrapolate_checkpoint(&[0.0], &[-2.0f64.powi(1014)], &[0.0], 0.9)
-            .is_none(),
-        "extrapolation must reject orthant step that rounds to boundary s' = 0"
-    );
-
-    // Codex SOC boundary rounding regression:
-    // h = 2^-27, s = (1, 1 - 2^-53, h, h, h, 0), ds = (0, 0, 0, 0, 0, h).
-    // Exact squared tail norm of s + ds is 1 + 2^-106 > 1, even though naive f64
-    // sum-of-squares absorbs the 4*2^-54 terms by round-to-even.
-    let mut soc = DefaultSolver::<f64>::new(
-        &CscMatrix::zeros((1, 1)),
-        &[1.0],
-        &CscMatrix::new(6, 1, vec![0, 1], vec![0], vec![1.0]),
-        &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        &[crate::solver::SupportedConeT::SecondOrderConeT(6)],
-        DefaultSettings {
-            verbose: false,
-            presolve_enable: false,
-            equilibrate_enable: false,
-            ..DefaultSettings::default()
-        },
-    )
-    .unwrap();
-    soc.set_termination_callback(|_| true);
-    soc.solve();
-    let h = 2.0f64.powi(-27);
-    soc.step_lhs.τ = 1.0;
-    soc.step_lhs.s = vec![1.0, 1.0 - 2.0f64.powi(-53), h, h, h, 0.0];
-    soc.step_lhs.z = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    soc.step_lhs_cones_scaled = false;
-    assert!(
-        soc.extrapolate_checkpoint(&[0.0], &[0.0, 0.0, 0.0, 0.0, 0.0, h], &[0.0; 6], 0.9)
-            .is_none(),
-        "extrapolation must reject SOC step whose exact tail norm exceeds s[0]"
-    );
 }

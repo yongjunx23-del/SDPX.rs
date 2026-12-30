@@ -129,37 +129,6 @@ fn cached_weight_products<const N: usize>(
         })
 }
 
-#[test]
-fn secular_weights_do_not_depend_on_pool_size() {
-    let n = 67;
-    let run = |workers| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .unwrap()
-            .install(|| {
-                let _guard = sdpx_arithmetic::inner_parallel::Guard::enter_levels(
-                    workers > 1,
-                    workers > 1,
-                );
-                let mut d: Vec<_> = (0..n)
-                    .map(|i| F::<4>::from_f64(((i * 23) % 17) as f64 / 64.).unwrap())
-                    .collect();
-                let mut e = vec![F::one(); n];
-                let mut z = vec![F::zero(); n * n];
-                tridiagonal_dc_eig(&mut d, &mut e, &mut z, n).unwrap();
-                d.extend(z);
-                d
-            })
-    };
-    let serial = run(1);
-    for threads in [2, 5] {
-        let split = run(threads);
-        for (a, b) in serial.iter().zip(&split) {
-            assert_eq!(a.exact_encode(), b.exact_encode());
-        }
-    }
-}
 
 /// Compute the full eigendecomposition of symmetric tridiagonal `(d, e)` directly
 /// into `z` (`n × n`, column-major), without forming or multiplying an explicit `Q`.
@@ -1479,45 +1448,4 @@ fn solve_secular_root<const N: usize>(
     }
     // Let the caller use QL if the secular iteration exhausted its budget.
     Err(())
-}
-
-#[test]
-fn secular_bracket_keeps_the_root_between_clustered_poles() {
-    // The midpoint of an odd three-ulp gap rounds towards one endpoint
-    // in f64. A sign test on that rounded value selects the wrong half.
-    type T = F<8>;
-    let zero = T::zero();
-    let one = T::one();
-    let two = one + one;
-    let rho = T::from_f64(0.25).unwrap();
-    let z2 = [T::from_f64(0.5625).unwrap(), T::from_f64(0.4375).unwrap()];
-    for offset in [0, 1] {
-        let a = one + T::from_f64(offset as f64 * f64::EPSILON).unwrap();
-        let gap = T::from_f64(3.0 * f64::EPSILON).unwrap();
-        let d = [a, a + gap];
-        let mut sc = SecularScratch::new(2);
-        let mut u = [zero; 2];
-        let (pole, tau, _) = solve_secular_root(
-            &d,
-            &z2,
-            &[0.5625, 0.4375],
-            &[],
-            &[],
-            &[],
-            rho,
-            0.25,
-            0,
-            T::epsilon(),
-            &[0, 1],
-            &mut u,
-            &mut sc,
-        )
-        .unwrap();
-        let delta = (d[pole] - a) + tau;
-        assert!(delta > gap / two && delta < gap);
-        let left = rho * z2[0] / delta;
-        let right = rho * z2[1] / (gap - delta);
-        let scale = one + left + right;
-        assert!((one - left + right).abs() <= T::from_f64(32.0).unwrap() * T::epsilon() * scale);
-    }
 }

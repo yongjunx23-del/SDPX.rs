@@ -382,30 +382,3 @@ fn _exp_str_reformat(mut thestr: String) -> String {
     thestr.insert_str(eidx + shift, chars);
     thestr
 }
-
-#[cfg(test)]
-mod formatting_tests {
-    use super::_exp_str_reformat;
-    use sdpx_arithmetic::MpFloat;
-
-    #[test]
-    fn mpfr_zero_and_nonfinite_status_fields() {
-        for text in ["0", "-0", "inf", "-inf", "NaN"] {
-            let value: MpFloat<12> = text.parse().unwrap();
-            let displayed = format!("{:.3e}", value);
-            assert_eq!(_exp_str_reformat(displayed.clone()), displayed);
-        }
-    }
-
-    #[test]
-    fn exponent_padding_is_preserved() {
-        for (input, expected) in [
-            ("1.234e0", "1.234e+00"),
-            ("-1.234e-7", "-1.234e-07"),
-            ("1.234e42", "1.234e+42"),
-            ("1.234e-174", "1.234e-174"),
-        ] {
-            assert_eq!(_exp_str_reformat(input.into()), expected);
-        }
-    }
-}

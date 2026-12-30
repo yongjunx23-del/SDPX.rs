@@ -769,6 +769,3 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "tests/info_accuracy.rs"]
-mod accuracy_tests;

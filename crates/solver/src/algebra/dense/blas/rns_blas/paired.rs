@@ -168,38 +168,47 @@ unsafe fn product_narrow(
     tmp: &mut Vec<i32>,
 ) {
     // NR = 4 keeps 8 accumulator YMMs + 2 A + 2 B = 12 YMMs <= 16 registers
-    // (eliminating register spills on AVX2 / Zen 2), while pre-packing the
-    // right micro-panel interleaves (lo, hi) sequentially in L1D.
+    // (eliminating register spills on AVX2 / Zen 2). Blocking NC = 32 columns
+    // of B outside the 8-row A strip packs each A strip ONCE per 32 columns
+    // instead of once per 4 columns (8x fewer A-pack writes on full tiles!).
     const NR: usize = 4;
+    const NC: usize = 32;
+    const STRIPS: usize = NC / NR;
     let h = k / 2;
     let stride = buf.len() / 2;
     let (a, b) = (&buf[i0 * h..], &buf[j0 * h..]);
     let factor = _mm256_set1_pd(pair.a);
     let other = _mm256_set1_pd(pair.b);
     let a_pack_len = 8 * k;
-    let b_pack_len = 2 * NR * h;
+    let b_strip_len = 2 * NR * h;
+    let b_pack_len = STRIPS * b_strip_len;
     tmp.resize(a_pack_len + b_pack_len, 0);
     let tmp_ptr = tmp.as_mut_ptr();
-    let b_pack_ptr = unsafe { tmp_ptr.add(a_pack_len) };
+    let b_pack_base = unsafe { tmp_ptr.add(a_pack_len) };
     unsafe {
-        for col in (0..n).step_by(NR) {
-            let nc = (n - col).min(NR);
-            // Pre-pack NR columns of B with interleaved (lo[c], hi[c]) per p in 0..h
-            // once per column strip, reused across every 8-row strip of A.
-            let b_base = b.as_ptr().add(col * h);
-            let b_hi_base = b_base.add(stride);
-            for p in 0..h {
-                let dst = b_pack_ptr.add(p * (2 * NR));
-                for c in 0..NR {
-                    let off = c.min(nc - 1) * h + p;
-                    *dst.add(c) = *b_base.add(off);
-                    *dst.add(NR + c) = *b_hi_base.add(off);
+        for col_blk in (0..n).step_by(NC) {
+            let n_blk = (n - col_blk).min(NC);
+            let n_strips = n_blk.div_ceil(NR);
+            // Pre-pack up to NC=32 columns of B once into L2-resident 4-col micro-panels.
+            for s in 0..n_strips {
+                let col = col_blk + s * NR;
+                let nc = (n - col).min(NR);
+                let b_base = b.as_ptr().add(col * h);
+                let b_hi_base = b_base.add(stride);
+                let strip_ptr = b_pack_base.add(s * b_strip_len);
+                for p in 0..h {
+                    let dst = strip_ptr.add(p * (2 * NR));
+                    for c in 0..NR {
+                        let off = c.min(nc - 1) * h + p;
+                        *dst.add(c) = *b_base.add(off);
+                        *dst.add(NR + c) = *b_hi_base.add(off);
+                    }
                 }
             }
             for row in (0..m).step_by(8) {
                 let used = 8.min(m - row);
-                // Pack one strip of the left panel at a time. Only the last
-                // strip can have dummy lanes, never read beyond a column.
+                // Pack this 8-row A strip ONCE and reuse it across all `n_strips` (up to 8)
+                // B micro-panels in the current 32-column block!
                 for z in 0..2 {
                     let origin = a.as_ptr().add(z * stride);
                     for j in (0..h).step_by(4) {
@@ -226,48 +235,52 @@ unsafe fn product_narrow(
                         }
                     }
                 }
-                let mut low = [_mm256_setzero_si256(); NR];
-                let mut high = [_mm256_setzero_si256(); NR];
-                let mut pa = tmp_ptr;
-                let mut pb = b_pack_ptr;
-                for _ in 0..h {
-                    let x = _mm256_loadu_si256(pa.cast());
-                    let y = _mm256_loadu_si256(pa.add(8).cast());
-                    for c in 0..NR {
-                        let l = _mm256_set1_epi32(*pb.add(c));
-                        let r = _mm256_set1_epi32(*pb.add(NR + c));
-                        low[c] = _mm256_add_epi32(low[c], _mm256_madd_epi16(x, l));
-                        high[c] = _mm256_add_epi32(high[c], _mm256_madd_epi16(y, r));
+                for s in 0..n_strips {
+                    let col = col_blk + s * NR;
+                    let nc = (n - col).min(NR);
+                    let mut low = [_mm256_setzero_si256(); NR];
+                    let mut high = [_mm256_setzero_si256(); NR];
+                    let mut pa = tmp_ptr;
+                    let mut pb = b_pack_base.add(s * b_strip_len);
+                    for _ in 0..h {
+                        let x = _mm256_loadu_si256(pa.cast());
+                        let y = _mm256_loadu_si256(pa.add(8).cast());
+                        for c in 0..NR {
+                            let l = _mm256_set1_epi32(*pb.add(c));
+                            let r = _mm256_set1_epi32(*pb.add(NR + c));
+                            low[c] = _mm256_add_epi32(low[c], _mm256_madd_epi16(x, l));
+                            high[c] = _mm256_add_epi32(high[c], _mm256_madd_epi16(y, r));
+                        }
+                        pa = pa.add(16);
+                        pb = pb.add(2 * NR);
                     }
-                    pa = pa.add(16);
-                    pb = pb.add(2 * NR);
-                }
-                for c in 0..nc {
-                    let write = out.as_mut_ptr().add((col + c) * m + row);
-                    // Each product and the sum are exact by table()'s bound.
-                    let combine = |x: __m128i, y: __m128i| {
-                        _mm256_fmadd_pd(
-                            _mm256_cvtepi32_pd(x),
-                            factor,
-                            _mm256_mul_pd(_mm256_cvtepi32_pd(y), other),
-                        )
-                    };
-                    let v = combine(
-                        _mm256_castsi256_si128(low[c]),
-                        _mm256_castsi256_si128(high[c]),
-                    );
-                    let w = combine(
-                        _mm256_extracti128_si256::<1>(low[c]),
-                        _mm256_extracti128_si256::<1>(high[c]),
-                    );
-                    if used == 8 {
-                        _mm256_storeu_pd(write, v);
-                        _mm256_storeu_pd(write.add(4), w);
-                    } else {
-                        let mut rem = [0f64; 8];
-                        _mm256_storeu_pd(rem.as_mut_ptr(), v);
-                        _mm256_storeu_pd(rem.as_mut_ptr().add(4), w);
-                        std::ptr::copy_nonoverlapping(rem.as_ptr(), write, used);
+                    for c in 0..nc {
+                        let write = out.as_mut_ptr().add((col + c) * m + row);
+                        // Each product and the sum are exact by table()'s bound.
+                        let combine = |x: __m128i, y: __m128i| {
+                            _mm256_fmadd_pd(
+                                _mm256_cvtepi32_pd(x),
+                                factor,
+                                _mm256_mul_pd(_mm256_cvtepi32_pd(y), other),
+                            )
+                        };
+                        let v = combine(
+                            _mm256_castsi256_si128(low[c]),
+                            _mm256_castsi256_si128(high[c]),
+                        );
+                        let w = combine(
+                            _mm256_extracti128_si256::<1>(low[c]),
+                            _mm256_extracti128_si256::<1>(high[c]),
+                        );
+                        if used == 8 {
+                            _mm256_storeu_pd(write, v);
+                            _mm256_storeu_pd(write.add(4), w);
+                        } else {
+                            let mut rem = [0f64; 8];
+                            _mm256_storeu_pd(rem.as_mut_ptr(), v);
+                            _mm256_storeu_pd(rem.as_mut_ptr().add(4), w);
+                            std::ptr::copy_nonoverlapping(rem.as_ptr(), write, used);
+                        }
                     }
                 }
             }

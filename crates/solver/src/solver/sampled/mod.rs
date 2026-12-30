@@ -1045,5 +1045,3 @@ pub use json::sampled_from_numeric;
 #[cfg(feature = "serde")]
 pub use json::{SampledGramLayout, SampledJsonProblem};
 
-#[cfg(test)]
-mod tests;

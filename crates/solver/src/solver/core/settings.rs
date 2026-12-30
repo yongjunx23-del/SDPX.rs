@@ -21,7 +21,7 @@ pub(crate) fn rank_memory_bytes(processes: u64) -> Option<u64> {
 
 /// One automatic worker budget for setup, cones and factorization. Respect
 /// the process CPU allocation and an optional Rayon environment limit.
-pub(crate) fn worker_budget(requested: usize) -> usize {
+pub fn worker_budget(requested: usize) -> usize {
     if requested != 0 {
         return requested;
     }

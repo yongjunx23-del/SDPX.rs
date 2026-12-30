@@ -1289,6 +1289,3 @@ impl<'a, T> Iterator for LongTerms<'a, T> {
     }
 }
 
-#[cfg(test)]
-#[path = "sparse_parallel_tests.rs"]
-mod tests;

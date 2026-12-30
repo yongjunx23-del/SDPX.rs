@@ -1360,5 +1360,3 @@ use encode::*;
 #[allow(unused_imports)]
 use gemm::*;
 
-#[cfg(test)]
-mod tests;

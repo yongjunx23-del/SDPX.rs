@@ -108,7 +108,8 @@ int rns_gemm_nt(
     cudaStream_t stream
 );
 
-// Templated unified RNS-SYRK: C (M x M row-major) = A (M x K) * A^T (with optional lower-triangle tiling)
+// Templated unified RNS-SYRK: C (M x M row-major) = A (M x K) * A^T
+// Defaults to `lower_only = true` to activate lower-triangle block tiling for M >= 256!
 template <typename T>
 int rns_syrk(
     RnsContext& ctx,
@@ -116,9 +117,10 @@ int rns_syrk(
     const T* d_A, int ldA,
     T* d_C, int ldC,
     bool use_col32,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool lower_only = true
 ) {
-    return rns_gemm_nt<T>(ctx, M, M, K, d_A, ldA, d_A, ldA, d_C, ldC, false, false, use_col32, stream);
+    return rns_gemm_nt<T>(ctx, M, M, K, d_A, ldA, d_A, ldA, d_C, ldC, false, lower_only, use_col32, stream);
 }
 
 // Legacy helper retained for backward compatibility with existing tests

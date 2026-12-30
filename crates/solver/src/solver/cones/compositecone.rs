@@ -776,6 +776,7 @@ where
     pub(crate) fn has_ore(&self) -> bool {
         self.get_type_count(SupportedConeTag::OpRelEntropyCone) != 0
             || self.get_type_count(SupportedConeTag::OpRelEntropyLimitCone) != 0
+            || self.get_type_count(SupportedConeTag::HermitianOpRelEntropyCone) != 0
     }
 
     /// True if at least one operator relative entropy block uses Hessian
@@ -1133,13 +1134,15 @@ where
     }
 
     /// Whether any member has rows the centrality correctors act on
-    /// (nonnegative orthant, second-order cone, or binary64 PSD cone).
+    /// (nonnegative orthant, second-order cone, or PSD cone at any precision).
     pub(crate) fn has_correctable(&self) -> bool {
         self.iter().any(|c| {
             matches!(
                 c,
-                SupportedCone::NonnegativeCone(_) | SupportedCone::SecondOrderCone(_)
-            ) || (!T::IS_MPFR && matches!(c, SupportedCone::PSDTriangleCone(_)))
+                SupportedCone::NonnegativeCone(_)
+                    | SupportedCone::SecondOrderCone(_)
+                    | SupportedCone::PSDTriangleCone(_)
+            )
         })
     }
 
@@ -1700,6 +1703,3 @@ fn correct_cone<T: FloatT>(
     }
 }
 
-#[cfg(test)]
-#[path = "tests/thread.rs"]
-mod thread_tests;

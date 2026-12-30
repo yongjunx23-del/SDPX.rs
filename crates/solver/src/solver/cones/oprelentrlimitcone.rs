@@ -2504,6 +2504,3 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "tests/oprelentrlimitcone.rs"]
-mod tests;

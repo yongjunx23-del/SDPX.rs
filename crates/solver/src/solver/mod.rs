@@ -10,7 +10,7 @@ pub mod sampled;
 
 pub use crate::solver::cones::{SupportedConeT, SupportedConeT::*};
 pub use crate::solver::core::CoreSettings;
-pub use crate::solver::core::{Checkpoint, IPSolver, SolverStatus};
+pub use crate::solver::core::{worker_budget, Checkpoint, IPSolver, SolverStatus};
 #[cfg(not(test))]
 #[doc(hidden)]
 pub use crate::solver::frontend::PrecompiledSolver;

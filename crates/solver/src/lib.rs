@@ -4,6 +4,7 @@
 
 //Rust hates greek characters
 #![allow(confusable_idents)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 #![warn(missing_docs)]
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");

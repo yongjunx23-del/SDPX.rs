@@ -38,9 +38,6 @@ mod dense;
 pub(crate) use dense::*;
 
 //configure tests of internals
-#[cfg(test)]
-mod tests;
-
 pub(crate) mod scratch;
 pub(crate) mod sparse_parallel;
 

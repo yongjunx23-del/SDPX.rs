@@ -383,6 +383,7 @@ static void run_test_5_dual_smatrix_ipm() {
         {256, 1e-30, 1e-22},
         {512, 1e-44, 1e-22}
     };
+    double b512_cold_pobj = 0.0;
     for (auto tc : mp_cases) {
         sdpxg_settings cfg = sdpxg_default_settings(tc.bits);
         cfg.tol_feas = tc.tf; cfg.tol_gap_abs = tc.tg; cfg.tol_gap_rel = tc.tg;
@@ -396,6 +397,27 @@ static void run_test_5_dual_smatrix_ipm() {
                     res.res_primal, res.res_dual, res.gap_rel, res.solve_time_ms);
         CHECK(res.status == SDPXG_SOLVED && res.res_primal <= tc.tf && res.res_dual <= tc.tf && res.gap_rel <= tc.tg,
               ("Dual S-Matrix Bits" + std::to_string(tc.bits) + " converged to full target precision").c_str());
+        if (tc.bits == 512) b512_cold_pobj = res.obj_primal;
+        sdpxg_destroy(h);
+    }
+
+    // 5e. GPU Progressive-Precision IPM Continuation (Bits256 -> Bits512, tol_feas=1e-44, tol_gap=1e-22)
+    {
+        sdpxg_settings cfg = sdpxg_default_settings(512);
+        cfg.progressive_precision = 1;
+        cfg.tol_feas = 1e-44; cfg.tol_gap_abs = cfg.tol_gap_rel = 1e-22;
+        cfg.max_iter = 100;
+        sdpxg_handle* h = nullptr;
+        sdpxg_result res{};
+        sdpxg_prepare(&d_mp, &cfg, &h);
+        sdpxg_solve(h, &res);
+        double pobj_diff = std::abs(res.obj_primal - b512_cold_pobj) / (std::abs(b512_cold_pobj) + 1.0);
+        std::printf("    Bits512 Progressive (256->512): status=%d iters=%u pobj=%.12e diff=%.2e rp=%.2e rd=%.2e gap=%.2e (%.1f ms)\n",
+                    res.status, res.iterations, res.obj_primal, pobj_diff,
+                    res.res_primal, res.res_dual, res.gap_rel, res.solve_time_ms);
+        CHECK(res.status == SDPXG_SOLVED && res.res_primal <= 1e-44 && res.res_dual <= 1e-44 &&
+              res.gap_rel <= 1e-22 && pobj_diff < 1e-13,
+              "GPU Progressive-Precision Continuation (Bits256 -> Bits512) exact parity");
         sdpxg_destroy(h);
     }
 }
@@ -581,6 +603,25 @@ static void run_test_7_roofline() {
     sdpxg_destroy(h);
 }
 
+// ============================================================================
+// Test 8: Lower-Triangle Block-Tiled SYRK (M=256) + Cone-Sharded Multi-GPU Reduction
+// ============================================================================
+static void run_test_8_tiled_and_multi_gpu() {
+    std::printf("\n=== [8] Lower-Triangle Tiled SYRK (M=256) & Cone-Sharded Multi-GPU Reduction ===\n");
+    int n_gpus = sdpxg_multi_gpu_count();
+    std::printf("    Visible CUDA GPUs: %d\n", n_gpus);
+    for (int prec : {53, 256}) {
+        int gpus_used = 0, shards_used = 0;
+        double max_rel = 1e30;
+        // M = 256 exercises BOTH lower-triangle block tiling (TILE=128) AND 2-shard packed lower-tri reduction!
+        int32_t rc = sdpxg_multi_gpu_syrk_verify(256, 512, prec, 2, &gpus_used, &shards_used, &max_rel);
+        std::printf("    Bits%-3d (M=256, K=512, gpus=%d, shards=%d): max_rel_err=%.2e\n",
+                    prec, gpus_used, shards_used, max_rel);
+        CHECK(rc == SDPXG_OK && shards_used >= 2 && max_rel < (prec == 256 ? 1e-15 : 1e-12),
+              ("Lower-triangle tiled + sharded Multi-GPU SYRK exact parity at Bits" + std::to_string(prec)).c_str());
+    }
+}
+
 int main() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -599,6 +640,7 @@ int main() {
     run_test_5_dual_smatrix_ipm();
     run_test_6_general_conic_sdpxb();
     run_test_7_roofline();
+    run_test_8_tiled_and_multi_gpu();
 
     std::printf("\n===================================================================\n");
     if (g_fails == 0) {

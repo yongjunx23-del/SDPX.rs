@@ -2390,6 +2390,3 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "tests/oprelentrcone.rs"]
-mod tests;

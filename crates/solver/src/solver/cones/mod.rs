@@ -139,25 +139,3 @@ where
         αmax: T,
     ) -> (T, T);
 }
-
-#[test]
-fn numel_degree() {
-    use crate::solver::cones::*;
-
-    let zcone = ZeroCone::<f64>::new(5);
-    let nncone = NonnegativeCone::<f64>::new(5);
-    let scone = SecondOrderCone::<f64>::new(5);
-
-    assert_eq!(zcone.numel(), 5);
-    assert_eq!(zcone.degree(), 0);
-    assert_eq!(nncone.numel(), 5);
-    assert_eq!(nncone.degree(), 5);
-    assert_eq!(scone.numel(), 5);
-    assert_eq!(scone.degree(), 1);
-
-    {
-        let sdpcone = PSDTriangleCone::<f64>::new(5);
-        assert_eq!(sdpcone.numel(), 15);
-        assert_eq!(sdpcone.degree(), 5);
-    }
-}

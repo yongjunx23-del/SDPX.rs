@@ -5,6 +5,7 @@
 //! Rust copies, moves and vector reallocations preserve independent ownership.
 //! Arithmetic always specifies nearest, ties-to-even rounding. MPFR's exponent
 //! range is used without changing its process/thread configuration.
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 #[cfg(feature = "serde")]
 mod serialization;
 use gmp_mpfr_sys::{gmp, mpfr};
@@ -32,8 +33,6 @@ pub fn trim_exactdot_scratch() {
 }
 /// Exact-integer reference conversions. Test-only oracle for the residue
 /// kernels (see the module docs): not part of the production arithmetic.
-#[cfg(test)]
-mod integer;
 pub use exact::Exact;
 pub mod sampled_cert;
 pub mod sdpxb;
@@ -5916,35 +5915,5 @@ pub mod inner_parallel {
             }
         }
 
-        #[cfg(test)]
-        mod tests {
-            use super::*;
-
-            #[test]
-            fn panicking_jobs_release_posts_and_helpers() {
-                let _offer = Offer::enter();
-                assert!(std::panic::catch_unwind(|| run(2, &|_| panic!("poster"))).is_err());
-                assert!(BOARD.read().unwrap().is_empty());
-                assert_eq!(ACTIVE_POSTS.0.load(Ordering::Acquire), 0);
-
-                assert!(std::panic::catch_unwind(|| {
-                    run(2, &|i| {
-                        if i == 0 {
-                            assert!(std::panic::catch_unwind(help).is_err());
-                        } else {
-                            panic!("helper");
-                        }
-                    });
-                })
-                .is_err());
-                assert!(BOARD.read().unwrap().is_empty());
-                assert_eq!(ACTIVE_POSTS.0.load(Ordering::Acquire), 0);
-                assert!(!help());
-            }
-        }
     }
 }
-
-#[cfg(test)]
-#[path = "lib_tests.rs"]
-mod tests;

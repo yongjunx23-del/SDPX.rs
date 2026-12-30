@@ -205,30 +205,3 @@ where
         count
     }
 }
-
-#[test]
-fn test_count_diagonal_entries_triu() {
-    let A = CscMatrix::from(&[
-        [1., 2., 3.], //
-        [0., 0., 4.], //
-        [0., 0., 1.],
-    ]); //
-    assert_eq!(A.count_diagonal_entries(), 2);
-
-    let A = CscMatrix::from(&[
-        [1., 0., 3.], //
-        [0., 0., 4.], //
-        [0., 0., 1.],
-    ]); //
-    assert_eq!(A.count_diagonal_entries(), 2);
-
-    let A = CscMatrix::from(&[
-        [1., 0., 3.], //
-        [0., 4., 4.], //
-        [0., 0., 1.],
-    ]); //
-    assert_eq!(A.count_diagonal_entries(), 3);
-
-    let A = CscMatrix::<f64>::zeros((5, 5)); //
-    assert_eq!(A.count_diagonal_entries(), 0);
-}

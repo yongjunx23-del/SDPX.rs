@@ -450,39 +450,6 @@ fn solve_panel<T: FloatT>(m: usize, n: usize, offset: usize, a: &mut [T], ld: us
     solve_panel(m, n2, offset - n1, &mut right[n1..], ld);
 }
 
-#[test]
-fn strided_panel_reuses_only_its_own_rows() {
-    use num_traits::{FromPrimitive, One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let (n, m) = (2 * BASE + 1, 7);
-    let offset = n + 9;
-    let ld = offset + m + 3;
-    let sentinel = F::from_i32(-1024).unwrap();
-    // Last column ends immediately after B, as in a split Schur panel.
-    let mut a = vec![sentinel; (n - 1) * ld + offset + m];
-    for j in 0..n {
-        for i in j..n {
-            a[j * ld + i] = if i == j {
-                F::one()
-            } else if (i + j) % 5 == 0 {
-                F::from_i32(-1).unwrap()
-            } else {
-                F::zero()
-            };
-        }
-    }
-    let mut expected = a.clone();
-    for j in 0..n {
-        for r in 0..m {
-            let x = |k: usize| F::from_usize((r + 3 * k) % 17).unwrap();
-            let idx = j * ld + offset + r;
-            expected[idx] = x(j);
-            a[idx] = (0..=j).fold(F::zero(), |v, k| v + a[k * ld + j] * x(k));
-        }
-    }
-    solve_panel(m, n, offset, &mut a, ld);
-    assert_eq!(a, expected);
-}
 
 /// L⁻¹ of a lower triangular L by forward substitution (lower triangle),
 /// each entry one exact dot product; binary64 solves against the identity

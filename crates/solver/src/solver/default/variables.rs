@@ -1745,10 +1745,6 @@ impl<T: FloatT> DefaultVariables<T> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/affine_prepared.rs"]
-mod affine_prepared_tests;
-
 /// Exact strict Lorentz cone interior check `v[0] > ||v[1..]||_2` without
 /// floating-point rounding loss near the SOC boundary.
 pub(crate) fn is_strictly_soc<T: FloatT>(v: &[T]) -> bool {

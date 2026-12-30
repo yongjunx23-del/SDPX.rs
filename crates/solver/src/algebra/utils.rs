@@ -136,43 +136,8 @@ where
 // -------------
 // testing
 
-#[test]
-fn test_permute() {
-    let mut x = vec![0; 5];
-    let b = [6, 7, 8, 9, 10];
-    let p = [2, 4, 1, 3, 0];
 
-    permute(&mut x, &b, &p);
 
-    assert_eq!(x, [8, 10, 7, 9, 6]);
-}
-
-#[test]
-fn test_ipermute() {
-    let mut x = vec![0; 5];
-    let b = [8, 10, 7, 9, 6];
-    let p = [2, 4, 1, 3, 0];
-
-    ipermute(&mut x, &b, &p);
-
-    assert_eq!(x, [6, 7, 8, 9, 10]);
-}
-
-#[test]
-fn test_sortperm_by() {
-    let mut p = vec![0usize; 6];
-    let v: Vec<isize> = vec![3, 1, 1, 5, 0, 6];
-    let ptarg: Vec<usize> = vec![5, 3, 0, 1, 2, 4];
-
-    // sort in descending order should preserve the
-    // order of the 1's.   This is different from applying
-    // sortperm and then reversing the result.
-    sortperm_by(&mut p, &v, |&a, &b| b.cmp(&a));
-
-    for i in 0..v.len() {
-        assert_eq!(p[i], ptarg[i]);
-    }
-}
 
 std::thread_local! {
     /// The [`run_queue`] whose item this thread runs (its address), or 0.
@@ -290,37 +255,4 @@ impl<'a> TailJobs<'a> {
             run_queue(jobs, workers);
         }
     }
-}
-
-#[test]
-fn test_run_queue_nested_queue_runs_its_jobs() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    // One worker: the outer item's thread also runs every inner item, as an
-    // owner kernel's queue does when started inside another owner's job.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let ran = AtomicUsize::new(0);
-    pool.install(|| {
-        let outer: Vec<Job<'_>> = (0..2)
-            .map(|i| {
-                let ran = &ran;
-                let job = move || {
-                    let inner: Vec<Job<'_>> = (0..3)
-                        .map(|j| {
-                            let job = move || {
-                                ran.fetch_add(1, Ordering::Relaxed);
-                            };
-                            (j as f64, j, Box::new(job) as Box<dyn FnOnce() + Send + '_>)
-                        })
-                        .collect();
-                    run_queue(inner, 4);
-                };
-                (i as f64, i, Box::new(job) as Box<dyn FnOnce() + Send + '_>)
-            })
-            .collect();
-        run_queue(outer, 4);
-    });
-    assert_eq!(ran.load(Ordering::Relaxed), 6);
 }

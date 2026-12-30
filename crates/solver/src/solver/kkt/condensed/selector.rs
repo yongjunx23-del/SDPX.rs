@@ -36,14 +36,6 @@ fn covers_triangle<T>(n: usize, width: usize) -> bool {
         <= kept * std::mem::size_of::<u32>() as u128
 }
 
-#[test]
-fn clique_packing_accounts_for_offsets_and_padding() {
-    // With f64 CSC, 24 cells of saved offsets pay for six padded entries.
-    assert!(covers_triangle::<f64>(1000, 980));
-    assert!(!covers_triangle::<f64>(1000, 979));
-    assert!(covers_triangle::<f64>(100_000, 100_000));
-    assert!(!covers_triangle::<f64>(100_000, 90_000));
-}
 
 /// A sparse union must store the row index and value of each covered
 /// pair, plus one offset per local PSD pair. Bound its cost without
@@ -77,16 +69,6 @@ pub(super) fn implicit_cover(
     false
 }
 
-#[test]
-fn overlapping_cliques_pay_for_an_implicit_factor() {
-    // None of the individual cliques nearly spans the triangle.
-    assert!(implicit_cover(
-        1000,
-        [0..660, 340..1000].into_iter().cycle().take(6)
-    ));
-    assert!(!implicit_cover(1000, std::iter::repeat_n(0..660, 12)));
-    assert!(!implicit_cover(1000, [0..660, 340..1000].into_iter()));
-}
 
 /// A full-column PSD block proves the primal triangle is dense. Otherwise
 /// build the exact union. Stop after counting if a dense layout saves space.

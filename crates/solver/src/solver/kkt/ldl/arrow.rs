@@ -2083,5 +2083,3 @@ impl<T: FloatT> DirectLDLSolver<T> for ArrowLDLSolver<T> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests;

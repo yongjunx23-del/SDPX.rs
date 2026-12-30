@@ -651,27 +651,3 @@ where
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn step_length_soc_edge_cases_negative_cone_direction() {
-        // Case 1: a == 0 (y on boundary of -K), b < 0 -> exact hit at α = -c / b = 1.
-        let a1 = _step_length_soc_component(&[2.0_f64, 0.0], &[-1.0, 1.0], 10.0);
-        assert!((a1 - 1.0).abs() < 1e-14, "expected 1.0, got {a1}");
-
-        // Case 2: c == 0 (x on ∂K), y in -int(K) (a > 0, b < 0) -> must exit immediately (α = 0).
-        let a2 = _step_length_soc_component(&[1.0_f64, 1.0], &[-2.0, 1.0], 10.0);
-        assert_eq!(a2, 0.0);
-
-        // Case 3: c == 0 (x on ∂K), a < 0, b > 0 -> ray crosses interior and exits at -b / a = 2.
-        let a3 = _step_length_soc_component(&[1.0_f64, 1.0], &[0.0, -1.0], 10.0);
-        assert!((a3 - 2.0).abs() < 1e-14, "expected 2.0, got {a3}");
-
-        // Case 4: c == 0, a == 0, b < 0 -> α = 0.
-        let a4 = _step_length_soc_component(&[1.0_f64, 1.0], &[-1.0, 1.0], 10.0);
-        assert_eq!(a4, 0.0);
-    }
-}

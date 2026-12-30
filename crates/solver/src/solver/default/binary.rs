@@ -164,18 +164,18 @@ fn read_indices(
             count,
             "out of memory allocating .sdpxb index vector",
         )?;
-        out.resize(offset + take, 0usize);
-        let dst = &mut out[offset..offset + take];
+        // Decode directly into uninitialized spare capacity (zero redundant memset).
+        let dst = &mut out.spare_capacity_mut()[..take];
         if index_u32 {
             if in_pool && take >= PAR_THRESHOLD {
                 dst.par_iter_mut()
                     .zip(buf.par_chunks_exact(4))
                     .for_each(|(o, chunk)| {
-                        *o = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
+                        o.write(u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
                     });
             } else {
                 for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(4)) {
-                    *o = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
+                    o.write(u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
                 }
             }
         } else if in_pool && take >= PAR_THRESHOLD {
@@ -183,15 +183,17 @@ fn read_indices(
                 .zip(buf.par_chunks_exact(8))
                 .try_for_each(|(o, chunk)| -> Result<(), SolverError> {
                     let v = u64::from_le_bytes(chunk.try_into().unwrap());
-                    *o = to_usize(v, "CSC index")?;
+                    o.write(to_usize(v, "CSC index")?);
                     Ok(())
                 })?;
         } else {
             for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(8)) {
                 let v = u64::from_le_bytes(chunk.try_into().unwrap());
-                *o = to_usize(v, "CSC index")?;
+                o.write(to_usize(v, "CSC index")?);
             }
         }
+        // SAFETY: all `take` elements in `spare_capacity_mut()[..take]` were initialized above.
+        unsafe { out.set_len(offset + take) };
         offset += take;
     }
     Ok(out)
@@ -230,8 +232,9 @@ fn read_scalars<T: FloatT>(
             count,
             "out of memory allocating .sdpxb scalar vector",
         )?;
-        out.resize(offset + take, T::zero());
-        let dst = &mut out[offset..offset + take];
+        // Decode directly into `MaybeUninit<T>` spare capacity (eliminates 18-34 MiB/chunk zero-init!).
+        // All `T: FloatT` are `Copy` (`f64` / `MpFloat<N>`), so partial initialization on `Err` drops trivially.
+        let dst = &mut out.spare_capacity_mut()[..take];
         match fmt {
             ScalarFormat::F64 => {
                 let decode = |chunk: &[u8]| -> Result<T, &'static str> {
@@ -246,13 +249,13 @@ fn read_scalars<T: FloatT>(
                     dst.par_iter_mut()
                         .zip(buf.par_chunks_exact(8))
                         .try_for_each(|(o, chunk)| -> Result<(), &'static str> {
-                            *o = decode(chunk)?;
+                            o.write(decode(chunk)?);
                             Ok(())
                         })
                         .map_err(bad)?;
                 } else {
                     for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(8)) {
-                        *o = decode(chunk).map_err(bad)?;
+                        o.write(decode(chunk).map_err(bad)?);
                     }
                 }
             }
@@ -265,17 +268,19 @@ fn read_scalars<T: FloatT>(
                     dst.par_iter_mut()
                         .zip(buf.par_chunks_exact(size))
                         .try_for_each(|(o, chunk)| -> Result<(), &'static str> {
-                            *o = decode(chunk)?;
+                            o.write(decode(chunk)?);
                             Ok(())
                         })
                         .map_err(bad)?;
                 } else {
                     for (o, chunk) in dst.iter_mut().zip(buf.chunks_exact(size)) {
-                        *o = decode(chunk).map_err(bad)?;
+                        o.write(decode(chunk).map_err(bad)?);
                     }
                 }
             }
         }
+        // SAFETY: all `take` elements in `spare_capacity_mut()[..take]` were initialized above without error.
+        unsafe { out.set_len(offset + take) };
         offset += take;
     }
     Ok(out)

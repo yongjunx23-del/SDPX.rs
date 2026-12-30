@@ -976,16 +976,18 @@ pub(crate) fn diag_congruence<const N: usize>(
     let split = split_plan(pool, work);
     let count = plan.count();
     let elem_res_bytes: u128 = if plan.bits <= 24 { 3 } else { 4 };
-    let cached_count = (count + CACHE_SPARE_PRIMES).min(primes(plan.bits).len());
-    let full_cache_bytes = (k as u128) * (m as u128) * (cached_count as u128) * elem_res_bytes;
+    // Check budget against REQUIRED prime count first (not speculative +24 spare primes),
+    // so constant matrices that actually fit inside 512 MiB are cached instead of re-encoded
+    // every IPM iteration.
+    let min_cache_bytes = (k as u128) * (m as u128) * (count as u128) * elem_res_bytes;
     let hit = cache_a.lookup_by_plan(plan.bits, count);
     // Avoid allocating multi-gigabyte persistent or ephemeral residue tables
     // (e.g. 512-bit FixedRows or ArrowLDLSolver scalar leaves on large SOCPs):
-    // when a cache miss would exceed 512 MiB, stream row tiles of <= 128 MiB
+    // when even the required primes would exceed 512 MiB, stream row tiles of <= 128 MiB
     // of residues instead so every entry of A is encoded once with bounded RAM.
     const DIAG_CACHE_MAX_BYTES: u128 = 512 << 20;
     const DIAG_TILE_RES_BYTES: u128 = 128 << 20;
-    if hit.is_none() && full_cache_bytes > DIAG_CACHE_MAX_BYTES && plan.bits <= CACHE_MAX_BITS {
+    if hit.is_none() && min_cache_bytes > DIAG_CACHE_MAX_BYTES && plan.bits <= CACHE_MAX_BITS {
         let row_res_bytes = ((m as u128) * (count as u128) * elem_res_bytes).max(1);
         if row_res_bytes > DIAG_TILE_RES_BYTES {
             return false;
@@ -1126,12 +1128,24 @@ fn diag_congruence_raw(
         .max(1);
     const DIAG_OUT_TILE: usize = 256;
     let mut tile_blocks = Vec::new();
+    // Subdivide diagonal upper-triangle blocks to avoid computing ~50% wasted lower-triangle FLOPs.
+    const DIAG_SUB_TILE: usize = 64;
     for c0 in (0..m).step_by(DIAG_OUT_TILE) {
         let c1 = (c0 + DIAG_OUT_TILE).min(m);
         let r_limit = if upper_only { c1 } else { m };
         for r0 in (0..r_limit).step_by(DIAG_OUT_TILE) {
             let r1 = (r0 + DIAG_OUT_TILE).min(r_limit);
-            tile_blocks.push((r0..r1, c0..c1));
+            if upper_only && r0 == c0 && (c1 - c0) > DIAG_SUB_TILE {
+                for sc0 in (c0..c1).step_by(DIAG_SUB_TILE) {
+                    let sc1 = (sc0 + DIAG_SUB_TILE).min(c1);
+                    for sr0 in (r0..sc1).step_by(DIAG_SUB_TILE) {
+                        let sr1 = (sr0 + DIAG_SUB_TILE).min(sc1);
+                        tile_blocks.push((sr0..sr1, sc0..sc1));
+                    }
+                }
+            } else {
+                tile_blocks.push((r0..r1, c0..c1));
+            }
         }
     }
     let largest = tile_blocks
@@ -1362,12 +1376,24 @@ fn diag_congruence_streamed<const N: usize>(
     let outputs = if upper_only { m * (m + 1) / 2 } else { m * m };
     const DIAG_OUT_TILE: usize = 256;
     let mut tile_blocks = Vec::new();
+    // Subdivide diagonal upper-triangle blocks to avoid computing ~50% wasted lower-triangle FLOPs.
+    const DIAG_SUB_TILE: usize = 64;
     for c0 in (0..m).step_by(DIAG_OUT_TILE) {
         let c1 = (c0 + DIAG_OUT_TILE).min(m);
         let r_limit = if upper_only { c1 } else { m };
         for r0 in (0..r_limit).step_by(DIAG_OUT_TILE) {
             let r1 = (r0 + DIAG_OUT_TILE).min(r_limit);
-            tile_blocks.push((r0..r1, c0..c1));
+            if upper_only && r0 == c0 && (c1 - c0) > DIAG_SUB_TILE {
+                for sc0 in (c0..c1).step_by(DIAG_SUB_TILE) {
+                    let sc1 = (sc0 + DIAG_SUB_TILE).min(c1);
+                    for sr0 in (r0..sc1).step_by(DIAG_SUB_TILE) {
+                        let sr1 = (sr0 + DIAG_SUB_TILE).min(sc1);
+                        tile_blocks.push((sr0..sr1, sc0..sc1));
+                    }
+                }
+            } else {
+                tile_blocks.push((r0..r1, c0..c1));
+            }
         }
     }
     let largest = tile_blocks

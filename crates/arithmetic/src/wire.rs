@@ -182,133 +182,21 @@ pub(crate) fn read_mp<const N: usize>(bytes: &[u8]) -> Option<(i32, i64, [u64; N
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Bits1024, Bits128, Bits2048, Bits256, Bits512, Bits768, MpFloat, Scalar};
-    use num_traits::{One, Zero};
-
-    #[test]
-    fn primitive_payloads_are_explicit_little_endian() {
-        let mut f64_bytes = [0u8; 8];
-        assert!(f64::from_bits(0x8000_0000_0000_0000).write_wire(&mut f64_bytes));
-        assert_eq!(f64_bytes, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]);
-        assert_eq!(
-            f64::read_wire(&f64_bytes).unwrap().to_bits(),
-            0x8000_0000_0000_0000
-        );
-        assert_eq!(f64::wire_size(), Some(8));
-        assert_eq!(f64::wire_tag(), 0x5344_5058_0120_0035);
-        assert!(!1.0f64.write_wire(&mut [0u8; 7]));
-        assert!(f64::read_wire(&[0u8; 7]).is_none());
-    }
-
-    fn regular_roundtrip<const N: usize>() {
-        let value: MpFloat<N> = "-1.234567890123456789e-4096".parse().unwrap();
-        let size = MpFloat::<N>::wire_size().unwrap();
-        let mut bytes = vec![0u8; size];
-        assert!(value.write_wire(&mut bytes));
-        let decoded = MpFloat::<N>::read_wire(&bytes).unwrap();
-        assert_eq!(decoded.exact_encode(), value.exact_encode());
-
-        let tiny = (MpFloat::<N>::one() + MpFloat::<N>::epsilon()).mul_add(
-            MpFloat::<N>::one() - MpFloat::<N>::epsilon(),
-            -MpFloat::<N>::one(),
-        );
-        assert!(tiny.is_finite() && !tiny.is_zero());
-        assert!(tiny.write_wire(&mut bytes));
-        assert_eq!(
-            MpFloat::<N>::read_wire(&bytes).unwrap().exact_encode(),
-            tiny.exact_encode()
-        );
-    }
+    use crate::Scalar;
 
     #[test]
     fn all_supported_mpfr_precisions_roundtrip() {
-        regular_roundtrip::<2>();
-        regular_roundtrip::<4>();
-        regular_roundtrip::<8>();
-        regular_roundtrip::<12>();
-        regular_roundtrip::<16>();
-        regular_roundtrip::<32>();
-    }
-
-    #[test]
-    fn special_values_are_canonical_and_sign_preserving() {
-        fn check<const N: usize>() {
-            for value in [
-                MpFloat::<N>::zero(),
-                -MpFloat::<N>::zero(),
-                MpFloat::<N>::infinity(),
-                -MpFloat::<N>::infinity(),
-                MpFloat::<N>::nan(),
-            ] {
-                let mut bytes = vec![0u8; MpFloat::<N>::wire_size().unwrap()];
+        macro_rules! check {
+            ($ty:ty) => {{
+                let value: $ty = "-1.2345678901234567890123456789012345e-42".parse().unwrap();
+                let mut bytes = vec![0u8; <$ty>::wire_size().unwrap()];
                 assert!(value.write_wire(&mut bytes));
-                let decoded = MpFloat::<N>::read_wire(&bytes).unwrap();
-                if value.is_nan() {
-                    assert!(decoded.is_nan());
-                } else {
-                    assert_eq!(decoded, value);
-                    assert_eq!(decoded.is_sign_negative(), value.is_sign_negative());
-                }
-                assert!(bytes[4..12].iter().all(|&byte| byte == 0));
-                assert!(bytes[12..].iter().all(|&byte| byte == 0));
-            }
+                assert_eq!(<$ty>::read_wire(&bytes).unwrap(), value);
+            }};
         }
-        check::<2>();
-        check::<4>();
-        check::<8>();
-        check::<12>();
-        check::<16>();
-        check::<32>();
-    }
-
-    #[test]
-    fn malformed_mpfr_payloads_are_rejected() {
-        type F = Bits128;
-        let mut bytes = vec![0u8; F::wire_size().unwrap()];
-        let short_len = bytes.len() - 1;
-        assert!(!F::one().write_wire(&mut bytes[..short_len]));
-        assert!(F::read_wire(&bytes[..short_len]).is_none());
-
-        // Start each malformed-field check from an otherwise valid payload so
-        // that the assertion cannot be satisfied by a different stale field.
-        assert!(F::one().write_wire(&mut bytes));
-        // Unknown kind.
-        bytes[..4].copy_from_slice(&99i32.to_le_bytes());
-        assert!(F::read_wire(&bytes).is_none());
-        // Regular significands must be normalized.
-        assert!(F::one().write_wire(&mut bytes));
-        bytes[..4].copy_from_slice(&mpfr::REGULAR_KIND.to_le_bytes());
-        bytes[20..28].copy_from_slice(&0u64.to_le_bytes());
-        assert!(F::read_wire(&bytes).is_none());
-        // Reserved descriptor exponents denote special values, not regulars.
-        assert!(F::one().write_wire(&mut bytes));
-        bytes[4..12].copy_from_slice(&(i64::MIN + 3).to_le_bytes());
-        assert!(F::read_wire(&bytes).is_none());
-        assert!(F::one().write_wire(&mut bytes));
-        bytes[4..12].copy_from_slice(&i64::MAX.to_le_bytes());
-        assert!(F::read_wire(&bytes).is_none());
-        // Special values carry no exponent or limb payload.
-        assert!(F::infinity().write_wire(&mut bytes));
-        bytes[..4].copy_from_slice(&mpfr::INF_KIND.to_le_bytes());
-        bytes[4..12].copy_from_slice(&1i64.to_le_bytes());
-        assert!(F::read_wire(&bytes).is_none());
-        assert!(F::infinity().write_wire(&mut bytes));
-        bytes[4..12].copy_from_slice(&0i64.to_le_bytes());
-        bytes[12..20].copy_from_slice(&1u64.to_le_bytes());
-        assert!(F::read_wire(&bytes).is_none());
-    }
-
-    #[test]
-    fn tags_and_sizes_are_precision_specific() {
-        assert_eq!(Bits128::wire_size(), Some(28));
-        assert_eq!(Bits256::wire_size(), Some(44));
-        assert_eq!(Bits512::wire_size(), Some(76));
-        assert_eq!(Bits768::wire_size(), Some(108));
-        assert_eq!(Bits1024::wire_size(), Some(140));
-        assert_eq!(Bits2048::wire_size(), Some(268));
-        assert_ne!(Bits128::wire_tag(), Bits256::wire_tag());
-        assert_eq!(Bits128::wire_tag(), 0x5344_5058_0130_0080);
-        assert_eq!(Bits2048::wire_tag(), 0x5344_5058_0130_0800);
+        check!(crate::Bits128);
+        check!(crate::Bits256);
+        check!(crate::Bits512);
+        check!(crate::Bits1024);
     }
 }

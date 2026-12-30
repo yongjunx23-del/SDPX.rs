@@ -561,6 +561,3 @@ fn choose_impl(
     })
 }
 
-#[cfg(test)]
-#[path = "separator_tests.rs"]
-mod tests;

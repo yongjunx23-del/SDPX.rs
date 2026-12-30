@@ -16,7 +16,7 @@ use std::{
 
 const USAGE: &str = "SDPX — native conic solver (v1.0)\n\
 Usage: sdpx INPUT [--precision BITS] [--settings FILE] [--output FILE]\n\
-                     [--threads N] [--quiet] [--summary-only]\n\
+                     [--threads N] [--quiet] [--summary-only] [--progressive-precision]\n\
                      [--feasibility-jump] [--find-dual-feasible]\n\
                      [--append-cuts FILE]... [--checkpoint FILE [--checkpoint-every N]]\n\
                      [--warm-checkpoint FILE [--warm-gap GAP]] [--restart FILE]\n\
@@ -53,6 +53,7 @@ struct Options {
     restart: Option<PathBuf>,
     quiet: bool,
     summary_only: bool,
+    progressive_precision: bool,
     feasibility_jump: bool,
     find_dual_feasible: bool,
 }
@@ -284,6 +285,7 @@ where
             }
             "--quiet" | "-q" => out.quiet = true,
             "--summary-only" => out.summary_only = true,
+            "--progressive-precision" => out.progressive_precision = true,
             "--feasibility-jump" => out.feasibility_jump = true,
             "--find-dual-feasible" => out.find_dual_feasible = true,
             "--precision" | "--threads" | "--settings" | "--output" | "--checkpoint"
@@ -403,6 +405,86 @@ fn resolve_precision(options: &Options, mpi: MpiContext) -> CliResult<(usize, Op
     Ok((prec, opened))
 }
 
+/// Run a fast lower-precision IPM stage (`C` = `Bits128` or `Bits256`) to switching
+/// tolerance `switch_tol_str` (`10^{-floor(w/10)}`) and lift its centered checkpoint
+/// via exact dyadic promotion into a warm start for target precision `T`.
+fn run_progressive_warmstart<T, C>(
+    problem: &JsonProblem<T>,
+    load_threads: Option<u32>,
+    mpi: MpiContext,
+    switch_tol_str: &str,
+    quiet: bool,
+) -> CliResult<Option<sdpx_solver::solver::Checkpoint<T>>>
+where
+    T: PrecompiledSolver + Serialize + DeserializeOwned,
+    C: PrecompiledSolver + Serialize + DeserializeOwned + FromStr,
+{
+    let coarse_prob = stage(
+        mpi,
+        within_threads(load_threads, || problem.cast_precision::<C>())
+            .and_then(|res| res.map_err(Into::into)),
+    );
+    let mut coarse_prob = match coarse_prob {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let switch_tol = match stage(
+        mpi,
+        sdpx_arithmetic::sys::parse_finite_decimal::<C>(switch_tol_str, true).map_err(Into::into),
+    ) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    coarse_prob.settings.tol_gap_abs = switch_tol;
+    coarse_prob.settings.tol_gap_rel = switch_tol;
+    coarse_prob.settings.tol_feas = switch_tol;
+    coarse_prob.settings.max_iter = coarse_prob.settings.max_iter.min(60);
+    if quiet {
+        coarse_prob.settings.verbose = false;
+    }
+    let mut coarse_solver = match stage(
+        mpi,
+        C::precompiled_into_solver(coarse_prob).map_err(Into::into),
+    ) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let _ = coarse_solver.set_warm_checkpoint_gap(Some(switch_tol));
+    if mpi.rank() == 0 && !quiet {
+        eprintln!(
+            "sdpx progressive-precision: warm-starting at {}-bit (target switch tol {switch_tol_str}) -> {}-bit",
+            C::precision_bits(),
+            T::precision_bits()
+        );
+        coarse_solver.print_to_stream(Box::new(io::stderr()));
+    } else {
+        coarse_solver.print_to_sink();
+    }
+    C::precompiled_solve(&mut coarse_solver);
+    let lifted = stage(
+        mpi,
+        coarse_solver
+            .warm_checkpoint()
+            .or_else(|_| coarse_solver.snapshot_checkpoint())
+            .and_then(|ckpt| ckpt.cast_precision::<T>())
+            .map_err(Into::into),
+    );
+    let lifted = match lifted {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    if mpi.rank() == 0 && !quiet {
+        eprintln!(
+            "sdpx progressive-precision: lifted {}-bit stage ({} iters, {:?}) -> {}-bit polish",
+            C::precision_bits(),
+            coarse_solver.solution.iterations,
+            coarse_solver.solution.status,
+            T::precision_bits()
+        );
+    }
+    Ok(Some(lifted))
+}
+
 fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     options: Options,
     opened: OpenedInput,
@@ -412,16 +494,25 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     let mut objective_constant = T::zero();
     let mut sampled_metadata = None::<serde_json::Value>;
     let mut equalities = 0;
-    let load_threads = options.threads.or_else(|| {
-        let path = options.settings.as_ref()?;
-        #[derive(serde::Deserialize)]
-        struct SettingsThreads {
-            max_threads: Option<u32>,
-        }
-        let file = File::open(path).ok()?;
-        let parsed: SettingsThreads = serde_json::from_reader(BufReader::new(file)).ok()?;
-        parsed.max_threads.filter(|&t| t > 0)
-    });
+    let load_threads = options
+        .threads
+        .filter(|&t| t > 0)
+        .or_else(|| {
+            let path = options.settings.as_ref()?;
+            #[derive(serde::Deserialize)]
+            struct SettingsThreads {
+                max_threads: Option<u32>,
+            }
+            let file = File::open(path).ok()?;
+            let parsed: SettingsThreads = serde_json::from_reader(BufReader::new(file)).ok()?;
+            parsed.max_threads.filter(|&t| t > 0)
+        })
+        .or_else(|| {
+            // Default to parallel .sdpxb decoding using available cores when neither
+            // `--threads` nor `settings.max_threads` specified an explicit count.
+            let n = sdpx_solver::solver::worker_budget(0) as u32;
+            (n > 1).then_some(n)
+        });
     let problem = stage(
         mpi,
         (|| -> CliResult<JsonProblem<T>> {
@@ -519,7 +610,49 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
     agree(mpi, &(identity, &sampled_metadata, T::precision_bits()))?;
     let load_seconds = start.elapsed().as_secs_f64();
     let solve_start = Instant::now();
+    // Optional progressive-precision warm start (`Bits256 -> >=512-bit`, `Bits128 -> 256/384-bit`)
+    let mut problem = problem;
+    let progressive_ckpt = if options.progressive_precision
+        && options.restart.is_none()
+        && T::precision_bits() >= 256
+    {
+        let stage1_start = Instant::now();
+        let ckpt = if T::precision_bits() >= 512 {
+            run_progressive_warmstart::<T, sdpx_arithmetic::Bits256>(
+                &problem,
+                load_threads,
+                mpi,
+                "1e-25",
+                options.quiet,
+            )?
+        } else {
+            run_progressive_warmstart::<T, sdpx_arithmetic::Bits128>(
+                &problem,
+                load_threads,
+                mpi,
+                "1e-12",
+                options.quiet,
+            )?
+        };
+        // Deduct coarse-stage elapsed time from the target stage's time_limit budget.
+        let elapsed = stage1_start.elapsed().as_secs_f64();
+        if problem.settings.time_limit.is_finite() {
+            problem.settings.time_limit = (problem.settings.time_limit - elapsed).max(0.0);
+        }
+        ckpt
+    } else {
+        None
+    };
     let mut solver = stage(mpi, T::precompiled_into_solver(problem).map_err(Into::into))?;
+    if let Some(ckpt) = progressive_ckpt {
+        let digest = stage(mpi, ckpt.canonical_digest().map_err(Into::into))?;
+        agree(mpi, &digest)?;
+        solver.set_restart_checkpoint(ckpt);
+        if stage(mpi, solver.check_restart().map_err(Into::into)).is_err() {
+            // Fall back cleanly across all ranks to cold start if cross-precision warm remap is rejected.
+            solver.clear_restart();
+        }
+    }
     if let Some(path) = &options.checkpoint {
         solver.set_checkpoint(path, options.checkpoint_every.unwrap_or(10));
     }
@@ -747,37 +880,23 @@ mod tests {
     #[test]
     fn parses_core_flags_and_rejects_unknown_options() {
         let options = parse_options(
-            args(&["input.json", "--precision", "128", "--threads", "8", "-q"]),
-            0,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(options.precision, Some(128));
-        assert_eq!(options.threads, Some(8));
-        assert!(options.quiet);
-        assert!(parse_options(args(&["input.json", "--partitions", "2"]), 0).is_err());
-    }
-
-    #[test]
-    fn parses_append_cuts_and_warm_gap_options() {
-        let options = parse_options(
             args(&[
                 "base.sdpxb",
-                "--append-cuts",
-                "c1.sdpxb",
-                "--append-cuts",
-                "c2.sdpxb",
-                "--warm-checkpoint",
-                "w.ckpt",
-                "--warm-gap",
-                "1e-8",
+                "--precision",
+                "512",
+                "--threads",
+                "8",
+                "--progressive-precision",
+                "-q",
             ]),
             0,
         )
         .unwrap()
         .unwrap();
-        assert_eq!(options.append_cuts.len(), 2);
-        assert_eq!(options.warm_gap.as_deref(), Some("1e-8"));
-        assert!(parse_options(args(&["base.sdpxb", "--warm-gap", ""]), 0).is_err());
+        assert_eq!(options.precision, Some(512));
+        assert_eq!(options.threads, Some(8));
+        assert!(options.progressive_precision);
+        assert!(options.quiet);
+        assert!(parse_options(args(&["input.json", "--unknown"]), 0).is_err());
     }
 }

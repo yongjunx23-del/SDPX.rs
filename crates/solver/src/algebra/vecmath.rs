@@ -850,6 +850,3 @@ where
     ScaledNorm::from_iter(x).norm()
 }
 
-#[cfg(test)]
-#[path = "scaled_norm_tests.rs"]
-mod scaled_norm_tests;

@@ -204,6 +204,22 @@ int32_t sdpxg_rns_syrk_mp_bench(
     int* verified_exact
 );
 
+/* === Multi-GPU Cone-Sharded Schur Assembly API === */
+
+/* Query number of visible CUDA devices (>= 1 when GPU available, 0 otherwise) */
+int32_t sdpxg_multi_gpu_count(void);
+
+/* Verify cone-sharded Multi-GPU (or multi-shard on 1 GPU) lower-triangle SYRK + packed reduction */
+int32_t sdpxg_multi_gpu_syrk_verify(
+    int n_shared,
+    int k_total,
+    int prec_bits,
+    int min_shards,
+    int* out_gpus_used,
+    int* out_shards_used,
+    double* out_max_rel_err
+);
+
 #ifdef __cplusplus
 }
 #endif

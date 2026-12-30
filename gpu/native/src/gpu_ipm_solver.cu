@@ -28,6 +28,7 @@
 #include "rns_engine.cuh"
 #include "dense_factor.cuh"
 #include "gpu_cones.cuh"
+#include "multi_gpu.cuh"
 #include "sdpxb_loader.hpp"
 
 #include <cuda_runtime.h>
@@ -275,6 +276,45 @@ __global__ void k_agt_matvec_acc(
     out[j] = Num<T>::fma_v(sign_a, dot, acc);
 }
 
+// Device-side block reduction for exact SOC3 + NN step-to-boundary (64 threads/block => <= 17.4 KiB smem even at 2048-bit!)
+template <typename T>
+__global__ void k_soc3_step_reduce(
+    int n_soc, bool has_nn, T init_alpha,
+    const T* __restrict__ s_soc, const T* __restrict__ ds_soc,
+    const T* __restrict__ z_soc, const T* __restrict__ dz_soc,
+    const T* __restrict__ s_nn,  const T* __restrict__ ds_nn,
+    const T* __restrict__ z_nn,  const T* __restrict__ dz_nn,
+    T* __restrict__ out_partials
+) {
+    __shared__ T smem[64];
+    T local_a = init_alpha;
+    T zero = Num<T>::zero();
+    int stride = gridDim.x * blockDim.x;
+    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n_soc; k += stride) {
+        T ap = soc3_step_to_boundary<T>(&s_soc[3 * k], &ds_soc[3 * k], local_a);
+        if (ap < local_a) local_a = ap;
+        T ad = soc3_step_to_boundary<T>(&z_soc[3 * k], &dz_soc[3 * k], local_a);
+        if (ad < local_a) local_a = ad;
+        if (has_nn) {
+            T dsn = ds_nn[k];
+            if (dsn < zero) { T a = -s_nn[k] / dsn; if (a < local_a) local_a = a; }
+            T dzn = dz_nn[k];
+            if (dzn < zero) { T a = -z_nn[k] / dzn; if (a < local_a) local_a = a; }
+        }
+    }
+    smem[threadIdx.x] = local_a;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            if (smem[threadIdx.x + off] < smem[threadIdx.x]) {
+                smem[threadIdx.x] = smem[threadIdx.x + off];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out_partials[blockIdx.x] = smem[0];
+}
+
 // Recover private du, dz_soc, ds_soc, dz_nn, ds_nn from solved dx_g (and precomputed A_g * dx_g)
 template <typename T>
 __global__ void k_recover_soc3_dir(
@@ -515,6 +555,7 @@ struct DualSMatrixSolver final : public SolverBase {
     T *d_dz_nn = nullptr, *d_ds_nn = nullptr;
     T *d_ds_aff = nullptr, *d_dz_aff = nullptr, *d_ds_nn_aff = nullptr, *d_dz_nn_aff = nullptr;
     T *d_c_soc = nullptr, *d_c_nn = nullptr;
+    T *d_step_partials = nullptr;
     int* d_bad = nullptr;
 
     // Last converged / warm-start HSD state on host
@@ -537,7 +578,7 @@ struct DualSMatrixSolver final : public SolverBase {
         f(d_ag_dx); f(d_du); f(d_dz_soc); f(d_ds_soc);
         f(d_dz_nn); f(d_ds_nn);
         f(d_ds_aff); f(d_dz_aff); f(d_ds_nn_aff); f(d_dz_nn_aff);
-        f(d_c_soc); f(d_c_nn); f(d_bad);
+        f(d_c_soc); f(d_c_nn); f(d_step_partials); f(d_bad);
         kkt.destroy();
         rns.destroy();
         if (stream_comp) { cudaStreamDestroy(stream_comp); stream_comp = nullptr; }
@@ -655,6 +696,7 @@ struct DualSMatrixSolver final : public SolverBase {
         if ((rc = alloc(d_ds_aff, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
         if ((rc = alloc(d_dz_aff, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
         if ((rc = alloc(d_c_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_step_partials, 128)) != SDPXG_OK) return rc;
         if ((rc = alloc(d_bad, 1)) != SDPXG_OK) return rc;
 
         // Upload persistent problem tensors once!
@@ -670,6 +712,167 @@ struct DualSMatrixSolver final : public SolverBase {
         }
         SDPXG_CHK(cudaStreamSynchronize(stream_comp));
         return SDPXG_OK;
+    }
+
+    // Initialize directly from another DualSMatrixSolver<SrcT> via exact scalar casting (for Progressive-Precision GPU IPM!)
+    template <typename SrcT>
+    int32_t init_cast_from(const DualSMatrixSolver<SrcT>& src, const sdpxg_settings& sub_cfg) {
+        cfg = sub_cfg;
+        n_shared = src.n_shared;
+        n_soc    = src.n_soc;
+        m_eq     = src.m_eq;
+        n_tot    = n_shared + m_eq;
+        has_nn   = src.has_nn;
+
+        SDPXG_CHK(cudaSetDevice((int)cfg.device_id));
+        SDPXG_CHK(cudaStreamCreate(&stream_comp));
+        SDPXG_CHK(cudaStreamCreate(&stream_h2d));
+        int rc = rns.init();
+        if (rc != SDPXG_OK) return rc;
+
+        auto cast_vec = [](const std::vector<SrcT>& in, std::vector<T>& out) {
+            out.resize(in.size());
+            for (size_t i = 0; i < in.size(); ++i) out[i] = Num<SrcT>::template cast_to<T>(in[i]);
+        };
+        cast_vec(src.h_q_g, h_q_g);
+        cast_vec(src.h_q_u, h_q_u);
+        cast_vec(src.h_b_eq, h_b_eq);
+        cast_vec(src.h_b_soc, h_b_soc);
+        cast_vec(src.h_a_eq, h_a_eq);
+        cast_vec(src.h_a_shared, h_a_shared);
+        cast_vec(src.h_a_priv_soc, h_a_priv_soc);
+        cast_vec(src.h_a_priv_nn, h_a_priv_nn);
+
+        size_t a_elems = h_a_shared.size();
+        size_t free_vram = 0, total_vram = 0;
+        cudaMemGetInfo(&free_vram, &total_vram);
+        size_t bytes_a = a_elems * sizeof(T);
+        use_ooc = (cfg.out_of_core != 0) || (bytes_a > free_vram / 3);
+        if (use_ooc) {
+            int auto_slab = (int)std::max<size_t>(256, std::min<size_t>(n_soc, (free_vram / 12) / ((size_t)3 * n_shared * sizeof(T) + 1)));
+            slab_cones = (cfg.ooc_slab_cones > 0) ? std::min<int>((int)cfg.ooc_slab_cones, n_soc) : std::min<int>(auto_slab, std::max(1, n_soc / 2));
+            if (slab_cones < 1) slab_cones = 1;
+        } else {
+            slab_cones = n_soc;
+        }
+
+        int K_pad = ((3 * slab_cones + 31) / 32) * 32;
+        auto alloc = [](auto*& ptr, size_t cnt) -> int32_t {
+            if (cnt == 0) return SDPXG_OK;
+            if (cudaMalloc(&ptr, cnt * sizeof(*ptr)) != cudaSuccess) return SDPXG_OOM;
+            return SDPXG_OK;
+        };
+        if ((rc = alloc(d_a_shared[0], (size_t)3 * slab_cones * n_shared)) != SDPXG_OK) return rc;
+        if (use_ooc && (rc = alloc(d_a_shared[1], (size_t)3 * slab_cones * n_shared)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_a_priv_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if (m_eq > 0 && (rc = alloc(d_a_eq, (size_t)m_eq * n_shared)) != SDPXG_OK) return rc;
+        if (has_nn && (rc = alloc(d_a_priv_nn, (size_t)n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_w0, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_v1, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_v2, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_eta, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_lam, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_vunit, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_piv, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_gamma, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_P_mat, (size_t)n_shared * K_pad)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_S_slab, (size_t)n_shared * n_shared)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_K_mat, (size_t)n_tot * n_tot)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_s_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_z_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if (has_nn) {
+            if ((rc = alloc(d_s_nn, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_z_nn, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_h_nn, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_p_nn, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_dz_nn, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_ds_nn, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_ds_nn_aff, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_dz_nn_aff, n_soc)) != SDPXG_OK) return rc;
+            if ((rc = alloc(d_c_nn, n_soc)) != SDPXG_OK) return rc;
+        }
+        if ((rc = alloc(d_f_u, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_h_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_p_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_z_eff, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_u_star, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_rhs_kkt, n_tot)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_sol_kkt, n_tot)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_ag_dx, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_du, n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_dz_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_ds_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_ds_aff, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_dz_aff, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_c_soc, (size_t)3 * n_soc)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_step_partials, 128)) != SDPXG_OK) return rc;
+        if ((rc = alloc(d_bad, 1)) != SDPXG_OK) return rc;
+
+        if (!use_ooc) {
+            SDPXG_CHK(cudaMemcpyAsync(d_a_shared[0], h_a_shared.data(), a_elems * sizeof(T), cudaMemcpyHostToDevice, stream_comp));
+        }
+        SDPXG_CHK(cudaMemcpyAsync(d_a_priv_soc, h_a_priv_soc.data(), (size_t)3 * n_soc * sizeof(T), cudaMemcpyHostToDevice, stream_comp));
+        if (m_eq > 0) SDPXG_CHK(cudaMemcpyAsync(d_a_eq, h_a_eq.data(), (size_t)m_eq * n_shared * sizeof(T), cudaMemcpyHostToDevice, stream_comp));
+        if (has_nn)   SDPXG_CHK(cudaMemcpyAsync(d_a_priv_nn, h_a_priv_nn.data(), (size_t)n_soc * sizeof(T), cudaMemcpyHostToDevice, stream_comp));
+        SDPXG_CHK(cudaStreamSynchronize(stream_comp));
+        return SDPXG_OK;
+    }
+
+    template <typename Stage1T>
+    bool run_progressive_stage1(uint32_t& out_stage1_iters, double& out_stage1_imma_ms) {
+        sdpxg_settings s1_cfg = cfg;
+        s1_cfg.precision_bits = Num<Stage1T>::PREC_BITS;
+        s1_cfg.progressive_precision = 0;
+        double sw_tol = (Num<Stage1T>::PREC_BITS >= 256) ? 1e-22 : 1e-12;
+        s1_cfg.tol_feas = std::max(cfg.tol_feas, sw_tol);
+        s1_cfg.tol_gap_abs = std::max(cfg.tol_gap_abs, sw_tol);
+        s1_cfg.tol_gap_rel = std::max(cfg.tol_gap_rel, sw_tol);
+        s1_cfg.max_iter = std::min(cfg.max_iter, 60u);
+
+        auto s1 = std::make_unique<DualSMatrixSolver<Stage1T>>();
+        if (s1->init_cast_from(*this, s1_cfg) != SDPXG_OK) return false;
+        sdpxg_result s1_res{};
+        int32_t st = s1->solve(&s1_res);
+        out_stage1_iters = s1_res.iterations;
+        out_stage1_imma_ms = s1_res.imma_time_ms;
+        if (!s1->has_warm_state || (st != SDPXG_SOLVED && st != SDPXG_MAX_ITER)) return false;
+
+        // Exact dyadic lift from Stage1T -> target T (zero-extending limbs!)
+        auto lift_vec = [](const std::vector<Stage1T>& in, std::vector<T>& out) {
+            out.resize(in.size());
+            for (size_t i = 0; i < in.size(); ++i) out[i] = Num<Stage1T>::template cast_to<T>(in[i]);
+        };
+        lift_vec(s1->st_xg, st_xg);
+        lift_vec(s1->st_u, st_u);
+        lift_vec(s1->st_zeq, st_zeq);
+        lift_vec(s1->st_ssoc, st_ssoc);
+        lift_vec(s1->st_zsoc, st_zsoc);
+        lift_vec(s1->st_snn, st_snn);
+        lift_vec(s1->st_znn, st_znn);
+        st_tau = Num<Stage1T>::template cast_to<T>(s1->st_tau);
+        st_kappa = Num<Stage1T>::template cast_to<T>(s1->st_kappa);
+
+        // Strict interior guard on lifted cones (avoids boundary singularity on promotion)
+        T eps_floor = Num<T>::scale_pow2(Num<T>::eps(), 16);
+        if (!(st_tau > eps_floor)) st_tau = Num<T>::one();
+        if (!(st_kappa > eps_floor)) st_kappa = eps_floor;
+        for (int k = 0; k < n_soc; ++k) {
+            auto guard_soc3 = [&](T* v) {
+                T norm_t = Num<T>::sqrt_v(v[1] * v[1] + v[2] * v[2]);
+                T margin = v[0] - norm_t;
+                if (!(margin > eps_floor)) {
+                    v[0] = norm_t + Num<T>::max_v(eps_floor, Num<T>::from_f64(1e-12) * (norm_t + Num<T>::one()));
+                }
+            };
+            guard_soc3(&st_ssoc[3 * k]);
+            guard_soc3(&st_zsoc[3 * k]);
+            if (has_nn) {
+                if (!(st_snn[k] > eps_floor)) st_snn[k] = eps_floor;
+                if (!(st_znn[k] > eps_floor)) st_znn[k] = eps_floor;
+            }
+        }
+        has_warm_state = true;
+        return true;
     }
 
     // Helper: compute y_soc = A_g * x_g (handles both resident & OOC!)
@@ -868,14 +1071,17 @@ struct DualSMatrixSolver final : public SolverBase {
         return true;
     }
 
-    // Exact cone + (tau, kappa) step-to-boundary
+    // Exact cone + (tau, kappa) step-to-boundary (uses GPU block reduction for n_soc >= 256!)
+    // Sets `cuda_ok = false` on any CUDA error so the caller can return `SDPXG_CUDA_ERROR`.
     T compute_step_bound(
         const std::vector<T>& s_soc, const std::vector<T>& ds_soc,
         const std::vector<T>& z_soc, const std::vector<T>& dz_soc,
         const std::vector<T>& s_nn,  const std::vector<T>& ds_nn,
         const std::vector<T>& z_nn,  const std::vector<T>& dz_nn,
-        const T& tau, const T& dtau, const T& kappa, const T& dkappa
-    ) const {
+        const T& tau, const T& dtau, const T& kappa, const T& dkappa,
+        bool& cuda_ok
+    ) {
+        cuda_ok = true;
         T alpha = Num<T>::one();
         T zero = Num<T>::zero();
         if (dtau < zero) {
@@ -885,6 +1091,32 @@ struct DualSMatrixSolver final : public SolverBase {
         if (dkappa < zero) {
             T a = -kappa / dkappa;
             if (a < alpha) alpha = a;
+        }
+        if (n_soc >= 256 && d_step_partials != nullptr) {
+            auto chk = [&](cudaError_t e) -> bool {
+                if (e != cudaSuccess) { cuda_ok = false; return false; }
+                return true;
+            };
+            if (!chk(cudaMemcpyAsync(d_ds_soc, ds_soc.data(), (size_t)3 * n_soc * sizeof(T), cudaMemcpyHostToDevice, stream_comp))) return zero;
+            if (!chk(cudaMemcpyAsync(d_dz_soc, dz_soc.data(), (size_t)3 * n_soc * sizeof(T), cudaMemcpyHostToDevice, stream_comp))) return zero;
+            if (has_nn) {
+                if (!chk(cudaMemcpyAsync(d_ds_nn, ds_nn.data(), (size_t)n_soc * sizeof(T), cudaMemcpyHostToDevice, stream_comp))) return zero;
+                if (!chk(cudaMemcpyAsync(d_dz_nn, dz_nn.data(), (size_t)n_soc * sizeof(T), cudaMemcpyHostToDevice, stream_comp))) return zero;
+            }
+            int blocks = std::min((n_soc + 63) / 64, 128);
+            k_soc3_step_reduce<T><<<blocks, 64, 0, stream_comp>>>(
+                n_soc, has_nn, alpha,
+                d_s_soc, d_ds_soc, d_z_soc, d_dz_soc,
+                d_s_nn, d_ds_nn, d_z_nn, d_dz_nn,
+                d_step_partials);
+            if (!chk(cudaPeekAtLastError())) return zero;
+            std::vector<T> partials((size_t)blocks);
+            if (!chk(cudaMemcpyAsync(partials.data(), d_step_partials, (size_t)blocks * sizeof(T), cudaMemcpyDeviceToHost, stream_comp))) return zero;
+            if (!chk(cudaStreamSynchronize(stream_comp))) return zero;
+            for (int b = 0; b < blocks; ++b) {
+                if (partials[b] < alpha) alpha = partials[b];
+            }
+            return (alpha < zero) ? zero : alpha;
         }
         for (int k = 0; k < n_soc; ++k) {
             T ap = soc3_step_to_boundary<T>(&s_soc[3 * k], &ds_soc[3 * k], alpha);
@@ -903,7 +1135,23 @@ struct DualSMatrixSolver final : public SolverBase {
         if (!out_result) return SDPXG_INVALID_ARG;
         auto t_start = std::chrono::steady_clock::now();
         double imma_ms = 0.0;
+        uint32_t stage1_iters = 0;
         kkt.reset_backoff();
+
+        // Optional GPU Progressive-Precision IPM Continuation (`Bits128/256 -> target` via exact dyadic lift!)
+        if (cfg.progressive_precision != 0 && !has_warm_state) {
+            if constexpr (Num<T>::PREC_BITS >= 512) {
+                double s1_imma = 0.0;
+                if (run_progressive_stage1<Bits256>(stage1_iters, s1_imma)) {
+                    imma_ms += s1_imma;
+                }
+            } else if constexpr (Num<T>::PREC_BITS >= 256) {
+                double s1_imma = 0.0;
+                if (run_progressive_stage1<Bits128>(stage1_iters, s1_imma)) {
+                    imma_ms += s1_imma;
+                }
+            }
+        }
 
         // Initialize HSD state (warm start if loaded, else canonical central point s=z=e, tau=kappa=1)
         std::vector<T> x_g(n_shared, Num<T>::zero());
@@ -1164,7 +1412,9 @@ struct DualSMatrixSolver final : public SolverBase {
                                dxg_a, du_a, dzeq_a, dzs_a, dss_a, dznn_a, dsnn_a, dtau_a, dkap_a)) {
                 final_status = SDPXG_NUMERICAL_ERROR; break;
             }
-            T alpha_aff = compute_step_bound(s_soc, dss_a, z_soc, dzs_a, s_nn, dsnn_a, z_nn, dznn_a, tau, dtau_a, kappa, dkap_a);
+            bool step_cuda_ok = true;
+            T alpha_aff = compute_step_bound(s_soc, dss_a, z_soc, dzs_a, s_nn, dsnn_a, z_nn, dznn_a, tau, dtau_a, kappa, dkap_a, step_cuda_ok);
+            if (!step_cuda_ok) return SDPXG_CUDA_ERROR;
             T one_m = Num<T>::one() - Num<T>::from_f64(0.99) * alpha_aff;
             T sigma = one_m * one_m * one_m;
             T s_lo = Num<T>::from_f64(1e-6), s_hi = Num<T>::from_f64(0.999);
@@ -1198,7 +1448,8 @@ struct DualSMatrixSolver final : public SolverBase {
                                dxg, du_v, dzeq, dzs, dss, dznn, dsnn, dtau_v, dkap_v)) {
                 final_status = SDPXG_NUMERICAL_ERROR; break;
             }
-            T alpha = compute_step_bound(s_soc, dss, z_soc, dzs, s_nn, dsnn, z_nn, dznn, tau, dtau_v, kappa, dkap_v);
+            T alpha = compute_step_bound(s_soc, dss, z_soc, dzs, s_nn, dsnn, z_nn, dznn, tau, dtau_v, kappa, dkap_v, step_cuda_ok);
+            if (!step_cuda_ok) return SDPXG_CUDA_ERROR;
 
             // 7. Gondzio Multiple Centrality Correctors (reuses SAME GPU factor!)
             uint32_t max_gondzio = std::min<uint32_t>(cfg.gondzio_max_corr, 4u);
@@ -1237,7 +1488,8 @@ struct DualSMatrixSolver final : public SolverBase {
                 if (!solve_hsd_dir(h_comb, d_kap_try, c_soc_try, c_nn_try,
                                    dxg_t, du_t, dzeq_t, dzs_t, dss_t, dznn_t, dsnn_t, dtau_t, dkap_t)) break;
 
-                T alpha_t = compute_step_bound(s_soc, dss_t, z_soc, dzs_t, s_nn, dsnn_t, z_nn, dznn_t, tau, dtau_t, kappa, dkap_t);
+                T alpha_t = compute_step_bound(s_soc, dss_t, z_soc, dzs_t, s_nn, dsnn_t, z_nn, dznn_t, tau, dtau_t, kappa, dkap_t, step_cuda_ok);
+                if (!step_cuda_ok) return SDPXG_CUDA_ERROR;
                 if (alpha_t >= Num<T>::from_f64(1.01) * alpha) {
                     alpha = alpha_t;
                     dxg = std::move(dxg_t); du_v = std::move(du_t); dzeq = std::move(dzeq_t);
@@ -1294,7 +1546,7 @@ struct DualSMatrixSolver final : public SolverBase {
         double solve_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
         out_result->status              = final_status;
-        out_result->iterations          = iter_done;
+        out_result->iterations          = stage1_iters + iter_done;
         out_result->precision_bits      = Num<T>::PREC_BITS;
         out_result->active_precond_tier = (uint32_t)kkt.active_tier;
         out_result->obj_primal          = last_pobj;
@@ -1304,7 +1556,7 @@ struct DualSMatrixSolver final : public SolverBase {
         out_result->gap_rel             = last_gap;
         out_result->solve_time_ms       = solve_ms;
         out_result->imma_time_ms        = imma_ms;
-        double syrk_flops = 2.0 * (double)n_shared * (double)n_shared * (double)(3 * n_soc) * (double)(iter_done + 1);
+        double syrk_flops = 2.0 * (double)n_shared * (double)n_shared * (double)(3 * n_soc) * (double)(stage1_iters + iter_done + 1);
         out_result->effective_tflops    = (imma_ms > 0.0) ? (syrk_flops / (imma_ms * 1e9)) : 0.0;
 
         T inv_tau = (tau > Num<T>::zero()) ? (Num<T>::one() / tau) : Num<T>::one();
@@ -2275,6 +2527,122 @@ int32_t sdpxg_load_checkpoint(sdpxg_handle* handle, const char* ckpt_path) {
 
 void sdpxg_destroy(sdpxg_handle* handle) {
     delete handle;
+}
+
+int32_t sdpxg_multi_gpu_count(void) {
+    int cnt = 0;
+    if (cudaGetDeviceCount(&cnt) != cudaSuccess) return 0;
+    return cnt;
+}
+
+} // extern "C"
+
+template <typename T>
+static int32_t verify_multi_gpu_syrk_t(
+    int n_shared, int k_total, int min_shards,
+    int* out_gpus_used, int* out_shards_used, double* out_max_rel_err
+) {
+    using namespace sdpxg;
+    if (n_shared <= 0 || k_total <= 0 || min_shards < 1) return SDPXG_INVALID_ARG;
+    if ((uint64_t)n_shared > 16384ULL || (uint64_t)k_total > (1ULL << 24)) return SDPXG_INVALID_ARG;
+
+    int prev_dev = 0;
+    if (cudaGetDevice(&prev_dev) != cudaSuccess) return SDPXG_CUDA_ERROR;
+    if (cudaSetDevice(0) != cudaSuccess) return SDPXG_CUDA_ERROR;
+
+    std::vector<T> h_P((size_t)n_shared * (size_t)k_total);
+    for (int i = 0; i < n_shared; ++i) {
+        for (int k = 0; k < k_total; ++k) {
+            double v = ((double)(((i * 19 + k * 37) % 101) - 50)) * 0.03125;
+            h_P[(size_t)i * k_total + k] = Num<T>::from_f64(v);
+        }
+    }
+
+    // 1. Reference single-device full lower-triangle SYRK on device 0
+    RnsContext ref_rns;
+    int rc = ref_rns.init();
+    if (rc != SDPXG_OK) { cudaSetDevice(prev_dev); return rc; }
+    T *d_P_ref = nullptr, *d_S_ref = nullptr, *d_S_mgpu = nullptr;
+    if (cudaMalloc(&d_P_ref, h_P.size() * sizeof(T)) != cudaSuccess ||
+        cudaMalloc(&d_S_ref, (size_t)n_shared * n_shared * sizeof(T)) != cudaSuccess ||
+        cudaMalloc(&d_S_mgpu, (size_t)n_shared * n_shared * sizeof(T)) != cudaSuccess) {
+        if (d_P_ref) cudaFree(d_P_ref);
+        if (d_S_ref) cudaFree(d_S_ref);
+        if (d_S_mgpu) cudaFree(d_S_mgpu);
+        cudaSetDevice(prev_dev);
+        return SDPXG_OOM;
+    }
+    if (cudaMemcpy(d_P_ref, h_P.data(), h_P.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
+        rc = SDPXG_CUDA_ERROR;
+    }
+    if (rc == SDPXG_OK) {
+        rc = rns_syrk<T>(ref_rns, n_shared, k_total, d_P_ref, k_total, d_S_ref, n_shared, false, 0, true);
+    }
+    if (rc == SDPXG_OK && cudaDeviceSynchronize() != cudaSuccess) rc = SDPXG_CUDA_ERROR;
+
+    // 2. Cone-sharded Multi-GPU (or multi-shard) packed lower-triangle reduction onto device 0
+    MultiGpuSchurAssembler<T> mgpu;
+    if (rc == SDPXG_OK) rc = mgpu.init(n_shared, k_total, min_shards);
+    if (rc == SDPXG_OK) rc = mgpu.assemble_sharded_from_host(h_P.data(), k_total, d_S_mgpu, n_shared, false);
+
+    double max_rel = 1e30;
+    if (rc == SDPXG_OK) {
+        std::vector<T> h_ref((size_t)n_shared * n_shared), h_got((size_t)n_shared * n_shared);
+        if (cudaSetDevice(0) != cudaSuccess ||
+            cudaMemcpy(h_ref.data(), d_S_ref, h_ref.size() * sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h_got.data(), d_S_mgpu, h_got.size() * sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            rc = SDPXG_CUDA_ERROR;
+        } else {
+            max_rel = 0.0;
+            for (int i = 0; i < n_shared && rc == SDPXG_OK; ++i) {
+                for (int j = 0; j <= i; ++j) {
+                    const T& got_ij = h_got[(size_t)i * n_shared + j];
+                    const T& ref_ij = h_ref[(size_t)i * n_shared + j];
+                    if (!Num<T>::is_finite(got_ij) || !Num<T>::is_finite(ref_ij)) {
+                        rc = SDPXG_NUMERICAL_ERROR;
+                        max_rel = 1e30;
+                        break;
+                    }
+                    T diff = Num<T>::abs(got_ij - ref_ij);
+                    T denom = Num<T>::max_v(Num<T>::one(), Num<T>::abs(ref_ij));
+                    double r = Num<T>::to_f64(diff / denom);
+                    if (!std::isfinite(r)) {
+                        rc = SDPXG_NUMERICAL_ERROR;
+                        max_rel = 1e30;
+                        break;
+                    }
+                    if (r > max_rel) max_rel = r;
+                }
+            }
+            if (rc == SDPXG_OK) {
+                if (out_gpus_used) *out_gpus_used = mgpu.n_gpus_used;
+                if (out_shards_used) *out_shards_used = (int)mgpu.shards.size();
+                if (out_max_rel_err) *out_max_rel_err = max_rel;
+            }
+        }
+    }
+
+    cudaSetDevice(0);
+    cudaFree(d_P_ref);
+    cudaFree(d_S_ref);
+    cudaFree(d_S_mgpu);
+    cudaSetDevice(prev_dev);
+    return rc;
+}
+
+extern "C" {
+
+int32_t sdpxg_multi_gpu_syrk_verify(
+    int n_shared, int k_total, int prec_bits, int min_shards,
+    int* out_gpus_used, int* out_shards_used, double* out_max_rel_err
+) {
+    switch (prec_bits) {
+        case 53:  return verify_multi_gpu_syrk_t<double>(n_shared, k_total, min_shards, out_gpus_used, out_shards_used, out_max_rel_err);
+        case 128: return verify_multi_gpu_syrk_t<sdpxg::Bits128>(n_shared, k_total, min_shards, out_gpus_used, out_shards_used, out_max_rel_err);
+        case 256: return verify_multi_gpu_syrk_t<sdpxg::Bits256>(n_shared, k_total, min_shards, out_gpus_used, out_shards_used, out_max_rel_err);
+        case 512: return verify_multi_gpu_syrk_t<sdpxg::Bits512>(n_shared, k_total, min_shards, out_gpus_used, out_shards_used, out_max_rel_err);
+        default:  return SDPXG_UNSUPPORTED;
+    }
 }
 
 } // extern "C"

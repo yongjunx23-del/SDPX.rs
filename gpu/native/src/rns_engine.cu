@@ -132,13 +132,20 @@ static RnsContext g_default_ctx;
 // ============================================================================
 
 __constant__ Fp64CrtConstants c_fp64_crt;
-static bool g_fp64_crt_inited = false;
+static bool g_fp64_crt_inited[64] = {};
 
 static int ensure_fp64_crt_constants() {
-    if (!g_fp64_crt_inited) {
+    int dev = 0;
+    SDPXG_CHECK_CUDA(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 64) {
         Fp64CrtConstants host_c = build_fp64_crt_constants();
         SDPXG_CHECK_CUDA(cudaMemcpyToSymbol(c_fp64_crt, &host_c, sizeof(Fp64CrtConstants)));
-        g_fp64_crt_inited = true;
+        return SDPXG_OK;
+    }
+    if (!g_fp64_crt_inited[dev]) {
+        Fp64CrtConstants host_c = build_fp64_crt_constants();
+        SDPXG_CHECK_CUDA(cudaMemcpyToSymbol(c_fp64_crt, &host_c, sizeof(Fp64CrtConstants)));
+        g_fp64_crt_inited[dev] = true;
     }
     return SDPXG_OK;
 }
@@ -673,8 +680,7 @@ int run_batched_imma_packed(
 // 4. Unified `rns_gemm_nt<T>` Driver (FP64 + All `MpFloat<L>` Widths!)
 // ============================================================================
 
-template <>
-int rns_gemm_nt<double>(
+static int rns_gemm_nt_f64_flat(
     RnsContext& ctx,
     int M, int N, int K,
     const double* d_A, int ldA,
@@ -749,8 +755,42 @@ int rns_gemm_nt<double>(
     return (cudaPeekAtLastError() == cudaSuccess) ? SDPXG_OK : SDPXG_CUDA_ERROR;
 }
 
+template <>
+int rns_gemm_nt<double>(
+    RnsContext& ctx,
+    int M, int N, int K,
+    const double* d_A, int ldA,
+    const double* d_B, int ldB,
+    double* d_C, int ldC,
+    bool accumulate_sub,
+    bool lower_only,
+    bool use_col32,
+    cudaStream_t stream
+) {
+    // Lower-triangle block-tiled SYRK for M >= 256: skips all strictly upper-triangular blocks
+    // (saves 25%..44% IMMA FLOPs AND cuts d_C32 / d_Cres peak scratch VRAM by 4x..64x!).
+    if (lower_only && d_A == d_B && M == N && ldA == ldB && M >= 256) {
+        constexpr int TILE = 128;
+        for (int i0 = 0; i0 < M; i0 += TILE) {
+            int mb = std::min(TILE, M - i0);
+            for (int j0 = 0; j0 <= i0; j0 += TILE) {
+                int nb = std::min(TILE, M - j0);
+                int rc = rns_gemm_nt_f64_flat(
+                    ctx, mb, nb, K,
+                    d_A + (size_t)i0 * ldA, ldA,
+                    d_A + (size_t)j0 * ldA, ldA,
+                    d_C + (size_t)i0 * ldC + j0, ldC,
+                    accumulate_sub, (i0 == j0), use_col32, stream);
+                if (rc != SDPXG_OK) return rc;
+            }
+        }
+        return SDPXG_OK;
+    }
+    return rns_gemm_nt_f64_flat(ctx, M, N, K, d_A, ldA, d_B, ldB, d_C, ldC, accumulate_sub, lower_only, use_col32, stream);
+}
+
 template <int L>
-static int rns_gemm_nt_mp_impl(
+static int rns_gemm_nt_mp_flat(
     RnsContext& ctx,
     int M, int N, int K,
     const MpFloat<L>* d_A, int ldA,
@@ -836,6 +876,38 @@ static int rns_gemm_nt_mp_impl(
         ctx.d_Cres, ctx.d_ea, ctx.d_eb, d_C, ldC, accumulate_sub, lower_only);
 
     return (cudaPeekAtLastError() == cudaSuccess) ? SDPXG_OK : SDPXG_CUDA_ERROR;
+}
+
+template <int L>
+static int rns_gemm_nt_mp_impl(
+    RnsContext& ctx,
+    int M, int N, int K,
+    const MpFloat<L>* d_A, int ldA,
+    const MpFloat<L>* d_B, int ldB,
+    MpFloat<L>* d_C, int ldC,
+    bool accumulate_sub,
+    bool lower_only,
+    bool use_col32,
+    cudaStream_t stream
+) {
+    if (lower_only && d_A == d_B && M == N && ldA == ldB && M >= 256) {
+        constexpr int TILE = 128;
+        for (int i0 = 0; i0 < M; i0 += TILE) {
+            int mb = std::min(TILE, M - i0);
+            for (int j0 = 0; j0 <= i0; j0 += TILE) {
+                int nb = std::min(TILE, M - j0);
+                int rc = rns_gemm_nt_mp_flat<L>(
+                    ctx, mb, nb, K,
+                    d_A + (size_t)i0 * ldA, ldA,
+                    d_A + (size_t)j0 * ldA, ldA,
+                    d_C + (size_t)i0 * ldC + j0, ldC,
+                    accumulate_sub, (i0 == j0), use_col32, stream);
+                if (rc != SDPXG_OK) return rc;
+            }
+        }
+        return SDPXG_OK;
+    }
+    return rns_gemm_nt_mp_flat<L>(ctx, M, N, K, d_A, ldA, d_B, ldB, d_C, ldC, accumulate_sub, lower_only, use_col32, stream);
 }
 
 // Explicit template instantiations for ALL supported GPU multi-precision widths (128..2048 bits)!
@@ -991,14 +1063,14 @@ static int32_t bench_real_mp_syrk_t(
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, ev0, ev1);
 
-    // Verify 4x4 corner against full-precision host MpFloat<L> exact dot product!
+    // Verify 4x4 lower-triangle corner against full-precision host MpFloat<L> exact dot product!
     std::vector<T> h_C((size_t)d_cols * d_cols);
     SDPXG_CHECK_CUDA(cudaMemcpy(h_C.data(), d_C, h_C.size() * sizeof(T), cudaMemcpyDeviceToHost));
     int ok = 1;
     int chk = std::min(4, d_cols);
     double tol = ldexp(1.0, -(std::min(64 * L - 16, 1000)));
     for (int i = 0; i < chk && ok; ++i) {
-        for (int j = 0; j < chk && ok; ++j) {
+        for (int j = 0; j <= i && ok; ++j) {
             T ref = T::zero(false);
             for (int k = 0; k < k_rows; ++k) {
                 ref = mp_add(ref, mp_mul(h_A[(size_t)i * k_rows + k], h_A[(size_t)j * k_rows + k]));

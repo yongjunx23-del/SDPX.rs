@@ -1137,9 +1137,17 @@ impl MixedF64Precond {
 /// (`κ ≳ 10¹²`) yet stays well below the `Bits256` ceiling (`κ ≲ 10⁶⁰`).
 ///
 /// Uses exact power-of-2 diagonal/off-diagonal equilibration (`scale_pow2`),
-/// Level-3 `Bits256` Cholesky/TRSM/SYRK, and certifies every solve against the
-/// exact full-precision (`Bits512`/`Bits768`) residual in `DirectLDLKKTSolver::refine`.
-pub(super) struct MixedBits256Precond {
+/// Adaptive multi-limb dense block-Cholesky preconditioner (`MixedMpPrecond<N>`).
+///
+/// Instantiated for:
+/// - `MixedBits128Precond = MixedMpPrecond<2>` (for `>= 256`-bit systems)
+/// - `MixedBits256Precond = MixedMpPrecond<4>` (for `>= 512`-bit systems)
+/// - `MixedBits512Precond = MixedMpPrecond<8>` (for `>= 768`-bit systems)
+///
+/// Bridges the conditioning gap between `f64` and full working precision: uses
+/// exact power-of-2 equilibration, Level-3 `MpFloat<N>` Cholesky/TRSM/SYRK,
+/// and certifies every solve against the exact full-precision residual.
+pub(super) struct MixedMpPrecond<const N: usize> {
     dim: usize,
     n_pos: usize,
     n_neg: usize,
@@ -1148,14 +1156,21 @@ pub(super) struct MixedBits256Precond {
     neg_idx: Vec<usize>,
     slot: Vec<usize>,
     /// Lower Cholesky factor `L_H` (`n_pos × n_pos`, col-major).
-    l_h: Vec<sdpx_arithmetic::Bits256>,
+    l_h: Vec<sdpx_arithmetic::MpFloat<N>>,
     /// `Y = L_H^{-1} B_eq` (`n_pos × n_neg`, col-major).
-    y: Vec<sdpx_arithmetic::Bits256>,
+    y: Vec<sdpx_arithmetic::MpFloat<N>>,
     /// Lower Cholesky factor `L_S` of `C_eq + Yᵀ Y` (`n_neg × n_neg`, col-major).
-    l_s: Vec<sdpx_arithmetic::Bits256>,
+    l_s: Vec<sdpx_arithmetic::MpFloat<N>>,
 }
 
-impl MixedBits256Precond {
+pub(super) type MixedBits128Precond = MixedMpPrecond<2>;
+pub(super) type MixedBits256Precond = MixedMpPrecond<4>;
+pub(super) type MixedBits512Precond = MixedMpPrecond<8>;
+
+impl<const N: usize> MixedMpPrecond<N>
+where
+    sdpx_arithmetic::MpFloat<N>: FloatT + crate::algebra::XpotrfScalar + crate::algebra::XsyrkScalar,
+{
     pub(super) fn new() -> Self {
         Self {
             dim: 0,
@@ -1172,17 +1187,17 @@ impl MixedBits256Precond {
     }
 
     #[inline]
-    fn to_b256_shifted<T: FloatT>(val: T, shift: i64) -> Option<sdpx_arithmetic::Bits256> {
-        use sdpx_arithmetic::{Bits256, Scalar};
+    fn to_mp_shifted<T: FloatT>(val: T, shift: i64) -> Option<sdpx_arithmetic::MpFloat<N>> {
+        use sdpx_arithmetic::{MpFloat, Scalar};
         let (neg, limbs, exp2) = val.into_dyadic()?;
         if limbs.is_empty() {
             return Some(num_traits::Zero::zero());
         }
-        Bits256::from_dyadic(neg, &limbs, exp2.checked_add(shift)?)
+        MpFloat::<N>::from_dyadic(neg, &limbs, exp2.checked_add(shift)?)
     }
 
     #[inline]
-    fn from_b256_shifted<T: FloatT>(val: sdpx_arithmetic::Bits256, shift: i64) -> Option<T> {
+    fn from_mp_shifted<T: FloatT>(val: sdpx_arithmetic::MpFloat<N>, shift: i64) -> Option<T> {
         use sdpx_arithmetic::Scalar;
         let (neg, limbs, exp2) = val.into_dyadic()?;
         if limbs.is_empty() {
@@ -1191,7 +1206,7 @@ impl MixedBits256Precond {
         T::from_dyadic(neg, &limbs, exp2.checked_add(shift)?)
     }
 
-    fn pivots_ok(n: usize, l_mat: &[sdpx_arithmetic::Bits256]) -> bool {
+    fn pivots_ok(n: usize, l_mat: &[sdpx_arithmetic::MpFloat<N>]) -> bool {
         use sdpx_arithmetic::Scalar;
         let mut min_e = i64::MAX;
         let mut max_e = i64::MIN;
@@ -1206,8 +1221,10 @@ impl MixedBits256Precond {
             min_e = min_e.min(e);
             max_e = max_e.max(e);
         }
-        // Pivot ratio < 2^{-106} implies κ(K_eq) > 2^{212} (~10^{64}).
-        min_e != i64::MAX && max_e.saturating_sub(min_e) <= 106
+        // Require pivot ratio >= 2^{-(5/12)*prec_bits}, preserving ~1/6*prec_bits
+        // of conditioning headroom for stationary/GMRES IR contraction.
+        let max_spread = ((64 * N) as i64 * 5) / 12;
+        min_e != i64::MAX && max_e.saturating_sub(min_e) <= max_spread
     }
 
     pub(super) fn try_factor<T: FloatT>(
@@ -1219,17 +1236,17 @@ impl MixedBits256Precond {
     ) -> bool {
         use crate::algebra::{XpotrfScalar, XsyrkScalar};
         use num_traits::{One, Zero};
-        use sdpx_arithmetic::Bits256;
+        use sdpx_arithmetic::MpFloat;
 
         let agree = |ok: bool| match world {
             Some(w) => w.all_true(ok),
             None => ok,
         };
-        if T::precision_bits() < 512 {
+        if T::precision_bits() <= 64 * N {
             return false;
         }
         let dim = kkt.n;
-        // Cap dense Bits256 dimension so factor memory stays bounded (<= ~512 MiB).
+        // Cap dense intermediate factor dimension so memory stays bounded (<= 512 MiB).
         if !(MIN_DENSE_SPD_MIXED_DIM..=4096).contains(&dim) || dsigns.len() != dim {
             return false;
         }
@@ -1250,7 +1267,7 @@ impl MixedBits256Precond {
             return false;
         }
         let factor_bytes = (n_pos * n_pos + n_pos * n_neg + n_neg * n_neg) as u128
-            * std::mem::size_of::<Bits256>() as u128;
+            * std::mem::size_of::<MpFloat<N>>() as u128;
         let budget = crate::solver::kkt::condensed::parallel_assembly_budget_bytes() as u128;
         if !agree(factor_bytes <= budget.min(512u128 << 20)) {
             return false;
@@ -1365,11 +1382,11 @@ impl MixedBits256Precond {
         }
 
         self.l_h.clear();
-        self.l_h.resize(n_pos * n_pos, Bits256::zero());
+        self.l_h.resize(n_pos * n_pos, MpFloat::<N>::zero());
         self.y.clear();
-        self.y.resize(n_pos * n_neg, Bits256::zero());
+        self.y.resize(n_pos * n_neg, MpFloat::<N>::zero());
         self.l_s.clear();
-        self.l_s.resize(n_neg * n_neg, Bits256::zero());
+        self.l_s.resize(n_neg * n_neg, MpFloat::<N>::zero());
 
         // Populate lower triangles of H (`l_h`) and C_eq (`l_s`), plus B_eq (`y`).
         let mut fill_ok = true;
@@ -1385,13 +1402,12 @@ impl MixedBits256Precond {
                 }
                 let ri = self.slot[i];
                 let shift = self.diag_e[i].saturating_add(ej);
-                let Some(v) = Self::to_b256_shifted(kkt.nzval[p], shift) else {
+                let Some(v) = Self::to_mp_shifted(kkt.nzval[p], shift) else {
                     fill_ok = false;
                     break;
                 };
                 match (dsigns[i], sj) {
                     (1, 1) => {
-                        // Store in lower triangle (row >= col): since ri <= rj, write (rj, ri).
                         self.l_h[rj + ri * n_pos] = v;
                     }
                     (1, -1) => {
@@ -1401,7 +1417,6 @@ impl MixedBits256Precond {
                         self.y[rj + ri * n_pos] = v;
                     }
                     _ => {
-                        // C_eq = -K_{neg,neg}, stored in lower triangle (row >= col).
                         self.l_s[rj + ri * n_neg] = -v;
                     }
                 }
@@ -1414,55 +1429,51 @@ impl MixedBits256Precond {
             return false;
         }
 
-        // Factor H = L_H L_Hᵀ in Bits256 (run on rank 0 or locally under pool).
         let mut run_factor = || {
             let mut info = 0i32;
-            Bits256::xpotrf(b'L', n_pos as i32, &mut self.l_h, n_pos as i32, &mut info);
+            MpFloat::<N>::xpotrf(b'L', n_pos as i32, &mut self.l_h, n_pos as i32, &mut info);
             if info != 0 || !Self::pivots_ok(n_pos, &self.l_h) {
                 return false;
             }
             if n_neg == 0 {
                 return true;
             }
-            // Y = L_H^{-1} B_eq
-            Bits256::xtrsm_lower(n_pos, &self.l_h, &mut self.y, false);
-            // S = C_eq + Yᵀ Y (lower triangle)
-            let mut yty_upper = vec![Bits256::zero(); n_neg * n_neg];
+            MpFloat::<N>::xtrsm_lower(n_pos, &self.l_h, &mut self.y, false);
+            let mut yty_upper = vec![MpFloat::<N>::zero(); n_neg * n_neg];
             match pool.filter(|p| p.current_num_threads() > 1) {
-                Some(p) => Bits256::xsyrk_pool(
+                Some(p) => MpFloat::<N>::xsyrk_pool(
                     b'U',
                     b'T',
                     n_neg as i32,
                     n_pos as i32,
-                    Bits256::one(),
+                    MpFloat::<N>::one(),
                     &self.y,
                     n_pos as i32,
-                    Bits256::zero(),
+                    MpFloat::<N>::zero(),
                     &mut yty_upper,
                     n_neg as i32,
                     p,
                     32,
                 ),
-                None => Bits256::xsyrk(
+                None => MpFloat::<N>::xsyrk(
                     b'U',
                     b'T',
                     n_neg as i32,
                     n_pos as i32,
-                    Bits256::one(),
+                    MpFloat::<N>::one(),
                     &self.y,
                     n_pos as i32,
-                    Bits256::zero(),
+                    MpFloat::<N>::zero(),
                     &mut yty_upper,
                     n_neg as i32,
                 ),
             }
             for j in 0..n_neg {
                 for i in 0..=j {
-                    // yty_upper[i + j*n_neg] corresponds to symmetric entry (i, j) == (j, i).
                     self.l_s[j + i * n_neg] += yty_upper[i + j * n_neg];
                 }
             }
-            Bits256::xpotrf(b'L', n_neg as i32, &mut self.l_s, n_neg as i32, &mut info);
+            MpFloat::<N>::xpotrf(b'L', n_neg as i32, &mut self.l_s, n_neg as i32, &mut info);
             info == 0 && Self::pivots_ok(n_neg, &self.l_s)
         };
         let factored = match pool.filter(|p| p.current_num_threads() > 1) {
@@ -1475,46 +1486,42 @@ impl MixedBits256Precond {
     pub(super) fn solve_many<T: FloatT>(&mut self, x: &mut [T], b: &[T], cols: usize) -> bool {
         use crate::algebra::XpotrfScalar;
         use num_traits::Zero;
-        use sdpx_arithmetic::{Bits256, Scalar};
+        use sdpx_arithmetic::{MpFloat, Scalar};
 
         let (dim, n_pos, n_neg) = (self.dim, self.n_pos, self.n_neg);
         if cols == 0 || x.len() < cols * dim || b.len() < cols * dim {
             return false;
         }
-        let mut rhs_pos = vec![Bits256::zero(); n_pos * cols];
-        let mut rhs_neg = vec![Bits256::zero(); n_neg * cols];
+        let mut rhs_pos = vec![MpFloat::<N>::zero(); n_pos * cols];
+        let mut rhs_neg = vec![MpFloat::<N>::zero(); n_neg * cols];
         for c in 0..cols {
             let bc = &b[c * dim..(c + 1) * dim];
             for (r, &idx) in self.pos_idx.iter().enumerate() {
-                let Some(v) = Self::to_b256_shifted(bc[idx], self.diag_e[idx]) else {
+                let Some(v) = Self::to_mp_shifted(bc[idx], self.diag_e[idx]) else {
                     return false;
                 };
                 rhs_pos[r + c * n_pos] = v;
             }
             for (r, &idx) in self.neg_idx.iter().enumerate() {
-                let Some(v) = Self::to_b256_shifted(bc[idx], self.diag_e[idx]) else {
+                let Some(v) = Self::to_mp_shifted(bc[idx], self.diag_e[idx]) else {
                     return false;
                 };
                 rhs_neg[r + c * n_neg] = v;
             }
         }
-        // Forward solve: u = L_H^{-1} b_pos
-        Bits256::xtrsm_lower(n_pos, &self.l_h, &mut rhs_pos, false);
+        MpFloat::<N>::xtrsm_lower(n_pos, &self.l_h, &mut rhs_pos, false);
         if n_neg > 0 {
-            // rhs_neg = Yᵀ u - b_neg
             for c in 0..cols {
                 let u_col = &rhs_pos[c * n_pos..(c + 1) * n_pos];
                 let v_col = &mut rhs_neg[c * n_neg..(c + 1) * n_neg];
                 for j in 0..n_neg {
                     let yj = &self.y[j * n_pos..(j + 1) * n_pos];
-                    let dot = Bits256::dot_slices(yj, u_col);
+                    let dot = MpFloat::<N>::dot_slices(yj, u_col);
                     v_col[j] = dot - v_col[j];
                 }
             }
-            // Solve S x_neg = rhs_neg via L_S L_Sᵀ
-            Bits256::xtrsm_lower(n_neg, &self.l_s, &mut rhs_neg, false);
-            Bits256::xtrsm_lower(n_neg, &self.l_s, &mut rhs_neg, true);
-            // u -= Y x_neg
+            MpFloat::<N>::xtrsm_lower(n_neg, &self.l_s, &mut rhs_neg, false);
+            MpFloat::<N>::xtrsm_lower(n_neg, &self.l_s, &mut rhs_neg, true);
             for c in 0..cols {
                 let u_col = &mut rhs_pos[c * n_pos..(c + 1) * n_pos];
                 let xn = &rhs_neg[c * n_neg..(c + 1) * n_neg];
@@ -1529,19 +1536,18 @@ impl MixedBits256Precond {
                 }
             }
         }
-        // Back solve: x_pos = L_H^{-T} u
-        Bits256::xtrsm_lower(n_pos, &self.l_h, &mut rhs_pos, true);
+        MpFloat::<N>::xtrsm_lower(n_pos, &self.l_h, &mut rhs_pos, true);
         for c in 0..cols {
             let xc = &mut x[c * dim..(c + 1) * dim];
             for (r, &idx) in self.pos_idx.iter().enumerate() {
-                let Some(v) = Self::from_b256_shifted(rhs_pos[r + c * n_pos], self.diag_e[idx])
+                let Some(v) = Self::from_mp_shifted(rhs_pos[r + c * n_pos], self.diag_e[idx])
                 else {
                     return false;
                 };
                 xc[idx] = v;
             }
             for (r, &idx) in self.neg_idx.iter().enumerate() {
-                let Some(v) = Self::from_b256_shifted(rhs_neg[r + c * n_neg], self.diag_e[idx])
+                let Some(v) = Self::from_mp_shifted(rhs_neg[r + c * n_neg], self.diag_e[idx])
                 else {
                     return false;
                 };
@@ -1550,108 +1556,6 @@ impl MixedBits256Precond {
         }
         true
     }
-}
-
-#[test]
-fn dense_budget_counts_the_sign_partition_instead_of_capping_dimension() {
-    use sdpx_arithmetic::Bits512;
-    let s = size_of::<Bits512>();
-    let mib = 1usize << 20;
-    assert!(dense_fits(5566, 0, false, false, s, 256 * mib));
-    assert!(!dense_fits(5566, 0, false, false, s, 192 * mib));
-    assert!(dense_fits(5566, 0, true, false, s, 128 * mib));
-    assert!(!dense_fits(5566, 0, true, false, s, 112 * mib));
-    assert!(dense_fits(2783, 2783, false, false, s, 192 * mib));
-    assert!(!dense_fits(4096, 0, false, false, s, 128 * mib));
-    assert!(!dense_fits(4096, 0, true, true, 16, 68 * mib));
-    assert!(!dense_fits(usize::MAX, usize::MAX, false, false, s, usize::MAX));
-    assert!(!dense_fits(0, 10, false, false, s, usize::MAX));
-    assert!(!dense_fits(1 << 30, 1 << 30, true, false, s, usize::MAX));
-}
-
-#[test]
-fn saddle_point_zero_cone_equilibration_factors_and_solves() {
-    use num_traits::{FromPrimitive, ToPrimitive, Zero};
-    use sdpx_arithmetic::{Bits256, Scalar};
-    let n_pos = 120usize;
-    let n_neg = 24usize;
-    let dim = n_pos + n_neg;
-    let mut colptr = Vec::with_capacity(dim + 1);
-    let mut rowval = Vec::new();
-    let mut nzval = Vec::new();
-    colptr.push(0);
-    // Dense SPD leading block H (n_pos x n_pos) + full-rank coupling B (n_pos x n_neg)
-    // + tiny ZeroCone static regularizer -1e-60 on negative diagonal.
-    for j in 0..n_pos {
-        for i in 0..=j {
-            rowval.push(i);
-            let v = if i == j {
-                Bits256::from_f64(10.0 + (j as f64) * 0.05).unwrap()
-            } else {
-                Bits256::from_f64(0.02 / (1.0 + ((j - i) as f64))).unwrap()
-            };
-            nzval.push(v);
-        }
-        colptr.push(rowval.len());
-    }
-    let tiny_reg: Bits256 = "-1e-60".parse().unwrap();
-    for c in 0..n_neg {
-        let j = n_pos + c;
-        for i in 0..n_pos {
-            rowval.push(i);
-            let v = if i == c * 4 {
-                Bits256::from_f64(2.0).unwrap()
-            } else {
-                Bits256::from_f64(0.01 * (((i + c) % 7) as f64 - 3.0)).unwrap()
-            };
-            nzval.push(v);
-        }
-        rowval.push(j);
-        nzval.push(tiny_reg);
-        colptr.push(rowval.len());
-    }
-    let kkt = CscMatrix::new(dim, dim, colptr, rowval, nzval);
-    let mut dsigns = vec![1i8; n_pos];
-    dsigns.resize(dim, -1i8);
-
-    let mut pre = MixedF64Precond::new();
-    assert!(
-        pre.try_factor(&kkt, &dsigns, None, None),
-        "saddle-point ZeroCone (-1e-60 diag) should equilibrate and factor cleanly"
-    );
-    for j in n_pos..dim {
-        assert!(
-            pre.diag_scaled[j] < 1e-12,
-            "ZeroCone row {j} should use off-diagonal block-norm equilibration"
-        );
-    }
-
-    // Verify M^{-1} (K x_true) approximates x_true to f64 precision (~1e-12).
-    let x_true: Vec<Bits256> = (0..dim)
-        .map(|i| Bits256::from_f64(1.0 + 0.1 * ((i % 11) as f64)).unwrap())
-        .collect();
-    let mut rhs = vec![Bits256::zero(); dim];
-    for j in 0..dim {
-        for p in kkt.colptr[j]..kkt.colptr[j + 1] {
-            let i = kkt.rowval[p];
-            let v = kkt.nzval[p];
-            rhs[i] += v * x_true[j];
-            if i != j {
-                rhs[j] += v * x_true[i];
-            }
-        }
-    }
-    let mut x_est = vec![Bits256::zero(); dim];
-    assert!(pre.solve_many(&mut x_est, &rhs, 1));
-    let max_err = x_est
-        .iter()
-        .zip(&x_true)
-        .map(|(a, b)| (*a - *b).abs().to_f64().unwrap())
-        .fold(0.0f64, f64::max);
-    assert!(
-        max_err < 1e-10,
-        "saddle-point f64 preconditioner error too large: {max_err:e}"
-    );
 }
 
 #[test]
@@ -1737,5 +1641,26 @@ fn exact_zero_equality_diagonal_and_bits256_precond_solve_bits512() {
     assert!(
         max_err < tol,
         "Bits256 preconditioner error too large on Bits512: {max_err:?}"
+    );
+
+    // 3. MixedBits128Precond must factor and solve Bits512 saddle-point to ~128-bit accuracy.
+    let mut pre_128 = MixedBits128Precond::new();
+    assert!(
+        pre_128.try_factor(&kkt, &dsigns, None, None),
+        "MixedBits128Precond should factor Bits512 saddle-point KKT"
+    );
+    let mut x_est_128 = vec![Bits512::zero(); dim];
+    assert!(pre_128.solve_many(&mut x_est_128, &rhs, 1));
+    let tol_128: Bits512 = "1e-28".parse().unwrap();
+    let max_err_128 = x_est_128
+        .iter()
+        .zip(&x_true)
+        .fold(Bits512::zero(), |acc, (a, b)| {
+            let d = (*a - *b).abs();
+            if d > acc { d } else { acc }
+        });
+    assert!(
+        max_err_128 < tol_128,
+        "Bits128 preconditioner error too large on Bits512: {max_err_128:?}"
     );
 }

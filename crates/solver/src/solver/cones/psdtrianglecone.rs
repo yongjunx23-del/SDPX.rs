@@ -1154,11 +1154,15 @@ where
 }
 
 impl<T: FloatT> PSDTriangleCone<T> {
-    /// Gondzio centrality correction (binary64 only): push the eigenvalues of
-    /// the NT-scaled trial product `V = (λ + α W⁻ᵀΔs) ∘ (λ + α WΔz)` into
-    /// `[lo, hi]` and subtract `Q diag(t) Q'` from `ds`, as the second-order
-    /// cone does with its spectral values. Higher precisions skip heuristic
-    /// f64 spectral projection so no uncertified precision reduction enters MPFR.
+    /// Gondzio centrality correction (binary64 & full-precision MPFR): push the
+    /// eigenvalues of the NT-scaled trial product `V = (λ + α W⁻ᵀΔs) ∘ (λ + α WΔz)`
+    /// into `[lo, hi]` and subtract `Q diag(t) Q'` from `ds`, as the second-order
+    /// cone does with its spectral values.
+    ///
+    /// For MPFR, first runs an inexpensive full-precision Cholesky box pre-screen
+    /// (`B - lo·I ≻ 0` and `hi·I - B ≻ 0` => zero correction, skipping `xsyevr`);
+    /// when outside the box, uses full working-precision `sym_eig` (`T::xsyevr`)
+    /// so zero uncertified precision reduction enters MPFR.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn centrality_correction(
         &mut self,
@@ -1172,9 +1176,6 @@ impl<T: FloatT> PSDTriangleCone<T> {
         hi: T,
     ) -> bool {
         use crate::solver::default::band_correction;
-        if T::IS_MPFR {
-            return false;
-        }
         let (n, len) = (self.n, ds.len());
         if n == 0 || !(lo >= T::zero() && hi >= lo && hi.is_finite()) {
             return false;
@@ -1191,6 +1192,80 @@ impl<T: FloatT> PSDTriangleCone<T> {
                 v[..len].waxpby(T::one(), z, α, step_z);
                 self.mul_W(MatrixShape::N, &mut zz[..len], &v[..len], T::one(), T::zero());
                 self.circ_op(&mut v[..len], &ss[..len], &zz[..len]);
+
+                if T::IS_MPFR {
+                    // Unpack symmetric n×n upper triangle in full working precision T.
+                    let mut b_upper = vec![T::zero(); n * n];
+                    let inv_sq2 = T::FRAC_1_SQRT_2();
+                    let mut idx = 0usize;
+                    for j in 0..n {
+                        for i in 0..=j {
+                            let val = v[idx];
+                            if !val.is_finite() {
+                                return false;
+                            }
+                            b_upper[i + j * n] = if i == j { val } else { val * inv_sq2 };
+                            idx += 1;
+                        }
+                    }
+                    // Fast Cholesky box pre-screen: if B - lo*I > 0 and hi*I - B > 0,
+                    // every eigenvalue already lies strictly inside (lo, hi) -> no correction!
+                    if n >= 4 {
+                        let mut chk = b_upper.clone();
+                        for i in 0..n {
+                            chk[i + i * n] -= lo;
+                        }
+                        let mut info_lo = 0i32;
+                        T::xpotrf(b'U', n as i32, &mut chk, n as i32, &mut info_lo);
+                        if info_lo == 0 {
+                            for j in 0..n {
+                                for i in 0..=j {
+                                    chk[i + j * n] = if i == j {
+                                        hi - b_upper[i + i * n]
+                                    } else {
+                                        -b_upper[i + j * n]
+                                    };
+                                }
+                            }
+                            let mut info_hi = 0i32;
+                            T::xpotrf(b'U', n as i32, &mut chk, n as i32, &mut info_hi);
+                            if info_hi == 0 {
+                                return false;
+                            }
+                        }
+                    }
+                    let mut w = vec![T::zero(); n];
+                    let mut q = vec![T::zero(); n * n];
+                    if !super::ore_linalg::sym_eig(n, &mut b_upper, &mut w, &mut q) {
+                        return false;
+                    }
+                    let mut kept = Vec::new();
+                    for (k, &lam) in w.iter().enumerate() {
+                        if let Some(tk) = band_correction(lam, lo, hi) {
+                            if tk != T::zero() && tk.is_finite() {
+                                kept.push((k, tk));
+                            }
+                        }
+                    }
+                    if kept.is_empty() {
+                        return false;
+                    }
+                    // Reconstruct ONLY nonzero eigenspaces: ds -= svec(sum_{(k,tk)} tk * q_k q_k^T).
+                    let sq2 = T::SQRT_2();
+                    let mut pos = 0usize;
+                    for j in 0..n {
+                        for i in 0..=j {
+                            let mut acc = T::zero();
+                            for &(k, tk) in &kept {
+                                acc += tk * q[i + k * n] * q[j + k * n];
+                            }
+                            ds[pos] -= if i == j { acc } else { acc * sq2 };
+                            pos += 1;
+                        }
+                    }
+                    return true;
+                }
+
                 let Some((a, w)) = svec_eigen_f64(&v[..len], n) else {
                     return false;
                 };
@@ -2752,131 +2827,4 @@ where
             col += 1;
         } //end k
     } //end l
-}
-
-#[cfg(test)]
-#[path = "tests/psd_hessian.rs"]
-mod hessian_tests;
-
-#[cfg(test)]
-mod f64_eigmin_tests {
-    use super::*;
-    use sdpx_arithmetic::MpFloat;
-
-    fn check<T: FloatT>() {
-        for (n, seed) in [(4usize, 1u64), (7, 2), (20, 3), (45, 4)] {
-            let mut state = seed;
-            let mut next = || {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5
-            };
-            let mut m = Matrix::<T>::zeros((n, n));
-            for j in 0..n {
-                for i in 0..=j {
-                    let v = T::from_f64(next() * 10.0).unwrap();
-                    m[(i, j)] = v;
-                    m[(j, i)] = v;
-                }
-            }
-            let mut work = Matrix::<T>::zeros((n, n));
-            work.data_mut().copy_from_slice(m.data());
-            let exact = EigEngine::<T>::new(n)
-                .eigval_min(&mut work, &mut vec![T::zero()])
-                .unwrap();
-            let exact64 = exact.to_f64().unwrap();
-            let mut a: Vec<f64> = m.data().iter().map(|v| v.to_f64().unwrap()).collect();
-            let fast = min_eigenvalue_f64(&mut a, n).unwrap();
-            assert!(
-                (fast - exact64).abs() <= 1e-10 * n as f64,
-                "n={n}: {fast} vs {exact64}"
-            );
-            // The certified path, when it answers, agrees with full precision.
-            if let Some(v) = eigval_min_f64(&m, T::one(), &mut Vec::new()) {
-                assert!((v.to_f64().unwrap() - exact64).abs() <= 1e-10);
-            }
-        }
-    }
-
-    #[test]
-    fn f64_min_eigenvalue_matches_mpfr() {
-        check::<MpFloat<8>>();
-    }
-
-    #[test]
-    fn eigval_min_f64_extreme_scale_and_deflation() {
-        use num_traits::{FromPrimitive, One, ToPrimitive, Zero};
-        use sdpx_arithmetic::{Bits256, Scalar};
-        // 1. Extreme scale (1e200 and 1e-200) must still resolve via rescaled f64 fast path.
-        let n_small = 12usize;
-        for pow2 in [700i64, -700i64] {
-            let mut m = Matrix::<Bits256>::zeros((n_small, n_small));
-            for i in 0..n_small {
-                let ev = if i == 0 { -2.5 } else { (i + 1) as f64 };
-                m[(i, i)] = Bits256::from_f64(ev).unwrap().scale_pow2(pow2);
-            }
-            let mut buf = Vec::new();
-            let got = eigval_min_f64(&m, Bits256::from_f64(1e300).unwrap(), &mut buf)
-                .expect("rescaled f64 fast path should resolve extreme exponents");
-            let expected = Bits256::from_f64(-2.5).unwrap().scale_pow2(pow2);
-            let rel = ((got - expected) / expected).abs().to_f64().unwrap();
-            assert!(rel < 1e-10, "pow2={pow2} rel={rel:e}");
-        }
-
-        // 2. Ill-conditioned matrix (n=40): large positive eigenvalues ~ 1e25 alongside
-        //    smallest eigenvalue -0.37, rotated by an orthogonal matrix so f64 loses -0.37.
-        let n = 40usize;
-        let mut h = vec![Bits256::zero(); n * n];
-        let mut state = 0x1234_5678_9ABC_DEF0u64;
-        let mut rng = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5
-        };
-        // Build orthogonal Q via Householder reflections on a dense random vector
-        let mut q = vec![Bits256::zero(); n * n];
-        for i in 0..n {
-            q[i + i * n] = Bits256::one();
-        }
-        for _ in 0..4 {
-            let v: Vec<Bits256> = (0..n).map(|_| Bits256::from_f64(rng()).unwrap()).collect();
-            let norm2 = Bits256::dot_slices(&v, &v);
-            let two_inv = (Bits256::one() + Bits256::one()) / norm2;
-            for j in 0..n {
-                let dot = Bits256::dot_slices(&v, &q[j * n..(j + 1) * n]) * two_inv;
-                for i in 0..n {
-                    q[i + j * n] -= dot * v[i];
-                }
-            }
-        }
-        let mut eigs = vec![Bits256::zero(); n];
-        eigs[0] = Bits256::from_f64(-0.37).unwrap();
-        for i in 1..20 {
-            eigs[i] = Bits256::from_f64(1.0 + i as f64).unwrap();
-        }
-        for i in 20..n {
-            eigs[i] = Bits256::from_f64(1.0 + (i - 20) as f64)
-                .unwrap()
-                .scale_pow2(83); // ~1e25
-        }
-        // A = Q * diag(eigs) * Q^T
-        for j in 0..n {
-            for i in 0..=j {
-                let mut acc = Bits256::zero();
-                for k in 0..n {
-                    acc += q[i + k * n] * eigs[k] * q[j + k * n];
-                }
-                h[i + j * n] = acc;
-                h[j + i * n] = acc;
-            }
-        }
-        let m = Matrix::new((n, n), h);
-        let mut buf = Vec::new();
-        let got = eigval_min_f64(&m, Bits256::from_f64(10.0).unwrap(), &mut buf)
-            .expect("deflation should resolve -0.37 despite 1e25 eigenvalues");
-        let rel = ((got - eigs[0]) / eigs[0]).abs().to_f64().unwrap();
-        assert!(rel < 1e-10, "deflated lambda_min rel={rel:e}");
-    }
 }

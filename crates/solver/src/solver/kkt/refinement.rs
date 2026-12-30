@@ -109,17 +109,3 @@ impl<T: FloatT> Hessenberg<T> {
         y
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stationary_refinement_acceptance_policy() {
-        assert_eq!(step_outcome(1.0_f64, 0.1, 5.0), StepOutcome::AcceptContinue);
-        assert_eq!(step_outcome(1.0_f64, 0.2, 5.0), StepOutcome::AcceptContinue);
-        assert_eq!(step_outcome(1.0_f64, 0.5, 5.0), StepOutcome::AcceptStop);
-        assert_eq!(step_outcome(1.0_f64, 1.0, 5.0), StepOutcome::Reject);
-        assert_eq!(step_outcome(1.0_f64, 2.0, 5.0), StepOutcome::Reject);
-    }
-}

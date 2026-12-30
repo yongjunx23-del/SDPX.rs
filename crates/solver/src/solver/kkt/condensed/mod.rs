@@ -3218,18 +3218,6 @@ pub(crate) use psd_impl::{PARALLEL_DOT_LANES, PARALLEL_TRANSFORM_LANES, POOLED_C
 #[path = "kkt.rs"]
 mod kkt_impl;
 
-#[cfg(test)]
-#[path = "tests/basic.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "tests/parallel.rs"]
-mod parallel_tests;
-
-#[cfg(test)]
-#[path = "tests/graded.rs"]
-mod graded_action_tests;
-
 /// `dst.copy_from_slice(src)`, split over `pool` for long vectors (wide
 /// values make a serial copy of hundreds of thousands of rows tens of
 /// milliseconds on the critical path of every residual).

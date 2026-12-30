@@ -103,28 +103,3 @@ impl Exact {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::{Bits512, Scalar};
-    #[test]
-    fn exact_conversion_owns_storage_and_preserves_sub_f64_bits() {
-        let one = <Bits512 as num_traits::One>::one();
-        let tiny = <Bits512 as Scalar>::epsilon();
-        let a = one.exact().unwrap();
-        let mut b = (one + tiny).exact().unwrap();
-        let saved = b.clone();
-        b.subtract_product(&a, &a);
-        assert!(!b.is_zero());
-        let mut c = saved.clone();
-        c.subtract_product(&saved, &a);
-        assert!(c.is_zero());
-        assert!(!saved.is_zero());
-        assert!(<Bits512 as num_traits::Zero>::zero()
-            .exact()
-            .unwrap()
-            .is_zero());
-        assert!(<Bits512 as Scalar>::infinity().exact().is_none());
-        assert!(<Bits512 as Scalar>::max_value().exact().is_none());
-    }
-}

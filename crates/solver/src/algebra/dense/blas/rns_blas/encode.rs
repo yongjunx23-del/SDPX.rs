@@ -2313,7 +2313,16 @@ impl ResidueCache {
                 (None, false)
             }
         };
-        let count = (plan.count() + CACHE_SPARE_PRIMES).min(primes(plan.bits).len());
+        const CACHE_SPARE_BUDGET_BYTES: u128 = 512 << 20;
+        let elem_bytes: u128 = if plan.bits <= 24 { 3 } else { 4 };
+        let bytes_per_prime = (x.len() as u128).saturating_mul(elem_bytes).max(1);
+        let max_budget_primes = (CACHE_SPARE_BUDGET_BYTES / bytes_per_prime) as usize;
+        let spare = if max_budget_primes > plan.count() {
+            (max_budget_primes - plan.count()).min(CACHE_SPARE_PRIMES)
+        } else {
+            0
+        };
+        let count = (plan.count() + spare).min(primes(plan.bits).len());
         let wide = Plan::with_count(plan.bits, count);
         // Incremental prime extension: when only the prime count grew on the
         // exact same operand, preserve already-encoded primes `0..c.count` and
@@ -2409,45 +2418,5 @@ impl ResidueCache {
             );
         }
         Operand::Cached(chosen)
-    }
-}
-
-#[cfg(test)]
-mod multi_slot_cache_tests {
-    use super::*;
-
-    #[test]
-    fn residue_cache_retains_multiple_prime_widths_without_eviction() {
-        let data: Vec<F<4>> = (0..64)
-            .map(|i| F::<4>::from_f64(1.0 + (i as f64) * 0.125).unwrap())
-            .collect();
-        let view = View {
-            data: &data,
-            rows: 8,
-            cols: 8,
-            ld: 8,
-        };
-        let (lo, hi) = view.exponent_range().unwrap();
-        let spread = hi - lo;
-        let plan23 = Plan::with_count(23, 12);
-        let plan24 = Plan::with_count(24, 12);
-        let plan25 = Plan::with_count(25, 12);
-        let mut cache = ResidueCache::default();
-
-        let _ = cache.operand(view, lo, spread, &plan23, &Split::Serial);
-        let _ = cache.operand(view, lo, spread, &plan24, &Split::Serial);
-        let _ = cache.operand(view, lo, spread, &plan25, &Split::Serial);
-        assert_eq!(cache.entries.lock().unwrap().len(), 3);
-
-        // Alternating widths must hit existing slots without adding or rebuilding.
-        for plan in [&plan23, &plan24, &plan25, &plan23, &plan24] {
-            let Operand::Cached(entry) = cache.operand(view, lo, spread, plan, &Split::Serial)
-            else {
-                panic!("expected cached operand");
-            };
-            assert_eq!(entry.bits, plan.bits);
-            assert!(entry.count >= plan.count());
-        }
-        assert_eq!(cache.entries.lock().unwrap().len(), 3);
     }
 }

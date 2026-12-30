@@ -53,5 +53,5 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/tests/t4_full_verify.cu")
     add_executable(t4_full_verify
         native/tests/t4_full_verify.cu
     )
-    target_link_libraries(t4_full_verify PRIVATE sdpx_gpu)
+    target_link_libraries(t4_full_verify PRIVATE sdpx_gpu CUDA::cublas)
 endif()

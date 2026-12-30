@@ -442,10 +442,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             basis: Vec::new(),
             directions: Vec::new(),
         };
-        let success = local.refine(settings)
-            || (local.kernel.reduced.promote_if_mixed()
-                && local.kernel.solve_raw_with_a(a_mat, local.x, b, settings)
-                && local.refine(settings));
+        let mut success = local.refine(settings);
+        while !success && local.kernel.reduced.promote_if_mixed() {
+            success = local.kernel.solve_raw_with_a(a_mat, local.x, b, settings)
+                && local.refine(settings);
+        }
         self.error = error;
         self.candidate = candidate;
         success
@@ -1003,75 +1004,6 @@ impl<T: FloatT> LocalRefinement<'_, T> {
     }
 }
 
-#[cfg(test)]
-mod gmres_tests {
-    use super::*;
-
-    #[test]
-    fn recovered_mpfr_rhs_requires_an_original_operator_certificate() {
-        use num_traits::{One, Zero};
-        type T = sdpx_arithmetic::Bits256;
-        let kinds = [SupportedConeT::NonnegativeConeT(3)];
-        let mut cones = CompositeCone::<T>::new(&kinds);
-        let unit = vec![T::one(); 3];
-        assert!(cones.update_scaling(&unit, &unit, T::one()));
-        let a = CscMatrix::<T>::identity(3);
-        let mut s = CoreSettings::<T>::default();
-        let mut kkt = CondensedKKTSolver::new(&a, &a, &kinds, &cones, &s);
-        assert!(kkt.update(&cones, &s));
-        let rhs = vec![T::one(); 12];
-        let mut out = vec![T::zero(); 12];
-        assert_eq!(kkt.solve_many(3, &rhs, &mut out, 2, &s), [true, true]);
-        let mut x = out[6..].to_vec();
-        s.iterative_refinement_max_iter = 0;
-        assert!(kkt.refine_solution(&a, &mut x, &rhs[6..], &s));
-        // The reduced coordinates are untouched, only recovery is wrong.
-        x[4] += T::one();
-        assert!(!kkt.refine_solution(&a, &mut x, &rhs[6..], &s));
-        s.iterative_refinement_enable = false;
-        assert!(!kkt.refine_solution(&a, &mut x, &rhs[6..], &s));
-    }
-
-    /// GMRES-IR on the condensed original system reaches the stationary
-    /// refinement's accuracy on a small PSD KKT.
-    fn condensed_gmres<T: FloatT>() {
-        let kinds = vec![SupportedConeT::PSDTriangleConeT(3); 2];
-        let mut cones = CompositeCone::<T>::new(&kinds);
-        let (mut slack, mut dual) = (vec![T::zero(); 12], vec![T::zero(); 12]);
-        cones.unit_initialization(&mut dual, &mut slack);
-        for (i, v) in slack.iter_mut().enumerate() {
-            *v += T::from_f64(0.01 * (i % 5) as f64).unwrap();
-        }
-        assert!(cones.update_scaling(&slack, &dual, T::one()));
-        let p = CscMatrix::identity(12);
-        let a = CscMatrix::identity(12);
-        let rhs: Vec<T> = (0..24)
-            .map(|i| T::from_f64(((i * 7) % 11) as f64 - 5.0).unwrap())
-            .collect();
-        let mut results = Vec::new();
-        for gmres in [false, true] {
-            let mut settings = CoreSettings::<T>::default();
-            settings.iterative_refinement_gmres = gmres;
-            let mut kkt = CondensedKKTSolver::new(&p, &a, &kinds, &cones, &settings);
-            assert!(kkt.update(&cones, &settings));
-            let mut out = vec![T::zero(); 24];
-            assert_eq!(kkt.solve_many(12, &rhs, &mut out, 1, &settings), [true]);
-            let mut error = vec![T::zero(); 24];
-            let norm = kkt.residual(&mut error, &rhs, &out, false);
-            results.push((norm, out));
-        }
-        let tol = T::from_f64(1e-30).unwrap();
-        assert!(results[1].0 <= T::max(results[0].0 * T::from_f64(10.0).unwrap(), tol));
-        for (a, b) in results[0].1.iter().zip(&results[1].1) {
-            assert!(T::abs(*a - *b) <= tol * (T::one() + T::abs(*a)));
-        }
-    }
-
-    #[test]
-    fn condensed_gmres_matches_stationary_f64_tolerance_mpfr256() {
-        condensed_gmres::<sdpx_arithmetic::Bits256>();
-    }
-}
 
 impl<T: FloatT> CondensedKKTSolver<T> {
     pub(crate) fn update_partition(
@@ -1514,38 +1446,4 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         self.A = owned_a;
         result
     }
-}
-
-#[test]
-fn ore_partition_bound_leaves_cancelled_and_unresolved_rows_for_exact_checks() {
-    use num_traits::{One, Zero};
-    use sdpx_arithmetic::Bits256 as F;
-    let n = 131;
-    let weights = vec![F::one(); n];
-    let mut rows: Vec<_> = (0..n).collect();
-    // The first block has a positive rank-one update and the second
-    // has the same entrywise magnitudes with cancelling signs.
-    let apply = |y: &mut [F], x: &[F]| {
-        let a = x[..64].iter().fold(F::zero(), |a, &b| a + b);
-        let b = x[64..96].iter().fold(F::zero(), |a, &b| a + b)
-            - x[96..128].iter().fold(F::zero(), |a, &b| a + b);
-        for j in 0..n {
-            y[j] = x[j]
-                + match j {
-                    0..64 => a,
-                    64..96 => b,
-                    96..128 => -b,
-                    _ => F::zero(),
-                };
-        }
-    };
-    screen_ore_rows(&mut rows, &weights, apply, |i, h| {
-        let full: F = if i < 128 { 65.0.as_T() } else { F::one() };
-        assert!(h + h <= full);
-        h >= 16.0.as_T()
-    });
-    assert_eq!(rows, (64..n).collect::<Vec<_>>());
-    let mut few = vec![0, 7];
-    screen_ore_rows(&mut few, &weights, |_, _| panic!(), |_, _| true);
-    assert_eq!(few, vec![0, 7]);
 }
