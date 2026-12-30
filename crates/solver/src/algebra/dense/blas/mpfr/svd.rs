@@ -363,10 +363,19 @@ fn reduce_bidiagonal_panel<const N: usize>(
             y_mat[r + y_col_off] = F::zero();
         }
         for p in 0..j {
-            t1[p] = F::dot_slices(v_buf, &a[k + (i + p) * m..m + (i + p) * m]);
-            t2[p] = F::dot_slices(v_buf, &x_mat[j + p * bm..bm + p * bm]);
-            c_pair[2 * p] = -t1[p];
-            c_pair[2 * p + 1] = -t2[p];
+            let a_col = &a[k + (i + p) * m..m + (i + p) * m];
+            let x_col = &x_mat[j + p * bm..bm + p * bm];
+            let (d1, d2) = F::dot_fma_pair(
+                v_buf
+                    .iter()
+                    .zip(a_col.iter())
+                    .zip(x_col.iter())
+                    .map(|((v, a), x)| (v, a, x)),
+            );
+            t1[p] = d1;
+            t2[p] = d2;
+            c_pair[2 * p] = -d1;
+            c_pair[2 * p + 1] = -d2;
         }
         let cols_rem = bn - j - 1;
         let parts = tasks((2 * cols_rem * v_len) as u128 * w::<N>(), cols_rem);

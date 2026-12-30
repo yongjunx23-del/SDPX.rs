@@ -362,7 +362,7 @@ impl<T: FloatT> Solver<T> {
             .data
             .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
         let ckpt = src.select_warm_checkpoint(target_id.values, same_structure)?;
-        DefaultVariables::validate_checkpoint(&self.data, &ckpt.checkpoint)?;
+        DefaultVariables::validate_checkpoint_with_id(&self.data, &ckpt.checkpoint, target_id)?;
         self.set_warm_start(ckpt);
         Ok(())
     }
@@ -374,7 +374,7 @@ impl<T: FloatT> Solver<T> {
             .data
             .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
         let ckpt = self.select_warm_checkpoint(target_id.values, true)?;
-        DefaultVariables::validate_checkpoint(&self.data, &ckpt.checkpoint)?;
+        DefaultVariables::validate_checkpoint_with_id(&self.data, &ckpt.checkpoint, target_id)?;
         self.set_warm_start(ckpt);
         Ok(())
     }
@@ -420,14 +420,11 @@ impl<T: FloatT> Solver<T> {
         &self,
         path: &std::path::Path,
     ) -> std::io::Result<crate::solver::core::Checkpoint<T>> {
-        // Warm cached problem matrix FNV-1a prefix in parallel on the cone pool
-        // so `validate_checkpoint` and `apply_checkpoint` never repeat multi-GB
-        // serial hashing of `A`.
-        let _ = self
+        let id = self
             .data
             .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
         let ckpt = crate::solver::core::checkpoint::read::<T>(path, self.data.n, self.data.m)?;
-        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
+        DefaultVariables::validate_checkpoint_with_id(&self.data, &ckpt, id)?;
         Ok(ckpt)
     }
 
@@ -441,6 +438,12 @@ impl<T: FloatT> Solver<T> {
     /// collectives).
     pub fn check_restart(&self) -> std::io::Result<()> {
         let mut from_file_path: Option<std::path::PathBuf> = None;
+        let has_source =
+            self.restart_checkpoint.is_some() || self.callbacks.checkpoint.restart.is_some();
+        let identity = has_source.then(|| {
+            self.data
+                .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref())
+        });
         let loaded = if let Some(start) = &self.restart_checkpoint {
             Ok(Some((
                 start.checkpoint.clone(),
@@ -449,7 +452,12 @@ impl<T: FloatT> Solver<T> {
             )))
         } else if let Some(path) = &self.callbacks.checkpoint.restart {
             from_file_path = Some(path.clone());
-            self.load_restart_file(path).map(|ck| Some((ck, false, false)))
+            let id = identity.unwrap();
+            crate::solver::core::checkpoint::read::<T>(path, self.data.n, self.data.m)
+                .and_then(|ck| {
+                    DefaultVariables::validate_checkpoint_with_id(&self.data, &ck, id)?;
+                    Ok(Some((ck, false, false)))
+                })
         } else {
             Ok(None)
         };
@@ -478,16 +486,20 @@ impl<T: FloatT> Solver<T> {
         let Some((ckpt, centered_disc, preserve_barrier)) = maybe else {
             return Ok(());
         };
-        DefaultVariables::validate_checkpoint(&self.data, &ckpt)?;
+        let id = identity.unwrap();
+        if from_file_path.is_none() {
+            DefaultVariables::validate_checkpoint_with_id(&self.data, &ckpt, id)?;
+        }
         let mut trial_vars = self.variables.new_like();
         let mut trial_cones = CompositeCone::new(&self.data.cones);
-        trial_vars.apply_checkpoint(
+        trial_vars.apply_checkpoint_with_id(
             &self.data,
             &mut trial_cones,
             None,
             &ckpt,
             centered_disc,
             preserve_barrier,
+            id,
         )?;
         if let Some(path) = from_file_path {
             if let Ok(mut guard) = self.validated_file_restart.lock() {
@@ -1002,13 +1014,17 @@ impl<T: FloatT> Solver<T> {
             self.default_start();
             return Ok(None);
         };
-        let kind = self.variables.apply_checkpoint(
+        let id = self
+            .data
+            .checkpoint_identity_with_pool(self.cones.thread_pool().as_deref());
+        let kind = self.variables.apply_checkpoint_with_id(
             &self.data,
             &mut self.cones,
             Some(&mut self.residuals),
             ckpt,
             centered_disc,
             preserve_barrier,
+            id,
         )?;
         Ok(Some(if ckpt.iter == 0 {
             RestartKind::Warm

@@ -69,7 +69,7 @@ where
         if self.sampled_workspace.is_none() {
             if let Some(operator) = &data.sampled {
                 operator.prepare_constants(pool.as_deref());
-                let mut work = SampledWorkspace::new(operator);
+                let mut work = SampledWorkspace::new_with_pool(operator, pool.as_deref());
                 work.enable_basis_caches();
                 self.sampled_workspace = Some(work);
             }

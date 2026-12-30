@@ -1221,14 +1221,17 @@ const MAX_SINGLE_TEMP_SYRK_BYTES: usize = 256 << 20;
 const MAX_TEMP_SYRK_BYTES: usize = 1024 << 20;
 
 /// Partition all lower-triangle tiles `(br, bc)` (`0 <= bc <= br < nt`) into
-/// balanced 2D-wave slabs such that for EVERY slab (assuming `choose_block_size`
-/// succeeded, so every single tile fits within `max_slab_bytes`):
+/// balanced ~square 2D-wave slabs such that for EVERY slab (assuming
+/// `choose_block_size` succeeded, so every single tile fits within
+/// `max_slab_bytes`):
 /// 1. Total outgoing bytes `<= max_slab_bytes` (and `<< INT_MAX`),
 /// 2. Worst-case receiver incoming bytes `max_dest * P * unit_bytes <= max_slab_bytes`,
-/// 3. Tiles are walked in `pr x pc` process-grid waves across `pc`-wide column
-///    groups so every slab spreads traffic evenly across ALL `P = pr * pc`
-///    receivers (avoiding `P -> pr` incast congestion and cutting slab count by
-///    `~pc`-fold while keeping each slab's bounding rectangle compact).
+/// 3. For large borders where multiple `pc`-wide strips fit inside a slab,
+///    partitions `0..nt` into ~square contiguous tile groups (multiples of `pc`)
+///    and emits each lower-triangle `(rg, cg)` pair (`rg >= cg`) as a compact
+///    rectangle — cutting `leaf.y` packing reads by ~47%, doubling `K` batch
+///    depth, cutting CRT reconstructions by ~48%, and keeping encoded RNS
+///    operands inside `LARGE_POOLS`.
 /// 4. Each slab's tiles are sorted in ascending `(bc, br)` order.
 fn plan_assembly_slabs(
     n: usize,
@@ -1261,107 +1264,143 @@ fn plan_assembly_slabs(
         }
     };
 
-    for cg in (0..nt).step_by(pc) {
-        let bc_end = (cg + pc).min(nt);
-        for rw in (cg..nt).step_by(pr) {
-            let br_end = (rw + pr).min(nt);
-            // Collect one `pr x pc` wave (at most 1 tile per MPI rank).
-            wave_tiles.clear();
-            wave_dest_elems.fill(0);
-            let mut wave_total_elems = 0usize;
-            for bc in cg..bc_end {
-                let nj = blen(bc);
-                for br in rw.max(bc)..br_end {
-                    let elems = blen(br) * nj;
-                    wave_tiles.push((br, bc));
-                    wave_total_elems = wave_total_elems.saturating_add(elems);
-                    wave_dest_elems[owner(br, bc)] =
-                        wave_dest_elems[owner(br, bc)].saturating_add(elems);
-                }
+    // Choose ~square tile-group width `g` (multiple of `pc`) such that a full
+    // `g x g` tile block fits within both outgoing and per-receiver budgets.
+    let tile_bytes = nb.saturating_mul(nb).saturating_mul(unit_bytes).max(1);
+    let max_tiles_send = max_slab_bytes / tile_bytes;
+    let max_tiles_per_dest = max_slab_bytes / tile_bytes.saturating_mul(p_size).max(1);
+    let max_tiles = max_tiles_send.min(max_tiles_per_dest.saturating_mul(p_size));
+    let g_sqrt = (max_tiles as f64).sqrt().floor() as usize;
+    let group_w = ((g_sqrt / pc.max(1)) * pc.max(1)).max(pc.max(1));
+
+    // Build contiguous tile groups spanning `0..nt`. Only fold a small trailing
+    // remainder into the previous group when `last * group_w <= max_tiles`.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    if nt > group_w && group_w > pc {
+        let mut pos = 0usize;
+        while pos < nt {
+            let rem = nt - pos;
+            if rem <= group_w {
+                groups.push((pos, nt));
+                break;
             }
-            if wave_tiles.is_empty() {
-                continue;
+            if rem < 2 * group_w && rem.saturating_mul(group_w) <= max_tiles {
+                groups.push((pos, nt));
+                break;
             }
+            groups.push((pos, pos + group_w));
+            pos += group_w;
+        }
+    } else {
+        for cg in (0..nt).step_by(pc.max(1)) {
+            groups.push((cg, (cg + pc.max(1)).min(nt)));
+        }
+    }
 
-            // Check whether the entire wave fits appended to `cur`
-            // (including the gathered sparsity-mask buffer `n_tiles * P`).
-            let appended_tiles = cur.len().saturating_add(wave_tiles.len());
-            let appended_mask = appended_tiles.saturating_mul(p_size);
-            let appended_send = total_elems
-                .saturating_add(wave_total_elems)
-                .saturating_mul(unit_bytes);
-            let mut appended_max_dest = 0usize;
-            for d in 0..p_size {
-                let sum_d = dest_elems[d].saturating_add(wave_dest_elems[d]);
-                if sum_d > appended_max_dest {
-                    appended_max_dest = sum_d;
-                }
-            }
-            let appended_recv = appended_max_dest
-                .saturating_mul(p_size)
-                .saturating_mul(unit_bytes);
+    for (cg_idx, &(c0, c1)) in groups.iter().enumerate() {
+        for &(r0, r1) in &groups[cg_idx..] {
+            for cg in (c0..c1).step_by(pc) {
+                let bc_end = (cg + pc).min(c1);
+                for rw in (r0.max(cg)..r1).step_by(pr) {
+                    let br_end = (rw + pr).min(r1);
+                    // Collect one `pr x pc` wave (at most 1 tile per MPI rank).
+                    wave_tiles.clear();
+                    wave_dest_elems.fill(0);
+                    let mut wave_total_elems = 0usize;
+                    for bc in cg..bc_end {
+                        let nj = blen(bc);
+                        for br in rw.max(bc)..br_end {
+                            let elems = blen(br) * nj;
+                            wave_tiles.push((br, bc));
+                            wave_total_elems = wave_total_elems.saturating_add(elems);
+                            wave_dest_elems[owner(br, bc)] =
+                                wave_dest_elems[owner(br, bc)].saturating_add(elems);
+                        }
+                    }
+                    if wave_tiles.is_empty() {
+                        continue;
+                    }
 
-            if appended_send <= max_slab_bytes
-                && appended_recv <= max_slab_bytes
-                && appended_mask <= max_slab_bytes
-            {
-                cur.extend_from_slice(&wave_tiles);
-                for d in 0..p_size {
-                    dest_elems[d] += wave_dest_elems[d];
-                }
-                total_elems += wave_total_elems;
-                continue;
-            }
-
-            // Flush `cur` before starting this wave so whole waves stay intact.
-            flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
-
-            let wave_mask = wave_tiles.len().saturating_mul(p_size);
-            let wave_send = wave_total_elems.saturating_mul(unit_bytes);
-            let wave_max_dest = wave_dest_elems.iter().copied().max().unwrap_or(0);
-            let wave_recv = wave_max_dest
-                .saturating_mul(p_size)
-                .saturating_mul(unit_bytes);
-
-            if wave_send <= max_slab_bytes
-                && wave_recv <= max_slab_bytes
-                && wave_mask <= max_slab_bytes
-            {
-                cur.extend_from_slice(&wave_tiles);
-                dest_elems.copy_from_slice(&wave_dest_elems);
-                total_elems = wave_total_elems;
-            } else {
-                // Single wave alone exceeds `max_slab_bytes` (only at very large P):
-                // pack tile-by-tile within budget and flush at wave end.
-                for &(br, bc) in &wave_tiles {
-                    let elems = blen(br) * blen(bc);
-                    let dest = owner(br, bc);
-                    let next_tiles = cur.len().saturating_add(1);
-                    let next_mask = next_tiles.saturating_mul(p_size);
-                    let next_total = total_elems.saturating_add(elems);
-                    let next_dest = dest_elems[dest].saturating_add(elems);
-                    let send_bytes = next_total.saturating_mul(unit_bytes);
-                    let recv_bytes = next_dest
+                    // Check whether the entire wave fits appended to `cur`
+                    // (including the gathered sparsity-mask buffer `n_tiles * P`).
+                    let appended_tiles = cur.len().saturating_add(wave_tiles.len());
+                    let appended_mask = appended_tiles.saturating_mul(p_size);
+                    let appended_send = total_elems
+                        .saturating_add(wave_total_elems)
+                        .saturating_mul(unit_bytes);
+                    let mut appended_max_dest = 0usize;
+                    for d in 0..p_size {
+                        let sum_d = dest_elems[d].saturating_add(wave_dest_elems[d]);
+                        if sum_d > appended_max_dest {
+                            appended_max_dest = sum_d;
+                        }
+                    }
+                    let appended_recv = appended_max_dest
                         .saturating_mul(p_size)
                         .saturating_mul(unit_bytes);
-                    if !cur.is_empty()
-                        && (send_bytes > max_slab_bytes
-                            || recv_bytes > max_slab_bytes
-                            || next_mask > max_slab_bytes)
+
+                    if appended_send <= max_slab_bytes
+                        && appended_recv <= max_slab_bytes
+                        && appended_mask <= max_slab_bytes
                     {
+                        cur.extend_from_slice(&wave_tiles);
+                        for d in 0..p_size {
+                            dest_elems[d] += wave_dest_elems[d];
+                        }
+                        total_elems += wave_total_elems;
+                        continue;
+                    }
+
+                    // Flush `cur` before starting this wave so whole waves stay intact.
+                    flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
+
+                    let wave_mask = wave_tiles.len().saturating_mul(p_size);
+                    let wave_send = wave_total_elems.saturating_mul(unit_bytes);
+                    let wave_max_dest = wave_dest_elems.iter().copied().max().unwrap_or(0);
+                    let wave_recv = wave_max_dest
+                        .saturating_mul(p_size)
+                        .saturating_mul(unit_bytes);
+
+                    if wave_send <= max_slab_bytes
+                        && wave_recv <= max_slab_bytes
+                        && wave_mask <= max_slab_bytes
+                    {
+                        cur.extend_from_slice(&wave_tiles);
+                        dest_elems.copy_from_slice(&wave_dest_elems);
+                        total_elems = wave_total_elems;
+                    } else {
+                        // Single wave alone exceeds `max_slab_bytes` (only at very large P):
+                        // pack tile-by-tile within budget and flush at wave end.
+                        for &(br, bc) in &wave_tiles {
+                            let elems = blen(br) * blen(bc);
+                            let dest = owner(br, bc);
+                            let next_tiles = cur.len().saturating_add(1);
+                            let next_mask = next_tiles.saturating_mul(p_size);
+                            let next_total = total_elems.saturating_add(elems);
+                            let next_dest = dest_elems[dest].saturating_add(elems);
+                            let send_bytes = next_total.saturating_mul(unit_bytes);
+                            let recv_bytes = next_dest
+                                .saturating_mul(p_size)
+                                .saturating_mul(unit_bytes);
+                            if !cur.is_empty()
+                                && (send_bytes > max_slab_bytes
+                                    || recv_bytes > max_slab_bytes
+                                    || next_mask > max_slab_bytes)
+                            {
+                                flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
+                            }
+                            cur.push((br, bc));
+                            dest_elems[dest] += elems;
+                            total_elems += elems;
+                        }
                         flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
                     }
-                    cur.push((br, bc));
-                    dest_elems[dest] += elems;
-                    total_elems += elems;
                 }
-                flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
             }
+            // Flush at the end of each `(rg, cg)` block rectangle so every slab
+            // keeps a compact ~square bounding box for batched RNS-GEMM.
+            flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
         }
-        // Never wrap a slab across disconnected column-groups `cg` so
-        // rectangular fallback bounding boxes stay tightly bounded inside one
-        // contiguous `pc`-wide strip.
-        flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
     }
     flush(&mut cur, &mut dest_elems, &mut total_elems, &mut slabs);
     slabs
@@ -2113,6 +2152,10 @@ impl<T: FloatT> DistBorder2D<T> {
         let ways = pool.map_or(1, |p| p.current_num_threads());
         let split = ways > 1;
 
+        let mut strip_a: Vec<T> = Vec::new();
+        let mut strip_b: Vec<T> = Vec::new();
+        let mut strip_prod: Vec<T> = Vec::new();
+
         for k in 0..nt {
             let kb = self.block_len(k);
             let diag_r = self.grid.row_owner(k);
@@ -2258,8 +2301,7 @@ impl<T: FloatT> DistBorder2D<T> {
             // `row_panel`:
             // - if homogenous: `U_{I,k} = W_{I,k} sqrt(|D_k^{-1}|)` (`m_p x kb` column-major)
             // - if mixed-sign: `[L_{I,k} (m_p x kb), W_{I,k} (m_p x kb)]`
-            let mut row_panel = alloc_zeros(if homogenous { m_p * kb } else { 2 * m_p * kb }, pool);
-            if my_c == diag_c && m_p > 0 {
+            let mut row_panel = if my_c == diag_c && m_p > 0 {
                 let mut w_panel = alloc_zeros(m_p * kb, pool);
                 for (bi, &br) in row_blocks.iter().enumerate() {
                     let m_i = self.block_len(br);
@@ -2279,21 +2321,46 @@ impl<T: FloatT> DistBorder2D<T> {
                         solve_unit_lower_t(m_p, kb, &l_kk, kb, &mut w_panel, m_p, &low, 1);
                     }
                 }
-                // Write `L_{I,k} = W_{I,k} D_k^{-1}` back into owned tiles `(I, k)`.
-                for (bi, &br) in row_blocks.iter().enumerate() {
-                    let m_i = self.block_len(br);
-                    let r0 = row_offs[bi];
-                    let dst = self.tile_mut(br, k);
-                    for c in 0..kb {
-                        let dc = d_k[c];
-                        let src_col = &w_panel[c * m_p + r0..c * m_p + r0 + m_i];
-                        let dst_col = &mut dst[c * m_i..(c + 1) * m_i];
-                        for (d, &w) in dst_col.iter_mut().zip(src_col) {
-                            *d = w * dc;
-                        }
-                    }
-                }
                 if homogenous {
+                    // Parallel tile writeback `L_{I,k} = W_{I,k} D_k^{-1}` over owned tiles `(I, k)`.
+                    let nlc = self.local_cols.len();
+                    let lj_k = k / pc;
+                    let w_ref = &w_panel;
+                    let dk_ref = &d_k;
+                    let row_blocks_ref = &row_blocks;
+                    let row_offs_ref = &row_offs;
+                    let local_rows_ref = &self.local_rows;
+                    let nb_v = self.nb;
+                    let n_v = self.n;
+                    let blen_f = |b: usize| nb_v.min(n_v - b * nb_v);
+                    let write_tile = |(slot, opt_tile): (usize, &mut Option<Vec<T>>)| {
+                        if slot % nlc != lj_k {
+                            return;
+                        }
+                        let br = local_rows_ref[slot / nlc];
+                        let Ok(bi) = row_blocks_ref.binary_search(&br) else {
+                            return;
+                        };
+                        let Some(dst) = opt_tile.as_mut() else {
+                            return;
+                        };
+                        let m_i = blen_f(br);
+                        let r0 = row_offs_ref[bi];
+                        for c in 0..kb {
+                            let dc = dk_ref[c];
+                            let src_col = &w_ref[c * m_p + r0..c * m_p + r0 + m_i];
+                            let dst_col = &mut dst[c * m_i..(c + 1) * m_i];
+                            for (d, &w) in dst_col.iter_mut().zip(src_col) {
+                                *d = w * dc;
+                            }
+                        }
+                    };
+                    match pool.filter(|_| split && row_blocks.len() > 1) {
+                        Some(p) => p.install(|| {
+                            self.tiles.par_iter_mut().enumerate().for_each(write_tile);
+                        }),
+                        None => self.tiles.iter_mut().enumerate().for_each(write_tile),
+                    }
                     let scales: Vec<T> = d_k.iter().map(|d| d.abs().sqrt()).collect();
                     let scale_col = |(c, col): (usize, &mut [T])| {
                         let sc = scales[c];
@@ -2313,20 +2380,48 @@ impl<T: FloatT> DistBorder2D<T> {
                             .enumerate()
                             .for_each(scale_col),
                     }
-                    row_panel = w_panel;
+                    w_panel
                 } else {
-                    let (l_half, w_half) = row_panel.split_at_mut(m_p * kb);
-                    for c in 0..kb {
-                        let dc = d_k[c];
-                        let src_col = &w_panel[c * m_p..(c + 1) * m_p];
-                        let l_col = &mut l_half[c * m_p..(c + 1) * m_p];
+                    // Compute `L_{I,k} = W_{I,k} D_k^{-1}` ONCE in parallel into `l_half`,
+                    // then copy into owned tiles `(I, k)` (avoiding duplicate MPFR multiplies).
+                    let mut rp = alloc_zeros(2 * m_p * kb, pool);
+                    let (l_half, w_half) = rp.split_at_mut(m_p * kb);
+                    let dk_ref = &d_k;
+                    let w_ref = &w_panel;
+                    let scale_l_col = |(c, l_col): (usize, &mut [T])| {
+                        let dc = dk_ref[c];
+                        let src_col = &w_ref[c * m_p..(c + 1) * m_p];
                         for (d, &w) in l_col.iter_mut().zip(src_col) {
                             *d = w * dc;
                         }
+                    };
+                    match pool.filter(|_| split && m_p >= 64) {
+                        Some(p) => p.install(|| {
+                            l_half
+                                .par_chunks_exact_mut(m_p)
+                                .enumerate()
+                                .for_each(scale_l_col);
+                        }),
+                        None => l_half
+                            .chunks_exact_mut(m_p)
+                            .enumerate()
+                            .for_each(scale_l_col),
+                    }
+                    for (bi, &br) in row_blocks.iter().enumerate() {
+                        let m_i = self.block_len(br);
+                        let r0 = row_offs[bi];
+                        let dst = self.tile_mut(br, k);
+                        for c in 0..kb {
+                            dst[c * m_i..(c + 1) * m_i]
+                                .copy_from_slice(&l_half[c * m_p + r0..c * m_p + r0 + m_i]);
+                        }
                     }
                     w_half.copy_from_slice(&w_panel);
+                    rp
                 }
-            }
+            } else {
+                alloc_zeros(if homogenous { m_p * kb } else { 2 * m_p * kb }, pool)
+            };
 
             // 3a. Broadcast `row_panel` across `row_comm` (`O(t * nb / pr)`).
             //     All ranks in `row_comm` share `my_r`, hence identical `m_p`.
@@ -2468,23 +2563,26 @@ impl<T: FloatT> DistBorder2D<T> {
                     let c_start = col_offs[jb_lo];
                     let n_s = col_offs[jb_hi] - c_start;
 
-                    let mut a_sub = alloc_zeros(m_s * kb, pool);
-                    let mut b_sub = alloc_zeros(n_s * kb, pool);
+                    ensure_buf_len(&mut strip_a, m_s * kb, pool);
+                    ensure_buf_len(&mut strip_b, n_s * kb, pool);
+                    let a_sub = &mut strip_a[..m_s * kb];
+                    let b_sub = &mut strip_b[..n_s * kb];
                     for c in 0..kb {
                         a_sub[c * m_s..(c + 1) * m_s]
                             .copy_from_slice(&row_l_slice[c * m_p + r_start..c * m_p + m_p]);
                         b_sub[c * n_s..(c + 1) * n_s]
                             .copy_from_slice(&col_panel[c * n_p + c_start..c * n_p + c_start + n_s]);
                     }
-                    let mut prod = alloc_zeros(m_s * n_s, pool);
+                    ensure_buf_len(&mut strip_prod, m_s * n_s, pool);
+                    let prod = &mut strip_prod[..m_s * n_s];
                     match pool.filter(|_| split) {
                         Some(p) => p.install(|| {
                             exact_product(
                                 (b'N', b'T'),
                                 (m_s, n_s, kb),
-                                (&a_sub, m_s),
-                                (&b_sub, n_s),
-                                &mut prod,
+                                (a_sub, m_s),
+                                (b_sub, n_s),
+                                prod,
                                 ways,
                             );
                         }),
@@ -2492,15 +2590,13 @@ impl<T: FloatT> DistBorder2D<T> {
                             exact_product(
                                 (b'N', b'T'),
                                 (m_s, n_s, kb),
-                                (&a_sub, m_s),
-                                (&b_sub, n_s),
-                                &mut prod,
+                                (a_sub, m_s),
+                                (b_sub, n_s),
+                                prod,
                                 1,
                             );
                         }
                     }
-                    drop(a_sub);
-                    drop(b_sub);
 
                     // Parallel scatter-update of owned lower-triangle tiles `(I, J)` from `prod`.
                     let nlc = self.local_cols.len();
@@ -2613,9 +2709,30 @@ impl<T: FloatT> DistBorder2D<T> {
             if my_r == diag_r {
                 let li = k / pr;
                 if pc > 1 {
-                    self.grid
-                        .row_comm
-                        .allreduce_sum_ordered(&rhs_acc[li], &mut y_k, None);
+                    let len = kb * cols;
+                    if pc.saturating_mul(len).saturating_mul(std::mem::size_of::<T>())
+                        <= (512 << 10)
+                    {
+                        let ranges: Vec<(usize, usize)> =
+                            (0..pc).map(|r| (r * len, len)).collect();
+                        let mut gathered = vec![T::zero(); pc * len];
+                        self.grid
+                            .row_comm
+                            .gather_slice(&rhs_acc[li], &ranges, &mut gathered);
+                        if my_c == diag_c {
+                            y_k.copy_from_slice(&gathered[..len]);
+                            for r in 1..pc {
+                                let part = &gathered[r * len..(r + 1) * len];
+                                for (dst, &v) in y_k.iter_mut().zip(part) {
+                                    *dst += v;
+                                }
+                            }
+                        }
+                    } else {
+                        self.grid
+                            .row_comm
+                            .allreduce_sum_ordered(&rhs_acc[li], &mut y_k, None);
+                    }
                 } else {
                     y_k.copy_from_slice(&rhs_acc[li]);
                 }
@@ -2783,9 +2900,30 @@ impl<T: FloatT> DistBorder2D<T> {
                 let lj = k / pc;
                 let mut sum_k = vec![T::zero(); kb * cols];
                 if pr > 1 {
-                    self.grid
-                        .col_comm
-                        .allreduce_sum_ordered(&back_acc[lj], &mut sum_k, None);
+                    let len = kb * cols;
+                    if pr.saturating_mul(len).saturating_mul(std::mem::size_of::<T>())
+                        <= (512 << 10)
+                    {
+                        let ranges: Vec<(usize, usize)> =
+                            (0..pr).map(|r| (r * len, len)).collect();
+                        let mut gathered = vec![T::zero(); pr * len];
+                        self.grid
+                            .col_comm
+                            .gather_slice(&back_acc[lj], &ranges, &mut gathered);
+                        if my_r == diag_r {
+                            sum_k.copy_from_slice(&gathered[..len]);
+                            for r in 1..pr {
+                                let part = &gathered[r * len..(r + 1) * len];
+                                for (dst, &v) in sum_k.iter_mut().zip(part) {
+                                    *dst += v;
+                                }
+                            }
+                        }
+                    } else {
+                        self.grid
+                            .col_comm
+                            .allreduce_sum_ordered(&back_acc[lj], &mut sum_k, None);
+                    }
                 } else {
                     sum_k.copy_from_slice(&back_acc[lj]);
                 }
@@ -2990,12 +3128,15 @@ mod tests {
                 assert!(send_bytes < (i32::MAX as usize), "send > INT_MAX");
                 assert!(max_recv_bytes < (i32::MAX as usize), "recv > INT_MAX");
 
-                // Every slab must stay within a single contiguous `pc`-wide
-                // column group so rectangular fallback bounding boxes never span
-                // disconnected waves.
-                let first_cg = slab[0].1 / pc;
-                for &(_, bc) in slab {
-                    assert_eq!(bc / pc, first_cg, "slab crossed column-group boundary");
+                // Every slab must span a contiguous set of tile columns with
+                // compact lower-triangle coverage (no disconnected waves).
+                let bc_min = slab.iter().map(|&(_, bc)| bc).min().unwrap();
+                let bc_max = slab.iter().map(|&(_, bc)| bc).max().unwrap();
+                for bc in bc_min..=bc_max {
+                    assert!(
+                        slab.iter().any(|&(_, c)| c == bc),
+                        "slab skipped tile column {bc} inside [{bc_min}..={bc_max}]"
+                    );
                 }
 
                 // Every slab must be sorted in ascending `(bc, br)` order.

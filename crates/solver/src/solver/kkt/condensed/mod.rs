@@ -971,6 +971,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     .iter()
                     .all(|b| matches!(&b.scaling, Scaling::Zero | Scaling::Psd(_)))
         );
+        let sampled = operator.map(|op| {
+            let mut work = SampledWorkspace::new_with_pool(&op, pool.as_deref());
+            work.enable_basis_caches();
+            (op, work)
+        });
         let mut solver = Self {
             transform_workspace: Default::default(),
             ore_workspace: Default::default(),
@@ -1005,7 +1010,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             blocks,
             eliminated: None,
             projected,
-            a_panel: if operator.is_none() {
+            a_panel: if sampled.is_none() {
                 DenseColumns::new(A)
             } else {
                 None
@@ -1042,11 +1047,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             scaling_workers: 1,
             inner_schur: false,
             inner_sampled: None,
-            sampled: operator.map(|op| {
-                let mut work = SampledWorkspace::new(&op);
-                work.enable_basis_caches();
-                (op, work)
-            }),
+            sampled,
             sparse_products: (!only_sampled
                 && world.is_some()
                 && crate::algebra::sparse_parallel::worthwhile(A))
@@ -2345,23 +2346,28 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let phase_timer = crate::receipt::start();
         let (bx, bz) = rhs.split_at(self.n);
         let fused = self.fused_sampled();
+        let pure_sampled = fused && self.is_only_sampled();
         let block_timer = crate::receipt::start();
         let aligned = self.align_sampled_parts();
         if let Some(world) = aligned {
             // The transformed basis and condensed RHS stay with the owner.
-            // Only rows referenced by the linear adjoint need publishing.
+            // Only rows referenced by the linear adjoint need publishing; on
+            // pure sampled problems (Zero + sampled PSD only), `workz` is never
+            // written or read during condensation.
             let ((y0, y1), _) = rank_rows(&self.blocks, world);
-            match self
-                .pool
-                .as_deref()
-                .filter(|p| self.workz.len() > 8192 && p.current_num_threads() > 1)
-            {
-                Some(pool) => pool.install(|| {
-                    self.workz
-                        .par_chunks_mut(8192)
-                        .for_each(|chunk| chunk.fill(T::zero()));
-                }),
-                None => self.workz.fill(T::zero()),
+            if !pure_sampled {
+                match self
+                    .pool
+                    .as_deref()
+                    .filter(|p| self.workz.len() > 8192 && p.current_num_threads() > 1)
+                {
+                    Some(pool) => pool.install(|| {
+                        self.workz
+                            .par_chunks_mut(8192)
+                            .for_each(|chunk| chunk.fill(T::zero()));
+                    }),
+                    None => self.workz.fill(T::zero()),
+                }
             }
             scale_owned_into(
                 world,
@@ -2372,7 +2378,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 &bz[y0..y1],
                 ScalingAction::Condense,
             );
-            self.republish_linear_rows(world);
+            if !pure_sampled {
+                self.republish_linear_rows(world);
+            }
         } else {
             apply_block_pool_with_world(
                 self.mpi_world(),
@@ -2393,17 +2401,19 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         crate::receipt::finish("prepare_rhs.scaling", block_timer);
         if fused {
             self.workx.copy_from_slice(bx);
-            let (operator, work) = self.sampled.as_mut().unwrap();
-            work.linear_product_in_pool(
-                operator,
-                true,
-                &mut self.workx,
-                &self.workz,
-                T::one(),
-                T::one(),
-                self.pool.as_ref(),
-                "sampled.linear.prepare",
-            );
+            if !pure_sampled {
+                let (operator, work) = self.sampled.as_mut().unwrap();
+                work.linear_product_in_pool(
+                    operator,
+                    true,
+                    &mut self.workx,
+                    &self.workz,
+                    T::one(),
+                    T::one(),
+                    self.pool.as_ref(),
+                    "sampled.linear.prepare",
+                );
+            }
             self.add_sampled_adjoints();
         } else if let Some(p) = &self.projected {
             p.prepare_rhs_fused(

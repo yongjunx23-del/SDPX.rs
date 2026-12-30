@@ -2642,6 +2642,16 @@ impl<T: FloatT> PsdBlock<T> {
         let PsdKind::Sampled(sampled) = &mut self.kind else {
             unreachable!()
         };
+        let block = &sampled.operator.blocks()[sampled.block];
+        sampled.adjoint.resize(block.column_count(), T::zero());
+        if rhs.iter().all(|v| v.is_zero())
+            && self.Rinv.data().iter().all(|v| v.is_finite())
+            && sampled.work.v_is_finite()
+        {
+            sampled.mat3c.data_mut().fill(T::zero());
+            sampled.adjoint.fill(T::zero());
+            return;
+        }
         with_block_work(self.Rinv.nrows(), |w: &mut BlockWork<T>| {
             svec_to_mat(&mut w.mat1, rhs);
             congruence_sym(
@@ -2654,8 +2664,6 @@ impl<T: FloatT> PsdBlock<T> {
                 &mut self.rinv_cache,
             );
         });
-        let block = &sampled.operator.blocks()[sampled.block];
-        sampled.adjoint.resize(block.column_count(), T::zero());
         sampled
             .work
             .inverse_adjoint(block, &sampled.mat3c, &mut sampled.adjoint);

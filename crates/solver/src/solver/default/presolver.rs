@@ -672,13 +672,6 @@ fn singleton_columns<T: FloatT>(
     if !kind.iter().any(|&k| k != 0) {
         return Vec::new();
     }
-    let kept = |r: usize| keep.is_none_or(|k| k[r]);
-    let mut row_count = vec![0u32; b.len()];
-    for (&r, &v) in A.rowval.iter().zip(&A.nzval) {
-        if v != T::zero() && kept(r) {
-            row_count[r] = row_count[r].saturating_add(1);
-        }
-    }
     let mut excluded = vec![false; A.n];
     for j in 0..P.n {
         for k in P.colptr[j]..P.colptr[j + 1] {
@@ -692,6 +685,16 @@ fn singleton_columns<T: FloatT>(
     if let Some(operator) = sampled {
         for block in operator.blocks() {
             excluded[block.column_start..block.column_start + block.column_count()].fill(true);
+        }
+    }
+    if excluded.iter().all(|&e| e) {
+        return Vec::new();
+    }
+    let kept = |r: usize| keep.is_none_or(|k| k[r]);
+    let mut row_count = vec![0u32; b.len()];
+    for (&r, &v) in A.rowval.iter().zip(&A.nzval) {
+        if v != T::zero() && kept(r) {
+            row_count[r] = row_count[r].saturating_add(1);
         }
     }
     let mut fixed = Vec::new();

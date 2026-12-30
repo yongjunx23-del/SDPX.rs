@@ -1450,8 +1450,16 @@ impl<T: FloatT> SampledWorkspace<T> {
                 .get_or_insert_with(|| w.constants.basis_residues[1].clone());
         }
     }
-    /// Allocate reusable product scratch for the supplied operator.
-    pub fn new(operator: &SampledOperator<T>) -> Self {
+    /// Allocate reusable product scratch for the supplied operator, reusing
+    /// (or building in parallel on `pool`) the operator's shared CSR row graph.
+    pub(crate) fn new_with_pool(
+        operator: &SampledOperator<T>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Self {
+        let linear_plan = match operator.linear_graph(pool) {
+            Some(graph) => SparseParallel::from_graph(graph),
+            None => SparseParallel::new(&operator.linear),
+        };
         Self {
             blocks: operator
                 .blocks
@@ -1459,10 +1467,14 @@ impl<T: FloatT> SampledWorkspace<T> {
                 .zip(&operator.constants)
                 .map(|(b, constants)| SampledBlockWorkspace::new(b, Arc::clone(constants)))
                 .collect(),
-            linear_plan: SparseParallel::new(&operator.linear),
+            linear_plan,
             linear_plan_workers: 0,
             linear_active: None,
             parts: None,
         }
+    }
+    /// Allocate reusable product scratch for the supplied operator.
+    pub fn new(operator: &SampledOperator<T>) -> Self {
+        Self::new_with_pool(operator, None)
     }
 }

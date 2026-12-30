@@ -184,6 +184,17 @@ impl<T> SampledBlockConstants<T> {
     }
 }
 
+#[derive(Clone, Default)]
+struct LinearGraphCache(Arc<OnceLock<Arc<crate::algebra::sparse_parallel::SparseGraph>>>);
+
+impl std::fmt::Debug for LinearGraphCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinearGraphCache")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
+}
+
 /// Conic coefficient operator combining ordinary CSC entries and sampled factors.
 #[derive(Clone, Debug)]
 pub struct SampledOperator<T> {
@@ -191,6 +202,7 @@ pub struct SampledOperator<T> {
     blocks: Vec<SampledBlock<T>>,
     constants: Vec<Arc<SampledBlockConstants<T>>>,
     ordered_rows: bool,
+    linear_graph: LinearGraphCache,
 }
 
 impl<T: FloatT> SampledOperator<T> {
@@ -305,7 +317,25 @@ impl<T: FloatT> SampledOperator<T> {
             blocks,
             constants,
             ordered_rows,
+            linear_graph: LinearGraphCache::default(),
         })
+    }
+    /// Lazily build (in parallel when `pool` is provided, outside the lock)
+    /// and share the CSR row graph of `self.linear` across KKT and residual
+    /// workspaces.
+    pub(crate) fn linear_graph(
+        &self,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Option<Arc<crate::algebra::sparse_parallel::SparseGraph>> {
+        use crate::algebra::sparse_parallel::SparseGraph;
+        if !SparseGraph::fits_u32(&self.linear) {
+            return None;
+        }
+        if let Some(g) = self.linear_graph.0.get() {
+            return Some(Arc::clone(g));
+        }
+        let built = Arc::new(SparseGraph::new_with_pool(&self.linear, pool));
+        Some(Arc::clone(self.linear_graph.0.get_or_init(|| built)))
     }
     /// Ordinary CSC coefficients outside sampled PSD row blocks.
     pub fn linear(&self) -> &CscMatrix<T> {
@@ -385,6 +415,7 @@ impl<T: FloatT> SampledOperator<T> {
     /// Read-only check returning `true` if applying `(d, e)` (optionally after
     /// presolve row/column index maps) would overflow or zero out any nonzero
     /// linear entry, sampled weight, or generated `svec` coefficient.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn would_lose_under_scaling(
         &self,
         d: &[T],
@@ -393,35 +424,77 @@ impl<T: FloatT> SampledOperator<T> {
         row_prefix: Option<&[usize]>,
         keep_cols: Option<&[bool]>,
         col_prefix: Option<&[usize]>,
+        pool: Option<&rayon::ThreadPool>,
     ) -> bool {
         let zero = T::zero();
-        for c in 0..self.linear.n {
-            if let Some(kc) = keep_cols {
-                if !kc[c] {
-                    continue;
-                }
-            }
-            let dc = d[col_prefix.map_or(c, |p| p[c])];
-            for idx in self.linear.colptr[c]..self.linear.colptr[c + 1] {
-                let r = self.linear.rowval[idx];
-                if let Some(kr) = keep_rows {
-                    if !kr[r] {
-                        continue;
+        let one = T::one();
+        let identity_scale =
+            d.iter().all(|&v| v == one) && e.iter().all(|&v| v == one);
+        if !identity_scale && self.linear.nnz() > 0 {
+            let safe_lo = T::min_positive_value()
+                .frexp_f64()
+                .map_or(i128::MAX, |(_, ex)| i128::from(ex) + 8);
+            let safe_hi = T::max_value()
+                .frexp_f64()
+                .map_or(i128::MIN, |(_, ex)| i128::from(ex) - 8);
+            let d_exp: Vec<Option<i128>> = d
+                .iter()
+                .map(|&v| v.frexp_f64().map(|(_, ex)| i128::from(ex)))
+                .collect();
+            let e_exp: Vec<Option<i128>> = e
+                .iter()
+                .map(|&v| v.frexp_f64().map(|(_, ex)| i128::from(ex)))
+                .collect();
+            let check_col = |c: usize| -> bool {
+                if let Some(kc) = keep_cols {
+                    if !kc[c] {
+                        return false;
                     }
                 }
-                let v = self.linear.nzval[idx];
-                if v != zero && v.is_finite() {
-                    let er = e[row_prefix.map_or(r, |p| p[r])];
-                    let next = crate::solver::default::mul_scaled_3(v, er, dc);
-                    if next.is_zero() || !next.is_finite() {
-                        return true;
+                let ci = col_prefix.map_or(c, |p| p[c]);
+                let dc = d[ci];
+                let dce = d_exp[ci];
+                for idx in self.linear.colptr[c]..self.linear.colptr[c + 1] {
+                    let r = self.linear.rowval[idx];
+                    if let Some(kr) = keep_rows {
+                        if !kr[r] {
+                            continue;
+                        }
+                    }
+                    let v = self.linear.nzval[idx];
+                    if v != zero && v.is_finite() {
+                        let ri = row_prefix.map_or(r, |p| p[r]);
+                        let safe = match (v.frexp_f64(), e_exp[ri], dce) {
+                            (Some((_, ve)), Some(ee), Some(de)) => {
+                                let s = i128::from(ve) + ee + de;
+                                s >= safe_lo && s <= safe_hi
+                            }
+                            _ => false,
+                        };
+                        if !safe {
+                            let er = e[ri];
+                            let next = crate::solver::default::mul_scaled_3(v, er, dc);
+                            if next.is_zero() || !next.is_finite() {
+                                return true;
+                            }
+                        }
                     }
                 }
+                false
+            };
+            let linear_lossy = match pool {
+                Some(p) if self.linear.nnz() >= 32_768 && p.current_num_threads() > 1 => {
+                    use rayon::prelude::*;
+                    p.install(|| (0..self.linear.n).into_par_iter().any(check_col))
+                }
+                _ => (0..self.linear.n).any(check_col),
+            };
+            if linear_lossy {
+                return true;
             }
         }
         let min_normal = T::min_positive_value().scale_pow2(4);
-        let one = T::one();
-        for b in &self.blocks {
+        let check_block = |b: &SampledBlock<T>| -> bool {
             let row_start = row_prefix.map_or(b.row_start, |p| p[b.row_start]);
             let col_start = col_prefix.map_or(b.column_start, |p| p[b.column_start]);
             let row_scale = e[row_start];
@@ -534,8 +607,15 @@ impl<T: FloatT> SampledOperator<T> {
                     }
                 }
             }
+            false
+        };
+        match pool {
+            Some(p) if self.blocks.len() > 1 && p.current_num_threads() > 1 => {
+                use rayon::prelude::*;
+                p.install(|| self.blocks.par_iter().any(check_block))
+            }
+            _ => self.blocks.iter().any(check_block),
         }
-        false
     }
 
     /// Validate every generated svec coefficient against overflow and

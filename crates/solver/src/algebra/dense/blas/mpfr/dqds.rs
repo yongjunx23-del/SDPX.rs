@@ -105,9 +105,9 @@ pub(super) fn dqds_values<const N: usize>(
     work.resize(4 * n + 6, F::zero());
     let mut z = Z(work);
     for i in 0..n {
-        z.0[2 * i + 1] = d[i] * d[i];
+        z.0[2 * i + 1] = d[i].sqr();
         if i + 1 < n {
-            z.0[2 * i + 2] = e[i] * e[i];
+            z.0[2 * i + 2] = e[i].sqr();
         }
     }
     z.0[2 * n] = F::zero();
@@ -133,14 +133,14 @@ fn las2<const N: usize>(f: F<N>, g: F<N>, h: F<N>) -> (F<N>, F<N>) {
         } else {
             let (lo, hi) = (min(fhmx, ga), max(fhmx, ga));
             let r = lo / hi;
-            hi * (one + r * r).sqrt()
+            hi * (one + r.sqr()).sqrt()
         };
         (F::zero(), large)
     } else if ga < fhmx {
         let as_ = one + fhmn / fhmx;
         let at = (fhmx - fhmn) / fhmx;
-        let au = (ga / fhmx) * (ga / fhmx);
-        let cc = two / ((as_ * as_ + au).sqrt() + (at * at + au).sqrt());
+        let au = (ga / fhmx).sqr();
+        let cc = two / ((as_.sqr() + au).sqrt() + (at.sqr() + au).sqrt());
         (fhmn * cc, fhmx / cc)
     } else {
         let au = fhmx / ga;
@@ -149,7 +149,7 @@ fn las2<const N: usize>(f: F<N>, g: F<N>, h: F<N>) -> (F<N>, F<N>) {
         } else {
             let as_ = one + fhmn / fhmx;
             let at = (fhmx - fhmn) / fhmx;
-            let cc = one / ((one + (as_ * au) * (as_ * au)).sqrt() + (one + (at * au) * (at * au)).sqrt());
+            let cc = one / ((one + (as_ * au).sqr()).sqrt() + (one + (at * au).sqr()).sqrt());
             let small = (fhmn * cc) * au;
             (small + small, ga / (cc + cc))
         }
@@ -162,7 +162,7 @@ fn lasq2<const N: usize>(n: isize, z: &mut Z<'_, N>) -> Result<(), i32> {
     let (half, four, cbias) = (c::<N>(0.5), c::<N>(4.0), c::<N>(1.5));
     let eps = F::<N>::epsilon();
     let tol = eps * c::<N>(100.0);
-    let tol2 = tol * tol;
+    let tol2 = tol.sqr();
     z[2 * n] = zero;
     let (mut d, mut e) = (zero, zero);
     let mut k = 1;

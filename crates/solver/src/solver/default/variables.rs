@@ -313,12 +313,12 @@ where
 
     /// Validate that `ck` is structurally and numerically compatible with `data`
     /// without mutating solver state or computing residuals.
-    pub(crate) fn validate_checkpoint(
+    pub(crate) fn validate_checkpoint_with_id(
         data: &DefaultProblemData<T>,
         ck: &Checkpoint<T>,
+        id: checkpoint::Identity,
     ) -> std::io::Result<()> {
         let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
-        let id = data.checkpoint_identity();
         let (n, m) = (data.n, data.m);
         checkpoint::match_cones(
             ck,
@@ -380,6 +380,7 @@ where
     /// Apply a validated [`Checkpoint`] (exact continuation, nearby hot start,
     /// or append-cone warm start). Transactional: fails atomically without
     /// mutating `self` or `residuals`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_checkpoint(
         &mut self,
         data: &DefaultProblemData<T>,
@@ -389,8 +390,22 @@ where
         centered_disc: bool,
         skip_pullback: bool,
     ) -> std::io::Result<RestartKind> {
-        let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         let id = data.checkpoint_identity();
+        self.apply_checkpoint_with_id(data, cones, residuals, ck, centered_disc, skip_pullback, id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_checkpoint_with_id(
+        &mut self,
+        data: &DefaultProblemData<T>,
+        cones: &mut CompositeCone<T>,
+        residuals: Option<&mut DefaultResiduals<T>>,
+        ck: &Checkpoint<T>,
+        centered_disc: bool,
+        skip_pullback: bool,
+        id: checkpoint::Identity,
+    ) -> std::io::Result<RestartKind> {
+        let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         let (n, m) = (self.x.len(), self.s.len());
         let cone_match = checkpoint::match_cones(
             ck,

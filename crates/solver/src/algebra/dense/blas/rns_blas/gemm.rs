@@ -2202,13 +2202,7 @@ fn accumulate_rows<const N: usize>(
     }
     let mut tiles = Vec::new();
     upper_blocks(0..columns.end, &mut tiles);
-    if partial {
-        // Retain only this rank's part of each rectangular or diagonal tile.
-        tiles.retain_mut(|(_, cc)| {
-            cc.start = cc.start.max(columns.start);
-            cc.start < cc.end
-        });
-    }
+    debug_assert!(!partial, "partial column ranges take the by_prime path");
     let largest_tile = tiles
         .iter()
         .map(|(rr, cc)| rr.len() * cc.len())
@@ -2970,21 +2964,41 @@ impl GemmShape {
             self.tb.to_ascii_uppercase() == b'N',
         );
         let (m, n, k) = (self.m, self.n, self.k);
+        let (count, first) = (primes.len(), self.column_offset(columns.start, upper_only));
+        // Adapt output tile dimensions when `primes.len() * default_tiles` would
+        // under-utilize the granted workers (e.g. deep 256×256 products with 31
+        // primes in a prime group on 128 cores: 31 -> 124 concurrent tasks).
+        let workers = split_threads(split);
+        let mut tile_r = TILE_ROWS.min(m).max(1);
+        let mut tile_c = TILE_COLS.min(columns.len()).max(1);
+        while count
+            .saturating_mul(m.div_ceil(tile_r))
+            .saturating_mul(columns.len().div_ceil(tile_c))
+            < workers
+            && (tile_r > 64 || tile_c > 64)
+        {
+            if tile_r >= tile_c && tile_r > 64 {
+                tile_r = (tile_r / 2).max(64);
+            } else if tile_c > 64 {
+                tile_c = (tile_c / 2).max(64);
+            } else {
+                break;
+            }
+        }
         // (first column, columns, first row, rows, inner range)
         let mut tiles = Vec::new();
-        for j0 in columns.clone().step_by(TILE_COLS) {
-            let cols = TILE_COLS.min(columns.end - j0);
+        for j0 in columns.clone().step_by(tile_c) {
+            let cols = tile_c.min(columns.end - j0);
             let height = if upper_only { m.min(j0 + cols) } else { m };
             let inner = reach.map_or((0, k), |r| tile_reach(&r[j0..j0 + cols]));
-            for i0 in (0..height).step_by(TILE_ROWS) {
-                tiles.push((j0, cols, i0, TILE_ROWS.min(height - i0), inner));
+            for i0 in (0..height).step_by(tile_r) {
+                tiles.push((j0, cols, i0, tile_r.min(height - i0), inner));
             }
         }
         tiles.sort_by_key(|&(_, cols, _, rows, (lo, hi))| std::cmp::Reverse(rows * cols * (hi - lo)));
-        let (count, first) = (primes.len(), self.column_offset(columns.start, upper_only));
         let tasks = count * tiles.len();
         let (next, base) = (AtomicUsize::new(0), SendValues(prod.as_mut_ptr().cast::<i32>()));
-        let (rows_max, cols_max, depth_max) = (TILE_ROWS.min(m), TILE_COLS.min(n), TILE_DEPTH.min(k));
+        let (rows_max, cols_max, depth_max) = (tile_r.min(m), tile_c.min(n), TILE_DEPTH.min(k));
         #[cfg(target_arch = "x86_64")]
         let use_avx512 = crate::algebra::has_avx512f();
         #[cfg(target_arch = "x86_64")]
@@ -3104,10 +3118,18 @@ impl GemmShape {
                         let o = out(j);
                         let len = end(j) - i0;
                         // SAFETY: task (q, tile) alone writes these outputs of prime
-                        // q, and reads only what its earlier inner chunks wrote.
-                        let dest =
-                            unsafe { std::slice::from_raw_parts_mut(base.get().add(o + i0), len) };
-                        reduce_to_i32(dest, &part[j * rows..j * rows + len], p, pinv, overwrite);
+                        // q, and reads only what its earlier inner chunks wrote;
+                        // `reduce_to_i32_raw` initializes `MaybeUninit<i32>` without
+                        // creating a `&mut [i32]` over uninitialized storage.
+                        unsafe {
+                            reduce_to_i32_raw(
+                                base.get().add(o + i0),
+                                &part[j * rows..j * rows + len],
+                                p,
+                                pinv,
+                                overwrite,
+                            );
+                        }
                     }
                 }
             }

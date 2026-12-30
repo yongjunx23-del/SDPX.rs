@@ -65,7 +65,7 @@ impl<T: FloatT> KKTSolver<T> for CondensedKKTSolver<T> {
         if new_basis {
             // Only the basis-dependent caches change. Keep the symbolic
             // destinations, publication buffers and RHS scratch in place.
-            *work = SampledWorkspace::new(op);
+            *work = SampledWorkspace::new_with_pool(op, self.pool.as_deref());
             work.enable_basis_caches();
             self.plan_threads = 0;
             self.refresh_parallel_plan();
@@ -1174,36 +1174,6 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             true
         };
         let sync_timer = crate::receipt::start();
-        // Rank split follows block update cost (Gram entries for sampled
-        // blocks, ~n^3 proxy otherwise), not block count — a count split
-        // turns size skew into allgatherv wait on every collective.
-        let block_costs: Vec<u64> = self
-            .blocks
-            .iter()
-            .map(|b| {
-                let rows = (b.rows.end - b.rows.start) as f64;
-                match &b.scaling {
-                    Scaling::Psd(p) => p
-                        .kind
-                        .sampled()
-                        .map(|s| {
-                            let sb = &s.operator.blocks()[s.block];
-                            let h = sb.basis_rows as u64;
-                            let side = sb.side() as u64;
-                            let rank = sb.basis_cols.max(1) as u64;
-                            side.saturating_mul(rank)
-                                .saturating_mul(h.saturating_add(rank / 2).max(1))
-                                .max(s.work.gram_len() as u64)
-                                .max(1)
-                        })
-                        .unwrap_or_else(|| rows.powf(1.5).max(1.0) as u64),
-                    Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
-                        rows.powf(1.5).max(1.0) as u64
-                    }
-                    _ => rows.max(1.0) as u64,
-                }
-            })
-            .collect();
         // Keep transformed basis data on the condensation/recovery owner.
         let owners = world.map(|w| scaling_parts(&self.blocks, w.size()));
         let owned_range = world
@@ -1235,7 +1205,27 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     } else if b.sync_cost > 0.0 {
                         b.sync_cost
                     } else {
-                        block_costs[i] as f64
+                        let rows = (b.rows.end - b.rows.start) as f64;
+                        match &b.scaling {
+                            Scaling::Psd(p) => p
+                                .kind
+                                .sampled()
+                                .map(|s| {
+                                    let sb = &s.operator.blocks()[s.block];
+                                    let h = sb.basis_rows as u64;
+                                    let side = sb.side() as u64;
+                                    let rank = sb.basis_cols.max(1) as u64;
+                                    side.saturating_mul(rank)
+                                        .saturating_mul(h.saturating_add(rank / 2).max(1))
+                                        .max(s.work.gram_len() as u64)
+                                        .max(1) as f64
+                                })
+                                .unwrap_or_else(|| rows.powf(1.5).max(1.0)),
+                            Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
+                                rows.powf(1.5).max(1.0)
+                            }
+                            _ => rows.max(1.0),
+                        }
                     }
                 })
                 .collect();
@@ -1350,6 +1340,61 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     None => self.blocks.iter_mut().enumerate().for_each(unpack),
                 }
             });
+            let local_has_shifts = owned_range.clone().any(|i| {
+                matches!(
+                    &self.blocks[i].scaling,
+                    Scaling::Psd(p) if p.kind.sampled().is_some_and(|s| s.work.has_nonzero_gram_shifts())
+                )
+            });
+            if world.any_true(local_has_shifts) {
+                crate::algebra::scratch::with_scratch(|all_shifts: &mut Vec<i64>| {
+                    let parts = owners.as_ref().unwrap();
+                    world.gather_i64_blocks(parts, &offsets, all_shifts, |local| {
+                        for i in owned_range.clone() {
+                            if let Scaling::Psd(p) = &self.blocks[i].scaling {
+                                if let Some(s) = p.kind.sampled() {
+                                    s.work
+                                        .pack_gram_shifts(&mut local[offsets[i]..offsets[i + 1]]);
+                                }
+                            }
+                        }
+                    });
+                    let unpack_shifts = |(i, block): (usize, &mut Block<T>)| {
+                        if gram_lens[i] > 0 && !owned_range.contains(&i) {
+                            if let Scaling::Psd(p) = &mut block.scaling {
+                                let PsdKind::Sampled(s) = &mut p.kind else {
+                                    unreachable!()
+                                };
+                                s.work
+                                    .set_gram_shifts(&all_shifts[offsets[i]..offsets[i + 1]]);
+                            }
+                        }
+                    };
+                    match pool {
+                        Some(p) => p.install(|| {
+                            self.blocks
+                                .par_iter_mut()
+                                .enumerate()
+                                .for_each(unpack_shifts)
+                        }),
+                        None => self
+                            .blocks
+                            .iter_mut()
+                            .enumerate()
+                            .for_each(unpack_shifts),
+                    }
+                });
+            } else {
+                for (i, block) in self.blocks.iter_mut().enumerate() {
+                    if gram_lens[i] > 0 && !owned_range.contains(&i) {
+                        if let Scaling::Psd(p) = &mut block.scaling {
+                            if let PsdKind::Sampled(s) = &mut p.kind {
+                                s.work.clear_gram_shifts();
+                            }
+                        }
+                    }
+                }
+            }
         }
         crate::receipt::finish("sync", sync_timer);
         // `valid` folds this rank's owned blocks only; a failing owner

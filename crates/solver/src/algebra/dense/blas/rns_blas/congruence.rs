@@ -418,24 +418,34 @@ fn congruence_prime_groups_raw(
     let products_ref = &prod;
     let part = |w: usize| {
         let (j0, j1) = (bounds[w], bounds[w + 1]);
-        let selected: Vec<usize> = (j0..j1)
-            .flat_map(|j| (0..if upper_only { j + 1 } else { m }).map(move |i| i + j * m))
-            .collect();
-        let (read, range) = if upper_only {
-            (&[][..], j0 * (j0 + 1) / 2..j1 * (j1 + 1) / 2)
+        if upper_only {
+            let selected: Vec<usize> = (j0..j1)
+                .flat_map(|j| (0..=j).map(move |i| i + j * m))
+                .collect();
+            let range = j0 * (j0 + 1) / 2..j1 * (j1 + 1) / 2;
+            let start = range.start;
+            if !crt_tiled_raw(
+                plan,
+                products_ref.as_prod_slice(),
+                outputs,
+                &[],
+                range,
+                &|i, negative, mag| emit(selected[i - start], negative, mag),
+            ) {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         } else {
-            (&selected[..], 0..selected.len())
-        };
-        let start = range.start;
-        if !crt_tiled_raw(
-            plan,
-            products_ref.as_prod_slice(),
-            outputs,
-            read,
-            range,
-            &|i, negative, mag| emit(selected[i - start], negative, mag),
-        ) {
-            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            let range = j0 * m..j1 * m;
+            if !crt_tiled_raw(
+                plan,
+                products_ref.as_prod_slice(),
+                outputs,
+                &[],
+                range,
+                &|i, negative, mag| emit(i, negative, mag),
+            ) {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     };
     run_ways(split, bounds.len() - 1, part);

@@ -584,19 +584,23 @@ where
     }
 
     /// Lazily build and share the CSR row graph of `A` when indices fit `u32`.
-    /// Built serially inside `OnceLock::get_or_init` so at most one graph is
-    /// ever allocated and no Rayon pool work is ever invoked under the lock.
+    /// Builds outside `OnceLock` so callers can pass their solver pool without
+    /// risking deadlock while still publishing at most one shared graph.
     pub(crate) fn shared_sparse_graph_with_pool(
         &self,
-        _pool: Option<&rayon::ThreadPool>,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Option<std::sync::Arc<crate::algebra::sparse_parallel::SparseGraph>> {
         use crate::algebra::sparse_parallel::SparseGraph;
         if !SparseGraph::fits_u32(&self.A) {
             return None;
         }
-        Some(std::sync::Arc::clone(self.sparse_graph.get_or_init(|| {
-            std::sync::Arc::new(SparseGraph::new_with_pool(&self.A, None))
-        })))
+        if let Some(g) = self.sparse_graph.get() {
+            return Some(std::sync::Arc::clone(g));
+        }
+        let built = std::sync::Arc::new(SparseGraph::new_with_pool(&self.A, pool));
+        Some(std::sync::Arc::clone(
+            self.sparse_graph.get_or_init(|| built),
+        ))
     }
 
     /// Authoritative linear constraint CSC matrix: returns `operator.linear()`
@@ -1129,21 +1133,39 @@ where
         let mut slot_work = slot_plan
             .as_ref()
             .map(|&(_, n_slots, _)| vec![T::zero(); n_slots]);
-        let mut slot_e_buf = slot_plan
-            .as_ref()
-            .map(|&(_, n_slots, _)| vec![T::zero(); n_slots]);
+        let mut slot_e_buf = slot_plan.as_ref().map(|&(_, n_slots, ref slot_cones)| {
+            let mut se = vec![T::one(); n_slots];
+            for &(s0, ref rng, uniform) in slot_cones {
+                if uniform {
+                    se[s0] = e[rng.start];
+                } else {
+                    se[s0..s0 + rng.len()].copy_from_slice(&e[rng.clone()]);
+                }
+            }
+            se
+        });
 
         // Virtual read-only Ruiz loop: keep `A` and `P` untouched while
         // accumulating `(d, e, c)` across passes, then apply a single final
         // scaling pass (eliminating 9/10 write passes over multi-GB `A`).
+        // When `slot_plan` is active, keep row updates (`rsqrt`, clipping,
+        // `hadamard`, convergence check) in compact cone-slot coordinates and
+        // expand `slot_e -> e` once after the loop.
         for iter in 0..settings.equilibrate_max_iter {
-            let mut slots_expanded = false;
-            if let Some((sd, se)) = seed_norms.take() {
-                dwork.copy_from_slice(&sd);
-                ework.copy_from_slice(&se);
-            } else if let Some((row_slots, n_slots, slot_cones)) = slot_plan.as_ref() {
+            let using_slots = slot_plan.is_some();
+            if let Some((row_slots, n_slots, slot_cones)) = slot_plan.as_ref() {
                 let swork = slot_work.as_mut().unwrap();
-                if iter == 0 {
+                let se = slot_e_buf.as_mut().unwrap();
+                if let Some((sd, seed_e)) = seed_norms.take() {
+                    dwork.copy_from_slice(&sd);
+                    for &(s0, ref rng, uniform) in slot_cones {
+                        if uniform {
+                            swork[s0] = seed_e[rng.clone()].norm_inf();
+                        } else {
+                            swork[s0..s0 + rng.len()].copy_from_slice(&seed_e[rng.clone()]);
+                        }
+                    }
+                } else if iter == 0 {
                     kkt_col_norms_pooled_slotted(
                         P,
                         A,
@@ -1154,15 +1176,6 @@ where
                         pool.as_deref().unwrap(),
                     );
                 } else {
-                    let se = slot_e_buf.as_mut().unwrap();
-                    for &(s0, ref rng, uniform) in slot_cones {
-                        if uniform {
-                            se[s0] = e[rng.start];
-                            debug_assert!(e[rng.clone()].iter().all(|&v| v == se[s0]));
-                        } else {
-                            se[s0..s0 + rng.len()].copy_from_slice(&e[rng.clone()]);
-                        }
-                    }
                     kkt_col_norms_pooled_scaled_slotted(
                         P,
                         A,
@@ -1176,14 +1189,9 @@ where
                         pool.as_deref().unwrap(),
                     );
                 }
-                for &(s0, ref rng, uniform) in slot_cones {
-                    if uniform {
-                        ework[rng.clone()].fill(swork[s0]);
-                    } else {
-                        ework[rng.clone()].copy_from_slice(&swork[s0..s0 + rng.len()]);
-                    }
-                }
-                slots_expanded = true;
+            } else if let Some((sd, se)) = seed_norms.take() {
+                dwork.copy_from_slice(&sd);
+                ework.copy_from_slice(&se);
             } else if iter == 0 {
                 kkt_col_norms_pooled(P, A, dwork, ework, pool.as_deref());
             } else {
@@ -1205,7 +1213,7 @@ where
             // same cone to O(scale_max). Using the cone block's infinity norm
             // inside Ruiz keeps all rows <= O(1) and equilibrates `d` against
             // the true cone scaling.
-            if !slots_expanded {
+            if !using_slots {
                 for (cone, rng) in izip!(cones.iter(), &cones.rng_cones) {
                     if !matches!(
                         cone,
@@ -1217,12 +1225,21 @@ where
                 }
             }
 
+            let (rw, rcur): (&mut [T], &mut [T]) = if using_slots {
+                (
+                    slot_work.as_mut().unwrap().as_mut_slice(),
+                    slot_e_buf.as_mut().unwrap().as_mut_slice(),
+                )
+            } else {
+                (ework.as_mut_slice(), e.as_mut_slice())
+            };
+
             //zero rows or columns should not get scaled
             dwork.scalarop(|x| if x == T::zero() { T::one() } else { x });
-            ework.scalarop(|x| if x == T::zero() { T::one() } else { x });
+            rw.scalarop(|x| if x == T::zero() { T::one() } else { x });
 
             dwork.rsqrt();
-            ework.rsqrt();
+            rw.rsqrt();
 
             // bound the cumulative scaling
             let bound = |w: &mut [T], s: &[T]| {
@@ -1231,31 +1248,31 @@ where
                 }
             };
             match pool.as_deref() {
-                Some(p) if ework.len() >= POOLED_RUIZ_MIN => p.install(|| {
-                    use rayon::prelude::*;
-                    rayon::join(
-                        || {
-                            dwork
-                                .par_chunks_mut(RUIZ_CHUNK)
-                                .zip(d.par_chunks(RUIZ_CHUNK))
-                                .for_each(|(w, s)| bound(w, s))
-                        },
-                        || {
-                            ework
-                                .par_chunks_mut(RUIZ_CHUNK)
-                                .zip(e.par_chunks(RUIZ_CHUNK))
-                                .for_each(|(w, s)| bound(w, s))
-                        },
-                    );
-                }),
+                Some(p) if rw.len() >= POOLED_RUIZ_MIN || dwork.len() >= POOLED_RUIZ_MIN => p
+                    .install(|| {
+                        use rayon::prelude::*;
+                        rayon::join(
+                            || {
+                                dwork
+                                    .par_chunks_mut(RUIZ_CHUNK)
+                                    .zip(d.par_chunks(RUIZ_CHUNK))
+                                    .for_each(|(w, s)| bound(w, s))
+                            },
+                            || {
+                                rw.par_chunks_mut(RUIZ_CHUNK)
+                                    .zip(rcur.par_chunks(RUIZ_CHUNK))
+                                    .for_each(|(w, s)| bound(w, s))
+                            },
+                        );
+                    }),
                 _ => {
                     bound(dwork, d);
-                    bound(ework, e);
+                    bound(rw, rcur);
                 }
             }
 
             d.hadamard(dwork);
-            e.hadamard(ework);
+            rcur.hadamard(rw);
 
             // Capture column-scale convergence BEFORE `p_col_norms_sym_scaled`
             // reuses `dwork` as scratch for the cost-scaling norms.
@@ -1290,15 +1307,27 @@ where
             if d_converged
                 && ctmp >= early_lo
                 && ctmp <= early_hi
-                && ework.iter().all(|&v| v >= early_lo && v <= early_hi)
+                && rw.iter().all(|&v| v >= early_lo && v <= early_hi)
             {
                 break;
             }
         } //end Ruiz scaling loop
 
+        if let Some((_, _, ref slot_cones)) = slot_plan {
+            let se = slot_e_buf.as_ref().unwrap();
+            for &(s0, ref rng, uniform) in slot_cones {
+                if uniform {
+                    e[rng.clone()].fill(se[s0]);
+                } else {
+                    e[rng.clone()].copy_from_slice(&se[s0..s0 + rng.len()]);
+                }
+            }
+        }
+
         // Fix scalings in cones for which elementwise scaling can't be applied
         // BEFORE the single final matrix scaling pass so `A` is written once.
-        if cones.rectify_equilibration(ework, e) {
+        let rectified = cones.rectify_equilibration(ework, e);
+        if rectified {
             e.hadamard(ework);
         }
 
@@ -1337,6 +1366,7 @@ where
                 row_prefix.as_deref(),
                 keep_cols,
                 col_prefix.as_deref(),
+                pool.as_deref(),
             )
         });
         if sampled_lossy || would_lose_nonzero(P, A, q, b, d, e, equil.c, pool.as_deref()) {
@@ -1355,7 +1385,22 @@ where
 
         // update the inverse scaling data
         equil.dinv.scalarop_from(T::recip, d);
-        equil.einv.scalarop_from(T::recip, e);
+        if !rectified {
+            if let Some((_, _, ref slot_cones)) = slot_plan {
+                let se = slot_e_buf.as_ref().unwrap();
+                for &(s0, ref rng, uniform) in slot_cones {
+                    if uniform {
+                        equil.einv[rng.clone()].fill(T::recip(se[s0]));
+                    } else {
+                        equil.einv[rng.clone()].scalarop_from(T::recip, &se[s0..s0 + rng.len()]);
+                    }
+                }
+            } else {
+                equil.einv.scalarop_from(T::recip, e);
+            }
+        } else {
+            equil.einv.scalarop_from(T::recip, e);
+        }
 
         if ruiz_lossy {
             if let Some(BoostUnscaledInput::Reconstructed { lossy_entry, .. }) =

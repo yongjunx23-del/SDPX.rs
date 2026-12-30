@@ -927,12 +927,13 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 eligible.sort_by(|&a, &b| {
                     product_work(&leaves[b]).total_cmp(&product_work(&leaves[a]))
                 });
-                let mut bytes = 0;
+                let mut bytes = 0usize;
                 for k in eligible {
-                    bytes += contribution_bytes(&leaves[k]);
-                    if bytes > BATCH_WORK_BYTES {
-                        break;
+                    let cb = contribution_bytes(&leaves[k]);
+                    if bytes.saturating_add(cb) > BATCH_WORK_BYTES {
+                        continue;
                     }
+                    bytes += cb;
                     admitted[k] = true;
                 }
             }

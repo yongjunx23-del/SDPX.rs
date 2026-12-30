@@ -1519,6 +1519,80 @@ impl World {
         self.gather_subslice(out, lo..lo + len, &ranges);
     }
 
+    /// Block-ordered allgather for compact `i64` payloads (e.g. extreme-range
+    /// exponent shifts), transmitted as raw little-endian bytes (`8 B/entry`)
+    /// rather than widening each integer to a full MPFR scalar.
+    pub(crate) fn gather_i64_blocks(
+        &self,
+        blocks: &[(usize, usize)],
+        offsets: &[usize],
+        storage: &mut Vec<i64>,
+        pack: impl FnOnce(&mut [i64]),
+    ) {
+        debug_assert_eq!(std::thread::current().id(), self.collective_thread);
+        let _guard = CollectiveGuard::enter(self);
+        let ranges: Vec<_> = blocks
+            .iter()
+            .map(|&(first, n)| (offsets[first], offsets[first + n] - offsets[first]))
+            .collect();
+        let total = *offsets.last().unwrap();
+        if storage.len() < total {
+            storage.reserve_exact(total - storage.len());
+            storage.resize(total, 0i64);
+        }
+        let out = &mut storage[..total];
+        pack(out);
+        if total == 0 {
+            return;
+        }
+        let rank = self.rank();
+        let mut lens = vec![0 as c_int; self.size()];
+        let mut displs = vec![0 as c_int; self.size()];
+        let units = std::mem::size_of::<i64>();
+        let capacity = c_int::MAX as usize / units;
+        // Convert local slice to little-endian on big-endian targets (no-op on LE).
+        let (lo, len) = ranges[rank];
+        if cfg!(target_endian = "big") {
+            for v in &mut out[lo..lo + len] {
+                *v = v.to_le();
+            }
+        }
+        for (k, dst) in out.chunks_mut(capacity).enumerate() {
+            let start = k * capacity;
+            for (r, &(off, length)) in ranges.iter().enumerate() {
+                let a = off.saturating_sub(start).min(dst.len());
+                let b = (off + length).saturating_sub(start).min(dst.len());
+                lens[r] = ((b - a) * units) as c_int;
+                displs[r] = (a * units) as c_int;
+            }
+            let timer = crate::receipt::start();
+            // SAFETY: `out` is a contiguous initialized `[i64]`, `MPI_IN_PLACE`
+            // reads this rank's already-packed segment and delivers every other
+            // rank's disjoint segment into `dst`.
+            let rc = unsafe {
+                self.fns.allgatherv(
+                    self.fns.in_place(),
+                    lens[rank],
+                    MpiDatatype::Byte,
+                    dst.as_mut_ptr().cast(),
+                    lens.as_ptr(),
+                    displs.as_ptr(),
+                    MpiDatatype::Byte,
+                    self.comm,
+                )
+            };
+            crate::receipt::finish("mpi.gather", timer);
+            if rc != MPI_SUCCESS {
+                self.abort("MPI_Allgatherv (i64) failed");
+            }
+        }
+        if cfg!(target_endian = "big") {
+            for v in out.iter_mut() {
+                *v = i64::from_le(*v);
+            }
+        }
+    }
+
     /// Gather `segment` in rank order, leaving gaps in `out` untouched.
     pub(crate) fn gather_slice<T: Scalar>(
         &self,

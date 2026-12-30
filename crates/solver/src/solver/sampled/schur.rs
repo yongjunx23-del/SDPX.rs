@@ -117,12 +117,17 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
             quadratic: Vec::new(),
         }
     }
-    /// The Gram contribution buffer for the rank-sharded exchange.
-    /// Length of the packed upper Gram triangle plus per-entry `gram_shifts`.
-    pub(crate) fn gram_len(&self) -> usize {
-        2 * triangular_number(self.dim * self.count)
+    /// True when every entry of the cached transformed basis `V = Rinv * U` is finite.
+    pub(crate) fn v_is_finite(&self) -> bool {
+        self.v.data().iter().all(|v| v.is_finite())
     }
-    /// Store the upper Gram triangle, column by column, followed by `gram_shifts`.
+    /// The Gram contribution buffer length for the rank-sharded exchange
+    /// (packed upper triangle only; `gram_shifts` are exchanged separately as
+    /// compact `i64`s only when nonzero).
+    pub(crate) fn gram_len(&self) -> usize {
+        triangular_number(self.dim * self.count)
+    }
+    /// Store the upper Gram triangle, column by column.
     pub(crate) fn pack_gram(&self, out: &mut [T]) {
         let n = self.dim * self.count;
         let tri = triangular_number(n);
@@ -133,9 +138,6 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
                 let lo = triangular_number(j);
                 out[lo..lo + j + 1].copy_from_slice(&self.gram[j * n..j * n + j + 1]);
             }
-        }
-        for (dst, &sh) in out[tri..2 * tri].iter_mut().zip(&self.gram_shifts) {
-            *dst = T::from_i64(sh).unwrap_or_else(|| T::from_f64(sh as f64).unwrap());
         }
     }
     /// Republish a gathered upper triangle (`pack_gram` layout).
@@ -151,9 +153,22 @@ impl<T: FloatT> SampledSchurWorkspace<T> {
                 p += j + 1;
             }
         }
-        for (dst, &val) in self.gram_shifts.iter_mut().zip(&data[tri..2 * tri]) {
-            *dst = val.to_i64().unwrap_or_else(|| val.to_f64().unwrap_or(0.0) as i64);
-        }
+    }
+    /// True when any packed upper-triangle entry carries a nonzero exponent shift.
+    pub(crate) fn has_nonzero_gram_shifts(&self) -> bool {
+        self.gram_shifts.iter().any(|&sh| sh != 0)
+    }
+    /// Zero all `gram_shifts` (fast path when no rank recorded an extreme shift).
+    pub(crate) fn clear_gram_shifts(&mut self) {
+        self.gram_shifts.fill(0);
+    }
+    /// Pack per-entry `gram_shifts` into a compact `i64` slice.
+    pub(crate) fn pack_gram_shifts(&self, out: &mut [i64]) {
+        out.copy_from_slice(&self.gram_shifts);
+    }
+    /// Republish gathered per-entry `gram_shifts`.
+    pub(crate) fn set_gram_shifts(&mut self, data: &[i64]) {
+        self.gram_shifts.copy_from_slice(data);
     }
     // Dimensions are fixed by construction; only the current pool width changes.
     pub(crate) fn configure_parallel(&mut self, workers: usize) -> u128 {
