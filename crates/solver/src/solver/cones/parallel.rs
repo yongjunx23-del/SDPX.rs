@@ -59,6 +59,9 @@ fn cone_cost<T: FloatT>(cone: &SupportedCone<T>) -> u128 {
                 ((k.n * (k.n + 1)) as u128).saturating_pow(3) / 2
             }
         }
+        SupportedCone::HermitianOpRelEntropyCone(k) => {
+            ((2 * k.d * k.d) as u128).saturating_pow(3) / 2
+        }
         // Matrix-free ORL uses O(k^3 + n^3) LimitKernels; factored builds S₀ of order mk + k(k+1).
         SupportedCone::OpRelEntropyLimitCone(c) => {
             let k = c.n - c.m;
@@ -110,6 +113,7 @@ impl ConeThreading {
                     SupportedCone::PSDTriangleCone(_)
                         | SupportedCone::OpRelEntropyCone(_)
                         | SupportedCone::OpRelEntropyLimitCone(_)
+                        | SupportedCone::HermitianOpRelEntropyCone(_)
                 )
             })
         {
@@ -349,7 +353,9 @@ impl ConeThreading {
             || cones.iter().any(|cone| {
                 matches!(
                     cone,
-                    SupportedCone::OpRelEntropyCone(_) | SupportedCone::OpRelEntropyLimitCone(_)
+                    SupportedCone::OpRelEntropyCone(_)
+                        | SupportedCone::OpRelEntropyLimitCone(_)
+                        | SupportedCone::HermitianOpRelEntropyCone(_)
                 )
             });
         if budget <= 1

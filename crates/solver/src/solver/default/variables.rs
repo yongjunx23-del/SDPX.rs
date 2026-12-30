@@ -536,6 +536,17 @@ where
                                 return Err("exact checkpoint is outside ORE-limit cone interior");
                             }
                         }
+                        SupportedCone::HermitianOpRelEntropyCone(c) => {
+                            if !c.verify_primal_dual_interior(
+                                &cand_s[rng.clone()],
+                                &cand_z[rng.clone()],
+                                mu_test,
+                            ) {
+                                return Err(
+                                    "exact checkpoint is outside Hermitian ORE cone interior",
+                                );
+                            }
+                        }
                     }
                     Ok(())
                 };
@@ -967,6 +978,17 @@ where
                     ) {
                         return Err(bad(
                             "warm-start iterate is outside ORE-limit cone interior",
+                        ));
+                    }
+                }
+                SupportedCone::HermitianOpRelEntropyCone(c) => {
+                    if !c.verify_primal_dual_interior(
+                        &cand.s[rng.clone()],
+                        &cand.z[rng.clone()],
+                        mu_probe,
+                    ) {
+                        return Err(bad(
+                            "warm-start iterate is outside Hermitian ORE cone interior",
                         ));
                     }
                 }

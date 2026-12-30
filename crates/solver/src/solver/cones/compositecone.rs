@@ -187,6 +187,23 @@ where
         if !all_symmetric {
             let ceil = T::one() - T::sqrt(T::epsilon());
             α = T::min(α, ceil);
+            // Apply matrix-free ORE KKT step fraction ONCE to the common cap
+            // rather than once per cone (which previously compounded as f^B
+            // across B cones and diverged between serial and parallel paths).
+            let mut kkt_frac: Option<T> = None;
+            for c in &self.cones {
+                let f = match c {
+                    SupportedCone::OpRelEntropyCone(o) => o.kkt_step_fraction(),
+                    SupportedCone::OpRelEntropyLimitCone(o) => o.kkt_step_fraction(),
+                    _ => None,
+                };
+                if let Some(f) = f {
+                    kkt_frac = Some(kkt_frac.map_or(f, |cur| T::min(cur, f)));
+                }
+            }
+            if let Some(f) = kkt_frac {
+                α = f * α;
+            }
         }
 
         // Force asymmetric cones last.
@@ -246,14 +263,34 @@ where
         let cones = &mut self.cones;
         let step_at = |i: usize, cone: &mut SupportedCone<T>, cap: T| {
             let r = rng[i].clone();
-            let (a, b) = cone.step_length(
-                &dz[r.clone()],
-                &ds[r.clone()],
-                &z[r.clone()],
-                &s[r],
-                settings,
-                cap,
-            );
+            let (a, b) = match cone {
+                SupportedCone::OpRelEntropyCone(o) => o.step_length_with_cap(
+                    &dz[r.clone()],
+                    &ds[r.clone()],
+                    &z[r.clone()],
+                    &s[r],
+                    settings,
+                    cap,
+                    false,
+                ),
+                SupportedCone::OpRelEntropyLimitCone(o) => o.step_length_with_cap(
+                    &dz[r.clone()],
+                    &ds[r.clone()],
+                    &z[r.clone()],
+                    &s[r],
+                    settings,
+                    cap,
+                    false,
+                ),
+                _ => cone.step_length(
+                    &dz[r.clone()],
+                    &ds[r.clone()],
+                    &z[r.clone()],
+                    &s[r],
+                    settings,
+                    cap,
+                ),
+            };
             T::min(cap, T::min(a, b))
         };
         if few {
@@ -752,6 +789,7 @@ where
             match c {
                 SupportedCone::OpRelEntropyCone(c) => c.set_corrector(on),
                 SupportedCone::OpRelEntropyLimitCone(c) => c.set_corrector(on),
+                SupportedCone::HermitianOpRelEntropyCone(c) => c.set_corrector(on),
                 _ => {}
             }
         }
@@ -1516,27 +1554,41 @@ where
             .filter(|t| t.pool.current_num_threads() > 1)
             .map(|t| std::sync::Arc::clone(&t.pool));
         self.fold_step_bounds(αmax, cached_sym, nonsym, |cone, rows, cap| {
+            let eval_cone = |cone: &mut SupportedCone<T>| match cone {
+                SupportedCone::OpRelEntropyCone(o) => o.step_length_with_cap(
+                    &dz[rows.clone()],
+                    &ds[rows.clone()],
+                    &z[rows.clone()],
+                    &s[rows.clone()],
+                    settings,
+                    cap,
+                    false,
+                ),
+                SupportedCone::OpRelEntropyLimitCone(o) => o.step_length_with_cap(
+                    &dz[rows.clone()],
+                    &ds[rows.clone()],
+                    &z[rows.clone()],
+                    &s[rows.clone()],
+                    settings,
+                    cap,
+                    false,
+                ),
+                _ => cone.step_length(
+                    &dz[rows.clone()],
+                    &ds[rows.clone()],
+                    &z[rows.clone()],
+                    &s[rows.clone()],
+                    settings,
+                    cap,
+                ),
+            };
             if let (Some(pool), true) = (&idle, cone.is_ore()) {
                 return pool.install(|| {
                     let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                    cone.step_length(
-                        &dz[rows.clone()],
-                        &ds[rows.clone()],
-                        &z[rows.clone()],
-                        &s[rows],
-                        settings,
-                        cap,
-                    )
+                    eval_cone(cone)
                 });
             }
-            cone.step_length(
-                &dz[rows.clone()],
-                &ds[rows.clone()],
-                &z[rows.clone()],
-                &s[rows],
-                settings,
-                cap,
-            )
+            eval_cone(cone)
         })
     }
 }

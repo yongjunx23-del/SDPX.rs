@@ -347,6 +347,11 @@ pub(crate) fn checked_cone_size(cone: &SupportedConeT) -> Result<usize, SolverEr
             .and_then(|twice| (twice / 2).checked_mul(3))
             .filter(|_| *n > 0)
             .ok_or_else(invalid),
+        SupportedConeT::HermitianOpRelEntropyConeT(d) => d
+            .checked_mul(*d)
+            .and_then(|dd| dd.checked_mul(3))
+            .filter(|_| *d > 0)
+            .ok_or_else(invalid),
         SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
             // 0 ≤ m < n; t(n) + mk + 2t(k), k = n − m
             let t = |x: usize| {

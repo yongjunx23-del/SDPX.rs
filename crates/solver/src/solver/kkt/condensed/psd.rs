@@ -1518,10 +1518,20 @@ impl<T: FloatT> PsdBlock<T> {
         if !T::residue_product_applies(width, width, svec_n) {
             return false;
         }
-        let bytes = (svec_n as u128)
+        let scalar_bytes = std::mem::size_of::<T>() as u128;
+        let panel_bytes = (svec_n as u128)
             .saturating_mul(width as u128)
-            .saturating_mul(std::mem::size_of::<T>() as u128);
-        if bytes > (128 << 20) {
+            .saturating_mul(scalar_bytes);
+        // Bound the quadratic Gram output (`width × width`) as well as the two
+        // dense input/transformed panels (`A_blk`, `V_blk`) so large-width
+        // blocks cannot trigger a multi-GB workspace cliff.
+        let gram_bytes = (width as u128)
+            .saturating_mul(width as u128)
+            .saturating_mul(scalar_bytes);
+        if panel_bytes > (128 << 20)
+            || gram_bytes > (128 << 20)
+            || panel_bytes.saturating_mul(2).saturating_add(gram_bytes) > (256 << 20)
+        {
             return false;
         }
         let dense_nnz: usize = self

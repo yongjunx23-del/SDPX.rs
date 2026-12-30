@@ -245,6 +245,7 @@ pub(super) fn apply_block<T: FloatT>(
             Scaling::Zero => {}
             Scaling::SocElim { w, eta, .. } => apply_soc(w, *eta, y, x, inverse),
             Scaling::Psd2Elim { r, rinv, .. } => apply_psd2(r, rinv, y, x, inverse),
+            Scaling::SmallPsdElim { n, r, rinv, .. } => apply_small_psd(*n, r, rinv, y, x, inverse),
             Scaling::OreElim(b) => {
                 if b.cone.matrix_free() {
                     if inverse {
@@ -282,6 +283,12 @@ pub(super) fn apply_block<T: FloatT>(
                 block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;
             }
             Scaling::OreLimit(c) => {
+                let a = action_index(&action);
+                let start = std::time::Instant::now();
+                with_split_hint(block.ways[a], || c.mul_Hs(y, x, &mut []));
+                block.cost[a] = start.elapsed().as_secs_f64() * block.ways[a] as f64;
+            }
+            Scaling::HermitianOre(c) => {
                 let a = action_index(&action);
                 let start = std::time::Instant::now();
                 with_split_hint(block.ways[a], || c.mul_Hs(y, x, &mut []));
@@ -535,7 +542,11 @@ pub(super) fn scaling_parts<T>(blocks: &[Block<T>], ranks: usize) -> Vec<(usize,
         .map(|b| {
             let n = (b.rows.end - b.rows.start) as f64;
             match &b.scaling {
-                Scaling::Psd(_) | Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
+                Scaling::Psd(_)
+                | Scaling::Ore(_)
+                | Scaling::OreElim(_)
+                | Scaling::OreLimit(_)
+                | Scaling::HermitianOre(_) => {
                     n.powf(1.5).max(1.0) as u64
                 }
                 _ => n.max(1.0) as u64,
@@ -691,7 +702,11 @@ pub(super) fn scaling_jobs<'a, T: FloatT>(
         }
         let alone = matches!(
             block.scaling,
-            Scaling::Psd(_) | Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_)
+            Scaling::Psd(_)
+                | Scaling::Ore(_)
+                | Scaling::OreElim(_)
+                | Scaling::OreLimit(_)
+                | Scaling::HermitianOre(_)
         );
         if alone {
             flush(&mut group, &mut jobs);

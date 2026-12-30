@@ -85,7 +85,7 @@ fn chain<T: FloatT>(x: &[T], y: &[T]) -> T {
 
 /// Scalar central point (t, x, y) of the relative entropy cone, s = −∇f(s);
 /// refined to the working precision by `central_point`.
-const CENTRAL: [f64; 3] = [0.8278383990656786, 0.8051020015847954, 1.290927709856958];
+pub(super) const CENTRAL: [f64; 3] = [0.8278383990656786, 0.8051020015847954, 1.290927709856958];
 
 /// Sum of rᵏ/(2k+1), k ≥ 0, i.e. atanh(r)/r, for |r| ≤ 1/8.
 pub(super) fn atanh_ratio<T: FloatT>(r: T) -> T {
@@ -1833,7 +1833,8 @@ pub struct OpRelEntropyConeData<T> {
     /// moved (`Oracle::dual_ok`).
     cg: u32,
     /// The scaling's oracle at s (g⁽²⁾ built), for the corrector's ∇²f(s).
-    at_s: Option<Oracle<T>>,
+    /// Shared via `Arc` so `copy_scaling_from` is O(1) instead of deep-cloning O(n³) tables.
+    at_s: Option<std::sync::Arc<Oracle<T>>>,
     /// Cached matrix-free curvature `(lam, kernels)` built once per `update_scaling`.
     free_kernels: Option<std::sync::Arc<(Vec<T>, Vec<T>)>>,
     /// Whether the combined shift takes the third-order corrector
@@ -1929,7 +1930,7 @@ impl<T: FloatT> OpRelEntropyCone<T> {
             data.μ,
             σμ,
             data.corrector,
-            data.at_s.as_mut(),
+            data.at_s.as_mut().map(std::sync::Arc::make_mut),
             &|x| Oracle::new(n, x),
         );
     }
@@ -1948,6 +1949,65 @@ impl<T: FloatT> OpRelEntropyCone<T> {
     /// of its cap, so the step it certifies can be taken as is.
     pub(crate) fn set_kkt(&mut self, fraction: Option<T>) {
         self.data.kkt = fraction;
+    }
+
+    /// Return the KKT step-fraction cap configured for matrix-free ORE search,
+    /// if any. Applied once across all cones in `CompositeCone::fold_step_bounds`.
+    pub(crate) fn kkt_step_fraction(&self) -> Option<T> {
+        self.data.kkt
+    }
+
+    pub(crate) fn step_length_with_cap(
+        &mut self,
+        dz: &[T],
+        ds: &[T],
+        z: &[T],
+        s: &[T],
+        settings: &CoreSettings<T>,
+        αmax: T,
+        apply_kkt_fraction: bool,
+    ) -> (T, T) {
+        let n = self.n;
+        let kkt = self.data.kkt;
+        let αmax = if apply_kkt_fraction {
+            kkt.map_or(αmax, |f| f * αmax)
+        } else {
+            αmax
+        };
+        let m2 = n * (n + 1);
+        let trial_bytes = if self.matrix_free() {
+            // The MPFR dual test also holds the column kernels and their
+            // block preconditioner while building the trial witness.
+            let cubes = if T::IS_MPFR { 4 } else { 2 };
+            cubes * n.pow(3) * std::mem::size_of::<T>()
+        } else {
+            2 * m2 * m2 * std::mem::size_of::<T>()
+        };
+        let mut work = std::mem::take(&mut self.data.work);
+        let mut cg = self.data.cg;
+        let this = &*self;
+        let res = ore_step_length(
+            n,
+            trial_bytes,
+            kkt.is_some(),
+            dz,
+            ds,
+            z,
+            s,
+            settings.linesearch_backtrack_step,
+            settings.min_terminate_step_length,
+            αmax,
+            &mut work,
+            &mut cg,
+            &|w| Oracle::new(n, w),
+            &|o, ws, wz, cg| this.dual_ok(o, ws, wz, cg),
+        );
+        self.data.work = work;
+        self.data.cg = cg;
+        if kkt.is_some() {
+            self.data.certified = res.0;
+        }
+        res
     }
 
     /// The step of the last combined search's certified exact pair, cleared.
@@ -2136,12 +2196,12 @@ impl<T: FloatT> OpRelEntropyCone<T> {
         if !self.update_scaling(s, z, μ) {
             return false;
         }
-        let Some(mut oracle) = self.data.at_s.take() else {
+        let Some(mut oracle_arc) = self.data.at_s.take() else {
             return false;
         };
         let mut cg = 0u32;
-        let ok = self.dual_ok(&mut oracle, s, z, &mut cg);
-        self.data.at_s = Some(oracle);
+        let ok = self.dual_ok(std::sync::Arc::make_mut(&mut oracle_arc), s, z, &mut cg);
+        self.data.at_s = Some(oracle_arc);
         ok
     }
 }
@@ -2212,11 +2272,16 @@ where
         };
         let (s0l, free_kernels) = if self.matrix_free() {
             oracle.ensure_d2();
-            let curv = matrix_free::Curvature::new(&oracle);
-            (
-                SchurFactor::default(),
-                Some(std::sync::Arc::new((curv.lam.to_vec(), curv.kernels))),
-            )
+            // Only MPFR consumes the n³ `free_kernels` cube (for eigen-space
+            // and sparse-column assembly); skipping it in binary64 saves
+            // `n³ * 8` bytes (~128 MiB/cone at n=256).
+            let kernels = if T::IS_MPFR {
+                let curv = matrix_free::Curvature::new(&oracle);
+                Some(std::sync::Arc::new((curv.lam.to_vec(), curv.kernels)))
+            } else {
+                None
+            };
+            (SchurFactor::default(), kernels)
         } else {
             let Some(s0l) = oracle.schur_factor() else {
                 return false;
@@ -2244,7 +2309,7 @@ where
         data.zh = oracle.zh.clone();
         data.lzi = lzi;
         data.lzi_cache = ResidueCache::default();
-        data.at_s = Some(oracle);
+        data.at_s = Some(std::sync::Arc::new(oracle));
         data.free_kernels = free_kernels;
         data.s0l = s0l;
         // the next searches have a fresh preconditioner: forgive one open test
@@ -2300,7 +2365,7 @@ where
             &this.data.s,
             &this.data.z,
             &mut hz,
-            at_s.as_mut(),
+            at_s.as_mut().map(std::sync::Arc::make_mut),
             &|y, x| this.hs_prod(y, x),
             &|w| Oracle::new(n, w),
         );
@@ -2321,43 +2386,7 @@ where
         settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T) {
-        let n = self.n;
-        let kkt = self.data.kkt;
-        let αmax = kkt.map_or(αmax, |f| f * αmax);
-        let m2 = n * (n + 1);
-        let trial_bytes = if self.matrix_free() {
-            // The MPFR dual test also holds the column kernels and their
-            // block preconditioner while building the trial witness.
-            let cubes = if T::IS_MPFR { 4 } else { 2 };
-            cubes * n.pow(3) * std::mem::size_of::<T>()
-        } else {
-            2 * m2 * m2 * std::mem::size_of::<T>()
-        };
-        let mut work = std::mem::take(&mut self.data.work);
-        let mut cg = self.data.cg;
-        let this = &*self;
-        let res = ore_step_length(
-            n,
-            trial_bytes,
-            kkt.is_some(),
-            dz,
-            ds,
-            z,
-            s,
-            settings.linesearch_backtrack_step,
-            settings.min_terminate_step_length,
-            αmax,
-            &mut work,
-            &mut cg,
-            &|w| Oracle::new(n, w),
-            &|o, ws, wz, cg| this.dual_ok(o, ws, wz, cg),
-        );
-        self.data.work = work;
-        self.data.cg = cg;
-        if kkt.is_some() {
-            self.data.certified = res.0;
-        }
-        res
+        self.step_length_with_cap(dz, ds, z, s, settings, αmax, true)
     }
 }
 

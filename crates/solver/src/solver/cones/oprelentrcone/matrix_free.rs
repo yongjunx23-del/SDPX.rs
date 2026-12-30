@@ -65,14 +65,7 @@ impl<'a, T: FloatT> Curvature<'a, T> {
     }
 
     fn apply(&self, blocks: &[T], x: &[T], out: &mut [T]) {
-        let n = self.lam.len();
-        pieces::<T>(out, n, n * n * n, |j, col| {
-            let input = &x[j * n..(j + 1) * n];
-            let block = &blocks[j * n * n..(j + 1) * n * n];
-            for (v, row) in col.iter_mut().zip(block.chunks_exact(n)) {
-                *v = T::dot_slices(row, input);
-            }
-        });
+        apply_column_blocks(self.lam.len(), blocks, x, out);
     }
 
     // D ≤ n diag(D) by Cauchy–Schwarz. Also G=VBVᵀ dominates
@@ -314,15 +307,38 @@ fn weighted<T: FloatT>(r: &[T], weights: &[T], tmp: &mut [T]) -> T {
     inner(r, tmp)
 }
 
+// Apply n symmetric n×n column blocks `blocks[j]` to `x[:, j]`.
+fn apply_column_blocks<T: FloatT>(n: usize, blocks: &[T], x: &[T], out: &mut [T]) {
+    pieces::<T>(out, n, n * n * n, |j, col| {
+        let input = &x[j * n..(j + 1) * n];
+        let block = &blocks[j * n * n..(j + 1) * n * n];
+        for (v, row) in col.iter_mut().zip(block.chunks_exact(n)) {
+            *v = T::dot_slices(row, input);
+        }
+    });
+}
+
 impl<T: FloatT> OpRelEntropyCone<T> {
     /// Share the n column kernels across all sparse A columns in this Schur update.
+    /// Reuses cached `self.data.free_kernels` when already built by `update_scaling`,
+    /// avoiding a duplicate O(n³) cube allocation (~1.15 GiB at n=256, 512-bit).
     /// The first argument is the assembled input column and is consumed in place.
     pub(crate) fn column_products(&self) -> impl Fn(&mut [T], &mut [T], &[usize]) + Sync + '_ {
         let oracle = self.data.at_s.as_ref().expect("scaling oracle");
-        let rows = Curvature::new(oracle);
+        let cached = self.data.free_kernels.as_ref().map(std::sync::Arc::clone);
+        let fallback = if cached.is_none() {
+            Some(Curvature::new(oracle))
+        } else {
+            None
+        };
         let n = oracle.n;
         let m = triangular_number(n);
         move |x, y, nz| {
+            let (lam, kernels): (&[T], &[T]) = match (&cached, &fallback) {
+                (Some(c), _) => (&c.0, &c.1),
+                (None, Some(f)) => (f.lam, &f.kernels),
+                _ => unreachable!(),
+            };
             let t_only = nz.last().is_none_or(|&r| r < m);
             self.rows().to_eigen_sparse(x, nz);
             crate::algebra::scratch::with_scratch(
@@ -347,16 +363,16 @@ impl<T: FloatT> OpRelEntropyCone<T> {
                         // √2 cancels the unpacking factor in svec.
                         let (h, k) = x[m..].split_at(m);
                         for j in 0..n {
-                            for (i, &l) in rows.lam.iter().enumerate() {
+                            for (i, &l) in lam.iter().enumerate() {
                                 let e = tri(i.min(j), i.max(j));
                                 let u = l.mul_add(h[e], -k[e]);
                                 a[i + j * n] = if i == j { T::SQRT_2() * u } else { u };
                             }
                         }
-                        rows.apply(&rows.kernels, a, b);
+                        apply_column_blocks(n, kernels, a, b);
                         let (u, v) = y[m..].split_at_mut(m);
-                        for (j, &l) in rows.lam.iter().enumerate() {
-                            for (i, &z) in rows.lam[..=j].iter().enumerate() {
+                        for (j, &l) in lam.iter().enumerate() {
+                            for (i, &z) in lam[..=j].iter().enumerate() {
                                 let e = tri(i, j);
                                 let (p, q) = (b[i + j * n], b[j + i * n]);
                                 let (s, r) = if i == j {

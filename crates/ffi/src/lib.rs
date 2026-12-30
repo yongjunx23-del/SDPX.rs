@@ -527,6 +527,15 @@ impl<T: Scalar> Typed<T> {
         self.solved = false;
         Ok(())
     }
+    unsafe fn update_q(&mut self, q: &Scalars) -> Result<()> {
+        if q.count != self.solver.solution.x.len() as u64 {
+            return Err(invalid("update_q dimension differs from prepared problem"));
+        }
+        let q: Vec<T> = scalars(q)?;
+        T::precompiled_update_q(&mut self.solver, &q).map_err(|e| invalid(e.to_string()))?;
+        self.solved = false;
+        Ok(())
+    }
     fn info(&self) -> Info {
         let s = &self.solver.solution;
         let i = &self.solver.info;
@@ -915,6 +924,13 @@ pub unsafe extern "C" fn sdpx_update(h: *mut Handle, q: *const Scalars, b: *cons
     boundary(|| {
         let (q, b) = (reference(q)?, reference(b)?);
         operate(h, |e| dispatch!(e, s, s.update(q, b)))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn sdpx_update_q(h: *mut Handle, q: *const Scalars) -> i32 {
+    boundary(|| {
+        let q = reference(q)?;
+        operate(h, |e| dispatch!(e, s, s.update_q(q)))
     })
 }
 #[no_mangle]

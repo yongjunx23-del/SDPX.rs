@@ -1,0 +1,10 @@
+[package]
+name = "sdpx-gpu"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Safe Rust wrapper around the ground-up SDPX CUDA C++20 full-GPU INT8-TC RNS engine (3-function opaque C-ABI)"
+
+[lib]
+name = "sdpx_gpu"
+path = "src/lib.rs"

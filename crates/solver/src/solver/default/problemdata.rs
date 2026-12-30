@@ -635,6 +635,7 @@ where
                     shape.word(*m as u64);
                     8
                 }
+                SupportedConeT::HermitianOpRelEntropyConeT(_) => 9,
             };
             shape.words(&[tag, cone.nvars()]);
         }

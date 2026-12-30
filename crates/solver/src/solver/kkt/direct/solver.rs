@@ -162,7 +162,19 @@ pub struct DirectLDLKKTSolver<T> {
     ore: Vec<OreRows<T>>,
     /// Certified mixed-precision `f64` block-Cholesky preconditioner for high-precision dense KKT.
     pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond>,
-    /// True while `mixed_precond` holds the active factor and full-precision `ldlsolver.refactor` is deferred.
+    /// Adaptive intermediate `Bits256` dense block-Cholesky preconditioner for `>= 512`-bit KKT.
+    pub(super) mixed_b256_precond: Option<Box<super::mixed_precond::MixedBits256Precond>>,
+    /// Which preconditioner tier is currently active (`0 = none, 1 = f64, 2 = Bits256`).
+    mixed_tier: u8,
+    /// Observed-contraction backoff counters: after 2 consecutive matrices fail
+    /// a tier's certification, skip that tier for several iterations so we do
+    /// not waste time retrying an ill-conditioned width, while still rechecking
+    /// immediately after a single isolated failure.
+    mixed_f64_skip: u8,
+    mixed_f64_streak: u8,
+    mixed_b256_skip: u8,
+    mixed_b256_streak: u8,
+    /// True while a mixed-precision preconditioner holds the active factor and full-precision `ldlsolver.refactor` is deferred.
     pub(in crate::solver::kkt) mixed_active: bool,
     /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
     deferred_shift: Option<T>,
@@ -356,6 +368,12 @@ where
             residual_pool: None,
             ore,
             mixed_precond: None,
+            mixed_b256_precond: None,
+            mixed_tier: 0,
+            mixed_f64_skip: 0,
+            mixed_f64_streak: 0,
+            mixed_b256_skip: 0,
+            mixed_b256_streak: 0,
             mixed_active: false,
             deferred_shift: None,
         }
@@ -377,6 +395,10 @@ where
 {
     fn reset_solve(&mut self) {
         self.reg_boost = 0;
+        self.mixed_f64_skip = 0;
+        self.mixed_f64_streak = 0;
+        self.mixed_b256_skip = 0;
+        self.mixed_b256_streak = 0;
         self.counters = Default::default();
     }
 
@@ -529,13 +551,18 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
     /// factor is only a right preconditioner. All iterates and RHS stay in T.
     pub(super) fn apply_factor(&mut self, x: &mut [T], b: &mut [T], cols: usize) -> bool {
         if self.mixed_active {
-            // Under MPI, rank 0 applies the binary64 preconditioner and
+            // Under MPI, rank 0 applies the mixed-precision preconditioner and
             // broadcasts both the status flag and the resulting correction `x`.
             // This guarantees identical control flow across every stationary/
             // GMRES refinement step and bitwise-identical candidates for
             // sharded residual gathers even if local BLAS rounding differs.
             let ok = if self.residual_world.is_some_and(|w| w.rank() != 0) {
                 true
+            } else if self.mixed_tier == 2 {
+                self.mixed_b256_precond
+                    .as_mut()
+                    .unwrap()
+                    .solve_many(x, b, cols)
             } else {
                 self.mixed_precond.as_mut().unwrap().solve_many(x, b, cols)
             };
@@ -591,6 +618,13 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             let all_ok = flags.iter().all(|ok| *ok);
             let all_ok = self.residual_world.map_or(all_ok, |w| w.all_true(all_ok));
             if !self.mixed_active || all_ok {
+                if self.mixed_active && all_ok {
+                    if self.mixed_tier == 1 {
+                        self.mixed_f64_streak = 0;
+                    } else if self.mixed_tier == 2 {
+                        self.mixed_b256_streak = 0;
+                    }
+                }
                 return flags;
             }
             if !self.promote_if_mixed() {
@@ -878,9 +912,12 @@ where
         };
 
         // For high-precision dense KKT systems with IR enabled, attempt the
-        // equilibrated `f64` block-Cholesky preconditioner first and defer the
-        // expensive O(n³) full-precision refactor until/unless certification fails.
+        // adaptive mixed-precision hierarchy (`f64` -> `Bits256` for >=512-bit -> full)
+        // and defer the expensive O(n³) full-precision refactor until/unless
+        // certification fails. Observed-contraction backoff skips tiers that
+        // recently failed certification.
         self.mixed_active = false;
+        self.mixed_tier = 0;
         self.deferred_shift = None;
         let try_mixed = T::precision_bits() >= 128
             && !self.ldlsolver.prefer_direct_factor()
@@ -890,11 +927,48 @@ where
             .residual_world
             .map_or(try_mixed, |w| w.all_true(try_mixed));
         let timer = crate::receipt::start();
-        let use_mixed = try_mixed
-            && self
-                .mixed_precond
-                .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
-                .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world);
+        let mut use_mixed = false;
+        if try_mixed {
+            let allow_f64 = if self.mixed_f64_skip > 0 {
+                self.mixed_f64_skip -= 1;
+                false
+            } else {
+                true
+            };
+            let allow_f64 = self
+                .residual_world
+                .map_or(allow_f64, |w| w.all_true(allow_f64));
+            if allow_f64
+                && self
+                    .mixed_precond
+                    .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
+                    .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world)
+            {
+                use_mixed = true;
+                self.mixed_tier = 1;
+            } else if T::precision_bits() >= 512 {
+                let allow_b256 = if self.mixed_b256_skip > 0 {
+                    self.mixed_b256_skip -= 1;
+                    false
+                } else {
+                    true
+                };
+                let allow_b256 = self
+                    .residual_world
+                    .map_or(allow_b256, |w| w.all_true(allow_b256));
+                if allow_b256
+                    && self
+                        .mixed_b256_precond
+                        .get_or_insert_with(|| {
+                            Box::new(super::mixed_precond::MixedBits256Precond::new())
+                        })
+                        .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world)
+                {
+                    use_mixed = true;
+                    self.mixed_tier = 2;
+                }
+            }
+        }
         if try_mixed {
             crate::receipt::finish(
                 if use_mixed {
@@ -953,12 +1027,47 @@ where
     }
 
     /// An eliminated system can pass the reduced check yet fail after
-    /// recovery. Allow exactly the same one-way promotion for that RHS.
+    /// recovery. Escalate one step up the adaptive precision ladder
+    /// (`f64 -> Bits256 -> full precision`) and record backoff for the failed tier.
     pub(crate) fn promote_if_mixed(&mut self) -> bool {
         if !self.mixed_active {
             return false;
         }
         let timer = crate::receipt::start();
+        let failed_tier = self.mixed_tier;
+        if failed_tier == 1 {
+            self.mixed_f64_streak = self.mixed_f64_streak.saturating_add(1);
+            if self.mixed_f64_streak >= 2 {
+                self.mixed_f64_skip = 3;
+            }
+            if T::precision_bits() >= 512 && self.mixed_b256_skip == 0 {
+                // Try escalating from f64 to intermediate Bits256 before full precision.
+                let kkt = &self.KKT;
+                let dsigns = &self.dsigns;
+                let pool = self.residual_pool.as_ref();
+                let world = self.residual_world;
+                let b256_ok = self
+                    .mixed_b256_precond
+                    .get_or_insert_with(|| {
+                        Box::new(super::mixed_precond::MixedBits256Precond::new())
+                    })
+                    .try_factor(kkt, dsigns, pool, world);
+                if b256_ok {
+                    self.mixed_tier = 2;
+                    crate::receipt::finish("ir.promote_b256", timer);
+                    return true;
+                }
+                self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
+                if self.mixed_b256_streak >= 2 {
+                    self.mixed_b256_skip = 3;
+                }
+            }
+        } else if failed_tier == 2 {
+            self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
+            if self.mixed_b256_streak >= 2 {
+                self.mixed_b256_skip = 3;
+            }
+        }
         let ok = self.promote_to_full_precision();
         crate::receipt::finish("ir.promote", timer);
         ok
@@ -968,6 +1077,7 @@ where
     /// certification does not converge to working precision.
     fn promote_to_full_precision(&mut self) -> bool {
         self.mixed_active = false;
+        self.mixed_tier = 0;
         let eps_opt = self.deferred_shift.take();
         let diag_len = self.map.diag_full.len();
         let mut diag_saved = Vec::new();

@@ -8,12 +8,102 @@ pub(super) fn eliminated_soc(dim: usize) -> bool {
     dim <= 16
 }
 
-/// Small non-sampled PSD cones (2×2 -> 3 svec rows) are eliminated through
-/// their explicit 3×3 `W⁻¹` map into the batched `ElimPanel`, avoiding
-/// per-block `PsdBlock` allocations, serial/contended dispatch, and
-/// separate tiny Schur accumulations.
+/// Small non-sampled PSD cones (`2×2`, or `3×3..=8×8` when many coupled
+/// blocks exist, e.g. Primal S-Matrix multi-channel unitarity) are eliminated
+/// through their explicit `W⁻¹` map into the batched `SocPanel`, avoiding
+/// per-block `PsdBlock` allocations and enabling cross-cone BLAS-3 / RNS-SYRK.
 pub(super) fn eliminated_psd(n: usize) -> bool {
     n == 2
+}
+
+pub(super) fn eliminated_small_psd(n: usize) -> bool {
+    (3..=8).contains(&n)
+}
+
+/// Apply `X ↦ svec(A · smat(X) · Aᵀ)` for an `n × n` column-major matrix `A`
+/// (`3 <= n <= 8`, `dim = n(n+1)/2 <= 36`) using stack-only buffers.
+#[inline]
+pub(super) fn small_psd_congruence<T: FloatT>(
+    n: usize,
+    a: &[T],
+    a_transposed: bool,
+    x: &[T],
+    y: &mut [T],
+) {
+    debug_assert!((2..=8).contains(&n));
+    let mut xm = [T::zero(); 64];
+    let mut tm = [T::zero(); 64];
+    let inv_sqrt2 = T::FRAC_1_SQRT_2();
+    let sqrt2 = T::SQRT_2();
+    let mut p = 0usize;
+    for j in 0..n {
+        for i in 0..j {
+            let v = x[p] * inv_sqrt2;
+            xm[i + j * n] = v;
+            xm[j + i * n] = v;
+            p += 1;
+        }
+        xm[j + j * n] = x[p];
+        p += 1;
+    }
+    // T = op(A) * X (col-major `n × n`).
+    for j in 0..n {
+        for i in 0..n {
+            let mut sum = T::zero();
+            if !a_transposed {
+                for k in 0..n {
+                    sum = crate::algebra::fast_fma(a[i + k * n], xm[k + j * n], sum);
+                }
+            } else {
+                for k in 0..n {
+                    sum = crate::algebra::fast_fma(a[k + i * n], xm[k + j * n], sum);
+                }
+            }
+            tm[i + j * n] = sum;
+        }
+    }
+    // Y = T * op(A)ᵀ, upper triangle packed into `y`.
+    p = 0;
+    for j in 0..n {
+        for i in 0..=j {
+            let mut sum = T::zero();
+            if !a_transposed {
+                for k in 0..n {
+                    sum = crate::algebra::fast_fma(tm[i + k * n], a[j + k * n], sum);
+                }
+            } else {
+                for k in 0..n {
+                    sum = crate::algebra::fast_fma(tm[i + k * n], a[k + j * n], sum);
+                }
+            }
+            y[p] = if i == j { sum } else { sum * sqrt2 };
+            p += 1;
+        }
+    }
+}
+
+/// Apply `H = WᵀW` (`inverse = false`) or `H⁻¹ = W⁻ᵀW⁻¹` (`inverse = true`)
+/// for an eliminated `n × n` PSD cone (`3 <= n <= 8`) in factored form.
+#[inline]
+pub(super) fn apply_small_psd<T: FloatT>(
+    n: usize,
+    r: &[T],
+    rinv: &[T],
+    y: &mut [T],
+    x: &[T],
+    inverse: bool,
+) {
+    let dim = triangular_number(n);
+    let mut tmp = [T::zero(); 36];
+    if inverse {
+        // M(X) = svec(Rinv X Rinvᵀ), Mᵀ(T) = svec(Rinvᵀ T Rinv).
+        small_psd_congruence(n, rinv, false, x, &mut tmp[..dim]);
+        small_psd_congruence(n, rinv, true, &tmp[..dim], y);
+    } else {
+        // M(X) = svec(Rᵀ X R), Mᵀ(T) = svec(R T Rᵀ).
+        small_psd_congruence(n, r, true, x, &mut tmp[..dim]);
+        small_psd_congruence(n, r, false, &tmp[..dim], y);
+    }
 }
 
 /// Exact 3×3 matrix `M` representing `X ↦ svec(A · smat(X) · Aᵀ)` for a 2×2
@@ -413,6 +503,9 @@ pub(super) enum PanelBlockKind {
     /// rows via the exact closed-form 2×2 Cholesky factor of `Pᵀ W⁻² P`.
     Soc3Rank2,
     Psd2,
+    /// Eliminated small PSD cone (`3 <= n <= 8`, `dim = n(n+1)/2`) stacked into
+    /// the unified cross-cone BLAS-3 / RNS-SYRK panel.
+    SmallPsd,
 }
 
 pub(super) struct SocPanelBlock<T> {
@@ -826,7 +919,8 @@ impl<T: FloatT> Projected<T> {
                 | Scaling::Zero
                 | Scaling::Soc { .. }
                 | Scaling::Ore(_)
-                | Scaling::OreLimit(_) => {}
+                | Scaling::OreLimit(_)
+                | Scaling::HermitianOre(_) => {}
                 _ => return None,
             }
         }
@@ -862,7 +956,7 @@ impl<T: FloatT> Projected<T> {
         let mut is_global = vec![false; n];
         let mut consumed_orthant = vec![false; m];
         let mut count = 0usize;
-        let mut first_row = 0usize;
+        let mut soc_row_nnz = 0usize;
         let mut priv_nn_first: Vec<Option<(u32, u32, u32)>> = vec![None; n];
         let mut priv_nn_extra: Vec<Vec<(u32, u32, u32)>> = Vec::new();
         let mut priv_nn_extra_idx: Vec<usize> = vec![usize::MAX; n];
@@ -871,7 +965,13 @@ impl<T: FloatT> Projected<T> {
             let Scaling::SocElim { rows, .. } = &b.scaling else {
                 continue;
             };
-            first_row += rows.row_len(b.rows.start, 0);
+            // Measure shared coverage across all 3 SOC3 rows rather than only
+            // row 0 (apex), so unboosted or sparse-apex formulations still qualify.
+            let max_row_len = (0..3)
+                .map(|r| rows.row_len(b.rows.start, r))
+                .max()
+                .unwrap_or(0);
+            soc_row_nnz += max_row_len;
             let mut p = None;
             let mut valid = true;
             for r in 0..3 {
@@ -927,8 +1027,9 @@ impl<T: FloatT> Projected<T> {
         }
         let t = n - count;
         // Only build a rectangular panel when the independent pivots
-        // outnumber the shared variables and touch most of them.
-        if t < 2 || count < 16 || count < t || 2 * first_row < count * t {
+        // outnumber the shared variables and touch a meaningful fraction of them
+        // across any of the three SOC3 rows.
+        if t < 2 || count < 16 || count < t || 4 * soc_row_nnz < count * t {
             return None;
         }
         let mut global = Vec::with_capacity(t);
@@ -960,7 +1061,17 @@ impl<T: FloatT> Projected<T> {
                     pos_buf[r * (t + 1) + number[col]] = q;
                 });
             }
-            links += pos_buf[..t].iter().filter(|&&q| q != usize::MAX).count();
+            // Count shared columns touched by any of the three SOC3 rows.
+            let mut touched_shared = 0usize;
+            for g in 0..t {
+                if pos_buf[g] != usize::MAX
+                    || pos_buf[(t + 1) + g] != usize::MAX
+                    || pos_buf[2 * (t + 1) + g] != usize::MAX
+                {
+                    touched_shared += 1;
+                }
+            }
+            links += touched_shared;
             let extra = if priv_nn_extra_idx[j] == usize::MAX {
                 Vec::new()
             } else {
@@ -1020,7 +1131,7 @@ impl<T: FloatT> Projected<T> {
                 });
             }
         }
-        if links * 2 < count * t {
+        if links * 4 < count * t {
             return None;
         }
         let rank1_end = single_rank1.len();
@@ -1032,7 +1143,6 @@ impl<T: FloatT> Projected<T> {
 
         let mut fixed = Vec::new();
         let mut sparse = Vec::new();
-        let mut entries = 0usize;
         for (block, b) in blocks.iter().enumerate() {
             if let Scaling::Orthant { rows, .. } = &b.scaling {
                 for row in 0..rows.num_rows() {
@@ -1043,17 +1153,13 @@ impl<T: FloatT> Projected<T> {
                     if len == 0 {
                         continue;
                     }
-                    if len <= t.isqrt() {
+                    if len <= t.isqrt() || 4 * len < t {
                         sparse.push(Ortho { block, row });
                     } else {
                         fixed.push(Ortho { block, row });
-                        entries += len;
                     }
                 }
             }
-        }
-        if !fixed.is_empty() && 4 * entries < t * fixed.len() {
-            return None;
         }
 
         // Check if NullAxis rank-2 secondary rows share narrow column supports.
@@ -1564,18 +1670,54 @@ impl<T: FloatT> Projected<T> {
                         pool,
                         &mut fill,
                     ) {
-                        let mut full = vec![T::zero(); total_rows * ld];
-                        fill(0, &mut full);
-                        exact_gram_upper(
-                            ld,
-                            total_rows,
-                            &full,
-                            GramLayout::Rows,
-                            None,
-                            dst,
-                            pool,
-                            None,
-                        );
+                        // Bounded-memory fallback: never materialize a multi-GB
+                        // `total_rows × ld` dense matrix. When the whole operand
+                        // fits in 64 MiB use a single exact_gram_upper; otherwise
+                        // stream panel-by-panel reusing `panel` and accumulate.
+                        let full_bytes = total_rows
+                            .saturating_mul(ld)
+                            .saturating_mul(std::mem::size_of::<T>());
+                        if full_bytes <= (64usize << 20) {
+                            let mut full = vec![T::zero(); total_rows * ld];
+                            fill(0, &mut full);
+                            exact_gram_upper(
+                                ld,
+                                total_rows,
+                                &full,
+                                GramLayout::Rows,
+                                None,
+                                dst,
+                                pool,
+                                None,
+                            );
+                        } else {
+                            dst.fill(T::zero());
+                            let mut chunk_gram = vec![T::zero(); ld * ld];
+                            let max_chunk_rows = (panel.len() / ld).max(1);
+                            let mut row = 0usize;
+                            while row < total_rows {
+                                let take = max_chunk_rows.min(total_rows - row);
+                                let slice = &mut panel[..take * ld];
+                                fill(row, slice);
+                                chunk_gram.fill(T::zero());
+                                exact_gram_upper(
+                                    ld,
+                                    take,
+                                    slice,
+                                    GramLayout::Rows,
+                                    None,
+                                    &mut chunk_gram,
+                                    pool,
+                                    None,
+                                );
+                                for j in 0..ld {
+                                    for i in 0..=j {
+                                        dst[j * ld + i] += chunk_gram[j * ld + i];
+                                    }
+                                }
+                                row += take;
+                            }
+                        }
                     }
                 });
         }
@@ -1649,9 +1791,31 @@ impl<T: FloatT> Projected<T> {
                 pool,
                 &mut fill,
             ) {
-                let mut full = vec![T::zero(); d * k];
-                fill(0, &mut full);
-                exact_gram_upper(d, k, &full, GramLayout::Rows, None, g, pool, None);
+                let full_bytes = d.saturating_mul(k).saturating_mul(std::mem::size_of::<T>());
+                if full_bytes <= (64usize << 20) {
+                    let mut full = vec![T::zero(); d * k];
+                    fill(0, &mut full);
+                    exact_gram_upper(d, k, &full, GramLayout::Rows, None, g, pool, None);
+                } else {
+                    g.fill(T::zero());
+                    let mut chunk_gram = vec![T::zero(); d * d];
+                    let panel_slice = &mut self.stream_panel[..panel_elems];
+                    let max_chunk_rows = (panel_slice.len() / d).max(1);
+                    let mut row = 0usize;
+                    while row < k {
+                        let take = max_chunk_rows.min(k - row);
+                        let slice = &mut panel_slice[..take * d];
+                        fill(row, slice);
+                        chunk_gram.fill(T::zero());
+                        exact_gram_upper(d, take, slice, GramLayout::Rows, None, &mut chunk_gram, pool, None);
+                        for j in 0..d {
+                            for i in 0..=j {
+                                g[j * d + i] += chunk_gram[j * d + i];
+                            }
+                        }
+                        row += take;
+                    }
+                }
             }
             for (j, &b_col) in cols.iter().enumerate() {
                 for (i, &a_col) in cols[..=j].iter().enumerate() {
@@ -1966,6 +2130,14 @@ pub(super) enum Source {
         width: usize,
         positions: Vec<usize>,
     },
+    /// Eliminated small PSD block (`3 <= n <= 8`) over its column union.
+    SmallPsd {
+        block: usize,
+        n: usize,
+        first: usize,
+        width: usize,
+        positions: Vec<usize>,
+    },
 }
 
 /// Detect whether a 3D SOC block has `a_0 = rho * a_1` across all columns
@@ -2111,6 +2283,39 @@ impl<T: FloatT> EliminatedRows<T> {
                     }
                     sources.push(Source::Psd2 {
                         block: bi,
+                        first,
+                        width,
+                        positions,
+                    });
+                }
+                Scaling::SmallPsdElim {
+                    n: side,
+                    rows: entries,
+                    ..
+                } => {
+                    let n_rows = entries.num_rows();
+                    let mut union: Vec<usize> = Vec::new();
+                    for r in 0..n_rows {
+                        entries.for_each(block.rows.start, r, |j, _| union.push(j));
+                    }
+                    union.sort_unstable();
+                    union.dedup();
+                    let width = union.len();
+                    let mut positions = vec![usize::MAX; n_rows * width];
+                    for r in 0..n_rows {
+                        entries.for_each(block.rows.start, r, |j, q| {
+                            positions[r * width + union.binary_search(&j).unwrap()] = q;
+                        });
+                    }
+                    let first = rows.len();
+                    for _ in 0..n_rows {
+                        rows.push((cols.len(), cols.len() + width));
+                        cols.extend(&union);
+                        orthant_of.push(None);
+                    }
+                    sources.push(Source::SmallPsd {
+                        block: bi,
+                        n: *side,
                         first,
                         width,
                         positions,
@@ -2328,6 +2533,44 @@ impl<T: FloatT> EliminatedRows<T> {
                         } else {
                             kept.push(Source::Psd2 {
                                 block,
+                                first,
+                                width,
+                                positions,
+                            });
+                        }
+                    }
+                    Source::SmallPsd {
+                        block,
+                        n: side,
+                        first,
+                        width,
+                        positions,
+                    } => {
+                        let dim = if width == 0 {
+                            0
+                        } else {
+                            positions.len() / width
+                        };
+                        if dim > 0 && (first..first + dim).all(|i| panel_only[i]) {
+                            soc_row[first..first + dim].fill(true);
+                            let (r0, r1) = rows[first];
+                            let col_slots: Vec<u32> =
+                                cols[r0..r1].iter().map(|&j| slot[j] as u32).collect();
+                            debug_assert_eq!(col_slots.len(), width);
+                            soc_blocks.push(SocPanelBlock {
+                                kind: PanelBlockKind::SmallPsd,
+                                block,
+                                dim,
+                                width,
+                                rho: T::zero(),
+                                one_minus_rho2: T::one(),
+                                col_slots: Some(col_slots),
+                                positions,
+                            });
+                        } else {
+                            kept.push(Source::SmallPsd {
+                                block,
+                                n: side,
                                 first,
                                 width,
                                 positions,
@@ -2699,6 +2942,35 @@ impl<T: FloatT> EliminatedRows<T> {
                     }
                 }
             }
+            Source::SmallPsd {
+                block,
+                n: side,
+                first,
+                width,
+                positions,
+            } => {
+                let Scaling::SmallPsdElim { rinv, .. } = &blocks[*block].scaling else {
+                    unreachable!()
+                };
+                let dim = triangular_number(*side);
+                let start = rows[*first].0;
+                let entry = |r: usize, c: usize| match positions[r * width + c] {
+                    usize::MAX => T::zero(),
+                    q => a[q],
+                };
+                let mut col_in = [T::zero(); 36];
+                let mut col_out = [T::zero(); 36];
+                for c in 0..*width {
+                    for r in 0..dim {
+                        col_in[r] = entry(r, c);
+                    }
+                    small_psd_congruence(*side, rinv, false, &col_in[..dim], &mut col_out[..dim]);
+                    for r in 0..dim {
+                        // SAFETY: this cone alone owns its values.
+                        unsafe { values.put(start + r * width + c, col_out[r]) };
+                    }
+                }
+            }
         };
         match pool.filter(|p| p.current_num_threads() > 1) {
             Some(pool) => pool.install(|| self.sources.par_iter().with_min_len(16).for_each(fill)),
@@ -2802,6 +3074,50 @@ impl<T: FloatT> EliminatedRows<T> {
                             unreachable!()
                         };
                         scale_psd2_panel_block(blk, rinv, sqrt2, a_blk, b_blk, d);
+                    }
+                    PanelBlockKind::SmallPsd => {
+                        let Scaling::SmallPsdElim { n: side, rinv, .. } = &blocks[blk.block].scaling
+                        else {
+                            unreachable!()
+                        };
+                        let dim = blk.dim;
+                        let mut col_in = [T::zero(); 36];
+                        let mut col_out = [T::zero(); 36];
+                        let cols_iter: &[u32] = blk.col_slots.as_deref().unwrap_or(&[]);
+                        if cols_iter.is_empty() {
+                            for c in 0..d {
+                                for r in 0..dim {
+                                    col_in[r] = a_blk[r * d + c];
+                                }
+                                small_psd_congruence(
+                                    *side,
+                                    rinv,
+                                    false,
+                                    &col_in[..dim],
+                                    &mut col_out[..dim],
+                                );
+                                for r in 0..dim {
+                                    b_blk[r * d + c] = col_out[r];
+                                }
+                            }
+                        } else {
+                            for &slot_u32 in cols_iter {
+                                let c = slot_u32 as usize;
+                                for r in 0..dim {
+                                    col_in[r] = a_blk[r * d + c];
+                                }
+                                small_psd_congruence(
+                                    *side,
+                                    rinv,
+                                    false,
+                                    &col_in[..dim],
+                                    &mut col_out[..dim],
+                                );
+                                for r in 0..dim {
+                                    b_blk[r * d + c] = col_out[r];
+                                }
+                            }
+                        }
                     }
                 }
             };

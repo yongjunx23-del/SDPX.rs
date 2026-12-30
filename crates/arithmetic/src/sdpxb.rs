@@ -31,13 +31,14 @@ pub const ALL_FLAGS: u32 = FLAG_INDEX_U32
 /// Maximum permitted size (16 MiB) for embedded settings or sampled metadata JSON blobs.
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 
-/// Binary cone kind tags matching `SupportedConeT` wire encoding (`0, 1, 2, 3, 7, 8`).
+/// Binary cone kind tags matching `SupportedConeT` wire encoding (`0, 1, 2, 3, 7, 8, 9`).
 pub const CONE_KIND_ZERO: u32 = 0;
 pub const CONE_KIND_NONNEGATIVE: u32 = 1;
 pub const CONE_KIND_SOC: u32 = 2;
 pub const CONE_KIND_PSD_TRIANGLE: u32 = 3;
 pub const CONE_KIND_ORE: u32 = 7;
 pub const CONE_KIND_ORE_LIMIT: u32 = 8;
+pub const CONE_KIND_HERMITIAN_ORE: u32 = 9;
 
 const WIRE_MAGIC: u64 = 0x5344_5058; // "SDPX"
 const WIRE_VERSION: u64 = 1;

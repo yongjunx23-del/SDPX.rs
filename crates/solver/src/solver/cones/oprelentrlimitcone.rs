@@ -2148,6 +2148,61 @@ impl<T: FloatT> OpRelEntropyLimitCone<T> {
         self.data.kkt = fraction;
     }
 
+    pub(crate) fn kkt_step_fraction(&self) -> Option<T> {
+        self.data.kkt
+    }
+
+    pub(crate) fn step_length_with_cap(
+        &mut self,
+        dz: &[T],
+        ds: &[T],
+        z: &[T],
+        s: &[T],
+        settings: &CoreSettings<T>,
+        αmax: T,
+        apply_kkt_fraction: bool,
+    ) -> (T, T) {
+        let (n, m) = (self.n, self.m);
+        let k = n - m;
+        let ny = m * k + k * (k + 1);
+        let kkt = self.data.kkt;
+        let αmax = if apply_kkt_fraction {
+            kkt.map_or(αmax, |f| f * αmax)
+        } else {
+            αmax
+        };
+        let mut work = std::mem::take(&mut self.data.work);
+        let mut cg = 0u32;
+        let this = &*self;
+        let res = ore_step_length(
+            n,
+            if self.matrix_free() {
+                // Five border coefficients plus the ORE kernel, projections
+                // and block-Jacobi work for each trial.
+                (10 * k * k * k + 3 * n * n) * std::mem::size_of::<T>()
+            } else {
+                2 * ny * ny * std::mem::size_of::<T>()
+            },
+            kkt.is_some(),
+            dz,
+            ds,
+            z,
+            s,
+            settings.linesearch_backtrack_step,
+            settings.min_terminate_step_length,
+            αmax,
+            &mut work,
+            &mut cg,
+            &|w| Oracle::new(n, m, w),
+            &|o, ws, wz, _| this.dual_ok(o, ws, wz),
+        );
+        self.data.work = work;
+        if kkt.is_some() {
+            self.data.certified = res.0;
+        }
+        res
+    }
+
     /// The step of the last combined search's certified exact pair, cleared.
     pub(crate) fn take_certified(&mut self) -> T {
         std::mem::replace(&mut self.data.certified, T::zero())
@@ -2445,41 +2500,7 @@ where
         settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T) {
-        let (n, m) = (self.n, self.m);
-        let k = n - m;
-        let ny = m * k + k * (k + 1);
-        let kkt = self.data.kkt;
-        let αmax = kkt.map_or(αmax, |f| f * αmax);
-        let mut work = std::mem::take(&mut self.data.work);
-        let mut cg = 0u32;
-        let this = &*self;
-        let res = ore_step_length(
-            n,
-            if self.matrix_free() {
-                // Five border coefficients plus the ORE kernel, projections
-                // and block-Jacobi work for each trial.
-                (10 * k * k * k + 3 * n * n) * std::mem::size_of::<T>()
-            } else {
-                2 * ny * ny * std::mem::size_of::<T>()
-            },
-            kkt.is_some(),
-            dz,
-            ds,
-            z,
-            s,
-            settings.linesearch_backtrack_step,
-            settings.min_terminate_step_length,
-            αmax,
-            &mut work,
-            &mut cg,
-            &|w| Oracle::new(n, m, w),
-            &|o, ws, wz, _| this.dual_ok(o, ws, wz),
-        );
-        self.data.work = work;
-        if kkt.is_some() {
-            self.data.certified = res.0;
-        }
-        res
+        self.step_length_with_cap(dz, ds, z, s, settings, αmax, true)
     }
 }
 

@@ -48,6 +48,12 @@ pub enum SupportedConeT {
     /// T's n×n triangle, B (m×k, column-major) and the k×k triangles of A
     /// and C. m = 0 is `OpRelEntropyConeT(n)`.
     OpRelEntropyLimitConeT(usize, usize),
+
+    /// Native complex Hermitian operator relative entropy cone of order `d`:
+    /// `cl{(T, X, Y) ∈ ℍᵈ × ℍᵈ₊₊ × ℍᵈ₊₊ : T ⪰ -X^{1/2} log(X^{-1/2} Y X^{-1/2}) X^{1/2}}`.
+    /// Represented in orthonormal `d²`-dimensional real `hvec` coordinates per matrix
+    /// (`3 d²` total real coordinates, barrier degree `3 d`).
+    HermitianOpRelEntropyConeT(usize),
 }
 
 impl SupportedConeT {
@@ -65,6 +71,7 @@ impl SupportedConeT {
             SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
                 OpRelEntropyLimitCone::<f64>::size(*n, *m)
             }
+            SupportedConeT::HermitianOpRelEntropyConeT(dim) => 3 * dim * dim,
         }
     }
 }
@@ -88,6 +95,9 @@ pub fn make_cone<T: FloatT>(cone: &SupportedConeT) -> SupportedCone<T> {
         SupportedConeT::OpRelEntropyConeT(dim) => OpRelEntropyCone::<T>::new(*dim).into(),
         SupportedConeT::OpRelEntropyLimitConeT(n, m) => {
             OpRelEntropyLimitCone::<T>::new(*n, *m).into()
+        }
+        SupportedConeT::HermitianOpRelEntropyConeT(dim) => {
+            HermitianOpRelEntropyCone::<T>::new(*dim).into()
         }
     }
 }
@@ -162,8 +172,8 @@ impl SupportedConeT {
     /// shared by `.sdpxb`, checkpoints, and the C ABI.
     pub fn to_wire_record(&self) -> Result<(u32, u32, u64), &'static str> {
         use sdpx_arithmetic::sdpxb::{
-            CONE_KIND_NONNEGATIVE, CONE_KIND_ORE, CONE_KIND_ORE_LIMIT, CONE_KIND_PSD_TRIANGLE,
-            CONE_KIND_SOC, CONE_KIND_ZERO,
+            CONE_KIND_HERMITIAN_ORE, CONE_KIND_NONNEGATIVE, CONE_KIND_ORE, CONE_KIND_ORE_LIMIT,
+            CONE_KIND_PSD_TRIANGLE, CONE_KIND_SOC, CONE_KIND_ZERO,
         };
         Ok(match self {
             SupportedConeT::ZeroConeT(d) => (CONE_KIND_ZERO, 0, *d as u64),
@@ -176,14 +186,17 @@ impl SupportedConeT {
                     .map_err(|_| "operator relative entropy limit rank exceeds u32")?;
                 (CONE_KIND_ORE_LIMIT, aux, *d as u64)
             }
+            SupportedConeT::HermitianOpRelEntropyConeT(d) => {
+                (CONE_KIND_HERMITIAN_ORE, 0, *d as u64)
+            }
         })
     }
 
     /// Decode a canonical `(kind, aux, dim)` wire tuple.
     pub fn from_wire_record(kind: u32, aux: u32, dim: usize) -> Result<Self, &'static str> {
         use sdpx_arithmetic::sdpxb::{
-            CONE_KIND_NONNEGATIVE, CONE_KIND_ORE, CONE_KIND_ORE_LIMIT, CONE_KIND_PSD_TRIANGLE,
-            CONE_KIND_SOC, CONE_KIND_ZERO,
+            CONE_KIND_HERMITIAN_ORE, CONE_KIND_NONNEGATIVE, CONE_KIND_ORE, CONE_KIND_ORE_LIMIT,
+            CONE_KIND_PSD_TRIANGLE, CONE_KIND_SOC, CONE_KIND_ZERO,
         };
         if aux != 0 && kind != CONE_KIND_ORE_LIMIT {
             return Err("nonzero aux field for cone record");
@@ -204,6 +217,14 @@ impl SupportedConeT {
                     return Err("invalid operator relative entropy limit cone parameters");
                 }
                 Ok(SupportedConeT::OpRelEntropyLimitConeT(dim, aux as usize))
+            }
+            CONE_KIND_HERMITIAN_ORE => {
+                if dim == 0 {
+                    return Err(
+                        "Hermitian operator relative entropy cone dimension must be positive",
+                    );
+                }
+                Ok(SupportedConeT::HermitianOpRelEntropyConeT(dim))
             }
             _ => Err("unknown cone kind"),
         }
@@ -263,6 +284,7 @@ where
     PSDTriangleCone(PSDTriangleCone<T>),
     OpRelEntropyCone(OpRelEntropyCone<T>),
     OpRelEntropyLimitCone(OpRelEntropyLimitCone<T>),
+    HermitianOpRelEntropyCone(HermitianOpRelEntropyCone<T>),
 }
 
 macro_rules! impl_cone_from {
@@ -285,6 +307,7 @@ impl_cone_from!(
     PSDTriangleCone(PSDTriangleCone),
     OpRelEntropyCone(OpRelEntropyCone),
     OpRelEntropyLimitCone(OpRelEntropyLimitCone),
+    HermitianOpRelEntropyCone(HermitianOpRelEntropyCone),
 );
 
 macro_rules! dispatch_cone {
@@ -296,6 +319,7 @@ macro_rules! dispatch_cone {
             SupportedCone::PSDTriangleCone(c) => c.$method($($arg),*),
             SupportedCone::OpRelEntropyCone(c) => c.$method($($arg),*),
             SupportedCone::OpRelEntropyLimitCone(c) => c.$method($($arg),*),
+            SupportedCone::HermitianOpRelEntropyCone(c) => c.$method($($arg),*),
         }
     };
 }
@@ -411,6 +435,7 @@ pub(crate) enum SupportedConeTag {
     PSDTriangleCone,
     OpRelEntropyCone,
     OpRelEntropyLimitCone,
+    HermitianOpRelEntropyCone,
 }
 
 pub(crate) trait SupportedConeAsTag {
@@ -427,6 +452,9 @@ impl SupportedConeAsTag for SupportedConeT {
             SupportedConeT::PSDTriangleConeT(_) => SupportedConeTag::PSDTriangleCone,
             SupportedConeT::OpRelEntropyConeT(_) => SupportedConeTag::OpRelEntropyCone,
             SupportedConeT::OpRelEntropyLimitConeT(..) => SupportedConeTag::OpRelEntropyLimitCone,
+            SupportedConeT::HermitianOpRelEntropyConeT(_) => {
+                SupportedConeTag::HermitianOpRelEntropyCone
+            }
         }
     }
 }
@@ -441,13 +469,16 @@ impl<T: FloatT> SupportedConeAsTag for SupportedCone<T> {
             SupportedCone::PSDTriangleCone(_) => SupportedConeTag::PSDTriangleCone,
             SupportedCone::OpRelEntropyCone(_) => SupportedConeTag::OpRelEntropyCone,
             SupportedCone::OpRelEntropyLimitCone(_) => SupportedConeTag::OpRelEntropyLimitCone,
+            SupportedCone::HermitianOpRelEntropyCone(_) => {
+                SupportedConeTag::HermitianOpRelEntropyCone
+            }
         }
     }
 }
 
 /// Returns the name of the cone from its tag.  Used for printing progress.
 impl SupportedConeTag {
-    pub(crate) const COUNT: usize = 6;
+    pub(crate) const COUNT: usize = 7;
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -457,6 +488,7 @@ impl SupportedConeTag {
             SupportedConeTag::PSDTriangleCone => "PSDTriangleCone",
             SupportedConeTag::OpRelEntropyCone => "OpRelEntropyCone",
             SupportedConeTag::OpRelEntropyLimitCone => "OpRelEntropyLimitCone",
+            SupportedConeTag::HermitianOpRelEntropyCone => "HermitianOpRelEntropyCone",
         }
     }
 }

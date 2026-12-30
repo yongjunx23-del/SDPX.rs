@@ -2992,7 +2992,18 @@ impl GemmShape {
             let height = if upper_only { m.min(j0 + cols) } else { m };
             let inner = reach.map_or((0, k), |r| tile_reach(&r[j0..j0 + cols]));
             for i0 in (0..height).step_by(tile_r) {
-                tiles.push((j0, cols, i0, tile_r.min(height - i0), inner));
+                let col_skip = if upper_only && i0 > j0 { i0 - j0 } else { 0 };
+                if col_skip >= cols {
+                    continue;
+                }
+                let j_tile = j0 + col_skip;
+                let c_tile = cols - col_skip;
+                let tile_inner = if col_skip > 0 {
+                    reach.map_or((0, k), |r| tile_reach(&r[j_tile..j_tile + c_tile]))
+                } else {
+                    inner
+                };
+                tiles.push((j_tile, c_tile, i0, tile_r.min(height - i0), tile_inner));
             }
         }
         tiles.sort_by_key(|&(_, cols, _, rows, (lo, hi))| std::cmp::Reverse(rows * cols * (hi - lo)));
@@ -3115,8 +3126,12 @@ impl GemmShape {
                     }
                     let overwrite = k0 == k_lo;
                     for j in 0..cols {
+                        let j_end = end(j);
+                        if j_end <= i0 {
+                            continue;
+                        }
                         let o = out(j);
-                        let len = end(j) - i0;
+                        let len = j_end - i0;
                         // SAFETY: task (q, tile) alone writes these outputs of prime
                         // q, and reads only what its earlier inner chunks wrote;
                         // `reduce_to_i32_raw` initializes `MaybeUninit<i32>` without

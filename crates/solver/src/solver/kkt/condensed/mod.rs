@@ -229,6 +229,14 @@ enum Scaling<T> {
         rinv: [T; 4],
         rows: BlockRows,
     },
+    /// An eliminated small PSD cone (`3 <= n <= 8`, stacked into `SocPanel`
+    /// when >= 4 such non-sampled cones exist for cross-cone BLAS-3 / RNS-SYRK).
+    SmallPsdElim {
+        n: usize,
+        r: Vec<T>,
+        rinv: Vec<T>,
+        rows: BlockRows,
+    },
     /// A retained operator relative entropy cone: a copy of its factored
     /// scaling for products with Hs (the reduced solver reads the cone).
     Ore(Box<OpRelEntropyCone<T>>),
@@ -236,6 +244,7 @@ enum Scaling<T> {
     /// contributes `μ Zᵀ Z` to the primal Schur complement without forming `S₀⁻¹`.
     OreElim(Box<OreElimBlock<T>>),
     OreLimit(Box<OpRelEntropyLimitCone<T>>),
+    HermitianOre(Box<HermitianOpRelEntropyCone<T>>),
 }
 struct Block<T> {
     rows: Range<usize>,
@@ -518,6 +527,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let mut row_psd2 = vec![u32::MAX; m];
         let mut psd2_starts: Vec<usize> = Vec::new();
         let mut psd2_entries: Vec<Vec<Vec<(usize, usize)>>> = Vec::new();
+        let mut row_small_psd = vec![u32::MAX; m];
+        let mut small_psd_starts: Vec<usize> = Vec::new();
+        let mut small_psd_entries: Vec<Vec<Vec<(usize, usize)>>> = Vec::new();
+        let small_psd_count = cones
+            .iter()
+            .enumerate()
+            .filter(|&(ci, c)| {
+                matches!(c, SupportedCone::PSDTriangleCone(p) if sampled_at[ci].is_none() && eliminated_small_psd(p.n))
+            })
+            .count();
+        let stack_small_psd = small_psd_count >= 4;
         let mut row_ore = vec![u32::MAX; m];
         let mut ore_starts: Vec<usize> = Vec::new();
         let mut ore_columns: Vec<Vec<usize>> = Vec::new();
@@ -535,6 +555,18 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         row_psd2[rows.clone()].fill(psd2 as u32);
                         psd2_starts.push(rows.start);
                         psd2_entries.push(vec![Vec::new(); rows.len()]);
+                    }
+                }
+                SupportedCone::PSDTriangleCone(c)
+                    if stack_small_psd
+                        && sampled_at[ci].is_none()
+                        && eliminated_small_psd(c.n) =>
+                {
+                    if !use_shared_rows {
+                        let sp = small_psd_starts.len();
+                        row_small_psd[rows.clone()].fill(sp as u32);
+                        small_psd_starts.push(rows.start);
+                        small_psd_entries.push(vec![Vec::new(); rows.len()]);
                     }
                 }
                 SupportedCone::PSDTriangleCone(c) => {
@@ -603,8 +635,17 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 )
             });
         // Pass 2: one scan of A fills every eliminated block's local indices.
-        // Skip entirely when every block is covered by `shared_graph` and no
-        // PSD/ORE/compact copy needs populating.
+        // When a sampled operator is present AND `keep_values` is true (mixed
+        // sampled PSD + explicit cones), `data.A` will be compacted to
+        // `operator.linear()` right after KKT setup. Scan `A` (setup_matrix)
+        // only for sampled PSD column patterns, and scan `operator.linear()`
+        // for every explicit block and retained row so stored CSC positions
+        // stay valid after `compact_sampled_matrix(false)`.
+        let a_explicit: &CscMatrix<T> = match (&operator, keep_values) {
+            (Some(op), true) => op.linear(),
+            _ => A,
+        };
+        let split_sampled_explicit = operator.is_some() && keep_values;
         let build_compact = !keep_values && !only_sampled;
         let need_pass2 = build_compact
             || !psd_starts.is_empty()
@@ -630,12 +671,37 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let mut psd_last_column = vec![usize::MAX; psd_columns.len()];
         let mut ore_last_column = vec![usize::MAX; ore_columns.len()];
         if need_pass2 {
+            if split_sampled_explicit {
+                // Sampled PSD cones need only their column patterns from `A` (setup_matrix).
+                for col in 0..n {
+                    for p in A.colptr[col]..A.colptr[col + 1] {
+                        let row = A.rowval[p];
+                        let psd = row_psd[row];
+                        if psd != u32::MAX {
+                            let psd = psd as usize;
+                            if psd_coordinates[psd].is_empty() && psd_last_column[psd] != col {
+                                psd_columns[psd].push(Column {
+                                    index: col,
+                                    entries: Vec::new(),
+                                    sparse: false,
+                                    schur_start: 0,
+                                    schur_positions: Vec::new(),
+                                });
+                                psd_last_column[psd] = col;
+                            }
+                        }
+                    }
+                }
+            }
             for col in 0..n {
-                for p in A.colptr[col]..A.colptr[col + 1] {
-                    let row = A.rowval[p];
+                for p in a_explicit.colptr[col]..a_explicit.colptr[col + 1] {
+                    let row = a_explicit.rowval[p];
                     let psd = row_psd[row];
                     if psd != u32::MAX {
                         let psd = psd as usize;
+                        if split_sampled_explicit && psd_coordinates[psd].is_empty() {
+                            continue;
+                        }
                         if psd_last_column[psd] != col {
                             psd_columns[psd].push(Column {
                                 index: col,
@@ -664,7 +730,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         p
                     } else {
                         compact_rowval.push(row);
-                        compact_nzval.push(A.nzval[p]);
+                        compact_nzval.push(a_explicit.nzval[p]);
                         compact_rowval.len() - 1
                     };
                     if !use_shared_rows {
@@ -683,6 +749,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         if psd2 != u32::MAX {
                             let psd2 = psd2 as usize;
                             psd2_entries[psd2][row - psd2_starts[psd2]].push((col, position));
+                        }
+                        let sp = row_small_psd[row];
+                        if sp != u32::MAX {
+                            let sp = sp as usize;
+                            small_psd_entries[sp][row - small_psd_starts[sp]]
+                                .push((col, position));
                         }
                     }
                     let ore = row_ore[row];
@@ -714,6 +786,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let mut orthant_taken = orthant_entries.into_iter();
         let mut soc_taken = soc_entries.into_iter();
         let mut psd2_taken = psd2_entries.into_iter();
+        let mut small_psd_taken = small_psd_entries.into_iter();
         let mut ore_taken = ore_columns
             .into_iter()
             .zip(ore_ptr)
@@ -737,6 +810,27 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     Scaling::Psd2Elim {
                         r: [T::zero(); 4],
                         rinv: [T::zero(); 4],
+                        rows,
+                    }
+                }
+                SupportedCone::PSDTriangleCone(c)
+                    if stack_small_psd
+                        && sampled_at[ci].is_none()
+                        && eliminated_small_psd(c.n) =>
+                {
+                    let rows = if let Some(g) = shared_graph.as_ref().filter(|_| use_shared_rows) {
+                        BlockRows::Shared(Arc::clone(g), block_len)
+                    } else {
+                        BlockRows::Inline(
+                            small_psd_taken
+                                .next()
+                                .expect("one entry set per eliminated small PSD"),
+                        )
+                    };
+                    Scaling::SmallPsdElim {
+                        n: c.n,
+                        r: vec![T::zero(); c.n * c.n],
+                        rinv: vec![T::zero(); c.n * c.n],
                         rows,
                     }
                 }
@@ -794,6 +888,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 }
                 SupportedCone::OpRelEntropyCone(c) => Scaling::Ore(Box::new(c.clone())),
                 SupportedCone::OpRelEntropyLimitCone(c) => Scaling::OreLimit(Box::new(c.clone())),
+                SupportedCone::HermitianOpRelEntropyCone(c) => {
+                    Scaling::HermitianOre(Box::new(c.clone()))
+                }
             };
             blocks.push(Block {
                 rows: cones.rng_cones[ci].clone(),
@@ -805,7 +902,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         }
         // Pre-count exact retained nnz so `rowval`/`nzval` allocate once with
         // no power-of-two `Vec::push` doubling spike on huge high-precision inputs.
-        let retained_nnz = A
+        let retained_nnz = a_explicit
             .rowval
             .iter()
             .filter(|&&r| rowmap[r] != usize::MAX)
@@ -815,11 +912,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let mut rowval = Vec::with_capacity(retained_nnz);
         let mut nzval = Vec::with_capacity(retained_nnz);
         for col in 0..n {
-            for p in A.colptr[col]..A.colptr[col + 1] {
-                let row = rowmap[A.rowval[p]];
+            for p in a_explicit.colptr[col]..a_explicit.colptr[col + 1] {
+                let row = rowmap[a_explicit.rowval[p]];
                 if row != usize::MAX {
                     rowval.push(row);
-                    nzval.push(A.nzval[p]);
+                    nzval.push(a_explicit.nzval[p]);
                 }
             }
             colptr.push(nzval.len());
@@ -837,6 +934,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     &b.scaling,
                     Scaling::Psd(_)
                         | Scaling::Psd2Elim { .. }
+                        | Scaling::SmallPsdElim { .. }
                         | Scaling::Orthant { .. }
                         | Scaling::Zero
                 )
@@ -971,6 +1069,25 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                     .iter()
                     .all(|b| matches!(&b.scaling, Scaling::Zero | Scaling::Psd(_)))
         );
+        let owned_a = if only_sampled {
+            Some(CscMatrix::zeros((A.m, A.n)))
+        } else if keep_values {
+            if own_full_a {
+                Some(a_explicit.clone())
+            } else {
+                None
+            }
+        } else {
+            // Structure only for fully sampled blocks: the sampled
+            // operator supplies PSD rows, so only other rows keep values.
+            Some(CscMatrix::new(
+                A.m,
+                A.n,
+                compact_colptr,
+                compact_rowval,
+                compact_nzval,
+            ))
+        };
         let sampled = operator.map(|op| {
             let mut work = SampledWorkspace::new_with_pool(&op, pool.as_deref());
             work.enable_basis_caches();
@@ -983,25 +1100,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             n,
             m,
             P: P.clone(),
-            A: if only_sampled {
-                Some(CscMatrix::zeros((A.m, A.n)))
-            } else if keep_values {
-                if own_full_a {
-                    Some(A.clone())
-                } else {
-                    None
-                }
-            } else {
-                // Structure only for fully sampled blocks: the sampled
-                // operator supplies PSD rows, so only other rows keep values.
-                Some(CscMatrix::new(
-                    A.m,
-                    A.n,
-                    compact_colptr,
-                    compact_rowval,
-                    compact_nzval,
-                ))
-            },
+            A: owned_a,
             shared_graph: if keep_values {
                 shared_graph.clone()
             } else {
@@ -1213,7 +1312,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             .iter()
             .map(|block| match &block.scaling {
                 Scaling::Psd(p) => 4 * (p.Rinv.size().0 as u128).pow(3),
-                Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
+                Scaling::Ore(_)
+                | Scaling::OreElim(_)
+                | Scaling::OreLimit(_)
+                | Scaling::HermitianOre(_) => {
                     (block.rows.len() as u128).pow(2)
                 }
                 _ => block.rows.len() as u128,
@@ -2553,9 +2655,12 @@ impl<T: FloatT> CondensedKKTSolver<T> {
 
     /// Match the single-rounding CSC row rule in `SparseParallel::output`.
     /// Local and rank-owned rows both include the RHS in the same dot.
+    /// Note: `Projected` recovery performs staged rounding (`A_g x_g + A_u u - bz`),
+    /// so its `workz` must not be reused as a single-rounded residual product.
     fn exact_forward(&self, a_mat: &CscMatrix<T>) -> bool {
         T::IS_MPFR
-            && (self.projected.is_some() || self.eliminated.is_some())
+            && self.projected.is_none()
+            && self.eliminated.is_some()
             && self.sampled.is_none()
             && a_mat.nnz() >= 4 * a_mat.m
     }
@@ -2575,6 +2680,7 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 Scaling::Orthant { .. }
                 | Scaling::SocElim { .. }
                 | Scaling::Psd2Elim { .. }
+                | Scaling::SmallPsdElim { .. }
                 | Scaling::OreElim(_) => true,
                 _ => false,
             }) {
@@ -2991,44 +3097,38 @@ impl<T: FloatT> CondensedKKTSolver<T> {
             })
             .collect();
         if !free_ore_indices.is_empty() {
-            if T::IS_MPFR {
-                let ez_ptr = ez.as_mut_ptr() as usize;
-                let wh_ptr = self.workh.as_mut_ptr() as usize;
-                let blocks = &self.blocks;
-                let apply_block = |&bi: &usize| {
-                    let block = &blocks[bi];
-                    let Scaling::OreElim(o) = &block.scaling else {
-                        unreachable!();
-                    };
-                    let r = block.rows.clone();
-                    let len = r.len();
-                    let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
-                    // SAFETY: distinct `OreElim` blocks own strictly disjoint row ranges `r`.
-                    unsafe {
-                        let scratch =
-                            std::slice::from_raw_parts_mut((wh_ptr as *mut T).add(r.start), len);
-                        let ez_slice =
-                            std::slice::from_raw_parts_mut((ez_ptr as *mut T).add(r.start), len);
-                        o.cone.hess_mul(scratch, ez_slice);
-                        ez_slice.copy_from_slice(&z[r]);
-                        crate::algebra::add_assign(ez_slice, scratch);
-                        scratch.fill(T::zero());
-                    }
+            let ez_ptr = ez.as_mut_ptr() as usize;
+            let wh_ptr = self.workh.as_mut_ptr() as usize;
+            let blocks = &self.blocks;
+            let apply_block = |&bi: &usize| {
+                let block = &blocks[bi];
+                let Scaling::OreElim(o) = &block.scaling else {
+                    unreachable!();
                 };
-                match self.pool.as_ref().filter(|p| p.current_num_threads() > 1) {
-                    Some(pool) => pool.install(|| {
-                        if free_ore_indices.len() > 1 {
-                            free_ore_indices.par_iter().for_each(apply_block);
-                        } else {
-                            apply_block(&free_ore_indices[0]);
-                        }
-                    }),
-                    None => free_ore_indices.iter().for_each(apply_block),
+                let r = block.rows.clone();
+                let len = r.len();
+                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                // SAFETY: distinct `OreElim` blocks own strictly disjoint row ranges `r`.
+                unsafe {
+                    let scratch =
+                        std::slice::from_raw_parts_mut((wh_ptr as *mut T).add(r.start), len);
+                    let ez_slice =
+                        std::slice::from_raw_parts_mut((ez_ptr as *mut T).add(r.start), len);
+                    o.cone.hess_mul(scratch, ez_slice);
+                    ez_slice.copy_from_slice(&z[r]);
+                    crate::algebra::add_assign(ez_slice, scratch);
+                    scratch.fill(T::zero());
                 }
-            } else {
-                for bi in free_ore_indices {
-                    ez[self.blocks[bi].rows.clone()].fill(T::zero());
-                }
+            };
+            match self.pool.as_ref().filter(|p| p.current_num_threads() > 1) {
+                Some(pool) => pool.install(|| {
+                    if free_ore_indices.len() > 1 {
+                        free_ore_indices.par_iter().for_each(apply_block);
+                    } else {
+                        apply_block(&free_ore_indices[0]);
+                    }
+                }),
+                None => free_ore_indices.iter().for_each(apply_block),
             }
         }
         self.workh_partial = aligned.is_some();

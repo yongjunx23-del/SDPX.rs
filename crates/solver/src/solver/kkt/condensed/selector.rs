@@ -101,6 +101,12 @@ pub(super) fn sparse_schur_pattern<T: FloatT>(
             p.columns.len() == n || (may_pack && covers_triangle::<T>(n, p.columns.len()))
         }
         Scaling::OreElim(o) => o.columns.len() == n,
+        Scaling::Orthant { rows, .. }
+        | Scaling::SocElim { rows, .. }
+        | Scaling::Psd2Elim { rows, .. }
+        | Scaling::SmallPsdElim { rows, .. } => {
+            (0..rows.num_rows()).any(|r| rows.row_len(b.rows.start, r) == n)
+        }
         _ => false,
     }) {
         return None;
@@ -123,13 +129,18 @@ pub(super) fn sparse_schur_pattern<T: FloatT>(
                     cliques.push(clique);
                 }
             }
-            Scaling::SocElim { rows, .. } | Scaling::Psd2Elim { rows, .. } => {
+            Scaling::SocElim { rows, .. }
+            | Scaling::Psd2Elim { rows, .. }
+            | Scaling::SmallPsdElim { rows, .. } => {
                 let mut union: Vec<usize> = Vec::new();
                 for r in 0..rows.num_rows() {
                     rows.for_each(block.rows.start, r, |j, _| union.push(j));
                 }
                 union.sort_unstable();
                 union.dedup();
+                if union.len() == n {
+                    return None;
+                }
                 cliques.push(union);
             }
             _ => {}
@@ -444,16 +455,19 @@ pub(super) fn auto_plan<T: FloatT>(
             }
         }
     }
-    // Tall orthants and short SOCs use the same reduced primal system.
-    if T::IS_MPFR
-        && P.nnz() == 0
+    // Tall orthants, short SOCs, and primal S-matrix all-global SOC3/PSD2
+    // blocks (including optional small crossing-symmetry equality borders)
+    // use the same reduced primal system with stacked BLAS-3 / RNS-SYRK Gram.
+    if P.nnz() == 0
         && A.m >= 512
         && A.m >= 4 * A.n
-        && retained == 0
+        && retained <= A.n / 2
         && (1..=2048).contains(&A.n)
     {
         let half = (A.nnz() as u128) * 2 >= (A.m as u128) * (A.n as u128);
-        let tall_lp = settings.direct_solve_method == "auto"
+        let tall_lp = T::IS_MPFR
+            && retained == 0
+            && settings.direct_solve_method == "auto"
             && (24..=128).contains(&A.n)
             && A.m >= 8 * A.n
             && cones

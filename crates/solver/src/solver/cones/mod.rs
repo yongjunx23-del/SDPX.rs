@@ -8,6 +8,7 @@ use crate::solver::CoreSettings;
 mod compositecone;
 mod supportedcone;
 // primitive cone types
+mod hermitian_ore;
 mod nonnegativecone;
 mod oprelentrcone;
 mod oprelentrlimitcone;
@@ -19,8 +20,8 @@ mod symmetric_common;
 
 //re-export everything to appear as one module
 pub use {
-    compositecone::*, nonnegativecone::*, oprelentrcone::*, oprelentrlimitcone::*, socone::*,
-    supportedcone::*, symmetric_common::*, zerocone::*,
+    compositecone::*, hermitian_ore::*, nonnegativecone::*, oprelentrcone::*,
+    oprelentrlimitcone::*, socone::*, supportedcone::*, symmetric_common::*, zerocone::*,
 };
 
 // only use PSD cones with SDP/Blas enabled

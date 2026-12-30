@@ -504,6 +504,28 @@ fn rows_at_floor<'a, T: FloatT>(
                 within(i, h, ax[i])
             })
         }
+        Scaling::SmallPsdElim { n, r, .. } => {
+            let ax = linear();
+            let side = *n;
+            let dim = triangular_number(side);
+            // Compute |G| * |smat(z)| * |G| upper bound where G = R * Rᵀ.
+            let mut g_abs = [T::zero(); 64];
+            for j in 0..side {
+                for i in 0..=j {
+                    let mut s = T::zero();
+                    for k in 0..side {
+                        s = crate::algebra::fast_fma(r[i + k * side], r[j + k * side], s);
+                    }
+                    let a = s.abs();
+                    g_abs[i + j * side] = a;
+                    g_abs[j + i * side] = a;
+                }
+            }
+            let z_abs: Vec<T> = z.iter().map(|v| v.abs()).collect();
+            let mut h_vec = [T::zero(); 36];
+            small_psd_congruence(side, &g_abs[..side * side], false, &z_abs, &mut h_vec[..dim]);
+            (0..dim).all(|i| within(i, h_vec[i], ax[i]))
+        }
         Scaling::Psd(p) => {
             let sampled;
             let ax = match p.kind.sampled() {
@@ -530,7 +552,10 @@ fn rows_at_floor<'a, T: FloatT>(
             mat_to_svec(&mut h, &zm);
             (0..e.len()).all(|i| within(i, h[i], ax[i]))
         }
-        Scaling::Ore(_) | Scaling::OreLimit(_) | Scaling::OreElim(_) => {
+        Scaling::Ore(_)
+        | Scaling::OreLimit(_)
+        | Scaling::OreElim(_)
+        | Scaling::HermitianOre(_) => {
             // The packed ORE factor uses a different basis. A coordinate
             // product of the symmetric, untransformed Hs gives the *row*
             // needed here, without ever materializing its full matrix.
@@ -541,6 +566,7 @@ fn rows_at_floor<'a, T: FloatT>(
             let apply = |y: &mut [T], v: &[T]| match &block.scaling {
                 Scaling::Ore(c) => c.hs_prod(y, v),
                 Scaling::OreLimit(c) => c.hs_prod(y, v),
+                Scaling::HermitianOre(c) => c.hs_prod(y, v),
                 Scaling::OreElim(o) if free => o.cone.hess_mul(y, v),
                 Scaling::OreElim(o) => o.cone.hs_prod(y, v),
                 _ => unreachable!(),
@@ -803,33 +829,71 @@ impl<T: FloatT> LocalRefinement<'_, T> {
         !T::IS_MPFR || converged
     }
 
-    fn correct(&mut self, settings: &CoreSettings<T>) -> bool {
+    fn solve_shifted(
+        &mut self,
+        out: &mut [T],
+        rhs: &mut [T],
+        settings: &CoreSettings<T>,
+    ) -> bool {
         // For a scaled residual s = Hs⁻¹(bz − Ax) + z, solve for dz' =
         // dz + s with zero block RHS and ex + Aᵀs. This avoids applying
         // Hs⁻¹ twice, and leaves every other cone in its own coordinates.
         let n = self.kernel.n;
         let mut shift = Vec::new();
-        if T::IS_MPFR {
-            let (ex, ez) = self.error.split_at_mut(n);
-            for block in &self.kernel.blocks {
-                if matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free()) {
-                    shift.resize(ez.len(), T::zero());
-                    shift[block.rows.clone()].swap_with_slice(&mut ez[block.rows.clone()]);
-                }
+        let (ex, ez) = rhs.split_at_mut(n);
+        for block in &self.kernel.blocks {
+            if matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free()) {
+                shift.resize(ez.len(), T::zero());
+                shift[block.rows.clone()].swap_with_slice(&mut ez[block.rows.clone()]);
             }
-            if !shift.is_empty() {
-                CondensedKKTSolver::<T>::sparse_gemv(
-                    self.kernel.mpi_world(),
-                    self.kernel.sparse_products.as_ref(),
-                    self.a_mat,
-                    self.kernel.a_panel.as_ref(),
-                    true,
-                    ex,
-                    &shift,
-                    T::one(),
-                    T::one(),
-                );
+        }
+        if !shift.is_empty() {
+            CondensedKKTSolver::<T>::sparse_gemv(
+                self.kernel.mpi_world(),
+                self.kernel.sparse_products.as_ref(),
+                self.a_mat,
+                self.kernel.a_panel.as_ref(),
+                true,
+                ex,
+                &shift,
+                T::one(),
+                T::one(),
+            );
+        }
+        if !self.kernel.solve_raw_with_a(self.a_mat, out, rhs, settings) {
+            return false;
+        }
+        if !shift.is_empty() {
+            out[n..].axpby(-T::one(), &shift, T::one());
+        }
+        true
+    }
+
+    fn correct(&mut self, settings: &CoreSettings<T>) -> bool {
+        // Temporarily swap out `candidate` and `error` references via raw slices
+        // using a local helper so stationary refinement and GMRES-IR share the
+        // exact same matrix-free ORE coordinate transform for both f64 and MPFR.
+        let n = self.kernel.n;
+        let mut shift = Vec::new();
+        let (ex, ez) = self.error.split_at_mut(n);
+        for block in &self.kernel.blocks {
+            if matches!(&block.scaling, Scaling::OreElim(o) if o.cone.matrix_free()) {
+                shift.resize(ez.len(), T::zero());
+                shift[block.rows.clone()].swap_with_slice(&mut ez[block.rows.clone()]);
             }
+        }
+        if !shift.is_empty() {
+            CondensedKKTSolver::<T>::sparse_gemv(
+                self.kernel.mpi_world(),
+                self.kernel.sparse_products.as_ref(),
+                self.a_mat,
+                self.kernel.a_panel.as_ref(),
+                true,
+                ex,
+                &shift,
+                T::one(),
+                T::one(),
+            );
         }
         if !self.kernel.solve_raw_with_a(self.a_mat, self.candidate, self.error, settings) {
             return false;
@@ -868,9 +932,9 @@ impl<T: FloatT> LocalRefinement<'_, T> {
             while steps < maxiter {
                 steps += 1;
                 self.kernel.counters.outer_refinements += 1;
-                let v = self.basis.last().unwrap();
-                let mut z = vec![T::zero(); v.len()];
-                if !self.kernel.solve_raw_with_a(self.a_mat, &mut z, v, settings) {
+                let mut v_rhs = self.basis.last().unwrap().clone();
+                let mut z = vec![T::zero(); v_rhs.len()];
+                if !self.solve_shifted(&mut z, &mut v_rhs, settings) {
                     return false;
                 }
                 let norm = self
@@ -1152,6 +1216,13 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                         return false;
                     }
                 }
+                (Scaling::SmallPsdElim { r, rinv, .. }, SupportedCone::PSDTriangleCone(c)) => {
+                    r.copy_from_slice(c.scaling_R().data());
+                    rinv.copy_from_slice(c.scaling_Rinv().data());
+                    if !r.is_finite() || !rinv.is_finite() {
+                        return false;
+                    }
+                }
                 (Scaling::Orthant { w, .. }, SupportedCone::NonnegativeCone(c)) => {
                     w.copy_from_slice(&c.w);
                     if !w.iter().all(|v| v.is_finite() && *v > T::zero()) {
@@ -1167,6 +1238,9 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                 (Scaling::Ore(o), SupportedCone::OpRelEntropyCone(c)) => o.copy_scaling_from(c),
                 (Scaling::OreElim(b), c) => b.cone.update(c),
                 (Scaling::OreLimit(o), SupportedCone::OpRelEntropyLimitCone(c)) => {
+                    o.as_mut().clone_from(c)
+                }
+                (Scaling::HermitianOre(o), SupportedCone::HermitianOpRelEntropyCone(c)) => {
                     o.as_mut().clone_from(c)
                 }
                 _ => panic!("condensed KKT cone structure changed"),
@@ -1186,7 +1260,11 @@ impl<T: FloatT> CondensedKKTSolver<T> {
         let heavy_sync = self.blocks.iter().any(|b| {
             matches!(
                 b.scaling,
-                Scaling::Psd(_) | Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_)
+                Scaling::Psd(_)
+                | Scaling::Ore(_)
+                | Scaling::OreElim(_)
+                | Scaling::OreLimit(_)
+                | Scaling::HermitianOre(_)
             )
         });
         let valid = if let Some(pool) = self.pool.as_ref().filter(|_| heavy_sync) {
@@ -1221,7 +1299,10 @@ impl<T: FloatT> CondensedKKTSolver<T> {
                                         .max(1) as f64
                                 })
                                 .unwrap_or_else(|| rows.powf(1.5).max(1.0)),
-                            Scaling::Ore(_) | Scaling::OreElim(_) | Scaling::OreLimit(_) => {
+                            Scaling::Ore(_)
+                            | Scaling::OreElim(_)
+                            | Scaling::OreLimit(_)
+                            | Scaling::HermitianOre(_) => {
                                 rows.powf(1.5).max(1.0)
                             }
                             _ => rows.max(1.0),

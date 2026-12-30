@@ -118,6 +118,9 @@ int32_t sdpx_solve(sdpx_handle *handle);
  * To guarantee reusable q/b updates, clear SDPX_PREPROCESS_PRESOLVE
  * before prepare; Ruiz may remain enabled. */
 int32_t sdpx_update(sdpx_handle *handle, const sdpx_scalars *q, const sdpx_scalars *b);
+/* Objective-only in-place update (fixed dimensions, preserves b and A).
+ * Ideal for 2D/3D angle and ray scans paired with sdpx_warm_start_from(h, h). */
+int32_t sdpx_update_q(sdpx_handle *handle, const sdpx_scalars *q);
 int32_t sdpx_get_info(sdpx_handle *handle, sdpx_info *out);
 /* Actual factorization name (e.g. qdldl, arrow, condensed_dense_block).
  * Available after prepare; locks the handle like other handle operations.
