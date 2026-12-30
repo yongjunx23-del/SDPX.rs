@@ -105,7 +105,7 @@ impl XsyevrScalar for f64 {
             *info = -6;
             return;
         }
-        if range == b'V' && !(vu > vl) {
+        if range == b'V' && n > 0 && !(vu > vl) {
             *info = -8;
             return;
         }
@@ -146,23 +146,24 @@ impl XsyevrScalar for f64 {
         } else {
             10i32.checked_mul(n)
         };
-        if lwork == -1 {
+        if lquery {
             if work.is_empty() {
                 *info = -18;
                 return;
             }
-        } else if min_lwork.is_none_or(|mw| lwork < mw) || work.len() < lwork as usize {
-            *info = -18;
-            return;
-        }
-        if liwork == -1 {
             if iwork.is_empty() {
                 *info = -20;
                 return;
             }
-        } else if min_liwork.is_none_or(|mi| liwork < mi) || iwork.len() < liwork as usize {
-            *info = -20;
-            return;
+        } else {
+            if min_lwork.is_none_or(|mw| lwork < mw) || work.len() < lwork as usize {
+                *info = -18;
+                return;
+            }
+            if min_liwork.is_none_or(|mi| liwork < mi) || iwork.len() < liwork as usize {
+                *info = -20;
+                return;
+            }
         }
         let nu = n as usize;
         if !lquery {
@@ -483,9 +484,13 @@ impl XgesvdScalar for f64 {
             *info = -11;
             return;
         }
-        // Standard LAPACK DGESVD algorithmic minimum: max(1, 3*min(m,n) + max(m,n), 5*min(m,n)).
+        // Standard LAPACK DGESVD algorithmic minimum:
+        // - Path 1 (m >= n, jobu == 'N') and Path 1t (n > m, jobvt == 'N'): max(1, 5*min(m,n))
+        // - All other paths: max(1, 3*min(m,n) + max(m,n), 5*min(m,n))
         let min_lwork = if min_mn == 0 {
             Some(1i32)
+        } else if (m >= n && jobu == b'N') || (n > m && jobvt == b'N') {
+            5i32.checked_mul(min_mn).map(|b| 1i32.max(b))
         } else {
             let t1 = 3i32.checked_mul(min_mn).and_then(|v| v.checked_add(max_mn));
             let t2 = 5i32.checked_mul(min_mn);
