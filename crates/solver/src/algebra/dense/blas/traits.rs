@@ -41,12 +41,101 @@ pub trait XsyevrScalar: Sized {
     );
 }
 
+#[inline]
+fn blas_mat_ok(len: usize, rows: i32, cols: i32, ld: i32) -> bool {
+    if rows < 0 || cols < 0 || ld < 1 {
+        return false;
+    }
+    let (r, c, l) = (rows as usize, cols as usize, ld as usize);
+    if l < r {
+        return false;
+    }
+    if r == 0 || c == 0 {
+        return true;
+    }
+    (c - 1)
+        .checked_mul(l)
+        .and_then(|off| off.checked_add(r))
+        .is_some_and(|need| len >= need)
+}
+
+#[inline]
+fn blas_vec_ok(len: usize, n: i32, inc: i32) -> bool {
+    if n < 0 || inc == 0 {
+        return false;
+    }
+    let nu = n as usize;
+    if nu == 0 {
+        return true;
+    }
+    let step = inc.unsigned_abs() as usize;
+    (nu - 1)
+        .checked_mul(step)
+        .and_then(|off| off.checked_add(1))
+        .is_some_and(|need| len >= need)
+}
+
 impl XsyevrScalar for f64 {
     fn xsyevr(
         jobz: u8, range: u8, uplo: u8, n: i32, a: &mut [Self], lda: i32, vl: Self, vu: Self, il: i32, iu: i32,
         abstol: Self, m: &mut i32, w: &mut [Self], z: &mut [Self], ldz: i32, isuppz: &mut [i32],
         work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32, info: &mut i32,
     ) {
+        let wantz = matches!(jobz, b'V' | b'v');
+        if !matches!(jobz, b'N' | b'n' | b'V' | b'v') {
+            *info = -1;
+            return;
+        }
+        if !matches!(range, b'A' | b'a' | b'V' | b'v' | b'I' | b'i') {
+            *info = -2;
+            return;
+        }
+        if !matches!(uplo, b'L' | b'l' | b'U' | b'u') {
+            *info = -3;
+            return;
+        }
+        if n < 0 {
+            *info = -4;
+            return;
+        }
+        let nu = n as usize;
+        if !blas_mat_ok(a.len(), n, n, lda) {
+            *info = -6;
+            return;
+        }
+        let lquery = lwork == -1 || liwork == -1;
+        if lwork < -1 || lwork == 0 || (lwork == -1 && work.is_empty()) || (lwork > 0 && work.len() < lwork as usize) {
+            *info = -18;
+            return;
+        }
+        if liwork < -1 || liwork == 0 || (liwork == -1 && iwork.is_empty()) || (liwork > 0 && iwork.len() < liwork as usize) {
+            *info = -20;
+            return;
+        }
+        if !lquery {
+            if w.len() < nu {
+                *info = -13;
+                return;
+            }
+            if wantz {
+                let z_cols = if matches!(range, b'I' | b'i') && il >= 1 && iu >= il && iu <= n {
+                    iu - il + 1
+                } else {
+                    n
+                };
+                if !blas_mat_ok(z.len(), n, z_cols, ldz) {
+                    *info = -15;
+                    return;
+                }
+                if nu > 0 && isuppz.len() < 2 * nu {
+                    *info = -16;
+                    return;
+                }
+            } else if ldz < 1 {
+                *info = -15;
+                return;
+            }
+        }
         unsafe {
             dsyevr(
                 jobz, range, uplo, n, a, lda, vl, vu, il, iu, abstol, m,
@@ -306,6 +395,65 @@ impl XgesvdScalar for f64 {
         s: &mut [Self], u: &mut [Self], ldu: i32, vt: &mut [Self], ldvt: i32,
         work: &mut [Self], lwork: i32, info: &mut i32,
     ) {
+        if !matches!(jobu, b'A' | b'a' | b'S' | b's' | b'O' | b'o' | b'N' | b'n') {
+            *info = -1;
+            return;
+        }
+        if !matches!(jobvt, b'A' | b'a' | b'S' | b's' | b'O' | b'o' | b'N' | b'n') {
+            *info = -2;
+            return;
+        }
+        if m < 0 {
+            *info = -3;
+            return;
+        }
+        if n < 0 {
+            *info = -4;
+            return;
+        }
+        if !blas_mat_ok(a.len(), m, n, lda) {
+            *info = -6;
+            return;
+        }
+        if lwork < -1 || lwork == 0 || (lwork == -1 && work.is_empty()) || (lwork > 0 && work.len() < lwork as usize) {
+            *info = -13;
+            return;
+        }
+        let min_mn = m.min(n);
+        if lwork != -1 {
+            if s.len() < min_mn as usize {
+                *info = -7;
+                return;
+            }
+            let u_cols = match jobu {
+                b'A' | b'a' => m,
+                b'S' | b's' => min_mn,
+                _ => 0,
+            };
+            if u_cols > 0 {
+                if !blas_mat_ok(u.len(), m, u_cols, ldu) {
+                    *info = -9;
+                    return;
+                }
+            } else if ldu < 1 {
+                *info = -9;
+                return;
+            }
+            let vt_rows = match jobvt {
+                b'A' | b'a' => n,
+                b'S' | b's' => min_mn,
+                _ => 0,
+            };
+            if vt_rows > 0 {
+                if !blas_mat_ok(vt.len(), vt_rows, n, ldvt) {
+                    *info = -11;
+                    return;
+                }
+            } else if ldvt < 1 {
+                *info = -11;
+                return;
+            }
+        }
         unsafe {
             dgesvd(jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, info);
         }
@@ -433,6 +581,17 @@ impl XgemmScalar for f64 {
         transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: Self, a: &[Self],
         lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
     ) {
+        assert!(matches!(transa, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(matches!(transb, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(m >= 0 && n >= 0 && k >= 0);
+        let (ra, ca) = if matches!(transa, b'N' | b'n') { (m, k) } else { (k, m) };
+        let (rb, cb) = if matches!(transb, b'N' | b'n') { (k, n) } else { (n, k) };
+        assert!(blas_mat_ok(a.len(), ra, ca, lda));
+        assert!(blas_mat_ok(b.len(), rb, cb, ldb));
+        assert!(blas_mat_ok(c.len(), m, n, ldc));
+        if m == 0 || n == 0 {
+            return;
+        }
         unsafe {
             dgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
         }
@@ -442,12 +601,22 @@ impl XgemmScalar for f64 {
         lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
         pool: &rayon::ThreadPool, column_tile: usize,
     ) {
-        let (mu, nu, ku) = (m.max(0) as usize, n.max(0) as usize, k.max(0) as usize);
-        let (ldb_u, ldc_u) = (ldb.max(0) as usize, ldc.max(0) as usize);
+        assert!(matches!(transa, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(matches!(transb, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(m >= 0 && n >= 0 && k >= 0);
+        let (ra, ca) = if matches!(transa, b'N' | b'n') { (m, k) } else { (k, m) };
+        let (rb, cb) = if matches!(transb, b'N' | b'n') { (k, n) } else { (n, k) };
+        assert!(blas_mat_ok(a.len(), ra, ca, lda));
+        assert!(blas_mat_ok(b.len(), rb, cb, ldb));
+        assert!(blas_mat_ok(c.len(), m, n, ldc));
+        if m == 0 || n == 0 {
+            return;
+        }
+        let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+        let (ldb_u, ldc_u) = (ldb as usize, ldc as usize);
         if pool.current_num_threads() <= 1
             || nu < 128
             || (mu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
-            || ldc_u == 0
             || c.len() < ldc_u.saturating_mul(nu)
         {
             return Self::xgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
@@ -489,6 +658,14 @@ impl XsymvScalar for f64 {
         uplo: u8, n: i32, alpha: Self, a: &[Self], lda: i32,
         x: &[Self], incx: i32, beta: Self, y: &mut [Self], incy: i32,
     ) {
+        assert!(matches!(uplo, b'L' | b'l' | b'U' | b'u'));
+        assert!(n >= 0 && incx != 0 && incy != 0);
+        assert!(blas_mat_ok(a.len(), n, n, lda));
+        assert!(blas_vec_ok(x.len(), n, incx));
+        assert!(blas_vec_ok(y.len(), n, incy));
+        if n == 0 {
+            return;
+        }
         unsafe { dsymv(uplo, n, alpha, a, lda, x, incx, beta, y, incy); }
     }
 }
@@ -520,6 +697,15 @@ impl XsyrkScalar for f64 {
         uplo: u8, trans: u8, n: i32, k: i32, alpha: Self,
         a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
     ) {
+        assert!(matches!(uplo, b'L' | b'l' | b'U' | b'u'));
+        assert!(matches!(trans, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(n >= 0 && k >= 0);
+        let (ra, ca) = if matches!(trans, b'N' | b'n') { (n, k) } else { (k, n) };
+        assert!(blas_mat_ok(a.len(), ra, ca, lda));
+        assert!(blas_mat_ok(c.len(), n, n, ldc));
+        if n == 0 {
+            return;
+        }
         unsafe { dsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc); }
     }
     fn xsyrk_pool(
@@ -527,13 +713,21 @@ impl XsyrkScalar for f64 {
         a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
         pool: &rayon::ThreadPool, column_tile: usize,
     ) {
-        let (nu, ku) = (n.max(0) as usize, k.max(0) as usize);
-        let (lda_u, ldc_u) = (lda.max(0) as usize, ldc.max(0) as usize);
+        assert!(matches!(uplo, b'L' | b'l' | b'U' | b'u'));
+        assert!(matches!(trans, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(n >= 0 && k >= 0);
+        let (ra, ca) = if matches!(trans, b'N' | b'n') { (n, k) } else { (k, n) };
+        assert!(blas_mat_ok(a.len(), ra, ca, lda));
+        assert!(blas_mat_ok(c.len(), n, n, ldc));
+        if n == 0 {
+            return;
+        }
+        let (nu, ku) = (n as usize, k as usize);
+        let (lda_u, ldc_u) = (lda as usize, ldc as usize);
         if pool.current_num_threads() <= 1
             || nu < 128
             || (nu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
             || (uplo != b'U' && uplo != b'u')
-            || ldc_u == 0
             || c.len() < ldc_u.saturating_mul(nu)
         {
             return Self::xsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
@@ -584,6 +778,16 @@ impl Xsyr2kScalar for f64 {
         uplo: u8, trans: u8, n: i32, k: i32, alpha: Self, a: &[Self], lda: i32,
         b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
     ) {
+        assert!(matches!(uplo, b'L' | b'l' | b'U' | b'u'));
+        assert!(matches!(trans, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        assert!(n >= 0 && k >= 0);
+        let (ra, ca) = if matches!(trans, b'N' | b'n') { (n, k) } else { (k, n) };
+        assert!(blas_mat_ok(a.len(), ra, ca, lda));
+        assert!(blas_mat_ok(b.len(), ra, ca, ldb));
+        assert!(blas_mat_ok(c.len(), n, n, ldc));
+        if n == 0 {
+            return;
+        }
         unsafe { dsyr2k(uplo, trans, n, k, alpha, a, lda, b, ldb, beta, c, ldc); }
     }
 }

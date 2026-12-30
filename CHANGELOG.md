@@ -25,10 +25,9 @@ iteration-limited runs and diagnostics.
   unused ORE pattern index allocation; added coefficient-range validation to
   `try_update_sampled`; fixed XML multi-worker channel-ownership deadlock;
   centralized `.sdpxb` constants/header probing with 16 MiB metadata enforcement
-  and automatic CLI wire-precision detection; completed Python ABI v5 bindings
-  with `.sdpxb` sampled metadata support and extended-precision NumPy rejection;
-  added incremental `DistBorder2D` leaf-product release; split optional `pmp`
-  feature (kept enabled by default) and refreshed repository documentation.
+  and automatic CLI wire-precision detection; added incremental `DistBorder2D`
+  leaf-product release; split optional `pmp` feature (kept enabled by default)
+  and refreshed repository documentation.
 
 ## [1.0.0] - 2026-12-15
 

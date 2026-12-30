@@ -18,160 +18,76 @@ use std::path::Path;
 
 const CHUNK_ELEMS: usize = 1 << 17;
 
-struct WireJob {
-    generation: u64,
-    shutdown: bool,
-    n_threads: usize,
-    src_ptr: usize,
-    dst_ptr: usize,
-    len: usize,
-    wire_size: usize,
-    ok_ptr: usize,
-    done: usize,
-}
-
-/// Persistent worker pool for `.sdpxb` binary wire encoding so large matrices
-/// encode all chunks without spawning fresh OS threads per chunk.
+/// Safe, unwind-safe scoped parallel encoder for `.sdpxb` binary wire chunks.
+/// Uses `std::thread::scope` over disjoint borrowed slices (zero `unsafe`,
+/// guaranteed worker join on unwind or panic, checked byte-length arithmetic).
 struct WireEncoder<T: Scalar> {
-    shared: std::sync::Arc<(std::sync::Mutex<WireJob>, std::sync::Condvar, std::sync::Condvar)>,
-    workers: Vec<std::thread::JoinHandle<()>>,
     total_threads: usize,
     scratch: Vec<u8>,
     _marker: std::marker::PhantomData<fn(&[T])>,
 }
 
 impl<T: Scalar + Sync> WireEncoder<T> {
-    fn new(wire_size: usize) -> Self {
+    fn new(_wire_size: usize) -> Self {
         let total_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .min(16);
-        let shared = std::sync::Arc::new((
-            std::sync::Mutex::new(WireJob {
-                generation: 0,
-                shutdown: false,
-                n_threads: 1,
-                src_ptr: 0,
-                dst_ptr: 0,
-                len: 0,
-                wire_size,
-                ok_ptr: 0,
-                done: 0,
-            }),
-            std::sync::Condvar::new(),
-            std::sync::Condvar::new(),
-        ));
-        let mut workers = Vec::with_capacity(total_threads.saturating_sub(1));
-        for tid in 1..total_threads {
-            let shared_ref = std::sync::Arc::clone(&shared);
-            if let Ok(handle) = std::thread::Builder::new()
-                .name(format!("sdpxb-enc-{tid}"))
-                .spawn(move || {
-                    let (lock, work_cv, done_cv) = &*shared_ref;
-                    let mut seen_gen = 0u64;
-                    loop {
-                        let (n_threads, src_ptr, dst_ptr, len, ws, ok_ptr) = {
-                            let mut st = lock.lock().unwrap();
-                            while st.generation == seen_gen && !st.shutdown {
-                                st = work_cv.wait(st).unwrap();
-                            }
-                            if st.shutdown {
-                                return;
-                            }
-                            seen_gen = st.generation;
-                            (
-                                st.n_threads,
-                                st.src_ptr,
-                                st.dst_ptr,
-                                st.len,
-                                st.wire_size,
-                                st.ok_ptr,
-                            )
-                        };
-                        let per = len.div_ceil(n_threads);
-                        let lo = (tid * per).min(len);
-                        let hi = ((tid + 1) * per).min(len);
-                        if lo < hi {
-                            // SAFETY: Caller keeps `src` and `dst` alive and
-                            // disjoint across workers until `done == workers.len()`.
-                            let src = unsafe {
-                                std::slice::from_raw_parts((src_ptr as *const T).add(lo), hi - lo)
-                            };
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (dst_ptr as *mut u8).add(lo * ws),
-                                    (hi - lo) * ws,
-                                )
-                            };
-                            let ok = unsafe { &*(ok_ptr as *const std::sync::atomic::AtomicBool) };
-                            for (&v, out) in src.iter().zip(dst.chunks_exact_mut(ws)) {
-                                if !v.write_wire(out) {
-                                    ok.store(false, std::sync::atomic::Ordering::Relaxed);
-                                    break;
-                                }
-                            }
-                        }
-                        let mut st = lock.lock().unwrap();
-                        st.done += 1;
-                        if st.done == n_threads - 1 {
-                            done_cv.notify_one();
-                        }
-                    }
-                })
-            {
-                workers.push(handle);
-            } else {
-                break;
-            }
-        }
-        let actual_threads = workers.len() + 1;
-        shared.0.lock().unwrap().n_threads = actual_threads;
         Self {
-            shared,
-            workers,
-            total_threads: actual_threads,
+            total_threads,
             scratch: Vec::new(),
             _marker: std::marker::PhantomData,
         }
     }
 
     fn write_slice(&mut self, w: &mut impl Write, values: &[T], wire_size: usize) -> Result<()> {
-        let cap = values.len().min(CHUNK_ELEMS) * wire_size;
+        if wire_size == 0 {
+            return Err("scalar wire_size must be positive".into());
+        }
+        let max_chunk = values.len().min(CHUNK_ELEMS);
+        let cap = max_chunk
+            .checked_mul(wire_size)
+            .ok_or("wire encoding buffer size overflow")?;
         if self.scratch.len() < cap {
             self.scratch.resize(cap, 0);
         }
         for chunk in values.chunks(CHUNK_ELEMS) {
-            let out = &mut self.scratch[..chunk.len() * wire_size];
+            let out_bytes = chunk
+                .len()
+                .checked_mul(wire_size)
+                .ok_or("wire encoding chunk size overflow")?;
+            let out = &mut self.scratch[..out_bytes];
             if self.total_threads > 1 && chunk.len() >= 4096 {
-                let ok = std::sync::atomic::AtomicBool::new(true);
-                let (lock, work_cv, done_cv) = &*self.shared;
-                {
-                    let mut st = lock.lock().unwrap();
-                    st.src_ptr = chunk.as_ptr() as usize;
-                    st.dst_ptr = out.as_mut_ptr() as usize;
-                    st.len = chunk.len();
-                    st.wire_size = wire_size;
-                    st.ok_ptr = (&ok as *const std::sync::atomic::AtomicBool) as usize;
-                    st.done = 0;
-                    st.generation += 1;
-                    work_cv.notify_all();
-                }
                 let per = chunk.len().div_ceil(self.total_threads);
-                let hi = per.min(chunk.len());
-                for (&v, dst) in chunk[..hi]
-                    .iter()
-                    .zip(out[..hi * wire_size].chunks_exact_mut(wire_size))
-                {
-                    if !v.write_wire(dst) {
-                        ok.store(false, std::sync::atomic::Ordering::Relaxed);
-                        break;
+                let out_per = per
+                    .checked_mul(wire_size)
+                    .ok_or("wire encoding stripe size overflow")?;
+                let ok = std::sync::atomic::AtomicBool::new(true);
+                std::thread::scope(|s| {
+                    let mut src_iter = chunk.chunks(per);
+                    let mut dst_iter = out.chunks_mut(out_per);
+                    let first = src_iter.next().zip(dst_iter.next());
+                    for (src_part, dst_part) in src_iter.zip(dst_iter) {
+                        let ok_ref = &ok;
+                        s.spawn(move || {
+                            for (&v, slot) in src_part.iter().zip(dst_part.chunks_exact_mut(wire_size))
+                            {
+                                if !v.write_wire(slot) {
+                                    ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        });
                     }
-                }
-                let mut st = lock.lock().unwrap();
-                while st.done < self.workers.len() {
-                    st = done_cv.wait(st).unwrap();
-                }
-                drop(st);
+                    if let Some((src_part, dst_part)) = first {
+                        for (&v, slot) in src_part.iter().zip(dst_part.chunks_exact_mut(wire_size)) {
+                            if !v.write_wire(slot) {
+                                ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
                 if !ok.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("scalar has no canonical binary wire encoding".into());
                 }
@@ -185,20 +101,6 @@ impl<T: Scalar + Sync> WireEncoder<T> {
             w.write_all(out)?;
         }
         Ok(())
-    }
-}
-
-impl<T: Scalar> Drop for WireEncoder<T> {
-    fn drop(&mut self) {
-        let (lock, work_cv, _) = &*self.shared;
-        {
-            let mut st = lock.lock().unwrap();
-            st.shutdown = true;
-            work_cv.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
     }
 }
 

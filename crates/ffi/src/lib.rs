@@ -1066,3 +1066,71 @@ pub unsafe extern "C" fn sdpx_destroy(h: *mut Handle) -> i32 {
     })
 }
 
+#[cfg(test)]
+mod abi_v5_tests {
+    use super::*;
+
+    #[test]
+    fn abi_v5_layout_solve_and_update_q_roundtrip() {
+        assert_eq!(std::mem::size_of::<Settings>(), 88);
+        assert_eq!(std::mem::size_of::<Info>(), 112);
+
+        let mut cfg = defaults();
+        assert_eq!(unsafe { sdpx_default_settings(&mut cfg) }, 0);
+        assert_eq!(cfg.abi_version, ABI_VERSION);
+        cfg.precision_bits = 53;
+        cfg.verbose = 0;
+        cfg.preprocessing_flags = PREPROCESS_RUIZ;
+
+        let p_cp = [0u64, 0, 0, 0];
+        let p = Csc {
+            rows: 3,
+            cols: 3,
+            nnz: 0,
+            colptr: p_cp.as_ptr(),
+            rowval: ptr::null(),
+            values: Scalars { kind: 0, reserved: 0, count: 0, f64: ptr::null(), wire: ptr::null() },
+        };
+        let q_v = [0.0f64, 0.0, 1.0];
+        let q = Scalars { kind: 0, reserved: 0, count: 3, f64: q_v.as_ptr(), wire: ptr::null() };
+        let a_cp = [0u64, 2, 4, 5];
+        let a_rv = [0u64, 3, 1, 4, 2];
+        let a_nz = [1.0f64, -1.0, 1.0, -1.0, -1.0];
+        let a = Csc {
+            rows: 5,
+            cols: 3,
+            nnz: 5,
+            colptr: a_cp.as_ptr(),
+            rowval: a_rv.as_ptr(),
+            values: Scalars { kind: 0, reserved: 0, count: 5, f64: a_nz.as_ptr(), wire: ptr::null() },
+        };
+        let b_v = [1.0f64, 2.0, 0.0, 0.0, 0.0];
+        let b = Scalars { kind: 0, reserved: 0, count: 5, f64: b_v.as_ptr(), wire: ptr::null() };
+        let cones = [
+            Cone { kind: 0, reserved: 0, dim: 2 },
+            Cone { kind: 2, reserved: 0, dim: 3 },
+        ];
+        let mut h: *mut Handle = ptr::null_mut();
+        assert_eq!(unsafe { sdpx_prepare(&p, &q, &a, &b, cones.as_ptr(), 2, &cfg, &mut h) }, 0);
+        assert!(!h.is_null());
+        assert_eq!(unsafe { sdpx_solve(h) }, 0);
+
+        let mut info: Info = unsafe { std::mem::zeroed() };
+        info.abi_version = ABI_VERSION;
+        info.struct_size = std::mem::size_of::<Info>() as u32;
+        assert_eq!(unsafe { sdpx_get_info(h, &mut info) }, 0);
+        assert_eq!(info.status, 1); // Solved
+        assert!((info.objective - 5.0_f64.sqrt()).abs() < 1e-8);
+
+        let q2_v = [0.0f64, 0.0, 2.0];
+        let q2 = Scalars { kind: 0, reserved: 0, count: 3, f64: q2_v.as_ptr(), wire: ptr::null() };
+        assert_eq!(unsafe { sdpx_update_q(h, &q2) }, 0);
+        assert_eq!(unsafe { sdpx_solve(h) }, 0);
+        assert_eq!(unsafe { sdpx_get_info(h, &mut info) }, 0);
+        assert_eq!(info.status, 1);
+        assert!((info.objective - 2.0 * 5.0_f64.sqrt()).abs() < 1e-7);
+
+        assert_eq!(unsafe { sdpx_destroy(h) }, 0);
+    }
+}
+

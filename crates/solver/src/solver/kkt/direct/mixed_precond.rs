@@ -1256,9 +1256,14 @@ where
         if (kkt.nzval.len() as u128) * 4 < triangle {
             return false;
         }
-        // Account for L_H, Y, L_S, and peak recursive TRSM scratch ((n_pos - n_pos/2) * n_neg).
+        // Account for L_H, Y, L_S, and peak recursive TRSM / Cholesky (l11 + packed Schur) scratch.
         let trsm_scratch = (n_pos - n_pos / 2) * n_neg;
-        let factor_bytes = (n_pos * n_pos + n_pos * n_neg + n_neg * n_neg + trsm_scratch) as u128
+        let max_n = n_pos.max(n_neg);
+        let half = max_n / 2;
+        let rem = max_n - half;
+        let chol_scratch = half * half + rem * (rem + 1) / 2;
+        let peak_scratch = trsm_scratch.max(chol_scratch);
+        let factor_bytes = (n_pos * n_pos + n_pos * n_neg + n_neg * n_neg + peak_scratch) as u128
             * std::mem::size_of::<MpFloat<N>>() as u128;
         let budget = crate::solver::kkt::condensed::parallel_assembly_budget_bytes() as u128;
         if !agree(factor_bytes <= budget.min(512u128 << 20)) {
@@ -1604,9 +1609,14 @@ fn exact_zero_equality_diagonal_and_bits256_precond_solve_bits512() {
             };
             nzval.push(v);
         }
-        // Exact zero equality diagonal (no static regularization).
+        // Mix exact zero equality diagonals (most rows) with a nonzero negative diagonal
+        // on c == 0 so both zero-diagonal acceptance and in-place beta=1 xsyrk_pool are exercised.
         rowval.push(j);
-        nzval.push(Bits512::zero());
+        nzval.push(if c == 0 {
+            Bits512::from_f64(-0.25).unwrap()
+        } else {
+            Bits512::zero()
+        });
         colptr.push(rowval.len());
     }
     let kkt = CscMatrix::new(dim, dim, colptr, rowval, nzval);

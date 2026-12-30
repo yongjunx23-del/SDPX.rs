@@ -1,13 +1,14 @@
-//! Lean end-to-end integration smoke suite for SDPX.rs.
-//! Covers: LP/QP/SOCP (f64 + Bits256), SDP (Bits256 + MPFR Gondzio),
-//! `.sdpxb` binary I/O + cross-precision `Checkpoint::cast_precision` (Bits256 -> Bits512),
-//! and `SampledPSDCone` PMP solving.
+//! Lean end-to-end integration smoke suite for SDPX.rs (compiles with or without `serde`).
+//! Covers: SOCP (f64), PSD (Bits256 + MPFR Gondzio), `.sdpxb` binary I/O + cross-precision
+//! `Checkpoint::cast_precision` (Bits256 -> Bits512), `SampledBlock` condensed PSD solving,
+//! and Real + Complex Hermitian ORE solving.
 
 use num_traits::{FromPrimitive, ToPrimitive};
 use sdpx_arithmetic::{Bits256, Bits512, Scalar};
 use sdpx_solver::algebra::CscMatrix;
 use sdpx_solver::solver::{
-    DefaultSettings, DefaultSolver, IPSolver, JsonProblem, SolverStatus, SupportedConeT,
+    BinaryOptions, BinaryProblem, DefaultSettings, DefaultSolver, IPSolver, SampledBlock,
+    SolverStatus, SupportedConeT,
 };
 
 #[test]
@@ -91,24 +92,27 @@ fn core_sdpxb_binary_and_cross_precision_checkpoint_restart() {
         SupportedConeT::SecondOrderConeT(3),
     ];
 
-    // Binary .sdpxb roundtrip
+    // Binary .sdpxb roundtrip (always available, independent of `serde` feature)
+    let mut buf = Vec::new();
+    BinaryProblem::write_parts(
+        &mut buf,
+        &p,
+        &q,
+        &a,
+        &b,
+        &cones,
+        &[],
+        &[],
+        BinaryOptions::default(),
+    )
+    .unwrap();
+    let loaded = BinaryProblem::<Bits256>::read(&buf[..]).unwrap();
+
     let mut settings256 = DefaultSettings::<Bits256>::default();
     settings256.verbose = false;
     settings256.tol_gap_abs = "1e-25".parse().unwrap();
     settings256.tol_gap_rel = "1e-25".parse().unwrap();
     settings256.tol_feas = "1e-25".parse().unwrap();
-    let prob = JsonProblem {
-        P: p,
-        q,
-        A: a,
-        b,
-        cones: cones.clone(),
-        settings: settings256,
-        sampled: Vec::new(),
-    };
-    let mut buf = Vec::new();
-    prob.write_binary(&mut buf).unwrap();
-    let loaded = JsonProblem::<Bits256>::read_binary(&buf[..]).unwrap();
 
     // Solve at Bits256, lift checkpoint to Bits512, and warm-restart at Bits512
     let mut s1 = DefaultSolver::new(
@@ -117,7 +121,7 @@ fn core_sdpxb_binary_and_cross_precision_checkpoint_restart() {
         &loaded.A,
         &loaded.b,
         &loaded.cones,
-        loaded.settings.clone(),
+        settings256,
     )
     .unwrap();
     s1.solve();
@@ -155,4 +159,77 @@ fn core_sdpxb_binary_and_cross_precision_checkpoint_restart() {
     let err = (s2.solution.obj_val - exact_sqrt5).abs();
     let tol: Bits512 = "1e-50".parse().unwrap();
     assert!(err < tol, "cross-precision restart 256->512 objective error too large");
+}
+
+#[test]
+fn core_sampled_psd_and_real_hermitian_ore_bits256() {
+    let z = Bits256::from_f64(0.0).unwrap();
+    let one = Bits256::from_f64(1.0).unwrap();
+    let two = Bits256::from_f64(2.0).unwrap();
+    let neg_one = -one;
+    let sq2 = two.sqrt();
+
+    // 1. SampledPSD: min x0 + x1 s.t. [[x0, 1], [1, x1]] >= 0 => optimal = 2.
+    let p_s = CscMatrix::<Bits256>::zeros((2, 2));
+    let q_s = vec![one, one];
+    let a_lin = CscMatrix::<Bits256>::zeros((3, 2));
+    let b_s = vec![z, sq2, z];
+    let cones_s = vec![SupportedConeT::PSDTriangleConeT(2)];
+    let blk = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 2,
+        basis: vec![one, z, z, one],
+        weights: vec![neg_one, neg_one],
+    };
+    let mut st = DefaultSettings::<Bits256>::default();
+    st.verbose = false;
+    st.tol_gap_abs = "1e-28".parse().unwrap();
+    st.tol_gap_rel = "1e-28".parse().unwrap();
+    st.tol_feas = "1e-28".parse().unwrap();
+    let mut s_samp =
+        DefaultSolver::new_sampled(&p_s, &q_s, &a_lin, &b_s, &cones_s, vec![blk], st.clone())
+            .unwrap();
+    assert_eq!(s_samp.data.linear_A().size(), (3, 2));
+    s_samp.solve();
+    assert_eq!(s_samp.solution.status, SolverStatus::Solved);
+    assert!((s_samp.solution.obj_val - two).abs().to_f64().unwrap() < 1e-25);
+
+    // 2. Real ORE(d=2) & Hermitian ORE(d=2): min t00 + t11 s.t.
+    // (diag(t00, t11), diag(1, 2), diag(2, 1)) in K_ORE => exact optimal = ln(2).
+    let exact_ln2 = two.ln();
+    let p_o = CscMatrix::<Bits256>::zeros((2, 2));
+    let q_o = vec![one, one];
+
+    let a_r = CscMatrix::new(9, 2, vec![0, 1, 2], vec![0, 2], vec![neg_one, neg_one]);
+    let b_r = vec![z, z, z, one, z, two, two, z, one];
+    let mut sr = DefaultSolver::new(
+        &p_o,
+        &q_o,
+        &a_r,
+        &b_r,
+        &[SupportedConeT::OpRelEntropyConeT(2)],
+        st.clone(),
+    )
+    .unwrap();
+    sr.solve();
+    assert_eq!(sr.solution.status, SolverStatus::Solved);
+    assert!((sr.solution.obj_val - exact_ln2).abs().to_f64().unwrap() < 1e-25);
+
+    let a_h = CscMatrix::new(12, 2, vec![0, 1, 2], vec![0, 2], vec![neg_one, neg_one]);
+    let b_h = vec![z, z, z, z, one, z, two, z, two, z, one, z];
+    let mut sh = DefaultSolver::new(
+        &p_o,
+        &q_o,
+        &a_h,
+        &b_h,
+        &[SupportedConeT::HermitianOpRelEntropyConeT(2)],
+        st,
+    )
+    .unwrap();
+    sh.solve();
+    assert_eq!(sh.solution.status, SolverStatus::Solved);
+    assert!((sh.solution.obj_val - exact_ln2).abs().to_f64().unwrap() < 1e-25);
 }

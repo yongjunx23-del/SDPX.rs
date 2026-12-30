@@ -26,12 +26,16 @@ typedef struct sdpx_handle sdpx_handle;
 typedef struct { uint32_t kind; uint32_t reserved; uint64_t count; const double *f64; const void *wire; } sdpx_scalars; /* kind 0=f64, 2=canonical LE wire bytes (reserved=0 or wire_size) */
 typedef struct { uint64_t rows, cols, nnz; const uint64_t *colptr, *rowval; sdpx_scalars values; } sdpx_csc;
 /* kind 0 zero, 1 nonnegative, 2 SOC, 3 PSD triangle, 7 operator
- * relative entropy, 8 its recession face. Kinds 4-6 are retired.
- * dim is the row count for 0-2 and matrix order n for 3,7,8.
+ * relative entropy, 8 its recession face, 9 complex Hermitian operator
+ * relative entropy. Kinds 4-6 are retired.
+ * dim is the row count for 0-2 and matrix order n for 3,7,8,9.
  * reserved is zero except for kind 8, where it is the rank m < n.
  * PSD entries use upper triangular column order, sqrt(2) off-diagonal scaling.
  * Operator relative entropy stacks (T, X, Y) in that form:
- * T >= -X^1/2 log(X^-1/2 Y X^-1/2) X^1/2 with X, Y > 0. The limit cone
+ * T >= -X^1/2 log(X^-1/2 Y X^-1/2) X^1/2 with X, Y > 0.
+ * Kind 9 stacks complex Hermitian (T, X, Y) in orthonormal real hvec order
+ * (d(d+1)/2 upper Re entries + d(d-1)/2 strict-upper Im entries, off-diagonals
+ * scaled by sqrt(2), 3*d^2 real coordinates total). The limit cone
  * stacks T (n), B (m x k column major, k = n - m), A (k), C (k):
  * T >= [0 B; B' A-C] + E N(A,C) E', E = [B; A-C],
  * N(A,C) = int_0^1 (1-s)((1-s)C + sA)^-1 ds, A, C > 0. */
@@ -48,7 +52,7 @@ typedef struct {
  sdpx_scalars basis, weights;
 } sdpx_sampled_block;
 typedef struct {
- /* precision_bits: 53 (binary64), or 128, 256, 512, 1024 (MPFR) by
+ /* precision_bits: 53 (binary64), or 128, 256, 512, 768, 1024 (MPFR) by
   * default; builds with all-precisions accept every 128..2048 step 64. */
  uint32_t abi_version, struct_size, precision_bits, max_iter;
  /* max_threads budgets the cone worker pool and eligible KKT factorization.

@@ -379,15 +379,9 @@ struct Nodes<T> {
 
 impl<T: FloatT> Nodes<T> {
     #[inline]
-    fn pair_value(x: T, y: T, gx: T, gy: T, two: T, cutoff: T) -> T {
-        let s = x + y;
-        let r = (x - y) / s;
-        if r.abs() <= cutoff {
-            -two / s * atanh_ratio(r)
-        } else {
-            // g(t) = -ln(t), so -(ln(x/y))/(x - y) = (g(x) - g(y))/(x - y).
-            (gx - gy) / (x - y)
-        }
+    fn pair_value(x: T, y: T, gx: T, gy: T, _two: T, _cutoff: T) -> T {
+        // g(t) = -ln(t) => ln(x) = -gx, ln(y) = -gy; reuse range-safe divided1.
+        divided1(x, y, -gx, -gy)
     }
 
     /// Populate only the boundary node `k` (value 1, `g = 0`) and diagonal

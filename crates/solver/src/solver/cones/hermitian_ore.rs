@@ -549,7 +549,7 @@ impl<T: FloatT> HermitianOracle<T> {
         for j in 0..d {
             for i in 0..j {
                 let v = divided1(lam[i], lam[j], ln[i], ln[j]);
-                let cij = half * (g[i] + g[j]) - half * v * (lam[i] + lam[j]);
+                let cij = half * (g[i] + g[j]) - v * (half * lam[i] + half * lam[j]);
                 d1[i + j * d] = v;
                 d1[j + i * d] = v;
                 c[i + j * d] = cij;

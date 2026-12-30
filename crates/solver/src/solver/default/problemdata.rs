@@ -17,8 +17,10 @@ pub struct DefaultProblemData<T> {
     pub P: CscMatrix<T>,
     /// The vector q in the quadratic objective term
     pub q: Vec<T>,
-    /// The explicit matrix A in the constraints. For sampled solvers this
-    /// holds only the linear component after KKT construction; use
+    /// The explicit matrix A in the constraints. For pure sampled condensed
+    /// solvers this may be compacted to an empty CSC matrix after KKT
+    /// construction while the operator retains the linear rows; use
+    /// [`Self::linear_A`] to inspect the linear component or
     /// [`Self::materialize_A`] to obtain all coefficients.
     pub A: CscMatrix<T>,
     pub(crate) sampled_matrix_stats: Option<(T, usize)>,
@@ -825,6 +827,12 @@ where
     pub(crate) fn constraint_nnz(&self) -> usize {
         self.sampled_matrix_stats
             .map_or_else(|| self.A.nnz(), |s| s.1)
+    }
+
+    /// Read-only view of the explicit linear constraint matrix `A_linear`
+    /// (retained by the sampled operator even when `self.A` is compacted).
+    pub fn linear_A(&self) -> &CscMatrix<T> {
+        self.sampled.as_ref().map_or(&self.A, |op| op.linear())
     }
 
     pub(crate) fn compact_sampled_matrix(&mut self, drop_linear: bool) {

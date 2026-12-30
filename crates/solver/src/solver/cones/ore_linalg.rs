@@ -1695,9 +1695,9 @@ pub(super) fn divided2<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> 
         return (d1(mid, hi) - d1(mid, lo)) / (v[hi] - v[lo]);
     }
     let three: T = (3.0).as_T();
-    let m = v[0] / three + v[1] / three + v[2] / three;
-    let inv_m = m.recip();
-    let u = [(v[0] - m) * inv_m, (v[1] - m) * inv_m, (v[2] - m) * inv_m];
+    // Clustered mean avoids overflow at f64::MAX while preserving precision when values are close.
+    let m = v[lo] + ((v[mid] - v[lo]) + (v[hi] - v[lo])) / three;
+    let u = [(v[0] - m) / m, (v[1] - m) / m, (v[2] - m) / m];
     let umax = u[0].abs().max(u[1].abs()).max(u[2].abs());
     let (mut e1, mut e2, mut e3) = (T::one(), T::one(), T::one());
     let mut sum: T = (0.5).as_T();
@@ -1720,7 +1720,9 @@ pub(super) fn divided2<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> 
         }
         j += 1;
     }
-    sum * (inv_m * inv_m)
+    // Divide twice by m rather than multiplying by (1/m)^2 so extreme-range f64 values
+    // (e.g. 6e-155 where (1/m)^2 overflows while 0.5/m^2 is finite) remain representable.
+    (sum / m) / m
 }
 
 fn solve3<T: FloatT>(mut a: [[T; 3]; 3], mut b: [T; 3]) -> [T; 3] {
@@ -1795,4 +1797,24 @@ pub(super) fn central_point<T: FloatT>() -> [T; 3] {
         }
     }
     p
+}
+
+#[cfg(test)]
+mod extreme_range_tests {
+    use super::{divided1, divided2};
+
+    #[test]
+    fn divided_differences_handle_extreme_f64_range() {
+        let big = 1e308_f64;
+        let d1_big = divided1(big, big, big.ln(), big.ln());
+        assert!(d1_big.is_finite() && (d1_big + 1e-308).abs() <= 1e-322);
+
+        let tiny = 6e-155_f64;
+        let d2_tiny = divided2([tiny, tiny, tiny], |_, _| -tiny.recip());
+        assert!(d2_tiny.is_finite() && (d2_tiny - (0.5 / tiny) / tiny).abs() <= 1e295);
+
+        let max = f64::MAX;
+        let d2_max = divided2([max, max, max], |_, _| -max.recip());
+        assert!(d2_max.is_finite() && d2_max == 0.0);
+    }
 }

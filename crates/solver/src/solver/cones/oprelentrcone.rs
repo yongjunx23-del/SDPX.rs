@@ -68,7 +68,7 @@ fn first_kernels<T: FloatT>(lam: &[T], ln: &[T], g: &[T]) -> (Vec<T>, Vec<T>) {
     for j in 0..n {
         for i in 0..j {
             let v = divided1(lam[i], lam[j], ln[i], ln[j]);
-            let cij = half * (g[i] + g[j]) - half * v * (lam[i] + lam[j]);
+            let cij = half * (g[i] + g[j]) - v * (half * lam[i] + half * lam[j]);
             d1[i + j * n] = v;
             d1[j + i * n] = v;
             c[i + j * n] = cij;

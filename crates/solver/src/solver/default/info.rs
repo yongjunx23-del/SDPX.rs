@@ -543,7 +543,10 @@ where
         {
             return None;
         }
-        let ray_tol = settings.tol_feas.min((1e-8).as_T());
+        let ray_tol = settings
+            .tol_feas
+            .min(settings.tol_infeas_rel)
+            .min((1e-8).as_T());
         let margin_tol = settings.tol_infeas_abs;
         if self.is_primal_infeasible(margin_tol, ray_tol) {
             return Some(SolverStatus::PrimalInfeasible);
@@ -569,7 +572,10 @@ where
         if data.P.nnz() > 0 || data.equilibration.has_row_automorphisms() {
             return false;
         }
-        let ray_tol = settings.tol_feas.min((1e-8).as_T());
+        let ray_tol = settings
+            .tol_feas
+            .min(settings.tol_infeas_rel)
+            .min((1e-8).as_T());
         let margin_tol = settings.tol_infeas_abs;
         let eq = &data.equilibration;
         let cinv = T::recip(eq.c);
