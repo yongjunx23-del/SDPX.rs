@@ -365,7 +365,7 @@ Accelerate on macOS and the system dynamic OpenBLAS on other Unix targets
 | `system-gmp` | Link system GMP/MPFR libraries via `gmp-mpfr-sys/use-system-libs` instead of building from source. |
 | `serde` (solver default) | JSON and `.sdpxb` input, output, and settings; required by `sdpx`. |
 | `pmp` (solver default) | In-memory PMP numeric sampling helpers (`sampled_from_numeric`, depends on `sdpx-pmp`). |
-| `all-precisions` | Frontend MPFR dispatch for 128–2048 bits in steps of 64 (default: 128, 256, 512, 1024). Native `MpFloat<N>` types are unaffected. |
+| `all-precisions` | Frontend MPFR dispatch for 128–2048 bits in steps of 64 (default: 128, 256, 512, 768, 1024). Native `MpFloat<N>` types are unaffected. |
 
 The converter dispatches only MPFR widths. Build and verification commands
 are in [AGENTS.md](../AGENTS.md).

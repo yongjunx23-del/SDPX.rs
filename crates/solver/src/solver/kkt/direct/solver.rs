@@ -173,6 +173,12 @@ pub struct DirectLDLKKTSolver<T> {
     mixed_f64_streak: u8,
     mixed_b256_skip: u8,
     mixed_b256_streak: u8,
+    /// Ensures `mixed_b256_skip` is decremented at most once per matrix update
+    /// whether Bits256 is considered directly or via f64 -> Bits256 promotion.
+    mixed_b256_skip_ticked: bool,
+    /// True if any RHS solve failed certification under the active mixed factor,
+    /// preventing early RHS passes from clearing the failure streak prematurely.
+    mixed_failed_this_factor: bool,
     /// True while a mixed-precision preconditioner holds the active factor and full-precision `ldlsolver.refactor` is deferred.
     pub(in crate::solver::kkt) mixed_active: bool,
     /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
@@ -373,6 +379,8 @@ where
             mixed_f64_streak: 0,
             mixed_b256_skip: 0,
             mixed_b256_streak: 0,
+            mixed_b256_skip_ticked: false,
+            mixed_failed_this_factor: false,
             mixed_active: false,
             deferred_shift: None,
         }
@@ -398,6 +406,8 @@ where
         self.mixed_f64_streak = 0;
         self.mixed_b256_skip = 0;
         self.mixed_b256_streak = 0;
+        self.mixed_b256_skip_ticked = false;
+        self.mixed_failed_this_factor = false;
         self.counters = Default::default();
     }
 
@@ -617,13 +627,6 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             let all_ok = flags.iter().all(|ok| *ok);
             let all_ok = self.residual_world.map_or(all_ok, |w| w.all_true(all_ok));
             if !self.mixed_active || all_ok {
-                if self.mixed_active && all_ok {
-                    match self.mixed_tier {
-                        1 => self.mixed_f64_streak = 0,
-                        2 => self.mixed_b256_streak = 0,
-                        _ => {}
-                    }
-                }
                 return flags;
             }
             if !self.promote_if_mixed() {
@@ -915,8 +918,19 @@ where
         // and defer the expensive O(n³) full-precision refactor until/unless
         // certification fails. Observed-contraction backoff skips tiers that
         // recently failed certification.
+        // Credit the previous matrix's mixed-precision tier only if every RHS
+        // solve on that factorization passed without triggering promotion.
+        if self.mixed_active && !self.mixed_failed_this_factor {
+            match self.mixed_tier {
+                1 => self.mixed_f64_streak = 0,
+                2 => self.mixed_b256_streak = 0,
+                _ => {}
+            }
+        }
         self.mixed_active = false;
         self.mixed_tier = 0;
+        self.mixed_b256_skip_ticked = false;
+        self.mixed_failed_this_factor = false;
         self.deferred_shift = None;
         let try_mixed = T::precision_bits() >= 128
             && !self.ldlsolver.prefer_direct_factor()
@@ -953,11 +967,16 @@ where
                 }
             }
             if !use_mixed && T::precision_bits() >= 512 {
-                let allow_b256 = if self.mixed_b256_skip > 0 {
-                    self.mixed_b256_skip -= 1;
-                    false
+                let allow_b256 = if !self.mixed_b256_skip_ticked {
+                    self.mixed_b256_skip_ticked = true;
+                    if self.mixed_b256_skip > 0 {
+                        self.mixed_b256_skip -= 1;
+                        false
+                    } else {
+                        true
+                    }
                 } else {
-                    true
+                    self.mixed_b256_skip == 0
                 };
                 let allow_b256 = self
                     .residual_world
@@ -1046,6 +1065,7 @@ where
         if !self.mixed_active {
             return false;
         }
+        self.mixed_failed_this_factor = true;
         let timer = crate::receipt::start();
         let failed_tier = self.mixed_tier;
         match failed_tier {
@@ -1064,24 +1084,58 @@ where
             }
             _ => {}
         }
-        let kkt = &self.KKT;
-        let dsigns = &self.dsigns;
-        let pool = self.residual_pool.as_ref();
-        let world = self.residual_world;
-        if failed_tier < 2 && T::precision_bits() >= 512 && self.mixed_b256_skip == 0 {
-            let b256_ok = self
-                .mixed_b256_precond
-                .get_or_insert_with(|| Box::new(super::mixed_precond::MixedBits256Precond::new()))
-                .try_factor(kkt, dsigns, pool, world);
-            if b256_ok {
-                self.mixed_tier = 2;
-                crate::receipt::finish("ir.promote_b256", timer);
-                return true;
-            }
-            self.mixed_b256_precond = None;
-            self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
-            if self.mixed_b256_streak >= 2 {
-                self.mixed_b256_skip = 6;
+        if failed_tier < 2 && T::precision_bits() >= 512 {
+            let allow_b256 = if !self.mixed_b256_skip_ticked {
+                self.mixed_b256_skip_ticked = true;
+                if self.mixed_b256_skip > 0 {
+                    self.mixed_b256_skip -= 1;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                self.mixed_b256_skip == 0
+            };
+            let allow_b256 = self
+                .residual_world
+                .map_or(allow_b256, |w| w.all_true(allow_b256));
+            if allow_b256 {
+                // Temporarily re-apply the deferred static regularization shift so
+                // promoted Bits256 sees the same shifted matrix as direct entry,
+                // then restore the authoritative unshifted KKT diagonal immediately.
+                let eps_opt = self.deferred_shift;
+                let mut diag_saved = Vec::new();
+                if let Some(eps) = eps_opt {
+                    diag_saved.reserve(self.map.diag_full.len());
+                    for (&idx, &sign) in zip(&self.map.diag_full, &self.dsigns) {
+                        let orig = self.KKT.nzval[idx];
+                        diag_saved.push(orig);
+                        self.KKT.nzval[idx] = if sign == 1 { orig + eps } else { orig - eps };
+                    }
+                }
+                let b256_ok = self
+                    .mixed_b256_precond
+                    .get_or_insert_with(|| Box::new(super::mixed_precond::MixedBits256Precond::new()))
+                    .try_factor(
+                        &self.KKT,
+                        &self.dsigns,
+                        self.residual_pool.as_ref(),
+                        self.residual_world,
+                    );
+                if eps_opt.is_some() {
+                    _update_values_KKT(&mut self.KKT, &self.map.diag_full, &diag_saved);
+                }
+                if b256_ok {
+                    self.mixed_tier = 2;
+                    self.mixed_failed_this_factor = false;
+                    crate::receipt::finish("ir.promote_b256", timer);
+                    return true;
+                }
+                self.mixed_b256_precond = None;
+                self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
+                if self.mixed_b256_streak >= 2 {
+                    self.mixed_b256_skip = 6;
+                }
             }
         }
         let ok = self.promote_to_full_precision();

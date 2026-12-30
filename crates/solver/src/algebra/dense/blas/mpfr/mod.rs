@@ -1432,9 +1432,91 @@ fn potrf_upper_dots<const N: usize>(n: usize, a: &mut [F<N>], ld: usize) -> i32 
     0
 }
 
+fn xpotrf_impl<const N: usize>(
+    u: u8,
+    n: i32,
+    a: &mut [F<N>],
+    lda: i32,
+    info: &mut i32,
+    pool: Option<&rayon::ThreadPool>,
+    allow_l2_fallback: bool,
+) {
+    *info = if !tri(u) {
+        -1
+    } else if n < 0 {
+        -2
+    } else if !valid(a.len(), n, n, lda) {
+        -4
+    } else {
+        0
+    };
+    if *info != 0 {
+        return;
+    }
+    let n = n as usize;
+    let ld = lda as usize;
+    let base = potrf_rec_base::<N>();
+    let pool = pool.filter(|p| p.current_num_threads() > 1);
+    if upper(u) == b'L' {
+        if n > base {
+            if !allow_l2_fallback {
+                *info = potrf_lower_rec(n, a, ld, base, pool);
+                return;
+            }
+            // Save lower triangle locally before recursive Level-3 attempt
+            // so borderline pivot failures fall back cleanly to exact-dot Level-2
+            // without retaining full-sized O(n²) matrices in TLS scratch.
+            let tri_len = n * (n + 1) / 2;
+            let mut backup = vec![F::zero(); tri_len];
+            let mut k = 0;
+            for j in 0..n {
+                let len = n - j;
+                backup[k..k + len].copy_from_slice(&a[j * ld + j..j * ld + n]);
+                k += len;
+            }
+            let rc = potrf_lower_rec(n, a, ld, base, pool);
+            if rc == 0 {
+                return;
+            }
+            let mut k = 0;
+            for j in 0..n {
+                let len = n - j;
+                a[j * ld + j..j * ld + n].copy_from_slice(&backup[k..k + len]);
+                k += len;
+            }
+        }
+        *info = potrf_lower_dots(n, a, ld);
+    } else {
+        if n > base {
+            // Transpose upper triangle into local lower storage, factorize
+            // via recursive Level-3 `potrf_lower_rec`, then transpose back.
+            let mut lower = vec![F::zero(); n * n];
+            for j in 0..n {
+                for i in 0..=j {
+                    lower[j + i * n] = a[i + j * ld];
+                }
+            }
+            let rc = potrf_lower_rec(n, &mut lower, n, base, pool);
+            if rc == 0 {
+                for j in 0..n {
+                    for i in 0..=j {
+                        a[i + j * ld] = lower[j + i * n];
+                    }
+                }
+                return;
+            }
+            if !allow_l2_fallback {
+                *info = rc;
+                return;
+            }
+        }
+        *info = potrf_upper_dots(n, a, ld);
+    }
+}
+
 impl<const N: usize> XpotrfScalar for F<N> {
     fn xpotrf(u: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32) {
-        Self::xpotrf_pool(u, n, a, lda, info, None);
+        xpotrf_impl(u, n, a, lda, info, None, true);
     }
 
     fn xpotrf_pool(
@@ -1445,68 +1527,18 @@ impl<const N: usize> XpotrfScalar for F<N> {
         info: &mut i32,
         pool: Option<&rayon::ThreadPool>,
     ) {
-        *info = if !tri(u) {
-            -1
-        } else if n < 0 {
-            -2
-        } else if !valid(a.len(), n, n, lda) {
-            -4
-        } else {
-            0
-        };
-        if *info != 0 {
-            return;
-        }
-        let n = n as usize;
-        let ld = lda as usize;
-        let base = potrf_rec_base::<N>();
-        if upper(u) == b'L' {
-            if n > base {
-                // Save lower triangle locally before recursive Level-3 attempt
-                // so borderline pivot failures fall back cleanly without
-                // retaining full-sized O(n²) matrices in TLS scratch.
-                let tri = n * (n + 1) / 2;
-                let mut backup = vec![Self::zero(); tri];
-                let mut k = 0;
-                for j in 0..n {
-                    let len = n - j;
-                    backup[k..k + len].copy_from_slice(&a[j * ld + j..j * ld + n]);
-                    k += len;
-                }
-                let rc = potrf_lower_rec(n, a, ld, base, pool);
-                if rc == 0 {
-                    return;
-                }
-                let mut k = 0;
-                for j in 0..n {
-                    let len = n - j;
-                    a[j * ld + j..j * ld + n].copy_from_slice(&backup[k..k + len]);
-                    k += len;
-                }
-            }
-            *info = potrf_lower_dots(n, a, ld);
-        } else {
-            if n > base {
-                // Transpose upper triangle into local lower storage, factorize
-                // via recursive Level-3 `potrf_lower_rec`, then transpose back.
-                let mut lower = vec![Self::zero(); n * n];
-                for j in 0..n {
-                    for i in 0..=j {
-                        lower[j + i * n] = a[i + j * ld];
-                    }
-                }
-                let rc = potrf_lower_rec(n, &mut lower, n, base, pool);
-                if rc == 0 {
-                    for j in 0..n {
-                        for i in 0..=j {
-                            a[i + j * ld] = lower[j + i * n];
-                        }
-                    }
-                    return;
-                }
-            }
-            *info = potrf_upper_dots(n, a, ld);
-        }
+        xpotrf_impl(u, n, a, lda, info, pool, true);
+    }
+
+    fn xpotrf_pool_fast(
+        u: u8,
+        n: i32,
+        a: &mut [Self],
+        lda: i32,
+        info: &mut i32,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        xpotrf_impl(u, n, a, lda, info, pool, false);
     }
 }
 

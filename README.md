@@ -7,7 +7,7 @@ The same primal–dual interior-point solver runs in double precision or with MP
 You can change the objective, add constraints or update a sampled problem and reuse
 an interior iterate from the previous solve.
 
-[Build](#build) · [Python example](#change-the-objective-in-python) · [PMP workflow](#polynomial-matrix-programs) · [Benchmarks](#paper-benchmarks) · [Architecture](docs/ARCHITECTURE.md)
+[Build](#build) · [Command line and checkpoints](#command-line-and-checkpoints) · [PMP workflow](#polynomial-matrix-programs) · [Benchmarks](#paper-benchmarks) · [Architecture](docs/ARCHITECTURE.md)
 
 ![Bootstrap constraints and their conic formulations. Smeared EFT bounds use linear inequalities, unitarity discs use Lorentz cones, moment matrices and polynomial matrix programs use PSD blocks, and thermal bounds use operator relative entropy cones.](docs/conic_hierarchy.png)
 
@@ -20,65 +20,23 @@ See [build options](docs/ARCHITECTURE.md#build-features) for alternative linkage
 ```sh
 cargo build --locked --release -p sdpx-solver -p sdpx-pmp -p sdpx-ffi
 export PATH="$PWD/target/release:$PATH"
-cargo run --locked --release -p sdpx-solver --example socp
 ```
 
 The build produces `sdpx`, `sdpx-pmp2sdp`, and the shared library `libsdpx`
-used by Python and C. The last command runs a small [Rust example](crates/solver/examples/rust/example_socp.rs)
-without an input file.
+used by C FFI clients (see [include/sdpx.h](include/sdpx.h)).
 
-The default frontends support 53 bits (`Float64`) and 128, 256, 512 and 1024 bits (MPFR).
+The default frontends support 53 bits (`Float64`) and 128, 256, 512, 768 and 1024 bits (MPFR).
 Add `--features all-precisions` to the build command for every multiple of 64 bits
 from 128 through 2048. In conic JSON, supply noninteger MPFR coefficients as decimal strings.
 
-## Change the objective in Python
+## Command line and checkpoints
 
-This example from the SDPX.rs paper (Appendix A) maximizes $x_1+t x_2$ on the unit disc.
-The exact maximum is $\sqrt{1+t^2}$. The solver minimizes, so we negate the
-objective coefficients and the returned value. The second solve keeps the
-constraints, updates the objective and starts from an iterate of the first solve.
-
-Run this from the repository root with NumPy and SciPy installed.
-
-```python
-from fractions import Fraction
-from scipy.sparse import csc_matrix
-from python.sdpx import Solver, SecondOrderCone, write_sdpxb
-
-P = csc_matrix((2, 2))
-A = csc_matrix([[0., 0.], [-1., 0.], [0., -1.]])
-b = [1, 0, 0]
-cones = [SecondOrderCone(3)]
-q = [[-1, 0], [-1, -Fraction(3, 4)]]
-
-with Solver(P, q[0], A, b, cones, precision_bits=256,
-            presolve=False) as solver:
-    for i, cost in enumerate(q):
-        if i:
-            solver.update(cost, b)
-            solver.warm_start_from(solver)
-        info = solver.solve()
-        if info["status"] != "Solved":
-            raise RuntimeError(info["status"])
-        h = -solver.result_wire(as_fraction=True)["objective"]
-        print(float(h))
-        write_sdpxb(f"disc{i}.sdpxb", P, cost, A, b, cones,
-                    precision_bits=256, wire_scalars=True)
-```
-
-The two printed values should be close to `1.0` and `1.25`.
-`result_wire(as_fraction=True)` preserves the stored MPFR result up to the final
-conversion for display. Use `SDPX_LIB_PATH` if the shared library is outside the
-default build directory.
-
-### Command line and checkpoints
-
-The example writes two binary inputs. To repeat the scan in separate processes, run
+To scan nearby `.sdpxb` problems across separate processes with warm restarts, run:
 
 ```sh
-sdpx disc0.sdpxb --precision 256 --warm-checkpoint disc.ckpt \
+sdpx problem0.sdpxb --precision 256 --warm-checkpoint run.ckpt \
     --output sol0.json
-sdpx disc1.sdpxb --precision 256 --restart disc.ckpt \
+sdpx problem1.sdpxb --precision 256 --restart run.ckpt \
     --output sol1.json
 ```
 
@@ -181,8 +139,8 @@ $$
   falls back to a full-precision factorization when needed.
 - **Parallelism.** Use `--threads` for one process. Under MPI, it sets the number of
   workers per rank. The paper's SDPX.rs scaling study used one process on one node.
-- **Interfaces.** See the [Rust examples](crates/solver/examples/rust/), [Python wrapper](python/sdpx.py)
-  and [C header](include/sdpx.h). Rebuild C clients against ABI 5. Use `sdpx_result_wire`
+- **Interfaces.** See the native Rust API in `crates/solver` and the
+  [C header](include/sdpx.h). Rebuild C clients against ABI 5. Use `sdpx_result_wire`
   for full-precision output. See the [changelog](CHANGELOG.md) for compatibility notes.
 
 ## Citation and attribution

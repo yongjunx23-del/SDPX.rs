@@ -930,67 +930,6 @@ SDPXG_INST_RNS_MP(16)  // Bits1024
 SDPXG_INST_RNS_MP(24)  // Bits1536
 SDPXG_INST_RNS_MP(32)  // Bits2048
 
-// Legacy compatibility wrapper for standalone IMMA tests
-__global__ void legacy_pack_col32_col4_kernel(
-    int batch, int M, int K,
-    const int8_t* __restrict__ src, size_t stride_src,
-    int8_t* __restrict__ dst, int mode // 1=COL32, 2=COL4
-) {
-    int k = blockIdx.x * blockDim.x + threadIdx.x;
-    int i = blockIdx.y * blockDim.y + threadIdx.y;
-    int s = blockIdx.z;
-    if (s >= batch || i >= M || k >= K) return;
-    size_t out_off = (mode == 1) ? addr_col32((size_t)i, (size_t)k, (size_t)M)
-                                 : addr_col4_4r2_8c((size_t)i, (size_t)k, (size_t)M);
-    dst[(size_t)s * (size_t)M * (size_t)K + out_off] = src[(size_t)s * stride_src + (size_t)i * (size_t)K + (size_t)k];
-}
-
-__global__ void legacy_unpack_col32_i32_kernel(
-    int batch, int M, int N,
-    const int32_t* __restrict__ C32,
-    int32_t* __restrict__ Ccol, size_t strideC
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int j = blockIdx.y * blockDim.y + threadIdx.y;
-    int s = blockIdx.z;
-    if (s >= batch || i >= M || j >= N) return;
-    Ccol[(size_t)s * strideC + (size_t)j * (size_t)M + (size_t)i] =
-        C32[(size_t)s * (size_t)M * (size_t)N + addr_col32((size_t)i, (size_t)j, (size_t)M)];
-}
-
-int run_batched_int8_imma(
-    int batch, int M, int N, int K,
-    const int8_t* d_A_rns, size_t strideA,
-    const int8_t* d_B_rns, size_t strideB,
-    int32_t* d_C_rns, size_t strideC,
-    int use_col32,
-    cudaStream_t stream
-) {
-    int rc = g_default_ctx.init();
-    if (rc != SDPXG_OK) return rc;
-    bool can_col32 = (use_col32 != 0) && (M % 32 == 0) && (N % 32 == 0) && (K % 32 == 0) && (g_default_ctx.sm_major <= 8);
-    if (!can_col32) {
-        return run_batched_imma_packed(g_default_ctx, batch, M, N, K, d_A_rns, d_B_rns, d_C_rns, false, stream);
-    }
-    rc = RnsContext::ensure_buf(g_default_ctx.d_A32, g_default_ctx.cap_A32, (size_t)batch * M * K); if (rc != SDPXG_OK) return rc;
-    rc = RnsContext::ensure_buf(g_default_ctx.d_B4,  g_default_ctx.cap_B4,  (size_t)batch * N * K); if (rc != SDPXG_OK) return rc;
-    rc = RnsContext::ensure_buf(g_default_ctx.d_C32, g_default_ctx.cap_C32, (size_t)batch * M * N); if (rc != SDPXG_OK) return rc;
-
-    dim3 blk(32, 8, 1);
-    dim3 grA((K + 31) / 32, (M + 7) / 8, batch);
-    dim3 grB((K + 31) / 32, (N + 7) / 8, batch);
-    legacy_pack_col32_col4_kernel<<<grA, blk, 0, stream>>>(batch, M, K, d_A_rns, strideA, g_default_ctx.d_A32, 1);
-    legacy_pack_col32_col4_kernel<<<grB, blk, 0, stream>>>(batch, N, K, d_B_rns, strideB, g_default_ctx.d_B4, 2);
-
-    rc = run_batched_imma_packed(g_default_ctx, batch, M, N, K, g_default_ctx.d_A32, g_default_ctx.d_B4, g_default_ctx.d_C32, true, stream);
-    if (rc != SDPXG_OK) return rc;
-
-    dim3 blkU(16, 16, 1);
-    dim3 grU((M + 15) / 16, (N + 15) / 16, batch);
-    legacy_unpack_col32_i32_kernel<<<grU, blkU, 0, stream>>>(batch, M, N, g_default_ctx.d_C32, d_C_rns, strideC);
-    return SDPXG_OK;
-}
-
 } // namespace sdpxg
 
 // ============================================================================

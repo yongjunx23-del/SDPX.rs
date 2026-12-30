@@ -1256,7 +1256,9 @@ where
         if (kkt.nzval.len() as u128) * 4 < triangle {
             return false;
         }
-        let factor_bytes = (n_pos * n_pos + n_pos * n_neg + n_neg * n_neg) as u128
+        // Account for L_H, Y, L_S, and peak recursive TRSM scratch ((n_pos - n_pos/2) * n_neg).
+        let trsm_scratch = (n_pos - n_pos / 2) * n_neg;
+        let factor_bytes = (n_pos * n_pos + n_pos * n_neg + n_neg * n_neg + trsm_scratch) as u128
             * std::mem::size_of::<MpFloat<N>>() as u128;
         let budget = crate::solver::kkt::condensed::parallel_assembly_budget_bytes() as u128;
         if !agree(factor_bytes <= budget.min(512u128 << 20)) {
@@ -1422,7 +1424,7 @@ where
         let pool_ref = pool.map(|p| p.as_ref()).filter(|p| p.current_num_threads() > 1);
         let mut run_factor = || {
             let mut info = 0i32;
-            MpFloat::<N>::xpotrf_pool(
+            MpFloat::<N>::xpotrf_pool_fast(
                 b'L',
                 n_pos as i32,
                 &mut self.l_h,
@@ -1437,41 +1439,37 @@ where
                 return true;
             }
             MpFloat::<N>::xtrsm_lower_pool(n_pos, &self.l_h, &mut self.y, false, pool_ref);
-            let mut yty_upper = vec![MpFloat::<N>::zero(); n_neg * n_neg];
+            // Accumulate YᵀY directly into the lower triangle of `self.l_s` (which already
+            // holds lower(C_eq)) with beta = 1, avoiding a duplicate n_neg × n_neg allocation.
             match pool_ref {
                 Some(p) => MpFloat::<N>::xsyrk_pool(
-                    b'U',
+                    b'L',
                     b'T',
                     n_neg as i32,
                     n_pos as i32,
                     MpFloat::<N>::one(),
                     &self.y,
                     n_pos as i32,
-                    MpFloat::<N>::zero(),
-                    &mut yty_upper,
+                    MpFloat::<N>::one(),
+                    &mut self.l_s,
                     n_neg as i32,
                     p,
                     32,
                 ),
                 None => MpFloat::<N>::xsyrk(
-                    b'U',
+                    b'L',
                     b'T',
                     n_neg as i32,
                     n_pos as i32,
                     MpFloat::<N>::one(),
                     &self.y,
                     n_pos as i32,
-                    MpFloat::<N>::zero(),
-                    &mut yty_upper,
+                    MpFloat::<N>::one(),
+                    &mut self.l_s,
                     n_neg as i32,
                 ),
             }
-            for j in 0..n_neg {
-                for i in 0..=j {
-                    self.l_s[j + i * n_neg] += yty_upper[i + j * n_neg];
-                }
-            }
-            MpFloat::<N>::xpotrf_pool(
+            MpFloat::<N>::xpotrf_pool_fast(
                 b'L',
                 n_neg as i32,
                 &mut self.l_s,
@@ -1481,8 +1479,14 @@ where
             );
             info == 0 && Self::pivots_ok(n_neg, &self.l_s)
         };
+        // Enable inner_parallel + split_hint inside `pool.install(...)` so RNS-BLAS
+        // prime-group GEMMs and Cholesky/TRSM base cases run across all pool workers
+        // instead of falling back to Split::Serial when already on a Rayon worker.
         let factored = match pool_ref {
-            Some(p) => p.install(run_factor),
+            Some(p) => p.install(|| {
+                let _inner = sdpx_arithmetic::inner_parallel::Guard::enter();
+                crate::algebra::with_split_hint(p.current_num_threads(), run_factor)
+            }),
             None => run_factor(),
         };
         agree(factored)
@@ -1565,10 +1569,13 @@ where
 
 #[test]
 fn exact_zero_equality_diagonal_and_bits256_precond_solve_bits512() {
-    use num_traits::{FromPrimitive, Zero};
-    use sdpx_arithmetic::{Bits512, Scalar};
-    let n_pos = 112usize;
-    let n_neg = 20usize;
+    use crate::algebra::XpotrfScalar;
+    use num_traits::{FromPrimitive, One, Zero};
+    use sdpx_arithmetic::{Bits256, Bits512, Scalar};
+    // n_pos = 140 > potrf_rec_base(128) and n_neg = 24 >= 16 so recursive
+    // xpotrf_pool_fast, xtrsm_lower_pool, and in-place beta=1 xsyrk_pool are all exercised.
+    let n_pos = 140usize;
+    let n_neg = 24usize;
     let dim = n_pos + n_neg;
     let mut colptr = Vec::with_capacity(dim + 1);
     let mut rowval = Vec::new();
@@ -1605,18 +1612,24 @@ fn exact_zero_equality_diagonal_and_bits256_precond_solve_bits512() {
     let kkt = CscMatrix::new(dim, dim, colptr, rowval, nzval);
     let mut dsigns = vec![1i8; n_pos];
     dsigns.resize(dim, -1i8);
+    let pool = std::sync::Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
 
     // 1. MixedF64Precond must accept exact zero equality diagonals.
     let mut pre_f64 = MixedF64Precond::new();
     assert!(
-        pre_f64.try_factor(&kkt, &dsigns, None, None),
+        pre_f64.try_factor(&kkt, &dsigns, Some(&pool), None),
         "exact zero equality diagonal should be accepted by MixedF64Precond"
     );
 
-    // 2. MixedBits256Precond must factor and solve Bits512 saddle-point to ~256-bit accuracy.
+    // 2. MixedBits256Precond must factor (pooled recursive path) and solve Bits512 to ~256-bit accuracy.
     let mut pre_256 = MixedBits256Precond::new();
     assert!(
-        pre_256.try_factor(&kkt, &dsigns, None, None),
+        pre_256.try_factor(&kkt, &dsigns, Some(&pool), None),
         "MixedBits256Precond should factor Bits512 saddle-point KKT"
     );
     let x_true: Vec<Bits512> = (0..dim)
@@ -1647,4 +1660,28 @@ fn exact_zero_equality_diagonal_and_bits256_precond_solve_bits512() {
         max_err < tol,
         "Bits256 preconditioner error too large on Bits512: {max_err:?}"
     );
+
+    // 3. Exact 129x129 Bits256 SPD rounding counterexample: general `xpotrf_pool`
+    //    preserves Level-2 recovery (`info == 0`), while `xpotrf_pool_fast` declines (`info == 129`).
+    let n129 = 129usize;
+    let half = Bits256::from_f64(0.5).unwrap();
+    let half_ulp = Bits256::one().scale_pow2(-257);
+    let c = half - half_ulp;
+    let mut a_orig = vec![Bits256::zero(); n129 * n129];
+    for i in 0..n129 {
+        a_orig[i + i * n129] = Bits256::one();
+    }
+    // Lower-triangle entries in row 128: v_1 = v_65 = c, v_66 = v_67 = 1/2 (1-based => 0, 64, 65, 66).
+    a_orig[128 + 0 * n129] = c;
+    a_orig[128 + 64 * n129] = c;
+    a_orig[128 + 65 * n129] = half;
+    a_orig[128 + 66 * n129] = half;
+    let mut a_general = a_orig.clone();
+    let mut info_general = -1;
+    Bits256::xpotrf_pool(b'L', n129 as i32, &mut a_general, n129 as i32, &mut info_general, Some(&pool));
+    assert_eq!(info_general, 0, "general xpotrf_pool must recover borderline 129x129 SPD matrix");
+    let mut a_fast = a_orig;
+    let mut info_fast = -1;
+    Bits256::xpotrf_pool_fast(b'L', n129 as i32, &mut a_fast, n129 as i32, &mut info_fast, Some(&pool));
+    assert_eq!(info_fast, 129, "fail-fast xpotrf_pool_fast must skip Level-2 retry on recursive pivot failure");
 }

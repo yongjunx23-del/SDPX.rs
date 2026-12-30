@@ -47,31 +47,6 @@ pub(crate) fn matrix_free<T: FloatT>(n: usize) -> bool {
 /// Conjugate-gradient step cap of a matrix-free cone's dual test.
 const CG_STEPS: usize = 2000;
 
-/// Start of column `(p, q)`, `p <= q`, of packed `g⁽²⁾`: its entries `(p, q, r)`,
-/// `r = q..n`, follow one another, columns `q = p..n` make slab `p`, and slabs
-/// follow in `p` (`n(n+1)(n+2)/6` entries in all).
-#[inline(always)]
-fn d2_col(n: usize, p: usize, q: usize) -> usize {
-    let tet = |k: usize| k * (k + 1) * (k + 2) / 6;
-    tet(n) - tet(n - p) + (q - p) * (2 * n - q - p + 1) / 2
-}
-
-/// Read symmetric `g⁽²⁾[a, b, c]` from packed storage (`d2_col`).
-#[inline(always)]
-fn d2_at<T: Copy>(d2: &[T], n: usize, a: usize, b: usize, c: usize) -> T {
-    let mut v = [a, b, c];
-    if v[0] > v[1] {
-        v.swap(0, 1);
-    }
-    if v[1] > v[2] {
-        v.swap(1, 2);
-        if v[0] > v[1] {
-            v.swap(0, 1);
-        }
-    }
-    d2[d2_col(n, v[0], v[1]) + v[2] - v[1]]
-}
-
 /// `x·y` rounded as `dot` (one `mul_add` chain), inlined into its caller's
 /// target features.
 #[inline(always)]
@@ -81,79 +56,6 @@ fn chain<T: FloatT>(x: &[T], y: &[T]) -> T {
         acc = x.mul_add(y, acc);
     }
     acc
-}
-
-/// Scalar central point (t, x, y) of the relative entropy cone, s = −∇f(s);
-/// refined to the working precision by `central_point`.
-pub(super) const CENTRAL: [f64; 3] = [0.8278383990656786, 0.8051020015847954, 1.290927709856958];
-
-/// Sum of rᵏ/(2k+1), k ≥ 0, i.e. atanh(r)/r, for |r| ≤ 1/8.
-pub(super) fn atanh_ratio<T: FloatT>(r: T) -> T {
-    let r2 = r * r;
-    let (mut term, mut sum) = (T::one(), T::one());
-    let eps = T::epsilon();
-    let mut k = 1usize;
-    loop {
-        term *= r2;
-        let t = term / (2 * k + 1).as_T();
-        sum += t;
-        if t <= eps * sum {
-            return sum;
-        }
-        k += 1;
-    }
-}
-
-/// First divided difference of g = −log at (a, b), with ln a, ln b given.
-fn divided1<T: FloatT>(a: T, b: T, la: T, lb: T) -> T {
-    let s = a + b;
-    let r = (a - b) / s;
-    if r.abs() <= (0.125).as_T() {
-        // ln(a/b) = 2·atanh(r), a − b = r·s: no cancellation for close a, b.
-        -(T::one() + T::one()) / s * atanh_ratio(r)
-    } else {
-        -(la - lb) / (a - b)
-    }
-}
-
-/// Second divided difference of g = −log at (a, b, c), given g⁽¹⁾ values.
-fn divided2<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> T {
-    // Order the nodes; (lo, hi) carries the widest gap.
-    let mut idx = [0usize, 1, 2];
-    idx.sort_by(|&p, &q| v[p].partial_cmp(&v[q]).unwrap_or(std::cmp::Ordering::Equal));
-    let (lo, mid, hi) = (idx[0], idx[1], idx[2]);
-    if (v[hi] - v[lo]) > (v[hi] + v[lo]) / (16.0).as_T() {
-        return (d1(mid, hi) - d1(mid, lo)) / (v[hi] - v[lo]);
-    }
-    // Taylor series at the mean m: Σⱼ (−1)ʲ hⱼ(u)/(j+2) / m², u = (v − m)/m,
-    // hⱼ the complete homogeneous symmetric polynomial (|u| ≤ 1/8 here).
-    let m = (v[0] + v[1] + v[2]) / (3.0).as_T();
-    let inv_m = m.recip();
-    let u = [(v[0] - m) * inv_m, (v[1] - m) * inv_m, (v[2] - m) * inv_m];
-    let umax = u[0].abs().max(u[1].abs()).max(u[2].abs());
-    let (mut e1, mut e2, mut e3) = (T::one(), T::one(), T::one());
-    let mut sum: T = (0.5).as_T();
-    let mut bound = T::one();
-    let eps = T::epsilon();
-    let mut j = 1usize;
-    loop {
-        e1 *= u[0];
-        e2 = u[1] * e2 + e1;
-        e3 = u[2] * e3 + e2;
-        let t = e3 / (j + 2).as_T();
-        if j % 2 == 1 {
-            sum -= t;
-        } else {
-            sum += t;
-        }
-        bound *= umax;
-        // |hⱼ| ≤ (j+1)(j+2)/2·umaxʲ
-        if bound * ((j + 1) as f64 / 2.0).as_T() <= eps * sum.abs() || j > 4096 {
-            break;
-        }
-        j += 1;
-    }
-    sum * (inv_m * inv_m)
 }
 
 /// The first divided differences g⁽¹⁾ of g = −log at λ (logarithms `ln`,
@@ -1413,79 +1315,6 @@ impl<T: FloatT> Oracle<T> {
         }
         false
     }
-}
-
-/// Scalar central point refined by Newton's method at the working precision.
-pub(super) fn central_point<T: FloatT>() -> [T; 3] {
-    let mut p: [T; 3] = [CENTRAL[0].as_T(), CENTRAL[1].as_T(), CENTRAL[2].as_T()];
-    for _ in 0..12 {
-        let [t, x, y] = p;
-        let r = (x / y).ln();
-        let zeta = t - x * r;
-        let one = T::one();
-        let f = [
-            t - zeta.recip(),
-            x - x.recip() + (r + one) / zeta,
-            y - y.recip() - x / (y * zeta),
-        ];
-        // dζ = dt − (r+1)dx + (x/y)dy, dr = dx/x − dy/y
-        let dz = [one, -(r + one), x / y];
-        let dr = [T::zero(), x.recip(), -y.recip()];
-        let z2 = zeta * zeta;
-        let mut jac = [[T::zero(); 3]; 3];
-        for c in 0..3 {
-            let id = |row: usize| if row == c { one } else { T::zero() };
-            jac[0][c] = id(0) + dz[c] / z2;
-            jac[1][c] = id(1) * (one + (x * x).recip()) + dr[c] / zeta - (r + one) * dz[c] / z2;
-            let dx = id(1);
-            let dy = id(2);
-            jac[2][c] = dy * (one + (y * y).recip())
-                - (dx / (y * zeta) - x * dy / (y * y * zeta) - x * dz[c] / (y * z2));
-        }
-        let step = solve3(jac, f);
-        let mut size = T::zero();
-        for i in 0..3 {
-            p[i] -= step[i];
-            size = size.max(step[i].abs());
-        }
-        if size <= T::epsilon() {
-            break;
-        }
-    }
-    p
-}
-
-fn solve3<T: FloatT>(mut a: [[T; 3]; 3], mut b: [T; 3]) -> [T; 3] {
-    for c in 0..3 {
-        let piv = (c..3)
-            .max_by(|&i, &j| {
-                a[i][c]
-                    .abs()
-                    .partial_cmp(&a[j][c].abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap();
-        a.swap(c, piv);
-        b.swap(c, piv);
-        for r in c + 1..3 {
-            let f = a[r][c] / a[c][c];
-            for k in c..3 {
-                let v = a[c][k];
-                a[r][k] -= f * v;
-            }
-            let v = b[c];
-            b[r] -= f * v;
-        }
-    }
-    let mut x = [T::zero(); 3];
-    for r in (0..3).rev() {
-        let mut v = b[r];
-        for k in r + 1..3 {
-            v -= a[r][k] * x[k];
-        }
-        x[r] = v / a[r][r];
-    }
-    x
 }
 
 impl<T: FloatT> OreOracle<T> for Oracle<T> {

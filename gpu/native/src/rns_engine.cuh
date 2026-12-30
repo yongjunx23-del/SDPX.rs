@@ -123,14 +123,4 @@ int rns_syrk(
     return rns_gemm_nt<T>(ctx, M, M, K, d_A, ldA, d_A, ldA, d_C, ldC, false, lower_only, use_col32, stream);
 }
 
-// Legacy helper retained for backward compatibility with existing tests
-int run_batched_int8_imma(
-    int batch, int M, int N, int K,
-    const int8_t* d_A_rns, size_t strideA,
-    const int8_t* d_B_rns, size_t strideB,
-    int32_t* d_C_rns, size_t strideC,
-    int use_col32,
-    cudaStream_t stream
-);
-
 } // namespace sdpxg

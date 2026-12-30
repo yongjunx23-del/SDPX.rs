@@ -91,31 +91,6 @@ version = "0.2.189"
 # -------------------------------
 
 [[example]]
-name = "lp"
-path = "examples/rust/example_lp.rs"
-
-[[example]]
-name = "qp"
-path = "examples/rust/example_qp.rs"
-
-[[example]]
-name = "socp"
-path = "examples/rust/example_socp.rs"
-
-[[example]]
-name = "callback"
-path = "examples/rust/example_callback.rs"
-
-[[example]]
-name = "sdp"
-path = "examples/rust/example_sdp.rs"
-
-[[example]]
-name = "bootstrap"
-path = "examples/rust/example_bootstrap.rs"
-required-features = ["serde"]
-
-[[example]]
 name = "physics"
 path = "../../benchmarks/native.rs"
 required-features = ["pmp"]

@@ -1,6 +1,6 @@
 //! Lean end-to-end integration smoke suite for SDPX.rs.
 //! Covers: LP/QP/SOCP (f64 + Bits256), SDP (Bits256 + MPFR Gondzio),
-//! `.sdpxb` binary I/O + progressive-precision `Checkpoint::cast_precision` (Bits256 -> Bits512),
+//! `.sdpxb` binary I/O + cross-precision `Checkpoint::cast_precision` (Bits256 -> Bits512),
 //! and `SampledPSDCone` PMP solving.
 
 use num_traits::{FromPrimitive, ToPrimitive};

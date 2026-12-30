@@ -14,10 +14,9 @@
 //! Barrier degree: `ν = 3 d` (`F_H(T, X, Y) = -log det_ℂ(Z) - log det_ℂ(X) - log det_ℂ(Y)`).
 #![allow(non_snake_case)]
 
-use super::oprelentrcone::{atanh_ratio, CENTRAL};
 use super::ore_linalg::{
-    cholesky, ore_combined_shift_dispatch, ore_step_length, spd_inverse, sym_eig,
-    tri, OreOracle,
+    central_point, cholesky, divided1, divided2, ore_combined_shift_dispatch, ore_step_length,
+    spd_inverse, sym_eig, tri, OreOracle,
 };
 use super::{Cone, PrimalOrDualCone};
 use crate::algebra::*;
@@ -435,53 +434,6 @@ fn hermitian_eigh<T: FloatT>(
     Some((evals, q_re, q_im))
 }
 
-/// First divided difference of g = -log at (a, b).
-fn divided1_h<T: FloatT>(a: T, b: T, la: T, lb: T) -> T {
-    let s = a + b;
-    let r = (a - b) / s;
-    if r.abs() <= (0.125).as_T() {
-        -(T::one() + T::one()) / s * atanh_ratio(r)
-    } else {
-        -(la - lb) / (a - b)
-    }
-}
-
-/// Second divided difference of g = -log at (v0, v1, v2).
-fn divided2_h<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> T {
-    let mut idx = [0usize, 1, 2];
-    idx.sort_by(|&p, &q| v[p].partial_cmp(&v[q]).unwrap_or(std::cmp::Ordering::Equal));
-    let (lo, mid, hi) = (idx[0], idx[1], idx[2]);
-    if (v[hi] - v[lo]) > (v[hi] + v[lo]) / (16.0).as_T() {
-        return (d1(mid, hi) - d1(mid, lo)) / (v[hi] - v[lo]);
-    }
-    let m = (v[0] + v[1] + v[2]) / (3.0).as_T();
-    let inv_m = m.recip();
-    let u = [(v[0] - m) * inv_m, (v[1] - m) * inv_m, (v[2] - m) * inv_m];
-    let umax = u[0].abs().max(u[1].abs()).max(u[2].abs());
-    let (mut e1, mut e2, mut e3) = (T::one(), T::one(), T::one());
-    let mut sum: T = (0.5).as_T();
-    let mut bound = T::one();
-    let eps = T::epsilon();
-    let mut j = 1usize;
-    loop {
-        e1 *= u[0];
-        e2 = u[1] * e2 + e1;
-        e3 = u[2] * e3 + e2;
-        let t = e3 / (j + 2).as_T();
-        if j % 2 == 1 {
-            sum -= t;
-        } else {
-            sum += t;
-        }
-        bound *= umax;
-        if bound * ((j + 1) as f64 / 2.0).as_T() <= eps * sum.abs() || j > 4096 {
-            break;
-        }
-        j += 1;
-    }
-    sum * (inv_m * inv_m)
-}
-
 /// Primal barrier oracle for `HermitianOpRelEntropyCone` at `s = (T, X, Y)` in `hvec`.
 #[derive(Clone)]
 struct HermitianOracle<T> {
@@ -596,7 +548,7 @@ impl<T: FloatT> HermitianOracle<T> {
         let mut c = vec![zero; dd];
         for j in 0..d {
             for i in 0..j {
-                let v = divided1_h(lam[i], lam[j], ln[i], ln[j]);
+                let v = divided1(lam[i], lam[j], ln[i], ln[j]);
                 let cij = half * (g[i] + g[j]) - half * v * (lam[i] + lam[j]);
                 d1[i + j * d] = v;
                 d1[j + i * d] = v;
@@ -636,7 +588,7 @@ impl<T: FloatT> HermitianOracle<T> {
                 for i in 0..d {
                     let ids = [i, j, k];
                     d2[i + d * (j + d * k)] =
-                        divided2_h(ids.map(|q| self.lam[q]), |a, b| self.d1[ids[a] + ids[b] * d]);
+                        divided2(ids.map(|q| self.lam[q]), |a, b| self.d1[ids[a] + ids[b] * d]);
                 }
             }
         }
@@ -1096,54 +1048,6 @@ impl<T: FloatT> OreOracle<T> for HermitianOracle<T> {
     }
 }
 
-/// Scalar central point `(t, x, y)` of the 1D relative entropy cone (`s = -∇f(s)`),
-/// refined to full working precision (identical for real and Hermitian scalar blocks).
-fn hermitian_central_point<T: FloatT>() -> [T; 3] {
-    let mut p = [CENTRAL[0].as_T(), CENTRAL[1].as_T(), CENTRAL[2].as_T()];
-    if !T::IS_MPFR {
-        return p;
-    }
-    for _ in 0..8 {
-        let (t, x, y) = (p[0], p[1], p[2]);
-        let ln_r = (y / x).ln();
-        let z = t + x * ln_r;
-        let w = z.recip();
-        let f0 = t - w;
-        let f1 = x - (T::one() + w * (T::one() + ln_r));
-        let f2 = y - (y.recip() + w * x / y);
-        // Newton update via exact 1D oracle at p
-        let Some(mut o) = HermitianOracle::new(1, &p) else {
-            break;
-        };
-        o.ensure_d2();
-        let mut h = [T::zero(); 9];
-        for j in 0..3 {
-            let mut e = [T::zero(); 3];
-            let mut col = [T::zero(); 3];
-            e[j] = T::one();
-            o.hess_prod_ready(&e, &mut col);
-            for i in 0..3 {
-                h[i + j * 3] = col[i] + if i == j { T::one() } else { T::zero() };
-            }
-        }
-        // Solve 3×3 H * dp = f
-        if !cholesky(3, &mut h) {
-            break;
-        }
-        let Some(hi) = spd_inverse(3, h.to_vec()) else {
-            break;
-        };
-        let f = [f0, f1, f2];
-        for i in 0..3 {
-            p[i] -= hi[i] * f[0] + hi[i + 3] * f[1] + hi[i + 6] * f[2];
-        }
-        if f0.abs().max(f1.abs()).max(f2.abs()) <= T::epsilon() * (16.0).as_T() {
-            break;
-        }
-    }
-    p
-}
-
 /// Native complex Hermitian operator relative entropy cone of matrix order `d`.
 #[derive(Clone)]
 pub struct HermitianOpRelEntropyCone<T> {
@@ -1251,7 +1155,7 @@ impl<T: FloatT> Cone<T> for HermitianOpRelEntropyCone<T> {
 
     fn scaled_unit_shift(&self, z: &mut [T], α: T, _pd: PrimalOrDualCone) {
         let mh = hvec_dim(self.d);
-        let p = hermitian_central_point::<T>();
+        let p = central_point::<T>();
         for part in 0..3 {
             let shift = α * p[part];
             for j in 0..self.d {
@@ -1264,7 +1168,7 @@ impl<T: FloatT> Cone<T> for HermitianOpRelEntropyCone<T> {
         s.fill(T::zero());
         z.fill(T::zero());
         let mh = hvec_dim(self.d);
-        let p = hermitian_central_point::<T>();
+        let p = central_point::<T>();
         for part in 0..3 {
             for j in 0..self.d {
                 let idx = part * mh + tri(j, j);

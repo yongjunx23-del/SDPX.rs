@@ -70,9 +70,18 @@ pub trait XpotrfScalar: Sized {
     ) {
         Self::xpotrf(uplo, n, a, lda, info);
     }
+    /// Fail-fast pool-parallel Cholesky for preconditioning: skips the unblocked
+    /// Level-2 retry after a recursive Level-3 pivot failure (caller already
+    /// rejects ill-conditioned factors). Defaults to [`Self::xpotrf_pool`].
+    fn xpotrf_pool_fast(
+        uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32, pool: Option<&rayon::ThreadPool>,
+    ) {
+        Self::xpotrf_pool(uplo, n, a, lda, info, pool);
+    }
     /// Solve L*X=B (or L'*X=B), with a square lower-triangular factor.
-    /// MPFR uses recursive Level-3 RNS-BLAS halving above `n = 64` (multi-RHS)
-    /// and unit-stride row-staged `dot_slices` in the basecase; native types use TRSM.
+    /// MPFR uses recursive Level-3 RNS-BLAS halving above `n = 96` (`n = 64` at
+    /// `>= 512` bits) when `nrhs >= 16` and unit-stride row-staged `dot_slices`
+    /// in the basecase; native types use BLAS `dtrsm`.
     fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool)
     where Self: crate::algebra::FloatT {
         Self::xtrsm_lower_pool(n, a, b, transpose, None);
@@ -232,6 +241,30 @@ pub trait XpotrfScalar: Sized {
 
 impl XpotrfScalar for f64 {
     fn xpotrf(uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32) {
+        if !matches!(uplo, b'L' | b'l' | b'U' | b'u') {
+            *info = -1;
+            return;
+        }
+        if n < 0 {
+            *info = -2;
+            return;
+        }
+        let nu = n as usize;
+        if lda < 1 || (lda as usize) < nu {
+            *info = -4;
+            return;
+        }
+        if nu == 0 {
+            *info = 0;
+            return;
+        }
+        let needed = (nu - 1)
+            .checked_mul(lda as usize)
+            .and_then(|off| off.checked_add(nu));
+        if needed.is_none_or(|req| a.len() < req) {
+            *info = -4;
+            return;
+        }
         unsafe { dpotrf(uplo, n, a, lda, info); }
     }
     fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool) {
@@ -246,6 +279,11 @@ impl XpotrfScalar for f64 {
                 rows, cols, 1.0, a, rows, b, rows,
             );
         }
+    }
+    fn xtrsm_lower_pool(
+        n: usize, a: &[Self], b: &mut [Self], transpose: bool, _pool: Option<&rayon::ThreadPool>,
+    ) {
+        Self::xtrsm_lower(n, a, b, transpose);
     }
 }
 

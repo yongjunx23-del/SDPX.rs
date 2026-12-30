@@ -47,11 +47,3 @@ target_link_libraries(gpu_full_certify PRIVATE sdpx_gpu)
 target_compile_options(gpu_full_certify PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo>
 )
-
-# Keep original T4 smoke test target if present
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/tests/t4_full_verify.cu")
-    add_executable(t4_full_verify
-        native/tests/t4_full_verify.cu
-    )
-    target_link_libraries(t4_full_verify PRIVATE sdpx_gpu CUDA::cublas)
-endif()

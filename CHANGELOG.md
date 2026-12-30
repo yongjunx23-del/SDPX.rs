@@ -6,10 +6,11 @@ iteration-limited runs and diagnostics.
 
 ## Unreleased
 
-- Rebuild native clients with ABI 5 and update the Python wrapper with
-  the library. High-precision scalar arrays use little-endian wire data.
-  The optional `extra-cones` feature and `tools/preprocess_sdp.py` were retired.
-  Existing `.sdpxb` and checkpoint encodings for retained cones are unchanged.
+- Rebuild native C clients with ABI 5. High-precision scalar arrays use
+  little-endian wire data. The legacy `python/` wrapper, `active_set.rs`,
+  Clarabel `examples/rust/` demos, `--progressive-precision`, `extra-cones`,
+  and `tools/preprocess_sdp.py` were retired. Existing `.sdpxb` and
+  checkpoint encodings for retained cones are unchanged.
 - Construct sampled PSD plans directly and reuse them across related solves.
   Reduce packed Gram and Schur storage, and check mixed-precision directions
   against the original operator at working precision.

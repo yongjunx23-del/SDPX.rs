@@ -37,7 +37,7 @@ mod matrix_free;
 use matrix_free::LimitKernels;
 use std::sync::Arc;
 
-use super::oprelentrcone::{atanh_ratio, central_point, OpRelEntropyRows, Oracle as Ore};
+use super::oprelentrcone::{OpRelEntropyRows, Oracle as Ore};
 use super::ore_linalg::*;
 use super::*;
 use crate::algebra::*;

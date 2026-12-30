@@ -1617,3 +1617,182 @@ pub(super) fn ore_step_length<T: FloatT, O: OreOracle<T>>(
     }
     (αz, αs)
 }
+
+// ---------------------------------------------------------------------------
+// Shared divided-difference & central-point helpers for Real, Limit, and
+// Hermitian operator relative entropy cones.
+// ---------------------------------------------------------------------------
+
+/// Start of column `(p, q)`, `p <= q`, of packed symmetric `g⁽²⁾`
+/// (`n(n+1)(n+2)/6` entries in all).
+#[inline(always)]
+pub(super) fn d2_col(n: usize, p: usize, q: usize) -> usize {
+    let tet = |k: usize| k * (k + 1) * (k + 2) / 6;
+    tet(n) - tet(n - p) + (q - p) * (2 * n - q - p + 1) / 2
+}
+
+/// Read symmetric `g⁽²⁾[a, b, c]` from packed storage (`d2_col`).
+#[inline(always)]
+pub(super) fn d2_at<T: Copy>(d2: &[T], n: usize, a: usize, b: usize, c: usize) -> T {
+    let mut v = [a, b, c];
+    if v[0] > v[1] {
+        v.swap(0, 1);
+    }
+    if v[1] > v[2] {
+        v.swap(1, 2);
+        if v[0] > v[1] {
+            v.swap(0, 1);
+        }
+    }
+    d2[d2_col(n, v[0], v[1]) + v[2] - v[1]]
+}
+
+/// Scalar central point `(t, x, y)` of the 1D relative entropy cone, `s = −∇f(s)`,
+/// refined to full working precision by [`central_point`].
+const CENTRAL: [f64; 3] = [0.8278383990656786, 0.8051020015847954, 1.290927709856958];
+
+/// Sum of `r^(2k)/(2k+1)`, `k >= 0`, i.e. `atanh(r)/r`, for `|r| <= 1/8`.
+pub(super) fn atanh_ratio<T: FloatT>(r: T) -> T {
+    let r2 = r * r;
+    let (mut term, mut sum) = (T::one(), T::one());
+    let eps = T::epsilon();
+    let mut k = 1usize;
+    loop {
+        term *= r2;
+        let t = term / (2 * k + 1).as_T();
+        sum += t;
+        if t <= eps * sum {
+            return sum;
+        }
+        k += 1;
+    }
+}
+
+/// First divided difference of `g = −log` at `(a, b)`, with `ln a`, `ln b` given.
+/// Scales by `max(a, b)` so extreme-range `f64` inputs (e.g. `1e308`) never overflow `a + b`.
+pub(super) fn divided1<T: FloatT>(a: T, b: T, la: T, lb: T) -> T {
+    if a == b {
+        return -a.recip();
+    }
+    let m = a.max(b);
+    let (am, bm) = (a / m, b / m);
+    let s = am + bm;
+    let r = (am - bm) / s;
+    if r.abs() <= (0.125).as_T() {
+        -((T::one() + T::one()) / s) / m * atanh_ratio(r)
+    } else {
+        -(la - lb) / (a - b)
+    }
+}
+
+/// Second divided difference of `g = −log` at `(v[0], v[1], v[2])`, given `g⁽¹⁾` values.
+pub(super) fn divided2<T: FloatT>(v: [T; 3], d1: impl Fn(usize, usize) -> T) -> T {
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&p, &q| v[p].partial_cmp(&v[q]).unwrap_or(std::cmp::Ordering::Equal));
+    let (lo, mid, hi) = (idx[0], idx[1], idx[2]);
+    let sixteen: T = (16.0).as_T();
+    if (v[hi] - v[lo]) > v[hi] / sixteen + v[lo] / sixteen {
+        return (d1(mid, hi) - d1(mid, lo)) / (v[hi] - v[lo]);
+    }
+    let three: T = (3.0).as_T();
+    let m = v[0] / three + v[1] / three + v[2] / three;
+    let inv_m = m.recip();
+    let u = [(v[0] - m) * inv_m, (v[1] - m) * inv_m, (v[2] - m) * inv_m];
+    let umax = u[0].abs().max(u[1].abs()).max(u[2].abs());
+    let (mut e1, mut e2, mut e3) = (T::one(), T::one(), T::one());
+    let mut sum: T = (0.5).as_T();
+    let mut bound = T::one();
+    let eps = T::epsilon();
+    let mut j = 1usize;
+    loop {
+        e1 *= u[0];
+        e2 = u[1] * e2 + e1;
+        e3 = u[2] * e3 + e2;
+        let t = e3 / (j + 2).as_T();
+        if j % 2 == 1 {
+            sum -= t;
+        } else {
+            sum += t;
+        }
+        bound *= umax;
+        if bound * ((j + 1) as f64 / 2.0).as_T() <= eps * sum.abs() || j > 4096 {
+            break;
+        }
+        j += 1;
+    }
+    sum * (inv_m * inv_m)
+}
+
+fn solve3<T: FloatT>(mut a: [[T; 3]; 3], mut b: [T; 3]) -> [T; 3] {
+    for c in 0..3 {
+        let piv = (c..3)
+            .max_by(|&i, &j| {
+                a[i][c]
+                    .abs()
+                    .partial_cmp(&a[j][c].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+        a.swap(c, piv);
+        b.swap(c, piv);
+        for r in c + 1..3 {
+            let f = a[r][c] / a[c][c];
+            for k in c..3 {
+                let v = a[c][k];
+                a[r][k] -= f * v;
+            }
+            let v = b[c];
+            b[r] -= f * v;
+        }
+    }
+    let mut x = [T::zero(); 3];
+    for r in (0..3).rev() {
+        let mut v = b[r];
+        for k in r + 1..3 {
+            v -= a[r][k] * x[k];
+        }
+        x[r] = v / a[r][r];
+    }
+    x
+}
+
+/// Scalar central point refined by Newton's method at the working precision
+/// (shared by Real, Limit, and Hermitian ORE cones).
+pub(super) fn central_point<T: FloatT>() -> [T; 3] {
+    let mut p: [T; 3] = [CENTRAL[0].as_T(), CENTRAL[1].as_T(), CENTRAL[2].as_T()];
+    for _ in 0..12 {
+        let [t, x, y] = p;
+        let r = (x / y).ln();
+        let zeta = t - x * r;
+        let one = T::one();
+        let f = [
+            t - zeta.recip(),
+            x - x.recip() + (r + one) / zeta,
+            y - y.recip() - x / (y * zeta),
+        ];
+        // dζ = dt − (r+1)dx + (x/y)dy, dr = dx/x − dy/y
+        let dz = [one, -(r + one), x / y];
+        let dr = [T::zero(), x.recip(), -y.recip()];
+        let z2 = zeta * zeta;
+        let mut jac = [[T::zero(); 3]; 3];
+        for c in 0..3 {
+            let id = |row: usize| if row == c { one } else { T::zero() };
+            jac[0][c] = id(0) + dz[c] / z2;
+            jac[1][c] = id(1) * (one + (x * x).recip()) + dr[c] / zeta - (r + one) * dz[c] / z2;
+            let dx = id(1);
+            let dy = id(2);
+            jac[2][c] = dy * (one + (y * y).recip())
+                - (dx / (y * zeta) - x * dy / (y * y * zeta) - x * dz[c] / (y * z2));
+        }
+        let step = solve3(jac, f);
+        let mut size = T::zero();
+        for i in 0..3 {
+            p[i] -= step[i];
+            size = size.max(step[i].abs());
+        }
+        if size <= T::epsilon() {
+            break;
+        }
+    }
+    p
+}
