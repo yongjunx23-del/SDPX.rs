@@ -1136,17 +1136,9 @@ impl MixedF64Precond {
 /// for `>= 512`-bit KKT systems whose condition number exceeds the `f64` ceiling
 /// (`κ ≳ 10¹²`) yet stays well below the `Bits256` ceiling (`κ ≲ 10⁶⁰`).
 ///
-/// Uses exact power-of-2 diagonal/off-diagonal equilibration (`scale_pow2`),
-/// Adaptive multi-limb dense block-Cholesky preconditioner (`MixedMpPrecond<N>`).
-///
-/// Instantiated for:
-/// - `MixedBits128Precond = MixedMpPrecond<2>` (for `>= 256`-bit systems)
-/// - `MixedBits256Precond = MixedMpPrecond<4>` (for `>= 512`-bit systems)
-/// - `MixedBits512Precond = MixedMpPrecond<8>` (for `>= 768`-bit systems)
-///
-/// Bridges the conditioning gap between `f64` and full working precision: uses
-/// exact power-of-2 equilibration, Level-3 `MpFloat<N>` Cholesky/TRSM/SYRK,
-/// and certifies every solve against the exact full-precision residual.
+/// Uses exact power-of-2 equilibration, pool-parallel Level-3 `Bits256`
+/// Cholesky/TRSM/SYRK, and certifies every solve against the exact full-precision
+/// residual.
 pub(super) struct MixedMpPrecond<const N: usize> {
     dim: usize,
     n_pos: usize,
@@ -1163,9 +1155,7 @@ pub(super) struct MixedMpPrecond<const N: usize> {
     l_s: Vec<sdpx_arithmetic::MpFloat<N>>,
 }
 
-pub(super) type MixedBits128Precond = MixedMpPrecond<2>;
 pub(super) type MixedBits256Precond = MixedMpPrecond<4>;
-pub(super) type MixedBits512Precond = MixedMpPrecond<8>;
 
 impl<const N: usize> MixedMpPrecond<N>
 where
@@ -1429,18 +1419,26 @@ where
             return false;
         }
 
+        let pool_ref = pool.map(|p| p.as_ref()).filter(|p| p.current_num_threads() > 1);
         let mut run_factor = || {
             let mut info = 0i32;
-            MpFloat::<N>::xpotrf(b'L', n_pos as i32, &mut self.l_h, n_pos as i32, &mut info);
+            MpFloat::<N>::xpotrf_pool(
+                b'L',
+                n_pos as i32,
+                &mut self.l_h,
+                n_pos as i32,
+                &mut info,
+                pool_ref,
+            );
             if info != 0 || !Self::pivots_ok(n_pos, &self.l_h) {
                 return false;
             }
             if n_neg == 0 {
                 return true;
             }
-            MpFloat::<N>::xtrsm_lower(n_pos, &self.l_h, &mut self.y, false);
+            MpFloat::<N>::xtrsm_lower_pool(n_pos, &self.l_h, &mut self.y, false, pool_ref);
             let mut yty_upper = vec![MpFloat::<N>::zero(); n_neg * n_neg];
-            match pool.filter(|p| p.current_num_threads() > 1) {
+            match pool_ref {
                 Some(p) => MpFloat::<N>::xsyrk_pool(
                     b'U',
                     b'T',
@@ -1473,10 +1471,17 @@ where
                     self.l_s[j + i * n_neg] += yty_upper[i + j * n_neg];
                 }
             }
-            MpFloat::<N>::xpotrf(b'L', n_neg as i32, &mut self.l_s, n_neg as i32, &mut info);
+            MpFloat::<N>::xpotrf_pool(
+                b'L',
+                n_neg as i32,
+                &mut self.l_s,
+                n_neg as i32,
+                &mut info,
+                pool_ref,
+            );
             info == 0 && Self::pivots_ok(n_neg, &self.l_s)
         };
-        let factored = match pool.filter(|p| p.current_num_threads() > 1) {
+        let factored = match pool_ref {
             Some(p) => p.install(run_factor),
             None => run_factor(),
         };
@@ -1641,26 +1646,5 @@ fn exact_zero_equality_diagonal_and_bits256_precond_solve_bits512() {
     assert!(
         max_err < tol,
         "Bits256 preconditioner error too large on Bits512: {max_err:?}"
-    );
-
-    // 3. MixedBits128Precond must factor and solve Bits512 saddle-point to ~128-bit accuracy.
-    let mut pre_128 = MixedBits128Precond::new();
-    assert!(
-        pre_128.try_factor(&kkt, &dsigns, None, None),
-        "MixedBits128Precond should factor Bits512 saddle-point KKT"
-    );
-    let mut x_est_128 = vec![Bits512::zero(); dim];
-    assert!(pre_128.solve_many(&mut x_est_128, &rhs, 1));
-    let tol_128: Bits512 = "1e-28".parse().unwrap();
-    let max_err_128 = x_est_128
-        .iter()
-        .zip(&x_true)
-        .fold(Bits512::zero(), |acc, (a, b)| {
-            let d = (*a - *b).abs();
-            if d > acc { d } else { acc }
-        });
-    assert!(
-        max_err_128 < tol_128,
-        "Bits128 preconditioner error too large on Bits512: {max_err_128:?}"
     );
 }

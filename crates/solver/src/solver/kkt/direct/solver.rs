@@ -162,26 +162,17 @@ pub struct DirectLDLKKTSolver<T> {
     ore: Vec<OreRows<T>>,
     /// Certified mixed-precision `f64` block-Cholesky preconditioner for high-precision dense KKT.
     pub(super) mixed_precond: Option<super::mixed_precond::MixedF64Precond>,
-    /// Adaptive intermediate `Bits128` dense block-Cholesky preconditioner for `>= 256`-bit KKT.
-    pub(super) mixed_b128_precond: Option<Box<super::mixed_precond::MixedBits128Precond>>,
     /// Adaptive intermediate `Bits256` dense block-Cholesky preconditioner for `>= 512`-bit KKT.
     pub(super) mixed_b256_precond: Option<Box<super::mixed_precond::MixedBits256Precond>>,
-    /// Adaptive intermediate `Bits512` dense block-Cholesky preconditioner for `>= 768`-bit KKT.
-    pub(super) mixed_b512_precond: Option<Box<super::mixed_precond::MixedBits512Precond>>,
-    /// Which preconditioner tier is currently active (`0 = none, 1 = f64, 2 = Bits128, 3 = Bits256, 4 = Bits512`).
+    /// Which preconditioner tier is currently active (`0 = none, 1 = f64, 2 = Bits256`).
     mixed_tier: u8,
-    /// Observed-contraction backoff counters: after 2 consecutive matrices fail
-    /// a tier's certification, skip that tier for several iterations so we do
-    /// not waste time retrying an ill-conditioned width, while still rechecking
-    /// immediately after a single isolated failure.
+    /// Observed-contraction & conditioning backoff counters: after 2 consecutive
+    /// declines or IR failures, skip that tier for several iterations so we do
+    /// not waste factorizations on persistently ill-conditioned KKT matrices.
     mixed_f64_skip: u8,
     mixed_f64_streak: u8,
-    mixed_b128_skip: u8,
-    mixed_b128_streak: u8,
     mixed_b256_skip: u8,
     mixed_b256_streak: u8,
-    mixed_b512_skip: u8,
-    mixed_b512_streak: u8,
     /// True while a mixed-precision preconditioner holds the active factor and full-precision `ldlsolver.refactor` is deferred.
     pub(in crate::solver::kkt) mixed_active: bool,
     /// Static regularization shift to re-apply if `promote_to_full_precision` is triggered.
@@ -376,18 +367,12 @@ where
             residual_pool: None,
             ore,
             mixed_precond: None,
-            mixed_b128_precond: None,
             mixed_b256_precond: None,
-            mixed_b512_precond: None,
             mixed_tier: 0,
             mixed_f64_skip: 0,
             mixed_f64_streak: 0,
-            mixed_b128_skip: 0,
-            mixed_b128_streak: 0,
             mixed_b256_skip: 0,
             mixed_b256_streak: 0,
-            mixed_b512_skip: 0,
-            mixed_b512_streak: 0,
             mixed_active: false,
             deferred_shift: None,
         }
@@ -411,12 +396,8 @@ where
         self.reg_boost = 0;
         self.mixed_f64_skip = 0;
         self.mixed_f64_streak = 0;
-        self.mixed_b128_skip = 0;
-        self.mixed_b128_streak = 0;
         self.mixed_b256_skip = 0;
         self.mixed_b256_streak = 0;
-        self.mixed_b512_skip = 0;
-        self.mixed_b512_streak = 0;
         self.counters = Default::default();
     }
 
@@ -576,18 +557,8 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
             // sharded residual gathers even if local BLAS rounding differs.
             let ok = if self.residual_world.is_some_and(|w| w.rank() != 0) {
                 true
-            } else if self.mixed_tier == 4 {
-                self.mixed_b512_precond
-                    .as_mut()
-                    .unwrap()
-                    .solve_many(x, b, cols)
-            } else if self.mixed_tier == 3 {
-                self.mixed_b256_precond
-                    .as_mut()
-                    .unwrap()
-                    .solve_many(x, b, cols)
             } else if self.mixed_tier == 2 {
-                self.mixed_b128_precond
+                self.mixed_b256_precond
                     .as_mut()
                     .unwrap()
                     .solve_many(x, b, cols)
@@ -649,9 +620,7 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
                 if self.mixed_active && all_ok {
                     match self.mixed_tier {
                         1 => self.mixed_f64_streak = 0,
-                        2 => self.mixed_b128_streak = 0,
-                        3 => self.mixed_b256_streak = 0,
-                        4 => self.mixed_b512_streak = 0,
+                        2 => self.mixed_b256_streak = 0,
                         _ => {}
                     }
                 }
@@ -968,38 +937,19 @@ where
             let allow_f64 = self
                 .residual_world
                 .map_or(allow_f64, |w| w.all_true(allow_f64));
-            if allow_f64
-                && self
+            if allow_f64 {
+                if self
                     .mixed_precond
                     .get_or_insert_with(super::mixed_precond::MixedF64Precond::new)
                     .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world)
-            {
-                use_mixed = true;
-                self.mixed_tier = 1;
-            }
-            if !use_mixed && T::precision_bits() >= 256 {
-                let allow_b128 = if self.mixed_b128_skip > 0 {
-                    self.mixed_b128_skip -= 1;
-                    false
-                } else {
-                    true
-                };
-                let allow_b128 = self
-                    .residual_world
-                    .map_or(allow_b128, |w| w.all_true(allow_b128));
-                if allow_b128
-                    && self
-                        .mixed_b128_precond
-                        .get_or_insert_with(|| {
-                            Box::new(super::mixed_precond::MixedBits128Precond::new())
-                        })
-                        .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world)
                 {
                     use_mixed = true;
-                    self.mixed_tier = 2;
+                    self.mixed_tier = 1;
                 } else {
-                    // Release unused lower-tier factor buffers to keep aggregate memory bounded.
-                    self.mixed_b128_precond = None;
+                    self.mixed_f64_streak = self.mixed_f64_streak.saturating_add(1);
+                    if self.mixed_f64_streak >= 2 {
+                        self.mixed_f64_skip = 6;
+                    }
                 }
             }
             if !use_mixed && T::precision_bits() >= 512 {
@@ -1012,42 +962,23 @@ where
                 let allow_b256 = self
                     .residual_world
                     .map_or(allow_b256, |w| w.all_true(allow_b256));
-                if allow_b256
-                    && self
+                if allow_b256 {
+                    if self
                         .mixed_b256_precond
                         .get_or_insert_with(|| {
                             Box::new(super::mixed_precond::MixedBits256Precond::new())
                         })
                         .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world)
-                {
-                    use_mixed = true;
-                    self.mixed_tier = 3;
-                } else {
-                    self.mixed_b256_precond = None;
-                }
-            }
-            if !use_mixed && T::precision_bits() >= 768 {
-                let allow_b512 = if self.mixed_b512_skip > 0 {
-                    self.mixed_b512_skip -= 1;
-                    false
-                } else {
-                    true
-                };
-                let allow_b512 = self
-                    .residual_world
-                    .map_or(allow_b512, |w| w.all_true(allow_b512));
-                if allow_b512
-                    && self
-                        .mixed_b512_precond
-                        .get_or_insert_with(|| {
-                            Box::new(super::mixed_precond::MixedBits512Precond::new())
-                        })
-                        .try_factor(KKT, dsigns, self.residual_pool.as_ref(), self.residual_world)
-                {
-                    use_mixed = true;
-                    self.mixed_tier = 4;
-                } else {
-                    self.mixed_b512_precond = None;
+                    {
+                        use_mixed = true;
+                        self.mixed_tier = 2;
+                    } else {
+                        self.mixed_b256_precond = None;
+                        self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
+                        if self.mixed_b256_streak >= 2 {
+                            self.mixed_b256_skip = 6;
+                        }
+                    }
                 }
             }
         }
@@ -1121,86 +1052,36 @@ where
             1 => {
                 self.mixed_f64_streak = self.mixed_f64_streak.saturating_add(1);
                 if self.mixed_f64_streak >= 2 {
-                    self.mixed_f64_skip = 3;
+                    self.mixed_f64_skip = 6;
                 }
             }
             2 => {
-                self.mixed_b128_streak = self.mixed_b128_streak.saturating_add(1);
-                if self.mixed_b128_streak >= 2 {
-                    self.mixed_b128_skip = 3;
-                }
-            }
-            3 => {
+                self.mixed_b256_precond = None;
                 self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
                 if self.mixed_b256_streak >= 2 {
-                    self.mixed_b256_skip = 3;
+                    self.mixed_b256_skip = 6;
                 }
             }
-            4 => {
-                self.mixed_b512_streak = self.mixed_b512_streak.saturating_add(1);
-                if self.mixed_b512_streak >= 2 {
-                    self.mixed_b512_skip = 3;
-                }
-            }
-            _ => {}
-        }
-        // Release the failed intermediate tier's buffers before escalating so aggregate memory stays bounded.
-        match failed_tier {
-            2 => self.mixed_b128_precond = None,
-            3 => self.mixed_b256_precond = None,
-            4 => self.mixed_b512_precond = None,
             _ => {}
         }
         let kkt = &self.KKT;
         let dsigns = &self.dsigns;
         let pool = self.residual_pool.as_ref();
         let world = self.residual_world;
-        if failed_tier < 2 && T::precision_bits() >= 256 && self.mixed_b128_skip == 0 {
-            let b128_ok = self
-                .mixed_b128_precond
-                .get_or_insert_with(|| Box::new(super::mixed_precond::MixedBits128Precond::new()))
-                .try_factor(kkt, dsigns, pool, world);
-            if b128_ok {
-                self.mixed_tier = 2;
-                crate::receipt::finish("ir.promote_b128", timer);
-                return true;
-            }
-            self.mixed_b128_precond = None;
-            self.mixed_b128_streak = self.mixed_b128_streak.saturating_add(1);
-            if self.mixed_b128_streak >= 2 {
-                self.mixed_b128_skip = 3;
-            }
-        }
-        if failed_tier < 3 && T::precision_bits() >= 512 && self.mixed_b256_skip == 0 {
+        if failed_tier < 2 && T::precision_bits() >= 512 && self.mixed_b256_skip == 0 {
             let b256_ok = self
                 .mixed_b256_precond
                 .get_or_insert_with(|| Box::new(super::mixed_precond::MixedBits256Precond::new()))
                 .try_factor(kkt, dsigns, pool, world);
             if b256_ok {
-                self.mixed_tier = 3;
+                self.mixed_tier = 2;
                 crate::receipt::finish("ir.promote_b256", timer);
                 return true;
             }
             self.mixed_b256_precond = None;
             self.mixed_b256_streak = self.mixed_b256_streak.saturating_add(1);
             if self.mixed_b256_streak >= 2 {
-                self.mixed_b256_skip = 3;
-            }
-        }
-        if failed_tier < 4 && T::precision_bits() >= 768 && self.mixed_b512_skip == 0 {
-            let b512_ok = self
-                .mixed_b512_precond
-                .get_or_insert_with(|| Box::new(super::mixed_precond::MixedBits512Precond::new()))
-                .try_factor(kkt, dsigns, pool, world);
-            if b512_ok {
-                self.mixed_tier = 4;
-                crate::receipt::finish("ir.promote_b512", timer);
-                return true;
-            }
-            self.mixed_b512_precond = None;
-            self.mixed_b512_streak = self.mixed_b512_streak.saturating_add(1);
-            if self.mixed_b512_streak >= 2 {
-                self.mixed_b512_skip = 3;
+                self.mixed_b256_skip = 6;
             }
         }
         let ok = self.promote_to_full_precision();

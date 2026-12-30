@@ -64,10 +64,23 @@ pub trait XpotrfScalar: Sized {
     fn xpotrf(
         uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32
     );
+    /// Pool-parallel variant of [`Self::xpotrf`]; falls back to [`Self::xpotrf`] for native types.
+    fn xpotrf_pool(
+        uplo: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32, _pool: Option<&rayon::ThreadPool>,
+    ) {
+        Self::xpotrf(uplo, n, a, lda, info);
+    }
     /// Solve L*X=B (or L'*X=B), with a square lower-triangular factor.
     /// MPFR uses recursive Level-3 RNS-BLAS halving above `n = 64` (multi-RHS)
     /// and unit-stride row-staged `dot_slices` in the basecase; native types use TRSM.
     fn xtrsm_lower(n: usize, a: &[Self], b: &mut [Self], transpose: bool)
+    where Self: crate::algebra::FloatT {
+        Self::xtrsm_lower_pool(n, a, b, transpose, None);
+    }
+    /// Pool-parallel variant of [`Self::xtrsm_lower`].
+    fn xtrsm_lower_pool(
+        n: usize, a: &[Self], b: &mut [Self], transpose: bool, pool: Option<&rayon::ThreadPool>,
+    )
     where Self: crate::algebra::FloatT {
         use rayon::prelude::*;
         if n == 0 { return; }
@@ -150,12 +163,12 @@ pub trait XpotrfScalar: Sized {
             });
         }
         // Recursive Level-3 halving for large wide-precision multi-RHS solves:
-        // moves >75% of flops into RNS-BLAS `xgemm` with a single reused scratch buffer.
+        // moves >75% of flops into RNS-BLAS `xgemm`/`xgemm_pool` with a single reused scratch buffer.
         let trsm_base = if Self::precision_bits() >= 512 { 64 } else { 96 };
         if Self::IS_MPFR && n > trsm_base && rhs >= 16 {
             fn solve_rec<T: crate::algebra::FloatT>(
                 n: usize, rhs: usize, a: &[T], lda: usize, b: &mut [T], ldb: usize, transpose: bool,
-                prod: &mut [T], base: usize,
+                prod: &mut [T], base: usize, pool: Option<&rayon::ThreadPool>,
             ) {
                 if n <= base {
                     solve_base(n, rhs, a, lda, b, ldb, transpose);
@@ -163,39 +176,53 @@ pub trait XpotrfScalar: Sized {
                 }
                 let (n1, n2) = (n / 2, n - n / 2);
                 if !transpose {
-                    solve_rec(n1, rhs, a, lda, b, ldb, false, prod, base);
+                    solve_rec(n1, rhs, a, lda, b, ldb, false, prod, base, pool);
                     let p = &mut prod[..n2 * rhs];
-                    T::xgemm(
-                        b'N', b'N', n2 as i32, rhs as i32, n1 as i32,
-                        T::one(), &a[n1..], lda as i32, b, ldb as i32,
-                        T::zero(), p, n2 as i32,
-                    );
+                    match pool.filter(|pl| pl.current_num_threads() > 1) {
+                        Some(pl) => T::xgemm_pool(
+                            b'N', b'N', n2 as i32, rhs as i32, n1 as i32,
+                            T::one(), &a[n1..], lda as i32, b, ldb as i32,
+                            T::zero(), p, n2 as i32, pl, 32,
+                        ),
+                        None => T::xgemm(
+                            b'N', b'N', n2 as i32, rhs as i32, n1 as i32,
+                            T::one(), &a[n1..], lda as i32, b, ldb as i32,
+                            T::zero(), p, n2 as i32,
+                        ),
+                    }
                     for c in 0..rhs {
                         let dst = &mut b[c * ldb + n1..c * ldb + n];
                         let src = &p[c * n2..(c + 1) * n2];
                         for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
                     }
-                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false, prod, base);
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, false, prod, base, pool);
                 } else {
-                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true, prod, base);
+                    solve_rec(n2, rhs, &a[n1 + n1 * lda..], lda, &mut b[n1..], ldb, true, prod, base, pool);
                     let p = &mut prod[..n1 * rhs];
-                    T::xgemm(
-                        b'T', b'N', n1 as i32, rhs as i32, n2 as i32,
-                        T::one(), &a[n1..], lda as i32, &b[n1..], ldb as i32,
-                        T::zero(), p, n1 as i32,
-                    );
+                    match pool.filter(|pl| pl.current_num_threads() > 1) {
+                        Some(pl) => T::xgemm_pool(
+                            b'T', b'N', n1 as i32, rhs as i32, n2 as i32,
+                            T::one(), &a[n1..], lda as i32, &b[n1..], ldb as i32,
+                            T::zero(), p, n1 as i32, pl, 32,
+                        ),
+                        None => T::xgemm(
+                            b'T', b'N', n1 as i32, rhs as i32, n2 as i32,
+                            T::one(), &a[n1..], lda as i32, &b[n1..], ldb as i32,
+                            T::zero(), p, n1 as i32,
+                        ),
+                    }
                     for c in 0..rhs {
                         let dst = &mut b[c * ldb..c * ldb + n1];
                         let src = &p[c * n1..(c + 1) * n1];
                         for (d, &v) in dst.iter_mut().zip(src) { *d -= v; }
                     }
-                    solve_rec(n1, rhs, a, lda, b, ldb, true, prod, base);
+                    solve_rec(n1, rhs, a, lda, b, ldb, true, prod, base, pool);
                 }
             }
             let max_prod = (n - n / 2) * rhs;
             crate::algebra::scratch::with_scratch(|prod: &mut Vec<Self>| {
                 prod.resize(max_prod, Self::zero());
-                solve_rec(n, rhs, a, n, b, n, transpose, &mut prod[..max_prod], trsm_base);
+                solve_rec(n, rhs, a, n, b, n, transpose, &mut prod[..max_prod], trsm_base, pool);
             });
             return;
         }

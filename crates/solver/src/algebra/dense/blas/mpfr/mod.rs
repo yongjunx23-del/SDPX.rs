@@ -1172,7 +1172,7 @@ fn potrf_lower_dots<const N: usize>(n: usize, a: &mut [F<N>], ld: usize) -> i32 
 }
 
 /// Solve `X · Lᵀ = B` (`m × n`, `L` lower `n × n`, overwriting `B` with stride `ldb`)
-/// via recursive halving + RNS-BLAS `xgemm` updates above `POTRF_REC_BASE`.
+/// via recursive halving + RNS-BLAS `xgemm`/`xgemm_pool` updates above `POTRF_REC_BASE`.
 fn trsm_right_lower_t<const N: usize>(
     m: usize,
     n: usize,
@@ -1180,6 +1180,7 @@ fn trsm_right_lower_t<const N: usize>(
     ldl: usize,
     b: &mut [F<N>],
     ldb: usize,
+    pool: Option<&rayon::ThreadPool>,
 ) {
     if n <= potrf_rec_base::<N>() {
         crate::algebra::scratch::with_scratch(
@@ -1236,24 +1237,43 @@ fn trsm_right_lower_t<const N: usize>(
         return;
     }
     let (n1, n2) = (n / 2, n - n / 2);
-    trsm_right_lower_t(m, n1, l, ldl, b, ldb);
+    trsm_right_lower_t(m, n1, l, ldl, b, ldb, pool);
     let (b1, b2) = b.split_at_mut(n1 * ldb);
     let mut prod = vec![F::zero(); m * n2];
-    F::xgemm(
-        b'N',
-        b'T',
-        m as i32,
-        n2 as i32,
-        n1 as i32,
-        F::one(),
-        b1,
-        ldb as i32,
-        &l[n1..],
-        ldl as i32,
-        F::zero(),
-        &mut prod,
-        m as i32,
-    );
+    match pool.filter(|p| p.current_num_threads() > 1) {
+        Some(p) => F::xgemm_pool(
+            b'N',
+            b'T',
+            m as i32,
+            n2 as i32,
+            n1 as i32,
+            F::one(),
+            b1,
+            ldb as i32,
+            &l[n1..],
+            ldl as i32,
+            F::zero(),
+            &mut prod,
+            m as i32,
+            p,
+            32,
+        ),
+        None => F::xgemm(
+            b'N',
+            b'T',
+            m as i32,
+            n2 as i32,
+            n1 as i32,
+            F::one(),
+            b1,
+            ldb as i32,
+            &l[n1..],
+            ldl as i32,
+            F::zero(),
+            &mut prod,
+            m as i32,
+        ),
+    }
     for j in 0..n2 {
         let dst = &mut b2[j * ldb..j * ldb + m];
         let src = &prod[j * m..(j + 1) * m];
@@ -1261,16 +1281,22 @@ fn trsm_right_lower_t<const N: usize>(
             *d -= v;
         }
     }
-    trsm_right_lower_t(m, n2, &l[n1 + n1 * ldl..], ldl, b2, ldb);
+    trsm_right_lower_t(m, n2, &l[n1 + n1 * ldl..], ldl, b2, ldb, pool);
 }
 
 /// Recursive Level-3 lower Cholesky using RNS-BLAS `xgemm_upper_exact` Schur updates.
-fn potrf_lower_rec<const N: usize>(n: usize, a: &mut [F<N>], ld: usize, base: usize) -> i32 {
+fn potrf_lower_rec<const N: usize>(
+    n: usize,
+    a: &mut [F<N>],
+    ld: usize,
+    base: usize,
+    pool: Option<&rayon::ThreadPool>,
+) -> i32 {
     if n <= base {
         return potrf_lower_dots(n, a, ld);
     }
     let (n1, n2) = (n / 2, n - n / 2);
-    let info1 = potrf_lower_rec(n1, a, ld, base);
+    let info1 = potrf_lower_rec(n1, a, ld, base, pool);
     if info1 != 0 {
         return info1;
     }
@@ -1278,11 +1304,24 @@ fn potrf_lower_rec<const N: usize>(n: usize, a: &mut [F<N>], ld: usize, base: us
     for j in 0..n1 {
         l11[j * n1 + j..(j + 1) * n1].copy_from_slice(&a[j * ld + j..j * ld + n1]);
     }
-    trsm_right_lower_t(n2, n1, &l11, n1, &mut a[n1..], ld);
+    trsm_right_lower_t(n2, n1, &l11, n1, &mut a[n1..], ld, pool);
     let (left, right) = a.split_at_mut(n1 * ld);
     let l21 = &left[n1..];
     let mut packed = vec![F::zero(); n2 * (n2 + 1) / 2];
-    if F::xgemm_upper_exact(b'N', b'T', n2, n2, n1, l21, ld, l21, ld, &mut packed, None, None) {
+    if F::xgemm_upper_exact(
+        b'N',
+        b'T',
+        n2,
+        n2,
+        n1,
+        l21,
+        ld,
+        l21,
+        ld,
+        &mut packed,
+        pool.filter(|p| p.current_num_threads() > 1),
+        None,
+    ) {
         let sub_tasks = inner_tasks::<N>(n2 * (n2 + 1) / 2, n2);
         if sub_tasks > 1 && n2 >= 64 {
             let packed_ro: &[F<N>] = &packed;
@@ -1306,21 +1345,40 @@ fn potrf_lower_rec<const N: usize>(n: usize, a: &mut [F<N>], ld: usize, base: us
         }
     } else {
         let mut s = vec![F::zero(); n2 * n2];
-        F::xgemm(
-            b'N',
-            b'T',
-            n2 as i32,
-            n2 as i32,
-            n1 as i32,
-            F::one(),
-            l21,
-            ld as i32,
-            l21,
-            ld as i32,
-            F::zero(),
-            &mut s,
-            n2 as i32,
-        );
+        match pool.filter(|p| p.current_num_threads() > 1) {
+            Some(p) => F::xgemm_pool(
+                b'N',
+                b'T',
+                n2 as i32,
+                n2 as i32,
+                n1 as i32,
+                F::one(),
+                l21,
+                ld as i32,
+                l21,
+                ld as i32,
+                F::zero(),
+                &mut s,
+                n2 as i32,
+                p,
+                32,
+            ),
+            None => F::xgemm(
+                b'N',
+                b'T',
+                n2 as i32,
+                n2 as i32,
+                n1 as i32,
+                F::one(),
+                l21,
+                ld as i32,
+                l21,
+                ld as i32,
+                F::zero(),
+                &mut s,
+                n2 as i32,
+            ),
+        }
         for j in 0..n2 {
             let col = &mut right[j * ld + n1..j * ld + n];
             let scol = &s[j * n2..(j + 1) * n2];
@@ -1329,7 +1387,7 @@ fn potrf_lower_rec<const N: usize>(n: usize, a: &mut [F<N>], ld: usize, base: us
             }
         }
     }
-    let info2 = potrf_lower_rec(n2, &mut right[n1..], ld, base);
+    let info2 = potrf_lower_rec(n2, &mut right[n1..], ld, base, pool);
     if info2 != 0 {
         return n1 as i32 + info2;
     }
@@ -1376,6 +1434,17 @@ fn potrf_upper_dots<const N: usize>(n: usize, a: &mut [F<N>], ld: usize) -> i32 
 
 impl<const N: usize> XpotrfScalar for F<N> {
     fn xpotrf(u: u8, n: i32, a: &mut [Self], lda: i32, info: &mut i32) {
+        Self::xpotrf_pool(u, n, a, lda, info, None);
+    }
+
+    fn xpotrf_pool(
+        u: u8,
+        n: i32,
+        a: &mut [Self],
+        lda: i32,
+        info: &mut i32,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
         *info = if !tri(u) {
             -1
         } else if n < 0 {
@@ -1404,7 +1473,7 @@ impl<const N: usize> XpotrfScalar for F<N> {
                     backup[k..k + len].copy_from_slice(&a[j * ld + j..j * ld + n]);
                     k += len;
                 }
-                let rc = potrf_lower_rec(n, a, ld, base);
+                let rc = potrf_lower_rec(n, a, ld, base, pool);
                 if rc == 0 {
                     return;
                 }
@@ -1426,7 +1495,7 @@ impl<const N: usize> XpotrfScalar for F<N> {
                         lower[j + i * n] = a[i + j * ld];
                     }
                 }
-                let rc = potrf_lower_rec(n, &mut lower, n, base);
+                let rc = potrf_lower_rec(n, &mut lower, n, base, pool);
                 if rc == 0 {
                     for j in 0..n {
                         for i in 0..=j {

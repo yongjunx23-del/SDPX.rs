@@ -71,7 +71,7 @@ fn core_socp_and_sdp_solve_f64_and_bits256() {
 }
 
 #[test]
-fn core_sdpxb_binary_and_progressive_precision_bits256_to_bits512() {
+fn core_sdpxb_binary_and_cross_precision_checkpoint_restart() {
     let z = Bits256::from_f64(0.0).unwrap();
     let one = Bits256::from_f64(1.0).unwrap();
     let two = Bits256::from_f64(2.0).unwrap();
@@ -102,7 +102,7 @@ fn core_sdpxb_binary_and_progressive_precision_bits256_to_bits512() {
         q,
         A: a,
         b,
-        cones,
+        cones: cones.clone(),
         settings: settings256,
         sampled: Vec::new(),
     };
@@ -110,7 +110,7 @@ fn core_sdpxb_binary_and_progressive_precision_bits256_to_bits512() {
     prob.write_binary(&mut buf).unwrap();
     let loaded = JsonProblem::<Bits256>::read_binary(&buf[..]).unwrap();
 
-    // Stage 1: Bits256 -> checkpoint -> exact dyadic cast -> Stage 2: Bits512
+    // Solve at Bits256, lift checkpoint to Bits512, and warm-restart at Bits512
     let mut s1 = DefaultSolver::new(
         &loaded.P,
         &loaded.q,
@@ -128,26 +128,31 @@ fn core_sdpxb_binary_and_progressive_precision_bits256_to_bits512() {
         .cast_precision::<Bits512>()
         .unwrap();
 
-    let prob512 = loaded.cast_precision::<Bits512>().unwrap();
+    let z5 = Bits512::from_f64(0.0).unwrap();
+    let one5 = Bits512::from_f64(1.0).unwrap();
+    let two5 = Bits512::from_f64(2.0).unwrap();
+    let neg_one5 = -one5;
+    let p5 = CscMatrix::<Bits512>::zeros((3, 3));
+    let q5 = vec![z5, z5, one5];
+    let a5 = CscMatrix::new(
+        5,
+        3,
+        vec![0, 2, 4, 5],
+        vec![0, 3, 1, 4, 2],
+        vec![one5, neg_one5, one5, neg_one5, neg_one5],
+    );
+    let b5 = vec![one5, two5, z5, z5, z5];
     let mut settings512 = DefaultSettings::<Bits512>::default();
     settings512.verbose = false;
     settings512.tol_gap_abs = "1e-55".parse().unwrap();
     settings512.tol_gap_rel = "1e-55".parse().unwrap();
     settings512.tol_feas = "1e-55".parse().unwrap();
-    let mut s2 = DefaultSolver::new(
-        &prob512.P,
-        &prob512.q,
-        &prob512.A,
-        &prob512.b,
-        &prob512.cones,
-        settings512,
-    )
-    .unwrap();
+    let mut s2 = DefaultSolver::new(&p5, &q5, &a5, &b5, &cones, settings512).unwrap();
     s2.set_restart_checkpoint(ck512);
     s2.solve();
     assert_eq!(s2.solution.status, SolverStatus::Solved);
     let exact_sqrt5 = Bits512::from_f64(5.0).unwrap().sqrt();
     let err = (s2.solution.obj_val - exact_sqrt5).abs();
     let tol: Bits512 = "1e-50".parse().unwrap();
-    assert!(err < tol, "progressive 256->512 objective error too large");
+    assert!(err < tol, "cross-precision restart 256->512 objective error too large");
 }
