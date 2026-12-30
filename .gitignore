@@ -7,4 +7,3 @@ __pycache__/
 /benchmark/
 /docs/archive/
 
-gpu/crates/sdpx-gpu/target/

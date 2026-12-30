@@ -1,6 +1,5 @@
 [workspace]
 members = ["crates/solver", "crates/ffi", "crates/arithmetic", "crates/pmp"]
-exclude = ["gpu/crates/sdpx-gpu"]
 resolver = "2"
 
 [profile.dev]
