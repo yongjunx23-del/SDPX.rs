@@ -192,7 +192,8 @@ fn core_sampled_psd_and_real_hermitian_ore_bits256() {
     let mut s_samp =
         DefaultSolver::new_sampled(&p_s, &q_s, &a_lin, &b_s, &cones_s, vec![blk], st.clone())
             .unwrap();
-    assert_eq!(s_samp.data.linear_A().size(), (3, 2));
+    let a_lin_ref = s_samp.data.linear_A();
+    assert_eq!((a_lin_ref.m, a_lin_ref.n), (3, 2));
     s_samp.solve();
     assert_eq!(s_samp.solution.status, SolverStatus::Solved);
     assert!((s_samp.solution.obj_val - two).abs().to_f64().unwrap() < 1e-25);

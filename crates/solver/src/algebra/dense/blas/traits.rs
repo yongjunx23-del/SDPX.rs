@@ -81,16 +81,19 @@ impl XsyevrScalar for f64 {
         abstol: Self, m: &mut i32, w: &mut [Self], z: &mut [Self], ldz: i32, isuppz: &mut [i32],
         work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32, info: &mut i32,
     ) {
-        let wantz = matches!(jobz, b'V' | b'v');
-        if !matches!(jobz, b'N' | b'n' | b'V' | b'v') {
+        let jobz = jobz.to_ascii_uppercase();
+        let range = range.to_ascii_uppercase();
+        let uplo = uplo.to_ascii_uppercase();
+        let wantz = jobz == b'V';
+        if jobz != b'N' && jobz != b'V' {
             *info = -1;
             return;
         }
-        if !matches!(range, b'A' | b'a' | b'V' | b'v' | b'I' | b'i') {
+        if !matches!(range, b'A' | b'V' | b'I') {
             *info = -2;
             return;
         }
-        if !matches!(uplo, b'L' | b'l' | b'U' | b'u') {
+        if uplo != b'L' && uplo != b'U' {
             *info = -3;
             return;
         }
@@ -98,28 +101,78 @@ impl XsyevrScalar for f64 {
             *info = -4;
             return;
         }
-        let nu = n as usize;
         if !blas_mat_ok(a.len(), n, n, lda) {
             *info = -6;
             return;
         }
+        if range == b'V' && !(vu > vl) {
+            *info = -8;
+            return;
+        }
+        if range == b'I' {
+            if n == 0 {
+                if il != 1 {
+                    *info = -9;
+                    return;
+                }
+                if iu != 0 {
+                    *info = -10;
+                    return;
+                }
+            } else {
+                if il < 1 || il > n {
+                    *info = -9;
+                    return;
+                }
+                if iu < il || iu > n {
+                    *info = -10;
+                    return;
+                }
+            }
+        }
+        let min_ldz = if wantz { n.max(1) } else { 1 };
+        if ldz < min_ldz {
+            *info = -15;
+            return;
+        }
         let lquery = lwork == -1 || liwork == -1;
-        if lwork < -1 || lwork == 0 || (lwork == -1 && work.is_empty()) || (lwork > 0 && work.len() < lwork as usize) {
+        let min_lwork = if n <= 1 {
+            Some(1i32)
+        } else {
+            26i32.checked_mul(n)
+        };
+        let min_liwork = if n <= 1 {
+            Some(1i32)
+        } else {
+            10i32.checked_mul(n)
+        };
+        if lwork == -1 {
+            if work.is_empty() {
+                *info = -18;
+                return;
+            }
+        } else if min_lwork.is_none_or(|mw| lwork < mw) || work.len() < lwork as usize {
             *info = -18;
             return;
         }
-        if liwork < -1 || liwork == 0 || (liwork == -1 && iwork.is_empty()) || (liwork > 0 && iwork.len() < liwork as usize) {
+        if liwork == -1 {
+            if iwork.is_empty() {
+                *info = -20;
+                return;
+            }
+        } else if min_liwork.is_none_or(|mi| liwork < mi) || iwork.len() < liwork as usize {
             *info = -20;
             return;
         }
+        let nu = n as usize;
         if !lquery {
             if w.len() < nu {
                 *info = -13;
                 return;
             }
             if wantz {
-                let z_cols = if matches!(range, b'I' | b'i') && il >= 1 && iu >= il && iu <= n {
-                    iu - il + 1
+                let z_cols = if range == b'I' {
+                    if n == 0 { 0 } else { iu - il + 1 }
                 } else {
                     n
                 };
@@ -131,9 +184,6 @@ impl XsyevrScalar for f64 {
                     *info = -16;
                     return;
                 }
-            } else if ldz < 1 {
-                *info = -15;
-                return;
             }
         }
         unsafe {
@@ -395,11 +445,13 @@ impl XgesvdScalar for f64 {
         s: &mut [Self], u: &mut [Self], ldu: i32, vt: &mut [Self], ldvt: i32,
         work: &mut [Self], lwork: i32, info: &mut i32,
     ) {
-        if !matches!(jobu, b'A' | b'a' | b'S' | b's' | b'O' | b'o' | b'N' | b'n') {
+        let jobu = jobu.to_ascii_uppercase();
+        let jobvt = jobvt.to_ascii_uppercase();
+        if !matches!(jobu, b'A' | b'S' | b'O' | b'N') {
             *info = -1;
             return;
         }
-        if !matches!(jobvt, b'A' | b'a' | b'S' | b's' | b'O' | b'o' | b'N' | b'n') {
+        if !matches!(jobvt, b'A' | b'S' | b'O' | b'N') || (jobu == b'O' && jobvt == b'O') {
             *info = -2;
             return;
         }
@@ -415,41 +467,59 @@ impl XgesvdScalar for f64 {
             *info = -6;
             return;
         }
-        if lwork < -1 || lwork == 0 || (lwork == -1 && work.is_empty()) || (lwork > 0 && work.len() < lwork as usize) {
+        let min_mn = m.min(n);
+        let max_mn = m.max(n);
+        let min_ldu = if matches!(jobu, b'A' | b'S') { m.max(1) } else { 1 };
+        if ldu < min_ldu {
+            *info = -9;
+            return;
+        }
+        let min_ldvt = match jobvt {
+            b'A' => n.max(1),
+            b'S' => min_mn.max(1),
+            _ => 1,
+        };
+        if ldvt < min_ldvt {
+            *info = -11;
+            return;
+        }
+        // Standard LAPACK DGESVD algorithmic minimum: max(1, 3*min(m,n) + max(m,n), 5*min(m,n)).
+        let min_lwork = if min_mn == 0 {
+            Some(1i32)
+        } else {
+            let t1 = 3i32.checked_mul(min_mn).and_then(|v| v.checked_add(max_mn));
+            let t2 = 5i32.checked_mul(min_mn);
+            t1.zip(t2).map(|(a, b)| 1i32.max(a).max(b))
+        };
+        if lwork == -1 {
+            if work.is_empty() {
+                *info = -13;
+                return;
+            }
+        } else if min_lwork.is_none_or(|mw| lwork < mw) || work.len() < lwork as usize {
             *info = -13;
             return;
         }
-        let min_mn = m.min(n);
         if lwork != -1 {
             if s.len() < min_mn as usize {
                 *info = -7;
                 return;
             }
             let u_cols = match jobu {
-                b'A' | b'a' => m,
-                b'S' | b's' => min_mn,
+                b'A' => m,
+                b'S' => min_mn,
                 _ => 0,
             };
-            if u_cols > 0 {
-                if !blas_mat_ok(u.len(), m, u_cols, ldu) {
-                    *info = -9;
-                    return;
-                }
-            } else if ldu < 1 {
+            if u_cols > 0 && !blas_mat_ok(u.len(), m, u_cols, ldu) {
                 *info = -9;
                 return;
             }
             let vt_rows = match jobvt {
-                b'A' | b'a' => n,
-                b'S' | b's' => min_mn,
+                b'A' => n,
+                b'S' => min_mn,
                 _ => 0,
             };
-            if vt_rows > 0 {
-                if !blas_mat_ok(vt.len(), vt_rows, n, ldvt) {
-                    *info = -11;
-                    return;
-                }
-            } else if ldvt < 1 {
+            if vt_rows > 0 && !blas_mat_ok(vt.len(), vt_rows, n, ldvt) {
                 *info = -11;
                 return;
             }
@@ -601,11 +671,13 @@ impl XgemmScalar for f64 {
         lda: i32, b: &[Self], ldb: i32, beta: Self, c: &mut [Self], ldc: i32,
         pool: &rayon::ThreadPool, column_tile: usize,
     ) {
-        assert!(matches!(transa, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
-        assert!(matches!(transb, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        let transa = transa.to_ascii_uppercase();
+        let transb = transb.to_ascii_uppercase();
+        assert!(matches!(transa, b'N' | b'T' | b'C'));
+        assert!(matches!(transb, b'N' | b'T' | b'C'));
         assert!(m >= 0 && n >= 0 && k >= 0);
-        let (ra, ca) = if matches!(transa, b'N' | b'n') { (m, k) } else { (k, m) };
-        let (rb, cb) = if matches!(transb, b'N' | b'n') { (k, n) } else { (n, k) };
+        let (ra, ca) = if transa == b'N' { (m, k) } else { (k, m) };
+        let (rb, cb) = if transb == b'N' { (k, n) } else { (n, k) };
         assert!(blas_mat_ok(a.len(), ra, ca, lda));
         assert!(blas_mat_ok(b.len(), rb, cb, ldb));
         assert!(blas_mat_ok(c.len(), m, n, ldc));
@@ -623,7 +695,7 @@ impl XgemmScalar for f64 {
         }
         use rayon::prelude::*;
         let tile = column_tile.clamp(32, 64);
-        let b_no_trans = transb == b'N' || transb == b'n';
+        let b_no_trans = transb == b'N';
         pool.install(|| {
             c[..ldc_u * nu]
                 .par_chunks_mut(tile * ldc_u)
@@ -713,10 +785,12 @@ impl XsyrkScalar for f64 {
         a: &[Self], lda: i32, beta: Self, c: &mut [Self], ldc: i32,
         pool: &rayon::ThreadPool, column_tile: usize,
     ) {
-        assert!(matches!(uplo, b'L' | b'l' | b'U' | b'u'));
-        assert!(matches!(trans, b'N' | b'n' | b'T' | b't' | b'C' | b'c'));
+        let uplo = uplo.to_ascii_uppercase();
+        let trans = trans.to_ascii_uppercase();
+        assert!(matches!(uplo, b'L' | b'U'));
+        assert!(matches!(trans, b'N' | b'T' | b'C'));
         assert!(n >= 0 && k >= 0);
-        let (ra, ca) = if matches!(trans, b'N' | b'n') { (n, k) } else { (k, n) };
+        let (ra, ca) = if trans == b'N' { (n, k) } else { (k, n) };
         assert!(blas_mat_ok(a.len(), ra, ca, lda));
         assert!(blas_mat_ok(c.len(), n, n, ldc));
         if n == 0 {
@@ -727,14 +801,14 @@ impl XsyrkScalar for f64 {
         if pool.current_num_threads() <= 1
             || nu < 128
             || (nu as u128) * (nu as u128) * (ku as u128) < 128u128 * 128 * 128
-            || (uplo != b'U' && uplo != b'u')
+            || uplo != b'U'
             || c.len() < ldc_u.saturating_mul(nu)
         {
             return Self::xsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
         }
         use rayon::prelude::*;
         let tile = column_tile.clamp(32, 64);
-        let is_nt = trans == b'N' || trans == b'n';
+        let is_nt = trans == b'N';
         let (ta, tb) = if is_nt { (b'N', b'T') } else { (b'T', b'N') };
         pool.install(|| {
             c[..ldc_u * nu]
