@@ -6,3 +6,5 @@ __pycache__/
 # Benchmark suites, inputs and archived plans stay local (not published).
 /benchmark/
 /docs/archive/
+
+gpu/crates/sdpx-gpu/target/
