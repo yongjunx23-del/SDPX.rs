@@ -84,13 +84,22 @@ SDPXG_HD KaratsubaDigits split_karatsuba_14(uint32_t v, uint32_t p) {
     return {(int8_t)lo, (int8_t)hi, (int8_t)(lo + hi)};
 }
 
-// Exact Karatsuba 3-product recombination mod p (using signed 64-bit intermediates)
-SDPXG_HD uint32_t combine_karatsuba_14(int32_t raw0, int32_t raw1, int32_t raw2, uint32_t p) {
+// Exact signed modulo `v mod p` in [0, p-1] using IEEE-754 double reciprocal.
+// Bit-exact for all |v| < 2^52 and 1 <= p <= 16384 (replaces slow 64-bit GPU %).
+SDPXG_HD uint32_t mod_d_i64(int64_t v, uint32_t p, double inv_p) {
+    double q = rint((double)v * inv_p);
+    int64_t r = v - (int64_t)q * (int64_t)p;
+    if (r < 0) r += (int64_t)p;
+    if (r >= (int64_t)p) r -= (int64_t)p;
+    return (uint32_t)r;
+}
+
+// Exact Karatsuba 3-product recombination mod p using double reciprocal (|v| < 2^46 < 2^52)
+SDPXG_HD uint32_t combine_karatsuba_14(int32_t raw0, int32_t raw1, int32_t raw2, uint32_t p, double inv_p) {
     int64_t c0 = raw0, c1 = raw1, c2 = raw2;
     int64_t mid = c2 - c0 - c1;
     int64_t v = c0 + (mid << 7) + (c1 << 14);
-    int64_t r = v % (int64_t)p;
-    return (uint32_t)(r < 0 ? r + (int64_t)p : r);
+    return mod_d_i64(v, p, inv_p);
 }
 
 // === Fast 32-bit Barrett Reduction (for m <= 16384) ===
@@ -295,6 +304,7 @@ struct MpRnsPlan {
     std::vector<uint32_t> mod1;
     std::vector<uint32_t> mod2;
     std::vector<uint32_t> all_mods;     // [mod1..., mod2...]
+    std::vector<double>   inv_mods;     // 1.0 / (double)all_mods[j] for exact mod_d_i64 & CRT quotient
     std::vector<uint64_t> child_rho;    // floor(2^64 / m_j)
     std::vector<uint32_t> crt_inv;      // (M / m_j)^{-1} mod m_j
     std::vector<uint64_t> M_prod;       // [crt_words] little-endian
@@ -392,12 +402,14 @@ inline MpRnsPlan build_mp_rns_plan(int prec_bits, int k_rows, int extra_bits = 2
     plan.M_prod = M;
     plan.M_half = big_div_u32(M, 2u, plan.crt_words);
 
+    plan.inv_mods.resize(plan.total_mods);
     plan.child_rho.resize(plan.total_mods);
     plan.crt_inv.resize(plan.total_mods);
     plan.Mi_table.resize((size_t)plan.total_mods * plan.crt_words, 0ULL);
 
     for (int j = 0; j < plan.total_mods; ++j) {
         uint32_t m = plan.all_mods[j];
+        plan.inv_mods[j] = 1.0 / (double)m;
         plan.child_rho[j] = (m == 256u) ? 0ULL : (uint64_t)(((unsigned __int128)1ULL << 64) / m);
         std::vector<uint64_t> Mj = big_div_u32(plan.M_prod, m, plan.crt_words);
         uint32_t mj_mod = big_mod_u32(Mj, m);

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <mutex>
 #include <vector>
 
 #define SDPXG_CHECK_CUDA(call) do { \
@@ -41,6 +42,7 @@ namespace sdpxg {
 
 void DeviceMpPlan::free_all() {
     if (d_all_mods)  { cudaFree(d_all_mods);  d_all_mods = nullptr; }
+    if (d_inv_mods)  { cudaFree(d_inv_mods);  d_inv_mods = nullptr; }
     if (d_child_rho) { cudaFree(d_child_rho); d_child_rho = nullptr; }
     if (d_crt_inv)   { cudaFree(d_crt_inv);   d_crt_inv = nullptr; }
     if (d_M_prod)    { cudaFree(d_M_prod);    d_M_prod = nullptr; }
@@ -59,41 +61,60 @@ int DeviceMpPlan::upload_from(const MpRnsPlan& h) {
     crt_words = h.crt_words;
     n_groups = (int)h.groups.size();
 
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_all_mods,  (size_t)total_mods * sizeof(uint32_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_child_rho, (size_t)total_mods * sizeof(uint64_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_crt_inv,   (size_t)total_mods * sizeof(uint32_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_M_prod,    (size_t)crt_words * sizeof(uint64_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_M_half,    (size_t)crt_words * sizeof(uint64_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_Mi_table,  (size_t)total_mods * crt_words * sizeof(uint64_t)));
-    SDPXG_CHECK_CUDA(cudaMalloc(&d_groups,    (size_t)n_groups * sizeof(SuperModGroup)));
+    auto fail_cleanup = [&]() -> int { free_all(); return SDPXG_CUDA_ERROR; };
+    if (cudaMalloc(&d_all_mods,  (size_t)total_mods * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_inv_mods,  (size_t)total_mods * sizeof(double)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_child_rho, (size_t)total_mods * sizeof(uint64_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_crt_inv,   (size_t)total_mods * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_M_prod,    (size_t)crt_words * sizeof(uint64_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_M_half,    (size_t)crt_words * sizeof(uint64_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_Mi_table,  (size_t)total_mods * crt_words * sizeof(uint64_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&d_groups,    (size_t)n_groups * sizeof(SuperModGroup)) != cudaSuccess) return fail_cleanup();
 
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_all_mods,  h.all_mods.data(),  (size_t)total_mods * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_child_rho, h.child_rho.data(), (size_t)total_mods * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_crt_inv,   h.crt_inv.data(),   (size_t)total_mods * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_M_prod,    h.M_prod.data(),    (size_t)crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_M_half,    h.M_half.data(),    (size_t)crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_Mi_table,  h.Mi_table.data(),  (size_t)total_mods * crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    SDPXG_CHECK_CUDA(cudaMemcpy(d_groups,    h.groups.data(),    (size_t)n_groups * sizeof(SuperModGroup), cudaMemcpyHostToDevice));
+    if (cudaMemcpy(d_all_mods,  h.all_mods.data(),  (size_t)total_mods * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_inv_mods,  h.inv_mods.data(),  (size_t)total_mods * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_child_rho, h.child_rho.data(), (size_t)total_mods * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_crt_inv,   h.crt_inv.data(),   (size_t)total_mods * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_M_prod,    h.M_prod.data(),    (size_t)crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_M_half,    h.M_half.data(),    (size_t)crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_Mi_table,  h.Mi_table.data(),  (size_t)total_mods * crt_words * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
+    if (cudaMemcpy(d_groups,    h.groups.data(),    (size_t)n_groups * sizeof(SuperModGroup), cudaMemcpyHostToDevice) != cudaSuccess) return fail_cleanup();
     return SDPXG_OK;
 }
 
 int RnsContext::init() {
+    int dev = 0;
+    SDPXG_CHECK_CUDA(cudaGetDevice(&dev));
+    if (lt && device_id != dev) {
+        // Never reuse device-specific allocations/handles/plans across different CUDA devices.
+        destroy();
+        SDPXG_CHECK_CUDA(cudaSetDevice(dev));
+    }
     if (!lt) {
-        int dev = 0;
-        cudaGetDevice(&dev);
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             sm_major = prop.major;
             sm_minor = prop.minor;
         }
         SDPXG_CHECK_LT(cublasLtCreate(&lt));
-        SDPXG_CHECK_CUDA(cudaMalloc(&lt_workspace, lt_workspace_bytes));
-        SDPXG_CHECK_CUDA(cudaMalloc(&d_repair_cnt, sizeof(int)));
+        if (cudaMalloc(&lt_workspace, lt_workspace_bytes) != cudaSuccess ||
+            cudaMalloc(&d_repair_cnt, sizeof(int)) != cudaSuccess) {
+            destroy();
+            return SDPXG_CUDA_ERROR;
+        }
+        device_id = dev;
     }
     return SDPXG_OK;
 }
 
 void RnsContext::destroy() {
+    int prev_dev = -1;
+    bool switched = false;
+    if (device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id) {
+        if (cudaSetDevice(device_id) == cudaSuccess) switched = true;
+    }
+    for (auto& kv : lt_plans) kv.second.destroy();
+    lt_plans.clear();
     for (auto& kv : mp_plans) kv.second.free_all();
     mp_plans.clear();
     if (d_ea)         { cudaFree(d_ea);         d_ea = nullptr;         cap_ea = 0; }
@@ -108,6 +129,8 @@ void RnsContext::destroy() {
     if (d_Cres)       { cudaFree(d_Cres);       d_Cres = nullptr;       cap_Cres = 0; }
     if (lt_workspace) { cudaFree(lt_workspace); lt_workspace = nullptr; }
     if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+    device_id = -1;
+    if (switched) cudaSetDevice(prev_dev);
 }
 
 int RnsContext::get_mp_plan(int prec_bits, int k_rows, const DeviceMpPlan*& out_plan) {
@@ -125,12 +148,20 @@ int RnsContext::get_mp_plan(int prec_bits, int k_rows, const DeviceMpPlan*& out_
     dp.k_cap = k_bucket;
     int rc = dp.upload_from(host_plan);
     if (rc != SDPXG_OK) return rc;
-    auto ins = mp_plans.emplace(key, dp);
+    auto ins = mp_plans.emplace(key, std::move(dp));
     out_plan = &ins.first->second;
     return SDPXG_OK;
 }
 
-static RnsContext g_default_ctx;
+static std::unordered_map<int, RnsContext> g_default_ctx_by_dev;
+static std::mutex g_default_ctx_mtx;
+
+static int get_default_ctx_for_current_device(RnsContext*& out_ctx) {
+    int dev = 0;
+    SDPXG_CHECK_CUDA(cudaGetDevice(&dev));
+    out_ctx = &g_default_ctx_by_dev[dev];
+    return SDPXG_OK;
+}
 
 // ============================================================================
 // 1. Exact IEEE-754 FP64 Ozaki-II Kernels (Fused Encode -> COL32/COL4 + Direct CRT)
@@ -375,7 +406,158 @@ __global__ void crt_fp64_from_res_kernel(
     else                C_out[out_idx] = res_val;
 }
 
-// Certified exact 128-bit GPU dot-product repair for flagged wide-dynamic-range FP64 entries
+// ============================================================================
+// Exact Kulisch Superaccumulator (IEEE-754 FP64) & Exact Sliding-Window
+// Superaccumulator (MpFloat<L>) for Certified Zero-Error Dot-Product Repair
+// ============================================================================
+
+SDPXG_HD uint64_t f64_to_u64_bits(double x) {
+#ifdef __CUDA_ARCH__
+    return (uint64_t)__double_as_longlong(x);
+#else
+    uint64_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    return u;
+#endif
+}
+
+SDPXG_HD double u64_bits_to_f64(uint64_t u) {
+#ifdef __CUDA_ARCH__
+    return __longlong_as_double((long long)u);
+#else
+    double x = 0.0;
+    std::memcpy(&x, &u, sizeof(x));
+    return x;
+#endif
+}
+
+SDPXG_HD uint64_t kulisch_get_bit(const uint64_t* acc, int nw, int bit) {
+    if (bit < 0 || bit >= nw * 64) return 0ULL;
+    return (acc[bit >> 6] >> (bit & 63)) & 1ULL;
+}
+
+SDPXG_HD bool kulisch_any_below(const uint64_t* acc, int bit) {
+    if (bit <= 0) return false;
+    int fw = bit >> 6;
+    int rem = bit & 63;
+    uint64_t any = 0;
+    for (int i = 0; i < fw; ++i) any |= acc[i];
+    if (rem > 0) any |= (acc[fw] & ((1ULL << rem) - 1ULL));
+    return any != 0;
+}
+
+SDPXG_HD uint64_t kulisch_extract_bits(const uint64_t* acc, int nw, int lo_bit, int width) {
+    uint64_t out = 0;
+    for (int b = 0; b < width; ++b) {
+        out |= kulisch_get_bit(acc, nw, lo_bit + b) << b;
+    }
+    return out;
+}
+
+// 100% Kulisch-exact IEEE-754 binary64 dot product (single round-to-nearest-even).
+// Covers full product bit-exponent range [-2148, +2048) with 256 bits of overflow headroom.
+SDPXG_HD_NOINLINE double exact_dot_f64_impl(int K, const double* rowA, const double* rowB) {
+    constexpr int BASE = -2176; // -34 * 64
+    constexpr int NW = 70;      // 4480 bits covering [-2176, +2304)
+    uint64_t acc[NW];
+    for (int i = 0; i < NW; ++i) acc[i] = 0ULL;
+
+    bool has_nf = false;
+    double nf_val = 0.0;
+
+    for (int k = 0; k < K; ++k) {
+        double a = rowA[k], b = rowB[k];
+        if (!isfinite(a) || !isfinite(b)) {
+            nf_val = has_nf ? (nf_val + a * b) : (a * b);
+            has_nf = true;
+            continue;
+        }
+        if (a == 0.0 || b == 0.0) continue;
+
+        uint64_t ua = f64_to_u64_bits(a);
+        uint64_t ub = f64_to_u64_bits(b);
+        bool neg = ((ua ^ ub) >> 63) != 0;
+        int eba = (int)((ua >> 52) & 0x7FFULL);
+        int ebb = (int)((ub >> 52) & 0x7FFULL);
+        uint64_t ma = (eba == 0) ? (ua & ((1ULL << 52) - 1ULL)) : ((1ULL << 52) | (ua & ((1ULL << 52) - 1ULL)));
+        uint64_t mb = (ebb == 0) ? (ub & ((1ULL << 52) - 1ULL)) : ((1ULL << 52) | (ub & ((1ULL << 52) - 1ULL)));
+        int ea = (eba == 0) ? -1074 : (eba - 1075);
+        int eb = (ebb == 0) ? -1074 : (ebb - 1075);
+
+        uint64_t lo = ma * mb;
+        uint64_t hi = umul64_hi(ma, mb);
+        int bit_pos = (ea + eb) - BASE; // in [28, 4118]
+        int w = bit_pos >> 6;           // in [0, 64]
+        int s = bit_pos & 63;
+
+        uint64_t v0 = lo << s;
+        uint64_t v1 = (s == 0) ? hi : ((lo >> (64 - s)) | (hi << s));
+        uint64_t v2 = (s == 0) ? 0ULL : (hi >> (64 - s));
+
+        if (!neg) {
+            uint64_t c = 0;
+            acc[w]     = addc64(acc[w],     v0, c);
+            acc[w + 1] = addc64(acc[w + 1], v1, c);
+            acc[w + 2] = addc64(acc[w + 2], v2, c);
+            for (int t = w + 3; t < NW && c != 0; ++t) acc[t] = addc64(acc[t], 0ULL, c);
+        } else {
+            uint64_t br = 0;
+            acc[w]     = subb64(acc[w],     v0, br);
+            acc[w + 1] = subb64(acc[w + 1], v1, br);
+            acc[w + 2] = subb64(acc[w + 2], v2, br);
+            for (int t = w + 3; t < NW && br != 0; ++t) acc[t] = subb64(acc[t], 0ULL, br);
+        }
+    }
+
+    if (has_nf) return nf_val;
+
+    bool neg = (acc[NW - 1] >> 63) != 0;
+    if (neg) {
+        uint64_t c = 1;
+        for (int i = 0; i < NW; ++i) acc[i] = addc64(~acc[i], 0ULL, c);
+    }
+
+    int top = NW - 1;
+    while (top >= 0 && acc[top] == 0ULL) --top;
+    if (top < 0) return 0.0;
+
+    int msb = top * 64 + (63 - clz64_nonzero(acc[top]));
+    int exp2 = BASE + msb;
+    uint64_t sign_bit = neg ? (1ULL << 63) : 0ULL;
+
+    if (exp2 > 1023) {
+        return u64_bits_to_f64(sign_bit | (0x7FFULL << 52));
+    }
+    if (exp2 >= -1022) {
+        uint64_t sig = kulisch_extract_bits(acc, NW, msb - 52, 53);
+        uint64_t rb = kulisch_get_bit(acc, NW, msb - 53);
+        bool sticky = kulisch_any_below(acc, msb - 53);
+        if (rb && (sticky || (sig & 1ULL))) {
+            sig += 1ULL;
+            if (sig == (1ULL << 53)) {
+                sig >>= 1;
+                exp2 += 1;
+                if (exp2 > 1023) return u64_bits_to_f64(sign_bit | (0x7FFULL << 52));
+            }
+        }
+        uint64_t biased = (uint64_t)(exp2 + 1023);
+        return u64_bits_to_f64(sign_bit | (biased << 52) | (sig & ((1ULL << 52) - 1ULL)));
+    }
+    // Subnormal range (or exact underflow to 0.0): LSB of 2^{-1074} sits at bit (-1074 - BASE) = 1102
+    constexpr int SUB_LSB = -1074 - BASE;
+    uint64_t sig = kulisch_extract_bits(acc, NW, SUB_LSB, 52);
+    uint64_t rb = kulisch_get_bit(acc, NW, SUB_LSB - 1);
+    bool sticky = kulisch_any_below(acc, SUB_LSB - 1);
+    if (rb && (sticky || (sig & 1ULL))) {
+        sig += 1ULL;
+    }
+    if (sig >= (1ULL << 52)) {
+        return u64_bits_to_f64(sign_bit | (1ULL << 52));
+    }
+    return u64_bits_to_f64(sign_bit | sig);
+}
+
+// Certified Kulisch-exact GPU dot-product repair for flagged wide-dynamic-range FP64 entries
 __global__ void repair_exact_dot_f64_kernel(
     int M, int N, int K,
     const double* __restrict__ A, int ldA,
@@ -391,14 +573,7 @@ __global__ void repair_exact_dot_f64_kernel(
 
     const double* rowA = A + (size_t)i * ldA;
     const double* rowB = B + (size_t)j * ldB;
-    MpFloat<2> acc = MpFloat<2>::zero(false);
-    for (int k = 0; k < K; ++k) {
-        double a = rowA[k], b = rowB[k];
-        if (a != 0.0 && b != 0.0) {
-            acc = mp_add(acc, mp_mul(MpFloat<2>::from_double(a), MpFloat<2>::from_double(b)));
-        }
-    }
-    double res_val = acc.to_double();
+    double res_val = exact_dot_f64_impl(K, rowA, rowB);
     size_t out_idx = (size_t)i * ldC + (size_t)j;
     if (accumulate_sub) C_out[out_idx] -= res_val;
     else                C_out[out_idx] = res_val;
@@ -445,6 +620,7 @@ __global__ void row_max_exp_mp_kernel(int M, int K, const MpFloat<L>* __restrict
 template <int L>
 __global__ void encode_mp_fused_kernel(
     int M, int K, int M_pad, int K_pad, int k_offset,
+    int keep_limbs,
     const MpFloat<L>* __restrict__ A, int ldA,
     const int* __restrict__ e_row,
     uint32_t* __restrict__ row_lossy,
@@ -464,27 +640,46 @@ __global__ void encode_mp_fused_kernel(
     bool neg = false;
     bool nonzero = false;
 
+    int low_w = L - keep_limbs;
     if (i < M && k_glob < K) {
         int er = e_row[i];
         MpFloat<L> x = A[(size_t)i * ldA + k_glob];
         if (!x.is_finite()) {
             atomicOr(&row_lossy[i], 3u);
         } else if (er > (INT32_MIN + 2048) && x.is_reg()) {
+            int64_t eff_bits = 64LL * keep_limbs;
             int64_t shift = (int64_t)er - (int64_t)x.exp; // >= 0
-            if (shift < 64 * L) {
+            int64_t total_shift = shift + 64LL * low_w;
+            if (shift < eff_bits) {
                 UInt<L> raw;
                 for (int w = 0; w < L; ++w) raw.w[w] = x.limbs[w];
+                // Align directly to `eff_bits` fixed-point precision (stored in limbs [low_w .. L-1]).
                 mag = shift_right_to<L, L>(raw, (int)shift);
-                if (shift > 0 && any_low_bits(raw, (int)shift)) {
+                if (total_shift > 0 && any_low_bits(raw, (int)total_shift)) {
                     atomicOr(&row_lossy[i], 1u);
                 }
-                // Round-to-nearest on discarded tail bit if shift > 0
-                if (shift > 0 && test_bit(raw, (int)shift - 1)) {
-                    bool st = any_low_bits(raw, (int)shift - 1);
-                    if (st || (mag.w[0] & 1ULL)) uinc(mag);
+                if (total_shift > 0 && test_bit(raw, (int)total_shift - 1)) {
+                    bool st = any_low_bits(raw, (int)total_shift - 1);
+                    if (st || (mag.w[low_w] & 1ULL)) {
+                        // Increment kept slice `mag.w[low_w .. L-1]`
+                        uint64_t c = 1ULL;
+                        for (int w = low_w; w < L && c; ++w) {
+                            uint64_t nv = mag.w[w] + c;
+                            c = (nv < mag.w[w]) ? 1ULL : 0ULL;
+                            mag.w[w] = nv;
+                        }
+                        if (c != 0ULL) {
+                            // Overflow of kept fixed-point slice: force exact repair path.
+                            for (int w = low_w; w < L; ++w) mag.w[w] = 0ULL;
+                            atomicOr(&row_lossy[i], 3u);
+                        }
+                    }
                 }
                 neg = x.is_neg();
-                nonzero = !mag.is_zero();
+                nonzero = false;
+                for (int w = low_w; w < L; ++w) {
+                    if (mag.w[w] != 0ULL) { nonzero = true; break; }
+                }
                 if (!nonzero) atomicOr(&row_lossy[i], 3u);
             } else {
                 // Nonzero regular entry vanished completely under row max exponent!
@@ -518,11 +713,11 @@ __global__ void encode_mp_fused_kernel(
         return;
     }
 
-    // 2-level super-modulus reduction: O(L * n_groups) 64-bit mulhi ops (ZERO device division!)
+    // 2-level super-modulus reduction: O(keep_limbs * n_groups) 64-bit mulhi ops (ZERO device division!)
     for (int g = 0; g < n_groups; ++g) {
         SuperModGroup grp = groups[g];
         uint64_t rem = 0;
-        for (int w = L - 1; w >= 0; --w) {
+        for (int w = L - 1; w >= low_w; --w) {
             rem = supermod_step(rem, mag.w[w], grp.G, grp.mu_u, grp.mu_v);
         }
         for (uint32_t off = 0; off < grp.count; ++off) {
@@ -544,10 +739,12 @@ __global__ void encode_mp_fused_kernel(
 }
 
 // Fused COL32-unpack + Karatsuba 3-product recombination + panel modular accumulation
+// Uses float64 reciprocal `mod_d_i64` instead of slow 64-bit GPU integer division (%).
 __global__ void accum_mp_panel_res_kernel(
     int M, int N, int M_pad, int N_pad,
     int n_mod1, int total_mods,
     const uint32_t* __restrict__ all_mods,
+    const double* __restrict__ inv_mods,
     const int32_t* __restrict__ C_imma,
     bool is_col32,
     bool first_panel,
@@ -564,21 +761,21 @@ __global__ void accum_mp_panel_res_kernel(
         : ((size_t)j * (size_t)M_pad + (size_t)i);
 
     uint32_t m = all_mods[m_idx];
+    double inv_m = inv_mods[m_idx];
     uint32_t r;
     if (m_idx < n_mod1) {
         int32_t raw = C_imma[(size_t)m_idx * imma_slice + src_off];
         if (m == 256u) {
             r = (uint32_t)raw & 255u;
         } else {
-            int64_t rem = (int64_t)raw % (int64_t)m;
-            r = (uint32_t)(rem < 0 ? rem + (int64_t)m : rem);
+            r = mod_d_i64((int64_t)raw, m, inv_m);
         }
     } else {
         int base = n_mod1 + 3 * (m_idx - n_mod1);
         int32_t raw0 = C_imma[(size_t)(base + 0) * imma_slice + src_off];
         int32_t raw1 = C_imma[(size_t)(base + 1) * imma_slice + src_off];
         int32_t raw2 = C_imma[(size_t)(base + 2) * imma_slice + src_off];
-        r = combine_karatsuba_14(raw0, raw1, raw2, m);
+        r = combine_karatsuba_14(raw0, raw1, raw2, m, inv_m);
     }
 
     size_t dst_idx = (size_t)m_idx * (size_t)M * (size_t)N + (size_t)i * (size_t)N + (size_t)j;
@@ -591,13 +788,16 @@ __global__ void accum_mp_panel_res_kernel(
     }
 }
 
-// Pure-integer multi-word GPU CRT reconstruction from canonical residues C_res -> exact MpFloat<L>!
-// Template MAX_W caps stack/register word array cleanly (`MAX_W = 2*L + 4`, sufficient for all precisions 128..2048).
+// Truncated High-Word Centered GPU CRT (`crt_guard_bits = 128`) with provably exact
+// carry-uncertainty verification and inline full-width fallback.
+// Eliminates per-prime `M_prod` subtraction AND cuts limb work by ~4-5x for L >= 4.
 template <int L, int MAX_W>
 __global__ void crt_mp_from_res_kernel(
     int M, int N,
     int total_mods, int crt_words,
+    int effective_prec_bits,
     const uint32_t* __restrict__ all_mods,
+    const double* __restrict__ inv_mods,
     const uint32_t* __restrict__ crt_inv,
     const uint64_t* __restrict__ M_prod,
     const uint64_t* __restrict__ M_half,
@@ -632,58 +832,156 @@ __global__ void crt_mp_from_res_kernel(
 
     MpFloat<L> val = MpFloat<L>::zero(false);
     if (ea > (INT32_MIN + 2048) && eb > (INT32_MIN + 2048)) {
-        uint64_t acc[MAX_W];
-        for (int w = 0; w < crt_words; ++w) acc[w] = 0ULL;
-
         size_t res_stride = (size_t)M * (size_t)N;
+        int64_t exp2_base = (int64_t)ea + (int64_t)eb - 2LL * (int64_t)effective_prec_bits;
 
+        // Pass 1: compute exact centered quotient `q = llrint(sum t_s / m_s)` using double reciprocal.
+        double frac = 0.0;
         for (int s = 0; s < total_mods; ++s) {
             uint32_t m = all_mods[s];
+            double inv_m = inv_mods[s];
             uint32_t r = C_res[(size_t)s * res_stride + pos];
-            uint32_t t = (uint32_t)(((uint64_t)r * (uint64_t)crt_inv[s]) % (uint64_t)m);
-            if (t == 0u) continue;
+            uint32_t u = (m == 256u)
+                ? ((r * crt_inv[s]) & 255u)
+                : mod_d_i64((int64_t)r * (int64_t)crt_inv[s], m, inv_m);
+            int32_t ts = (2u * u > m) ? ((int32_t)u - (int32_t)m) : (int32_t)u;
+            frac += (double)ts * inv_m;
+        }
+        int64_t q = llrint(frac);
+        bool q_exact = fabs(frac - (double)q) < 0.25;
 
-            const uint64_t* Mi = Mi_table + (size_t)s * crt_words;
-            uint64_t carry = 0ULL;
-            for (int w = 0; w < crt_words; ++w) {
-                uint64_t a = Mi[w];
-                uint64_t lo = a * (uint64_t)t;
-                uint64_t hi = umul64_hi(a, (uint64_t)t);
-                uint64_t y = lo + acc[w];
-                uint64_t z = y + carry;
-                carry = hi + (uint64_t)(y < lo) + (uint64_t)(z < y);
-                acc[w] = z;
+        // Fast Truncated CRT path: evaluate only top `top_w = L + 2` words (64*L + 128 bits)
+        // when `crt_words > L + 2` and `q_exact`. Certifies zero rounding uncertainty before accepting!
+        constexpr int TOP_CAP = L + 3;
+        bool done_trunc = false;
+        if (q_exact && crt_words > L + 2) {
+            const int top_w = L + 2;
+            const int w_lo = crt_words - top_w;
+            uint64_t pos_a[TOP_CAP];
+            uint64_t neg_a[TOP_CAP];
+            for (int k = 0; k <= top_w; ++k) { pos_a[k] = 0ULL; neg_a[k] = 0ULL; }
+
+            auto accum_term = [&](const uint64_t* src, uint64_t mag_u, bool is_neg_term) {
+                uint64_t* dst = is_neg_term ? neg_a : pos_a;
+                uint64_t carry = 0ULL;
+                for (int k = 0; k < top_w; ++k) {
+                    uint64_t a = src[w_lo + k];
+                    uint64_t lo = a * mag_u;
+                    uint64_t hi = umul64_hi(a, mag_u);
+                    uint64_t y = lo + dst[k];
+                    uint64_t z = y + carry;
+                    carry = hi + (uint64_t)(y < lo) + (uint64_t)(z < y);
+                    dst[k] = z;
+                }
+                dst[top_w] += carry;
+            };
+
+            for (int s = 0; s < total_mods; ++s) {
+                uint32_t m = all_mods[s];
+                double inv_m = inv_mods[s];
+                uint32_t r = C_res[(size_t)s * res_stride + pos];
+                uint32_t u = (m == 256u)
+                    ? ((r * crt_inv[s]) & 255u)
+                    : mod_d_i64((int64_t)r * (int64_t)crt_inv[s], m, inv_m);
+                int32_t ts = (2u * u > m) ? ((int32_t)u - (int32_t)m) : (int32_t)u;
+                if (ts == 0) continue;
+                accum_term(Mi_table + (size_t)s * crt_words,
+                           (uint64_t)(ts < 0 ? -ts : ts), ts < 0);
             }
-            // Conditional subtraction if acc >= M_prod
-            bool ge = true;
-            for (int w = crt_words - 1; w >= 0; --w) {
-                if (acc[w] != M_prod[w]) { ge = (acc[w] > M_prod[w]); break; }
+            if (q != 0) {
+                accum_term(M_prod, (uint64_t)(q < 0 ? -q : q), q > 0);
             }
-            if (ge) {
-                uint64_t br = 0ULL;
-                for (int w = 0; w < crt_words; ++w) {
-                    acc[w] = subb64(acc[w], M_prod[w], br);
+
+            bool neg = false;
+            for (int k = top_w; k >= 0; --k) {
+                if (pos_a[k] != neg_a[k]) { neg = (neg_a[k] > pos_a[k]); break; }
+            }
+            const uint64_t* big = neg ? neg_a : pos_a;
+            const uint64_t* sml = neg ? pos_a : neg_a;
+            uint64_t mag[TOP_CAP];
+            uint64_t br = 0ULL;
+            for (int k = 0; k <= top_w; ++k) {
+                mag[k] = subb64(big[k], sml[k], br);
+            }
+
+            int hi_w = -1;
+            for (int k = top_w; k >= 0; --k) {
+                if (mag[k] != 0ULL) { hi_w = k; break; }
+            }
+            if (hi_w >= L) {
+                int msb = hi_w * 64 + (63 - clz64_nonzero(mag[hi_w]));
+                int rbit = msb - 64 * L;
+                uint64_t c_max = (uint64_t)total_mods * 8192ULL + 1024ULL;
+                bool safe = false;
+                if (rbit >= 64) {
+                    safe = (mag[0] > c_max) && (mag[0] < (~0ULL - c_max));
+                } else if (rbit >= 28) {
+                    uint64_t mask = (1ULL << rbit) - 1ULL;
+                    uint64_t rem_low = mag[0] & mask;
+                    safe = (rem_low > c_max) && (mask - rem_low > c_max);
+                }
+                if (safe) {
+                    UInt<TOP_CAP> Z = UInt<TOP_CAP>::zero();
+                    for (int k = 0; k <= top_w; ++k) Z.w[k] = mag[k];
+                    val = MpFloat<L>::template pack<TOP_CAP>(
+                        neg, Z, exp2_base + 64LL * (int64_t)w_lo, false);
+                    done_trunc = true;
                 }
             }
         }
 
-        // Signed centered lift: if acc > M_half, magnitude = M_prod - acc, neg = true
-        bool neg = false;
-        for (int w = crt_words - 1; w >= 0; --w) {
-            if (acc[w] != M_half[w]) { neg = (acc[w] > M_half[w]); break; }
-        }
-        if (neg) {
-            uint64_t br = 0ULL;
-            for (int w = 0; w < crt_words; ++w) {
-                acc[w] = subb64(M_prod[w], acc[w], br);
-            }
-        }
+        // Exact full-width fallback (for L <= 2 or rare >36-bit cancellation / tie-boundary entries)
+        if (!done_trunc) {
+            uint64_t acc[MAX_W];
+            for (int w = 0; w < crt_words; ++w) acc[w] = 0ULL;
 
-        // Pack `acc[0..crt_words]` into exact MpFloat<L> with single final rounding
-        UInt<MAX_W> Z = UInt<MAX_W>::zero();
-        for (int w = 0; w < crt_words; ++w) Z.w[w] = acc[w];
-        int64_t exp2 = (int64_t)ea + (int64_t)eb - 2LL * (64LL * L);
-        val = MpFloat<L>::template pack<MAX_W>(neg, Z, exp2, false);
+            for (int s = 0; s < total_mods; ++s) {
+                uint32_t m = all_mods[s];
+                double inv_m = inv_mods[s];
+                uint32_t r = C_res[(size_t)s * res_stride + pos];
+                uint32_t t = (m == 256u)
+                    ? ((r * crt_inv[s]) & 255u)
+                    : mod_d_i64((int64_t)r * (int64_t)crt_inv[s], m, inv_m);
+                if (t == 0u) continue;
+
+                const uint64_t* Mi = Mi_table + (size_t)s * crt_words;
+                uint64_t carry = 0ULL;
+                for (int w = 0; w < crt_words; ++w) {
+                    uint64_t a = Mi[w];
+                    uint64_t lo = a * (uint64_t)t;
+                    uint64_t hi = umul64_hi(a, (uint64_t)t);
+                    uint64_t y = lo + acc[w];
+                    uint64_t z = y + carry;
+                    carry = hi + (uint64_t)(y < lo) + (uint64_t)(z < y);
+                    acc[w] = z;
+                }
+                bool ge = true;
+                for (int w = crt_words - 1; w >= 0; --w) {
+                    if (acc[w] != M_prod[w]) { ge = (acc[w] > M_prod[w]); break; }
+                }
+                if (ge) {
+                    uint64_t br = 0ULL;
+                    for (int w = 0; w < crt_words; ++w) {
+                        acc[w] = subb64(acc[w], M_prod[w], br);
+                    }
+                }
+            }
+
+            bool neg = false;
+            for (int w = crt_words - 1; w >= 0; --w) {
+                if (acc[w] != M_half[w]) { neg = (acc[w] > M_half[w]); break; }
+            }
+            if (neg) {
+                uint64_t br = 0ULL;
+                for (int w = 0; w < crt_words; ++w) {
+                    acc[w] = subb64(M_prod[w], acc[w], br);
+                }
+            }
+
+            UInt<MAX_W> Z = UInt<MAX_W>::zero();
+            for (int w = 0; w < crt_words; ++w) Z.w[w] = acc[w];
+            val = MpFloat<L>::template pack<MAX_W>(neg, Z, exp2_base, false);
+        }
 
         if ((la | lb) != 0u) {
             bool need_repair = !val.is_reg() || ((int64_t)val.exp < (int64_t)ea + (int64_t)eb - 20LL);
@@ -701,7 +999,351 @@ __global__ void crt_mp_from_res_kernel(
     else                C_out[out_idx] = val;
 }
 
-// Exact full-precision GPU dot-product repair for flagged wide-dynamic-range MpFloat<L> entries
+// Exact sliding-window `UInt<2*L>` product superaccumulator for `MpFloat<L>` dot products.
+// Zero intermediate product rounding, arbitrary cancellation depth, exact single round-to-nearest-even.
+template <int L>
+SDPXG_HD_NOINLINE MpFloat<L> exact_dot_mp_impl(int K, const MpFloat<L>* rowA, const MpFloat<L>* rowB) {
+    constexpr int P = 64 * L;
+    constexpr int WW = 2 * L + 4; // 2*L product limbs + 256 bits headroom
+    bool has_nf = false;
+    MpFloat<L> nf_val = MpFloat<L>::zero(false);
+    bool has_reg = false;
+    int64_t e_max = INT64_MIN;
+
+    for (int k = 0; k < K; ++k) {
+        MpFloat<L> a = rowA[k], b = rowB[k];
+        if (!a.is_finite() || !b.is_finite()) {
+            MpFloat<L> p = mp_mul(a, b);
+            nf_val = has_nf ? mp_add(nf_val, p) : p;
+            has_nf = true;
+            continue;
+        }
+        if (a.is_zero() || b.is_zero()) continue;
+        int64_t e_hi = (int64_t)a.exp + (int64_t)b.exp;
+        if (!has_reg || e_hi > e_max) e_max = e_hi;
+        has_reg = true;
+    }
+    if (has_nf) return nf_val;
+    if (!has_reg || K <= 0) return MpFloat<L>::zero(false);
+
+    int k_bits = 64 - clz64_nonzero((uint64_t)K);
+    uint64_t W[WW];
+    for (int i = 0; i < WW; ++i) W[i] = 0ULL;
+
+    int64_t hi_cut = INT64_MAX;
+    int64_t base_exp = e_max - 64LL * (2 * L + 1);
+    bool tie_mode = false;
+    bool tie_underflow = false;
+    bool saved_neg = false;
+    UInt<WW> saved_mag = UInt<WW>::zero();
+    int64_t saved_base = 0;
+    int saved_blen = 0;
+
+    auto make_min_pos = [](bool neg) -> MpFloat<L> {
+        MpFloat<L> r = MpFloat<L>::one(neg);
+        r.exp = (int32_t)MP_EMIN;
+        return r;
+    };
+
+    auto resolve_tie = [&](int tail_sign) -> MpFloat<L> {
+        if (tie_underflow) {
+            // Exact underflow midpoint |x| = 2^(MP_EMIN - 2) = m/2.
+            // Round-to-nearest-even rounds exact m/2 to 0 (even), and strictly > m/2 to m!
+            bool same_sign = (tail_sign != 0) && ((tail_sign < 0) == saved_neg);
+            return same_sign ? make_min_pos(saved_neg) : MpFloat<L>::zero(saved_neg);
+        }
+        // saved_mag is at an exact midpoint (bit half_pos == 1, all bits < half_pos == 0).
+        // Effective signed value = (-1)^saved_neg * saved_mag * 2^saved_base + tail, |tail| < 2^(half_pos-2).
+        int half_pos = saved_blen - 1 - P;
+        bool same_sign = (tail_sign != 0) && ((tail_sign < 0) == saved_neg);
+        if (tail_sign == 0) {
+            return MpFloat<L>::template pack<WW>(saved_neg, saved_mag, saved_base, false);
+        }
+        if (same_sign) {
+            // Strictly above midpoint -> sticky = true forces round away from zero.
+            return MpFloat<L>::template pack<WW>(saved_neg, saved_mag, saved_base, true);
+        }
+        // Strictly below midpoint (opp_sign): clear the exact half_pos bit so pack rounds toward zero!
+        UInt<WW> adj = saved_mag;
+        adj.w[half_pos >> 6] &= ~(1ULL << (half_pos & 63));
+        return MpFloat<L>::template pack<WW>(saved_neg, adj, saved_base, false);
+    };
+
+    // Enter tie_mode preserving exact signed deviation `delta = signed(W) - signed(mid_mag)`
+    // without ever shifting leading bits off the top of W.
+    auto enter_tie_mode = [&](bool neg_v, const UInt<WW>& mid_mag, int mid_blen, bool is_uf,
+                              int64_t next_rem) {
+        tie_mode = true;
+        tie_underflow = is_uf;
+        saved_neg = neg_v;
+        saved_mag = mid_mag;
+        saved_base = base_exp;
+        saved_blen = mid_blen;
+        // Replace W with signed(W) - (-1)^neg_v * mid_mag
+        if (!neg_v) {
+            uint64_t br = 0;
+            for (int t = 0; t < WW; ++t) W[t] = subb64(W[t], mid_mag.w[t], br);
+        } else {
+            uint64_t c = 0;
+            for (int t = 0; t < WW; ++t) W[t] = addc64(W[t], mid_mag.w[t], c);
+        }
+        // Check if W (the exact deviation in [base_exp, hi_cut)) is zero or shiftable
+        bool d_neg = (W[WW - 1] >> 63) != 0;
+        UInt<WW> d_mag;
+        if (d_neg) {
+            uint64_t c = 1;
+            for (int t = 0; t < WW; ++t) d_mag.w[t] = addc64(~W[t], 0ULL, c);
+        } else {
+            for (int t = 0; t < WW; ++t) d_mag.w[t] = W[t];
+        }
+        int d_blen = d_mag.bit_length();
+        hi_cut = base_exp;
+        if (d_blen == 0) {
+            base_exp = next_rem - 64LL * (2 * L + 1);
+        } else {
+            int s_words = ((WW - 2) * 64 - d_blen) / 64;
+            if (s_words < 1) s_words = 1;
+            int64_t max_shift_words = (base_exp - (next_rem - 64LL * (2 * L + 1))) / 64;
+            if (max_shift_words > 0 && s_words > max_shift_words) s_words = (int)max_shift_words;
+            for (int t = WW - 1; t >= s_words; --t) W[t] = W[t - s_words];
+            for (int t = 0; t < s_words; ++t) W[t] = 0ULL;
+            base_exp -= (int64_t)s_words * 64LL;
+        }
+    };
+
+    while (true) {
+        bool any_below = false;
+        int64_t next_rem_exp = INT64_MIN;
+
+        for (int k = 0; k < K; ++k) {
+            MpFloat<L> a = rowA[k], b = rowB[k];
+            if (a.is_zero() || b.is_zero()) continue;
+            int64_t e_hi = (int64_t)a.exp + (int64_t)b.exp;
+            int64_t e_lsb = e_hi - 2LL * P;
+            if (e_hi <= base_exp) {
+                any_below = true;
+                if (e_hi > next_rem_exp) next_rem_exp = e_hi;
+                continue;
+            }
+            if (e_lsb >= hi_cut) continue;
+
+            UInt<L> ax, by;
+            for (int t = 0; t < L; ++t) { ax.w[t] = a.limbs[t]; by.w[t] = b.limbs[t]; }
+            UInt<2 * L> prod = umul(ax, by);
+
+            if (e_lsb < base_exp) {
+                int lo_bits = (int)(base_exp - e_lsb);
+                if (any_low_bits(prod, lo_bits)) {
+                    any_below = true;
+                    if (base_exp > next_rem_exp) next_rem_exp = base_exp;
+                }
+            }
+            // Clip bits at >= hi_cut (already accumulated in earlier window)
+            if (hi_cut < e_hi) {
+                int keep = (int)(hi_cut - e_lsb);
+                int fw = keep >> 6;
+                int rb = keep & 63;
+                if (fw < 2 * L) {
+                    if (rb == 0) {
+                        prod.w[fw] = 0ULL;
+                    } else {
+                        prod.w[fw] &= ((1ULL << rb) - 1ULL);
+                    }
+                    for (int t = fw + 1; t < 2 * L; ++t) prod.w[t] = 0ULL;
+                }
+            }
+            // Align prod to base_exp into UInt<WW>
+            UInt<WW> term;
+            if (e_lsb >= base_exp) {
+                term = shift_left_to<WW, 2 * L>(prod, (int)(e_lsb - base_exp));
+            } else {
+                term = shift_right_to<WW, 2 * L>(prod, (int)(base_exp - e_lsb));
+            }
+            bool pneg = a.is_neg() ^ b.is_neg();
+            if (!pneg) {
+                uint64_t c = 0;
+                for (int t = 0; t < WW; ++t) W[t] = addc64(W[t], term.w[t], c);
+            } else {
+                uint64_t br = 0;
+                for (int t = 0; t < WW; ++t) W[t] = subb64(W[t], term.w[t], br);
+            }
+        }
+
+        bool w_neg = (W[WW - 1] >> 63) != 0;
+        UInt<WW> mag;
+        if (w_neg) {
+            uint64_t c = 1;
+            for (int t = 0; t < WW; ++t) mag.w[t] = addc64(~W[t], 0ULL, c);
+        } else {
+            for (int t = 0; t < WW; ++t) mag.w[t] = W[t];
+        }
+        int blen = mag.bit_length();
+
+        if (tie_mode) {
+            if (!any_below) {
+                return resolve_tie(blen == 0 ? 0 : (w_neg ? -1 : 1));
+            }
+            int64_t rem_bound = next_rem_exp + k_bits;
+            if (blen > 0 && base_exp + (int64_t)(blen - 1) > rem_bound + 1) {
+                return resolve_tie(w_neg ? -1 : 1);
+            }
+            if (blen == 0) {
+                hi_cut = base_exp;
+                base_exp = next_rem_exp - 64LL * (2 * L + 1);
+                continue;
+            }
+            int s_words = ((WW - 2) * 64 - blen) / 64;
+            if (s_words < 1) s_words = 1;
+            for (int t = WW - 1; t >= s_words; --t) W[t] = W[t - s_words];
+            for (int t = 0; t < s_words; ++t) W[t] = 0ULL;
+            hi_cut = base_exp;
+            base_exp -= (int64_t)s_words * 64LL;
+            continue;
+        }
+
+        if (!any_below) {
+            if (blen == 0) return MpFloat<L>::zero(false);
+            return MpFloat<L>::template pack<WW>(w_neg, mag, base_exp, false);
+        }
+
+        int64_t rem_bound = next_rem_exp + k_bits;
+        if (blen > 0) {
+            int64_t top_exp = base_exp + (int64_t)(blen - 1);
+            // Underflow range check: smallest representable MpFloat has exp = MP_EMIN (mag 2^(MP_EMIN - 1)),
+            // with underflow midpoint m/2 = 2^(MP_EMIN - 2).
+            if (top_exp < MP_EMIN - 1) {
+                if (rem_bound < MP_EMIN - 4) {
+                    // Only strictly below m/2 when |mag| < m/4 (so |mag| + |tail| < 3m/8 < m/2).
+                    if (top_exp < MP_EMIN - 3) {
+                        return MpFloat<L>::zero(w_neg);
+                    }
+                    // top_exp == MP_EMIN - 2: check strictly between m/2 and m (cannot cross m/2 OR m).
+                    if (top_exp == MP_EMIN - 2) {
+                        int uf_bit = blen - 1;
+                        int64_t g_lo64 = rem_bound + 2 - base_exp;
+                        int g_lo = (g_lo64 <= 0) ? 0 : (g_lo64 >= uf_bit ? uf_bit : (int)g_lo64);
+                        bool any_one = false, any_zero = false;
+                        for (int b = g_lo; b < uf_bit; ++b) {
+                            if (kulisch_get_bit(mag.w, WW, b)) any_one = true;
+                            else                               any_zero = true;
+                            if (any_one && any_zero) break;
+                        }
+                        if (any_one && any_zero) {
+                            // Strictly above m/2 and strictly below m by > |tail| -> rounds to m.
+                            return make_min_pos(w_neg);
+                        }
+                        if (!any_one) {
+                            // Near or at exact underflow midpoint m/2: enter tie_mode with exact mid = 2^(MP_EMIN - 2).
+                            UInt<WW> mid_mag = UInt<WW>::zero();
+                            mid_mag.w[uf_bit >> 6] = 1ULL << (uf_bit & 63);
+                            enter_tie_mode(w_neg, mid_mag, blen, true, next_rem_exp);
+                            continue;
+                        }
+                        // Otherwise !any_zero: near m from below. If |tail| < ULP(m)/4, then
+                        // m/2 < |mag + tail| < m + ULP(m)/4, which always rounds to m!
+                        if (rem_bound < (MP_EMIN - 1) - P - 2) {
+                            return make_min_pos(w_neg);
+                        }
+                    } else if (top_exp == MP_EMIN - 3) {
+                        // Approaching m/2 from below: if |mag| + |tail| < m/2, return 0.
+                        // Check if any bit in [g_lo .. blen - 2] is 0 (so mag <= m/2 - 2^g_lo).
+                        int64_t g_lo64 = rem_bound + 2 - base_exp;
+                        int g_lo = (g_lo64 <= 0) ? 0 : (g_lo64 >= blen - 1 ? blen - 1 : (int)g_lo64);
+                        bool any_zero = false;
+                        for (int b = g_lo; b < blen - 1; ++b) {
+                            if (!kulisch_get_bit(mag.w, WW, b)) { any_zero = true; break; }
+                        }
+                        if (any_zero) {
+                            return MpFloat<L>::zero(w_neg);
+                        }
+                        // Within 2^g_lo below m/2: enter underflow tie_mode against exact m/2 = 2^(MP_EMIN - 2)!
+                        int mid_bit = (int)((MP_EMIN - 2) - base_exp);
+                        if (mid_bit >= 0 && mid_bit < (WW - 1) * 64) {
+                            UInt<WW> mid_mag = UInt<WW>::zero();
+                            mid_mag.w[mid_bit >> 6] = 1ULL << (mid_bit & 63);
+                            enter_tie_mode(w_neg, mid_mag, mid_bit + 1, true, next_rem_exp);
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                // Normal MpFloat range (top_exp >= MP_EMIN - 1)
+                int half_pos = blen - 1 - P;
+                int64_t half_exp = base_exp + (int64_t)half_pos;
+                if (half_pos >= 2 && rem_bound < half_exp - 2) {
+                    int64_t g_lo64 = rem_bound + 2 - base_exp;
+                    int g_lo = (g_lo64 <= 0) ? 0 : (g_lo64 >= half_pos ? half_pos : (int)g_lo64);
+                    uint64_t round_bit = kulisch_get_bit(mag.w, WW, half_pos);
+                    bool any_one = false, any_zero = false;
+                    for (int b = g_lo; b < half_pos; ++b) {
+                        if (kulisch_get_bit(mag.w, WW, b)) any_one = true;
+                        else                               any_zero = true;
+                        if (any_one && any_zero) break;
+                    }
+                    if (any_one && any_zero) {
+                        // Strictly away from midpoint; tail cannot carry/borrow into half_pos.
+                        return MpFloat<L>::template pack<WW>(w_neg, mag, base_exp, true);
+                    }
+                    if (round_bit == 0 && !any_one) {
+                        // Within 2^g_lo of an exact float (far from any midpoint).
+                        return MpFloat<L>::template pack<WW>(w_neg, mag, base_exp, false);
+                    }
+                    if (round_bit == 1 && !any_zero) {
+                        // Within 2^g_lo below the next float (strictly above midpoint).
+                        return MpFloat<L>::template pack<WW>(w_neg, mag, base_exp, true);
+                    }
+                    // Near a midpoint tie: either round_bit==1 & [g_lo..half_pos)==0 (near/at midpoint),
+                    // or round_bit==0 & [g_lo..half_pos)==1 (just below midpoint).
+                    // Build exact midpoint `mid_mag` and enter tie_mode to resolve exact sign(W + tail - mid_mag)!
+                    UInt<WW> mid_mag = mag;
+                    int fw = half_pos >> 6;
+                    int rb = half_pos & 63;
+                    for (int t = 0; t < fw; ++t) mid_mag.w[t] = 0ULL;
+                    if (rb > 0) mid_mag.w[fw] &= ~((1ULL << rb) - 1ULL);
+                    if (round_bit == 0) {
+                        mid_mag.w[fw] |= (1ULL << rb);
+                    }
+                    enter_tie_mode(w_neg, mid_mag, blen, false, next_rem_exp);
+                    continue;
+                }
+            }
+        }
+
+        if (blen == 0) {
+            hi_cut = base_exp;
+            base_exp = next_rem_exp - 64LL * (2 * L + 1);
+        } else {
+            int s_words = ((WW - 2) * 64 - blen) / 64;
+            if (s_words >= 1) {
+                for (int t = WW - 1; t >= s_words; --t) W[t] = W[t - s_words];
+                for (int t = 0; t < s_words; ++t) W[t] = 0ULL;
+                hi_cut = base_exp;
+                base_exp -= (int64_t)s_words * 64LL;
+            } else {
+                // Guaranteed unreachable for normal range because WW = 2*L + 4 and rem_bound < half_exp - 2
+                // triggers enter_tie_mode above; preserve underflow tie semantics if top_exp < MP_EMIN - 1.
+                int64_t top_exp = base_exp + (int64_t)(blen - 1);
+                if (top_exp < MP_EMIN - 1) {
+                    int mid_bit = (int)((MP_EMIN - 2) - base_exp);
+                    UInt<WW> mid_mag = UInt<WW>::zero();
+                    mid_mag.w[mid_bit >> 6] = 1ULL << (mid_bit & 63);
+                    enter_tie_mode(w_neg, mid_mag, mid_bit + 1, true, next_rem_exp);
+                } else {
+                    int half_pos = blen - 1 - P;
+                    UInt<WW> mid_mag = mag;
+                    int fw = half_pos >> 6;
+                    int rb = half_pos & 63;
+                    for (int t = 0; t < fw; ++t) mid_mag.w[t] = 0ULL;
+                    if (rb > 0) mid_mag.w[fw] &= ~((1ULL << rb) - 1ULL);
+                    mid_mag.w[fw] |= (1ULL << rb);
+                    enter_tie_mode(w_neg, mid_mag, blen, false, next_rem_exp);
+                }
+            }
+        }
+    }
+}
+
+// Certified exact full-precision GPU dot-product repair for flagged wide-dynamic-range MpFloat<L> entries
 template <int L>
 __global__ void repair_exact_dot_mp_kernel(
     int M, int N, int K,
@@ -718,16 +1360,10 @@ __global__ void repair_exact_dot_mp_kernel(
 
     const MpFloat<L>* rowA = A + (size_t)i * ldA;
     const MpFloat<L>* rowB = B + (size_t)j * ldB;
-    MpFloat<L> acc = MpFloat<L>::zero(false);
-    for (int k = 0; k < K; ++k) {
-        MpFloat<L> a = rowA[k], b = rowB[k];
-        if (!a.is_zero() && !b.is_zero()) {
-            acc = mp_add(acc, mp_mul(a, b));
-        }
-    }
+    MpFloat<L> res_val = exact_dot_mp_impl<L>(K, rowA, rowB);
     size_t out_idx = (size_t)i * ldC + (size_t)j;
-    if (accumulate_sub) C_out[out_idx] = mp_sub(C_out[out_idx], acc);
-    else                C_out[out_idx] = acc;
+    if (accumulate_sub) C_out[out_idx] = mp_sub(C_out[out_idx], res_val);
+    else                C_out[out_idx] = res_val;
 }
 
 // ============================================================================
@@ -746,66 +1382,101 @@ int run_batched_imma_packed(
     int rc = ctx.init();
     if (rc != SDPXG_OK) return rc;
 
-    const int32_t alpha = 1, beta = 0;
-    cublasLtMatmulDesc_t opDesc = nullptr;
-    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    LtPlanKey key{batch, M_pad, N_pad, K_pad, use_col32};
+    auto it = ctx.lt_plans.find(key);
+    if (it == ctx.lt_plans.end()) {
+        if (ctx.lt_plans.size() >= 256) {
+            for (auto& kv : ctx.lt_plans) kv.second.destroy();
+            ctx.lt_plans.clear();
+        }
+        LtPlanEntry entry{};
+        SDPXG_CHECK_LT(cublasLtMatmulDescCreate(&entry.opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I));
 
-    SDPXG_CHECK_LT(cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I));
+        if (use_col32) {
+            cublasOperation_t opN = CUBLAS_OP_N, opT = CUBLAS_OP_T;
+            SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(entry.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)));
+            SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(entry.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opT, sizeof(opT)));
 
-    if (use_col32) {
-        cublasOperation_t opN = CUBLAS_OP_N, opT = CUBLAS_OP_T;
-        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)));
-        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opT, sizeof(opT)));
+            cublasLtOrder_t ordC32 = CUBLASLT_ORDER_COL32;
+            cublasLtOrder_t ordC4  = CUBLASLT_ORDER_COL4_4R2_8C;
+            int64_t ldA = 32LL * M_pad, ldB = 32LL * N_pad, ldC = 32LL * M_pad;
+            int64_t stA = (int64_t)M_pad * K_pad, stB = (int64_t)N_pad * K_pad, stC = (int64_t)M_pad * N_pad;
 
-        cublasLtOrder_t ordC32 = CUBLASLT_ORDER_COL32;
-        cublasLtOrder_t ordC4  = CUBLASLT_ORDER_COL4_4R2_8C;
-        int64_t ldA = 32LL * M_pad, ldB = 32LL * N_pad, ldC = 32LL * M_pad;
-        int64_t stA = (int64_t)M_pad * K_pad, stB = (int64_t)N_pad * K_pad, stC = (int64_t)M_pad * N_pad;
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&entry.aDesc, CUDA_R_8I, M_pad, K_pad, ldA));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.aDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA, sizeof(stA)));
 
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8I, M_pad, K_pad, ldA));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA, sizeof(stA)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&entry.bDesc, CUDA_R_8I, N_pad, K_pad, ldB));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.bDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC4, sizeof(ordC4)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB, sizeof(stB)));
 
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8I, N_pad, K_pad, ldB));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC4, sizeof(ordC4)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB, sizeof(stB)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&entry.cDesc, CUDA_R_32I, M_pad, N_pad, ldC));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.cDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC, sizeof(stC)));
+        } else {
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(entry.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+            SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(entry.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
 
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32I, M_pad, N_pad, ldC));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &ordC32, sizeof(ordC32)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC, sizeof(stC)));
-    } else {
-        // ColMajor TN: A_row(M x K) == A_col(K x M), B_row(N x K) == B_col(K x N) -> C_col(M x N) = A_col^T * B_col
-        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
-        SDPXG_CHECK_LT(cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+            int64_t stA = (int64_t)M_pad * K_pad, stB = (int64_t)N_pad * K_pad, stC = (int64_t)M_pad * N_pad;
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&entry.aDesc, CUDA_R_8I, K_pad, M_pad, K_pad));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA, sizeof(stA)));
 
-        int64_t stA = (int64_t)M_pad * K_pad, stB = (int64_t)N_pad * K_pad, stC = (int64_t)M_pad * N_pad;
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_8I, K_pad, M_pad, K_pad));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stA, sizeof(stA)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&entry.bDesc, CUDA_R_8I, K_pad, N_pad, K_pad));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB, sizeof(stB)));
 
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8I, K_pad, N_pad, K_pad));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stB, sizeof(stB)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&entry.cDesc, CUDA_R_32I, M_pad, N_pad, M_pad));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(entry.cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC, sizeof(stC)));
+        }
 
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32I, M_pad, N_pad, M_pad));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
-        SDPXG_CHECK_LT(cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stC, sizeof(stC)));
+        // Query cuBLASLt heuristic ONCE per shape and validate `heur.state == SUCCESS` & workspace size!
+        cublasLtMatmulPreference_t pref = nullptr;
+        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+            if (cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                    &ctx.lt_workspace_bytes, sizeof(ctx.lt_workspace_bytes)) == CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulHeuristicResult_t heur{};
+                int returned = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(
+                        ctx.lt, entry.opDesc, entry.aDesc, entry.bDesc, entry.cDesc, entry.cDesc,
+                        pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS
+                    && returned > 0
+                    && heur.state == CUBLAS_STATUS_SUCCESS
+                    && heur.workspaceSize <= ctx.lt_workspace_bytes) {
+                    entry.algo = heur.algo;
+                    entry.has_algo = true;
+                }
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+        it = ctx.lt_plans.emplace(key, std::move(entry)).first;
     }
 
+    LtPlanEntry& plan = it->second;
+    const int32_t alpha = 1, beta = 0;
     cublasStatus_t st = cublasLtMatmul(
-        ctx.lt, opDesc, &alpha,
-        d_A_packed, aDesc, d_B_packed, bDesc,
-        &beta, d_C_out, cDesc, d_C_out, cDesc,
-        nullptr, ctx.lt_workspace, ctx.lt_workspace_bytes, stream
+        ctx.lt, plan.opDesc, &alpha,
+        d_A_packed, plan.aDesc, d_B_packed, plan.bDesc,
+        &beta, d_C_out, plan.cDesc, d_C_out, plan.cDesc,
+        plan.has_algo ? &plan.algo : nullptr,
+        ctx.lt_workspace, ctx.lt_workspace_bytes, stream
     );
-    cublasLtMatmulDescDestroy(opDesc);
-    cublasLtMatrixLayoutDestroy(aDesc);
-    cublasLtMatrixLayoutDestroy(bDesc);
-    cublasLtMatrixLayoutDestroy(cDesc);
+    if (st != CUBLAS_STATUS_SUCCESS && plan.has_algo) {
+        // Cached heuristic rejected at execution time: invalidate and retry default algorithm.
+        plan.has_algo = false;
+        st = cublasLtMatmul(
+            ctx.lt, plan.opDesc, &alpha,
+            d_A_packed, plan.aDesc, d_B_packed, plan.bDesc,
+            &beta, d_C_out, plan.cDesc, d_C_out, plan.cDesc,
+            nullptr, ctx.lt_workspace, ctx.lt_workspace_bytes, stream
+        );
+    }
     if (st != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "[sdpxg-rns] cublasLtMatmul failed: status=%d col32=%d (%d x %d x %d, batch=%d)\n",
                 (int)st, (int)use_col32, M_pad, N_pad, K_pad, batch);
@@ -926,7 +1597,7 @@ int rns_gemm_nt<double>(
     // Lower-triangle block-tiled SYRK for M >= 256: skips all strictly upper-triangular blocks
     // (saves 25%..44% IMMA FLOPs AND cuts d_C32 / d_Cres peak scratch VRAM by 4x..64x!).
     if (lower_only && d_A == d_B && M == N && ldA == ldB && M >= 256) {
-        constexpr int TILE = 128;
+        constexpr int TILE = 256;
         for (int i0 = 0; i0 < M; i0 += TILE) {
             int mb = std::min(TILE, M - i0);
             for (int j0 = 0; j0 <= i0; j0 += TILE) {
@@ -961,8 +1632,13 @@ static int rns_gemm_nt_mp_flat(
     int rc = ctx.init();
     if (rc != SDPXG_OK) return rc;
 
+    int keep_limbs = L;
+    if (ctx.target_prec_bits > 0 && ctx.target_prec_bits < 64 * L) {
+        keep_limbs = std::max(2, std::min(L, (ctx.target_prec_bits + 63) / 64));
+    }
+    int eff_prec_bits = 64 * keep_limbs;
     const DeviceMpPlan* plan = nullptr;
-    rc = ctx.get_mp_plan(64 * L, K, plan);
+    rc = ctx.get_mp_plan(eff_prec_bits, K, plan);
     if (rc != SDPXG_OK) return rc;
 
     bool do_col32 = use_col32 && (ctx.sm_major <= 8);
@@ -1008,12 +1684,12 @@ static int rns_gemm_nt_mp_flat(
         dim3 grA((k_pad + 31) / 32, (M_pad + 7) / 8);
         dim3 grB((k_pad + 31) / 32, (N_pad + 7) / 8);
         encode_mp_fused_kernel<L><<<grA, blkE, 0, stream>>>(
-            M, K, M_pad, k_pad, k0, d_A, ldA, ctx.d_ea, ctx.d_lossy_a,
+            M, K, M_pad, k_pad, k0, keep_limbs, d_A, ldA, ctx.d_ea, ctx.d_lossy_a,
             plan->n_mod1, plan->n_groups, plan->d_groups, plan->d_all_mods, plan->d_child_rho,
             ctx.d_A32, do_col32 ? 1 : 0);
         if (do_col32 || !same_ab) {
             encode_mp_fused_kernel<L><<<grB, blkE, 0, stream>>>(
-                N, K, N_pad, k_pad, k0, d_B, ldB, ctx.d_eb, ctx.d_lossy_b,
+                N, K, N_pad, k_pad, k0, keep_limbs, d_B, ldB, ctx.d_eb, ctx.d_lossy_b,
                 plan->n_mod1, plan->n_groups, plan->d_groups, plan->d_all_mods, plan->d_child_rho,
                 ctx.d_B4, do_col32 ? 2 : 0);
         }
@@ -1025,19 +1701,21 @@ static int rns_gemm_nt_mp_flat(
         dim3 blkU(16, 16, 1);
         dim3 grU((M + 15) / 16, (N + 15) / 16, plan->total_mods);
         accum_mp_panel_res_kernel<<<grU, blkU, 0, stream>>>(
-            M, N, M_pad, N_pad, plan->n_mod1, plan->total_mods, plan->d_all_mods,
+            M, N, M_pad, N_pad, plan->n_mod1, plan->total_mods,
+            plan->d_all_mods, plan->d_inv_mods,
             ctx.d_C32, do_col32, (k0 == 0), ctx.d_Cres);
     }
     const uint32_t* lossy_b_ptr = (do_col32 || !same_ab) ? ctx.d_lossy_b : ctx.d_lossy_a;
 
-    // Pure-integer multi-word GPU CRT -> exact normalized MpFloat<L> (+ exact repair on dynamic-range loss)
+    // Truncated High-Word Centered GPU CRT -> exact normalized MpFloat<L> (+ exact repair on dynamic-range loss)
     constexpr int MAX_W = 2 * L + 4;
     assert(plan->crt_words <= MAX_W);
     dim3 blkC(16, 16);
     dim3 grC((N + 15) / 16, (M + 15) / 16);
     crt_mp_from_res_kernel<L, MAX_W><<<grC, blkC, 0, stream>>>(
-        M, N, plan->total_mods, plan->crt_words,
-        plan->d_all_mods, plan->d_crt_inv, plan->d_M_prod, plan->d_M_half, plan->d_Mi_table,
+        M, N, plan->total_mods, plan->crt_words, eff_prec_bits,
+        plan->d_all_mods, plan->d_inv_mods, plan->d_crt_inv,
+        plan->d_M_prod, plan->d_M_half, plan->d_Mi_table,
         ctx.d_Cres, ctx.d_ea, ctx.d_eb, ctx.d_lossy_a, lossy_b_ptr,
         ctx.d_repair, ctx.d_repair_cnt, d_C, ldC, accumulate_sub, lower_only);
 
@@ -1065,7 +1743,7 @@ static int rns_gemm_nt_mp_impl(
     cudaStream_t stream
 ) {
     if (lower_only && d_A == d_B && M == N && ldA == ldB && M >= 256) {
-        constexpr int TILE = 128;
+        constexpr int TILE = 256;
         for (int i0 = 0; i0 < M; i0 += TILE) {
             int mb = std::min(TILE, M - i0);
             for (int j0 = 0; j0 <= i0; j0 += TILE) {
@@ -1122,15 +1800,20 @@ int32_t sdpxg_rns_gemm_f64(
 ) {
     using namespace sdpxg;
     if (M <= 0 || N <= 0 || K <= 0 || !d_A || !d_B || !d_C) return SDPXG_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(g_default_ctx_mtx);
+    RnsContext* ctx = nullptr;
+    int rc = get_default_ctx_for_current_device(ctx);
+    if (rc != SDPXG_OK) return rc;
     cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
-    cudaEventRecord(ev0);
-    int rc = rns_gemm_nt<double>(g_default_ctx, M, N, K, d_A, K, d_B, K, d_C, N, false, false, use_col32 != 0, 0);
+    SDPXG_CHECK_CUDA(cudaEventCreate(&ev0));
+    SDPXG_CHECK_CUDA(cudaEventCreate(&ev1));
+    SDPXG_CHECK_CUDA(cudaEventRecord(ev0));
+    rc = rns_gemm_nt<double>(*ctx, M, N, K, d_A, K, d_B, K, d_C, N, false, false, use_col32 != 0, 0);
     cudaEventRecord(ev1);
     if (rc != SDPXG_OK) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); return rc; }
-    cudaEventSynchronize(ev1);
+    SDPXG_CHECK_CUDA(cudaEventSynchronize(ev1));
     float ms = 0.0f;
-    cudaEventElapsedTime(&ms, ev0, ev1);
+    SDPXG_CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
     if (elapsed_ms) *elapsed_ms = (double)ms;
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     return SDPXG_OK;
@@ -1144,6 +1827,10 @@ static int32_t bench_real_mp_syrk_t(
     double* elapsed_ms, double* eff_gflops, int* verified_exact
 ) {
     using namespace sdpxg;
+    std::lock_guard<std::mutex> lock(g_default_ctx_mtx);
+    RnsContext* ctx = nullptr;
+    int ctx_rc = get_default_ctx_for_current_device(ctx);
+    if (ctx_rc != SDPXG_OK) return ctx_rc;
     using T = MpFloat<L>;
     std::vector<T> h_A((size_t)d_cols * k_rows);
     for (int i = 0; i < d_cols; ++i) {
@@ -1163,14 +1850,14 @@ static int32_t bench_real_mp_syrk_t(
     SDPXG_CHECK_CUDA(cudaMemcpy(d_A, h_A.data(), h_A.size() * sizeof(T), cudaMemcpyHostToDevice));
 
     // Warmup
-    int rc = rns_syrk<T>(g_default_ctx, d_cols, k_rows, d_A, k_rows, d_C, d_cols, use_col32 != 0, 0);
+    int rc = rns_syrk<T>(*ctx, d_cols, k_rows, d_A, k_rows, d_C, d_cols, use_col32 != 0, 0);
     if (rc != SDPXG_OK) { cudaFree(d_A); cudaFree(d_C); return rc; }
     cudaDeviceSynchronize();
 
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     cudaEventRecord(ev0);
-    rc = rns_syrk<T>(g_default_ctx, d_cols, k_rows, d_A, k_rows, d_C, d_cols, use_col32 != 0, 0);
+    rc = rns_syrk<T>(*ctx, d_cols, k_rows, d_A, k_rows, d_C, d_cols, use_col32 != 0, 0);
     cudaEventRecord(ev1);
     cudaEventSynchronize(ev1);
     float ms = 0.0f;

@@ -110,7 +110,10 @@ __global__ void kernel_factor_trsm(
         }
         __syncthreads();
         if (h > col) {
-            z = Num<F>::submul(z, u_shared, A[(size_t)(k0 + h) * ldA + j]);
+            F a_hj = A[(size_t)(k0 + h) * ldA + j];
+            if (!Num<F>::is_zero(u_shared) || !Num<F>::is_finite(a_hj)) {
+                z = Num<F>::submul(z, u_shared, a_hj);
+            }
         }
         __syncthreads();
     }
@@ -287,8 +290,13 @@ __global__ void kernel_sym_residual(
     if (i >= n) return;
     W acc = b ? b[i] : Num<W>::zero();
     for (int j = 0; j < n; ++j) {
+        W xj = x[j];
         W kij = (i >= j) ? K[(size_t)i * ldK + j] : K[(size_t)j * ldK + i];
-        acc = Num<W>::submul(acc, kij, x[j]);
+        if (!Num<W>::is_finite(xj) || !Num<W>::is_finite(kij)) {
+            acc = Num<W>::submul(acc, kij, xj);
+        } else if (!Num<W>::is_zero(xj) && !Num<W>::is_zero(kij)) {
+            acc = Num<W>::submul(acc, kij, xj);
+        }
     }
     r_out[i] = acc;
 }
@@ -305,8 +313,13 @@ __global__ void kernel_sym_matvec(
     if (i >= n) return;
     W acc = Num<W>::zero();
     for (int j = 0; j < n; ++j) {
+        W xj = x[j];
         W kij = (i >= j) ? K[(size_t)i * ldK + j] : K[(size_t)j * ldK + i];
-        acc = Num<W>::fma_v(kij, x[j], acc);
+        if (!Num<W>::is_finite(xj) || !Num<W>::is_finite(kij)) {
+            acc = Num<W>::fma_v(kij, xj, acc);
+        } else if (!Num<W>::is_zero(xj) && !Num<W>::is_zero(kij)) {
+            acc = Num<W>::fma_v(kij, xj, acc);
+        }
     }
     y_out[i] = acc;
 }
@@ -393,16 +406,20 @@ struct GpuDenseFactor {
         n = n_in;
         pos = pos_in;
         int zero_bad = 0;
-        cudaMemcpyAsync(d_bad, &zero_bad, sizeof(int), cudaMemcpyHostToDevice, stream);
+        if (cudaMemcpyAsync(d_bad, &zero_bad, sizeof(int), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return false;
+        }
 
         for (int k0 = 0; k0 < n; k0 += FACTOR_B) {
             int end = std::min(k0 + FACTOR_B, n);
             int b_w = end - k0;
             kernel_factor_panel<F><<<1, 128, 0, stream>>>(n, pos, k0, end, tau_reg, d_L, n, d_signs, d_bad);
+            if (cudaGetLastError() != cudaSuccess) return false;
             if (end == n) break;
 
             int m_rem = n - end;
             kernel_factor_trsm<F><<<m_rem, b_w, 0, stream>>>(n, k0, b_w, d_L, n, d_signs, d_bad);
+            if (cudaGetLastError() != cudaSuccess) return false;
 
             // Dispatch trailing update A22 -= (F21 J1) F21^T to INT8-TC RNS-GEMM for large trailing blocks!
             if (m_rem >= 64 && b_w == FACTOR_B) {
@@ -410,11 +427,16 @@ struct GpuDenseFactor {
                 dim3 grC((b_w + 15) / 16, (m_rem + 15) / 16);
                 kernel_copy_signed_panel<F><<<grC, blkC, 0, stream>>>(
                     m_rem, b_w, end, k0, d_L, n, d_signs, d_P_left, d_P_right);
+                if (cudaGetLastError() != cudaSuccess) return false;
+                // When the entire panel lies in the positive SPD prefix (`end <= pos`),
+                // `J_1 = +I` so `P_left == P_right`: passing `(d_P_left, d_P_left)` activates
+                // symmetric lower-triangle SYRK tiling and skips redundant B-panel encoding!
+                const F* rhs_panel = (pos >= 0 && end <= pos) ? d_P_left : d_P_right;
                 int rc = rns_gemm_nt<F>(
                     rns, m_rem, m_rem, b_w,
-                    d_P_left, b_w, d_P_right, b_w,
+                    d_P_left, b_w, rhs_panel, b_w,
                     d_L + (size_t)end * n + end, n,
-                    true,  // accumulate_sub: A22 -= P_left * P_right^T
+                    true,  // accumulate_sub: A22 -= P_left * rhs_panel^T
                     true,  // lower_only
                     use_col32,
                     stream
@@ -424,11 +446,14 @@ struct GpuDenseFactor {
                 dim3 blkT(16, 16);
                 dim3 grT((m_rem + 15) / 16, (m_rem + 15) / 16);
                 kernel_trailing_direct<F><<<grT, blkT, 0, stream>>>(m_rem, b_w, end, k0, d_L, n, d_signs, d_bad);
+                if (cudaGetLastError() != cudaSuccess) return false;
             }
         }
-        int h_bad = 0;
-        cudaMemcpyAsync(&h_bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        int h_bad = 1;
+        if (cudaMemcpyAsync(&h_bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+            || cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
         return h_bad == 0;
     }
 
@@ -473,8 +498,9 @@ struct GpuMixedKktSolver {
     int pos = 0;
     const W* d_K = nullptr;
 
-    // Equilibration shifts (exact powers of 2)
+    // Equilibration shifts (exact powers of 2) + cached host copy for Tier 1 precond
     int32_t* d_eq_shift = nullptr;
+    std::vector<int32_t> h_eq_shift;
     // Working-precision residual & scratch vectors on GPU
     W* d_r = nullptr;
     W* d_dx = nullptr;
@@ -566,6 +592,10 @@ struct GpuMixedKktSolver {
         if (ensure(n) != SDPXG_OK) return false;
 
         kernel_compute_equil_shifts<W><<<(n + 255) / 256, 256, 0, stream>>>(n, pos, d_K, n, d_eq_shift);
+        h_eq_shift.assign(n, 0);
+        if (cudaMemcpyAsync(h_eq_shift.data(), d_eq_shift, (size_t)n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            return false;
+        }
 
         active_tier = 0;
         if constexpr (Num<W>::IS_MP) {
@@ -617,23 +647,23 @@ struct GpuMixedKktSolver {
     }
 
     // Apply current active preconditioner: `d_out = E * M^{-1} * E * d_in`
-    void apply_precond(const W* d_in, W* d_out, cudaStream_t stream) {
+    bool apply_precond(const W* d_in, W* d_out, cudaStream_t stream) {
         if (active_tier == 1) {
             std::vector<W> h_in(n);
-            std::vector<int32_t> h_eq(n);
-            cudaMemcpyAsync(h_in.data(), d_in, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(h_eq.data(), d_eq_shift, (size_t)n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
+            if (cudaMemcpyAsync(h_in.data(), d_in, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+                || cudaStreamSynchronize(stream) != cudaSuccess) {
+                return false;
+            }
             int64_t max_e = -10000000;
             for (int i = 0; i < n; ++i) {
                 if (!Num<W>::is_zero(h_in[i])) {
-                    int64_t e = Num<W>::bin_exp(h_in[i]) + (int64_t)h_eq[i];
+                    int64_t e = Num<W>::bin_exp(h_in[i]) + (int64_t)h_eq_shift[i];
                     if (e > max_e) max_e = e;
                 }
             }
             if (max_e <= -9000000) {
                 kernel_fill_zero_t<W><<<(n + 255) / 256, 256, 0, stream>>>((size_t)n, d_out);
-                return;
+                return cudaGetLastError() == cudaSuccess;
             }
             kernel_scale_cast_vec<W, double><<<(n + 255) / 256, 256, 0, stream>>>(n, -max_e, d_in, d_eq_shift, d_y64);
             fac_f64.solve_in_place(d_y64, stream);
@@ -661,11 +691,13 @@ struct GpuMixedKktSolver {
             fac_full.solve_in_place(d_tmp, stream);
             kernel_scale_cast_vec<W, W><<<(n + 255) / 256, 256, 0, stream>>>(n, 0, d_tmp, d_eq_shift, d_out);
         }
+        return cudaGetLastError() == cudaSuccess;
     }
 
     // Right-preconditioned GMRES(m) refinement on residual `r0 = b - K x` in full working precision W
     // (Carson-Higham GMRES-IR: succeeds even when `cond(K) * eps_precond > 1` where stationary IR diverges!)
-    bool gmres_refine_cycle(
+    // Returns: +1 if converged within `tol`, 0 if not converged, -1 on CUDA/preconditioner error.
+    int gmres_refine_cycle(
         const W* d_b,
         W* d_x,
         W tol,
@@ -674,16 +706,19 @@ struct GpuMixedKktSolver {
         cudaStream_t stream
     ) {
         kernel_sym_residual<W><<<(n + 255) / 256, 256, 0, stream>>>(n, d_K, n, d_x, d_b, d_r);
+        if (cudaGetLastError() != cudaSuccess) return -1;
         std::vector<W> h_r0(n);
-        cudaMemcpyAsync(h_r0.data(), d_r, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        if (cudaMemcpyAsync(h_r0.data(), d_r, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+            || cudaStreamSynchronize(stream) != cudaSuccess) {
+            return -1;
+        }
 
         W beta = Num<W>::zero();
         for (int i = 0; i < n; ++i) beta = Num<W>::fma_v(h_r0[i], h_r0[i], beta);
         beta = Num<W>::sqrt_v(beta);
         if (Num<W>::is_zero(beta) || !Num<W>::is_finite(beta)) {
             final_rn = beta;
-            return Num<W>::is_zero(beta);
+            return Num<W>::is_zero(beta) ? 1 : 0;
         }
 
         int m = std::min(max_m, n);
@@ -698,14 +733,19 @@ struct GpuMixedKktSolver {
         int k_done = 0;
         for (int j = 0; j < m; ++j) {
             // z_j = M^{-1} v_j (GPU preconditioner)
-            cudaMemcpyAsync(d_r, V[j].data(), (size_t)n * sizeof(W), cudaMemcpyHostToDevice, stream);
-            apply_precond(d_r, d_dx, stream);
+            if (cudaMemcpyAsync(d_r, V[j].data(), (size_t)n * sizeof(W), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                return -1;
+            }
+            if (!apply_precond(d_r, d_dx, stream)) return -1;
             // w = K * z_j (GPU matvec in full W)
             kernel_sym_matvec<W><<<(n + 255) / 256, 256, 0, stream>>>(n, d_K, n, d_dx, d_w_gmres);
+            if (cudaGetLastError() != cudaSuccess) return -1;
             std::vector<W> w(n);
-            cudaMemcpyAsync(Z[j].data(), d_dx, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(w.data(), d_w_gmres, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
+            if (cudaMemcpyAsync(Z[j].data(), d_dx, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+                || cudaMemcpyAsync(w.data(), d_w_gmres, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+                || cudaStreamSynchronize(stream) != cudaSuccess) {
+                return -1;
+            }
 
             // 2-pass Modified Gram-Schmidt in full precision W
             for (int pass = 0; pass < 2; ++pass) {
@@ -743,34 +783,40 @@ struct GpuMixedKktSolver {
             k_done = j + 1;
             if (Num<W>::abs(g[j + 1]) <= tol) break;
         }
-        if (k_done == 0) return false;
+        if (k_done == 0) return 0;
 
         // Back-substitute upper triangular H[0..k_done, 0..k_done] * y = g[0..k_done]
         std::vector<W> y(k_done, Num<W>::zero());
         for (int i = k_done - 1; i >= 0; --i) {
             W sum = g[i];
             for (int j = i + 1; j < k_done; ++j) sum = Num<W>::submul(sum, H[i][j], y[j]);
-            if (Num<W>::is_zero(H[i][i])) return false;
+            if (Num<W>::is_zero(H[i][i])) return 0;
             y[i] = sum / H[i][i];
         }
         std::vector<W> dx(n, Num<W>::zero());
         for (int j = 0; j < k_done; ++j) {
             for (int t = 0; t < n; ++t) dx[t] = Num<W>::fma_v(y[j], Z[j][t], dx[t]);
         }
-        cudaMemcpyAsync(d_dx, dx.data(), (size_t)n * sizeof(W), cudaMemcpyHostToDevice, stream);
+        if (cudaMemcpyAsync(d_dx, dx.data(), (size_t)n * sizeof(W), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return -1;
+        }
         kernel_vec_axpy_t<W><<<(n + 255) / 256, 256, 0, stream>>>(n, Num<W>::one(), d_dx, d_x);
+        if (cudaGetLastError() != cudaSuccess) return -1;
 
         // Certify exact residual on GPU
         kernel_sym_residual<W><<<(n + 255) / 256, 256, 0, stream>>>(n, d_K, n, d_x, d_b, d_r);
-        cudaMemcpyAsync(h_r0.data(), d_r, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        if (cudaGetLastError() != cudaSuccess) return -1;
+        if (cudaMemcpyAsync(h_r0.data(), d_r, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+            || cudaStreamSynchronize(stream) != cudaSuccess) {
+            return -1;
+        }
         W rn = Num<W>::zero();
         for (int i = 0; i < n; ++i) {
-            if (!Num<W>::is_finite(h_r0[i])) return false;
+            if (!Num<W>::is_finite(h_r0[i])) return 0;
             rn = Num<W>::max_v(rn, Num<W>::abs(h_r0[i]));
         }
         final_rn = rn;
-        return rn <= tol;
+        return (rn <= tol) ? 1 : 0;
     }
 
     // Solve `K x = b` on GPU with adaptive IR (stationary IR -> GMRES-IR -> automatic tier escalation!)
@@ -784,21 +830,22 @@ struct GpuMixedKktSolver {
         cudaStream_t stream
     ) {
         std::vector<W> h_b(n), h_r(n);
-        cudaMemcpyAsync(h_b.data(), d_b, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        if (cudaMemcpyAsync(h_b.data(), d_b, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+            || cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
         W norm_b = Num<W>::zero();
         for (int i = 0; i < n; ++i) norm_b = Num<W>::max_v(norm_b, Num<W>::abs(h_b[i]));
         if (Num<W>::is_zero(norm_b)) {
             std::vector<W> zeros(n, Num<W>::zero());
-            cudaMemcpyAsync(d_x, zeros.data(), (size_t)n * sizeof(W), cudaMemcpyHostToDevice, stream);
-            return true;
+            return cudaMemcpyAsync(d_x, zeros.data(), (size_t)n * sizeof(W), cudaMemcpyHostToDevice, stream) == cudaSuccess;
         }
         W tol = target_rel_tol * norm_b;
         W floor_tol = Num<W>::scale_pow2(Num<W>::eps(), 8) * norm_b;
         if (tol < floor_tol) tol = floor_tol;
 
         while (true) {
-            apply_precond(d_b, d_x, stream);
+            if (!apply_precond(d_b, d_x, stream)) return false;
             W prev_rn = Num<W>::scale_pow2(norm_b, 20);
             W best_rn = prev_rn;
             bool has_best = false;
@@ -806,8 +853,11 @@ struct GpuMixedKktSolver {
 
             for (int it = 0; it <= max_ir_iters; ++it) {
                 kernel_sym_residual<W><<<(n + 255) / 256, 256, 0, stream>>>(n, d_K, n, d_x, d_b, d_r);
-                cudaMemcpyAsync(h_r.data(), d_r, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream);
-                cudaStreamSynchronize(stream);
+                if (cudaGetLastError() != cudaSuccess) return false;
+                if (cudaMemcpyAsync(h_r.data(), d_r, (size_t)n * sizeof(W), cudaMemcpyDeviceToHost, stream) != cudaSuccess
+                    || cudaStreamSynchronize(stream) != cudaSuccess) {
+                    return false;
+                }
                 W rn = Num<W>::zero();
                 bool ok_fin = true;
                 for (int i = 0; i < n; ++i) {
@@ -818,33 +868,42 @@ struct GpuMixedKktSolver {
                 if (!has_best || rn < best_rn) {
                     best_rn = rn;
                     has_best = true;
-                    cudaMemcpyAsync(d_x_best, d_x, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                    if (cudaMemcpyAsync(d_x_best, d_x, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                        return false;
+                    }
                 }
                 if (rn <= tol) { converged = true; break; }
                 if (it > 0 && !(rn < Num<W>::scale_pow2(prev_rn, -1))) break;
                 if (it == max_ir_iters) break;
                 prev_rn = rn;
 
-                apply_precond(d_r, d_dx, stream);
+                if (!apply_precond(d_r, d_dx, stream)) return false;
                 kernel_vec_axpy_t<W><<<(n + 255) / 256, 256, 0, stream>>>(n, Num<W>::one(), d_dx, d_x);
+                if (cudaGetLastError() != cudaSuccess) return false;
             }
 
             // If stationary IR stalled, restore best finite iterate and attempt up to 2 cycles of GMRES-IR(8)
             if (!converged && has_best) {
-                cudaMemcpyAsync(d_x, d_x_best, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                if (cudaMemcpyAsync(d_x, d_x_best, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                    return false;
+                }
                 prev_rn = best_rn;
             }
             if (!converged && n <= 2048) {
                 W gmres_rn = prev_rn;
                 for (int cyc = 0; cyc < 2 && !converged; ++cyc) {
-                    if (gmres_refine_cycle(d_b, d_x, tol, 8, gmres_rn, stream)) {
+                    int gres = gmres_refine_cycle(d_b, d_x, tol, 8, gmres_rn, stream);
+                    if (gres < 0) return false;
+                    if (gres > 0) {
                         converged = true;
                         best_rn = gmres_rn;
                         has_best = true;
                     } else if (Num<W>::is_finite(gmres_rn) && (!has_best || gmres_rn < best_rn)) {
                         best_rn = gmres_rn;
                         has_best = true;
-                        cudaMemcpyAsync(d_x_best, d_x, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream);
+                        if (cudaMemcpyAsync(d_x_best, d_x, (size_t)n * sizeof(W), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                            return false;
+                        }
                         if (!(gmres_rn < Num<W>::scale_pow2(prev_rn, -1))) break;
                         prev_rn = gmres_rn;
                     } else {

@@ -33,6 +33,7 @@ struct DeviceMpPlan {
     int n_groups = 0;
 
     uint32_t* d_all_mods = nullptr;    // [total_mods]
+    double*   d_inv_mods = nullptr;    // [total_mods] = 1.0 / all_mods[j]
     uint64_t* d_child_rho = nullptr;   // [total_mods]
     uint32_t* d_crt_inv = nullptr;     // [total_mods]
     uint64_t* d_M_prod = nullptr;      // [crt_words]
@@ -40,16 +41,95 @@ struct DeviceMpPlan {
     uint64_t* d_Mi_table = nullptr;    // [total_mods * crt_words]
     SuperModGroup* d_groups = nullptr; // [n_groups]
 
+    DeviceMpPlan() = default;
+    DeviceMpPlan(const DeviceMpPlan&) = delete;
+    DeviceMpPlan& operator=(const DeviceMpPlan&) = delete;
+    DeviceMpPlan(DeviceMpPlan&& o) noexcept { *this = std::move(o); }
+    DeviceMpPlan& operator=(DeviceMpPlan&& o) noexcept {
+        if (this != &o) {
+            free_all();
+            prec_bits = o.prec_bits; k_cap = o.k_cap;
+            n_mod1 = o.n_mod1; n_mod2 = o.n_mod2;
+            total_mods = o.total_mods; total_int8_gemms = o.total_int8_gemms;
+            crt_words = o.crt_words; n_groups = o.n_groups;
+            d_all_mods = o.d_all_mods; o.d_all_mods = nullptr;
+            d_inv_mods = o.d_inv_mods; o.d_inv_mods = nullptr;
+            d_child_rho = o.d_child_rho; o.d_child_rho = nullptr;
+            d_crt_inv = o.d_crt_inv; o.d_crt_inv = nullptr;
+            d_M_prod = o.d_M_prod; o.d_M_prod = nullptr;
+            d_M_half = o.d_M_half; o.d_M_half = nullptr;
+            d_Mi_table = o.d_Mi_table; o.d_Mi_table = nullptr;
+            d_groups = o.d_groups; o.d_groups = nullptr;
+        }
+        return *this;
+    }
+    ~DeviceMpPlan() { free_all(); }
+
     void free_all();
     int upload_from(const MpRnsPlan& host_plan);
+};
+
+struct LtPlanKey {
+    int batch, M_pad, N_pad, K_pad;
+    bool use_col32;
+    bool operator==(const LtPlanKey& o) const {
+        return batch == o.batch && M_pad == o.M_pad && N_pad == o.N_pad &&
+               K_pad == o.K_pad && use_col32 == o.use_col32;
+    }
+};
+
+struct LtPlanKeyHash {
+    size_t operator()(const LtPlanKey& k) const {
+        size_t h = (size_t)k.batch * 2654435761ULL;
+        h ^= (size_t)k.M_pad * 11400714819323198485ULL + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (size_t)k.N_pad * 14029467366897019727ULL + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (size_t)k.K_pad * 1609587929392839161ULL  + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h ^ (size_t)k.use_col32;
+    }
+};
+
+struct LtPlanEntry {
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr;
+    cublasLtMatrixLayout_t bDesc = nullptr;
+    cublasLtMatrixLayout_t cDesc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+    LtPlanEntry() = default;
+    LtPlanEntry(const LtPlanEntry&) = delete;
+    LtPlanEntry& operator=(const LtPlanEntry&) = delete;
+    LtPlanEntry(LtPlanEntry&& o) noexcept { *this = std::move(o); }
+    LtPlanEntry& operator=(LtPlanEntry&& o) noexcept {
+        if (this != &o) {
+            destroy();
+            opDesc = o.opDesc; o.opDesc = nullptr;
+            aDesc = o.aDesc; o.aDesc = nullptr;
+            bDesc = o.bDesc; o.bDesc = nullptr;
+            cDesc = o.cDesc; o.cDesc = nullptr;
+            algo = o.algo;
+            has_algo = o.has_algo; o.has_algo = false;
+        }
+        return *this;
+    }
+    ~LtPlanEntry() { destroy(); }
+    void destroy() {
+        if (opDesc) { cublasLtMatmulDescDestroy(opDesc); opDesc = nullptr; }
+        if (aDesc)  { cublasLtMatrixLayoutDestroy(aDesc); aDesc = nullptr; }
+        if (bDesc)  { cublasLtMatrixLayoutDestroy(bDesc); bDesc = nullptr; }
+        if (cDesc)  { cublasLtMatrixLayoutDestroy(cDesc); cDesc = nullptr; }
+        has_algo = false;
+    }
 };
 
 struct RnsContext {
     cublasLtHandle_t lt = nullptr;
     void* lt_workspace = nullptr;
     size_t lt_workspace_bytes = 32ULL << 20;
+    int device_id = -1;
     int sm_major = 7;
     int sm_minor = 5;
+    /// Optional reduced search-direction precision bit budget (`0` = full precision `64*L`).
+    int target_prec_bits = 0;
 
     // Reusable device scratch buffers (grown on demand, zero per-iteration cudaMalloc/cudaFree)
     int*      d_ea = nullptr;      size_t cap_ea = 0;
@@ -63,9 +143,39 @@ struct RnsContext {
     int32_t*  d_C32 = nullptr;     size_t cap_C32 = 0;
     uint32_t* d_Cres = nullptr;    size_t cap_Cres = 0; // canonical unsigned residues [total_mods][M*N]
 
-    // Cached multi-precision device plans keyed by (prec_bits << 24) | k_bucket
+    // Cached multi-precision device plans keyed by (prec_bits << 32) | k_bucket
     std::unordered_map<uint64_t, DeviceMpPlan> mp_plans;
+    // Cached cuBLASLt matmul descriptors & heuristic algorithms (eliminates per-tile descriptor rebuild)
+    std::unordered_map<LtPlanKey, LtPlanEntry, LtPlanKeyHash> lt_plans;
 
+    RnsContext() = default;
+    RnsContext(const RnsContext&) = delete;
+    RnsContext& operator=(const RnsContext&) = delete;
+    RnsContext(RnsContext&& o) noexcept { *this = std::move(o); }
+    RnsContext& operator=(RnsContext&& o) noexcept {
+        if (this != &o) {
+            destroy();
+            lt = o.lt; o.lt = nullptr;
+            lt_workspace = o.lt_workspace; o.lt_workspace = nullptr;
+            lt_workspace_bytes = o.lt_workspace_bytes;
+            device_id = o.device_id; o.device_id = -1;
+            sm_major = o.sm_major; sm_minor = o.sm_minor;
+            target_prec_bits = o.target_prec_bits;
+            d_ea = o.d_ea; o.d_ea = nullptr; cap_ea = o.cap_ea; o.cap_ea = 0;
+            d_eb = o.d_eb; o.d_eb = nullptr; cap_eb = o.cap_eb; o.cap_eb = 0;
+            d_lossy_a = o.d_lossy_a; o.d_lossy_a = nullptr; cap_lossy_a = o.cap_lossy_a; o.cap_lossy_a = 0;
+            d_lossy_b = o.d_lossy_b; o.d_lossy_b = nullptr; cap_lossy_b = o.cap_lossy_b; o.cap_lossy_b = 0;
+            d_repair = o.d_repair; o.d_repair = nullptr; cap_repair = o.cap_repair; o.cap_repair = 0;
+            d_repair_cnt = o.d_repair_cnt; o.d_repair_cnt = nullptr;
+            d_A32 = o.d_A32; o.d_A32 = nullptr; cap_A32 = o.cap_A32; o.cap_A32 = 0;
+            d_B4 = o.d_B4; o.d_B4 = nullptr; cap_B4 = o.cap_B4; o.cap_B4 = 0;
+            d_C32 = o.d_C32; o.d_C32 = nullptr; cap_C32 = o.cap_C32; o.cap_C32 = 0;
+            d_Cres = o.d_Cres; o.d_Cres = nullptr; cap_Cres = o.cap_Cres; o.cap_Cres = 0;
+            mp_plans = std::move(o.mp_plans);
+            lt_plans = std::move(o.lt_plans);
+        }
+        return *this;
+    }
     int init();
     void destroy();
     ~RnsContext() { destroy(); }
