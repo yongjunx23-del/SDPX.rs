@@ -38,8 +38,9 @@ pub(crate) fn syrk_admissible<const N: usize>(
     if da > MAX_SPREAD {
         return SyrkAdmission::Rejected;
     }
+    let da_eff = da - rns_drop_bits::<N>();
     let p_bits = F::<N>::PRECISION_BITS as f64;
-    let needed = 2.0 * p_bits + (2 * da) as f64 + (k.max(1) as f64).log2() + 3.0;
+    let needed = 2.0 * p_bits + (2 * da_eff) as f64 + (k.max(1) as f64).log2() + 3.0;
     if Plan::admits(k, needed) {
         SyrkAdmission::Admitted
     } else {
@@ -138,10 +139,9 @@ fn gemm_impl<const N: usize>(
         bv.compact(&mut store_b, &scan)
     };
     let gram = !same_operand || ta_n != tb_n;
-    let target_bits = active_rns_bits().filter(|&b| b < F::<N>::PRECISION_BITS);
-    let cache_b = if target_bits.is_some() { None } else { cache_b };
-    let may_balance =
-        target_bits.is_none() && cache_b.is_none() && gram && m.min(n).min(k) >= BALANCE_MIN;
+    let drop_bits = rns_drop_bits::<N>();
+    let balance_min = if drop_bits > 0 { 16 } else { BALANCE_MIN };
+    let may_balance = cache_b.is_none() && gram && m.min(n).min(k) >= balance_min;
     let mut cached_exps_a = None;
     let mut cached_exps_b = None;
     let (range_a, range_b) = if may_balance {
@@ -198,19 +198,14 @@ fn gemm_impl<const N: usize>(
         }
         return true;
     }
-    let (lo_a, lo_b) = if let Some(tb) = target_bits {
-        let keep = tb.max(96) as i64;
-        let p_i = F::<N>::PRECISION_BITS as i64;
-        (lo_a.max(hi_a + p_i - keep), lo_b.max(hi_b + p_i - keep))
-    } else {
-        (lo_a, lo_b)
-    };
-    let (da, db) = (hi_a.saturating_sub(lo_a), hi_b.saturating_sub(lo_b));
+    let (da_raw, db_raw) = (hi_a - lo_a, hi_b - lo_b);
+    let (lo_a, lo_b) = (lo_a + drop_bits, lo_b + drop_bits);
+    let (da, db) = (da_raw - drop_bits, db_raw - drop_bits);
     // |S| <= k·2^(P+da)·2^(P+db); a CRT modulus above 4|S| keeps the signed
     // lift's fractional estimate inside (-1/4, 1/4).
     let p_bits = F::<N>::PRECISION_BITS as f64;
     let needed = |da: i64, db: i64| 2.0 * p_bits + (da + db) as f64 + (k.max(1) as f64).log2() + 3.0;
-    let raw_plan = if da <= MAX_SPREAD && db <= MAX_SPREAD {
+    let raw_plan = if da_raw <= MAX_SPREAD && db_raw <= MAX_SPREAD {
         Plan::new(k, needed(da, db))
     } else {
         None
@@ -222,10 +217,10 @@ fn gemm_impl<const N: usize>(
     // (BFSS L13 t5 trunk products: 25 instead of 28) AND rescue matrices whose
     // raw global spread exceeds `MAX_SPREAD` due to row/column scale disparity.
     let mut balanced = None;
-    let fewest = Plan::new(k, needed(0, 0)).map_or(0, |p| p.count());
+    let fewest = Plan::new(k, needed(-drop_bits, -drop_bits)).map_or(0, |p| p.count());
     let mut plan = raw_plan;
     if may_balance && plan.as_ref().map_or(true, |p| p.count() >= fewest + 2) {
-        let b = match (&cached_exps_a, &cached_exps_b) {
+        let mut b = match (&cached_exps_a, &cached_exps_b) {
             (Some((ea, ra_b, ca_b)), Some((eb, rb_b, cb_b))) => balance_from_exps(
                 ea.as_i32_slice(),
                 &av,
@@ -255,6 +250,17 @@ fn gemm_impl<const N: usize>(
             _ => balance(&av, ta_n, &bv, tb_n, &scan),
         };
         if b.spread.0 <= MAX_SPREAD && b.spread.1 <= MAX_SPREAD {
+            if drop_bits > 0 {
+                b.a.lo += drop_bits;
+                b.b.lo += drop_bits;
+                for r in &mut b.rows {
+                    *r += drop_bits;
+                }
+                for c in &mut b.cols {
+                    *c += drop_bits;
+                }
+                b.spread = (b.spread.0 - drop_bits, b.spread.1 - drop_bits);
+            }
             if let Some(p) = Plan::new(k, needed(b.spread.0, b.spread.1))
                 .filter(|p| plan.as_ref().map_or(true, |rp| p.count() < rp.count()))
             {
@@ -624,10 +630,13 @@ pub(crate) fn syr2k_upper<const N: usize>(
         out.fill(F::zero());
         return true;
     }
-    let (da, db) = (hi_a - lo_a, hi_b - lo_b);
-    if da > MAX_SPREAD || db > MAX_SPREAD {
+    let (da_raw, db_raw) = (hi_a - lo_a, hi_b - lo_b);
+    if da_raw > MAX_SPREAD || db_raw > MAX_SPREAD {
         return false;
     }
+    let drop_bits = rns_drop_bits::<N>();
+    let (lo_a, lo_b) = (lo_a + drop_bits, lo_b + drop_bits);
+    let (da, db) = (da_raw - drop_bits, db_raw - drop_bits);
     // |P_ij + P_ji| <= 2 * k * 2^(2P + da + db): +4.0 bits keeps 4|S| < M.
     let p_bits = F::<N>::PRECISION_BITS as f64;
     let needed = 2.0 * p_bits + (da + db) as f64 + (k.max(1) as f64).log2() + 4.0;
@@ -1592,6 +1601,7 @@ pub(crate) fn gemm_blocks_upper<const N: usize>(
         cost: f64,
     }
     let precision = F::<N>::PRECISION_BITS as f64;
+    let drop_bits = rns_drop_bits::<N>();
     let mut groups = Vec::new();
     for ((columns, members), class_supports) in classes.iter().zip(supports) {
         // A row's common support includes both operands across the class.
@@ -1636,8 +1646,10 @@ pub(crate) fn gemm_blocks_upper<const N: usize>(
                     top = top.max(w[1] + w[3]);
                 }
                 // |Σ a·b| < k·2^(2p + top - la - lb) over the group's rows.
+                let (la_eff, lb_eff) = (la + drop_bits, lb + drop_bits);
                 let k = chunk.len();
-                let needed = 2.0 * precision + (top - la - lb) as f64 + (k as f64).log2() + 3.0;
+                let needed =
+                    2.0 * precision + (top - la_eff - lb_eff) as f64 + (k as f64).log2() + 3.0;
                 let Some(plan) = Plan::new(k, needed) else {
                     crate::receipt::finish("rns.block_gemm", timer);
                     return false;
@@ -1646,13 +1658,14 @@ pub(crate) fn gemm_blocks_upper<const N: usize>(
                 let cost = plan.count() as f64
                     * k as f64
                     * cols
-                    * ((2.0 * precision + (ha - la + hb - lb) as f64) / 28.0 + cols / 2.0);
+                    * ((2.0 * precision + ((ha - la_eff) + (hb - lb_eff)) as f64).max(1.0) / 28.0
+                        + cols / 2.0);
                 groups.push(Group {
                     columns: global.clone(),
                     positions: positions.clone(),
                     rows: chunk.to_vec(),
-                    lo: (la, lb),
-                    spread: (ha - la, hb - lb),
+                    lo: (la_eff, lb_eff),
+                    spread: (ha - la_eff, hb - lb_eff),
                     plan,
                     cost,
                 });
@@ -1992,13 +2005,15 @@ fn accumulate_rows<const N: usize>(
     }
     ids.sort_unstable_by_key(|&r| (windows[r][0], r));
     let precision = F::<N>::PRECISION_BITS as f64;
+    let drop_bits = rns_drop_bits::<N>();
+    let eff_precision = (F::<N>::PRECISION_BITS as i64 - drop_bits).max(1) as f64;
     let cols_f = m as f64;
     let outputs = columns.end * (columns.end + 1) / 2 - columns.start * (columns.start + 1) / 2;
     let total_ways = split_ways(&split).max(1);
     // A wide pool should not have to choose between too few row groups
     // and small inner products. Share each cache-sized group among a few
     // workers, with independent groups in flight on the same pool.
-    let est_primes = (2.0 * precision / 27.0).ceil() as usize;
+    let est_primes = (2.0 * eff_precision / 27.0).ceil() as usize;
     let wide_pool = matches!(split, Split::Pool(_)) && (total_ways >= 16 || m >= 384);
     let partial = columns.len() != m;
     let by_prime =
@@ -2047,9 +2062,8 @@ fn accumulate_rows<const N: usize>(
                 continue;
             }
             let depth = end - pos;
-            let bits = 2 * (F::<N>::PRECISION_BITS as u64 + (hi - lo) as u64)
-                + ceil_log2(depth) as u64
-                + 3;
+            let int_bits = (F::<N>::PRECISION_BITS as i64 - drop_bits + (hi - lo)).max(1) as u64;
+            let bits = 2 * int_bits + ceil_log2(depth) as u64 + 3;
             let primes = bits.div_ceil(prime_bits(depth) as u64);
             // One k-deep product per prime, followed by a roughly square
             // prime-to-limb transform and the reduction of its digits.
@@ -2067,8 +2081,10 @@ fn accumulate_rows<const N: usize>(
     while pos < nrows {
         let end = best[pos].1;
         let kr = end - pos;
-        let lo = windows[ids[pos]][0];
-        let spread = ids[pos..end].iter().map(|&r| windows[r][1]).max().unwrap() - lo;
+        let lo_raw = windows[ids[pos]][0];
+        let spread_raw = ids[pos..end].iter().map(|&r| windows[r][1]).max().unwrap() - lo_raw;
+        let lo = lo_raw + drop_bits;
+        let spread = spread_raw - drop_bits;
         let needed = 2.0 * (precision + spread as f64) + (kr as f64).log2() + 3.0;
         #[cfg(target_arch = "x86_64")]
         let narrow = by_prime.then(|| paired::try_plan(kr, needed)).flatten();
@@ -2082,7 +2098,7 @@ fn accumulate_rows<const N: usize>(
         let cost = plan.count() as f64
             * kr as f64
             * cols_f
-            * ((precision + spread as f64) / 28.0 + cols_f / 2.0);
+            * ((precision + spread as f64).max(1.0) / 28.0 + cols_f / 2.0);
         groups.push(RowGroup {
             rows: chunk.to_vec(),
             lo,

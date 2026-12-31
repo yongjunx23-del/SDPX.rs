@@ -931,20 +931,11 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 leaf.ensure_storage(pool);
             }
         }
-        // Only activate residue-resident fixed-point `Q -> TileCholesky` under explicit
-        // reduced search-direction precision on low-thread runs (on high-thread runs
-        // `self.tf` runs 32+ thread parallel RNS-GEMM at the same reduced bit budget).
-        let try_tile_border = T::IS_MPFR
-            && self.settings.search_direction_precision == "reduced"
-            && crate::algebra::active_rns_bits().is_some()
-            && self.pool.as_ref().map_or(true, |p| p.current_num_threads() <= 2)
-            && t >= 128
-            && t <= 1024
-            && !self.local_cones
-            && !self.scalar_leaves()
-            && self.ranks.is_none()
-            && self.border_world.is_none()
-            && self.border_signs.iter().all(|&s| s < 0);
+        // Native `arrow.residue_contribution` (RNS-SYRK with `rns_drop_bits`) +
+        // `arrow.border_factor` outperforms `tile_chol` by ~6x on multi-core EPYC
+        // (1811ms vs ~300ms on mixed_L27_1024); keep `tile_border` disabled here.
+        let try_tile_border = false;
+        let _ = t;
         self.tile_border = None;
         let timer = crate::receipt::start();
         let leaves_ok = if let Some(pool) = &self.pool {

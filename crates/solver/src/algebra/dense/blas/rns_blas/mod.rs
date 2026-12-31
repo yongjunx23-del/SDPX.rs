@@ -47,6 +47,22 @@ pub(crate) fn active_rns_bits() -> Option<usize> {
     if b == 0 { None } else { Some(b) }
 }
 
+/// Low-order mantissa bits dropped per operand when adaptive reduced-precision
+/// RNS is active (`0` in exact full precision).
+///
+/// Raising an operand's alignment origin `lo` by `drop = P - keep` (with
+/// `keep = max(active_rns_bits, 96)`) leaves every nonzero entry—including the
+/// smallest entry in a widely-spread operand—with at least `keep` full
+/// significant bits, while shrinking `P + spread` to `keep + spread` and
+/// cutting RNS primes and chunks proportionally.
+#[inline]
+pub(super) fn rns_drop_bits<const N: usize>() -> i64 {
+    match active_rns_bits() {
+        Some(b) if b < F::<N>::PRECISION_BITS => (F::<N>::PRECISION_BITS - b.max(96)) as i64,
+        _ => 0,
+    }
+}
+
 /// Execute `f` with an optional reduced RNS bit budget (`None` enforces exact
 /// full-precision RNS). Panic-safe via RAII guard and isolated across concurrent
 /// solvers via `RNS_BITS_LOCK`.

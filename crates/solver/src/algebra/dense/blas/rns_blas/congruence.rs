@@ -117,10 +117,13 @@ pub(crate) fn congruence<const N: usize>(
         }
         return true;
     }
-    let (da, dx) = (hi_a - lo_a, hi_x - lo_x);
-    if da > MAX_SPREAD || dx > MAX_SPREAD {
+    let (da_raw, dx_raw) = (hi_a - lo_a, hi_x - lo_x);
+    if da_raw > MAX_SPREAD || dx_raw > MAX_SPREAD {
         return false;
     }
+    let drop_bits = rns_drop_bits::<N>();
+    let (lo_a, lo_x) = (lo_a + drop_bits, lo_x + drop_bits);
+    let (da, dx) = (da_raw - drop_bits, dx_raw - drop_bits);
     // |C| <= k²·2^(2(P+da))·2^(P+dx), with the same 4|C| CRT margin.
     let p_bits = F::<N>::PRECISION_BITS as f64;
     let log_k = (k.max(1) as f64).log2();
@@ -685,15 +688,24 @@ pub(crate) fn svec_quadratic<const N: usize>(
         out[..kmax].iter_mut().for_each(|v| *v = F::zero());
         return true;
     }
-    let (dq, dx) = (hi_q - lo_q, hi_x - lo_x);
+    let (dq_raw, dx_raw) = (hi_q - lo_q, hi_x - lo_x);
     let p_bits = F::<N>::PRECISION_BITS as i64;
     // sqrt2 < 2^P·2^σ with σ = e - P <= 0, so 2^(-σ) is an integer weight.
-    if dq > MAX_SPREAD || dx > MAX_SPREAD || sigma > 0 || -sigma > p_bits + 64 {
+    if dq_raw > MAX_SPREAD || dx_raw > MAX_SPREAD || sigma > 0 || -sigma > p_bits + 64 {
         return false;
     }
+    let drop_bits = rns_drop_bits::<N>();
+    let (lo_q, lo_x) = (lo_q + drop_bits, lo_x + drop_bits);
+    let (dq, dx) = (dq_raw - drop_bits, dx_raw - drop_bits);
+    let s_drop = if !integer_two && drop_bits > 0 && sigma + drop_bits <= 0 {
+        drop_bits
+    } else {
+        0
+    };
+    sigma += s_drop;
     // |M| < 2^(P+dx)·2^max(multiplier_bits, -σ).
     // |v| <= h²·|M|·2^(2(P+dq)).
-    let multiplier_bits = if integer_two { 2 } else { p_bits };
+    let multiplier_bits = if integer_two { 2 } else { p_bits - s_drop };
     let m_bits = (p_bits + dx + multiplier_bits.max(-sigma)) as f64;
     let needed = m_bits + 2.0 * (p_bits + dq) as f64 + 2.0 * (h.max(1) as f64).log2() + 3.0;
     let Some(plan) = Plan::new(h, needed) else {
@@ -743,7 +755,7 @@ pub(crate) fn svec_quadratic<const N: usize>(
         None => Operand::Chunks(chunk_matrix(qv, lo_q, dq, &plan, &split)),
     };
     let cx = chunk_matrix(xv, lo_x, dx, &plan, &split);
-    let cs = (!integer_two).then(|| chunk_matrix(sv, sigma, 0, &plan, &split));
+    let cs = (!integer_two).then(|| chunk_matrix(sv, sigma, -s_drop, &plan, &split));
     // Balanced residues are odd (odd primes), so negating those of each
     // negative entry gives exactly the residues of |q|; q's cache serves both.
     let negative: Vec<usize> = if abs_q {
@@ -835,10 +847,13 @@ pub(crate) fn symmetric_bilinear<const N: usize>(
         out[..pairs.len()].iter_mut().for_each(|v| *v = F::zero());
         return true;
     }
-    let (dq, dx) = (hi_q - lo_q, hi_x - lo_x);
-    if dq > MAX_SPREAD || dx > MAX_SPREAD {
+    let (dq_raw, dx_raw) = (hi_q - lo_q, hi_x - lo_x);
+    if dq_raw > MAX_SPREAD || dx_raw > MAX_SPREAD {
         return false;
     }
+    let drop_bits = rns_drop_bits::<N>();
+    let (lo_q, lo_x) = (lo_q + drop_bits, lo_x + drop_bits);
+    let (dq, dx) = (dq_raw - drop_bits, dx_raw - drop_bits);
     // Each output has at most h² signed products of three integer mantissas.
     let bits = F::<N>::PRECISION_BITS as i64;
     let needed = (3 * bits + 2 * dq + dx) as f64 + 2.0 * (h.max(1) as f64).log2() + 3.0;
@@ -960,10 +975,13 @@ pub(crate) fn diag_congruence<const N: usize>(
         }
         return true;
     }
-    let (da, dd) = (hi_a - lo_a, hi_d - lo_d);
-    if da > MAX_SPREAD || dd > MAX_SPREAD {
+    let (da_raw, dd_raw) = (hi_a - lo_a, hi_d - lo_d);
+    if da_raw > MAX_SPREAD || dd_raw > MAX_SPREAD {
         return false;
     }
+    let drop_bits = rns_drop_bits::<N>();
+    let (lo_a, lo_d) = (lo_a + drop_bits, lo_d + drop_bits);
+    let (da, dd) = (da_raw - drop_bits, dd_raw - drop_bits);
     // |C| <= k·2^(2(P+da))·2^(P+dd), with the 4|C| CRT margin.
     let p_bits = F::<N>::PRECISION_BITS as f64;
     let needed = 3.0 * p_bits + (2 * da + dd) as f64 + (k.max(1) as f64).log2() + 3.0;
@@ -980,7 +998,7 @@ pub(crate) fn diag_congruence<const N: usize>(
     // so constant matrices that actually fit inside 512 MiB are cached instead of re-encoded
     // every IPM iteration.
     let min_cache_bytes = (k as u128) * (m as u128) * (count as u128) * elem_res_bytes;
-    let hit = cache_a.lookup_by_plan(plan.bits, count);
+    let hit = cache_a.lookup_by_plan(plan.bits, lo_a, da, count);
     // Avoid allocating multi-gigabyte persistent or ephemeral residue tables
     // (e.g. 512-bit FixedRows or ArrowLDLSolver scalar leaves on large SOCPs):
     // when even the required primes would exceed 512 MiB, stream row tiles of <= 128 MiB

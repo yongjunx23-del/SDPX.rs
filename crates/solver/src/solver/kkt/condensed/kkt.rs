@@ -752,8 +752,13 @@ struct LocalRefinement<'a, T: FloatT> {
 }
 impl<T: FloatT> LocalRefinement<'_, T> {
     fn refine(&mut self, settings: &CoreSettings<T>) -> bool {
-        if !settings.iterative_refinement_enable && !T::IS_MPFR {
-            return true;
+        if !settings.iterative_refinement_enable {
+            if !T::IS_MPFR {
+                return true;
+            }
+            if crate::algebra::active_rns_bits().is_some() {
+                return crate::mpi::all_succeeded(self.x.is_finite());
+            }
         }
         let normb = self.b.norm_inf();
         let tol =

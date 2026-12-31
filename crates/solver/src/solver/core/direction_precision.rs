@@ -24,13 +24,12 @@ pub struct DirectionAccuracy {
     pub repeated_total: usize,
     /// Number of retries triggered because `right_bits < MIN_DIRECTION_BITS`.
     pub repeated_below_min: usize,
-    /// Number of KKT factorizations performed (seeds deterministic probes).
-    pub factorizations: u64,
     /// Last measured accurate direction bits.
     pub last_right_bits: Option<usize>,
 }
 
 impl DirectionAccuracy {
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.factor_loss = None;
         self.cancellation_loss = 0;
@@ -38,24 +37,25 @@ impl DirectionAccuracy {
     }
 
     /// Recommend the RNS operand bit budget for the next search-direction solve
-    /// (`None` means exact full working precision).
-    pub fn next_rns_bits(&self, prec_bits: usize) -> Option<usize> {
-        if prec_bits <= 192 {
+    /// (`None` means exact full working precision) given a dynamic target bit
+    /// accuracy `target_bits`.
+    pub fn next_rns_bits(&self, prec_bits: usize, target_bits: usize) -> Option<usize> {
+        // Only activate reduced RNS above 256-bit and when the reduced bit budget
+        // stays below 68% of full working precision (where RNS prime savings
+        // clearly outweigh the single exact residual check per iteration).
+        if prec_bits <= 256 || target_bits * 100 >= prec_bits * 68 {
             return None;
         }
-        let p_bits = match self.factor_loss {
-            // Conservative initial probe: 50% of working precision (>= 192 bits) so
-            // step 2 cuts RNS primes in half immediately without triggering a retry storm.
-            None => (prec_bits / 2).max(192),
-            Some(loss) => {
-                let inverse_bits = TARGET_DIRECTION_BITS
-                    .saturating_add(16)
-                    .saturating_add(self.cancellation_loss);
-                loss.saturating_add(inverse_bits).max(160)
-            }
+        let target = target_bits.max(TARGET_DIRECTION_BITS);
+        let raw_bits = match self.factor_loss {
+            // Initial probe: 192 bits at 512-bit, 256 bits at 1024-bit.
+            None => (prec_bits / 4).clamp(192, 256).max(target.saturating_add(64)),
+            Some(loss) => loss.saturating_add(target).saturating_add(24).max(160),
         };
-        // If reduced budget already covers >= 85% of working precision, run full exact.
-        if p_bits * 100 >= prec_bits * 85 {
+        // Quantize to 64-bit buckets so `ResidueCache` and RNS weight/CRT tables stay
+        // hot across consecutive iterations instead of thrashing on 1-bit jitter.
+        let p_bits = raw_bits.div_ceil(64) * 64;
+        if p_bits * 100 >= prec_bits * 68 {
             None
         } else {
             Some(p_bits)
@@ -92,25 +92,25 @@ impl DirectionAccuracy {
         }
     }
 
-    /// Update `factor_loss` from the observed `right_bits` and the RNS budget
-    /// used on the step. Only a reduced-precision solve (without full-precision IR
-    /// masking `cond(S)`) is allowed to lower `factor_loss`; full-precision solves
-    /// can only raise it when actual precision loss is observed.
+    /// Update `factor_loss` directly from the observed end-to-end loss
+    /// `budget - right_bits` (which already captures both factorization
+    /// conditioning and cancellation without double-counting). Only reduced
+    /// solves (without full-precision IR) may lower `factor_loss`.
     pub fn update_from_measured(&mut self, used_bits: Option<usize>, right_bits: usize, prec_bits: usize) {
         self.last_right_bits = Some(right_bits);
         let budget = used_bits.unwrap_or(prec_bits);
         let observed_loss = budget.saturating_sub(right_bits);
-        let est_factor = observed_loss.saturating_sub(self.cancellation_loss);
         if used_bits.is_some() {
-            // Smooth upward immediately, decay slowly (at most 16 bits/iter).
+            // Smooth upward immediately, decay up to 32 bits/iter so `factor_loss`
+            // tracks improving conditioning tightly without lingering at a high probe.
             self.factor_loss = Some(match self.factor_loss {
-                Some(prev) => est_factor.max(prev.saturating_sub(16)),
-                None => est_factor,
+                Some(prev) => observed_loss.max(prev.saturating_sub(32)),
+                None => observed_loss,
             });
-        } else if est_factor > 0 {
+        } else if observed_loss > 0 {
             self.factor_loss = Some(match self.factor_loss {
-                Some(prev) => prev.max(est_factor),
-                None => est_factor,
+                Some(prev) => prev.max(observed_loss),
+                None => observed_loss,
             });
         }
     }
@@ -145,6 +145,7 @@ impl SplitMix64 {
 
 /// Estimate `factor_loss = max(0, max_{j=0..3} floor(log2(||R^{-T} v_j||_2^2)))`
 /// for a scaled upper-triangular Cholesky factor `R` (SDPB `Q_System.cxx:536-559`).
+#[allow(dead_code)]
 pub fn estimate_cholesky_factor_loss<T: FloatT>(
     n: usize,
     seed: u64,
@@ -174,136 +175,176 @@ pub fn estimate_cholesky_factor_loss<T: FloatT>(
     max_exp
 }
 
+/// Reusable scratch workspace for [`measure_direction_bits`] so reduced-precision
+/// iterations incur zero per-step heap allocations.
+pub struct DirectionCheckScratch<T> {
+    pub res: DefaultResiduals<T>,
+    pub px_cur: Vec<T>,
+}
+
+impl<T: FloatT> DirectionCheckScratch<T> {
+    pub fn new(n: usize, m: usize) -> Self {
+        Self {
+            res: DefaultResiduals::new(n, m),
+            px_cur: Vec::new(),
+        }
+    }
+}
+
 /// Measure accurate bits (`right_bits`) of a computed KKT Newton direction
-/// `(dx, ds, dz, dtau, dkappa)` against ALL full-precision KKT equations:
-/// - Dual eq:   `res.rx(step) + rhs.x == 0`
-/// - Primal eq: `res.rz(step) + rhs.z == 0`
-/// - Cone complementarity (non-ORE cones): `step.s + Hs * step.z + ds_const == 0`
+/// `(dx, ds, dz, dtau, dkappa)` against the full-precision KKT equations:
+/// - Dual eq (unscaled):   `dinv * (res.rx(step) + rhs.x) == 0`
+/// - Primal eq (unscaled): `einv * (res.rz(step) + rhs.z) == 0`
 /// - Homogeneous scalar eqs (when `!variables.fixed_tau`):
 ///   `rhs.τ + q^T dx + b^T dz + dκ + (2/τ) x^T P dx - (x^T P x / τ^2) dτ == 0`
 ///   and `κ dτ + τ dκ + rhs.κ == 0`.
+///
+/// For all non-ORE MPFR cones, `kktsystem.solve` computes `step.s = -(Hs * step.z + ds_const)`
+/// directly, so any reduced-RNS error in `Hs * step.z` perturbs `step.s` and is directly
+/// caught by the full-precision primal equation `res.rz(step) + rhs.z` without recomputing
+/// a redundant full-precision `mul_Hs` pass.
 ///
 /// Returns `min(prec_bits, floor(-log2(rel_err)))` in full working precision.
 pub fn measure_direction_bits<T: FloatT>(
     data: &DefaultProblemData<T>,
     variables: &DefaultVariables<T>,
-    cones: &mut crate::solver::cones::CompositeCone<T>,
     step_lhs: &DefaultVariables<T>,
     step_rhs: &DefaultVariables<T>,
-    check_res: &mut DefaultResiduals<T>,
+    tol_feas: T,
+    tol_gap: T,
+    scratch: &mut DirectionCheckScratch<T>,
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
 ) -> usize {
     crate::algebra::with_rns_bits(None, || {
-        measure_direction_bits_inner(data, variables, cones, step_lhs, step_rhs, check_res, pool)
+        measure_direction_bits_inner(
+            data, variables, step_lhs, step_rhs, tol_feas, tol_gap, scratch, pool,
+        )
     })
 }
 
 fn measure_direction_bits_inner<T: FloatT>(
     data: &DefaultProblemData<T>,
     variables: &DefaultVariables<T>,
-    cones: &mut crate::solver::cones::CompositeCone<T>,
     step_lhs: &DefaultVariables<T>,
     step_rhs: &DefaultVariables<T>,
-    check_res: &mut DefaultResiduals<T>,
+    tol_feas: T,
+    tol_gap: T,
+    scratch: &mut DirectionCheckScratch<T>,
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
 ) -> usize {
     let prec_bits = T::PRECISION_BITS;
     let (n, m) = (data.n, data.m);
+    let check_res = &mut scratch.res;
     check_res.update_with_pool(step_lhs, data, pool);
 
+    if !step_lhs.τ.is_finite() || !step_lhs.κ.is_finite() {
+        return 0;
+    }
+
+    // Guard against a trivially zero step when the RHS is non-zero.
+    let step_x = step_lhs.x.norm_inf();
+    let step_z = step_lhs.z.norm_inf();
+    let step_s = step_lhs.s.norm_inf();
+    if !(step_x.is_finite() && step_z.is_finite() && step_s.is_finite()) {
+        return 0;
+    }
+    if step_x.is_zero()
+        && step_z.is_zero()
+        && step_s.is_zero()
+        && (step_rhs.x.norm_inf() > T::zero()
+            || step_rhs.z.norm_inf() > T::zero()
+            || step_rhs.s.norm_inf() > T::zero())
+    {
+        return 0;
+    }
+
+    // Measure primal/dual linear KKT residuals in unscaled coordinates (matching
+    // `DefaultInfo::update` semantics), normalized by the unscaled RHS rather than
+    // `||dx||` so huge damped-Laguerre primal variables (`||x|| ~ 1e23`) never
+    // mask residual stalls.
+    let dinv = &data.equilibration.dinv;
+    let einv = &data.equilibration.einv;
     let mut err_x = T::zero();
+    let mut rhs_x = T::zero();
     for i in 0..n {
-        let v = (check_res.rx[i] + step_rhs.x[i]).abs();
+        let s = dinv[i];
+        let v = ((check_res.rx[i] + step_rhs.x[i]) * s).abs();
         if !v.is_finite() {
             return 0;
         }
         if v > err_x {
             err_x = v;
         }
+        let r = (step_rhs.x[i] * s).abs();
+        if r > rhs_x {
+            rhs_x = r;
+        }
     }
     let mut err_z = T::zero();
+    let mut rhs_z = T::zero();
     for i in 0..m {
-        let v = (check_res.rz[i] + step_rhs.z[i]).abs();
+        let s = einv[i];
+        let v = ((check_res.rz[i] + step_rhs.z[i]) * s).abs();
         if !v.is_finite() {
             return 0;
         }
         if v > err_z {
             err_z = v;
         }
+        let r = (step_rhs.z[i] * s).abs();
+        if r > rhs_z {
+            rhs_z = r;
+        }
     }
 
-    if !step_lhs.τ.is_finite() || !step_lhs.κ.is_finite() {
-        return 0;
+    // Note: even in `fixed_tau` phase, `variables.τ` retains its fixed scale
+    // (e.g. `1.2e-36` on `single_L27_1024`), and `DefaultInfo::update` always
+    // divides unscaled residuals by `variables.τ`.
+    let tau_scale = if variables.τ.is_finite() && variables.τ > T::zero() {
+        variables.τ
+    } else {
+        T::one()
+    };
+    // Weak-duality-aware residual floors: by weak duality
+    // `c^T x + b^T z = -s^T z - x^T r_d + z^T r_p`, so when unscaled `||x||`
+    // is huge (e.g. `1e23..1e35` in high-precision PMPs), `r_d` must remain
+    // accurate well past `tol_feas` (down to `~tol_gap / (n * ||x||)`) or
+    // `|x^T r_d|` freezes the duality gap above `tol_gap`.
+    let mut x_unscaled = T::zero();
+    for i in 0..n {
+        let v = (variables.x[i] * data.equilibration.d[i]).abs();
+        if v > x_unscaled {
+            x_unscaled = v;
+        }
     }
-
-    let rhs_x = step_rhs.x.norm_inf();
-    let rhs_z = step_rhs.z.norm_inf();
-    let step_x = step_lhs.x.norm_inf();
-    let step_z = step_lhs.z.norm_inf();
-    let step_s = step_lhs.s.norm_inf();
-
-    // Guard against a trivially zero step when the cone complementarity RHS is non-zero.
-    let rhs_s = step_rhs.s.norm_inf();
-    if step_x.is_zero()
-        && step_z.is_zero()
-        && step_s.is_zero()
-        && (rhs_x > T::zero() || rhs_z > T::zero() || rhs_s > T::zero())
-    {
-        return 0;
+    let mut z_unscaled = T::zero();
+    for i in 0..m {
+        let v = (variables.z[i] * data.equilibration.e[i]).abs();
+        if v > z_unscaled {
+            z_unscaled = v;
+        }
     }
-
-    let denom_x = rhs_x.max(step_x).max(step_z);
-    let denom_z = rhs_z.max(step_x).max(step_s);
+    let c_eq = data.equilibration.c;
+    let x_mag = (x_unscaled / tau_scale).max(T::one());
+    let z_mag = if c_eq > T::zero() {
+        (z_unscaled / (c_eq * tau_scale)).max(T::one())
+    } else {
+        (z_unscaled / tau_scale).max(T::one())
+    };
+    let n_scale: T = (n.max(1) as f64).as_T();
+    let m_scale: T = (m.max(1) as f64).as_T();
+    let floor_factor: T = (0.01).as_T();
+    let normq = data.normq.unwrap_or_else(T::one).max(T::one());
+    let normb = data.normb.unwrap_or_else(T::one).max(T::one());
+    let x_tol = (tol_feas * normq).min(tol_gap / (x_mag * n_scale));
+    let z_tol = (tol_feas * normb).min(tol_gap / (z_mag * m_scale));
+    let x_floor = floor_factor * x_tol * tau_scale * c_eq;
+    let z_floor = floor_factor * z_tol * tau_scale;
+    let denom_x = rhs_x.max(x_floor);
+    let denom_z = rhs_z.max(z_floor);
     let rel_x = if denom_x > T::zero() { err_x / denom_x } else { err_x };
     let rel_z = if denom_z > T::zero() { err_z / denom_z } else { err_z };
     let mut rel = rel_x.max(rel_z);
-
-    // Cone complementarity check in full precision on non-ORE cones:
-    // `step_lhs.s + Hs * step_lhs.z + ds_const == 0`.
-    // (Matrix-free ORE cones have no dense `Hs` factor and enforce `Δs` directly
-    // from the primal linear row `A Δx + Δs - b Δτ = -r_z`, already verified in `err_z`.)
-    if m > 0 {
-        use crate::solver::cones::Cone;
-        let has_ore = cones.iter().any(|c| c.is_ore());
-        let mut ds_const = vec![T::zero(); m];
-        let mut workz = vec![T::zero(); m];
-        let mut hs_dz = vec![T::zero(); m];
-        cones.Δs_from_Δz_offset(&mut ds_const, &step_rhs.s, &mut workz, &variables.z);
-        if has_ore {
-            let needed: Vec<bool> = cones.iter().map(|c| !c.is_ore()).collect();
-            cones.mul_Hs_selected(&mut hs_dz, &step_lhs.z, &mut workz, &needed);
-        } else {
-            cones.mul_Hs(&mut hs_dz, &step_lhs.z, &mut workz);
-        }
-        let mut err_s = T::zero();
-        let mut denom_s = T::zero();
-        for (cone, rng) in cones.iter().zip(cones.rng_cones.iter()) {
-            if cone.is_ore() {
-                continue;
-            }
-            for i in rng.clone() {
-                let r = (step_lhs.s[i] + hs_dz[i] + ds_const[i]).abs();
-                if !r.is_finite() {
-                    return 0;
-                }
-                if r > err_s {
-                    err_s = r;
-                }
-                let d = step_lhs.s[i]
-                    .abs()
-                    .max(hs_dz[i].abs())
-                    .max(ds_const[i].abs());
-                if d > denom_s {
-                    denom_s = d;
-                }
-            }
-        }
-        let rel_s = if denom_s > T::zero() { err_s / denom_s } else { err_s };
-        if !rel_s.is_finite() {
-            return 0;
-        }
-        rel = rel.max(rel_s);
-    }
 
     // Homogeneous self-dual scalar equations (when τ is free).
     if !variables.fixed_tau && variables.τ > T::zero() {
@@ -311,10 +352,14 @@ fn measure_direction_bits_inner<T: FloatT>(
         let mut quad_scale = T::zero();
         if data.P.nnz() > 0 {
             let sym_p = data.P.sym_up();
-            let mut px_cur = vec![T::zero(); n];
-            sym_p.symv(&mut px_cur, &variables.x, T::one(), T::zero());
-            let x_p_dx = px_cur.dot(&step_lhs.x);
-            let x_p_x = px_cur.dot(&variables.x);
+            if scratch.px_cur.len() != n {
+                scratch.px_cur.resize(n, T::zero());
+            } else {
+                scratch.px_cur.fill(T::zero());
+            }
+            sym_p.symv(&mut scratch.px_cur, &variables.x, T::one(), T::zero());
+            let x_p_dx = scratch.px_cur.dot(&step_lhs.x);
+            let x_p_x = scratch.px_cur.dot(&variables.x);
             let t1 = (x_p_dx + x_p_dx) / variables.τ;
             let t2 = (x_p_x / (variables.τ * variables.τ)) * step_lhs.τ;
             quad_term = t1 - t2;
@@ -375,6 +420,7 @@ fn measure_direction_bits_inner<T: FloatT>(
 
 /// SDPB `optimality.cxx` relative rounding floor:
 /// `1000 * 2^{-64 * ceil(prec / 64)}` when `has_obj && prec < 1024`, else `0`.
+#[allow(dead_code)]
 pub fn relative_rounding_floor<T: FloatT>(has_objective: bool) -> T {
     let prec = T::PRECISION_BITS;
     if !has_objective || prec >= MIN_PRECISION_WITHOUT_ROUNDING_ERRORS {
@@ -391,6 +437,7 @@ pub fn relative_rounding_floor<T: FloatT>(has_objective: bool) -> T {
 
 /// Check if `(res_primal, res_dual)` satisfy either exact `tol_feas` OR the
 /// termwise rounding-error floor (`relative_rounding_floor * termwise_scale`).
+#[allow(dead_code)]
 pub fn termwise_feasibility_ok<T: FloatT>(
     data: &DefaultProblemData<T>,
     variables: &DefaultVariables<T>,

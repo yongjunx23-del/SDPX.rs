@@ -16,6 +16,7 @@ pub(crate) const STAIRCASE_DENSITY_GATE: f64 = 0.85;
 /// groups rows by identical sorted nonzero column sets and repeatedly picks the
 /// group introducing the fewest newly active columns (ties broken by largest
 /// row group), pushing sparse rows to the top so `L^{-1} B` preserves leading zeros.
+#[allow(dead_code)]
 pub(crate) fn order_rows_by_zeros(cols: usize, row_nz_cols: &[Vec<usize>]) -> Vec<usize> {
     let mut by_pattern: BTreeMap<&[usize], Vec<usize>> = BTreeMap::new();
     for (r, pat) in row_nz_cols.iter().enumerate() {

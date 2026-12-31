@@ -1141,6 +1141,8 @@ pub(super) struct CacheEntry {
     pub(super) spread: i64,
     pub(super) len: usize,
     pub(super) count: usize,
+    /// True when encoded without reduced-precision bit truncation (`drop == 0`).
+    pub(super) exact: bool,
     pub(super) res: CachedResidues,
 }
 
@@ -2177,20 +2179,31 @@ impl ResidueCache {
         prime_bits(first) == prime_bits(second)
     }
 
-    /// Exponent range `(lo, lo + spread)` from the most recently cached entry, if any.
-    /// Used by constant-A diagonal congruences to avoid re-scanning `A`.
+    /// Exponent range `(lo, lo + spread)` from the most recently cached exact
+    /// (`drop == 0`) entry, if any. Used by constant-A diagonal congruences to
+    /// avoid re-scanning `A` without confusing truncated reduced-mode origins.
     pub(super) fn latest_exponent_range(&self) -> Option<(i64, i64)> {
         let entries = self.entries.lock().unwrap();
-        entries.last().map(|e| (e.lo, e.lo + e.spread))
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.exact)
+            .map(|e| (e.lo, e.lo + e.spread))
     }
 
-    /// Look up a cached constant-A encoding matching `(bits, >= count)` without
-    /// fingerprinting, promoting the hit to MRU order.
-    pub(super) fn lookup_by_plan(&self, bits: u32, count: usize) -> Option<Arc<CacheEntry>> {
+    /// Look up a cached constant-A encoding matching `(bits, lo, spread, >= count)`
+    /// without fingerprinting, promoting the hit to MRU order.
+    pub(super) fn lookup_by_plan(
+        &self,
+        bits: u32,
+        lo: i64,
+        spread: i64,
+        count: usize,
+    ) -> Option<Arc<CacheEntry>> {
         let mut entries = self.entries.lock().unwrap();
         let idx = entries
             .iter()
-            .rposition(|c| c.bits == bits && c.count >= count)?;
+            .rposition(|c| c.bits == bits && c.lo == lo && c.spread == spread && c.count >= count)?;
         let hit = entries[idx].clone();
         if idx + 1 < entries.len() {
             let item = entries.remove(idx);
@@ -2379,6 +2392,7 @@ impl ResidueCache {
             spread,
             len: x.len(),
             count,
+            exact: rns_drop_bits::<N>() == 0,
             res,
         });
         let mut dropped_entry: Option<Arc<CacheEntry>> = None;

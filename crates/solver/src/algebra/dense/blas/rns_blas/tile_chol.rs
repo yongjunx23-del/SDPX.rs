@@ -172,6 +172,7 @@ fn encode_unit_matrix<const N: usize>(
     col_exps: &[i64],
     num_bits: usize,
     plan: &Plan,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Vec<Vec<f64>> {
     // Shift every entry by `-(col_exps[c])` and quantize at `lo = -(num_bits as i64)`.
     let lo = -(num_bits as i64);
@@ -200,11 +201,10 @@ fn encode_unit_matrix<const N: usize>(
         }
     }
     let panels = n_elem.div_ceil(PANEL);
-    for pi in 0..n_primes {
+    let encode_prime = |(pi, dst): (usize, &mut Vec<f64>)| {
         let p = plan.p[pi];
         let pinv = plan.pinv[pi];
         let w_col = &weights[pi * chunks..(pi + 1) * chunks];
-        let dst = &mut out[pi];
         for pan in 0..panels {
             let r0 = pan * PANEL;
             let len = (n_elem - r0).min(PANEL);
@@ -217,6 +217,11 @@ fn encode_unit_matrix<const N: usize>(
                 dst[r0 + r] = reduce_with_fma::<NATIVE_FMA>(acc, p, pinv);
             }
         }
+    };
+    if let Some(p) = pool.filter(|p| p.current_num_threads() > 1 && n_elem >= 256) {
+        p.install(|| out.par_iter_mut().enumerate().for_each(encode_prime));
+    } else {
+        out.iter_mut().enumerate().for_each(encode_prime);
     }
     out
 }
@@ -385,6 +390,7 @@ pub(crate) struct ScaledCholeskyFactor<const N: usize> {
     pub(crate) r_upper: Vec<F<N>>,
 }
 
+#[allow(dead_code)]
 impl<const N: usize> ScaledCholeskyFactor<N> {
     /// Solve `Q x = rhs` in place (`D R^{-1} R^{-T} D rhs`, where `D = diag(2^{-exponents})`).
     pub(crate) fn solve_in_place(&self, rhs: &mut [F<N>]) {
@@ -491,6 +497,7 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
 
     // 1. Accumulate Q = sum_b P_b_scaled^T P_b_scaled directly into residue tiles (no CRT!).
     let mut local_exps = Vec::new();
+    let par_pool = pool.filter(|p| p.current_num_threads() > 1);
     for &(data, gcols, rows) in blocks {
         if rows == 0 || gcols.is_empty() {
             continue;
@@ -498,7 +505,7 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
         let q = gcols.len();
         local_exps.clear();
         local_exps.extend(gcols.iter().map(|&g| exponents[g]));
-        let p_res = encode_unit_matrix(data, rows, q, &local_exps, num_bits, &plan);
+        let p_res = encode_unit_matrix(data, rows, q, &local_exps, num_bits, &plan, par_pool);
         // Group block's columns by tile index for contiguous tile GEMMs.
         let mut by_tile: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for (lc, &gc) in gcols.iter().enumerate() {
@@ -513,53 +520,82 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
         by_tile.sort_unstable_by_key(|(t, _)| *t);
 
         let k_chunk = plan.k_chunk.max(1);
-        for (ai, (bi, cols_a)) in by_tile.iter().enumerate() {
-            let wa = cols_a.len();
-            for (bj, cols_b) in &by_tile[ai..] {
+        let mut tile_work: Vec<Option<(usize, usize)>> = vec![None; tile_count];
+        for ai in 0..by_tile.len() {
+            let bi = by_tile[ai].0;
+            for bj_idx in ai..by_tile.len() {
+                let bj = by_tile[bj_idx].0;
+                tile_work[tile_idx(bi, bj)] = Some((ai, bj_idx));
+            }
+        }
+        let accum_prime =
+            |cols_a: &[(usize, usize)], cols_b: &[(usize, usize)], pi: usize, dst: &mut [f64]| {
+                let wa = cols_a.len();
                 let wb = cols_b.len();
-                let dst_tile = &mut tiles[tile_idx(*bi, *bj)];
+                let p = plan.p[pi];
+                let pinv = plan.pinv[pi];
+                let src = &p_res[pi];
                 let mut a_sub = vec![0.0_f64; rows * wa];
                 let mut b_sub = vec![0.0_f64; rows * wb];
                 let mut c_sub = vec![0.0_f64; wa * wb];
-                for pi in 0..n_primes {
-                    let p = plan.p[pi];
-                    let pinv = plan.pinv[pi];
-                    let src = &p_res[pi];
-                    for (la, &(lc, _)) in cols_a.iter().enumerate() {
-                        a_sub[la * rows..(la + 1) * rows]
-                            .copy_from_slice(&src[lc * rows..(lc + 1) * rows]);
-                    }
-                    for (lb, &(lc, _)) in cols_b.iter().enumerate() {
-                        b_sub[lb * rows..(lb + 1) * rows]
-                            .copy_from_slice(&src[lc * rows..(lc + 1) * rows]);
-                    }
+                for (la, &(lc, _)) in cols_a.iter().enumerate() {
+                    a_sub[la * rows..(la + 1) * rows]
+                        .copy_from_slice(&src[lc * rows..(lc + 1) * rows]);
+                }
+                for (lb, &(lc, _)) in cols_b.iter().enumerate() {
+                    b_sub[lb * rows..(lb + 1) * rows]
+                        .copy_from_slice(&src[lc * rows..(lc + 1) * rows]);
+                }
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let k_len = (rows - r0).min(k_chunk);
                     c_sub.fill(0.0);
-                    let mut r0 = 0usize;
-                    while r0 < rows {
-                        let k_len = (rows - r0).min(k_chunk);
-                        local_gemm(
-                            b'T',
-                            b'N',
-                            wa,
-                            wb,
-                            k_len,
-                            &a_sub[r0..],
-                            rows,
-                            &b_sub[r0..],
-                            rows,
-                            &mut c_sub,
-                            wa,
-                            false,
-                        );
-                        let dst = &mut dst_tile[pi];
-                        for (lb, &(_, ob)) in cols_b.iter().enumerate() {
-                            for (la, &(_, oa)) in cols_a.iter().enumerate() {
-                                let cur = dst[oa + ob * TILE_SIZE] + c_sub[la + lb * wa];
-                                dst[oa + ob * TILE_SIZE] =
-                                    reduce_with_fma::<NATIVE_FMA>(cur, p, pinv);
-                            }
+                    local_gemm(
+                        b'T',
+                        b'N',
+                        wa,
+                        wb,
+                        k_len,
+                        &a_sub[r0..],
+                        rows,
+                        &b_sub[r0..],
+                        rows,
+                        &mut c_sub,
+                        wa,
+                        false,
+                    );
+                    for (lb, &(_, ob)) in cols_b.iter().enumerate() {
+                        for (la, &(_, oa)) in cols_a.iter().enumerate() {
+                            let cur = dst[oa + ob * TILE_SIZE] + c_sub[la + lb * wa];
+                            dst[oa + ob * TILE_SIZE] =
+                                reduce_with_fma::<NATIVE_FMA>(cur, p, pinv);
                         }
-                        r0 += k_len;
+                    }
+                    r0 += k_len;
+                }
+            };
+        if let Some(p) = par_pool {
+            p.install(|| {
+                tiles
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(t, dst_tile)| {
+                        if let Some((ai, bj_idx)) = tile_work[t] {
+                            let cols_a = &by_tile[ai].1;
+                            let cols_b = &by_tile[bj_idx].1;
+                            dst_tile.par_iter_mut().enumerate().for_each(|(pi, dst)| {
+                                accum_prime(cols_a, cols_b, pi, dst);
+                            });
+                        }
+                    });
+            });
+        } else {
+            for (t, dst_tile) in tiles.iter_mut().enumerate() {
+                if let Some((ai, bj_idx)) = tile_work[t] {
+                    let cols_a = &by_tile[ai].1;
+                    let cols_b = &by_tile[bj_idx].1;
+                    for (pi, dst) in dst_tile.iter_mut().enumerate() {
+                        accum_prime(cols_a, cols_b, pi, dst);
                     }
                 }
             }
@@ -666,7 +702,8 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
                         col[i] = v;
                     }
                 }
-                let res = encode_unit_matrix(&p_mat, kb, jb, &zero_exps[..jb], num_bits, &plan);
+                let res =
+                    encode_unit_matrix(&p_mat, kb, jb, &zero_exps[..jb], num_bits, &plan, None);
                 Some((bj, p_mat, res))
             };
             if let Some(p) = pool.filter(|p| p.current_num_threads() > 1 && n_tiles - bk > 2) {
@@ -699,15 +736,15 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
                 pairs.push((bi, bj));
             }
         }
-        let update_pair = |(bi, bj): (usize, usize), dst_tile: &mut Vec<Vec<f64>>| {
+        let update_pair = |(bi, bj): (usize, usize), dst_tile: &mut Vec<Vec<f64>>, par_primes: bool| {
             let ib = (n_cols - bi * TILE_SIZE).min(TILE_SIZE);
             let jb = (n_cols - bj * TILE_SIZE).min(TILE_SIZE);
             let left_res = &r_res_tiles[tile_idx(bk, bi)];
             let right_res = &r_res_tiles[tile_idx(bk, bj)];
-            let mut prod = vec![0.0_f64; ib * jb];
-            for pi in 0..n_primes {
+            let run_prime = |(pi, dst): (usize, &mut Vec<f64>)| {
                 let p = plan.p[pi];
                 let pinv = plan.pinv[pi];
+                let mut prod = vec![0.0_f64; ib * jb];
                 local_gemm(
                     b'T',
                     b'N',
@@ -722,7 +759,6 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
                     ib,
                     false,
                 );
-                let dst = &mut dst_tile[pi];
                 for c in 0..jb {
                     let r_end = if bi == bj { c + 1 } else { ib };
                     for r in 0..r_end {
@@ -730,10 +766,17 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
                         dst[r + c * TILE_SIZE] = reduce_with_fma::<NATIVE_FMA>(cur, p, pinv);
                     }
                 }
+            };
+            if par_primes {
+                dst_tile.par_iter_mut().enumerate().for_each(run_prime);
+            } else {
+                dst_tile.iter_mut().enumerate().for_each(run_prime);
             }
         };
-        if let Some(p) = pool.filter(|p| p.current_num_threads() > 1 && pairs.len() >= 4) {
-            // Collect disjoint tile pointers safely by mutably iterating tiles in parallel.
+        if let Some(p) = par_pool.filter(|_| !pairs.is_empty()) {
+            // Collect disjoint tile pointers safely by mutably iterating tiles in parallel,
+            // and also parallelize across primes inside each tile so small trailing
+            // tile counts still saturate all 32–128 cores.
             let pair_set: Vec<Option<(usize, usize)>> = {
                 let mut map = vec![None; tile_count];
                 for &(bi, bj) in &pairs {
@@ -747,13 +790,13 @@ pub(crate) fn gram_and_tile_cholesky<const N: usize>(
                     .enumerate()
                     .for_each(|(t, dst_tile)| {
                         if let Some(pair) = pair_set[t] {
-                            update_pair(pair, dst_tile);
+                            update_pair(pair, dst_tile, true);
                         }
                     });
             });
         } else {
             for pair in pairs {
-                update_pair(pair, &mut tiles[tile_idx(pair.0, pair.1)]);
+                update_pair(pair, &mut tiles[tile_idx(pair.0, pair.1)], false);
             }
         }
         // Release finished row-bk panel residues immediately to keep memory minimal.

@@ -49,6 +49,12 @@ impl<T: FloatT> DirectLDLKKTSolver<T> {
         cols: usize,
         settings: &CoreSettings<T>,
     ) -> Vec<bool> {
+        if !settings.iterative_refinement_enable && crate::algebra::active_rns_bits().is_some() {
+            let n = self.KKT.n;
+            return (0..cols)
+                .map(|c| x[c * n..(c + 1) * n].is_finite())
+                .collect();
+        }
         let maxiter = if settings.iterative_refinement_enable {
             settings.iterative_refinement_max_iter as usize
         } else {
