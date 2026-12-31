@@ -24,6 +24,7 @@ use std::sync::{
 mod dense_leaf;
 mod dist_border;
 mod leaf;
+pub(super) mod staircase;
 mod local_cones;
 mod separator;
 
@@ -178,6 +179,56 @@ impl Plan {
     }
 }
 
+/// Solve `-S x = -b` in place where `-S = D^{-1} R^T R D^{-1}`, `D = diag(2^{-exps})`,
+/// so `x = D R^{-1} R^{-T} D (-b)`. `buf` is stored row-major `t × cols`.
+fn solve_neg_spd_tile_border<T: FloatT>(
+    exps: &[i64],
+    r_upper: &[T],
+    t: usize,
+    buf: &mut [T],
+    cols: usize,
+) {
+    if t == 0 || cols == 0 {
+        return;
+    }
+    if cols == 1 {
+        for j in 0..t {
+            buf[j] = (-buf[j]).scale_pow2(-exps[j]);
+        }
+        // Forward solve R^T z = v
+        for j in 0..t {
+            let mut s = buf[j];
+            if j > 0 {
+                s -= T::dot_slices(&r_upper[j * t..j * t + j], &buf[..j]);
+            }
+            buf[j] = s / r_upper[j + j * t];
+        }
+        // Backward solve R y = z
+        for j in (0..t).rev() {
+            let xj = buf[j] / r_upper[j + j * t];
+            buf[j] = xj;
+            for i in 0..j {
+                buf[i] -= r_upper[i + j * t] * xj;
+            }
+        }
+        for j in 0..t {
+            buf[j] = buf[j].scale_pow2(-exps[j]);
+        }
+        return;
+    }
+    // Multi-RHS row-major `buf[row * cols + c]`: solve each column independently.
+    let mut col_vec = vec![T::zero(); t];
+    for c in 0..cols {
+        for j in 0..t {
+            col_vec[j] = buf[j * cols + c];
+        }
+        solve_neg_spd_tile_border(exps, r_upper, t, &mut col_vec, 1);
+        for j in 0..t {
+            buf[j * cols + c] = col_vec[j];
+        }
+    }
+}
+
 fn find(parent: &mut [usize], mut i: usize) -> usize {
     while parent[i] != i {
         parent[i] = parent[parent[i]];
@@ -233,6 +284,9 @@ pub struct ArrowLDLSolver<T: FloatT> {
     /// True iff the current iteration's border factor lives in `dist_border`
     /// (false when a rare pivot rejection fell back to `self.tf` exact-dot recovery).
     dist_factor_active: bool,
+    /// Optional residue-resident `Q -> TileCholesky` border factor `(exponents, R_upper)`
+    /// for single-rank pure-negative SPD borders (`-S = D^{-1} R^T R D^{-1}`).
+    tile_border: Option<(Vec<i64>, Vec<T>)>,
     /// One plan per index map so large `update_values` calls route leaf
     /// entries in parallel without rebuilding the column map every iteration.
     value_plans: Vec<ValuePlan>,
@@ -700,6 +754,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             border: Vec::new(),
             dist_border: None,
             dist_factor_active: false,
+            tile_border: None,
             value_plans: Vec::new(),
         };
         if local_cones {
@@ -876,6 +931,21 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 leaf.ensure_storage(pool);
             }
         }
+        // Only activate residue-resident fixed-point `Q -> TileCholesky` under explicit
+        // reduced search-direction precision on low-thread runs (on high-thread runs
+        // `self.tf` runs 32+ thread parallel RNS-GEMM at the same reduced bit budget).
+        let try_tile_border = T::IS_MPFR
+            && self.settings.search_direction_precision == "reduced"
+            && crate::algebra::active_rns_bits().is_some()
+            && self.pool.as_ref().map_or(true, |p| p.current_num_threads() <= 2)
+            && t >= 128
+            && t <= 1024
+            && !self.local_cones
+            && !self.scalar_leaves()
+            && self.ranks.is_none()
+            && self.border_world.is_none()
+            && self.border_signs.iter().all(|&s| s < 0);
+        self.tile_border = None;
         let timer = crate::receipt::start();
         let leaves_ok = if let Some(pool) = &self.pool {
             let threads = pool.current_num_threads();
@@ -909,7 +979,7 @@ impl<T: FloatT> ArrowLDLSolver<T> {
             // Wide products wait for `subtract_contributions`, which gives
             // them every worker.
             let mut admitted = vec![false; owned.len()];
-            if !self.local_cones {
+            if !self.local_cones && !try_tile_border {
                 // Compare each leaf's contribution work against the GLOBAL total
                 // across all ranks so adding MPI ranks does not spuriously mark
                 // every remaining local leaf as "wide" and defer it into border_sum.
@@ -1103,6 +1173,97 @@ impl<T: FloatT> ArrowLDLSolver<T> {
         // without a local leaf. In particular the triangle stride cannot be 0.
         if t == 0 {
             return true;
+        }
+        // Residue-resident `Q -> TileCholesky` fast path for pure-negative
+        // single-rank SPD borders (`-S = -diag(C) + sum_l (D_l^{-1/2} Y_l)^T (D_l^{-1/2} Y_l)`),
+        // skipping floating-point materialization of `leaf.product` and `self.tf.l`.
+        if try_tile_border {
+            let mut diag_add = vec![T::zero(); t];
+            let mut c_nonpos_diag = true;
+            if let Some(source) = source {
+                let (kkt, owner, local) = (source.kkt, source.owner, source.local);
+                'c_scan: for c in 0..t {
+                    let j = source.trunk[c];
+                    for q in kkt.colptr[j]..kkt.colptr[j + 1] {
+                        let i = kkt.rowval[q];
+                        if owner[i] == usize::MAX {
+                            let val = source.value(q);
+                            if local[i] == c {
+                                if val > T::zero() || !val.is_finite() {
+                                    c_nonpos_diag = false;
+                                    break 'c_scan;
+                                }
+                                diag_add[c] = -val;
+                            } else if !val.is_zero() {
+                                c_nonpos_diag = false;
+                                break 'c_scan;
+                            }
+                        }
+                    }
+                }
+            } else {
+                'c_dense: for c in 0..t {
+                    for r in 0..=c {
+                        let val = self.c[r + c * t];
+                        if r == c {
+                            if val > T::zero() || !val.is_finite() {
+                                c_nonpos_diag = false;
+                                break 'c_dense;
+                            }
+                            diag_add[c] = -val;
+                        } else if !val.is_zero() {
+                            c_nonpos_diag = false;
+                            break 'c_dense;
+                        }
+                    }
+                }
+            }
+            let leaves_pos_dinv = self.leaves[owned.clone()].iter().all(|leaf| {
+                let start = leaf.coupling_start;
+                let g = leaf.ids.len();
+                (start..g).all(|i| {
+                    let d = leaf.factor.dinv[i];
+                    d > T::zero() && d.is_finite()
+                })
+            });
+            if c_nonpos_diag && leaves_pos_dinv {
+                let scaled_blocks: Vec<(Vec<T>, &[usize], usize)> = self.leaves[owned.clone()]
+                    .iter()
+                    .filter(|l| !l.coupled.is_empty() && l.ids.len() > l.coupling_start)
+                    .map(|leaf| {
+                        let start = leaf.coupling_start;
+                        let rows = leaf.ids.len() - start;
+                        let cols = leaf.coupled.len();
+                        let sq: Vec<T> = (start..leaf.ids.len())
+                            .map(|i| leaf.factor.dinv[i].sqrt())
+                            .collect();
+                        let mut p_mat = vec![T::zero(); rows * cols];
+                        for c in 0..cols {
+                            let src = &leaf.y[c * rows..(c + 1) * rows];
+                            let dst = &mut p_mat[c * rows..(c + 1) * rows];
+                            for r in 0..rows {
+                                dst[r] = src[r] * sq[r];
+                            }
+                        }
+                        (p_mat, leaf.coupled.as_slice(), rows)
+                    })
+                    .collect();
+                let block_refs: Vec<(&[T], &[usize], usize)> = scaled_blocks
+                    .iter()
+                    .map(|(buf, cols, rows)| (buf.as_slice(), *cols, *rows))
+                    .collect();
+                let timer = crate::receipt::start();
+                if let Some(factor) = T::xresidue_gram_cholesky(
+                    &block_refs,
+                    Some(&diag_add),
+                    t,
+                    self.pool.as_deref(),
+                ) {
+                    crate::receipt::finish("arrow.tile_border", timer);
+                    self.tile_border = Some(factor);
+                    return true;
+                }
+            }
         }
         let mut dist_rejected = false;
         if let Some(dist) = self.dist_border.as_mut() {
@@ -1398,6 +1559,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 .as_ref()
                 .expect("dist_factor_active requires dist_border")
                 .solve_many(&mut self.tx, 1, self.pool.as_deref());
+        } else if let Some((exps, r_upper)) = &self.tile_border {
+            solve_neg_spd_tile_border(exps, r_upper, t, &mut self.tx, 1);
         } else {
             self.tf.solve_pooled(&mut self.tx, self.pool.as_deref());
         }
@@ -1629,6 +1792,8 @@ impl<T: FloatT> ArrowLDLSolver<T> {
                 .as_ref()
                 .expect("dist_factor_active requires dist_border")
                 .solve_many(tx, cols, self.pool.as_deref());
+        } else if let Some((exps, r_upper)) = &self.tile_border {
+            solve_neg_spd_tile_border(exps, r_upper, t, tx, cols);
         } else if let Some(w_mpi) = mpi_cols {
             // Distribute independent RHS columns across MPI ranks so multi-RHS
             // solves (`update_affine`, `default_start`) split the O(t²·cols)

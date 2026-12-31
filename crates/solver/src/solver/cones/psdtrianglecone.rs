@@ -1194,7 +1194,71 @@ impl<T: FloatT> PSDTriangleCone<T> {
                 self.circ_op(&mut v[..len], &ss[..len], &zz[..len]);
 
                 if T::IS_MPFR {
-                    // Unpack symmetric n×n upper triangle in full working precision T.
+                    // Under explicit `--search-direction-precision reduced`, use SDPB's
+                    // fast scaled f64 centrality eigensolve (`MAX_NORM = 1e8` guard);
+                    // in default full-precision mode, preserve exact working-precision
+                    // Cholesky box pre-screen + MPFR `sym_eig`.
+                    if crate::algebra::active_rns_bits().is_some() {
+                        let ten: T = (10.0).as_T();
+                        let scale = if hi > T::zero() { hi / ten } else { T::one() };
+                        if scale.is_finite() && scale > T::zero() {
+                            let inv_scale = T::one() / scale;
+                            let lo_r = (lo * inv_scale).to_f64().unwrap_or(0.1);
+                            let hi_r = (hi * inv_scale).to_f64().unwrap_or(10.0);
+                            if lo_r.is_finite() && hi_r.is_finite() && lo_r >= 0.0 && hi_r >= lo_r {
+                                let mut v_f64 = vec![0.0_f64; len];
+                                let mut frob_sq = 0.0_f64;
+                                let mut ok_f64 = true;
+                                for (dst, &src) in v_f64.iter_mut().zip(&v[..len]) {
+                                    let Some(fv) = (src * inv_scale).to_f64() else {
+                                        ok_f64 = false;
+                                        break;
+                                    };
+                                    if !fv.is_finite() {
+                                        ok_f64 = false;
+                                        break;
+                                    }
+                                    *dst = fv;
+                                    frob_sq += fv * fv;
+                                }
+                                if ok_f64 && frob_sq.is_finite() && frob_sq <= 1e16 {
+                                    if let Some((a_f64, w_f64)) = svec_eigen_f64(&v_f64, n) {
+                                        let mut kept: Vec<(usize, f64)> = Vec::new();
+                                        for (k, &lam) in w_f64.iter().enumerate() {
+                                            if let Some(tk) = band_correction(lam, lo_r, hi_r) {
+                                                if tk != 0.0 && tk.is_finite() {
+                                                    kept.push((k, tk));
+                                                }
+                                            }
+                                        }
+                                        if kept.is_empty() {
+                                            return false;
+                                        }
+                                        let sq2 = std::f64::consts::SQRT_2;
+                                        let mut pos = 0usize;
+                                        for j in 0..n {
+                                            for i in 0..=j {
+                                                let mut acc = 0.0_f64;
+                                                for &(k, tk) in &kept {
+                                                    acc += tk * a_f64[i + k * n] * a_f64[j + k * n];
+                                                }
+                                                let s_val = if i == j { acc } else { acc * sq2 };
+                                                if s_val != 0.0 && s_val.is_finite() {
+                                                    let s_t: T = s_val.as_T();
+                                                    ds[pos] -= s_t * scale;
+                                                }
+                                                pos += 1;
+                                            }
+                                        }
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        // Fall through to exact full-MPFR centrality path when f64 preconditions fail.
+                    }
+
+                    // Default full-precision MPFR path: exact Cholesky box pre-screen + `sym_eig`.
                     let mut b_upper = vec![T::zero(); n * n];
                     let inv_sq2 = T::FRAC_1_SQRT_2();
                     let mut idx = 0usize;
@@ -1208,8 +1272,6 @@ impl<T: FloatT> PSDTriangleCone<T> {
                             idx += 1;
                         }
                     }
-                    // Fast Cholesky box pre-screen: if B - lo*I > 0 and hi*I - B > 0,
-                    // every eigenvalue already lies strictly inside (lo, hi) -> no correction!
                     if n >= 4 {
                         let mut chk = b_upper.clone();
                         for i in 0..n {
@@ -1250,7 +1312,6 @@ impl<T: FloatT> PSDTriangleCone<T> {
                     if kept.is_empty() {
                         return false;
                     }
-                    // Reconstruct ONLY nonzero eigenspaces: ds -= svec(sum_{(k,tk)} tk * q_k q_k^T).
                     let sq2 = T::SQRT_2();
                     let mut pos = 0usize;
                     for j in 0..n {

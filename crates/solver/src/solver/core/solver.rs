@@ -48,6 +48,10 @@ pub enum SolverStatus {
     /// `find_dual_feasible`: the dual iterate passed the jump test. The
     /// solution's y certifies dual feasibility; the gap is not closed.
     DualFeasible,
+    /// Working precision was exhausted (e.g. full-precision KKT factorization
+    /// failed or end-of-solve residual cleanup could not meet tolerance).
+    /// Callers can escalate precision and restart from the saved checkpoint.
+    HigherPrecisionNeeded,
 }
 
 impl SolverStatus {
@@ -64,7 +68,9 @@ impl SolverStatus {
         // status is any of the error codes
         matches!(
             *self,
-            SolverStatus::NumericalError | SolverStatus::InsufficientProgress
+            SolverStatus::NumericalError
+                | SolverStatus::InsufficientProgress
+                | SolverStatus::HigherPrecisionNeeded
         )
     }
 }
@@ -832,7 +838,9 @@ impl<T: FloatT> IPSolver<T> for Solver<T> {
         let tau = self.start_tau.unwrap_or(self.settings.initial_tau);
         let failed = matches!(
             self.info.status,
-            SolverStatus::InsufficientProgress | SolverStatus::NumericalError
+            SolverStatus::InsufficientProgress
+                | SolverStatus::NumericalError
+                | SolverStatus::HigherPrecisionNeeded
         );
         if chase_tau.is_none()
             && !(failed
@@ -898,6 +906,9 @@ pub(crate) struct WarmStart<T: FloatT> {
 /// Scalars carried from one interior-point iteration to the next.
 struct IterationState<T> {
     iter: u32,
+    dir_acc: super::direction_precision::DirectionAccuracy,
+    dir_check_res: Option<DefaultResiduals<T>>,
+    last_used_reduced: bool,
     attempt_steps: u32,
     restart: Option<RestartKind>,
     μ: T,
@@ -912,6 +923,9 @@ impl<T: FloatT> IterationState<T> {
     fn new() -> Self {
         Self {
             iter: 0,
+            dir_acc: super::direction_precision::DirectionAccuracy::default(),
+            dir_check_res: None,
+            last_used_reduced: false,
             attempt_steps: 0,
             restart: None,
             μ: T::zero(),
@@ -1050,7 +1064,9 @@ impl<T: FloatT> Solver<T> {
             self.residuals.update_with_runner(variables, &self.data, pool, &mut |jobs| {
                 let ok;
                 timeit! {"scale cones"; {
-                ok = variables.scale_cones_with_tail(cones, μ, jobs);
+                ok = crate::algebra::with_rns_bits(None, || {
+                    variables.scale_cones_with_tail(cones, μ, jobs)
+                });
                 }}
                 *prescaled = Some(ok);
             });
@@ -1243,7 +1259,9 @@ impl<T: FloatT> Solver<T> {
             None => {
                 let ok;
                 timeit! {"scale cones"; {
-                    ok = self.variables.scale_cones(&mut self.cones, state.μ);
+                    ok = crate::algebra::with_rns_bits(None, || {
+                        self.variables.scale_cones(&mut self.cones, state.μ)
+                    });
                 }}
                 ok
             }
@@ -1256,12 +1274,145 @@ impl<T: FloatT> Solver<T> {
         }
     }
 
-    /// Predictor and corrector directions.
+    /// Predictor and corrector directions with optional SDPB `experimental-cpu`
+    /// adaptive search-direction precision (`--search-direction-precision=reduced`).
     fn direction(
         &mut self,
         state: &mut IterationState<T>,
-        ore_affine: Option<&mut DefaultVariables<T>>,
+        mut ore_affine: Option<&mut DefaultVariables<T>>,
     ) -> Flow {
+        let reduced_mode =
+            self.settings.search_direction_precision == "reduced" && T::IS_MPFR;
+        // Force full precision on step 1 or when gap is close to target tolerance
+        // so end-of-solve residual cleanup converges identically to full mode.
+        let near_end_scale: T = (100.0).as_T();
+        let near_end = self.info.gap_abs < self.settings.tol_gap_abs * near_end_scale
+            || self.info.gap_rel < self.settings.tol_gap_rel * near_end_scale;
+        let rns_bits = if reduced_mode && state.iter > 1 && !near_end {
+            state.dir_acc.next_rns_bits(T::PRECISION_BITS)
+        } else {
+            None
+        };
+        state.last_used_reduced = rns_bits.is_some();
+
+        let mut ok = self.direction_attempt(
+            state,
+            ore_affine.as_mut().map(|v| &mut **v),
+            rns_bits,
+        );
+        if reduced_mode && rns_bits.is_some() {
+            let mut need_retry = !ok;
+            let mut measured_bits = 0usize;
+            if ok {
+                let check_res = state
+                    .dir_check_res
+                    .get_or_insert_with(|| DefaultResiduals::new(self.data.n, self.data.m));
+                let pool = self.cones.thread_pool();
+                measured_bits = super::direction_precision::measure_direction_bits(
+                    &self.data,
+                    &self.variables,
+                    &mut self.cones,
+                    &self.step_lhs,
+                    &self.step_rhs,
+                    check_res,
+                    pool,
+                );
+                if let Some(w) = crate::mpi::World::get() {
+                    let min_b = w.allreduce_min_f64(measured_bits as f64);
+                    measured_bits = min_b.max(0.0) as usize;
+                }
+                if measured_bits < super::direction_precision::MIN_DIRECTION_BITS {
+                    need_retry = true;
+                    state.dir_acc.repeated_below_min += 1;
+                }
+            }
+            if need_retry {
+                if let Some(failed_b) = rns_bits {
+                    state.dir_acc.record_retry_failure(failed_b, measured_bits);
+                }
+                state.dir_acc.repeated_total += 1;
+                state.last_used_reduced = false;
+                ok = self.direction_attempt(state, ore_affine, None);
+                if ok {
+                    let check_res = state
+                        .dir_check_res
+                        .get_or_insert_with(|| DefaultResiduals::new(self.data.n, self.data.m));
+                    let pool = self.cones.thread_pool();
+                    let mut full_bits = super::direction_precision::measure_direction_bits(
+                        &self.data,
+                        &self.variables,
+                        &mut self.cones,
+                        &self.step_lhs,
+                        &self.step_rhs,
+                        check_res,
+                        pool,
+                    );
+                    if let Some(w) = crate::mpi::World::get() {
+                        let min_b = w.allreduce_min_f64(full_bits as f64);
+                        full_bits = min_b.max(0.0) as usize;
+                    }
+                    state
+                        .dir_acc
+                        .update_from_measured(None, full_bits, T::PRECISION_BITS);
+                    if full_bits == 0 {
+                        ok = false;
+                    }
+                }
+            } else if ok {
+                let tr_xy = self.variables.s.dot(&self.variables.z).abs();
+                let step_sq = self.step_lhs.s.dot(&self.step_lhs.s)
+                    + self.step_lhs.z.dot(&self.step_lhs.z);
+                if let Some(w) = crate::mpi::World::get() {
+                    let ratio_f = if tr_xy > T::zero() {
+                        (step_sq / tr_xy).to_f64().unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let max_r = w.allreduce_max_f64(ratio_f);
+                    state
+                        .dir_acc
+                        .update_cancellation(max_r.as_T(), T::one());
+                } else {
+                    state.dir_acc.update_cancellation(step_sq, tr_xy);
+                }
+                state
+                    .dir_acc
+                    .update_from_measured(rns_bits, measured_bits, T::PRECISION_BITS);
+            }
+        }
+
+        if ok {
+            Flow::Proceed
+        } else {
+            self.info.status = if reduced_mode {
+                SolverStatus::HigherPrecisionNeeded
+            } else {
+                SolverStatus::NumericalError
+            };
+            state.α = T::zero();
+            Flow::Stop
+        }
+    }
+
+    fn direction_attempt(
+        &mut self,
+        state: &mut IterationState<T>,
+        ore_affine: Option<&mut DefaultVariables<T>>,
+        rns_bits: Option<usize>,
+    ) -> bool {
+        // In reduced-direction mode, disable iterative refinement and static
+        // regularization escalation while `rns_bits` is reduced (the bit budget
+        // targets >= 32 accurate bits in one backsolve, and any reduced failure
+        // must retry at full precision without permanently mutating `reg_boost`).
+        let effective_settings = {
+            let mut s = self.settings.clone();
+            if rns_bits.is_some() {
+                s.iterative_refinement_max_iter = 0;
+                s.static_regularization_enable = false;
+            }
+            s
+        };
+
         // The affine RHS sits beside the constant RHS so the KKT update
         // reuses one factorization and multi-RHS solve.
         timeit! {"affine rhs"; {
@@ -1270,22 +1421,26 @@ impl<T: FloatT> Solver<T> {
         }}
         let mut ok: bool;
         timeit! {"kkt update"; {
-            ok = self.kktsystem.update_affine(&self.data, &self.cones, &self.step_rhs, &self.variables, &self.settings);
+            ok = crate::algebra::with_rns_bits(rns_bits, || {
+                self.kktsystem.update_affine(&self.data, &self.cones, &self.step_rhs, &self.variables, &effective_settings)
+            });
         }}
         if state.iter <= 3 && crate::receipt::profile_requested() {
             crate::receipt::memory_mark(&format!("iteration {} kkt updated", state.iter));
         }
         ok = crate::mpi::all_succeeded(ok);
         timeit! {"kkt solve"; {
-            ok = ok && self.kktsystem.solve(
-                &mut self.step_lhs,
-                &self.step_rhs,
-                &self.data,
-                &self.variables,
-                &mut self.cones,
-                StepDirection::Affine,
-                &self.settings,
-            );
+            ok = ok && crate::algebra::with_rns_bits(rns_bits, || {
+                self.kktsystem.solve(
+                    &mut self.step_lhs,
+                    &self.step_rhs,
+                    &self.data,
+                    &self.variables,
+                    &mut self.cones,
+                    StepDirection::Affine,
+                    &effective_settings,
+                )
+            });
         }}
         ok = crate::mpi::all_succeeded(ok);
 
@@ -1301,7 +1456,7 @@ impl<T: FloatT> Solver<T> {
                 );
             timeit! {"affine step len"; {
             state.α = if full_corrector {
-                self.variables.prepare_affine_step_length(&mut self.step_lhs, &mut self.cones, &self.settings)
+                self.variables.prepare_affine_step_length(&mut self.step_lhs, &mut self.cones, &effective_settings)
             } else {
                 self.get_step_length(StepDirection::Affine)
             };
@@ -1326,36 +1481,33 @@ impl<T: FloatT> Solver<T> {
             }
             }}
             timeit! {"kkt solve" ; {
-                ok = self.kktsystem.solve(
-                    &mut self.step_lhs,
-                    &self.step_rhs,
-                    &self.data,
-                    &self.variables,
-                    &mut self.cones,
-                    StepDirection::Combined,
-                    &self.settings,
-                );
+                ok = crate::algebra::with_rns_bits(rns_bits, || {
+                    self.kktsystem.solve(
+                        &mut self.step_lhs,
+                        &self.step_rhs,
+                        &self.data,
+                        &self.variables,
+                        &mut self.cones,
+                        StepDirection::Combined,
+                        &effective_settings,
+                    )
+                });
             }}
         }
-        ok = crate::mpi::all_succeeded(ok);
-        if ok {
-            Flow::Proceed
-        } else {
-            self.info.status = SolverStatus::NumericalError;
-            state.α = T::zero();
-            Flow::Stop
-        }
+        crate::mpi::all_succeeded(ok)
     }
 
     // If feasibility lags well past the requested gap, the fixed-τ system
     // can remove both residuals in one backsolve. Keep Δs + H Δz = 0 and
     // the current factor. The outer loop still checks convergence as usual.
+    // Under `--search-direction-precision=reduced`, also trigger end-of-solve
+    // residual cleanup (`remove_errors_where_solve_ends`) once the gap is closed.
     fn feasibility_lags(&self) -> bool {
         if !self.variables.fixed_tau || self.data.P.nnz() != 0 || !self.cones.is_symmetric() {
             return false;
         }
-        let margin = T::one() - self.settings.max_step_fraction;
         let r = T::max(self.info.res_primal, self.info.res_dual);
+        let margin = T::one() - self.settings.max_step_fraction;
         r * margin > self.settings.tol_feas
             && (self.info.gap_abs < self.settings.tol_gap_abs * margin
                 || self.info.gap_rel < self.settings.tol_gap_rel * margin)
@@ -1776,16 +1928,40 @@ impl<T: FloatT> Solver<T> {
             correction,
         );
         self.cones.ore_corrector(true);
-        let ok = self.kktsystem.solve(
-            &mut self.step_lhs,
-            &self.step_rhs,
-            &self.data,
-            &self.variables,
-            &mut self.cones,
-            StepDirection::Combined,
-            &self.settings,
-        );
-        let α = if crate::mpi::all_succeeded(ok) {
+        let ok = crate::algebra::with_rns_bits(None, || {
+            self.kktsystem.solve(
+                &mut self.step_lhs,
+                &self.step_rhs,
+                &self.data,
+                &self.variables,
+                &mut self.cones,
+                StepDirection::Combined,
+                &self.settings,
+            )
+        });
+        let mut accepted = crate::mpi::all_succeeded(ok);
+        if accepted && state.last_used_reduced && T::IS_MPFR {
+            let check_res = state
+                .dir_check_res
+                .get_or_insert_with(|| DefaultResiduals::new(self.data.n, self.data.m));
+            let pool = self.cones.thread_pool();
+            let mut ore_bits = super::direction_precision::measure_direction_bits(
+                &self.data,
+                &self.variables,
+                &mut self.cones,
+                &self.step_lhs,
+                &self.step_rhs,
+                check_res,
+                pool,
+            );
+            if let Some(w) = crate::mpi::World::get() {
+                ore_bits = w.allreduce_min_f64(ore_bits as f64).max(0.0) as usize;
+            }
+            if ore_bits < super::direction_precision::MIN_DIRECTION_BITS {
+                accepted = false;
+            }
+        }
+        let α = if accepted {
             self.get_step_length(StepDirection::Combined)
         } else {
             T::zero()
@@ -1818,34 +1994,71 @@ impl<T: FloatT> Solver<T> {
             if !(α > T::zero() && α < long_step) {
                 return;
             }
-            let target = T::min(T::one(), α * (1.5).as_T() + (0.3).as_T());
+            // SDPB experimental-cpu `centrality_correction.hxx`:
+            // avoid massive overshoot on tiny steps (`alpha < 0.1` -> `min(2*alpha, 1)`)
+            // and interpolate `target_mu = (1 - target) * mu + target * sigma * mu`.
+            let two: T = (2.0).as_T();
+            let target = if α >= (0.1).as_T() {
+                T::min(T::one(), α * (1.5).as_T() + (0.3).as_T())
+            } else {
+                T::min(T::one(), two * α)
+            };
+            let target_mu = (T::one() - target) * state.μ + target * (state.σ * state.μ);
+            let fast_cent_bits =
+                (state.last_used_reduced && T::IS_MPFR).then_some(T::PRECISION_BITS);
             let changed;
             timeit! {"corrector rhs"; {
-                changed = self.step_rhs.centrality_correction(
-                    &self.step_lhs,
-                    &self.variables,
-                    &mut self.cones,
-                    target,
-                    state.σ * state.μ,
-                );
+                changed = crate::algebra::with_rns_bits(fast_cent_bits, || {
+                    self.step_rhs.centrality_correction(
+                        &self.step_lhs,
+                        &self.variables,
+                        &mut self.cones,
+                        target,
+                        target_mu,
+                    )
+                });
             }}
-            if !changed {
+            let any_changed = !crate::mpi::all_succeeded(!changed);
+            if !any_changed {
                 return;
             }
             let ok;
             timeit! {"corrector solve"; {
-                ok = self.kktsystem.solve(
-                    corrected,
-                    &self.step_rhs,
-                    &self.data,
-                    &self.variables,
-                    &mut self.cones,
-                    StepDirection::Combined,
-                    &self.settings,
-                );
+                ok = crate::algebra::with_rns_bits(None, || {
+                    self.kktsystem.solve(
+                        corrected,
+                        &self.step_rhs,
+                        &self.data,
+                        &self.variables,
+                        &mut self.cones,
+                        StepDirection::Combined,
+                        &self.settings,
+                    )
+                });
             }}
             if !crate::mpi::all_succeeded(ok) {
                 return;
+            }
+            if state.last_used_reduced && T::IS_MPFR {
+                let check_res = state
+                    .dir_check_res
+                    .get_or_insert_with(|| DefaultResiduals::new(self.data.n, self.data.m));
+                let pool = self.cones.thread_pool();
+                let mut corr_bits = super::direction_precision::measure_direction_bits(
+                    &self.data,
+                    &self.variables,
+                    &mut self.cones,
+                    corrected,
+                    &self.step_rhs,
+                    check_res,
+                    pool,
+                );
+                if let Some(w) = crate::mpi::World::get() {
+                    corr_bits = w.allreduce_min_f64(corr_bits as f64).max(0.0) as usize;
+                }
+                if corr_bits < super::direction_precision::MIN_DIRECTION_BITS {
+                    return;
+                }
             }
             let (gain, mut α_new) = (α * (1.01).as_T(), T::zero());
             timeit! {"corrector step len"; {
@@ -2109,16 +2322,20 @@ impl<T: FloatT> Solver<T> {
         if self.cones.is_symmetric() {
             // set all scalings to identity (or zero for the zero cone)
             self.cones.set_identity_scaling();
-            // Refactor
+            // Refactor under explicit full-precision RNS scope so concurrent reduced solvers
+            // cannot leak their bit budget into initialization.
             let timer = crate::receipt::start();
-            self.kktsystem
-                .update(&self.data, &self.cones, &self.settings);
+            crate::algebra::with_rns_bits(None, || {
+                self.kktsystem
+                    .update(&self.data, &self.cones, &self.settings);
+            });
             crate::receipt::finish("start.update", timer);
             // solve for primal/dual initial points via KKT
             let timer = crate::receipt::start();
-            let ok =
+            let ok = crate::algebra::with_rns_bits(None, || {
                 self.kktsystem
-                    .solve_initial_point(&mut self.variables, &self.data, &self.settings);
+                    .solve_initial_point(&mut self.variables, &self.data, &self.settings)
+            });
             crate::receipt::finish("start.solve", timer);
             // An accepted KKT start whose slacks and duals are already
             // huge in equilibrated units leads a unit-τ solve into a τ

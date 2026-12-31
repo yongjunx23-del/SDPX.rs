@@ -287,7 +287,7 @@ pub(super) fn panel_rows(len: usize, ways: usize, w: usize) -> (usize, usize) {
 
 impl ChunkMatrix {
     pub(super) fn layout<const N: usize>(spread: i64, plan: &Plan) -> (usize, u32) {
-        let int_bits = F::<N>::PRECISION_BITS as i64 + spread;
+        let int_bits = (F::<N>::PRECISION_BITS as i64 + spread).max(1);
         let mut width = 30u32;
         let chunks = loop {
             let j = (int_bits as usize).div_ceil(width as usize);
@@ -372,16 +372,21 @@ pub(super) fn fill_chunk<const N: usize>(value: &F<N>, row: &mut [f64], chunks: 
     let delta = view.exponent as i64 - F::<N>::PRECISION_BITS as i64 - lo;
     let limbs = value.exact_encode().2;
     let hi = delta + F::<N>::PRECISION_BITS as i64;
+    if hi <= 0 {
+        return;
+    }
     let (j0, j1) = if delta >= 0 && hi < (1i64 << 26) && (width as usize) <= 32 {
         let inv = INV_WIDTH[width as usize];
         let j0 = ((delta as u64 * inv) >> 32) as usize;
         let j1 = (((hi as u64 + width as u64 - 1) * inv) >> 32) as usize;
         (j0, j1.min(chunks))
     } else {
-        (
-            (delta / width as i64) as usize,
-            (hi as usize).div_ceil(width as usize).min(chunks),
-        )
+        let j0 = if delta <= 0 {
+            0
+        } else {
+            (delta / width as i64) as usize
+        };
+        (j0, (hi as usize).div_ceil(width as usize).min(chunks))
     };
     if j0 >= j1 {
         return;
@@ -400,7 +405,7 @@ pub(super) fn fill_chunk<const N: usize>(value: &F<N>, row: &mut [f64], chunks: 
     // split `j..j1` into a branchless main loop where `li + 1 < n_limbs` is
     // statically guaranteed, plus the final 1–2 chunks near the top limb.
     let mask = (1u64 << width) - 1;
-    let mut s = width as usize * j - delta as usize;
+    let mut s = (width as i64 * j as i64 - delta) as usize;
     let step = width as usize;
     assert!((j1 - 1) * PANEL < row.len());
     let row_ptr = row.as_mut_ptr();

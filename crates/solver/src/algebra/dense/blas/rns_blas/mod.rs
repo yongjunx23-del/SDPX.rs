@@ -23,9 +23,92 @@ use num_traits::{FromPrimitive, Zero};
 use rayon::prelude::*;
 use sdpx_arithmetic::inner_parallel::board;
 use sdpx_arithmetic::{DyadicKind, MpFloat, Scalar};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// Active reduced RNS bit budget for adaptive search-direction precision
+/// (`0` = exact full working precision). Protected by a process-wide RwLock
+/// so concurrent full-precision solvers run in parallel without ever seeing
+/// another solver's reduced bit budget, while Rayon workers inherit it cleanly.
+static RNS_TARGET_BITS: AtomicUsize = AtomicUsize::new(0);
+static RNS_BITS_LOCK: RwLock<()> = RwLock::new(());
+thread_local! {
+    static RNS_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    // 0 = unlocked, 1 = read-locked (full-precision only), 2 = write-locked (exclusive)
+    static RNS_SCOPE_KIND: Cell<u8> = const { Cell::new(0) };
+}
+
+#[inline]
+pub(crate) fn active_rns_bits() -> Option<usize> {
+    let b = RNS_TARGET_BITS.load(AtomicOrdering::Acquire);
+    if b == 0 { None } else { Some(b) }
+}
+
+/// Execute `f` with an optional reduced RNS bit budget (`None` enforces exact
+/// full-precision RNS). Panic-safe via RAII guard and isolated across concurrent
+/// solvers via `RNS_BITS_LOCK`.
+pub(crate) fn with_rns_bits<R>(bits: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let (depth, kind) = RNS_SCOPE_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur + 1);
+        let k = RNS_SCOPE_KIND.with(Cell::get);
+        (cur, k)
+    });
+    struct DepthGuard {
+        clear_kind: bool,
+    }
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            RNS_SCOPE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            if self.clear_kind {
+                RNS_SCOPE_KIND.with(|k| k.set(0));
+            }
+        }
+    }
+    let _depth_guard = DepthGuard {
+        clear_kind: depth == 0,
+    };
+
+    if depth == 0 {
+        if let Some(b) = bits {
+            let _wlock = RNS_BITS_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            RNS_SCOPE_KIND.with(|k| k.set(2));
+            struct ResetGuard(usize);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    RNS_TARGET_BITS.store(self.0, AtomicOrdering::Release);
+                }
+            }
+            let prev = RNS_TARGET_BITS.swap(b, AtomicOrdering::AcqRel);
+            let _reset = ResetGuard(prev);
+            return f();
+        } else {
+            let _rlock = RNS_BITS_LOCK.read().unwrap_or_else(|e| e.into_inner());
+            RNS_SCOPE_KIND.with(|k| k.set(1));
+            return f();
+        }
+    }
+    // Nested scope on the same thread: only mutate `RNS_TARGET_BITS` if this
+    // thread already owns the exclusive write lock (`kind == 2`). Under a shared
+    // read lock (`kind == 1`), `RNS_TARGET_BITS` is guaranteed `0` (full precision)
+    // and must never be mutated concurrently with other readers.
+    if kind == 2 {
+        struct ResetGuard(usize);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                RNS_TARGET_BITS.store(self.0, AtomicOrdering::Release);
+            }
+        }
+        let prev = RNS_TARGET_BITS.swap(bits.unwrap_or(0), AtomicOrdering::AcqRel);
+        let _reset = ResetGuard(prev);
+        f()
+    } else {
+        f()
+    }
+}
 
 type F<const N: usize> = MpFloat<N>;
 
@@ -1342,6 +1425,7 @@ pub(super) mod microgemm;
 #[cfg(target_arch = "x86_64")]
 mod paired;
 mod panel;
+pub(crate) mod tile_chol;
 
 pub use encode::ResidueCache;
 pub(super) use congruence::{congruence, diag_congruence, svec_quadratic, symmetric_bilinear};

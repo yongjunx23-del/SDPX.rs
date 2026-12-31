@@ -648,6 +648,20 @@ pub trait XgemmScalar: Sized {
         _c: &mut [Self], _upper_only: bool, _pool: Option<&rayon::ThreadPool>,
         _cache_a: Option<&mut ResidueCache>
     ) -> bool { false }
+    /// Residue-resident `Q = diag_add + sum_b P_b^T P_b` -> Tiled Cholesky
+    /// (`R^T R = D Q D`, `D = diag(2^{-exponents})`), avoiding floating-point
+    /// materialization of `Q`. Returns `Some((exponents, r_upper))` on success.
+    fn xresidue_gram_cholesky(
+        _blocks: &[(&[Self], &[usize], usize)],
+        _diag_add: Option<&[Self]>,
+        _n_cols: usize,
+        _pool: Option<&rayon::ThreadPool>,
+    ) -> Option<(Vec<i64>, Vec<Self>)>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
 }
 
@@ -879,5 +893,6 @@ mod rns_blas;
 pub(crate) use rns_blas::microgemm::{concurrent_f64_gemm, gemm_f64_ab};
 pub(crate) use rns_blas::trim_buffers as trim_rns_buffers;
 pub(crate) use rns_blas::{
-    measured_ways, planned_ways, split_hint, with_split_hint, ResidueCache,
+    active_rns_bits, measured_ways, planned_ways, split_hint, with_rns_bits, with_split_hint,
+    ResidueCache,
 };

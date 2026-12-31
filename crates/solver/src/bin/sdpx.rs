@@ -55,6 +55,7 @@ struct Options {
     summary_only: bool,
     feasibility_jump: bool,
     find_dual_feasible: bool,
+    search_direction_precision: Option<String>,
 }
 
 // Borrow large solution vectors so writing a point doesn't allocate a second
@@ -288,7 +289,7 @@ where
             "--find-dual-feasible" => out.find_dual_feasible = true,
             "--precision" | "--threads" | "--settings" | "--output" | "--checkpoint"
             | "--checkpoint-every" | "--warm-checkpoint" | "--warm-gap" | "--restart"
-            | "--append-cuts" => {
+            | "--append-cuts" | "--search-direction-precision" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {arg}"))?;
@@ -308,6 +309,12 @@ where
                     }
                     "--restart" => out.restart = Some(value.into()),
                     "--append-cuts" => out.append_cuts.push(value.into()),
+                    "--search-direction-precision" => {
+                        if !matches!(value.as_str(), "full" | "reduced") {
+                            return Err("--search-direction-precision must be 'full' or 'reduced'".into());
+                        }
+                        out.search_direction_precision = Some(value);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -462,6 +469,10 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                     objective_constant: String,
                     num_equalities: usize,
                     grams: serde_json::Value,
+                    #[serde(default)]
+                    problem_record: Option<serde_json::Value>,
+                    #[serde(default)]
+                    frame: Option<serde_json::Value>,
                 }
                 let meta: EmbeddedSampledMeta = serde_json::from_slice(&bin_meta_json)?;
                 if meta.num_equalities > problem.b.len() {
@@ -473,11 +484,19 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
                             format!("invalid objective_constant in .sdpxb sampled metadata: {e}")
                         })?;
                 equalities = meta.num_equalities;
-                sampled_metadata = Some(serde_json::json!({
+                let mut sm = serde_json::json!({
                     "objective_constant": objective_constant,
                     "num_equalities": equalities,
                     "grams": meta.grams,
-                }));
+                });
+                if let Some(rec) = meta.problem_record {
+                    sm["problem_record"] = rec;
+                }
+                if let Some(frame) = meta.frame {
+                    sm["frame"] = frame;
+                    sm["working_coordinates"] = serde_json::Value::Bool(true);
+                }
+                sampled_metadata = Some(sm);
             }
             for cuts_path in &options.append_cuts {
                 let file = File::open(cuts_path)?;
@@ -499,6 +518,9 @@ fn run<T: PrecompiledSolver + Serialize + DeserializeOwned + FromStr>(
             }
             if options.find_dual_feasible {
                 problem.settings.find_dual_feasible = true;
+            }
+            if let Some(ref mode) = options.search_direction_precision {
+                problem.settings.search_direction_precision = mode.clone();
             }
             if mpi.rank() == 0
                 && mpi.size() > 1

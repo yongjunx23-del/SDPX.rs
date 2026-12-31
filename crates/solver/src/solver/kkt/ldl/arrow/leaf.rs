@@ -680,29 +680,49 @@ pub(super) fn contribution_product<T: FloatT>(
                 });
                 let lhs = if homogeneous { &z[..g * q] } else { y };
                 let timer = crate::receipt::start();
-                let exact = T::xgemm_upper_exact(
-                    b'T',
-                    b'N',
-                    q,
-                    q,
-                    g,
-                    lhs,
-                    g,
-                    &z[..g * q],
-                    g,
-                    &mut product,
-                    Some(pool),
-                    None,
-                );
-                crate::receipt::finish("arrow.residue_contribution", timer);
-                if !exact {
-                    for c in 0..q {
-                        for r in 0..=c {
-                            product[r + triangular_number(c)] =
-                                T::dot_slices(&lhs[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                let mut first_rows = staircase::column_first_rows(&z[..g * q], g, q);
+                if !homogeneous {
+                    let y_first = staircase::column_first_rows(lhs, g, q);
+                    for (a, b) in first_rows.iter_mut().zip(y_first) {
+                        *a = (*a).min(b);
+                    }
+                }
+                if staircase::should_use_staircase(g, &first_rows) {
+                    let segs = staircase::build_segments(g, &first_rows);
+                    staircase::staircase_gram_upper(
+                        lhs,
+                        &z[..g * q],
+                        g,
+                        q,
+                        &segs,
+                        &mut product,
+                        Some(pool),
+                    );
+                } else {
+                    let exact = T::xgemm_upper_exact(
+                        b'T',
+                        b'N',
+                        q,
+                        q,
+                        g,
+                        lhs,
+                        g,
+                        &z[..g * q],
+                        g,
+                        &mut product,
+                        Some(pool),
+                        None,
+                    );
+                    if !exact {
+                        for c in 0..q {
+                            for r in 0..=c {
+                                product[r + triangular_number(c)] =
+                                    T::dot_slices(&lhs[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                            }
                         }
                     }
                 }
+                crate::receipt::finish("arrow.residue_contribution", timer);
                 if all_neg {
                     for v in &mut product {
                         *v = -*v;
@@ -725,29 +745,49 @@ pub(super) fn contribution_product<T: FloatT>(
                 }
                 let lhs = if homogeneous { &z[..g * q] } else { y };
                 let timer = crate::receipt::start();
-                let exact = T::xgemm_upper_exact(
-                    b'T',
-                    b'N',
-                    q,
-                    q,
-                    g,
-                    lhs,
-                    g,
-                    &z[..g * q],
-                    g,
-                    &mut product,
-                    None,
-                    None,
-                );
-                crate::receipt::finish("arrow.residue_contribution", timer);
-                if !exact {
-                    for c in 0..q {
-                        for r in 0..=c {
-                            product[r + triangular_number(c)] =
-                                T::dot_slices(&lhs[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                let mut first_rows = staircase::column_first_rows(&z[..g * q], g, q);
+                if !homogeneous {
+                    let y_first = staircase::column_first_rows(lhs, g, q);
+                    for (a, b) in first_rows.iter_mut().zip(y_first) {
+                        *a = (*a).min(b);
+                    }
+                }
+                if staircase::should_use_staircase(g, &first_rows) {
+                    let segs = staircase::build_segments(g, &first_rows);
+                    staircase::staircase_gram_upper(
+                        lhs,
+                        &z[..g * q],
+                        g,
+                        q,
+                        &segs,
+                        &mut product,
+                        None,
+                    );
+                } else {
+                    let exact = T::xgemm_upper_exact(
+                        b'T',
+                        b'N',
+                        q,
+                        q,
+                        g,
+                        lhs,
+                        g,
+                        &z[..g * q],
+                        g,
+                        &mut product,
+                        None,
+                        None,
+                    );
+                    if !exact {
+                        for c in 0..q {
+                            for r in 0..=c {
+                                product[r + triangular_number(c)] =
+                                    T::dot_slices(&lhs[r * g..(r + 1) * g], &z[c * g..(c + 1) * g]);
+                            }
                         }
                     }
                 }
+                crate::receipt::finish("arrow.residue_contribution", timer);
                 if all_neg {
                     for v in &mut product {
                         *v = -*v;

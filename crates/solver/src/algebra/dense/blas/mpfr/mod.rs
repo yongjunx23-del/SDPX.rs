@@ -442,6 +442,16 @@ impl<const N: usize> XgemmScalar for F<N> {
         // 22-row fixed block took 104 ms per assembly as exact dots (128 bits).
         N >= 2 && k >= 24 && (cached || d * d >= 576)
     }
+    fn xresidue_gram_cholesky(
+        blocks: &[(&[Self], &[usize], usize)],
+        diag_add: Option<&[Self]>,
+        n_cols: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Option<(Vec<i64>, Vec<Self>)> {
+        let factor =
+            super::rns_blas::tile_chol::gram_and_tile_cholesky(blocks, diag_add, n_cols, pool)?;
+        Some((factor.exponents, factor.r_upper))
+    }
     fn xsvec_quadratic_exact(
         h: usize,
         kmax: usize,

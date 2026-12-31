@@ -317,6 +317,19 @@ define_default_settings! {
     ///See also ['dropzeros'][crate::algebra::CscMatrix::dropzeros]
     ///for dropping structural zeros before passing to the solver
     pub input_sparse_dropzeros: bool = false,
+
+    /// Search-direction precision policy (SDPB `experimental-cpu` `cpu-07`):
+    /// `"full"` (default, exact working precision) or `"reduced"` (adaptive
+    /// reduced RNS bit budget for KKT factorization/solves while keeping
+    /// iterates, residuals, and termination checks at full precision, with
+    /// automatic full-precision retry whenever `direction_bits < 24`).
+    #[serde(default = "default_search_direction_precision")]
+    pub search_direction_precision: String = "full".to_string(),
+}
+
+#[cfg(feature = "serde")]
+fn default_search_direction_precision() -> String {
+    "full".to_string()
 }
 
 // Same precision policy as SDPX.jl/src/settings.jl. Primitive defaults retain
@@ -444,6 +457,7 @@ where
         //check that the choice of LDL solver (string) is valid
         validate_direct_solve_method(&self.direct_solve_method)?;
         validate_kkt_form(&self.kkt_form)?;
+        validate_search_direction_precision(&self.search_direction_precision)?;
         validate_linesearch_backtrack_step(self.linesearch_backtrack_step)?;
         if !(self.centering_floor >= T::zero() && self.centering_floor < T::one()) {
             return Err(SettingsError::BadFieldValue("centering_floor"));
@@ -505,6 +519,9 @@ where
         if let Some(ref kkt_form) = self.kkt_form {
             validate_kkt_form(kkt_form)?;
         }
+        if let Some(ref sdp_mode) = self.search_direction_precision {
+            validate_search_direction_precision(sdp_mode)?;
+        }
         if let Some(step) = self.linesearch_backtrack_step {
             validate_linesearch_backtrack_step(step)?;
         }
@@ -538,6 +555,13 @@ fn validate_kkt_form(form: &str) -> Result<(), SettingsError> {
     match form {
         "auto" | "augmented" | "condensed" => Ok(()),
         _ => Err(SettingsError::BadFieldValue("kkt_form")),
+    }
+}
+
+fn validate_search_direction_precision(mode: &str) -> Result<(), SettingsError> {
+    match mode {
+        "full" | "reduced" => Ok(()),
+        _ => Err(SettingsError::BadFieldValue("search_direction_precision")),
     }
 }
 

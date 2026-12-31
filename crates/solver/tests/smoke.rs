@@ -234,3 +234,76 @@ fn core_sampled_psd_and_real_hermitian_ore_bits256() {
     assert_eq!(sh.solution.status, SolverStatus::Solved);
     assert!((sh.solution.obj_val - exact_ln2).abs().to_f64().unwrap() < 1e-25);
 }
+
+#[test]
+fn core_reduced_direction_precision_matches_full_bits256_and_bits512() {
+    let z = Bits256::from_f64(0.0).unwrap();
+    let one = Bits256::from_f64(1.0).unwrap();
+    let two = Bits256::from_f64(2.0).unwrap();
+    let neg_one = -one;
+    let sq2 = two.sqrt();
+
+    let p_s = CscMatrix::<Bits256>::zeros((2, 2));
+    let q_s = vec![one, one];
+    let a_lin = CscMatrix::<Bits256>::zeros((3, 2));
+    let b_s = vec![z, sq2, z];
+    let cones_s = vec![SupportedConeT::PSDTriangleConeT(2)];
+    let blk = SampledBlock {
+        row_start: 0,
+        column_start: 0,
+        dim: 1,
+        basis_rows: 2,
+        basis_cols: 2,
+        basis: vec![one, z, z, one],
+        weights: vec![neg_one, neg_one],
+    };
+
+    let mut st = DefaultSettings::<Bits256>::default();
+    st.verbose = false;
+    st.tol_gap_abs = "1e-30".parse().unwrap();
+    st.tol_gap_rel = "1e-30".parse().unwrap();
+    st.tol_feas = "1e-30".parse().unwrap();
+    st.search_direction_precision = "reduced".to_string();
+
+    let mut s_red =
+        DefaultSolver::new_sampled(&p_s, &q_s, &a_lin, &b_s, &cones_s, vec![blk], st).unwrap();
+    s_red.solve();
+    assert_eq!(s_red.solution.status, SolverStatus::Solved);
+    assert!(
+        (s_red.solution.obj_val - two).abs().to_f64().unwrap() < 1e-28,
+        "reduced-precision SampledPSD error too large"
+    );
+
+    // 512-bit 2x2 PSD under reduced search-direction precision: verifies dynamic RNS
+    // bit truncation + end-of-solve residual cleanup + termwise feasibility gate.
+    let z5 = Bits512::from_f64(0.0).unwrap();
+    let one5 = Bits512::from_f64(1.0).unwrap();
+    let neg_one5 = -one5;
+    let neg_sq2_5 = -Bits512::from_f64(2.0).unwrap().sqrt();
+    let p5 = CscMatrix::<Bits512>::zeros((3, 3));
+    let q5 = vec![one5, z5, one5];
+    let a5 = CscMatrix::new(
+        4,
+        3,
+        vec![0, 1, 3, 4],
+        vec![1, 0, 2, 3],
+        vec![neg_one5, one5, neg_sq2_5, neg_one5],
+    );
+    let b5 = vec![one5, z5, z5, z5];
+    let cones5 = vec![
+        SupportedConeT::ZeroConeT(1),
+        SupportedConeT::PSDTriangleConeT(2),
+    ];
+    let mut st5 = DefaultSettings::<Bits512>::default();
+    st5.verbose = false;
+    st5.tol_gap_abs = "1e-60".parse().unwrap();
+    st5.tol_gap_rel = "1e-60".parse().unwrap();
+    st5.tol_feas = "1e-60".parse().unwrap();
+    st5.search_direction_precision = "reduced".to_string();
+    let mut s5 = DefaultSolver::new(&p5, &q5, &a5, &b5, &cones5, st5).unwrap();
+    s5.solve();
+    assert_eq!(s5.solution.status, SolverStatus::Solved);
+    let err5 = (s5.solution.obj_val - Bits512::from_f64(2.0).unwrap()).abs();
+    let tol5: Bits512 = "1e-55".parse().unwrap();
+    assert!(err5 < tol5, "reduced-precision Bits512 PSD error too large");
+}

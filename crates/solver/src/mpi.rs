@@ -2155,6 +2155,13 @@ impl World {
         }
         out
     }
+
+    pub(crate) fn allreduce_min_f64(&self, v: f64) -> f64 {
+        if !self.all_true(v.is_finite()) {
+            return 0.0;
+        }
+        -self.allreduce_max_f64(-v)
+    }
 }
 
 /// Partition `count` items into `size` contiguous `(offset, len)` ranges.

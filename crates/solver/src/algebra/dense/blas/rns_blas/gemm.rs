@@ -138,7 +138,10 @@ fn gemm_impl<const N: usize>(
         bv.compact(&mut store_b, &scan)
     };
     let gram = !same_operand || ta_n != tb_n;
-    let may_balance = cache_b.is_none() && gram && m.min(n).min(k) >= BALANCE_MIN;
+    let target_bits = active_rns_bits().filter(|&b| b < F::<N>::PRECISION_BITS);
+    let cache_b = if target_bits.is_some() { None } else { cache_b };
+    let may_balance =
+        target_bits.is_none() && cache_b.is_none() && gram && m.min(n).min(k) >= BALANCE_MIN;
     let mut cached_exps_a = None;
     let mut cached_exps_b = None;
     let (range_a, range_b) = if may_balance {
@@ -195,6 +198,13 @@ fn gemm_impl<const N: usize>(
         }
         return true;
     }
+    let (lo_a, lo_b) = if let Some(tb) = target_bits {
+        let keep = tb.max(96) as i64;
+        let p_i = F::<N>::PRECISION_BITS as i64;
+        (lo_a.max(hi_a + p_i - keep), lo_b.max(hi_b + p_i - keep))
+    } else {
+        (lo_a, lo_b)
+    };
     let (da, db) = (hi_a.saturating_sub(lo_a), hi_b.saturating_sub(lo_b));
     // |S| <= k·2^(P+da)·2^(P+db); a CRT modulus above 4|S| keeps the signed
     // lift's fractional estimate inside (-1/4, 1/4).

@@ -5,7 +5,11 @@
 //! string formatting on export and decimal-to-MPFR parsing on solver load while preserving
 //! objective offset and Gram matrix layout metadata.
 
-use crate::{require, Normalization, Result, SampledColumns};
+use crate::{
+    require,
+    working_basis::{FrameMeta, ProblemRecord},
+    Normalization, Result, SampledColumns,
+};
 use sdpx_arithmetic::sdpxb::{
     CONE_KIND_PSD_TRIANGLE, CONE_KIND_ZERO, FLAG_HAS_SAMPLED, FLAG_HAS_SAMPLED_META,
     FLAG_INDEX_U32, FLAG_SCALAR_WIRE, HEADER_BYTES, MAX_JSON_BYTES, SDPXB_MAGIC,
@@ -198,6 +202,10 @@ struct SampledMeta {
     objective_constant: String,
     num_equalities: usize,
     grams: Vec<GramMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    problem_record: Option<ProblemRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<FrameMeta>,
 }
 
 /// Write sampled polynomial matrix blocks directly to a canonical `.sdpxb` file.
@@ -205,6 +213,19 @@ pub fn write_sdpxb<T: Scalar>(
     norm: &Normalization<T>,
     blocks: &[SampledColumns<T>],
     destination: &Path,
+) -> Result<()> {
+    write_sdpxb_with_meta(norm, blocks, destination, None, None)
+}
+
+/// Write sampled polynomial matrix blocks with optional `ProblemRecord` and
+/// working-basis `FrameMeta` embedded in the backward-compatible `.sdpxb`
+/// `FLAG_HAS_SAMPLED_META` JSON section.
+pub fn write_sdpxb_with_meta<T: Scalar>(
+    norm: &Normalization<T>,
+    blocks: &[SampledColumns<T>],
+    destination: &Path,
+    problem_record: Option<ProblemRecord>,
+    frame: Option<FrameMeta>,
 ) -> Result<()> {
     require(!blocks.is_empty(), "PMP must contain at least one matrix")?;
     require(!destination.exists(), "output path already exists")?;
@@ -290,6 +311,8 @@ pub fn write_sdpxb<T: Scalar>(
                 side: sm.side,
             })
             .collect(),
+        problem_record,
+        frame,
     })?;
     require(
         meta_json.len() <= MAX_JSON_BYTES,

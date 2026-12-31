@@ -75,7 +75,7 @@ impl<T: Scalar> Normalization<T> {
 
 /// One numeric SDPB block. B rows are sparse, in ascending index order.
 /// The sample varies fastest within the packed upper triangle.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SampledColumns<T> {
     pub dim: usize,
     pub points: usize,
@@ -86,17 +86,20 @@ pub struct SampledColumns<T> {
     pub bases: [Vec<T>; 2],
 }
 
-/// A reusable sampling rule for a fixed degree and damped rational prefactor.
+/// A reusable sampling rule for a fixed degree and damped rational prefactor
+/// (or closed-interval Markov-Lukacs positivity rule).
 #[derive(Clone, Debug)]
 pub struct SamplingGrid<T> {
     pub(crate) points: Vec<T>,
     max_len: usize,
     pub(crate) scales: Vec<T>,
+    pub(crate) reduced_scales: Option<Vec<T>>,
     pub(crate) bases: [Vec<T>; 2],
-    /// Precomputed scaled Vandermonde rows (`count × max_len`), where row `k`
-    /// holds `[scales[k] * x_k^0, scales[k] * x_k^1, ...]`. Used on MPFR types
-    /// to evaluate polynomials via `Scalar::dot_slices` (exact fixed-point
-    /// accumulation rounded once) identically in both `sample()` and `convert()`.
+    /// When `Some((a, b))`, `eval_scaled` evaluates Chebyshev polynomials in
+    /// `u(x) = ((x - a) - (b - x)) / (b - a)` instead of monomials in `x`.
+    chebyshev_interval: Option<(T, T)>,
+    /// Precomputed scaled Vandermonde/Chebyshev rows (`count × max_len`), where
+    /// row `k` holds `[scales[k] * phi_0(x_k), scales[k] * phi_1(x_k), ...]`.
     vandermonde: Vec<T>,
 }
 impl<T: Scalar + FromStr> SamplingGrid<T> {
@@ -179,13 +182,103 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
         Ok(Self {
             points,
             scales,
+            reduced_scales: reduced,
             bases,
             max_len,
+            chebyshev_interval: None,
             vandermonde,
         })
     }
+
+    /// Build a `SamplingGrid` from pre-sampled orthonormal bilinear bases
+    /// (e.g. from 2-pass MGS on a closed interval or `poleQuadrature` grid).
+    pub(crate) fn from_sampled_bases(
+        points: Vec<T>,
+        scales: Vec<T>,
+        reduced_scales: Option<Vec<T>>,
+        bases: [Vec<T>; 2],
+        max_len: usize,
+        chebyshev_interval: Option<(T, T)>,
+    ) -> Result<Self> {
+        let count = points.len();
+        let vandermonde = if T::IS_MPFR
+            && max_len >= 3
+            && count.saturating_mul(max_len) <= 131_072
+        {
+            let mut table = Vec::with_capacity(count * max_len);
+            let mut ok = true;
+            if let Some((a, b)) = chebyshev_interval {
+                let two = sampling::number::<T>(2);
+                for (&x, &s) in points.iter().zip(&scales) {
+                    let u = sampling::interval_map_u(x, a, b);
+                    let mut t_prev = T::one();
+                    let mut t_cur = u;
+                    table.push(s);
+                    if max_len > 1 {
+                        table.push(s * t_cur);
+                    }
+                    for _ in 2..max_len {
+                        let t_next = two * u * t_cur - t_prev;
+                        let val = s * t_next;
+                        if !val.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        table.push(val);
+                        t_prev = t_cur;
+                        t_cur = t_next;
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            } else {
+                for (&x, &s) in points.iter().zip(&scales) {
+                    let mut cur = s;
+                    table.push(cur);
+                    for _ in 1..max_len {
+                        cur = cur * x;
+                        if !cur.is_finite() || (!x.is_zero() && cur.is_zero()) {
+                            ok = false;
+                            break;
+                        }
+                        table.push(cur);
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if ok { table } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            points,
+            max_len,
+            scales,
+            reduced_scales,
+            bases,
+            chebyshev_interval,
+            vandermonde,
+        })
+    }
+
+    pub fn points_slice(&self) -> &[T] {
+        &self.points
+    }
+
+    pub fn scales_slice(&self) -> &[T] {
+        &self.scales
+    }
+
+    pub fn reduced_scales_slice(&self) -> &[T] {
+        self.reduced_scales.as_deref().unwrap_or(&self.scales)
+    }
+
     /// Evaluate `scales[k] * p(points[k])` using exact dot-product against the
-    /// precomputed scaled Vandermonde row on MPFR types (fallback to Horner).
+    /// precomputed scaled Vandermonde/Chebyshev row on MPFR types (fallback to
+    /// Horner or Clenshaw recurrence).
     #[inline]
     pub(crate) fn eval_scaled(&self, k: usize, coeff: &[T]) -> T {
         if coeff.is_empty() {
@@ -197,6 +290,10 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
         if !self.vandermonde.is_empty() && coeff.len() <= self.max_len {
             let row = &self.vandermonde[k * self.max_len..k * self.max_len + coeff.len()];
             return T::dot_slices(row, coeff);
+        }
+        if let Some((a, b)) = self.chebyshev_interval {
+            let u = sampling::interval_map_u(self.points[k], a, b);
+            return self.scales[k] * sampling::evaluate_chebyshev(coeff, u);
         }
         self.scales[k] * evaluate(coeff, self.points[k])
     }
@@ -259,6 +356,81 @@ impl<T: Scalar + FromStr> SamplingGrid<T> {
                         require(v.is_finite(), "constraint coefficient overflow")?;
                         if !v.is_zero() {
                             b[start + k].push((j, v));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(SampledColumns {
+            dim,
+            points: count,
+            width: objective.rhs.len(),
+            c,
+            b,
+            bases: self.bases.clone(),
+        })
+    }
+
+    /// Sample directly from pre-evaluated `sampledValues[row][col][component][k]`
+    /// (empty slice = identically zero component) without polynomial evaluation.
+    pub fn sample_values<'a>(
+        &self,
+        dim: usize,
+        objective: &Normalization<T>,
+        values: impl Fn(usize, usize, usize) -> &'a [T],
+    ) -> Result<SampledColumns<T>>
+    where
+        T: 'a,
+    {
+        require(dim > 0, "empty polynomial matrix")?;
+        let count = self.points.len();
+        let n = dim * (dim + 1) / 2 * count;
+        let pivot = objective.pivot;
+        let inverse = T::one() / objective.norm[pivot];
+        let mut c = Vec::with_capacity(n);
+        let mut b: Vec<Vec<(usize, T)>> = (0..n).map(|_| Vec::new()).collect();
+        let mut cp = vec![T::zero(); count];
+        for col in 0..dim {
+            for row in 0..=col {
+                let raw_p = values(row, col, pivot);
+                let cp_empty = raw_p.is_empty();
+                if cp_empty {
+                    cp.fill(T::zero());
+                } else {
+                    require(raw_p.len() == count, "sampledValues length mismatch")?;
+                    for k in 0..count {
+                        cp[k] = raw_p[k] * inverse;
+                    }
+                }
+                let start = c.len();
+                for k in 0..count {
+                    let v = if cp_empty {
+                        T::zero()
+                    } else {
+                        self.scales[k] * cp[k]
+                    };
+                    require(v.is_finite(), "constraint constant overflow")?;
+                    c.push(v);
+                }
+                for (i, &norm) in objective.norm.iter().enumerate() {
+                    if i == pivot {
+                        continue;
+                    }
+                    let raw = values(row, col, i);
+                    if raw.is_empty() && (cp_empty || norm.is_zero()) {
+                        continue;
+                    }
+                    if !raw.is_empty() {
+                        require(raw.len() == count, "sampledValues length mismatch")?;
+                    }
+                    let j = if i < pivot { i } else { i - 1 };
+                    for k in 0..count {
+                        let vik = if raw.is_empty() { T::zero() } else { raw[k] };
+                        let val = vik - norm * cp[k];
+                        let scaled = -(self.scales[k] * val);
+                        require(scaled.is_finite(), "constraint coefficient overflow")?;
+                        if !scaled.is_zero() {
+                            b[start + k].push((j, scaled));
                         }
                     }
                 }
